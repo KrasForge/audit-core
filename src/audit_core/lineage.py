@@ -140,14 +140,14 @@ def _narrate(ev: dict) -> str:
     if event == "validated":
         return f"Validated by proof-of-concept{where}"
     if event == "severity-set":
-        change = f" ({frm} → {to})" if frm and to and frm != to else (f" ({to})" if to else "")
-        tail = f" — {reason}" if reason else ""
+        change = f" ({frm} to {to})" if frm and to and frm != to else (f" ({to})" if to else "")
+        tail = f": {reason}" if reason else ""
         return f"Severity assigned{change}{where}{tail}"
     if event == "chained":
         tail = f" with {to}" if to else ""
         return f"Chained{tail}{where}"
     if event == "dropped":
-        tail = f" — {reason}" if reason else " — no reason recorded"
+        tail = f": {reason}" if reason else ": no reason recorded"
         return f"Dropped{where}{tail}"
     if event == "reported":
         tail = f" as {to}" if to else ""
@@ -198,7 +198,7 @@ def lineage_anomalies(findings: list[dict]) -> list[dict]:
                     "findingId": fid,
                     "event": event,
                     "kind": "severity-changed-without-justification",
-                    "detail": f"severity changed {frm} → {to} with no justification",
+                    "detail": f"severity changed {frm} to {to} with no justification",
                 })
     return anomalies
 

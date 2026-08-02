@@ -191,7 +191,7 @@ def find_modular_account_issues(
                     "missing-module-type-check", path, line, f"function {name}",
                     f"{name} installs a module without checking its moduleTypeId "
                     "or interface; an execution module can be installed into a "
-                    "validator slot (or vice-versa) — a type confusion that "
+                    "validator slot (or vice-versa). That is a type confusion that "
                     "bypasses validation"))
 
             # 3. selector routing that lets an execution module skip validation.
@@ -205,7 +205,7 @@ def find_modular_account_issues(
                     f"{name} routes validation by selector to a module without "
                     "verifying the selector maps to a registered validation "
                     "module; an unregistered or execution-typed selector bypasses "
-                    "validation — check the routed module is set and of the "
+                    "validation. Check the routed module is set and of the "
                     "validator type"))
 
         # 4. module with unnamespaced (fixed-slot) storage. Search the
@@ -221,7 +221,7 @@ def find_modular_account_issues(
                     _line_of(text, m.start()), m.group(0).strip()[:80],
                     "module writes fixed (non-namespaced) storage slots; under "
                     "ERC-7579 a module shares the account's storage with sibling "
-                    "modules, so unnamespaced slots collide — use ERC-7201 "
+                    "modules, so unnamespaced slots collide. Use ERC-7201 "
                     "namespaced storage"))
     return issues
 

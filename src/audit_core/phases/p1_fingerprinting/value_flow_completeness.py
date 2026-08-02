@@ -388,7 +388,7 @@ def run_value_flow_completeness(
             "no Solidity found under src/ or contracts/"
         )
         note = (
-            f"value-flow completeness did not run: {why} — the negative-space "
+            f"value-flow completeness did not run: {why}. The negative-space "
             f"result is UNKNOWN, not clean"
         )
         _log(note)
@@ -573,8 +573,8 @@ def run_value_flow_completeness(
             nsf.intentSuppressed = True
             nsf.rationale = (
                 f"'{name}' has no drain, but a documented policy marks it an "
-                f"intentional sink (burn/donation/protocol-owned) — surfaced "
-                f"as suppressed, confirm the policy is authoritative."
+                f"intentional sink (burn/donation/protocol-owned). It is "
+                f"surfaced as suppressed, so confirm the policy is authoritative."
             )
             suppressed.append(nsf)
         else:
@@ -594,7 +594,7 @@ def run_value_flow_completeness(
             confidence="low",
             rationale=(
                 f"toggle flag '{name}' is set true but never reset to "
-                f"false/deleted anywhere in scope — a path that sets it and "
+                f"false/deleted anywhere in scope. A path that sets it and "
                 f"reverts/returns before clearing leaves it stuck, a permanent "
                 f"lock/freeze. Confirm every set has a matching clear."
             ),
@@ -614,7 +614,7 @@ def run_value_flow_completeness(
             confidence="low",
             rationale=(
                 f"private mapping '{name}' is written but never read on any "
-                f"key anywhere in scope — a dead write. Often a mis-keyed "
+                f"key anywhere in scope, a dead write. Often a mis-keyed "
                 f"accounting bug (written on key X, meant to be read on X but "
                 f"read on a different key, or never consumed). Confirm the "
                 f"intended reader exists and uses the same key."

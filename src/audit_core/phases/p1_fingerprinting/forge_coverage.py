@@ -651,11 +651,11 @@ def run_forge_coverage(
         notes.append(f"NOTE: {degraded}.")
     if not records:
         notes.append(
-            "NOTE: no coverage data parsed — coverage is UNKNOWN here, not clean.",
+            "NOTE: no coverage data parsed, so coverage is UNKNOWN here, not clean.",
         )
 
     lines = [
-        "=== Phase 1.5.1 — Forge Coverage Analysis ===",
+        "=== Phase 1.5.1: Forge Coverage Analysis ===",
         "",
         *([*notes, ""] if notes else []),
         f"Contracts scanned: {len(records)}",
@@ -685,7 +685,7 @@ def run_forge_coverage(
             f"  {r['file']}: line={_pct(r['line'])} stmt={_pct(r['statement'])} "
             f"branch={_pct(r['branch'])} func={_pct(r['function'])}"
             for r in records
-        ] or ["  (none — forge not available or failed)"]),
+        ] or ["  (none, forge not available or failed)"]),
     ]
     save_raw(output_dir, "forge-coverage-analysis", "\n".join(lines))
 

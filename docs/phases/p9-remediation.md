@@ -7,7 +7,7 @@ regressions or new bugs, and is safe to deploy. Then it closes every finding wit
 per-finding status. Governing rule: **treat the fix diff as fresh, unaudited code**, and be
 as skeptical of a fix as you were of the original.
 
-**Position:** [p8](p8-reporting.md) → **p9 Remediation** → [p10](p10-monitoring.md)
+**Position:** after [p8](p8-reporting.md), before [p10](p10-monitoring.md)
 
 ---
 
@@ -36,8 +36,8 @@ judgment itself.
 |---|---|---|
 | [p7](../phases.md) | `triaged-findings.json` | The confirmed, severity-calibrated findings each fix must resolve |
 | [p8](p8-reporting.md) | `report.json` | The delivered write-ups (impact / root cause / recommended fix) to check the fix against |
-| [p6](../phases.md) | the PoC scaffolds | Re-run against the fix-branch; a PoC that no longer lands is one signal among several |
-| — | the **fix-branch vs the audited baseline** | The diff itself (`fix_branch` / `base_branch`; base defaults to the audited commit) |
+| [p6](../phases.md) | the PoC scaffolds | Re-run against the fix-branch. A PoC that no longer lands is one signal among several |
+| none | the **fix-branch vs the audited baseline** | The diff itself (`fix_branch` / `base_branch`, base defaults to the audited commit) |
 
 Phase 9 **consumes** `p7_severity_triage/triaged-findings.json` and `p8_reporting/report.json`
 plus the fix-branch diff. Report-set findings carry no source locus, so the fix check
@@ -47,8 +47,8 @@ back-fills each locus from the upstream finding of the same id to stay locus-pre
 
 ## Methodology
 
-The phase runs in three tiers (**9A → 9B → 9C**) from fully automated proposals, through
-tool-assisted diff review, to a human sign-off.
+The phase runs in three tiers (**9A, then 9B, then 9C**) from fully automated proposals,
+through tool-assisted diff review, to a human sign-off.
 
 ### 9A: Automated fix-verdict proposals (`remediation_check`)
 
@@ -69,7 +69,7 @@ a `FixDiffReview`:
   (`guard-added` / `logic-rewrite` / `access-tightened` / `removal` / `unknown`).
 - **Regression-risk scan**. Surface the `newExternalCalls`, `newStorageVars`, and
   `newPrivilegedPaths` the fix adds.
-- **Storage-layout / upgrade-safety**. Set `storageLayoutSafe` per fix; a layout shift on an
+- **Storage-layout / upgrade-safety**. Set `storageLayoutSafe` per fix. A layout shift on an
   upgradeable contract is a deploy-blocker, not a note.
 - **Incomplete-fix detection**. The same vulnerable pattern still present elsewhere lands in
   `incompleteFix` / `incompleteFixLocations`.
@@ -93,9 +93,9 @@ The human sign-off that turns proposals + review into terminal state:
   that feeds a [p8](p8-reporting.md) report addendum.
 
 Rewrites `remediation.json` with `statuses`, `residualRisks`, `review`, and `signoff`
-populated. The propose→apply pair `prepare_rootcause_verdicts` / `apply_rootcause_verdicts`
-records your fix-review verdicts into a durable `rootcause-verdicts.json` overlay (never
-clobbered).
+populated. The propose-then-apply pair `prepare_rootcause_verdicts` /
+`apply_rootcause_verdicts` records your fix-review verdicts into a durable
+`rootcause-verdicts.json` overlay (never clobbered).
 
 **The status vocabulary** (`RemediationStatus.status`, from `models.py`):
 
@@ -117,10 +117,10 @@ clobbered).
 
 | Tool | CLI (alias) | Tier | What it does |
 |---|---|---|---|
-| `remediation_check` | `remediation-check` (`rc`) | 9A | Diff fix-branch vs baseline (`--fix-branch` / `--base-branch`), verify each root cause, deployment + operational readiness, detect regressions → `remediation.json` |
-| `remediation_review` | `remediation-review` (`rr`) | 9B | Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes, diff-scoped rescan → `remediation-review.json` |
-| `remediation_finalize` | `remediation-finalize` (`rfin`) | 9C | Per-finding status, residual risk, sign-off → terminal `remediation.json` (`--status-overrides`) |
-| `prepare_rootcause_verdicts` | `rootcause-verdicts-prepare` (`rvp`) | 9 | Prepare fix-review tasks (diff + root cause + PoC result); no LLM call |
+| `remediation_check` | `remediation-check` (`rc`) | 9A | Diff fix-branch vs baseline (`--fix-branch` / `--base-branch`), verify each root cause, deployment + operational readiness, detect regressions, writes `remediation.json` |
+| `remediation_review` | `remediation-review` (`rr`) | 9B | Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes, diff-scoped rescan, writes `remediation-review.json` |
+| `remediation_finalize` | `remediation-finalize` (`rfin`) | 9C | Per-finding status, residual risk, sign-off, writes terminal `remediation.json` (`--status-overrides`) |
+| `prepare_rootcause_verdicts` | `rootcause-verdicts-prepare` (`rvp`) | 9 | Prepare fix-review tasks (diff + root cause + PoC result), no LLM call |
 | `apply_rootcause_verdicts` | `rootcause-verdicts-apply` (`rcva`) | 9 | Apply your fix-review verdicts into the durable `rootcause-verdicts.json` overlay |
 
 Every tool no-ops with a `skippedReason` when a required binary (git diff tooling, a
@@ -164,8 +164,8 @@ read of the diff, then finalises. Neither agent trusts a dead PoC as proof on it
 ## Running it
 
 - **Slash command:** `/remediate <repo> [fix-branch]`, starts `set_phase("p9")`, runs the
-  9A→9B→9C chain, delegates to `remediation-verifier`, reads `remediation.json`.
-- **CLI:** `remediation-check` → `remediation-review` → `remediation-finalize`.
+  9A-then-9B-then-9C chain, delegates to `remediation-verifier`, reads `remediation.json`.
+- **CLI:** `remediation-check`, then `remediation-review`, then `remediation-finalize`.
 
 ```bash
 # Phase 9, MCP-driven (inside a Claude Code session)
@@ -212,15 +212,15 @@ hand off to [`/monitor`](p10-monitoring.md).
 
 A **per-finding verdict grounded in the fix diff**, where:
 
-- every finding carries one of **`fixed` / `partial` / `mitigated` / `acknowledged` /
-  `disputed`**, backed by specific commit/diff evidence;
-- each `fixed` verdict has its **root cause** verified: the *class* of bug is prevented, not
-  just the PoC's one path;
-- **upgrade safety is confirmed** (`storageLayoutSafe` holds; the new implementation's
-  initializer/authorization is sound);
-- a fix that quietly introduces a **worse** bug than it closed is caught (the phase's
-  highest-value result) via the diff-scoped rescan and the adversarial diff read;
-- residual risk is registered and the sign-off names the verified commit range.
+- Every finding carries one of **`fixed` / `partial` / `mitigated` / `acknowledged` /
+  `disputed`**, backed by specific commit/diff evidence.
+- Each `fixed` verdict has its **root cause** verified: the *class* of bug is prevented, not
+  just the PoC's one path.
+- **Upgrade safety is confirmed** (`storageLayoutSafe` holds, and the new implementation's
+  initializer/authorization is sound).
+- A fix that quietly introduces a **worse** bug than it closed is caught (the phase's
+  highest-value result) via the diff-scoped rescan and the adversarial diff read.
+- Residual risk is registered and the sign-off names the verified commit range.
 
 ---
 
@@ -234,7 +234,7 @@ A **per-finding verdict grounded in the fix diff**, where:
   caller, a rewrite breaks an invariant elsewhere. The `fixInducedHits` / `diffScopedFindings`
   rescan exists precisely to catch these.
 - **Storage-layout shift on an upgradeable contract.** Reordering, inserting, or retyping a
-  storage variable in a fix corrupts state through the proxy; `storageLayoutSafe` must hold
+  storage variable in a fix corrupts state through the proxy. `storageLayoutSafe` must hold
   before the fix is deployable.
 - **`fixed` vs `mitigated` is a real distinction.** A compensating control (pause, cap, guard)
   is `mitigated`, not `fixed`. The root cause remains. The `FixDiffReview` `classification`
@@ -242,7 +242,7 @@ A **per-finding verdict grounded in the fix diff**, where:
 - **Empty ≠ clean.** A `degraded` review means there was nothing to review (missing/empty
   `remediation.json`), not that every fix passed.
 - **The status set is closed.** Finalized outcomes are **exactly**
-  `fixed / partial / mitigated / acknowledged / disputed`; `partial` is the one that covers an
+  `fixed / partial / mitigated / acknowledged / disputed`. `partial` is the one that covers an
   incomplete fix. Do not invent a sixth spelling.
 
 ---
@@ -250,7 +250,7 @@ A **per-finding verdict grounded in the fix diff**, where:
 ## See also
 
 - [The playbook › p9](../phases.md). The consolidated per-phase tool table.
-- [MCP reference › p9](../mcp-reference.md) · [CLI reference › p9](../cli-reference.md). Full tool/subcommand surface.
+- [MCP reference › p9](../mcp-reference.md), [CLI reference › p9](../cli-reference.md). Full tool/subcommand surface.
 - [Artifacts › p9](../artifacts.md). `Remediation` / `RemediationReview` / `FixDiffReview` / `RemediationStatus` schemas.
-- [Subagents › p9](../subagents.md). The `remediation-verifier` → `regression-upgrade-safety-reviewer` team.
-- Neighbours: [Phase 8, Reporting](p8-reporting.md) · [Phase 10, Monitoring](p10-monitoring.md).
+- [Subagents › p9](../subagents.md). The `remediation-verifier` and `regression-upgrade-safety-reviewer` team.
+- Neighbours: [Phase 8, Reporting](p8-reporting.md) and [Phase 10, Monitoring](p10-monitoring.md).

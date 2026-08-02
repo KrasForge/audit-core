@@ -458,7 +458,7 @@ def _harness(hotspots: list[GasHotspot]) -> str:
         seen.add(ident)
         lines += [
             "",
-            f"    // {h.kind} [{h.growthClass}] at {h.file}:{h.line} — {h.function}()",
+            f"    // {h.kind} [{h.growthClass}] at {h.file}:{h.line} in {h.function}()",
             f"    function test_gasScaling_{ident}() public {{",
             "        for (uint256 i = 0; i < sizes.length; i++) {",
             "            uint256 g0 = gasleft();",
@@ -694,7 +694,7 @@ def _gas_regression(
             status="recorded", tolerancePct=tolerance_pct,
             baselineFunctions=0, entries=entries, regressions=0,
             notes=(
-                f"no committed baseline — recorded {len(entries)} function(s); "
+                f"no committed baseline. Recorded {len(entries)} function(s); "
                 "commit .gas-snapshot to gate future runs"
             ),
         )
@@ -711,7 +711,7 @@ def _gas_regression(
             baselineFunctions=len(baseline), entries=entries, regressions=0,
             notes=(
                 f"no function matched between the {len(baseline)} baseline and "
-                f"{len(entries)} current figure(s) — nothing was compared; check "
+                f"{len(entries)} current figure(s), nothing was compared; check "
                 "that the two files name functions the same way"
             ),
         )
@@ -838,19 +838,19 @@ def run_gas_dos_testing(
             f"; harness ran, {len(crossed)} hotspot(s) cross the gas gate"
         )
     elif not runner.which("forge"):
-        notes += "; forge not on PATH — static plan + harness scaffold only"
+        notes += "; forge not on PATH, static plan + harness scaffold only"
     if regression.status == "compared":
         notes += f"; {regression.regressions} gas regression(s) vs baseline"
     elif regression.status == "recorded":
         notes += "; gas baseline recorded (first run), nothing compared"
     elif regression.status == "no-overlap":
-        notes += "; baseline and current figures share no function — not compared"
+        notes += "; baseline and current figures share no function, not compared"
     if tool_invoked:
         # Say what was actually built. (#2335)
         notes += (
             "; `forge build` ran on the target repo"
             + ("" if build_ok else " and failed")
-            + " — the generated harness is not part of that build"
+            + ", so the generated harness is not part of that build"
         )
 
     result = GasDosResults(

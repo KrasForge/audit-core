@@ -373,7 +373,7 @@ def _run_bulloak_check(
 ) -> list[str]:
     """Run ``bulloak check`` and return list of missing branches."""
     if not which("bulloak"):
-        _log("bulloak not found — skipping")
+        _log("bulloak not found, skipping")
         return []
 
     missing: list[str] = []
@@ -829,8 +829,8 @@ def run_test_scan(
         # than letting `[]` read as "every contract is tested". (#3180)
         _log(
             "no in-scope contract list (fingerprint.scope.contracts and "
-            "scope.inScope both empty) and no coverage data — untestedPaths "
-            "not computed"
+            "scope.inScope both empty) and no coverage data, so untestedPaths "
+            "was not computed"
         )
     untested = _determine_untested(scope_contracts, zero_cov, scans)
 

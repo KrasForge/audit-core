@@ -190,4 +190,4 @@ class TestFormatReport:
 
         with patch("audit_core.tools_report.which", side_effect=fake_which):
             text = format_report()
-        assert "→ install: pipx install mythril" in text
+        assert "install: pipx install mythril" in text

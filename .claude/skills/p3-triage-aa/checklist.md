@@ -8,13 +8,13 @@ Call `set_phase("p3-scan:aa")` first. **Run every tool below whose precondition 
 
 ## MCP tools (7)
 
-- [ ] `aa_ext_scan` — Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).
-- [ ] `aa_scan` — Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).
-- [ ] `account_compat_scan` — Phase 3.1.32 — Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).
-- [ ] `account_sig_scan` — Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).
-- [ ] `eip7702_scan` — Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).
-- [ ] `modular_account_scan` — Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).
-- [ ] `safe_module_scan` — Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).
+- [ ] `aa_ext_scan` — Phase 3.1.45: ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).
+- [ ] `aa_scan` — Phase 3.1.37: ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).
+- [ ] `account_compat_scan` — Phase 3.1.32: Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).
+- [ ] `account_sig_scan` — Phase 3.1.43: ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).
+- [ ] `eip7702_scan` — Phase 3.1.36: EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).
+- [ ] `modular_account_scan` — Phase 3.1.41: ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).
+- [ ] `safe_module_scan` — Phase 3.1.46c: Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).
 
 ## External binaries this phase invokes (0)
 

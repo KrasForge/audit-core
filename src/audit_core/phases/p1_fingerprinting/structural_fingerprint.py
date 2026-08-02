@@ -1069,7 +1069,7 @@ def _run_pyrometer(
 ) -> str:
     """Run ``pyrometer analyze`` against a Solidity file and save output."""
     if not which("pyrometer"):
-        _log("pyrometer not found — skipping")
+        _log("pyrometer not found, skipping")
         return ""
     _log(f"pyrometer analyze {target}")
     result = run(
@@ -1096,7 +1096,7 @@ def _run_erever(
 ) -> str:
     """Run ``erever disasm`` on bytecode and save output."""
     if not which("erever"):
-        _log("erever not found — skipping")
+        _log("erever not found, skipping")
         return ""
     _log(f"erever disasm {label}")
     result = run(
@@ -1216,7 +1216,7 @@ def run_structural_fingerprint(
             else:
                 why = "cast returned no code"
             sf.notes = _append_note(
-                sf.notes, f"bytecode not fetched ({why}) — not analysed"
+                sf.notes, f"bytecode not fetched ({why}), not analysed"
             )
         results.append(sf)
 
@@ -1317,7 +1317,7 @@ def run_structural_fingerprint(
                 if dropped > 0:
                     _log(
                         f"pyrometer: capped at {_PYROMETER_FILE_CAP} of "
-                        f"{len(sol_files)} .sol files under {d}/ — "
+                        f"{len(sol_files)} .sol files under {d}/, "
                         f"{dropped} not analysed"
                     )
                 break
@@ -1349,7 +1349,7 @@ def _analyze_bytecode(
             sf.notes = _append_note(
                 sf.notes,
                 "bytecode not disassemblable "
-                "(unlinked library placeholders?) — not analysed",
+                "(unlinked library placeholders?), not analysed",
             )
         return sf
 

@@ -21,8 +21,8 @@ Supporting Phase-8 tools:
 
 | Tool | Module | What it does |
 |---|---|---|
-| `coverage_dashboard` | `coverage_dashboard.py` | Merges 7 siloed static/coverage/manual/fuzz/mutation/monitor/invariant signals into one per-contract matrix → `coverage.json` |
-| `disclosure` | `disclosure_embargo.py` | Responsible-disclosure / embargo plan (per-finding embargo windows, coordinated timeline, public-release gate) → `disclosure.json` |
+| `coverage_dashboard` | `coverage_dashboard.py` | Merges 7 siloed static/coverage/manual/fuzz/mutation/monitor/invariant signals into one per-contract matrix, writes `coverage.json` |
+| `disclosure` | `disclosure_embargo.py` | Responsible-disclosure / embargo plan (per-finding embargo windows, coordinated timeline, public-release gate), writes `disclosure.json` |
 | `export_sarif` | `sarif.py` | SARIF 2.1.0 for CI (see [SARIF export](#sarif-export-for-ci)) |
 
 And two **posture-B** tools that let a connected agent draft the authoring-heavy
@@ -122,7 +122,7 @@ themed, offline HTML report next to `report.json`:
 
 | Flag | Values | Effect |
 |---|---|---|
-| `--html` | — | Also write a self-contained `report.html` |
+| `--html` | none | Also write a self-contained `report.html` |
 | `--view` | `full` \| `exec` \| `submission` \| `all` | Audience-tailored view(s) |
 | `--theme` | path to `theme.json` | Branded output (`clientName` / `auditorName` / `primaryColor` / `accentTextColor` / `logo`) |
 
@@ -132,7 +132,7 @@ traceability. submission is the per-platform body, with findings sequenced by
 `submissionOrder`.
 Severity distribution renders as coloured pills; each finding is a card
 border-coloured by tier (critical `#8b0000` down to informational `#616a6b`). The
-document embeds a print stylesheet, so any browser's "Print → Save as PDF"
+document embeds a print stylesheet, so any browser's "Print, then Save as PDF"
 produces the PDF deliverable with no runtime dependency (#1306). A `theme.json`
 `logo` must be a self-contained `data:` URI. Any other URL is dropped so the
 document stays fully offline.
@@ -147,7 +147,7 @@ none (avoids double-counting).
 
 | SARIF concept | audit-core mapping |
 |---|---|
-| result `level` | critical/high → `error`; medium → `warning`; low/info/gas → `note` |
+| result `level` | critical/high maps to `error`; medium maps to `warning`; low/info/gas maps to `note` |
 | `security-severity` (GitHub ranks by this) | critical `9.5`, high `8.0`, medium `5.0`, low `3.0` |
 | rule severity | a rule keeps the max security-severity seen, so a Critical hit under a rule first seen as Low still surfaces at the high score |
 | `driver.name` | `audit-core` |
@@ -165,22 +165,22 @@ Two shipped GitHub Actions:
 
 | Workflow | What it runs |
 |---|---|
-| `.github/workflows/code-scanning.yml` | `audit-core run` (phases 0→3), `audit-core sarif`, then `github/codeql-action/upload-sarif` into the Security tab |
+| `.github/workflows/code-scanning.yml` | `audit-core run` (phases 0 to 3), `audit-core sarif`, then `github/codeql-action/upload-sarif` into the Security tab |
 | `.github/workflows/pr-review.yml` | `review-diff` (the `/review-diff` detectors over a PR's changed Solidity), then posts findings as inline PR review comments on the changed lines |
 
 The SARIF document is the most outward-facing artifact emitted (CI uploads it
 straight to GitHub), so `findings_to_sarif` runs the whole document through
 `redact_obj` before returning it, mirroring the render layer.
 
-## Redaction — before anything leaves the machine
+## Redaction: before anything leaves the machine
 
 Reports, SARIF, and disclosure packages can carry private RPC URLs, API keys, or
 seed mnemonics pulled from artifacts (embedded PoCs, tool logs, quoted source).
 `audit_core.redact` is a conservative, fail-closed pass that scrubs the
 distinctive shapes of real secrets while leaving ordinary audit content intact.
-Both render paths (`render` → Markdown, `render_html` → HTML) and the SARIF
-export route through it, so a credential that leaks into an artifact never reaches
-an outward-facing deliverable.
+Both render paths (`render` producing Markdown, `render_html` producing HTML)
+and the SARIF export route through it, so a credential that leaks into an
+artifact never reaches an outward-facing deliverable.
 
 **API.**
 

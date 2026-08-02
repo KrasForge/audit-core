@@ -1,6 +1,6 @@
 # ADR-005: Design-level model-checking track (Quint/TLA+)
 
-Status: **Accepted** · Relates to: #2081 (epic), #2082 to #2089 (children)
+Status: **Accepted**. Relates to: #2081 (epic), #2082 to #2089 (children)
 
 ## Context
 

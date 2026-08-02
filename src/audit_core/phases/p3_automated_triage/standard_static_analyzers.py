@@ -200,10 +200,10 @@ def _coverage_verdict(
         )
         notes = (notes + "\n" if notes else "") + (
             f"DEGRADED COVERAGE: {len(errored)} of {len(runs)} analyzer run(s) "
-            f"errored and examined nothing — their zero findings are UNKNOWN, "
+            f"errored and examined nothing, so their zero findings are UNKNOWN, "
             f"not clean: {detail}" + (" …" if len(errored) > 10 else "")
         )
-        _log(f"WARNING: {len(errored)} analyzer run(s) errored — {detail}")
+        _log(f"WARNING: {len(errored)} analyzer run(s) errored: {detail}")
     return notes, bool(errored) or not any(r.status == "ok" for r in runs)
 
 
@@ -348,7 +348,7 @@ def _no_target_run(tool: str, command: str, what: str) -> StaticAnalysisRun:
     exactly like a clean scan — and the artefact-level ``degraded`` flag stayed
     False even though no analyzer examined a single line. Empty ≠ clean: record
     the run as ``skipped`` with the reason instead. (#2713)"""
-    _log(f"{tool}: no {what} — nothing analysed")
+    _log(f"{tool}: no {what}, nothing analysed")
     return StaticAnalysisRun(
         returnCode=None,
         status="skipped",
@@ -814,7 +814,7 @@ def run_wake(
             "timed out" if rc == 124
             else "killed (out of memory / signal) during whole-program analysis"
         )
-        _log(f"wake {reason} — recording as skipped")
+        _log(f"wake {reason}, recording as skipped")
         return StaticAnalysisRun(
             returnCode=rc,
             status="skipped",
@@ -1261,7 +1261,7 @@ def run_mythril(
             f"findings in those files is UNKNOWN, not clean: "
             + ", ".join(dropped[:8]) + (", …" if len(dropped) > 8 else "")
         )
-        _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files — "
+        _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files, "
              f"{len(dropped)} files will NOT be analysed")
 
     fatal: list[str] = []
@@ -1283,7 +1283,7 @@ def run_mythril(
 
         err = _mythril_fatal_error(result.stdout)
         if err:
-            _log(f"mythril: {sol} FAILED — {err[:120]}")
+            _log(f"mythril: {sol} FAILED: {err[:120]}")
             fatal.append(f"{sol}: {err}")
 
         all_findings.extend(_parse_mythril_json(result.stdout))
@@ -1299,7 +1299,7 @@ def run_mythril(
         meta["status"] = "error"
         meta["error"] = (
             f"mythril failed on {len(fatal)} of {len(targets)} target(s) and "
-            f"produced no findings — this is UNKNOWN, not clean: "
+            f"produced no findings. This is UNKNOWN, not clean: "
             + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
         )
     elif fatal:
@@ -1648,12 +1648,12 @@ def run_slitherin(
     # matching the graceful-degradation contract every other optional tool
     # follows. (#3xxx)
     if not _slitherin_available():
-        _log("slitherin plugin not installed — skipping")
+        _log("slitherin plugin not installed, skipping")
         return StaticAnalysisRun(
             returnCode=None,
             status="skipped",
             error="slitherin plugin not installed (install: pipx inject "
-                  "slither-analyzer slitherin  — or  pip install slitherin)",
+                  "slither-analyzer slitherin, or pip install slitherin)",
             tool="slitherin",
             command="slither --detect <slitherin detectors>",
             pathFilters=path_filters,
@@ -2567,8 +2567,8 @@ def _find_shared_state_conflicts(
                 guardedWriters=writers["guarded"],
                 unguardedWriters=writers["unguarded"],
                 risk=risk,
-                note=" — ".join(note_parts)
-                + " — cross-function reentrancy via callback in unguarded path",
+                note=". ".join(note_parts)
+                + ". Cross-function reentrancy via callback in unguarded path",
             ))
 
     return conflicts
@@ -2674,7 +2674,7 @@ def _detect_tstore_try_catch(
                 function=f"{fn['name']}()",
                 risk="high",
                 note=f"{contract_name}.{fn['name']}() uses TSTORE lock with "
-                f"try/catch around external call — callback within try block "
+                f"try/catch around external call. A callback within the try block "
                 f"may bypass transient storage lock via controlled revert",
             ))
     return vulns
@@ -2707,7 +2707,7 @@ def _detect_upgradeable_lock_risk(
             contract=cname,
             function="",
             risk="medium",
-            note=f"{cname} uses {lock} but contract is upgradeable — "
+            note=f"{cname} uses {lock} but contract is upgradeable, so a "
             f"new implementation may omit or bypass the lock",
         ))
     return vulns
@@ -3172,7 +3172,7 @@ def run_standard_static_analyzers(
         reentrancy_lock_scope = scan_reentrancy_lock_scope(repo, scope)
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, skipping all external tools")
         return StaticAnalysis(
             runs=runs,
             customRuleSets=custom_rule_sets,
@@ -3191,7 +3191,7 @@ def run_standard_static_analyzers(
         if which("cargo"):
             runs.append(run_cargo_clippy(cargo_root, output_dir=output_dir))
         else:
-            _log("cargo not found — skipping clippy")
+            _log("cargo not found, skipping clippy")
 
         # run_cargo_audit invokes `cargo audit`, which needs `cargo` itself on
         # PATH — the standalone `cargo-audit` binary alone can't satisfy the
@@ -3200,13 +3200,13 @@ def run_standard_static_analyzers(
         if which("cargo"):
             runs.append(run_cargo_audit(cargo_root, output_dir=output_dir))
         else:
-            _log("cargo not found — skipping audit")
+            _log("cargo not found, skipping audit")
 
         if which("semgrep"):
             runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir))
             custom_rule_sets.append("p/rust")
         else:
-            _log("semgrep not found — skipping")
+            _log("semgrep not found, skipping")
 
     else:
         # ── Solidity tools ──────────────────────────────────────────────
@@ -3225,22 +3225,22 @@ def run_standard_static_analyzers(
         if which("slither"):
             runs.append(run_slither(sol_root, path_filters, output_dir=output_dir, scope=scope))
         else:
-            _log("slither not found — skipping")
+            _log("slither not found, skipping")
 
         if which("aderyn"):
             runs.append(run_aderyn(sol_root, output_dir=output_dir))
         else:
-            _log("aderyn not found — skipping")
+            _log("aderyn not found, skipping")
 
         if which("wake"):
             runs.append(run_wake(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("wake not found — skipping")
+            _log("wake not found, skipping")
 
         if which("solhint"):
             runs.append(run_solhint(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("solhint not found — skipping")
+            _log("solhint not found, skipping")
 
         # Layer 3: research / specialized
         #
@@ -3258,17 +3258,17 @@ def run_standard_static_analyzers(
         if which("4naly3er"):
             runs.append(run_4naly3er(sol_root, output_dir=output_dir))
         else:
-            _log("4naly3er not found — skipping")
+            _log("4naly3er not found, skipping")
 
         if which("c4udit"):
             runs.append(run_c4udit(sol_root, output_dir=output_dir))
         else:
-            _log("c4udit not found — skipping")
+            _log("c4udit not found, skipping")
 
         if which("pyrometer"):
             runs.append(run_pyrometer(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("pyrometer not found — skipping")
+            _log("pyrometer not found, skipping")
 
         # Slitherin runs as a slither plugin — need slither present
         if which("slither"):
@@ -3278,14 +3278,14 @@ def run_standard_static_analyzers(
         if which("olympix"):
             runs.append(run_olympix(sol_root, output_dir=output_dir))
         else:
-            _log("olympix not found — skipping")
+            _log("olympix not found, skipping")
 
         # Layer 4: meta-frameworks
         if which("semgrep"):
             runs.append(run_semgrep(sol_root, output_dir=output_dir))
             custom_rule_sets.append("p/smart-contracts")
         else:
-            _log("semgrep not found — skipping")
+            _log("semgrep not found, skipping")
 
     # ── normalize wrapped-tool lints into the code-hygiene class (#1592) ──
     # Route the already-produced Slither / Solhint / SMTChecker hygiene lints
@@ -3324,7 +3324,7 @@ def run_standard_static_analyzers(
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.1.1 — Standard Static Analyzers ===",
+        "=== Phase 3.1.1: Standard Static Analyzers ===",
         "",
         f"Tools run: {len(runs)}",
         f"Total findings: {total}",

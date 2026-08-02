@@ -23,10 +23,10 @@ RULESET = "negative_space"
 # Derived defect predicate → (kind, human message). Each is an "absence of a
 # required mechanism" conclusion.
 _FAMILY: dict[str, tuple[str, str]] = {
-    "sink_no_drain": ("stuck-value", "value credited to this node has no drain — funds can get stuck"),
-    "lock_never_cleared": ("permanent-lock", "this lock is set but never cleared — a permanent freeze"),
-    "write_only_mapping": ("dead-write", "this mapping is written but never read — dead write / mis-key"),
-    "read_never_written": ("uninitialized-read", "this mapping is read but never written — uninitialized / mis-keyed read"),
+    "sink_no_drain": ("stuck-value", "value credited to this node has no drain, so funds can get stuck"),
+    "lock_never_cleared": ("permanent-lock", "this lock is set but never cleared, a permanent freeze"),
+    "write_only_mapping": ("dead-write", "this mapping is written but never read, a dead write / mis-key"),
+    "read_never_written": ("uninitialized-read", "this mapping is read but never written, an uninitialized / mis-keyed read"),
     "unguarded_sink": ("unguarded-sink", "this sensitive sink has no dominating guard"),
     "oracle_no_staleness": ("missing-staleness-check", "this oracle read has no staleness/round check"),
     "unpausable_mutation": ("missing-pause-coverage", "this state-mutating entry has no pause gate"),

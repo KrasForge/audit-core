@@ -72,7 +72,7 @@ def _coerce_leaf(field: str, current: object, value: object) -> tuple[object, st
                 return False, ""
         return current, (
             f"'{field}' is not a boolean ({value!r}); kept the safe default "
-            f"{current!r} — fill it with true/false")
+            f"{current!r}. Fill it with true/false")
     if isinstance(current, list):
         if isinstance(value, list):
             return value, ""

@@ -216,7 +216,7 @@ def _build_invariants(fp: dict, cap_names: list[str]) -> list[dict]:
         {
             "id": "coin-balance-conservation",
             "statement": "Coin / Balance value is conserved: a value taken by "
-            "value is deposited, merged, transferred, or destroyed — never leaked "
+            "value is deposited, merged, transferred, or destroyed, never leaked "
             "or double-counted across mint / burn / deposit / withdraw.",
             "chain": "both",
             "category": _cat("native-value-accounting"),

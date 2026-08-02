@@ -140,7 +140,7 @@ def _render_scope(d: dict) -> str:
     # tool — the very first step of an audit — renders that dict. (#2885)
     target = _as_dict(d.get("target"))
     repo = target.get("repository", "")
-    parts.append(_h1(f"Scope — {repo}" if repo else "Scope"))
+    parts.append(_h1(f"Scope: {repo}" if repo else "Scope"))
 
     eng = _as_dict(d.get("engagement"))
     kvs = [
@@ -330,7 +330,7 @@ def _render_deployment_set(d: dict) -> str:
 
     pairs = d.get("proxyImplementationPairs", [])
     if pairs:
-        parts.append(_h2("Proxy → Implementation Pairs"))
+        parts.append(_h2("Proxy to Implementation Pairs"))
         parts.append(_table(
             ["Proxy", "Implementation", "Type", "Source"],
             [[_code(p.get("proxy", "")), _code(p.get("implementation", "")),
@@ -440,7 +440,7 @@ def _render_targets(d: dict) -> str:
 
 
 def _render_sbom(d: dict) -> str:
-    parts: list[str] = [_h1("SBOM — Dependency Manifest")]
+    parts: list[str] = [_h1("SBOM: Dependency Manifest")]
     lockfiles = d.get("lockfiles", [])
     parts.append(_kv("Lockfiles", ", ".join(lockfiles) if lockfiles else "none")
                  or "")
@@ -503,15 +503,15 @@ def _render_engagement_terms(d: dict) -> str:
     nda = d.get("nda", {})
     parts.append(_h2("NDA"))
     parts.append(f"**Signed:** {'Yes' if nda.get('signed') else 'No'}  "
-                 f"**Retention:** {nda.get('retention', '') or '—'}  "
+                 f"**Retention:** {nda.get('retention', '') or 'none'}  "
                  f"**Subcontractors:** "
                  f"{'Yes' if nda.get('coversSubcontractors') else 'No'}")
 
     disc = d.get("disclosure", {})
     parts.append(_h2("Disclosure"))
-    parts.append(f"**Policy:** {disc.get('policy', '') or '—'}  "
+    parts.append(f"**Policy:** {disc.get('policy', '') or 'none'}  "
                  f"**Embargo:** {disc.get('embargoDays', 0)}d  "
-                 f"**Security contact:** {disc.get('securityContact', '') or '—'}")
+                 f"**Security contact:** {disc.get('securityContact', '') or 'none'}")
 
     testing = d.get("testing", {})
     parts.append(_h2("Testing Permissions"))
@@ -570,10 +570,10 @@ def _render_intake(d: dict) -> str:
             if isinstance(val, bool):
                 val = "yes" if val else "no"
             elif isinstance(val, list):
-                val = ", ".join(str(v) for v in val) or "—"
+                val = ", ".join(str(v) for v in val) or "none"
             elif isinstance(val, dict):
-                val = ", ".join(f"{k}={v}" for k, v in val.items()) or "—"
-            parts.append(_kv(key, val or "—") or f"**{key}:** —")
+                val = ", ".join(f"{k}={v}" for k, v in val.items()) or "none"
+            parts.append(_kv(key, val or "none") or f"**{key}:** none")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -594,7 +594,7 @@ def _render_environment(d: dict) -> str:
     parts: list[str] = [_h1("Environment")]
 
     versions = [str(v) for v in _as_list(d.get("compilerVersions"))]
-    parts.append(f"**Compiler Versions:** {', '.join(versions) or '—'}")
+    parts.append(f"**Compiler Versions:** {', '.join(versions) or 'none'}")
 
     opt = _as_dict(d.get("optimizer"))
     parts.append(f"**Optimizer:** enabled, {opt.get('runs', 0)} runs"
@@ -606,7 +606,7 @@ def _render_environment(d: dict) -> str:
     _status = str(d.get("buildStatus") or "")
     if _status == "not-attempted":
         parts.append("**Build:** not attempted (untrusted-build execution "
-                     "disabled) — this is UNKNOWN, not a failure")
+                     "disabled). This is UNKNOWN, not a failure")
     elif _status:
         parts.append(f"**Build:** {'succeeded' if _status == 'ok' else _status}")
     else:
@@ -654,8 +654,8 @@ def _render_environment(d: dict) -> str:
     if cc:
         parts.append(_h2("Chain Checks"))
         chains = [str(c) for c in _as_list(cc.get("targetChains"))]
-        parts.append(f"- **Target chains:** {', '.join(chains) or '—'}")
-        parts.append(f"- **EVM version:** {cc.get('evmVersion', '') or '—'}")
+        parts.append(f"- **Target chains:** {', '.join(chains) or 'none'}")
+        parts.append(f"- **EVM version:** {cc.get('evmVersion', '') or 'none'}")
         parts.append(f"- **PUSH0 risk:** {'Yes' if cc.get('push0Risk') else 'No'}")
         parts.append(
             f"- **Sequencer aware:** {'Yes' if cc.get('sequencerAware') else 'No'}")
@@ -713,7 +713,7 @@ def _render_fingerprint(d: dict) -> str:
     cvs = [str(v) for v in _as_list(compiler.get("versions"))]
     if cvs or compiler.get("viaIR") or _as_dict(compiler.get("optimizer")):
         opt = _as_dict(compiler.get("optimizer"))
-        parts.append(f"**Compiler:** {', '.join(cvs) or '—'}"
+        parts.append(f"**Compiler:** {', '.join(cvs) or 'none'}"
                      + (f" (optimizer: {opt.get('runs', 0)} runs)"
                         if opt.get("enabled") else "")
                      + (" (via-IR)" if compiler.get("viaIR") else ""))
@@ -913,7 +913,7 @@ def _render_value_flow(d: dict) -> str:
     rounding = _as_dict(d.get("roundingStrategy"))
     if rounding:
         parts.append(_h2("Rounding"))
-        parts.append(f"- **Direction:** {rounding.get('direction', '') or '—'}")
+        parts.append(f"- **Direction:** {rounding.get('direction', '') or 'none'}")
         parts.append(f"- **Consistent:** {'Yes' if rounding.get('consistent') else 'No'}")
         for key, label in (("sensitivePaths", "Sensitive paths"),
                            ("unsafeCasts", "Unsafe casts"),
@@ -1272,7 +1272,7 @@ def _render_graph_analysis(d: dict) -> str:
         parts.append(_h2("Call Cycles"))
         for c in cg["cycles"]:
             parts.append(
-                f"- {' → '.join(c.get('nodes', []))} "
+                f"- {' to '.join(c.get('nodes', []))} "
                 f"(external: {c.get('involvesExternalCall', False)}, "
                 f"value: {c.get('involvesValueTransfer', False)})"
             )
@@ -1293,7 +1293,7 @@ def _render_graph_analysis(d: dict) -> str:
         parts.append(_h2("Diamond Inheritance"))
         for dp in inh["diamondPatterns"]:
             parts.append(
-                f"- **{dp.get('descendant', '')}** \u2190 "
+                f"- **{dp.get('descendant', '')}** inherits "
                 f"{dp.get('sharedAncestor', '')} via "
                 f"{len(dp.get('paths', []))} paths"
             )
@@ -1308,7 +1308,7 @@ def _render_graph_analysis(d: dict) -> str:
             parts.append(_table(
                 ["Function", "Depth", "Override chain"],
                 [[o.get("function", "") or o.get("contract", ""), o.get("depth", 0),
-                  " \u2192 ".join(o.get("contracts") or o.get("chain") or [])]
+                  " to ".join(o.get("contracts") or o.get("chain") or [])]
                  for o in deep],
             ))
 
@@ -1320,14 +1320,14 @@ def _render_graph_analysis(d: dict) -> str:
         for cb in seq["callbackPatterns"]:
             chain = cb.get("callChain") or []
             tail = (
-                " \u2192 ".join(chain) if chain
+                " to ".join(chain) if chain
                 else f"depth: {cb.get('depth', 0)}"
             )
             source = cb.get("source", "") or cb.get("caller", "")
             participant = (
                 cb.get("reEntrantParticipant", "") or cb.get("callee", ""))
             parts.append(
-                f"- **{source}** \u2192 {participant} \u2192 callback ({tail})")
+                f"- **{source}** to {participant} to callback ({tail})")
 
     cfgs = d.get("cfgFacts", [])
     if cfgs:
@@ -1415,7 +1415,7 @@ def _render_zk_provenance(d: dict) -> str:
         # "Empty ≠ clean": when the circom/snarkjs toolchain or the circuit
         # sources are absent the harness cannot rebuild and diff the key, and
         # that must not read as a key that matches.
-        parts.append("> ⚠ **Degraded run** — the circuit could not be rebuilt "
+        parts.append("> ⚠ **Degraded run**: the circuit could not be rebuilt "
                      "and diffed against the deployed verifier; an unknown "
                      "verdict is not evidence of a matching verifying key.\n")
 
@@ -1487,7 +1487,7 @@ def _render_threat_model(d: dict) -> str:
     if clusters:
         parts.append(_h2(f"Risk Clusters ({len(clusters)})"))
         for c in clusters:
-            parts.append(f"\n**{c.get('name', '')}** — {c.get('description', '')}")
+            parts.append(f"\n**{c.get('name', '')}**: {c.get('description', '')}")
             risks = c.get("risks", [])
             if risks:
                 parts.append(_list_items(risks))
@@ -1612,7 +1612,7 @@ def _render_adversary_hypotheses(d: dict) -> str:
         f"**Hypotheses (top-{d.get('topK', 0)}):** {len(hyps)}"
     )
     parts.append(
-        "\n_Decision-support / hypothesis-generation, not a verdict — each row is "
+        "\n_Decision-support / hypothesis-generation, not a verdict. Each row is "
         "a ranked 'check this' with a review pointer. Covers collusion (22.3), "
         "sybil (22.6), principal-agent (22.8); auction/mechanism gaming (22.9) is "
         "handled by the equilibrium solver._"
@@ -1905,7 +1905,7 @@ def _render_scenario_harnesses(d: dict) -> str:
     if scenarios:
         parts.append(_h2(f"Scenarios ({len(scenarios)})"))
         for sc in scenarios:
-            parts.append(_h3(f"{sc.get('id', '')} — {sc.get('title', '')}"))
+            parts.append(_h3(f"{sc.get('id', '')}: {sc.get('title', '')}"))
             parts.append(f"**Category:** {sc.get('category', '')} | **Severity:** {sc.get('severity', '')}")
             if sc.get("sourcePhase"):
                 parts.append(f"**Source:** {sc.get('sourcePhase', '')} / {sc.get('sourceArtifact', '')}")
@@ -1929,7 +1929,7 @@ def _render_state_machine_analysis(d: dict) -> str:
     if machines:
         parts.append(_h2(f"State Machines ({len(machines)})"))
         for m in machines:
-            parts.append(_h3(f"{m.get('contract', '')} — {m.get('enumName', '')}"))
+            parts.append(_h3(f"{m.get('contract', '')}: {m.get('enumName', '')}"))
             parts.append(f"**Variable:** {_code(m.get('stateVariable', ''))}")
             parts.append(f"**Members:** {', '.join(m.get('enumMembers', []))}")
             if m.get("entryState"):
@@ -1976,7 +1976,7 @@ def _render_static_analysis(d: dict) -> str:
     if d.get("degraded"):
         # "Empty ≠ clean": a run where every analyzer crashed used to render
         # byte-identically to a clean run. (#2690)
-        parts.append("> ⚠ **Degraded run** — the results below are incomplete; "
+        parts.append("> ⚠ **Degraded run**: the results below are incomplete; "
                      "an empty section is not evidence of a clean result.\n")
     parts.append(f"**Tools Run:** {len(runs)}  ")
     parts.append(f"**Total Findings:** {total_findings}")
@@ -1988,7 +1988,7 @@ def _render_static_analysis(d: dict) -> str:
         suffix = ""
         if status and status != "ok":
             rc = run.get("returnCode")
-            suffix = f" — {status.upper()}" + (f" (exit {rc})" if rc is not None else "")
+            suffix = f": {status.upper()}" + (f" (exit {rc})" if rc is not None else "")
         parts.append(_h2(f"{tool} ({len(findings)} findings){suffix}"))
         if run.get("error"):
             parts.append(f"> {run['error']}\n")
@@ -2071,7 +2071,7 @@ def _render_triage(d: dict) -> str:
     extra = [_as_dict(x) for x in _as_list(d.get("extraReviewTargets"))]
 
     if d.get("degraded"):
-        parts.append("> ⚠ **Degraded run** — the upstream analysis was "
+        parts.append("> ⚠ **Degraded run**: the upstream analysis was "
                      "incomplete; an empty queue is not evidence of a clean "
                      "result.\n")
 
@@ -2201,7 +2201,7 @@ def _render_coverage_dashboard(d: dict) -> str:
         rows: list[list[str]] = []
         for c in contracts:
             cells = [c.get("contract", "")]
-            cells += ["✓" if c.get(t) else "·" for t in tiers]
+            cells += ["✓" if c.get(t) else "-" for t in tiers]
             cells.append(c.get("priority", "") or "")
             rows.append(cells)
         # Totals footer row
@@ -2295,7 +2295,7 @@ def _render_review_prep(d: dict) -> str:
         skipped = sum(1 for u in upgrades if u.get("skippedReason"))
         heading = f"Upgrade Checks ({len(upgrades)})"
         if skipped:
-            heading += f" — {skipped} skipped, NOT validated"
+            heading += f": {skipped} skipped, NOT validated"
         parts.append(_h2(heading))
         parts.append(_table(
             ["Tool", "Result", "Findings"],
@@ -2487,7 +2487,7 @@ def _render_cross_contract_accounting(x: dict) -> str:
         parts.append(_h3(f"Value Flows ({len(flows)})"))
         parts.append(_table(
             ["Chain", "Conservation", "Risk", "Fee Points", "Rounding Sites", "Note"],
-            [[" → ".join(str(c) for c in _as_list(f.get("chain"))),
+            [[" to ".join(str(c) for c in _as_list(f.get("chain"))),
               f.get("conservationStatus", ""), f.get("risk", ""),
               ", ".join(str(p) for p in _as_list(f.get("feePoints"))),
               ", ".join(str(r) for r in _as_list(f.get("roundingSites"))),
@@ -2647,7 +2647,7 @@ def _render_mutation_results(d: dict) -> str:
     status = d.get("status", "planned")
     engine = d.get("engine") or "none"
     score = d.get("mutationScore")
-    score_str = f"{score:.1%}" if isinstance(score, (int, float)) else "—"
+    score_str = f"{score:.1%}" if isinstance(score, (int, float)) else "not measured"
     parts.append(
         f"**Status:** {status} | **Engine:** {engine} | "
         f"**Files:** {d.get('filesAnalyzed', 0)} | "
@@ -2658,7 +2658,7 @@ def _render_mutation_results(d: dict) -> str:
 
     survivors = d.get("survivors", [])
     if survivors:
-        parts.append(_h2(f"Surviving Mutants ({len(survivors)}) — test-adequacy gaps"))
+        parts.append(_h2(f"Surviving Mutants ({len(survivors)}): test-adequacy gaps"))
         parts.append(_table(
             ["ID", "File", "Line", "Operator", "Snippet"],
             [[s.get("id", ""), s.get("file", ""), str(s.get("line", "")),
@@ -2725,7 +2725,7 @@ def _render_gas_dos(d: dict) -> str:
     if reg.get("status") and reg.get("status") != "none":
         entries = reg.get("entries", [])
         parts.append(_h2(
-            f"Gas Regression ({reg.get('status')} — {reg.get('regressions', 0)} "
+            f"Gas Regression ({reg.get('status')}, {reg.get('regressions', 0)} "
             f"regression(s) over {reg.get('tolerancePct', 0)}%)"
         ))
         if entries:
@@ -2762,7 +2762,7 @@ def _render_incentive_sim(d: dict) -> str:
               str(s.get("actors", "")),
               str(s.get("honestPayoff", "")), str(s.get("adversarialPayoff", "")),
               str(s.get("profitDelta", "")),
-              s.get("forkValidation", "") or "—"] for s in strategies],
+              s.get("forkValidation", "") or "none"] for s in strategies],
         ))
         modelled = [s for s in strategies if s.get("fidelityModel")]
         if modelled:
@@ -2770,7 +2770,7 @@ def _render_incentive_sim(d: dict) -> str:
             for s in modelled:
                 fm = s.get("fidelityModel", {})
                 parts.append(_h3(
-                    f"{s.get('bugClass', '')} — {s.get('title', '')}"))
+                    f"{s.get('bugClass', '')}: {s.get('title', '')}"))
                 parts.append(_table(
                     ["Field", "Value"],
                     [[k, str(v)] for k, v in fm.items()],
@@ -2796,7 +2796,7 @@ def _render_fork_testing(d: dict) -> str:
     bound = d.get("boundAddresses", [])
     parts.append(
         f"**Status:** {d.get('status', 'planned')} | "
-        f"**Chains:** {', '.join(d.get('chains', [])) or '—'} | "
+        f"**Chains:** {', '.join(d.get('chains', [])) or 'none'} | "
         f"**Scenarios:** {len(scenarios)} | **Bound addresses:** {len(bound)} | "
         f"**RPC required:** {d.get('rpcRequired', True)}"
     )
@@ -2839,7 +2839,7 @@ def _render_exploit_prep(d: dict) -> str:
         parts.append(_h2(f"Candidates ({len(cands)})"))
         for c in cands:
             flag = c.get("privilegeFlag", "unknown")
-            parts.append(f"\n### {c.get('id', '')} — {c.get('title', '')} [{flag}]")
+            parts.append(f"\n### {c.get('id', '')}: {c.get('title', '')} [{flag}]")
             parts.append(f"- **Source:** Phase {c.get('sourcePhase', '')} / {c.get('sourceId', '')}")
             parts.append(f"- **Classification:** {c.get('suggestedClassification', '')}")
             parts.append(f"- **Required Actor:** {c.get('requiredActor', '')} ({c.get('actorTrustLevel', '')})")
@@ -2907,7 +2907,7 @@ def _render_validated_findings(d: dict) -> str:
                 parts.append(f"- **Preconditions:** {', '.join(preconds)}")
             seq = f.get("callSequence", [])
             if seq:
-                parts.append(f"- **Call Sequence:** {' → '.join(seq)}")
+                parts.append(f"- **Call Sequence:** {', then '.join(seq)}")
             inv = f.get("invariantViolated", "")
             if inv:
                 parts.append(f"- **Invariant Violated:** {inv}")
@@ -3165,7 +3165,7 @@ def _render_disclosure(d: dict) -> str:
     gate = "OPEN ✓" if d.get("readyForPublic") else "CLOSED ✗"
     parts.append(
         f"**Policy:** {d.get('policy', '')} | "
-        f"**Report date:** {d.get('reportDate') or '—'} | "
+        f"**Report date:** {d.get('reportDate') or 'none'} | "
         f"**Max embargo:** {d.get('maxEmbargoDays', 0)}d | "
         f"**Public release:** {gate}"
     )
@@ -3174,19 +3174,20 @@ def _render_disclosure(d: dict) -> str:
     mode = d.get("disclosureMode")
     plat = d.get("platform")
     if mode or plat:
-        label = f"**Disclosure mode:** {mode or '—'}"
+        label = f"**Disclosure mode:** {mode or 'none'}"
         if plat:
             label += f" | **Platform:** {plat}"
         parts.append(label)
     if d.get("parties"):
         parts.append(f"**Parties:** {', '.join(d['parties'])}")
     if d.get("escalation"):
-        parts.append(f"**Escalation:** {' → '.join(d['escalation'])}")
+        parts.append(f"**Escalation:** {' to '.join(d['escalation'])}")
     sh = d.get("safeHarbor") or {}
     if sh.get("exists") or sh.get("reference"):
         scope = "scope matches" if sh.get("scopeMatchesEngagement") else "scope unconfirmed"
         parts.append(
-            f"**Safe harbor:** {sh.get('reference') or '—'} ({scope})"
+            f"**Safe harbor:** {sh.get('reference') or 'reference not recorded'} "
+            f"({scope})"
         )
 
     timeline = d.get("timeline", [])
@@ -3329,7 +3330,7 @@ def _coverage_limitation_lines(d: dict) -> list[str]:
         if isinstance(completeness, (int, float)):
             pct = f" (completeness {round(float(completeness) * 100)}%)"
         lines.append(
-            f"This run was degraded{pct} — {detail}. Empty results in the "
+            f"This run was degraded{pct}: {detail}. Empty results in the "
             f"affected areas are unverified, not a clean pass."
         )
 
@@ -3482,7 +3483,7 @@ def _render_report(d: dict) -> str:
         parts.append(_h2(f"Chained Exploits ({len(chains)})"))
         for chain in chains:
             parts.append(
-                f"\n### {chain.get('id', '')} — {chain.get('title', '')} "
+                f"\n### {chain.get('id', '')}: {chain.get('title', '')} "
                 f"[{chain.get('combinedSeverity', '')}]"
             )
             if chain.get("combinedImpact"):
@@ -3530,7 +3531,7 @@ def _render_report(d: dict) -> str:
     # block. (#2203)
     tools = (d.get("meta", {}) or {}).get("toolsUsed", []) or []
     if tools:
-        parts.append(_h2("Appendix — Tools Run"))
+        parts.append(_h2("Appendix: Tools Run"))
         parts.append(_list_items([str(t) for t in tools if t]))
 
     return "\n".join(parts)
@@ -3602,7 +3603,7 @@ def _render_remediation(d: dict) -> str:
                 if scoped:
                     detail.append(f"diff-scoped findings: {', '.join(scoped)}")
                 if detail:
-                    parts.append(f"- **{r.get('findingId', '')}** — " + "; ".join(detail))
+                    parts.append(f"- **{r.get('findingId', '')}**: " + "; ".join(detail))
         reg_notes = [str(x) for x in _as_list(review.get("regressionRiskNotes"))]
         if reg_notes:
             parts.append("\n**Regression-risk notes:**")
@@ -3720,7 +3721,7 @@ def _render_findings(d: dict) -> str:
               f.get("lane", ""), f.get("status", "")] for f in findings],
         ))
         for f in findings:
-            parts.append(f"\n### {f.get('id', '')} — {f.get('title', '')}\n")
+            parts.append(f"\n### {f.get('id', '')}: {f.get('title', '')}\n")
             parts.append(f"**Severity:** {f.get('severity', '')} | "
                          f"**Lane:** {f.get('lane', '')} | "
                          f"**Status:** {f.get('status', '')}")
@@ -3806,7 +3807,7 @@ def _render_async_composition(d: dict) -> str:
         ))
         parts.append(_h2("Reviewer prompts"))
         for i in items:
-            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+            parts.append(f"- **{i.get('id', '')}**: {i.get('reviewerPrompt', '')}")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -3840,7 +3841,7 @@ def _render_lifecycle_review(d: dict) -> str:
         ))
         parts.append(_h2("Reviewer prompts"))
         for i in items:
-            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+            parts.append(f"- **{i.get('id', '')}**: {i.get('reviewerPrompt', '')}")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -3900,17 +3901,17 @@ def _render_lane_briefing(d: dict) -> str:
     for entry in _as_list(d.get("laneBriefings")):
         parts.append(_h2(f"Lane: {entry.get('lane', '')}"))
         for lead in _as_list(entry.get("leads")):
-            parts.append(f"**{lead.get('leadId', '')}** — {lead.get('question', '')}")
+            parts.append(f"**{lead.get('leadId', '')}**: {lead.get('question', '')}")
             parts.append(f"*Why:* {lead.get('why', '')}")
             for ev in _as_list(lead.get("evidence"))[:6]:
                 parts.append(
                     f"- `{ev.get('file', '')}:{ev.get('line', 0)}` "
-                    f"**{ev.get('subject', '')}** — {ev.get('detail', '')}"
+                    f"**{ev.get('subject', '')}**: {ev.get('detail', '')}"
                 )
 
     appendix = _as_list(d.get("priorArtAppendix"))
     if appendix:
-        parts.append(_h2("Prior art — low confidence (appendix)"))
+        parts.append(_h2("Prior art: low confidence (appendix)"))
         parts.append(
             "Kept out of the lanes so it cannot crowd the briefing; not "
             "discarded. Every bridge resembles Nomad if you squint."
@@ -3980,7 +3981,7 @@ def _render_lane_convergence(d: dict) -> str:
         )
         for c in refute:
             parts.append(
-                f"- **{c.get('clusterId', '')}** {c.get('file', '')} — "
+                f"- **{c.get('clusterId', '')}** {c.get('file', '')}: "
                 f"{(c.get('title') or '')[:80]} "
                 f"(lane: {', '.join(_as_list(c.get('foundByLanes')))})"
             )
@@ -4024,7 +4025,7 @@ def _render_differential_harness(d: dict) -> str:
         parts.append(_h2("Written but not auto-driven"))
         parts.append(
             "A mock here was generated for hand-authored tests. Nothing asserts "
-            "on it, so this dimension is **not checked** — not clean."
+            "on it, so this dimension is **not checked**, not clean."
         )
         parts.append(_table(
             ["Dimension", "Mock", "Why not driven"],
@@ -4070,7 +4071,7 @@ def _render_metamorphic(d: dict) -> str:
     if relations:
         parts.append(_h2("Derived relations"))
         for r in relations:
-            parts.append(f"**{r.get('id', '')}** — `{r.get('signature', '')}`")
+            parts.append(f"**{r.get('id', '')}**: `{r.get('signature', '')}`")
             parts.append(f"- {r.get('description', '')}")
             parts.append(f"- *Precondition:* {r.get('precondition', '')}")
             parts.append(f"- *SpecIR:* `{r.get('term', '')}`")
@@ -4112,7 +4113,7 @@ def _render_bugbench(d: dict) -> str:
     s = d.get("summary") or {}
     parts: list[str] = [_h1("Real-Bug Benchmark")]
     lower, upper = s.get("lClassRecallLowerPct", 0), s.get("lClassRecallUpperPct", 0)
-    recall = f"{lower}%" if lower == upper else f"{lower}% – {upper}%"
+    recall = f"{lower}%" if lower == upper else f"{lower}% to {upper}%"
     parts.append(
         f"**L-class recall:** {recall} "
         f"({s.get('lClassHit', 0)} confirmed"
@@ -4134,7 +4135,7 @@ def _render_bugbench(d: dict) -> str:
     if attribution:
         parts.append(_h2("Per-tool attribution"))
         parts.append(
-            "Which tool surfaced each matched bug — the number that decides "
+            "Which tool surfaced each matched bug: the number that decides "
             "whether a tool earns its runtime."
         )
         parts.append(_table(
@@ -4149,7 +4150,7 @@ def _render_bugbench(d: dict) -> str:
     if queue:
         parts.append(_h2(f"Awaiting human adjudication ({len(queue)})"))
         parts.append(
-            "Mechanism-class overlap only. **Not scored** — a weak match counted "
+            "Mechanism-class overlap only. **Not scored**: a weak match counted "
             "silently is how a benchmark starts reporting confident nonsense."
         )
         parts.append(_table(
@@ -4200,7 +4201,7 @@ def _render_business_logic_review(d: dict) -> str:
         # business-logic-review.md. (#2467)
         parts.append(_h2("Reviewer prompts"))
         for i in items:
-            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
+            parts.append(f"- **{i.get('id', '')}**: {i.get('reviewerPrompt', '')}")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -4367,7 +4368,7 @@ def _render_economic_modeling(d: dict) -> str:
     if oracle_deps:
         parts.append(f"**Oracle Dependencies:** {', '.join(oracle_deps)}")
     for step in steps:
-        parts.append(f"- **Step {step.get('step', '')}:** {step.get('trigger', '')} → bad debt: {step.get('badDebtUsd', '')}")
+        parts.append(f"- **Step {step.get('step', '')}:** {step.get('trigger', '')} leads to bad debt: {step.get('badDebtUsd', '')}")
     mitigations = casc.get("mitigations", [])
     if mitigations:
         parts.append("\n**Mitigations:**")
@@ -4433,7 +4434,7 @@ def _render_economic_modeling(d: dict) -> str:
     harnesses = erc.get("harnesses", [])
     parts.append(_h2(f"6D.6 crytic/properties ({', '.join(standards) or 'none detected'})"))
     for h in harnesses:
-        parts.append(f"- **{h.get('ercStandard', '')}:** {h.get('propertyCount', 0)} properties, harness → {_code(h.get('harnessPath', '')) or 'scaffolded'}")
+        parts.append(f"- **{h.get('ercStandard', '')}:** {h.get('propertyCount', 0)} properties, harness: {_code(h.get('harnessPath', '')) or 'scaffolded'}")
     failed = erc.get("failedProperties", [])
     if failed:
         parts.append(f"**FAILED PROPERTIES:** {len(failed)}")
@@ -4473,7 +4474,7 @@ def _render_economic_modeling(d: dict) -> str:
                 f"**Sweep Parameters:** {', '.join(p.get('name', '') for p in sp)}")
         ran = [b for b, k in (("cadCAD", "cadcadRan"),
                               ("TokenSPICE", "tokenspiceRan")) if tss.get(k)]
-        parts.append(f"**Backends run:** {', '.join(ran) or '— (scaffold-only)'}")
+        parts.append(f"**Backends run:** {', '.join(ran) or 'none (scaffold-only)'}")
         if ran:
             runway = tss.get("minRunwayPeriods", -1)
             parts.append(
@@ -4498,7 +4499,7 @@ def _render_exploit_chains(d: dict) -> str:
 
     for chain in chains:
         parts.append(_h2(
-            f"{chain.get('id', '')} — {chain.get('title', '')} "
+            f"{chain.get('id', '')}: {chain.get('title', '')} "
             f"[{chain.get('combinedSeverity', '')}]"
         ))
         if chain.get("combinedImpact"):
@@ -4534,7 +4535,7 @@ def _render_optimal_exploit_chains(d: dict) -> str:
 
     for chain in d.get("chains", []) or []:
         parts.append(_h2(
-            f"{chain.get('id', '')} — {chain.get('title', '')} "
+            f"{chain.get('id', '')}: {chain.get('title', '')} "
             f"[{chain.get('combinedSeverity', '')}]"))
         if chain.get("rationale"):
             parts.append(f"_{chain['rationale']}_")
@@ -4551,7 +4552,7 @@ def _render_optimal_exploit_chains(d: dict) -> str:
 def _render_profitability_ledger(d: dict) -> str:
     entries = d.get("entries", []) or []
     unit = d.get("unit", "USD")
-    parts: list[str] = [_h1("Profitability Ledger — attack cost vs attack profit")]
+    parts: list[str] = [_h1("Profitability Ledger: attack cost vs attack profit")]
     parts.append(
         f"**Rows:** {len(entries)}  |  **Flagged:** {d.get('flaggedCount', 0)}  "
         f"|  **Safety factor:** {d.get('safetyFactor', 1.0)}  |  **Unit:** {unit}"
@@ -4656,7 +4657,7 @@ def _render_economic_attack_paths(d: dict) -> str:
 
 def _render_author_field_tasks(d: dict) -> str:
     tasks = d.get("tasks", []) or []
-    parts: list[str] = [_h1("Author-Field Drafting Tasks (6C — MCP prepare)")]
+    parts: list[str] = [_h1("Author-Field Drafting Tasks (6C, MCP prepare)")]
     parts.append(f"**Tasks:** {d.get('taskCount', 0)} finding(s) with empty author fields")
     rows = [[t.get("findingId", ""), t.get("title", ""), t.get("classification", ""),
              ", ".join(t.get("targetFields", []))] for t in tasks]
@@ -4668,7 +4669,7 @@ def _render_author_field_tasks(d: dict) -> str:
 def _render_author_field_proposals(d: dict) -> str:
     applied = d.get("applied", []) or []
     skipped = d.get("skipped", []) or []
-    parts: list[str] = [_h1("Author-Field Proposals Applied (6C — MCP apply)")]
+    parts: list[str] = [_h1("Author-Field Proposals Applied (6C, MCP apply)")]
     parts.append(f"**Applied:** {d.get('appliedCount', 0)}  |  **Skipped:** {len(skipped)}")
     rows = [[a.get("findingId", ""), ", ".join(a.get("filledFields", []))] for a in applied]
     parts.append(_table(["Finding", "Fields filled"], rows))
@@ -4684,7 +4685,7 @@ def _render_author_field_proposals(d: dict) -> str:
 
 def _render_finding_proposal_tasks(d: dict) -> str:
     tasks = d.get("tasks", []) or []
-    parts: list[str] = [_h1("Finding-Proposal Tasks (4C — MCP prepare)")]
+    parts: list[str] = [_h1("Finding-Proposal Tasks (4C, MCP prepare)")]
     parts.append(f"**Tasks:** {d.get('taskCount', 0)} review lead(s) for the agent")
     rows = [[t.get("kind", ""), t.get("target", ""), t.get("objective", ""),
              str(t.get("priority", 0))] for t in tasks]
@@ -4697,7 +4698,7 @@ def _render_finding_proposals_applied(d: dict) -> str:
     added = d.get("findingsAdded", []) or []
     sites = d.get("sitesAdded", []) or []
     skipped = d.get("skipped", []) or []
-    parts: list[str] = [_h1("Finding Proposals Applied (4C — MCP apply)")]
+    parts: list[str] = [_h1("Finding Proposals Applied (4C, MCP apply)")]
     parts.append(
         f"**Added:** {d.get('addedCount', 0)} "
         f"({len(added)} finding(s), {len(sites)} site(s))  |  "
@@ -4748,33 +4749,33 @@ def _render_applied(d: dict, title: str) -> str:
 
 def _render_severity_decision_tasks(d: dict) -> str:
     return _render_proposal_tasks(
-        d, "Severity-Decision Tasks (7C — MCP prepare)",
+        d, "Severity-Decision Tasks (7C, MCP prepare)",
         ["Finding", "Title", "Fields"], ["findingId", "title", "targetFields"])
 
 
 def _render_severity_decisions_applied(d: dict) -> str:
-    return _render_applied(d, "Severity Decisions Applied (7C — MCP apply)")
+    return _render_applied(d, "Severity Decisions Applied (7C, MCP apply)")
 
 
 def _render_report_writeup_tasks(d: dict) -> str:
     return _render_proposal_tasks(
-        d, "Report-Writeup Tasks (8C — MCP prepare)",
+        d, "Report-Writeup Tasks (8C, MCP prepare)",
         ["Item", "Kind", "Fields"], ["id", "kind", "targetFields"])
 
 
 def _render_report_writeups_applied(d: dict) -> str:
-    return _render_applied(d, "Report Writeups Applied (8C — MCP apply)")
+    return _render_applied(d, "Report Writeups Applied (8C, MCP apply)")
 
 
 def _render_rootcause_verdict_tasks(d: dict) -> str:
     return _render_proposal_tasks(
-        d, "Fix-Review Tasks (9 — MCP prepare)",
+        d, "Fix-Review Tasks (9, MCP prepare)",
         ["Finding", "Commit", "Fields"], ["findingId", "commitHash", "targetFields"])
 
 
 def _render_rootcause_verdicts(d: dict) -> str:
     verdicts = d.get("verdicts", []) or []
-    parts: list[str] = [_h1("Root-Cause Fix Verdicts (9 — MCP apply)")]
+    parts: list[str] = [_h1("Root-Cause Fix Verdicts (9, MCP apply)")]
     parts.append(f"**Verdicts recorded:** {len(verdicts)}  |  "
                  f"**New this run:** {d.get('appliedCount', 0)}")
     rows = [[v.get("findingId", ""), v.get("rootCauseVerdict", ""),
@@ -4874,8 +4875,8 @@ def _render_reaudit_delta(d: dict) -> str:
         parts.append(_h2(f"Changed ({len(changed_f)})"))
         rows = [[
             c.get("id", ""),
-            f"{c.get('from', {}).get('status', '')} → {c.get('to', {}).get('status', '')}",
-            f"{c.get('from', {}).get('severity', '')} → {c.get('to', {}).get('severity', '')}",
+            f"{c.get('from', {}).get('status', '')} to {c.get('to', {}).get('status', '')}",
+            f"{c.get('from', {}).get('severity', '')} to {c.get('to', {}).get('severity', '')}",
         ] for c in changed_f]
         parts.append(_table(["Finding", "Status", "Severity"], rows))
 
@@ -4931,7 +4932,7 @@ def _render_skeleton(d: dict) -> str:
     token-cheap thing an agent reads *instead of* the raw contracts."""
     t = d.get("totals", {}) if isinstance(d.get("totals"), dict) else {}
     header = (
-        f"# Source skeleton — {t.get('files', 0)} file(s), "
+        f"# Source skeleton: {t.get('files', 0)} file(s), "
         f"{t.get('skeletonLines', 0)}/{t.get('originalLines', 0)} lines "
         f"({t.get('reductionPct', 0)}% smaller)\n\n"
         "Signatures + NatSpec + declarations only; function/modifier bodies are\n"
@@ -5037,7 +5038,7 @@ def _render_correlation(d: dict) -> str:
 
 def _render_taint_scan(d: dict) -> str:
     """Render taint.json (#1988/#2018)."""
-    out = [_h1("Inter-procedural Taint (source→sink)")]
+    out = [_h1("Inter-procedural Taint (source to sink)")]
     out.append(_kv("Status", d.get("status", "")))
     out.append(_kv("Tool", d.get("tool", "")))
     if d.get("skippedReason"):
@@ -5048,7 +5049,7 @@ def _render_taint_scan(d: dict) -> str:
     out.append(_h2("Flagged flows"))
     out.append(_table(
         ["Variable", "Sink", "Path (facts)"],
-        [[f.get("variable", ""), f.get("sink", ""), " → ".join(f.get("path") or [])]
+        [[f.get("variable", ""), f.get("sink", ""), " to ".join(f.get("path") or [])]
          for f in flows],
     ))
     if d.get("notes"):

@@ -5,7 +5,7 @@ recorded into harnesses that compile and run, drive the fuzzers/provers against 
 counterexamples into confirmed findings. This is where "the protocol should always hold X" stops
 being prose and becomes a runnable assertion a fuzzer can try to break.
 
-**Position:** [p4](p4-manual-review.md) → **p5 Dynamic analysis** → [p6](p6-exploit-development.md)
+**Position:** after [p4](p4-manual-review.md), before [p6](p6-exploit-development.md)
 
 ## What it does
 
@@ -57,23 +57,26 @@ in parallel, and each degrades gracefully when its binary is absent. See [extern
 the binaries behind each step.
 
 1. **Suite prep & baseline**, `test_prep` detects the framework (forge / hardhat / ape), runs the
-   existing suite, discovers candidate invariants, and scaffolds differential tests → `test-prep.json`.
+   existing suite, discovers candidate invariants, and scaffolds differential
+   tests, writing `test-prep.json`.
 2. **Invariant harness generation**, `gen_invariants` emits a runnable Foundry invariant suite
    (`Handler.sol` + `Invariants.t.sol`) under `<repo>/test/audit-core/`, seeded from the protocol's
    real actors, functions, and discovered invariants. `--run` executes it immediately; otherwise the
    Phase-5 collector (`test_results`) runs it as the baseline campaign (see step 4).
 3. **Handlers & adversarial mocks**, `test_workspace` builds bounded actor handlers (`deal` /
    `prank` / `bound` over in-scope entry points) and hostile counterparty mocks (fee-on-transfer,
-   rebasing, callback, weird-decimal tokens), plus the fuzz-campaign scaffolds → `test-workspace.json`.
+   rebasing, callback, weird-decimal tokens), plus the fuzz-campaign scaffolds, writing
+   `test-workspace.json`.
 4. **Fuzzing campaigns**, the baseline is Foundry's built-in invariant fuzzer: `test_results`
    runs `forge test` over the generated suite automatically when the target is a Foundry project and
    `forge` is on PATH (needs none of Echidna/Medusa/Halmos), folding any violation into
    `test-results.json`. Echidna / Medusa layer on deeper campaigns over the same handlers when
    present. Tune run length/depth, then minimise and triage each counterexample.
-5. **Formal / symbolic**, `halmos_check` (bounded symbolic proof over Foundry tests), `smtcheck`
-   (solc's built-in CHC/BMC model checker), `certora_prep` (CVL spec + prover), `scribble_arm`
-   (spec-annotation → runtime assertions), and `formal_verify` (runs the available EVM formal tools
-   and merges one verdict). A proof *closes* a property; a counterexample *breaks* it.
+5. **Formal / symbolic**, `halmos_check` (bounded symbolic proof over Foundry tests),
+   `smtcheck` (solc's built-in CHC/BMC model checker), `certora_prep` (CVL spec + prover),
+   `scribble_arm` (spec-annotation to runtime assertions), and `formal_verify` (runs the
+   available EVM formal tools and merges one verdict). A proof *closes* a property; a
+   counterexample *breaks* it.
 6. **Mutation testing**, `mutation_test` seeds faults (via `vertigo` / `vertigo-rs`, `gambit`, or
    `universalmutator`) and re-runs the suite; a surviving mutant is a fault the tests did not
    catch, a direct measure of suite adequacy (`mutationScore`).
@@ -95,19 +98,19 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 
 | Tool | CLI alias | What it does |
 |---|---|---|
-| `test_prep` | `tp` | Existing-suite analysis, invariant discovery, differential scaffolds → `test-prep.json` |
-| `gen_invariants` | — | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
-| `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks → `test-workspace.json` |
-| `halmos_check` | — | Generate + run Halmos symbolic property tests |
-| `smtcheck` | — | Run solc's built-in SMTChecker (CHC / BMC) (`--engine`, `--timeout`) |
-| `certora_prep` | — | Scaffold a Certora CVL spec + conf and run the prover |
-| `scribble_arm` | — | Derive Scribble annotations + run `scribble --arm` |
-| `formal_verify` | — | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
-| `mutation_test` | `mt` | Mutation testing (test-suite adequacy) → `mutation-results.json` (`--max-per-file`) |
-| `gas_dos_test` | `gdt` | Dynamic gas & DoS testing → `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
-| `fork_test` | `ft` | Mainnet-fork harness + scenarios → `fork-testing.json` (`--rpc-url`, `--fork-block`) |
-| `incentive_sim` | — | Incentive / agent-strategy simulation → `incentive-simulation.json` (`--params`) |
-| `test_results` | `tr` | Aggregate all lanes → `test-results.json` (`--scan-dir`, repeatable) |
+| `test_prep` | `tp` | Existing-suite analysis, invariant discovery, differential scaffolds, writes `test-prep.json` |
+| `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
+| `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
+| `halmos_check` | none | Generate + run Halmos symbolic property tests |
+| `smtcheck` | none | Run solc's built-in SMTChecker (CHC / BMC) (`--engine`, `--timeout`) |
+| `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |
+| `scribble_arm` | none | Derive Scribble annotations + run `scribble --arm` |
+| `formal_verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
+| `mutation_test` | `mt` | Mutation testing (test-suite adequacy), writes `mutation-results.json` (`--max-per-file`) |
+| `gas_dos_test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
+| `fork_test` | `ft` | Mainnet-fork harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
+| `incentive_sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
+| `test_results` | `tr` | Aggregate all lanes, writes `test-results.json` (`--scan-dir`, repeatable) |
 
 ## Outputs
 
@@ -121,7 +124,7 @@ All artifacts land under `audit-output/p5_dynamic_analysis/` as `.json` (+ rende
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
 | `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
-| `formal-verification.json` | — | Merged verdict from the available formal/symbolic tools (`formal_verify`) |
+| `formal-verification.json` | none | Merged verdict from the available formal/symbolic tools (`formal_verify`) |
 
 Suite prep & workspace (the intermediate artifacts the drivers consume):
 
@@ -141,7 +144,7 @@ harness engineer first, then fans the drivers out in parallel.
 | Agent | Role |
 |---|---|
 | ★ `dynamic-analyst` | **Lead**: sequences the harness engineer, fans out the drivers, and triages counterexamples into findings |
-| `invariant-harness-engineer` | Derived invariants → a compiling, runnable Foundry invariant + handler suite with realistic handlers and adversarial mocks |
+| `invariant-harness-engineer` | Derived invariants become a compiling, runnable Foundry invariant + handler suite with realistic handlers and adversarial mocks |
 | `fuzzing-engineer` | Echidna / Medusa / Foundry invariant campaigns; tune, then triage counterexamples |
 | `formal-verifier` | Halmos / SMTChecker / Certora / Scribble on critical properties; interpret proofs and counterexamples |
 | `mutation-coverage-analyst` | Surviving mutants, coverage gaps, gas-DoS, fork tests, so "green" ≠ "unaudited-but-passing" |
@@ -219,10 +222,10 @@ when you need violation-level detail. Carry confirmed issues into exploit develo
 
 ## See also
 
-- [Phase 4 · Manual review](p4-manual-review.md), the prior phase; supplies findings, suspicious sites, and untested invariants
-- [Phase 6 · Exploit development](p6-exploit-development.md), the next phase; consumes `test-results.json`
+- [Phase 4, Manual review](p4-manual-review.md), the prior phase; supplies findings, suspicious sites, and untested invariants
+- [Phase 6, Exploit development](p6-exploit-development.md), the next phase; consumes `test-results.json`
 - [The playbook](../phases.md), the p5 section and the full 11-phase overview
-- [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md), the complete p5 tool surface
+- [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md), the complete p5 tool surface
 - [Artifacts](../artifacts.md), schemas for every file this phase reads and writes
 - [Subagents](../subagents.md), the `dynamic-analyst` team briefs and tool scopes
 - [External tools](../external-tools.md), Foundry, Echidna, Medusa, Halmos, Certora, Scribble, SMTChecker, and the mutation engines

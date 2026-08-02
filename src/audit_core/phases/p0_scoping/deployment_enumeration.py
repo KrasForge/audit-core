@@ -717,8 +717,8 @@ def probe_onchain(
     """
     result = ProbeResult()
     if not which("cast"):
-        _log("cast not available — skipping on-chain probe")
-        result.notes.append("cast not installed — on-chain probe skipped")
+        _log("cast not available, skipping on-chain probe")
+        result.notes.append("cast not installed, on-chain probe skipped")
         return result
 
     factories = factories or []
@@ -732,7 +732,7 @@ def probe_onchain(
     _, result.rpcReachable = _cast_probe(
         ["chain-id", "--rpc-url", rpc], repo, stats=result.stats)
     if not result.rpcReachable:
-        msg = "rpc unreachable — on-chain classification skipped"
+        msg = "rpc unreachable, on-chain classification skipped"
         if result.stats.first_error:
             msg += f" ({result.stats.first_error})"
         _log(msg)
@@ -877,7 +877,7 @@ def _classification_leads(instances: list[ContractInstance]) -> list[str]:
     return [
         f"{inst.address}"
         + (f" ({inst.label})" if inst.label else "")
-        + " — classify (proxy/factory/singleton) via RPC"
+        + ": classify (proxy/factory/singleton) via RPC"
         for inst in instances if inst.kind == "unknown"
     ]
 
@@ -941,7 +941,7 @@ def run_deployment_set(
         # than letting it inflate discoveredChains silently. (#2593)
         msg = ("declared chain(s) not in the registry: "
                + ", ".join(sorted(set(unresolved_labels)))
-               + " — add a chainId to scope.chains[] so cross-chain discovery "
+               + ". Add a chainId to scope.chains[] so cross-chain discovery "
                  "can exclude them")
         _log(msg)
         notes.append(msg)
@@ -1005,7 +1005,7 @@ def run_deployment_set(
             # undeclared chains". (#2776)
             notes.append(
                 "same-address cross-chain probing had no candidate RPC for an "
-                "undeclared chain — public-endpoint fallback is off (opt in "
+                "undeclared chain: public-endpoint fallback is off (opt in "
                 "with allow_public_rpc)")
         else:
             _log(f"cross-chain candidates: {', '.join(candidates)}")
@@ -1028,7 +1028,7 @@ def run_deployment_set(
             detail = (f"{probe.stats.failed} failed cast call(s)"
                       if probe.stats.failed else "cast unavailable")
             notes.append(
-                f"on-chain probe unusable ({detail}) — treated as offline")
+                f"on-chain probe unusable ({detail}), treated as offline")
             dset.unresolved.extend(_classification_leads(instances))
         # A factory found in source but never joined to a deployed address
         # cannot be enumerated (childCount stays -1) — record the gap instead of
@@ -1037,7 +1037,7 @@ def run_deployment_set(
         for fac in factories:
             if not _valid_addr((fac.address or "").lower()):
                 dset.unresolved.append(
-                    f"{fac.source} — factory address unknown, child "
+                    f"{fac.source}: factory address unknown, child "
                     "enumeration (0.6 step 4) not run")
     else:
         # Offline: flag every discovered address as needing classification,
@@ -1106,7 +1106,7 @@ def run_deployment_set(
         dset.unresolved.append(
             "CREATE2 provenance assumed (no broadcast deploy record) for: "
             + ", ".join(sorted(assumed))
-            + " — confirm the deploy is deterministic before relying on the "
+            + ". Confirm the deploy is deterministic before relying on the "
               "same-address grouping")
 
     dset.notes = "; ".join(notes)

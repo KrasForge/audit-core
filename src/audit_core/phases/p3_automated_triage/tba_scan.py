@@ -110,7 +110,7 @@ def find_tba_issues(sources: list[tuple[str, str]]) -> list[TbaIssue]:
                     f"{name} makes an arbitrary call / moves value from a "
                     "token-bound account without checking the caller is the "
                     "current NFT owner or a valid signer; anyone can drain the "
-                    "account — gate on ownerOf(tokenId) / _isValidSigner"))
+                    "account. Gate on ownerOf(tokenId) / _isValidSigner"))
 
             # 2. owner() returns a cached value instead of the live NFT holder.
             if name in _OWNER_FN and "return" in body \
@@ -120,7 +120,7 @@ def find_tba_issues(sources: list[tuple[str, str]]) -> list[TbaIssue]:
                     "tba-cached-owner", path, line, f"function {name}",
                     f"{name} derives the account owner from stored state, not the "
                     "live IERC721(tokenContract).ownerOf(tokenId); control then "
-                    "does not follow the NFT on transfer — a former holder keeps "
+                    "does not follow the NFT on transfer, so a former holder keeps "
                     "control. Read the owner from the token contract on every call"))
 
             # 3. signer validation returns the magic value with no owner check.
@@ -134,7 +134,7 @@ def find_tba_issues(sources: list[tuple[str, str]]) -> list[TbaIssue]:
                     line + body.count("\n", 0, mm.start()), name,
                     f"{name} returns its magic value without verifying the signer "
                     "is the current token owner; a former owner keeps signing for "
-                    "the account — bind validation to the live ownerOf(tokenId)"))
+                    "the account. Bind validation to the live ownerOf(tokenId)"))
     return issues
 
 

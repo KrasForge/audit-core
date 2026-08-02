@@ -80,7 +80,7 @@ def forta_value_movement_agent(monitor: dict) -> str:
     return (
         "const { Finding, FindingSeverity, FindingType, ethers } = "
         'require("forta-agent");\n\n'
-        "// Forta detector — value movement\n"
+        "// Forta detector: value movement\n"
         f"// trigger: {monitor.get('trigger', '')}\n"
         f"// threshold: {threshold}\n"
         "const THRESHOLD = ethers.BigNumber.from(process.env.VALUE_THRESHOLD || "
@@ -110,7 +110,7 @@ def forta_oracle_deviation_agent(monitor: dict) -> str:
     return (
         "const { Finding, FindingSeverity, FindingType } = "
         'require("forta-agent");\n\n'
-        "// Forta detector — oracle deviation / staleness\n"
+        "// Forta detector: oracle deviation / staleness\n"
         f"// trigger: {monitor.get('trigger', '')}\n"
         f"// threshold: {monitor.get('threshold', 'deviation > X% or staleness > heartbeat')}\n"
         "const MAX_DEVIATION_BPS = parseInt(process.env.MAX_DEVIATION_BPS || "
@@ -151,7 +151,7 @@ def defender_sentinel_config(
 
 def defender_autotask(monitor: dict) -> str:
     return (
-        "// OZ Defender autotask — privileged action alert\n"
+        "// OZ Defender autotask: privileged action alert\n"
         f"// trigger: {monitor.get('trigger', '')}\n"
         "exports.handler = async function (event) {\n"
         "  const matches = (event.request && event.request.body &&\n"
@@ -186,7 +186,7 @@ def defender_upgrade_config(
             ]},
         },
         "notes": monitor.get("trigger", "")
-        or "proxy implementation changed — trigger re-audit",
+        or "proxy implementation changed, trigger re-audit",
         "autotaskCondition": None,
         "autotaskTrigger": "upgrade-reaudit-autotask",
         "alertThreshold": {"amount": 1, "windowSeconds": 0},
@@ -286,7 +286,7 @@ def reaudit_workflow_yaml(
 ) -> str:
     paths = "\n".join(f'      - "{c}"' for c in watched) or '      - "src/**"'
     actions = ", ".join(
-        f"{t.get('trigger', '')}→{t.get('action', '')}"
+        f"{t.get('trigger', '')} to {t.get('action', '')}"
         for t in diff_triggers
     )
     return (
@@ -337,14 +337,14 @@ def incident_runbook_markdown(kind: str, monitoring: dict) -> str:
     pause_paths = ir.get("pausePaths", []) or []
 
     lines = [
-        f"# On-Chain Response Runbook — {title}",
+        f"# On-Chain Response Runbook: {title}",
         "",
         f"> Intent: {intent}",
         "",
         "## Preconditions",
         "",
         f"- War room: `{war_room}`",
-        f"- Escalation: {' → '.join(escalation)}",
+        f"- Escalation: {', then '.join(escalation)}",
     ]
     if kind == "pause" and pause_paths:
         lines.append("- Known pause paths:")
@@ -357,7 +357,7 @@ def incident_runbook_markdown(kind: str, monitoring: dict) -> str:
         "2. Assemble and simulate the response transaction (fork / Tenderly):",
         "",
         "   ```pseudo-tx",
-        f"   // {title.lower()} — fill in target + calldata",
+        f"   // {title.lower()}: fill in target + calldata",
         "   to:       <TARGET_CONTRACT>",
         f"   function: {_runbook_function(kind)}",
         "   args:     []",

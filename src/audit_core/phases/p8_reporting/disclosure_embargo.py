@@ -200,7 +200,7 @@ def run_disclosure_embargo(
 
     contact = security_contact or "vendor security contact"
     timeline = [
-        _entry(0, "report-delivered", "auditor → vendor",
+        _entry(0, "report-delivered", "auditor to vendor",
                "final report delivered under embargo"),
         _entry(vendor_ack_days, "vendor-ack", contact,
                "vendor acknowledges receipt and triages"),
@@ -217,7 +217,7 @@ def run_disclosure_embargo(
     # Public-release gate.
     td = _parse_date(today)
     if terms_policy == "immediate":
-        ready, rationale = True, "policy is immediate disclosure — no embargo"
+        ready, rationale = True, "policy is immediate disclosure, so there is no embargo"
     elif rd is None or td is None:
         # Distinguish "not supplied" from "supplied but unparseable" so a
         # malformed date isn't silently swallowed into a generic hint (#1786).

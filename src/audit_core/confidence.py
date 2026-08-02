@@ -322,7 +322,7 @@ def compute_confidence(
     if ov is not None:
         value = ov
         overridden = True
-        rationale.append(f"auditor override → {ov:.2f}")
+        rationale.append(f"auditor override to {ov:.2f}")
 
     band = band_for(value)
     return CalibratedConfidence(

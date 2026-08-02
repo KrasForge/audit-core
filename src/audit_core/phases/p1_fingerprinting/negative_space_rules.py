@@ -67,14 +67,14 @@ _SURFACED: dict[str, _Surfaced] = {
         intent_suppressed=True, inflow_provenance=True,
         rationale=lambda n, credits: (
             f"'{n}' has no drain, but a documented policy marks it an "
-            f"intentional sink (burn/donation/protocol-owned) — surfaced as "
+            f"intentional sink (burn/donation/protocol-owned). It is surfaced as "
             f"suppressed, confirm the policy is authoritative."),
     ),
     "lock_never_cleared": _Surfaced(
         template="lock-never-cleared", severity="high", confidence="low",
         rationale=lambda n, credits: (
             f"toggle flag '{n}' is set but never reset/deleted anywhere in "
-            f"scope — a path that sets it and reverts/returns before clearing "
+            f"scope. A path that sets it and reverts/returns before clearing "
             f"leaves it stuck, a permanent lock/freeze. Confirm every set has a "
             f"matching clear."),
     ),
@@ -82,7 +82,7 @@ _SURFACED: dict[str, _Surfaced] = {
         template="write-only-mapping", severity="medium", confidence="low",
         rationale=lambda n, credits: (
             f"mapping '{n}' is written but never read on any key anywhere in "
-            f"scope — a dead write, often a mis-keyed accounting bug. Confirm "
+            f"scope, a dead write and often a mis-keyed accounting bug. Confirm "
             f"the intended reader exists and uses the same key."),
     ),
     # ── the #2071 family extension: derived by the ruleset all along, surfaced
@@ -93,28 +93,28 @@ _SURFACED: dict[str, _Surfaced] = {
         template="uninitialized-read", severity="medium", confidence="low",
         rationale=lambda n, credits: (
             f"mapping '{n}' is read but never written on any key anywhere in "
-            f"scope — every read returns the zero default. Either the writer is "
+            f"scope. Every read returns the zero default. Either the writer is "
             f"missing or reader and writer disagree on the key."),
     ),
     "unguarded_sink": _Surfaced(
         template="unguarded-sink", severity="high", confidence="low",
         rationale=lambda n, credits: (
             f"'{n}' is a sensitive sink (external call / value transfer) with no "
-            f"dominating access or reentrancy guard — confirm the caller is "
+            f"dominating access or reentrancy guard. Confirm the caller is "
             f"authorised on some other path, or the egress is open."),
     ),
     "oracle_no_staleness": _Surfaced(
         template="missing-staleness-check", severity="medium", confidence="low",
         rationale=lambda n, credits: (
             f"'{n}' reads an oracle price without checking its staleness or "
-            f"round — a halted or lagging feed keeps pricing at the last answer. "
+            f"round. A halted or lagging feed keeps pricing at the last answer. "
             f"Confirm updatedAt / answeredInRound are validated."),
     ),
     "unpausable_mutation": _Surfaced(
         template="missing-pause-coverage", severity="low", confidence="low",
         rationale=lambda n, credits: (
             f"'{n}' mutates state from an externally-reachable entry with no "
-            f"pause gate — it cannot be halted during an incident. Confirm the "
+            f"pause gate. It cannot be halted during an incident. Confirm the "
             f"pause surface is meant to exclude it."),
     ),
 }

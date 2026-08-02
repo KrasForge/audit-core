@@ -44,7 +44,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `kani` (Kani) — install: `cargo install --locked kani-verifier && cargo kani setup`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `mutate` (universalmutator) — install: `pipx install universalmutator`
-- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
+- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
 - [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`

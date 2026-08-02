@@ -1243,7 +1243,7 @@ def _detect_weak_dvn_threshold(
             description=(
                 "LayerZero ULN security stack configured below a safe DVN "
                 "threshold (single/zero required DVN); one faulty or "
-                "compromised DVN can unilaterally verify — forge or censor — "
+                "compromised DVN can unilaterally verify, forge or censor "
                 "a cross-chain message"
             ),
             hypothesis=(
@@ -1318,7 +1318,7 @@ def _detect_compose_ordering_review(
             snippet=line_text.strip()[:200],
             description=(
                 f"lzCompose handler {guard_note}. LayerZero-v2 separate-compose "
-                f"delivery makes ordering/reentrancy — not revert-blocking — "
+                f"delivery makes ordering/reentrancy, not revert-blocking, "
                 f"the relevant risk axis (manual-review item, bug class 11.14)"
             ),
             hypothesis=(
@@ -1506,7 +1506,7 @@ def _detect_cross_chain_relay_risk(
             snippet=hit.snippet,
             description=(
                 f"Contract {contract} both sends and receives cross-chain "
-                f"messages and is on a cross-contract call path — "
+                f"messages and is on a cross-contract call path: "
                 f"relay/bridge pattern requires accounting review"
             ),
             hypothesis=(

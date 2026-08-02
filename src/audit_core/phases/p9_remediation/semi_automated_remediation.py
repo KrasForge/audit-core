@@ -695,7 +695,7 @@ def run_semi_automated_remediation(
     # reading exactly as before.
     result.degraded = not fixes
     if result.degraded:
-        _log("no fixes to review — remediation input missing/empty (degraded)")
+        _log("no fixes to review: remediation input missing/empty (degraded)")
     for fix in fixes:
         if not isinstance(fix, dict):
             continue
@@ -709,12 +709,12 @@ def run_semi_automated_remediation(
 
         if not review.storageLayoutSafe:
             result.regressionRiskNotes.append(
-                f"{fid}: new storage var(s) in an upgradeable contract — "
-                f"verify storage layout compatibility"
+                f"{fid}: new storage var(s) in an upgradeable contract. "
+                f"Verify storage layout compatibility"
             )
         for call in review.newExternalCalls:
             result.regressionRiskNotes.append(
-                f"{fid}: new external call introduced by fix — {call}"
+                f"{fid}: new external call introduced by fix: {call}"
             )
         for hit in review.fixInducedHits:
             result.regressionRiskNotes.append(
@@ -722,7 +722,7 @@ def run_semi_automated_remediation(
             )
         for hit in review.diffScopedFindings:
             result.regressionRiskNotes.append(
-                f"{fid}: fix-diff detector hit — {hit}"
+                f"{fid}: fix-diff detector hit: {hit}"
             )
         if review.incompleteFix:
             result.incompleteFixes.append(

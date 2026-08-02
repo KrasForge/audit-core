@@ -5,7 +5,7 @@ severity-calibrated findings (the executive summary, the per-finding write-ups, 
 calibrated severity table and a disclosure plan), then scrub every secret before
 anything leaves the machine. This phase **presents. It does not invent.**
 
-**Position:** [p7](p7-severity-triage.md) → **p8 Reporting** → [p9](p9-remediation.md)
+**Position:** after [p7](p7-severity-triage.md), before [p9](p9-remediation.md)
 
 This is the deep-dive companion to the [`## p8` section of the playbook](../phases.md);
 it expands the tool surface, methodology, artifacts, and subagent team. The report is
@@ -57,7 +57,7 @@ See [artifacts](../artifacts.md) for every field these consume.
 
 The framework makes no LLM call. You draft the prose, and the tools marshal and
 validate it. `/report` opens with `set_phase("p8")` and follows three sub-phases,
-8A → 8B → 8C, plus two supporting tools.
+8A, then 8B, then 8C, plus two supporting tools.
 
 ### 1. Prep (8A): marshal into the report skeleton
 
@@ -66,9 +66,9 @@ static/manual/dynamic into one finding carrying the union of evidence), builds t
 report meta (commit, platform, scope, date, tools-used, methodology, coverage
 limitations), assigns finding IDs (`C-01`/`H-01`/`M-01`/`L-01`/`I-01`, grouped by
 severity, sorted confidence-desc), pre-fills write-up templates, selects the platform
-template, and pre-sorts the submission order → `report-prep.json`.
+template, and pre-sorts the submission order, writes `report-prep.json`.
 
-### 2. Author loop: the propose→apply bridge
+### 2. Author loop: the propose-then-apply bridge
 
 *You* draft the authoring-heavy prose under posture-B, never the framework.
 `prepare_report_writeups` emits one task per finding, plus a `summary` task, carrying the
@@ -79,11 +79,12 @@ auditor. `merge_report` upserts by finding id, so a re-run preserves hand-writte
 
 ### 3. Validation (8B): auditor-triage checks
 
-`report_validation` runs five checks before the report ships → `report-validation.json`:
-**hardening** (vague root cause, unquantified impact, missing PoC/code link, ambiguous
-wording, unstated precondition); **completeness** (the 8 required fields, a `poc` of
-`"see attached"` / `"tbd"` / `"n/a"` counts as *missing*); **packaging** mistakes (impact
-inflation, dangerous "just add X" recommendations); **platform compliance** (CodeHawks and
+`report_validation` runs five checks before the report ships, writes
+`report-validation.json`: **hardening** (vague root cause, unquantified impact, missing
+PoC/code link, ambiguous wording, unstated precondition); **completeness** (the 8
+required fields, a `poc` of `"see attached"` / `"tbd"` / `"n/a"` counts as *missing*);
+**packaging** mistakes (impact inflation, dangerous "just add X" recommendations);
+**platform compliance** (CodeHawks and
 Hats have rubrics now, and a platform 8A knows but 8B has no rubric for is recorded as
 *unchecked* rather than reported compliant (#2204)); and **dispute pre-prep** (per-pattern
 counterarguments for privileged-actor / rounding / DoS / oracle / reentrancy /
@@ -97,7 +98,7 @@ annotates disputes, folds in chained exploits (from p6.7) and token & signature
 compatibility (from p1 value-flow), and renders `report.json` + Markdown. `--html`
 emits a self-contained, themed `report.html`; `--view full|exec|submission|all` tailors
 the audience; `--theme theme.json` brands it. The document embeds a print stylesheet, so
-"Print → Save as PDF" produces the PDF deliverable with no runtime dependency. See
+"Print, then Save as PDF" produces the PDF deliverable with no runtime dependency. See
 [reporting › rendering](../reporting.md#rendering) for the full flag/theme detail.
 
 ### 5. Coverage + disclosure + SARIF
@@ -115,7 +116,7 @@ Both render paths (Markdown, HTML) and the SARIF export route through the
 URLs with embedded keys, webhooks, `key=value` secrets, bearer/JWT/cloud tokens, 64-hex
 private keys, and BIP-39 mnemonics as `[REDACTED]`, while leaving EVM addresses and
 selectors intact. It is the *machine* backstop; the `disclosure-redaction-reviewer` still
-hand-scans PoCs/logs. See [reporting › redaction](../reporting.md#redaction--before-anything-leaves-the-machine).
+hand-scans PoCs/logs. See [reporting › redaction](../reporting.md#redaction-before-anything-leaves-the-machine).
 
 ## Tools
 
@@ -123,15 +124,15 @@ The p8 gate exposes 7 MCP tools. The names below are the MCP handles, and each h
 dash-cased CLI twin with an alias. Full schemas are in the
 [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md).
 
-| Tool (MCP) | CLI · alias | What it does |
+| Tool (MCP) | CLI, alias | What it does |
 |---|---|---|
-| `report_prep` | `report-prep` · `rep` | 8A: dedup, meta, finding IDs, template pre-fill → `report-prep.json` |
-| `report_validation` | `report-validation` · `rv` | 8B: hardening / completeness / packaging / compliance / dispute checks → `report-validation.json` |
-| `prepare_report_writeups` | `report-writeups-prepare` · `rwup` | 8C: one authoring task per finding (+ summary), no LLM call |
-| `apply_report_writeups` | `report-writeups-apply` · `rwa` | 8C: fold your drafted prose back in (fill-blank-only) |
-| `report_write` | `report-write` · `rw` | 8C: exec summary, polished findings, render `report.json` + `.md` (+ `--html`/`--view`/`--theme`) |
-| `coverage_dashboard` | `coverage-dashboard` · `covdash` | Per-contract coverage matrix → `coverage.json` |
-| `disclosure` | `disclosure` · `disc` | Responsible-disclosure / embargo plan → `disclosure.json` |
+| `report_prep` | `report-prep`, `rep` | 8A: dedup, meta, finding IDs, template pre-fill, writes `report-prep.json` |
+| `report_validation` | `report-validation`, `rv` | 8B: hardening / completeness / packaging / compliance / dispute checks, writes `report-validation.json` |
+| `prepare_report_writeups` | `report-writeups-prepare`, `rwup` | 8C: one authoring task per finding (+ summary), no LLM call |
+| `apply_report_writeups` | `report-writeups-apply`, `rwa` | 8C: fold your drafted prose back in (fill-blank-only) |
+| `report_write` | `report-write`, `rw` | 8C: exec summary, polished findings, render `report.json` + `.md` (+ `--html`/`--view`/`--theme`) |
+| `coverage_dashboard` | `coverage-dashboard`, `covdash` | Per-contract coverage matrix, writes `coverage.json` |
+| `disclosure` | `disclosure`, `disc` | Responsible-disclosure / embargo plan, writes `disclosure.json` |
 
 `export_sarif` (`sarif`) is cross-cutting. It is reachable here for CI export, and
 [`/sarif`](../phases.md) drives it standalone. Terse returns are on
@@ -222,7 +223,7 @@ that reach a larger impact than any single finding are surfaced as their own nar
 
 ## See also
 
-- [The playbook (`## p8`)](../phases.md) · [Phase 7](p7-severity-triage.md) · [Phase 9](p9-remediation.md)
+- [The playbook (`## p8`)](../phases.md), [Phase 7](p7-severity-triage.md), [Phase 9](p9-remediation.md)
 - [Reporting (assembly / rendering / SARIF / redaction)](../reporting.md) (the depth reference for this phase)
-- [MCP reference (`p8` group)](../mcp-reference.md) · [CLI reference (`p8`)](../cli-reference.md)
-- [Artifacts (`p8`)](../artifacts.md) · [Subagents (p8 team)](../subagents.md)
+- [MCP reference (`p8` group)](../mcp-reference.md), [CLI reference (`p8`)](../cli-reference.md)
+- [Artifacts (`p8`)](../artifacts.md), [Subagents (p8 team)](../subagents.md)

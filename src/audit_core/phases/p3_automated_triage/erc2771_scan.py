@@ -241,7 +241,7 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
                     "and the direct caller are treated as the same principal in "
                     "one branch and different in another, so a spoofed "
                     "`_msgSender()` bypasses the `msg.sender` gate (or the "
-                    "forwarder inherits the user's authority) — authorize "
+                    "forwarder inherits the user's authority). Authorize "
                     "consistently on `_msgSender()`"))
 
             # 2. Settable/over-trusted forwarder: a non-constructor function
@@ -267,7 +267,7 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
                     "deployment; a mutable/settable forwarder that is later "
                     "compromised or attacker-set appends an arbitrary sender to "
                     "the calldata, so every `_msgSender()` becomes "
-                    "attacker-controlled — fix the forwarder as `immutable` in "
+                    "attacker-controlled. Fix the forwarder as `immutable` in "
                     "the constructor or gate the setter behind strong "
                     "governance"))
                 break  # one finding per function is enough
@@ -285,7 +285,7 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
                     f"{name} reads the appended sender off calldata without a "
                     "minimum-length guard (`msg.data.length >= 20`); a direct, "
                     "un-forwarded call with short calldata makes the "
-                    "attacker-shaped trailing bytes the recovered sender — guard "
+                    "attacker-shaped trailing bytes the recovered sender. Guard "
                     "the slice on the calldata length"))
     return issues
 

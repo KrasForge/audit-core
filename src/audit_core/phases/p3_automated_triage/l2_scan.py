@@ -158,7 +158,7 @@ def find_l2_issues(sources: list[tuple[str, str]]) -> list[L2Issue]:
                     "reads xDomainMessageSender() to identify the L1 caller but the "
                     "file never requires msg.sender == the L2 CrossDomainMessenger; "
                     "without that guard any account can call the function directly "
-                    "and spoof the cross-domain sender — check the caller is the "
+                    "and spoof the cross-domain sender. Check the caller is the "
                     "messenger first"))
 
         # 3. Arbitrum unsafe retryable-ticket creation.
@@ -170,7 +170,7 @@ def find_l2_issues(sources: list[tuple[str, str]]) -> list[L2Issue]:
                 "l2-retryable-unsafe", path, line, _snippet(text, m.start()),
                 "unsafeCreateRetryableTicket does not check that the supplied value "
                 "covers the ticket's submission + redemption cost; an underfunded "
-                "ticket can be silently lost — use createRetryableTicket, or verify "
+                "ticket can be silently lost. Use createRetryableTicket, or verify "
                 "the funding and handle redemption failure"))
 
         # 4. block.number used for timing inside an L2-aware file.
@@ -180,8 +180,8 @@ def find_l2_issues(sources: list[tuple[str, str]]) -> list[L2Issue]:
                 issues.append(L2Issue(
                     "l2-block-number-timing", path, line, _snippet(text, m.start()),
                     "block.number measures a duration/deadline here, but its meaning "
-                    "is rollup-specific — on Arbitrum it returns the L1 block number "
-                    "and block times differ per L2 — so block-count timing is "
+                    "is rollup-specific. On Arbitrum it returns the L1 block number "
+                    "and block times differ per L2, so block-count timing is "
                     "unreliable; use block.timestamp or an L2-aware block source"))
     return issues
 

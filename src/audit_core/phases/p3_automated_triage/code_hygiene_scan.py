@@ -161,7 +161,7 @@ def find_eval_order_issues(sources: list[tuple[str, str]]) -> list[CodeHygieneIs
                             f"statement mutates `{var}` and relies on the "
                             "unspecified evaluation order of its side-effecting "
                             "sub-expressions (sequence-point / argument-evaluation "
-                            "order is not guaranteed across compilers) — split it "
+                            "order is not guaranteed across compilers). Split it "
                             "into separate statements with an explicit order"))
                         found = True
                         break  # one finding per statement is enough
@@ -213,8 +213,8 @@ def find_magic_number_issues(
                     "code-hygiene-hardcoded-address", "34.6", path, lineno,
                     m.group(0),
                     "hardcoded 20-byte address inlined with no named "
-                    "`constant` / `immutable` — brittle across deployments and "
-                    "networks and hard to audit; hoist it into a named constant"))
+                    "`constant` / `immutable`. It is brittle across deployments and "
+                    "networks and hard to audit. Hoist it into a named constant"))
             if named:
                 continue
             for m in _MAGIC_NUM_RE.finditer(line):
@@ -226,7 +226,7 @@ def find_magic_number_issues(
                     "code-hygiene-magic-number", "34.6", path, lineno,
                     m.group(0),
                     f"magic number `{m.group(0)}` inlined with no named "
-                    "`constant` — thresholds and scaling factors should be named "
+                    "`constant`. Thresholds and scaling factors should be named "
                     "so their intent and units are auditable"))
     return issues
 
@@ -316,24 +316,24 @@ _ASSERT_DESC_RE = re.compile(r"\bassert(?:ion)?\b", re.IGNORECASE)
 # Per-row normalized shape + human rationale.
 _ROW_META: dict[str, tuple[str, str]] = {
     "34.1": ("code-hygiene-misused-custom-error",
-             "custom-error / revert-reason hygiene — a custom error that carries "
+             "custom-error / revert-reason hygiene: a custom error that carries "
              "misleading data or replaces a require with different revert "
              "semantics"),
     "34.2": ("code-hygiene-missing-event",
              "state-changing or privileged action with missing / spoofable event "
-             "emission — blinds off-chain monitoring and incident response"),
+             "emission, which blinds off-chain monitoring and incident response"),
     "34.4": ("code-hygiene-dead-code",
              "dead / unreachable code, unused state variable, or unchecked "
-             "return value — hidden intent and misleading review surface"),
+             "return value, which hides intent and misleads the review surface"),
     "34.5": ("code-hygiene-unnamed-parameter",
-             "unnamed / non-conventionally-named function parameter — legibility "
-             "and intent-masking"),
+             "unnamed / non-conventionally-named function parameter, which costs "
+             "legibility and masks intent"),
     "34.7": ("code-hygiene-deprecated-construct",
              "deprecated construct (suicide / throw / sha3 / callcode / var / "
-             "block.blockhash) — surprising semantics or compile failure on "
+             "block.blockhash), which has surprising semantics or fails to compile on "
              "modern solc"),
     "34.8": ("code-hygiene-reachable-assert",
-             "assert() guarding a caller-reachable condition — burns gas on a "
+             "assert() guarding a caller-reachable condition, which burns gas on a "
              "Panic and mis-signals a should-never-happen invariant"),
 }
 

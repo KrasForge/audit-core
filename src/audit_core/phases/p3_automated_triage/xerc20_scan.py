@@ -144,8 +144,8 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
                     "xerc20-mint-no-rate-limit", path, line, f"function {name}",
                     f"{name} on an xERC20 does not consume a per-bridge rate limit "
                     "(mintingCurrentLimitOf / _useMinterLimits); a compromised or "
-                    "misconfigured bridge can mint/burn unbounded, unbacked supply — "
-                    "gate the amount on the caller's remaining limit and decrement "
+                    "misconfigured bridge can mint/burn unbounded, unbacked supply. "
+                    "Gate the amount on the caller's remaining limit and decrement "
                     "it"))
 
             # 2. crosschainMint / crosschainBurn with no caller authorisation.
@@ -154,8 +154,8 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
                     "erc7802-crosschain-unauthorized", path, line,
                     f"function {name}",
                     f"{name} (ERC-7802) is not gated to the authorised token bridge "
-                    "/ crosschain messenger; anyone can mint or burn the token — "
-                    "require msg.sender == the SuperchainTokenBridge / configured "
+                    "/ crosschain messenger; anyone can mint or burn the token. "
+                    "Require msg.sender == the SuperchainTokenBridge / configured "
                     "messenger"))
     return issues
 

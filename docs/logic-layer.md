@@ -23,9 +23,9 @@ machine-checkable proof.
 
 ## The three shapes it replaced
 
-1. **Missing-guard / negation-as-failure** → `negative_space` rules (was per-site `if not _has_guard(...)`).
-2. **Cross-function correlation / ordering / reachability** → `correlation` + `graph` rules (was fuzzy string-stemming joins / hand-coded Tarjan/Brandes/BFS).
-3. **Taint (source→sink)** → `taint` rules (was a hand-rolled transitive-closure worklist).
+1. **Missing-guard / negation-as-failure** maps to `negative_space` rules (was per-site `if not _has_guard(...)`).
+2. **Cross-function correlation / ordering / reachability** maps to `correlation` + `graph` rules (was fuzzy string-stemming joins / hand-coded Tarjan/Brandes/BFS).
+3. **Taint (source to sink)** maps to `taint` rules (was a hand-rolled transitive-closure worklist).
 
 ## Design contract (held across the layer)
 

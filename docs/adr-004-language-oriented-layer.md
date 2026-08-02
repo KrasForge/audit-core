@@ -1,6 +1,6 @@
 # ADR-004: Language-oriented layer
 
-Status: **Accepted** · Relates to: #2061 (epic), #2062-#2080, #2090-#2098 (children)
+Status: **Accepted**. Relates to: #2061 (epic), #2062-#2080, #2090-#2098 (children)
 
 ## Context
 

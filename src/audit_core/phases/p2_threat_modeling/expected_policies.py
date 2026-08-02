@@ -187,7 +187,7 @@ def _extract_natspec_policies(sources: list[tuple[str, str]]) -> list[ExpectedPo
                 valueAffecting=value_affecting,
                 checkHint=(
                     f"open {fn}() and confirm its implementation realises this "
-                    f"stated policy — a faithful implementation of the *wrong* "
+                    f"stated policy. A faithful implementation of the *wrong* "
                     f"policy is the bug."
                 ),
             ))
@@ -240,7 +240,7 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
             valueAffecting=True,
             checkHint=(
                 "locate the code path that implements this documented rule and "
-                "confirm it matches — docs can be aspirational, so verify."
+                "confirm it matches. Docs can be aspirational, so verify."
             ),
         ))
     return out
@@ -293,7 +293,7 @@ def run_expected_policies(
     value_affecting = sum(1 for p in deduped if p.valueAffecting)
     note = (
         f"{len(deduped)} expected polic(y/ies) reconstructed "
-        f"({value_affecting} value-affecting) — diff each against the code in the "
+        f"({value_affecting} value-affecting). Diff each against the code in the "
         f"p4 spec-conformance lane"
         if deduped else
         "no expected policies reconstructed (no policy-bearing NatSpec, docs, or "

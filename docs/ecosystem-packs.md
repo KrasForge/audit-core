@@ -4,7 +4,7 @@
 engine + packs design. When the target is not Solidity, an ecosystem pack
 supplies the language-specific front half of the audit (fingerprint, threat-model,
 detect, exploit-gen, dynamic and prove) and then hands its findings to the *reused*
-p7 → p10 back half of severity, report, remediation and monitoring. Route to a pack
+p7 to p10 back half of severity, report, remediation and monitoring. Route to a pack
 whenever the target is not EVM or Solidity, and keep `/audit` for Solidity.
 
 There are 11 packs, each self-contained under `src/audit_core/<pack>/` and each
@@ -22,7 +22,7 @@ exposing a family of `<pack>-*` CLI subcommands:
 | Fuel / Sway          | `sway-`      | Sway                       | Fuel (FuelVM) |
 | TON                  | `ton-`       | FunC + Tact                | TON |
 | Cardano / Aiken      | `cardano-`   | Aiken                      | Cardano (Plutus / UTxO) |
-| Rust → Wasm (generic)| `rust-wasm-` | Rust → Wasm                | any Rust/Wasm contract |
+| Rust to Wasm (generic)| `rust-wasm-` | Rust to Wasm              | any Rust/Wasm contract |
 
 ## The engine + packs model
 
@@ -31,17 +31,17 @@ Learn it once and it transfers across ecosystems.
 
 | Verb | Phase | What it does |
 |---|---|---|
-| `<pack>-doctor`        | —  | Report which pack toolchains are installed on `PATH` (run first) |
-| `<pack>-init`          | —  | Scaffold the pack's `audit-output/<pack>/` artefact tree |
-| `<pack>-fingerprint`   | p1 | Parse the interface (IDL/ABI/schema/spec/…), entry points, program identifiers → `fingerprint.json` |
-| `<pack>-threat-model`  | p2 | Pack vuln taxonomy + actors, trust boundaries, invariants → `threat-model.json` |
-| `<pack>-detect`        | p3/p4 | Run the pack's own source detectors → `findings.json` |
-| `<pack>-exploit-gen`   | p6 | Emit PoC/exploit scaffolds for the flagged findings → `exploit-prep.json` |
+| `<pack>-doctor`        | none | Report which pack toolchains are installed on `PATH` (run first) |
+| `<pack>-init`          | none | Scaffold the pack's `audit-output/<pack>/` artefact tree |
+| `<pack>-fingerprint`   | p1 | Parse the interface (IDL/ABI/schema/spec/…), entry points, program identifiers, writes `fingerprint.json` |
+| `<pack>-threat-model`  | p2 | Pack vuln taxonomy + actors, trust boundaries, invariants, writes `threat-model.json` |
+| `<pack>-detect`        | p3/p4 | Run the pack's own source detectors, writes `findings.json` |
+| `<pack>-exploit-gen`   | p6 | Emit PoC/exploit scaffolds for the flagged findings, writes `exploit-prep.json` |
 | `<pack>-<dynamic>`     | p5 | Run the pack's dynamic layer (fuzz / scenario / sandbox tests) |
 | `<pack>-<prove>`       | p5 | Discharge the p2 invariants (Kani BMC, Move Prover, or property harnesses) |
-| `<pack>-taxonomy`      | —  | List the pack's vulnerability taxonomy |
-| `<pack>-run`           | 1–6 | One-command pipeline: fingerprint → threat-model → detect → exploit-gen → prove → bridge |
-| `<pack>-build`         | —  | Build the target with its native toolchain (`anchor`, `scarb`, `forc`, `aiken`, …) |
+| `<pack>-taxonomy`      | none | List the pack's vulnerability taxonomy |
+| `<pack>-run`           | 1–6 | One-command pipeline: fingerprint, then threat-model, then detect, then exploit-gen, then prove, then bridge |
+| `<pack>-build`         | none | Build the target with its native toolchain (`anchor`, `scarb`, `forc`, `aiken`, …) |
 
 On top of that core, each pack registers wrapped external tools as their own verbs,
 such as `solana-sec3`, `cairo-caracal` and `ton-misti`, plus any pack-specific interface
@@ -65,8 +65,7 @@ sequence the pack verbs and interpret the artefacts.
 ## Capability matrix
 
 Rows are the 11 packs. Columns are the analysis capabilities beyond the `init`, `build`,
-`doctor` and `taxonomy` plumbing. Legend: **✓** real or present · **~** thin, meaning a
-scaffold or stub · **—** absent. Detector counts are the number of registered source
+`doctor` and `taxonomy` plumbing. Legend: **✓** real or present, **~** thin (a scaffold or stub), **none** absent. Detector counts are the number of registered source
 detectors, verified against each pack's detector registry and equal to its taxonomy size.
 
 | Pack | Finger­print | Own detectors | External SAST wrapped | Threat model | Exploit-gen | Dynamic | Fuzz-gen | Prove / formal |
@@ -78,8 +77,8 @@ detectors, verified against each pack's detector registry and equal to its taxon
 | **ink**      | ✓ (metadata)  | **24** | `scout` (cargo-scout-audit) | ✓ | ✓ | `ink-drink` (drink!) | `drink-gen` | ✓ Kani (BMC) |
 | **soroban**  | ✓ (spec)      | **24** | `scout` | ✓ | ✓ | `soroban-dynamic` (cargo test/fuzz) | `fuzz-gen` | ✓ Kani (BMC) |
 | **stylus**   | ✓ (ABI)       | **24** | `clippy` | ✓ | ✓ | `stylus-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
-| **sway**     | ✓ (ABI)       | **24** | **— none** | ✓ | ✓ | `sway-dynamic` (forc test) | **— none** | ~ stub (property `#[test]`) |
-| **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **— absent** |
+| **sway**     | ✓ (ABI)       | **24** | **none** | ✓ | ✓ | `sway-dynamic` (forc test) | **none** | ~ stub (property `#[test]`) |
+| **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **absent** |
 | **cardano**  | ✓ (blueprint) | **23** | `aiken check` † | ✓ | ✓ | `cardano-dynamic` (aiken test) | `fuzz-gen` | ~ `cardano-prove` (aiken test scaffold) |
 | **rust_wasm**| ✓ (crates)    | **22** | `clippy` | ✓ | ✓ | `rust-wasm-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
 
@@ -127,7 +126,7 @@ Reading the columns:
 ### cairo: Cairo 1 / Starknet (also Cairo 0)
 
 - **Interface:** Starknet ABI (`abi.py`), parsed inside `cairo-fingerprint`.
-- **Detectors (23):** felt overflow and field-prime wrap, `l1_handler` auth, L1→L2 message
+- **Detectors (23):** felt overflow and field-prime wrap, `l1_handler` auth, L1-to-L2 message
   replay, storage-var collision on upgrade, unchecked syscalls, library-call risk, and the
   account-abstraction and reentrancy-callback lanes.
 - **Wrapped tools:** `cairo-caracal` (Caracal, Cairo 1 and Starknet) and `cairo-amarna`
@@ -159,7 +158,7 @@ Reading the columns:
   iteration, unchecked address, funds accounting, plus shared lanes.
 - **Wrapped tools:** `cosmwasm-check` (validates the compiled Wasm is a deployable CosmWasm
   contract, the source-integrity analyzer); `cosmwasm-cargo-audit`; `cosmwasm-build`
-  (`cargo` → wasm32).
+  (`cargo` targeting wasm32).
 - **Dynamic / prove:** `cosmwasm-multitest-gen` + `cosmwasm-multitest` (cw-multi-test scenario/
   invariant tests via `cargo test`); `cosmwasm-kani` (Kani BMC).
 
@@ -234,11 +233,11 @@ Reading the columns:
   emits Aiken `test` property harnesses that run under `aiken check` (property scaffold, not a
   machine-checked proof).
 
-### rust_wasm: generic Rust → Wasm
+### rust_wasm: generic Rust to Wasm
 
 Both a **shared base** and a **standalone pack**. It factors out cargo build orchestration,
 `cargo-audit`, Clippy SAST, and Kani for the Rust-family packs (Solana, CosmWasm, ink!,
-Soroban, Stylus), **and** exposes its own `rust-wasm-*` surface for generic Rust→Wasm
+Soroban, Stylus), **and** exposes its own `rust-wasm-*` surface for generic Rust-to-Wasm
 contracts outside those ecosystems.
 
 - **Interface:** none. `rust-wasm-fingerprint` parses the Rust crates directly.
@@ -257,19 +256,19 @@ the `audit-core` console script is not on `PATH`, use the module form:
 1. **`<pack>-doctor`** checks which toolchains are installed and sets expectations for what runs
    vs. degrades. Run it first.
 2. **`<pack>-fingerprint`** parses the interface (IDL/ABI/schema/spec/blueprint), entry points,
-   program identifiers → `audit-output/<pack>/fingerprint.json`.
-3. **`<pack>-threat-model`** builds the pack taxonomy + threat model for this target →
+   program identifiers, writes `audit-output/<pack>/fingerprint.json`.
+3. **`<pack>-threat-model`** builds the pack taxonomy + threat model for this target, writes
    `threat-model.json`.
-4. **`<pack>-detect`** runs the pack's source detectors → `audit-output/<pack>/findings.json`.
+4. **`<pack>-detect`** runs the pack's source detectors, writes `audit-output/<pack>/findings.json`.
    (Run the wrapped SAST verbs too where available: `solana-sec3`/`-soteria`,
    `cairo-caracal`/`-amarna`, `ink-scout`, `ton-misti`, …)
-5. **`<pack>-exploit-gen`** emits PoC scaffolds → `exploit-prep.json`. Add the pack's dynamic /
+5. **`<pack>-exploit-gen`** emits PoC scaffolds, writes `exploit-prep.json`. Add the pack's dynamic /
    prove verbs where supported (`<pack>-dynamic` or `-fuzz`/`-multitest`/`-drink`,
    `<pack>-fuzz-gen`/`-trident-gen`/`-snforge-gen`/`-sandbox-gen`, and `<pack>-kani`/`-prove`).
 
-Or run the whole front half in one command: `<pack>-run <repo>` executes fingerprint →
-threat-model → detect → exploit-gen → prove and bridges the result in one shot (source-only
-by default; degrades gracefully when a binary is absent).
+Or run the whole front half in one command: `<pack>-run <repo>` executes fingerprint, then
+threat-model, then detect, then exploit-gen, then prove, and bridges the result in one shot
+(source-only by default; degrades gracefully when a binary is absent).
 
 ### How pack_bridge feeds the shared pipeline
 
@@ -294,7 +293,7 @@ pack_bridge(pack="cairo", repo="./target")   # → p6_exploit_development/valida
 ```
 
 From p7 onward the flow is identical to an EVM audit. The packs reuse the whole
-severity → report → remediation → monitoring back half unchanged. In Claude Code the entire
+severity, report, remediation, monitoring back half unchanged. In Claude Code the entire
 sequence is one command: `/pack-audit <ecosystem> <repo>` (e.g. `/pack-audit cairo ./my-repo`).
 
 Notes:

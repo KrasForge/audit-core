@@ -814,9 +814,9 @@ def compute_risk_summary(
     if not scenarios and not ledger:
         # Nothing in the ledger means nothing was analysed — not a clean bill
         # of health, though it used to render as "low". Empty ≠ clean. (#2493)
-        return "unknown — no assumptions in the ledger; nothing was analysed"
+        return "unknown: no assumptions in the ledger; nothing was analysed"
     if not scenarios:
-        return "low — no weird-condition scenarios detected"
+        return "low: no weird-condition scenarios detected"
     sev_order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
     max_sev = max(sev_order.get(s.severity, 0) for s in scenarios)
 
@@ -826,7 +826,7 @@ def compute_risk_summary(
 
     parts: list[str] = []
     sev_label = {4: "critical", 3: "high", 2: "medium", 1: "low"}.get(max_sev, "low")
-    parts.append(f"{sev_label} — {len(scenarios)} weird-condition scenario(s)")
+    parts.append(f"{sev_label}: {len(scenarios)} weird-condition scenario(s)")
     if contradicted:
         parts.append(f"{len(contradicted)} contradicted assumption(s)")
     if privileged_only:
@@ -851,7 +851,7 @@ def _validate_input(inp: AssumptionLivenessInput) -> list[str]:
         # licence to stay silent. Empty ≠ clean.
         if inp.priorPhaseArtifacts:
             errs.append("No assumptions provided and the prior-phase artifacts "
-                        "yielded none — nothing was analysed")
+                        "yielded none, so nothing was analysed")
         else:
             errs.append("No assumptions provided and no prior-phase artifacts specified")
     seen: set[str] = set()

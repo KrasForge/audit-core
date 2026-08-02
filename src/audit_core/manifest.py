@@ -302,7 +302,7 @@ def format_manifest(manifest: RunManifest) -> str:
     """Human-readable one-screen summary of a manifest."""
     m = manifest
     lines = [
-        f"Run manifest — audit-core {m.auditCoreVersion}",
+        f"Run manifest: audit-core {m.auditCoreVersion}",
         f"Target: {m.target.repo or '(unknown)'}",
     ]
     if m.target.commit:

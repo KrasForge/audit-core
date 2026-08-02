@@ -2521,113 +2521,113 @@ async def triage_output(
 # own explicit ``@mcp.tool()`` definitions.
 _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
     ('conservation_scan', 'audit_core.phases.p3_automated_triage.conservation_scan',
-     'Phase 3.1.61 — Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
+     'Phase 3.1.61. Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
     ('effect_scan', 'audit_core.phases.p3_automated_triage.effect_scan',
-     'Phase 3.1.62 — Effect ordering (CEI): state written after an external call.'),
+     'Phase 3.1.62. Effect ordering (CEI): state written after an external call.'),
     ('rounding_scan', 'audit_core.phases.p3_automated_triage.rounding_scan',
-     'Phase 3.1.3 — Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
+     'Phase 3.1.3: Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
     ('oracle_scan', 'audit_core.phases.p3_automated_triage.oracle_scan',
-     'Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation).'),
+     'Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).'),
     ('proxy_scan', 'audit_core.phases.p3_automated_triage.proxy_scan',
-     'Phase 3.1.10 — Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).'),
+     'Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).'),
     ('dos_scan', 'audit_core.phases.p3_automated_triage.dos_scan',
-     'Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).'),
+     'Phase 3.1.11: Denial of service (unbounded state-array loops, calls in loops).'),
     ('mev_scan', 'audit_core.phases.p3_automated_triage.mev_scan',
-     'Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
+     'Phase 3.1.12: MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
     ('slippage_scan', 'audit_core.phases.p3_automated_triage.slippage_scan',
-     'Phase 3.1.12a — spoofable slippage bound (non-zero minimum-out computed in-tx '
-     'from a manipulable spot/preview read — getAmountsOut / slot0 / previewRedeem / '
-     'convertToAssets — instead of a caller parameter or oracle/TWAP).'),
+     'Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx '
+     'from a manipulable spot/preview read such as getAmountsOut / slot0 / '
+     'previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).'),
     ('lowlevel_scan', 'audit_core.phases.p3_automated_triage.lowlevel_scan',
-     'Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).'),
+     'Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).'),
     ('randomness_scan', 'audit_core.phases.p3_automated_triage.randomness_scan',
-     'Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock).'),
+     'Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).'),
     ('vrf_scan', 'audit_core.phases.p3_automated_triage.vrf_scan',
-     'Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated '
+     'Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated '
      'fulfillRandomWords callback not gated to the coordinator / not inheriting '
      'VRFConsumerBaseV2; requestId not bound to a tracked request).'),
     ('vault_scan', 'audit_core.phases.p3_automated_triage.vault_scan',
-     'Phase 3.1.15 — ERC4626 vault safety (inflation attack, preview rounding).'),
+     'Phase 3.1.15: ERC4626 vault safety (inflation attack, preview rounding).'),
     ('governance_scan', 'audit_core.phases.p3_automated_triage.governance_scan',
-     'Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).'),
+     'Phase 3.1.16: Governance / flash-loan (live-balance voting, double execution).'),
     ('bridge_scan', 'audit_core.phases.p3_automated_triage.bridge_scan',
-     'Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive).'),
+     'Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).'),
     ('gas_scan', 'audit_core.phases.p3_automated_triage.gas_scan',
-     'Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).'),
+     'Phase 3.1.18: Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).'),
     ('validation_scan', 'audit_core.phases.p3_automated_triage.validation_scan',
-     'Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).'),
+     'Phase 3.1.19: Input validation (missing zero-address checks, unbounded approvals).'),
     ('nft_scan', 'audit_core.phases.p3_automated_triage.nft_scan',
-     'Phase 3.1.20 — NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).'),
+     'Phase 3.1.20: NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).'),
     ('emergency_scan', 'audit_core.phases.p3_automated_triage.emergency_scan',
-     'Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).'),
+     'Phase 3.1.21: Emergency stop / pausability (pause without unpause, unprotected pause).'),
     ('pragma_scan', 'audit_core.phases.p3_automated_triage.pragma_scan',
-     'Phase 3.1.22 — Compiler / pragma safety (floating pragma, pre-0.8 pragma).'),
+     'Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).'),
     ('ethvalue_scan', 'audit_core.phases.p3_automated_triage.ethvalue_scan',
-     'Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).'),
+     'Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether).'),
     ('storage_scan', 'audit_core.phases.p3_automated_triage.storage_scan',
-     'Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
+     'Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
     ('stuck_value_scan', 'audit_core.phases.p3_automated_triage.stuck_value_scan',
-     'Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).'),
+     'Phase 3.1.58. Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug: the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).'),
     ('spec_conformance_scan', 'audit_core.phases.p3_automated_triage.spec_conformance_scan',
-     'Phase 3.1.59 — Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role — the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement. Advisory review seeds (not in scan_all); each is a locus to verify against the intended policy.'),
+     'Phase 3.1.59. Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role, the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement. Advisory review seeds (not in scan_all); each is a locus to verify against the intended policy.'),
     ('encoding_scan', 'audit_core.phases.p3_automated_triage.encoding_scan',
-     'Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
+     'Phase 3.1.25: Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
     ('context_hazard_scan', 'audit_core.phases.p3_automated_triage.context_hazard_scan',
-     'Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).'),
+     'Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).'),
     ('hook_scan', 'audit_core.phases.p3_automated_triage.hook_scan',
-     'Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).'),
+     'Phase 3.1.35: Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).'),
     ('eip7702_scan', 'audit_core.phases.p3_automated_triage.eip7702_scan',
-     'Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).'),
+     'Phase 3.1.36: EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).'),
     ('aa_scan', 'audit_core.phases.p3_automated_triage.aa_scan',
-     'Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).'),
+     'Phase 3.1.37: ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).'),
     ('async_vault_scan', 'audit_core.phases.p3_automated_triage.async_vault_scan',
-     'Phase 3.1.38 — ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).'),
+     'Phase 3.1.38: ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).'),
     ('restaking_scan', 'audit_core.phases.p3_automated_triage.restaking_scan',
-     'Phase 3.1.39 — restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg).'),
+     'Phase 3.1.39: restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg).'),
     ('intent_scan', 'audit_core.phases.p3_automated_triage.intent_scan',
-     'Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment).'),
+     'Phase 3.1.40: ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment).'),
     ('modular_account_scan', 'audit_core.phases.p3_automated_triage.modular_account_scan',
-     'Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).'),
+     'Phase 3.1.41: ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).'),
     ('tba_scan', 'audit_core.phases.p3_automated_triage.tba_scan',
-     'Phase 3.1.42 — ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check).'),
+     'Phase 3.1.42: ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check).'),
     ('account_sig_scan', 'audit_core.phases.p3_automated_triage.account_sig_scan',
-     'Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).'),
+     'Phase 3.1.43: ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).'),
     ('xerc20_scan', 'audit_core.phases.p3_automated_triage.xerc20_scan',
-     'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation).'),
+     'Phase 3.1.44: ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation).'),
     ('aa_ext_scan', 'audit_core.phases.p3_automated_triage.aa_ext_scan',
-     'Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).'),
+     'Phase 3.1.45: ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).'),
     ('erc3009_scan', 'audit_core.phases.p3_automated_triage.erc3009_scan',
-     'Phase 3.1.46 — ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).'),
+     'Phase 3.1.46: ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).'),
     ('erc2771_scan', 'audit_core.phases.p3_automated_triage.erc2771_scan',
-     'Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).'),
+     'Phase 3.1.46b: ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).'),
     ('safe_module_scan', 'audit_core.phases.p3_automated_triage.safe_module_scan',
-     'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).'),
+     'Phase 3.1.46c: Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).'),
     ('permit_scan', 'audit_core.phases.p3_automated_triage.permit_scan',
-     'Phase 3.1.48 — Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).'),
+     'Phase 3.1.48: Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).'),
     ('token_standard_scan', 'audit_core.phases.p3_automated_triage.token_standard_scan',
-     'Phase 3.1.48 — emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate).'),
+     'Phase 3.1.48: emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate).'),
     ('checkpoint_scan', 'audit_core.phases.p3_automated_triage.checkpoint_scan',
-     'Phase 3.1.46a — governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
+     'Phase 3.1.46a: governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
     ('transient_scan', 'audit_core.phases.p3_automated_triage.transient_scan',
-     'Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
+     'Phase 3.1.48: Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
     ('attested_settlement_scan', 'audit_core.phases.p3_automated_triage.attested_settlement_scan',
-     'Phase 3.1.49 — off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay → retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
+     'Phase 3.1.49: off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay, which allows retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
     ('code_hygiene_scan', 'audit_core.phases.p3_automated_triage.code_hygiene_scan',
-     'Phase 3.1 — code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
+     'Phase 3.1: code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
     ('vyper_scan', 'audit_core.phases.p3_automated_triage.vyper_scan',
-     'Phase 3.1.47 — Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
+     'Phase 3.1.47: Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
     ('interval_scan', 'audit_core.phases.p3_automated_triage.interval_scan',
-     'Phase 3.1.60 — interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites. Opt-in standalone — deliberately kept out of scan_all so its "unknown" residue never reads as a confirmed vuln in the curated aggregate.'),
+     'Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites. Opt-in standalone, deliberately kept out of scan_all so its "unknown" residue never reads as a confirmed vuln in the curated aggregate.'),
     ('precompile_crypto_scan', 'audit_core.phases.p3_automated_triage.precompile_crypto_scan',
-     'Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
+     'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
-     'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery.'),
+     'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform, so there is no finding. Maps to zk-proof-forgery.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
-     'Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
+     'Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
-     'Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1→L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific — on Arbitrum it is the L1 block number — flagged only inside an L2-aware file).'),
+     'Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1-to-L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific, and on Arbitrum it is the L1 block number. Flagged only inside an L2-aware file).'),
     ('accrual_scan', 'audit_core.phases.p3_automated_triage.accrual_scan',
-     'Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). '
+     'Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate"). '
      'Fingerprint-gated to files that define both an accumulator and a sync '
      'routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare '
      '/ Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate '
@@ -2636,7 +2636,7 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'before the mutation, so rewards/debt price against a stale accumulator. '
      'emergencyWithdraw and sync-first paths are silent.'),
     ('callback_auth_scan', 'audit_core.phases.p3_automated_triage.callback_auth_scan',
-     'Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication. '
+     'Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication. '
      'Fingerprint-gated to files that define one of the distinctive callback '
      'functions by name (ERC-3156 onFlashLoan, Aave executeOperation, '
      'Balancer/Morpho receiveFlashLoan/onMorphoFlashLoan, Uniswap V2/V3 '
@@ -2649,27 +2649,27 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      '(unverified-flashloan-initiator). Receiver-side twin of hook_scan\'s V4 '
      'unlockCallback check.'),
     ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
-     'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
+     'Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
     ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',
-     'Phase 3.1.32 — Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).'),
+     'Phase 3.1.32: Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).'),
     ('oracle_guard_scan', 'audit_core.phases.p3_automated_triage.oracle_guard_scan',
-     'Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).'),
+     'Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).'),
     ('unicode_scan', 'audit_core.phases.p3_automated_triage.unicode_scan',
-     'Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).'),
+     'Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).'),
     ('gasparam_scan', 'audit_core.phases.p3_automated_triage.gasparam_scan',
-     'Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).'),
+     'Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).'),
     ('balance_scan', 'audit_core.phases.p3_automated_triage.balance_scan',
-     'Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality).'),
+     'Phase 3.1.28: Balance assumption / forced ether (self-balance accounting, strict balance equality).'),
     ('erc20_scan', 'audit_core.phases.p3_automated_triage.erc20_scan',
-     'Phase 3.1.27 — ERC20 return-value safety (unchecked transfer / transferFrom / approve).'),
+     'Phase 3.1.27: ERC20 return-value safety (unchecked transfer / transferFrom / approve).'),
     ('scan_all', 'audit_core.phases.p3_automated_triage.scan_all',
-     'Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json.'),
+     'Phase 3.1.26: Run every source-level detector pass and merge into static-analysis.json.'),
     ('access_scan', 'audit_core.phases.p3_automated_triage.access_scan',
-     'Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).'),
+     'Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).'),
     ('arithmetic_scan', 'audit_core.phases.p3_automated_triage.arithmetic_scan',
-     'Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation).'),
+     'Phase 3.1.8: Arithmetic safety (unsafe downcast / truncation).'),
     ('array_length_scan', 'audit_core.phases.p3_automated_triage.array_length_scan',
-     'Phase 3.1.55 — Parallel-array length mismatch. Flags a function that '
+     'Phase 3.1.55: Parallel-array length mismatch. Flags a function that '
      'iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a '
      'loop with no length-equality check, so a caller passing arrays of '
      'different lengths reverts the batch partway (griefing) or, under unchecked '
@@ -2677,14 +2677,14 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'ERC-1155-specific check to airdrop / batch-transfer / governance-execute '
      'entry points; the ERC-1155 *batch* ids/amounts case is left to nft_scan.'),
     ('pause_coverage_scan', 'audit_core.phases.p3_automated_triage.pause_coverage_scan',
-     'Phase 3.1.56 — Pause coverage. In a contract that pause-gates at least one '
+     'Phase 3.1.56: Pause coverage. In a contract that pause-gates at least one '
      'function, flags a permissionless, value-moving external/public function '
      'that omits the pause guard (no whenNotPaused / require(!paused())), so the '
      'emergency stop does not halt this drain path during an incident. '
      'Access-controlled admin paths and unpause/rescue/recover/emergency names '
      'are excluded. Per-function complement to emergency_scan.'),
     ('codeless_call_scan', 'audit_core.phases.p3_automated_triage.codeless_call_scan',
-     'Phase 3.1.57 — Call to a codeless address ("phantom function"). Flags a '
+     'Phase 3.1.57: Call to a codeless address ("phantom function"). Flags a '
      'low-level call/staticcall that encodes a function invocation and checks '
      'its success bool but never verifies the target has code; a call to an EOA '
      '/ not-yet-deployed / post-selfdestruct address returns success=true with '
@@ -5860,14 +5860,14 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "skeleton.json": ("p1_fingerprinting", "Signature-level source skeleton (function bodies elided)"),
     "actors.json": ("p1_fingerprinting", "Actors: privileged roles, auth model"),
     "value-flow.json": ("p1_fingerprinting", "Value flow: token surface, custody, fees, MEV"),
-    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings — the missing-mechanism class (#1980)"),
+    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings. The missing-mechanism class (#1980)"),
     "attack-surface.json": ("p1_fingerprinting", "Attack surface: dependencies, lifecycle, coverage"),
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
     "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
     "expected-policies.json": ("p2_threat_modeling", "Expected policies: intended behaviours reconstructed from NatSpec/docs/comments, value-affecting first, for the p4 spec-conformance diff (#1979)"),
-    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn→payload→dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
+    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn to payload to dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
     "cross-instance-invariants.json": ("p2_threat_modeling", "Cross-instance invariant schemas: conservation/valuation/ordering/round-trip/liveness for a multi-instance target (#1977)"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
@@ -5884,7 +5884,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "graph-analysis.json": ("p1_fingerprinting", "Graph analysis: call graph, inheritance, dependency metrics"),
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
-    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map (#1968)"),
+    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint. The enumerate-them-all completeness map (#1968)"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "lifecycle-review.json": ("p4_manual_review", "Lifecycle-state review lane: states, hazards, invariants"),
@@ -5911,7 +5911,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
     "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),
-    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified → re-open (MCP apply step, durable overlay)"),
+    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified, then re-opened (MCP apply step, durable overlay)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
     "severity-decision-tasks.json": ("p7_severity_triage", "7C severity-decision tasks (7A/7B signals) for a connected agent (MCP prepare step)"),
@@ -6234,7 +6234,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": ["THEGRAPH_API_KEY"],
         "phases": ["4.1 value-flow", "4.2 accounting", "4.5 economic-review", "6A exploit-prep"],
         "feeds": ["recon.json", "attack-surface.json", "exploit-prep.json"],
-        "description": "The Graph: subgraph queries for protocol-indexed data — historical state, events, entity relationships. GraphQL.",
+        "description": "The Graph: subgraph queries for protocol-indexed data. Historical state, events, entity relationships. GraphQL.",
         "rateLimit": {"requests": 1000, "window": "minute"},
         "fallbacks": ["alchemy", "evm"],
     },
@@ -6266,7 +6266,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": [],
         "phases": ["1.2.3 value-flow", "4.4 external-deps", "10 monitoring"],
         "feeds": ["value-flow.json", "attack-surface.json", "monitoring.json"],
-        "description": "GoPlus Security via mcp-fetch: token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety — the 'is this token or counterparty hostile?' layer. Public REST GET, no key (an app-key goplus-mcp package for higher rate limits is wired in .vscode/mcp.json for those who want it).",
+        "description": "GoPlus Security via mcp-fetch: token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety. The 'is this token or counterparty hostile?' layer. Public REST GET, no key (an app-key goplus-mcp package for higher rate limits is wired in .vscode/mcp.json for those who want it).",
         "rateLimit": {"requests": 30, "window": "minute"},
         "fallbacks": ["revokecash"],
         "fetchEndpoints": [
@@ -6285,7 +6285,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": [],
         "phases": ["0.2 provenance", "1.4 dependencies", "4.4 external-deps"],
         "feeds": ["provenance.json", "sbom.json", "fingerprint.json"],
-        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency — supply-chain risk over the SBOM. Free, no key.",
+        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency. Supply-chain risk over the SBOM. Free, no key.",
         "rateLimit": None,
         "fallbacks": ["github"],
         "fetchEndpoints": [
@@ -7259,8 +7259,8 @@ def _install_gated_call_diagnostic() -> None:
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"
         raise ToolError(
-            f"tool {name!r} is gated out of the active phase, not absent — "
-            f"it belongs to group {_GROUP_MAP.get(name, '?')!r} while this "
+            f"tool {name!r} is gated out of the active phase, not absent. "
+            f"It belongs to group {_GROUP_MAP.get(name, '?')!r} while this "
             f"session's active group(s) are {active}. Expose it with "
             f"{selectors}, then retry."
         )

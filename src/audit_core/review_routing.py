@@ -186,7 +186,7 @@ def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> 
     th = threat or {}
     if not fp and not th:
         return _routing_skip(
-            "no fingerprint/threat-model artifact available — review lanes were "
+            "no fingerprint/threat-model artifact available. Review lanes were "
             "not routed (an empty lane list here is 'not evaluated', not "
             "'no lane applies')"
         )

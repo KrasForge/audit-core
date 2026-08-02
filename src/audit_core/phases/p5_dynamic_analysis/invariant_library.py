@@ -397,7 +397,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 "posmgr_accounting_token_is_base",
                 f"{t}.accountingToken() == address(0) || "
                 f"{t}.isBaseToken({t}.accountingToken())",
-                "the accounting token is always a registered base token — the "
+                "the accounting token is always a registered base token. The "
                 "unit every position is valued in cannot itself be de-registered "
                 "(vacuous only before initialization, when there is no accounting "
                 "token yet; an uninitialized target must not fail the property)"))

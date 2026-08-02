@@ -245,8 +245,8 @@ def find_spec_conformance_issues(
                 line=_line_of(raw, m.start()),
                 snippet=m.group(0).strip()[:120],
                 rationale=(
-                    "developer marker states an unmet requirement — a spec seed; "
-                    "confirm the intended behaviour is actually enforced."
+                    "developer marker states an unmet requirement, which is a spec "
+                    "seed. Confirm the intended behaviour is actually enforced."
                 ),
             ))
 
@@ -287,8 +287,8 @@ def find_spec_conformance_issues(
                     snippet=fm.group(1),
                     rationale=(
                         f"NatSpec ascribes control to {sorted(claimed)} but "
-                        f"function '{fm.group(1)}' enforces {sorted(enforced)} — "
-                        f"doc and code disagree about who may call it; one is "
+                        f"function '{fm.group(1)}' enforces {sorted(enforced)}. "
+                        f"Doc and code disagree about who may call it, so one is "
                         f"wrong (spec-conformance seed)."
                     ),
                 ))

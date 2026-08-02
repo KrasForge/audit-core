@@ -216,7 +216,7 @@ def resolve_config(
         s.name == config_key and s.overrideValue for s in surfaces
     ):
         notes = (
-            f"no default value for '{config_key}' — it is only set by the "
+            f"no default value for '{config_key}': it is only set by the "
             f"override tier, which is not in effect in era '{era}'"
         )
 
@@ -577,7 +577,7 @@ def detect_suspicious_transitions(
                 toEra=to_era,
                 changedSurface=s.name,
                 risk=risk,
-                inFlightImpact=f"Messages in-flight during {from_era}→{to_era} may see changed {s.name}",
+                inFlightImpact=f"Messages in-flight during {from_era} to {to_era} may see changed {s.name}",
                 mitigatedByGrace=mitigated,
             ))
     return out
@@ -589,16 +589,16 @@ def detect_suspicious_transitions(
 def compute_risk_summary(scenarios: list[ConfigScenario]) -> str:
     """Return a one-line risk summary based on scenario severities."""
     if not scenarios:
-        return "low — no dangerous config interactions detected"
+        return "low: no dangerous config interactions detected"
     severities = [s.severity.lower() for s in scenarios]
     if "critical" in severities:
         n = severities.count("critical")
-        return f"critical — {n} critical config interaction(s) detected"
+        return f"critical: {n} critical config interaction(s) detected"
     if "high" in severities:
         n = severities.count("high")
-        return f"high — {n} high-severity config interaction(s) detected"
+        return f"high: {n} high-severity config interaction(s) detected"
     n = len(scenarios)
-    return f"medium — {n} config interaction scenario(s) detected"
+    return f"medium: {n} config interaction scenario(s) detected"
 
 
 # ── Config graph export ──────────────────────────────────────────────
@@ -647,7 +647,7 @@ def _render_markdown(report: ConfigInteractionReport) -> str:
         lines.append("")
         for e in report.edges:
             if e.edgeType == "precedence":
-                lines.append(f"- {e.source} → {e.target} ({e.label})")
+                lines.append(f"- {e.source} to {e.target} ({e.label})")
     else:
         lines.append("No config graph nodes.")
     lines.append("")
@@ -684,7 +684,7 @@ def _render_markdown(report: ConfigInteractionReport) -> str:
             # "unset" ≠ "no such config" — spell the empty resolution out.
             lines.append(f"- **Resolved:** {t.resolvedValue or '(unset)'}")
             lines.append(f"- **Era:** {t.era}")
-            lines.append(f"- **Chain:** {' → '.join(t.chain)}")
+            lines.append(f"- **Chain:** {', then '.join(t.chain)}")
             if t.notes:
                 lines.append(f"- **Note:** {t.notes}")
             lines.append("")
@@ -745,7 +745,7 @@ def _render_markdown(report: ConfigInteractionReport) -> str:
         for i, sc in enumerate(critical_first[:5], 1):
             lines.append(f"{i}. **[{sc.severity.upper()}]** {sc.hypothesis}")
     else:
-        lines.append("None — configuration appears safe.")
+        lines.append("None. Configuration appears safe.")
     lines.append("")
 
     # ── Validation errors
@@ -782,7 +782,7 @@ def _validate_input(inp: ConfigInteractionInput) -> list[str]:
             errors.append("Node with empty id")
     for e in inp.edges:
         if not e.source or not e.target:
-            errors.append(f"Edge missing source or target: {e.source} → {e.target}")
+            errors.append(f"Edge missing source or target: {e.source} to {e.target}")
     return errors
 
 

@@ -98,7 +98,7 @@ def _derive_monitors(
         _add(
             type="upgrade",
             tool="OZ Defender/Sentinel",
-            trigger=f"proxy implementation changed ({upgrade_model}) — trigger re-audit",
+            trigger=f"proxy implementation changed ({upgrade_model}), trigger re-audit",
             threshold="any Upgraded(address) event",
             severity="high",
         )
@@ -578,8 +578,8 @@ def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
     tvl = _resolve_tvl(scope, report)
     if not tvl or tvl <= 0:
         return PayoutTiers(
-            critical="$100k+", high="$25k–$100k",
-            medium="$5k–$25k", low="$1k–$5k",
+            critical="$100k+", high="$25k-$100k",
+            medium="$5k-$25k", low="$1k-$5k",
         )
 
     low_v = max(tvl * 0.001, 1000)
@@ -594,10 +594,10 @@ def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
     cap = max(1_000_000, high_v)
     crit_v = max(high_v * 2, min(tvl * 0.10, cap))
     return PayoutTiers(
-        critical=f"{_fmt_usd(high_v)}–{_fmt_usd(crit_v)}",
-        high=f"{_fmt_usd(med_v)}–{_fmt_usd(high_v)}",
-        medium=f"{_fmt_usd(low_v)}–{_fmt_usd(med_v)}",
-        low=f"{_fmt_usd(1000)}–{_fmt_usd(low_v)}",
+        critical=f"{_fmt_usd(high_v)}-{_fmt_usd(crit_v)}",
+        high=f"{_fmt_usd(med_v)}-{_fmt_usd(high_v)}",
+        medium=f"{_fmt_usd(low_v)}-{_fmt_usd(med_v)}",
+        low=f"{_fmt_usd(1000)}-{_fmt_usd(low_v)}",
     )
 
 
@@ -611,7 +611,7 @@ def bounty_scope_markdown(bounty, scope: dict) -> str:
         return _attr(tiers, key, "") if tiers is not None else ""
 
     lines = [
-        f"# Bug Bounty — Scope & Rewards ({platform})",
+        f"# Bug Bounty: Scope & Rewards ({platform})",
         "",
         "## In-Scope Contracts",
         "",
@@ -622,7 +622,7 @@ def bounty_scope_markdown(bounty, scope: dict) -> str:
         lines.append("- _TBD: list deployed in-scope contracts_")
     lines.extend([
         "",
-        "## Severity → Payout",
+        "## Payout by Severity",
         "",
         "| Severity | Reward |",
         "| --- | --- |",

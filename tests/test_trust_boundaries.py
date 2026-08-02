@@ -693,9 +693,9 @@ class TestSorobanP1ToP2Integration:
 
         tm = run_trust_boundaries(tmp_path, actors, fp, attack, {}, environment=env)
         names = {b.name for b in tm.trustBoundaries}
-        assert "Ledger storage ↔ TTL expiry" in names
-        assert "User input ↔ panic/unwrap DoS" in names
-        assert "Public function ↔ missing require_auth" in names
+        assert "Ledger storage to TTL expiry" in names
+        assert "User input to panic/unwrap DoS" in names
+        assert "Public function without require_auth" in names
         assert "Cross-contract invoke boundary" in names
 
     def test_evm_target_stays_quiet(self, tmp_path):
@@ -715,9 +715,9 @@ class TestSorobanP1ToP2Integration:
         names = {b.name for b in tm.trustBoundaries}
         assert not any(
             n in names for n in (
-                "Ledger storage ↔ TTL expiry",
-                "User input ↔ panic/unwrap DoS",
-                "Public function ↔ missing require_auth",
+                "Ledger storage to TTL expiry",
+                "User input to panic/unwrap DoS",
+                "Public function without require_auth",
                 "Cross-contract invoke boundary",
             )
         )
@@ -780,7 +780,7 @@ class TestBoundaryNameCollisionMerge:
         ])
         result = run_trust_boundaries(tmp_path, actors, {}, {}, {}, output_dir=tmp_path)
         priv = [b for b in result.trustBoundaries
-                if b.name == "Privileged role ↔ configuration"]
+                if b.name == "Privileged role to configuration"]
         assert len(priv) == 1
         assert priv[0].riskLevel == "high"
         assert "admin" in priv[0].validation

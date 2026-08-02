@@ -97,7 +97,7 @@ Each phase is a subcommand, and artifacts land under `audit-output/p{N}_{phase}/
 ```bash
 audit-core init ./target             # scaffold the audit-output/ tree
 audit-core scope-recon ./target      # p0: framework, contracts, upgrade model, provenance
-audit-core skeleton ./target         # p1: signature-level source map (read this first — token-cheap)
+audit-core skeleton ./target         # p1: signature-level source map (read this first, token-cheap)
 audit-core surface-scan ./target     # p1: protocol category, ERCs, actors, nSLOC
 audit-core scan-all ./target         # p3: every source-level detector → static-analysis.json
 audit-core run ./target              # the automated sweep, phases 0→3 end-to-end
@@ -157,7 +157,7 @@ The repo ships a complete, ready-to-run configuration:
 Approve the MCP server on first run, then drive with slash commands:
 
 ```
-/doctor                      # what external tools are installed (runs tools_report) — run FIRST
+/doctor                      # what external tools are installed (runs tools_report). Run FIRST
 /audit ./target              # full adaptive pipeline (phases 0→10), delegating to subagents
 /scope ./target              # a single phase (also /fingerprint, /threat-model, /triage, …)
 /pack-audit cairo ./target   # a non-EVM target (Solana, Cairo, Move, CosmWasm, …)

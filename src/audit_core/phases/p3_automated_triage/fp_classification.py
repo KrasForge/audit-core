@@ -61,43 +61,43 @@ _L2_KEYWORDS: frozenset[str] = chains.l2_names() | frozenset(_LEGACY_L2_KEYWORDS
 _STATIC_FP_RULES: list[tuple[str, str, str]] = [
     # Specific Slither reentrancy sub-variants must come BEFORE the generic
     # "reentrancy" rule so the more-specific match wins.
-    ("reentrancy-benign", "", "Slither reentrancy-benign — state change after CALL with no exploitable desync"),
-    ("reentrancy-events", "", "Slither reentrancy-events — event emission after external call; not exploitable"),
-    ("reentrancy", "view", "Reentrancy on view function — no state mutation"),
+    ("reentrancy-benign", "", "Slither reentrancy-benign: state change after CALL with no exploitable desync"),
+    ("reentrancy-events", "", "Slither reentrancy-events: event emission after external call, not exploitable"),
+    ("reentrancy", "view", "Reentrancy on view function: no state mutation"),
     ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
     ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
     ("unused-return", "", "Unused return value on known-safe call"),
-    ("strict-equality", "enum", "Strict equality on enum comparison — exact by design"),
-    ("missing-zero-check", "constructor", "Missing zero-address check in constructor — deployer controls input"),
-    ("constable-states", "", "State variable could be constant — informational"),
-    ("naming-convention", "", "Naming convention violation — style only"),
-    ("solc-version", "", "Compiler version pragma — informational"),
-    ("dead-code", "", "Dead code detection — informational"),
-    ("pragma", "", "Pragma-related finding — informational"),
-    ("assembly", "", "Inline assembly usage — flagged but may be intentional"),
-    ("similar-names", "", "Similar variable names — style only"),
-    ("too-many-digits", "", "Too many digits in literal — style only"),
-    ("external-function", "", "External function suggestion — optimization only"),
-    ("boolean-equal", "", "Boolean equality comparison — style only"),
+    ("strict-equality", "enum", "Strict equality on enum comparison: exact by design"),
+    ("missing-zero-check", "constructor", "Missing zero-address check in constructor: deployer controls input"),
+    ("constable-states", "", "State variable could be constant: informational"),
+    ("naming-convention", "", "Naming convention violation: style only"),
+    ("solc-version", "", "Compiler version pragma: informational"),
+    ("dead-code", "", "Dead code detection: informational"),
+    ("pragma", "", "Pragma-related finding: informational"),
+    ("assembly", "", "Inline assembly usage: flagged but may be intentional"),
+    ("similar-names", "", "Similar variable names: style only"),
+    ("too-many-digits", "", "Too many digits in literal: style only"),
+    ("external-function", "", "External function suggestion: optimization only"),
+    ("boolean-equal", "", "Boolean equality comparison: style only"),
 ]
 
 # Soroban / Rust equivalent — detector patterns from Clippy, cargo-audit, Semgrep
 _SOROBAN_STATIC_FP_RULES: list[tuple[str, str, str]] = [
-    ("needless_pass_by_value", "env", "Env passed by value — Soroban convention"),
-    ("too_many_arguments", "", "Too many arguments — common in contract entry points"),
-    ("missing_panics_doc", "", "Missing panics doc — informational"),
-    ("module_name_repetitions", "", "Module name repetition — style only"),
-    ("must_use_candidate", "", "Must-use candidate — informational"),
-    ("unused-import", "", "Unused import — informational"),
-    ("dead-code", "", "Dead code detection — informational"),
-    ("dead_code", "", "Dead code detection — informational"),
-    ("cast_possible_truncation", "wasm", "Integer truncation in wasm context — may be intentional"),
-    ("clippy::redundant_closure", "", "Redundant closure — style only"),
-    ("clippy::single_match", "", "Single match arm — style only"),
-    ("clippy::match_bool", "", "Match on bool — style only"),
-    ("unused_variables", "", "Unused variable — informational"),
-    ("clippy::len_without_is_empty", "", "Missing is_empty — style only"),
-    ("clippy::derive_partial_eq_without_eq", "", "Derive PartialEq without Eq — style only"),
+    ("needless_pass_by_value", "env", "Env passed by value: Soroban convention"),
+    ("too_many_arguments", "", "Too many arguments: common in contract entry points"),
+    ("missing_panics_doc", "", "Missing panics doc: informational"),
+    ("module_name_repetitions", "", "Module name repetition: style only"),
+    ("must_use_candidate", "", "Must-use candidate: informational"),
+    ("unused-import", "", "Unused import: informational"),
+    ("dead-code", "", "Dead code detection: informational"),
+    ("dead_code", "", "Dead code detection: informational"),
+    ("cast_possible_truncation", "wasm", "Integer truncation in wasm context: may be intentional"),
+    ("clippy::redundant_closure", "", "Redundant closure: style only"),
+    ("clippy::single_match", "", "Single match arm: style only"),
+    ("clippy::match_bool", "", "Match on bool: style only"),
+    ("unused_variables", "", "Unused variable: informational"),
+    ("clippy::len_without_is_empty", "", "Missing is_empty: style only"),
+    ("clippy::derive_partial_eq_without_eq", "", "Derive PartialEq without Eq: style only"),
 ]
 
 _TEST_PATH_SEGMENTS = (
@@ -415,7 +415,7 @@ def classify_context_fp(
                     and not any(neg in combined for neg in (
                         "no onlyowner", "missing onlyowner", "without onlyowner",
                         "not restricted", "unprotected", "lacks", "no ownable"))):
-                return f"Access control finding with Ownable guard — auth model is '{auth}'"
+                return f"Access control finding with Ownable guard: auth model is '{auth}'"
             # An actor name alone is too weak (the detector often names the
             # unprotected function). Require an explicit access-control modifier
             # token as positive evidence the function really is guarded before
@@ -424,8 +424,8 @@ def classify_context_fp(
                 for actor in context.get("actor_names", set()):
                     if actor in combined:
                         return (
-                            f"Access control finding on {actor}-guarded function "
-                            f"— auth model is '{auth}'"
+                            f"Access control finding on {actor}-guarded function: "
+                            f"auth model is '{auth}'"
                         )
 
     # ── initializer findings in non-upgradeable contracts ─────────────
@@ -435,7 +435,7 @@ def classify_context_fp(
     # generic reason instead. (#2726)
     if context.get("upgradeModel") and not context.get("is_upgradeable"):
         if "initializ" in det_lower:
-            return "Initializer finding in non-upgradeable contract — constructor suffices"
+            return "Initializer finding in non-upgradeable contract: constructor suffices"
 
     # ── upgrade-related findings in non-upgradeable contracts ──────────
     if context.get("upgradeModel") and not context.get("is_upgradeable"):
@@ -448,7 +448,7 @@ def classify_context_fp(
         if "low-level-call" in det_lower or "delegatecall" in det_lower:
             if "trusted" in combined or "internal" in combined:
                 return (
-                    f"Low-level call in {comp} architecture — "
+                    f"Low-level call in {comp} architecture: "
                     f"likely trusted internal dispatch"
                 )
 
@@ -458,7 +458,7 @@ def classify_context_fp(
             if "tstore" in combined or "tload" in combined or "transient" in combined:
                 return (
                     "Reentrancy finding on function using transient-storage "
-                    "reentrancy guard (EIP-1153) — guard clears automatically"
+                    "reentrancy guard (EIP-1153): guard clears automatically"
                 )
 
     # ── L2 sequencer-specific false positives ─────────────────────────
@@ -466,7 +466,7 @@ def classify_context_fp(
         if "block.timestamp" in det_lower or "timestamp" in det_lower:
             if "sequencer" in combined or "l2" in combined:
                 return (
-                    "Timestamp finding on L2 target — sequencer controls "
+                    "Timestamp finding on L2 target: the sequencer controls "
                     "block.timestamp, documented as accepted assumption"
                 )
 
@@ -485,15 +485,15 @@ def classify_context_fp(
             if _is_access_control_detector(det_lower):
                 if "require_auth" in combined:
                     return (
-                        "Access control finding on require_auth-guarded function "
-                        "— Soroban auth model active"
+                        "Access control finding on require_auth-guarded function: "
+                        "Soroban auth model active"
                     )
 
         # Checked arithmetic is the Rust default — overflow panics at runtime
         if "overflow" in det_lower or "underflow" in det_lower:
             if "checked" in combined or "saturating" in combined:
                 return (
-                    "Arithmetic overflow/underflow finding — Rust uses "
+                    "Arithmetic overflow/underflow finding: Rust uses "
                     "checked arithmetic by default (panics on overflow)"
                 )
 
@@ -501,7 +501,7 @@ def classify_context_fp(
         if "panic" in det_lower or "unwrap" in det_lower:
             if "require" in combined or "assert" in combined or "expect" in combined:
                 return (
-                    "Panic/unwrap finding in function with explicit guard — "
+                    "Panic/unwrap finding in function with explicit guard: "
                     "controlled abort path"
                 )
 
@@ -545,7 +545,7 @@ def classify_flow_spec_fp(
                 if ext_raw and ext_raw.lower() in combined:
                     return (
                         f"External call finding on documented trace spec "
-                        f"'{ts.get('flow', '')}' — call to {ext_raw} is expected"
+                        f"'{ts.get('flow', '')}': call to {ext_raw} is expected"
                     )
 
         # Match: finding risk already acknowledged in TraceSpec.risks
@@ -553,7 +553,7 @@ def classify_flow_spec_fp(
             if risk_raw and risk_raw.lower() in combined:
                 return (
                     f"Finding risk already documented in trace spec "
-                    f"'{ts.get('flow', '')}' — acknowledged risk: {risk_raw}"
+                    f"'{ts.get('flow', '')}', acknowledged risk: {risk_raw}"
                 )
 
     # ── flow specs: documented edge cases & preconditions ─────────────
@@ -570,7 +570,7 @@ def classify_flow_spec_fp(
             if hits >= _FLOW_SPEC_MIN_OVERLAP:
                 return (
                     f"Finding matches documented edge case in flow spec "
-                    f"'{fs.get('flow', '')}' — {edge[:80]}"
+                    f"'{fs.get('flow', '')}': {edge[:80]}"
                 )
 
         # Match: finding about a precondition that's documented
@@ -582,7 +582,7 @@ def classify_flow_spec_fp(
             if hits >= _FLOW_SPEC_MIN_OVERLAP:
                 return (
                     f"Finding matches documented precondition in flow spec "
-                    f"'{fs.get('flow', '')}' — {pre[:80]}"
+                    f"'{fs.get('flow', '')}': {pre[:80]}"
                 )
 
     return None
@@ -849,7 +849,7 @@ def run_fp_classification(
 
     _log(
         f"dismissed {dismissed_count} suspicious, "
-        f"demoted {demoted_count} confirmed → dismissed"
+        f"demoted {demoted_count} confirmed to dismissed"
     )
 
     # ── merge dismissed lists ───────────────────────────────────────────
@@ -895,7 +895,7 @@ def _build_summary(
     context: dict,
 ) -> list[str]:
     lines = [
-        "=== Phase 3.2.3 — False Positive Classification ===",
+        "=== Phase 3.2.3: False Positive Classification ===",
         "",
         f"Context: authModel={context['authModel']!r}, "
         f"upgradeModel={context['upgradeModel']!r}, "
@@ -908,10 +908,10 @@ def _build_summary(
         "--- Newly Dismissed ---",
     ]
     for d in new_dismissed:
-        lines.append(f"  [{d.detector}] {d.file}:{d.line} — {d.dismissalReason}")
+        lines.append(f"  [{d.detector}] {d.file}:{d.line}: {d.dismissalReason}")
     lines.append("")
     lines.append("--- Remaining Suspicious ---")
     for s in suspicious:
-        lines.append(f"  [{s.detector}] {s.file}:{s.line} — {s.reason}")
+        lines.append(f"  [{s.detector}] {s.file}:{s.line}: {s.reason}")
     lines.append("")
     return lines

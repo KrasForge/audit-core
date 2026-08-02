@@ -255,7 +255,7 @@ def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
             continue
         seq = [str(s).strip() for s in (vf.get("callSequence") or []) if str(s).strip()]
         if seq:
-            scenario = "Attacker call sequence: " + " → ".join(seq)
+            scenario = "Attacker call sequence: " + ", then ".join(seq)
         else:
             scenario = str(vf.get("redTeamReason") or "").strip()
         if not scenario:
@@ -682,7 +682,7 @@ def run_automated_report_prep(
     findings = merge_findings_by_locus(findings)
     if len(findings) != pre_merge:
         _log(
-            f"── cross-tier dedup: {pre_merge} → {len(findings)} findings "
+            f"── cross-tier dedup: {pre_merge} findings down to {len(findings)} "
             f"({pre_merge - len(findings)} merged) ──"
         )
 

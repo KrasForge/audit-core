@@ -57,23 +57,23 @@ NONINC = "non-increasing"
 TOP = "unknown"
 
 _NO_FUNCTIONS = (
-    "no functions supplied — every variable would join to 'const', which reads as "
-    "a proof that nothing moves rather than as an analysis that never ran")
-_NO_STATE_VARS = "no state variables supplied — there is no transition to abstract"
+    "no functions supplied, so every variable would join to 'const', which reads "
+    "as a proof that nothing moves rather than as an analysis that never ran")
+_NO_STATE_VARS = "no state variables supplied, so there is no transition to abstract"
 _WRAPPING_ARITHMETIC = (
-    "arithmetic is unchecked for this target (pragma <0.8 without SafeMath) — "
-    "an addition that wraps is not monotone, so no direction can be established")
+    "arithmetic is unchecked for this target (pragma <0.8 without SafeMath). "
+    "An addition that wraps is not monotone, so no direction can be established")
 
 # Why a whole function's effect on *any* variable is ⊤.
 _ASSEMBLY = (
-    "writes through assembly — an sstore names a slot, not a variable, so a write "
+    "writes through assembly. An sstore names a slot, not a variable, so a write "
     "this analysis cannot see may move any of them")
 _DELEGATECALL = (
-    "delegatecalls — the callee writes this contract's storage, and its transition "
+    "delegatecalls. The callee writes this contract's storage, and its transition "
     "relation is not part of the supplied function set")
 # Why a function's recognised writes are ⊤ even though they parse.
 _UNCHECKED = (
-    "writes inside an unchecked block — wrapping arithmetic can move a value in "
+    "writes inside an unchecked block. Wrapping arithmetic can move a value in "
     "either direction, and the line-oriented IR cannot tell which writes are in it")
 
 _ASSEMBLY_RE = re.compile(r"\bassembly\b|\bsstore\s*\(")
@@ -328,8 +328,8 @@ class MonotonicityResult:
         if self.withheld:
             note += (f"; {len(self.withheld)} variable(s) withheld as outside the "
                      "domain rather than approximated")
-        note += ("; a direction is relative to the supplied function set — a write "
-                 "in a function that was not passed in is not accounted for")
+        note += ("; a direction is relative to the supplied function set, and a "
+                 "write in a function that was not passed in is not accounted for")
         return note
 
     def to_dict(self) -> dict:
@@ -370,9 +370,9 @@ def _unanalysable(name: str, vtype: str, is_const: bool) -> str:
     if not name:
         return "unnamed declaration"
     if is_const:
-        return "constant / immutable — not storage, so there is no transition"
+        return "constant / immutable, not storage, so there is no transition"
     if not _UINT_TYPE_RE.match(vtype.strip()):
-        return (f"declared {vtype or 'without a type'} — the domain is defined for "
+        return (f"declared {vtype or 'without a type'}. The domain is defined for "
                 "unsigned integer scalars, whose order is total and whose "
                 "arithmetic reverts instead of wrapping")
     return ""

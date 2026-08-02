@@ -18,9 +18,10 @@ Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writ
 
 **Apply, STE-flavored mode.** General audit prose:
 - `report.md`, the executive summary, per-finding narrative, PR and issue text, `docs/`.
+- **The comments inside a PoC.** Phase 8 inlines the PoC file *verbatim* into the submission (`immunefi_reports.py`), so a triager reads every comment the PoC author wrote. Those comments were the one report-facing surface with no linter at all, because the default mode strips them before scoring. Lint them on their own: `ste_lint.py --comments path/to/Exploit.t.sol`. The two scores are not comparable, and the comment score must never be folded into a document's score, which is the exact mismeasurement `strip_code` was added to fix. PoC comments carry `file:line` references and mechanism claims that are as load-bearing as anything in the finding text, so the fact-preservation rules below apply in full.
 
 **Do NOT apply:**
-- **Solidity or Python source, identifiers, command syntax.** Never rewrite a PoC. It is evidence, and editing it invalidates the proof.
+- **Solidity or Python source, identifiers, command syntax.** Never rewrite PoC *code*. It is evidence, and editing it invalidates the proof. This is a rule about code: change the code and it no longer proves the same thing. A comment does not compile and does not affect the assertion, so the comments are in scope (above) and the code is not.
 - **This repo's code comments and docstrings.** audit-core's comments carry causal narrative (*"this used to X, which hid Y on engagement Z, so now W (#NNNN)"*), and that is the most valuable thing in the codebase. STE strips exactly that. The upstream rule "do not flatten a known author voice" covers this; treat it as absolute here.
 - **Calibrated uncertainty in a finding.** "A C4 judge could reasonably invalidate this as trusted-admin" is 20+ words with a stacked modal, and it is precisely correct. Never compress a hedge into false confidence.
 
@@ -62,9 +63,16 @@ Every other rule below applies in **both** modes: the plain-word list, active vo
 
 STE bans semicolons and says nothing about the rest of this. Upstream names the em dash and then leaves the rule out: *"add 'no em dash' yourself if you want it gone."* This copy adds it, and the linter scores it. **Remove all of these:**
 
-- **Em dashes (`—`, `–`).** The single most recognisable machine-writing signal. See the conversion guide below.
+- **Em dashes and en dashes** (`U+2014`, `U+2013`). The single most recognisable machine-writing signal. Zero is the target, and this file holds itself to it: the characters are named by code point above rather than typed, because a rule that prints the thing it bans cannot be checked against itself. See the conversion guide below. The one exception is an en dash between two numbers or identifiers (`#2044`, `#2051` as a range, `$25k` to `$100k`, `10` to `20%`), which is a range and correct typography.
 - **Decorative bold.** Bold that leads a line, a list item, or a table cell is a structural label and stays. Bold applied to an ordinary noun phrase mid-sentence is decoration: delete the markers, keep the words.
-- **Arrows in prose** where a word is meant: `classification → impact category` becomes `classification to an impact category`. Arrows that are genuine **sequence notation** stay: `enabler → pivot → extractor`, `p0 → p10`, `propose → apply`, or a pipeline in a table. Those carry meaning a word does not.
+- **Arrow glyphs** (`→ ← ↔ ⇄ ⇒ ⇔ ↦`) anywhere outside code. They are typographic shorthand, not English. Replace every one with words. An earlier version of this skill said "genuine sequence notation may stay"; that carve-out is withdrawn, because in practice it kept 623 arrows in this repo's docs. Arrows inside a fenced block, an inline span or an indented block are real notation and are neither scored nor touched: an ASCII pipeline diagram stays exactly as drawn.
+
+  | shape | convert to | example |
+  |---|---|---|
+  | pair mapping | "to", "maps to", "becomes" | "Immunefi TVL to payout band" |
+  | writes or produces | "writes", "produces", "into" | "`ScopeArtefact` writes `scope.json`" |
+  | multi-step chain | "then", or a comma list | "scoping, then fingerprinting, then triage" |
+- **The middle dot** (`·`) used as a separator. Same family as the arrow: it stands in for punctuation the sentence should just use. `Status: **Accepted** · Relates to: #1984` becomes `Status: **Accepted**. Relates to: #1984`. A list of classes or links takes commas, and a heading takes parentheses. Check first whether a given glyph is *data* rather than a separator. In this repo 48 table cells held a lone dash meaning "absent", which is data, not punctuation. The answer there was not to keep the glyph but to write the word: the cells now read `none`, and the legend defines that word. A glyph carrying meaning still has to go. It just has to be replaced by the meaning rather than deleted.
 - **Filler vocabulary:** delve, tapestry, realm, ever-evolving, landscape of, navigating the, testament to, underscores the, at the end of the day, when it comes to, let's dive in, without further ado, unlock/harness the power, elevate your, game changer, deep dive into.
 - **Empty closers:** In conclusion, In summary, To summarize, All in all, In essence, At its core. Delete the sentence or state the actual conclusion.
 - **"Not just X, it's Y"** and "not only … but also". State the thing.

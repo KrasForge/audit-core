@@ -233,7 +233,7 @@ import {{Test}} from "forge-std/Test.sol";
 /// A message the relayer holds and can delay / reorder / drop / duplicate / replay.
 struct XMsg {{ uint32 srcEid; uint32 dstEid; bytes payload; bytes32 guid; bool delivered; }}
 
-/// The endpoint the fuzzer drives adversarially — this is the load-bearing piece:
+/// The endpoint the fuzzer drives adversarially. This is the load-bearing piece:
 /// the delivery semantics it enforces (or doesn't) decide which attacks are real.
 contract MockRelayer {{
     XMsg[] public queue;
@@ -272,7 +272,7 @@ contract TwoInstanceCrossChain{tgt}Test is Test {{
 
     // ── the cross-instance invariant the reorder/replay Highs violate ──
     // These bodies were comment-only, and this file lands in
-    // `test/audit-core/` — exactly the glob `invariant_harness.run_invariants`
+    // `test/audit-core/`, exactly the glob `invariant_harness.run_invariants`
     // fuzzes (`forge test --match-path test/audit-core/*`). An empty
     // `invariant_*` body passes vacuously, so forge reported
     // `[PASS] invariant_conservationAcrossInstances()` and the Σ-conservation
@@ -323,7 +323,7 @@ def run_two_instance_harness(
         # scaffolded". (#2326)
         note = (
             "no cross-instance surface (no cross-instance invariants or message "
-            "edges) — two-instance harness not applicable"
+            "edges), so the two-instance harness is not applicable"
         )
         _log(note)
         result = TwoInstanceHarness(
@@ -373,7 +373,7 @@ def run_two_instance_harness(
     todos = []
     if not ctor_types:
         todos.append(
-            f"check the generated `new {target}()` deploy — no constructor "
+            f"check the generated `new {target}()` deploy: no constructor "
             f"signature was found, so both instances deploy with no arguments"
         )
     if not edges:
@@ -404,7 +404,7 @@ def run_two_instance_harness(
         f"cross-instance invariant(s)"
         + (f"; {len(todos)} wiring gap(s) remain (scaffolded != verified)"
            if todos else
-           "; every wiring input was derivable — the harness compiles without "
+           "; every wiring input was derivable, so the harness compiles without "
            "hand editing, but 'runnable' is still not 'run'")
     )
     _log(note)

@@ -241,7 +241,7 @@ def _harness(bound: list[BoundAddress], scenarios: list[ForkScenario], block: in
         ident = re.sub(r"[^A-Za-z0-9_]", "_", sc.kind)
         lines += [
             "",
-            f"    // {sc.id} {sc.kind} — {sc.target}",
+            f"    // {sc.id} {sc.kind}: {sc.target}",
             f"    function test_fork_{ident}_{sc.id}() public {{",
             f"        // {sc.description}",
             "        // TODO: exercise the scenario against forked state and assert",
@@ -322,7 +322,8 @@ def run_fork_testing(
         f"{len(bound)} bound address(es)"
     )
     if not bound:
-        notes += "; no on-chain addresses in scope — scenarios derive from value-flow signals"
+        notes += ("; no on-chain addresses in scope, so scenarios derive from "
+                  "value-flow signals")
     if rpc_required:
         notes += "; set FORK_RPC_URL to run the harness"
     if tool_invoked:
@@ -330,7 +331,7 @@ def run_fork_testing(
         notes += (
             "; `forge build` ran on the target repo"
             + ("" if build_ok else " and failed")
-            + " — the generated harness is not part of that build"
+            + ", and the generated harness is not part of that build"
         )
 
     result = ForkTesting(

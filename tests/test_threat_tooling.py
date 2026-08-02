@@ -414,8 +414,8 @@ class TestRunStrideMatrix:
         # STRIDE clusters produced for *every* boundary.
         assert covered == {b["name"] for b in self._BOUNDARIES}
         for c in clusters:
-            assert " — " in c.name
-            assert c.name.rsplit(" — ", 1)[1] in elements
+            assert ": " in c.name
+            assert c.name.rsplit(": ", 1)[1] in elements
 
     def test_recurring_element_promoted_to_top_bug_class(self):
         # elevation-of-privilege fires on all three boundaries (proxy/upgrade,
@@ -1912,7 +1912,7 @@ class TestStrideSetKeywordOvermatch:
         # A genuine tampering boundary ("unprotected setter") still fires via the
         # retained "setter" keyword — the fix removes only the over-broad "set".
         clusters, _ = run_stride_matrix([{"name": "Unprotected setter for oracle"}])
-        tampering = [c for c in clusters if c.name.endswith("— tampering")]
+        tampering = [c for c in clusters if c.name.endswith(": tampering")]
         assert tampering
 
 

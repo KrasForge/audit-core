@@ -1,13 +1,13 @@
 # Troubleshooting
 
-Problem → cause → fix for the failure modes you actually hit running `audit-core`
+Problem, cause, then fix for the failure modes you actually hit running `audit-core`
 (install/import, the MCP server, external data sources, skipped tools, missing
 artifacts, terse output, non-EVM packs, and redaction), plus a short FAQ. This
 complements the *Common gotchas* list in
 [getting started](getting-started.md#common-gotchas); the entries here go deeper
 and add the ones that only show up mid-run.
 
-Every entry is **Symptom** (what you see) → **Cause** → **Fix** (concrete
+Every entry gives the **Symptom** (what you see), the **Cause**, then the **Fix** (concrete
 commands). Start with the quick index, then jump to the section.
 
 ## Quick index
@@ -43,7 +43,7 @@ or with **`src/` on `PYTHONPATH`**. This is the single most common setup failure
 
 ```bash
 pip install -e .                                  # preferred: registers the package + console scripts
-# — or, if a system-package conflict blocks the editable install —
+# or, if a system-package conflict blocks the editable install:
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
 
@@ -66,7 +66,7 @@ full env-var story see [configuration](configuration.md).
 
 ```bash
 pip install -e .                          # creates `audit-core` + `audit-core-mcp`
-# — or bypass the scripts entirely —
+# or bypass the scripts entirely:
 PYTHONPATH=src python -m audit_core.cli --help
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
@@ -82,7 +82,7 @@ degrades gracefully. A bare interpreter does not have it.
 
 ```bash
 pip install -e .                          # pulls in mcp>=1.0.0
-# — or, if the editable install is blocked —
+# or, if the editable install is blocked:
 pip install --ignore-installed 'mcp>=1.0.0'
 ```
 
@@ -261,7 +261,7 @@ reported as "clean". The degraded-tracked artifacts are
 ```bash
 audit-core tools                 # ✓/✗ availability table, grouped by category + phase
 audit-core tools --json          # machine-readable {tools[], phaseSummary[], available, total}
-# in Claude Code: /doctor   (runs the tools_report MCP tool — same registry)
+# in Claude Code: /doctor   (runs the tools_report MCP tool, same registry)
 bash scripts/install-audit-toolchains.sh   # installs the common load-bearing binaries
 ```
 
@@ -271,7 +271,7 @@ runs, the degraded result becomes a real one, no reconfiguration.
 > **Do not confuse `tools` with `doctor`.** `audit-core tools` (CLI) /
 > `tools_report` (MCP) / `/doctor` (slash) report **external-tool availability**.
 > `audit-core doctor` (CLI) is a *different* command: a **cross-artefact
-> consistency linter** that checks a *completed run* for producer→consumer
+> consistency linter** that checks a *completed run* for producer-to-consumer
 > breaks and exits non-zero on a 🔴. If you want "what is installed", you want
 > `audit-core tools`. Full contract: [external tools](external-tools.md).
 
@@ -351,7 +351,7 @@ returns a short digest, to save context across a multi-phase run.
 ```text
 # read the resource the digest points at:
 audit://static-analysis            # (open the audit://<name> URI from the digest)
-# — or switch the whole session to full inline JSON:
+# or switch the whole session to full inline JSON:
 set_verbosity("full")
 ```
 
@@ -401,7 +401,7 @@ the fail-closed redaction guard first:
 ```python
 from audit_core.redact import redact, redact_obj, contains_secret
 
-contains_secret(text)     # True iff the text still contains a secret — gate before publishing
+contains_secret(text)     # True iff the text still contains a secret. Gate before publishing
 redact(text)              # scrub one string; secrets masked as [REDACTED]
 redact_obj(artifact)      # recurse dict/list/tuple, scrubbing every string leaf (keys preserved)
 ```

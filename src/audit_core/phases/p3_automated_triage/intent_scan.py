@@ -149,7 +149,7 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
                     f"{name} consumes filler-supplied originData/fillerData "
                     "without validating it against the resolved order; the filler "
                     "controls those bytes, so it can settle terms the user never "
-                    "signed — bind the decoded data to the resolved order "
+                    "signed. Bind the decoded data to the resolved order "
                     "(keccak/orderId) before acting on it"))
 
             # 2. settlement trusts an oracle/attestation with no replay binding.
@@ -175,7 +175,7 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
                     "missing-deadline-enforcement", path, line, f"function {name}",
                     f"{name} settles an order whose model carries a "
                     "fillDeadline/openDeadline, but the function never enforces "
-                    "expiry; a stale order stays fillable forever — require "
+                    "expiry; a stale order stays fillable forever. Require "
                     "block.timestamp <= the order deadline"))
 
             # 4. repayment address taken from filler input with no order binding.
@@ -190,7 +190,7 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
                     line + body.count("\n", 0, mv.start()), mv.group(0).strip(),
                     f"{name} pays out to an address derived from filler-supplied "
                     "input with no validation; the filler can redirect the "
-                    "repayment/settlement — take the recipient from the resolved "
+                    "repayment/settlement. Take the recipient from the resolved "
                     "order and check it"))
     return issues
 

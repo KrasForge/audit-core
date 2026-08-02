@@ -285,8 +285,8 @@ def _checklist_issue(
         f"challenges from a transcript that cannot be statically reconstructed "
         f"({cause}). This is a weak-Fiat-Shamir (\"Frozen Heart\") review "
         "checklist, not a pass: confirm by hand that the transcript absorbs "
-        f"every EXPECTED value [{expected_str}] — all public inputs and every "
-        "prover commitment / round message — BEFORE the corresponding challenge "
+        f"every EXPECTED value [{expected_str}], all public inputs and every "
+        "prover commitment / round message, BEFORE the corresponding challenge "
         "is drawn. A value the prover controls that is absorbed after (or never) "
         "lets it grind the challenge and forge a proof (4.19 / 5.12 lane)")
 

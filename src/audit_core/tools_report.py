@@ -43,14 +43,14 @@ def _importable(module: str) -> bool:
 
 # Ordered phase labels for grouping/summary.
 PHASE_LABELS: dict[str, str] = {
-    "p0": "Phase 0 — Scoping",
-    "p1": "Phase 1 — Fingerprinting",
-    "p2": "Phase 2 — Threat modeling",
-    "p3": "Phase 3 — Automated triage",
-    "p4": "Phase 4 — Manual review",
-    "p5": "Phase 5 — Dynamic analysis",
-    "p6": "Phase 6 — Exploit development",
-    "p9": "Phase 9 — Remediation",
+    "p0": "Phase 0 scoping",
+    "p1": "Phase 1 fingerprinting",
+    "p2": "Phase 2 threat modeling",
+    "p3": "Phase 3 automated triage",
+    "p4": "Phase 4 manual review",
+    "p5": "Phase 5 dynamic analysis",
+    "p6": "Phase 6 exploit development",
+    "p9": "Phase 9 remediation",
 }
 
 
@@ -236,7 +236,7 @@ TOOLS: list[ToolSpec] = [
     # container without Node therefore reconciled those phases as complete
     # while the build/coverage lanes silently no-oped. (#3104)
     ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
-             install="install Node.js 18+ — npx ships with npm"),
+             install="install Node.js 18+, npx ships with npm"),
     # `npm` had no ToolSpec either, so the binary three lanes shell out to was
     # invisible to the same surfaces: p1 `dependency_scan` and p4
     # `check_dependency_cves` both run `npm audit`, and p3
@@ -245,7 +245,7 @@ TOOLS: list[ToolSpec] = [
     # reconciled those lanes as complete while they silently no-oped — a missing
     # dependency-CVE scan reading as "no CVEs". (#2469)
     ToolSpec("npm", "npm", "Toolchain", ("p1", "p3", "p4"),
-             install="install Node.js 18+ — npm ships with Node.js"),
+             install="install Node.js 18+, npm ships with Node.js"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
              install="cargo install bulloak"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
@@ -362,7 +362,7 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
             # For a missing tool, show the one-line install hint so the report is
             # actionable — "how to install what's degraded", not just "what's degraded".
             if not r["available"] and r.get("install"):
-                lines.append(f"      → install: {r['install']}")
+                lines.append(f"      install: {r['install']}")
         lines.append("")
 
     # Per-phase ✓/✗ view. This section used to be counts only, so the report

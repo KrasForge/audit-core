@@ -125,7 +125,7 @@ def _drift_items(spec_drift: object) -> list[SpecConformanceItem]:
                 f"Docs claim \"{claim}\" but the code "
                 f"{actual or 'appears to differ'}"
                 + (f" ({location})" if location else "")
-                + " — resolve the spec-vs-code gap"
+                + ". Resolve the spec-vs-code gap"
             ),
             severity=_norm_sev(d.get("severity", ""), "high"),
         ))
@@ -158,7 +158,7 @@ def _threat_drift_items(spec_drift_findings: object) -> list[SpecConformanceItem
                 f"Docs claim \"{expected}\" but the code "
                 f"{actual or 'appears to differ'}"
                 + (f" ({layer} layer)" if layer else "")
-                + " — resolve the spec-vs-code gap"
+                + ". Resolve the spec-vs-code gap"
             ),
             severity=_norm_sev(d.get("severity", ""), "high"),
         ))
@@ -498,7 +498,7 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                 enforcedAt=[],
                 reviewerPrompt=(
                     f"Flow \"{flow}\": the code does not enforce the reconstructed "
-                    f"flowSpec's {', '.join(missing)} — a spec-required "
+                    f"flowSpec's {', '.join(missing)}. A spec-required "
                     f"guard/write/event is missing; confirm the gap and file a "
                     f"finding if real"
                 ),
@@ -512,8 +512,8 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
                 enforcedAt=[],
                 reviewerPrompt=(
                     f"Flow \"{flow}\": code covers the reconstructed flowSpec's "
-                    f"preconditions, transitions, postconditions and events — "
-                    f"confirm each guard/event is semantically correct, not merely "
+                    f"preconditions, transitions, postconditions and events. "
+                    f"Confirm each guard/event is semantically correct, not merely "
                     f"present"
                 ),
                 severity="informational",
@@ -596,7 +596,7 @@ def run_business_logic_review(
     # A size-capped haystack means the flow diff did not run — that must never
     # read as "the flows are fine", so the withheld diff is recorded. (#2422)
     if source_withheld and _as_list(threat_model.get("flowSpecs")):
-        notes += f"; flowSpec conformance withheld — {source_withheld}"
+        notes += f"; flowSpec conformance withheld: {source_withheld}"
 
     result = BusinessLogicReview(
         items=items,

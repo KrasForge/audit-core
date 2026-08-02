@@ -648,7 +648,7 @@ def run_review_planning(
         result.notes = f"{result.notes}; {scope_note}" if result.notes else scope_note
 
     lines = [
-        "=== Phase 2.2 — Review Planning and Prioritization ===",
+        "=== Phase 2.2: Review Planning and Prioritization ===",
         "",
         f"Total entry points: {len(entry_points)}",
         f"Untested paths: {len(untested)}",

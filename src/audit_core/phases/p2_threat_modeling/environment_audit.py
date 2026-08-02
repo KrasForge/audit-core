@@ -43,7 +43,7 @@ _WEIRD_ERC20_BEHAVIOURS: list[tuple[str, str, str]] = [
     (
         "fee-on-transfer",
         "ERC-20 tokens do not charge fee on transfer",
-        "Accounting mismatch — actual received ≠ amount sent",
+        "Accounting mismatch: actual received ≠ amount sent",
     ),
     (
         "rebasing",
@@ -286,7 +286,7 @@ _SOROBAN_TOKEN_BEHAVIOURS: list[tuple[str, str, str]] = [
     (
         "missing-require-auth",
         "All token mutation functions call require_auth on the appropriate Address",
-        "Unauthorized transfers or approvals — anyone can move tokens",
+        "Unauthorized transfers or approvals: anyone can move tokens",
     ),
     (
         "ttl-expiry",
@@ -365,7 +365,7 @@ def _assumptions_from_soroban_fingerprint(
         results.append(EnvironmentAssumption(
             assumption="Ledger entry TTLs are extended before expiry for all critical data",
             enforcedInCode=False,
-            breakageConsequence="Expired ledger entries permanently lost — state corruption or fund loss",
+            breakageConsequence="Expired ledger entries permanently lost: state corruption or fund loss",
         ))
 
     if storage.get("temporary", 0) > 0:
@@ -398,7 +398,7 @@ def _assumptions_from_soroban_fingerprint(
         results.append(EnvironmentAssumption(
             assumption="WASM upgrade is auth-gated and cannot be called by unauthorized addresses",
             enforcedInCode=False,
-            breakageConsequence="Unauthorized contract replacement — complete takeover",
+            breakageConsequence="Unauthorized contract replacement: complete takeover",
         ))
         results.append(EnvironmentAssumption(
             assumption="Storage layout is compatible across WASM upgrades",
@@ -432,23 +432,23 @@ _RS_DEPENDENCY_PATTERNS: list[tuple[re.Pattern[str], str, str, bool, str]] = [
     (
         re.compile(r"token::Client"),
         "token-client",
-        "Token client instantiation — cross-contract token operation",
+        "Token client instantiation: cross-contract token operation",
         True,
-        "cross-contract token call — callee can be attacker-controlled if address is user-supplied",
+        "cross-contract token call: callee can be attacker-controlled if address is user-supplied",
     ),
     (
         re.compile(r"token::StellarAssetClient"),
         "stellar-asset-client",
-        "Stellar asset client — native asset operations",
+        "Stellar asset client: native asset operations",
         True,
-        "Stellar asset interaction — ensure mint/burn/clawback admin trust is verified",
+        "Stellar asset interaction: ensure mint/burn/clawback admin trust is verified",
     ),
     (
         re.compile(r"env\.invoke_contract"),
         "cross-contract-invoke",
         "Raw cross-contract invocation",
         True,
-        "raw invoke — return value must be validated, callee address must be trusted",
+        "raw invoke: return value must be validated, callee address must be trusted",
     ),
     (
         # `token::Client::new(&env, &addr)` — the canonical Soroban idiom — also
@@ -461,35 +461,35 @@ _RS_DEPENDENCY_PATTERNS: list[tuple[re.Pattern[str], str, str, bool, str]] = [
         "client-instantiation",
         "Contract client instantiation",
         False,
-        "client from address — verify address source is trusted (not user-supplied)",
+        "client from address: verify address source is trusted (not user-supplied)",
     ),
     (
         re.compile(r"env\.storage\(\)\.persistent\(\)\.get"),
         "persistent-storage-read",
         "Persistent ledger storage read",
         False,
-        "persistent storage — may return None if TTL expired",
+        "persistent storage: may return None if TTL expired",
     ),
     (
         re.compile(r"env\.storage\(\)\.temporary\(\)\.get"),
         "temporary-storage-read",
         "Temporary ledger storage read",
         False,
-        "temporary storage — expected to expire, must handle None/missing case",
+        "temporary storage: expected to expire, must handle None/missing case",
     ),
     (
         re.compile(r"env\.ledger\(\)\.timestamp\(\)"),
         "ledger-timestamp",
         "Ledger timestamp dependency",
         False,
-        "ledger timestamp — validator-controlled, ±5s accuracy, do not use for fine-grained timing",
+        "ledger timestamp: validator-controlled, ±5s accuracy, do not use for fine-grained timing",
     ),
     (
         re.compile(r"env\.ledger\(\)\.sequence\(\)"),
         "ledger-sequence",
         "Ledger sequence number dependency",
         False,
-        "ledger sequence — block-based ordering, not guaranteed to be monotonic intervals",
+        "ledger sequence: block-based ordering, not guaranteed to be monotonic intervals",
     ),
 ]
 
@@ -583,7 +583,7 @@ def _scan_soroban_external_state_dependencies(
                     inTxManipulable=manipulable,
                     validationFound=validated,
                     risk=risk,
-                    note=" — ".join(p for p in note_parts if p),
+                    note=". ".join(p for p in note_parts if p),
                 ))
 
     return results
@@ -602,14 +602,14 @@ def _assumptions_from_fingerprint(fingerprint: dict) -> list[EnvironmentAssumpti
         results.append(EnvironmentAssumption(
             assumption="ERC-20 tokens have standard transfer behaviour (no fee-on-transfer, no rebasing)",
             enforcedInCode=False,
-            breakageConsequence="Accounting mismatch — actual balance differs from expected",
+            breakageConsequence="Accounting mismatch: actual balance differs from expected",
         ))
 
     if any("777" in e or "1363" in e for e in erc_lower):
         results.append(EnvironmentAssumption(
             assumption="Token callbacks (ERC-777/1363) do not re-enter protocol state",
             enforcedInCode=False,
-            breakageConsequence="Reentrancy — state corruption before settlement",
+            breakageConsequence="Reentrancy: state corruption before settlement",
         ))
 
     if any("4626" in e for e in erc_lower):
@@ -718,7 +718,7 @@ def _assumptions_from_value_flow(value_flow: dict) -> list[EnvironmentAssumption
     token = value_flow.get("tokenSurface", {})
     if token.get("feeOnTransfer"):
         results.append(EnvironmentAssumption(
-            assumption="Fee-on-transfer tokens are handled — actual received ≠ amount sent",
+            assumption="Fee-on-transfer tokens are handled: actual received ≠ amount sent",
             enforcedInCode=False,
             breakageConsequence="Balance discrepancy leads to insolvency or stuck funds",
         ))
@@ -943,11 +943,11 @@ _VALIDATION_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 _RISK_NOTES: dict[str, str] = {
-    "price-feed": "spot price — flash-loan manipulable if single source, no staleness check",
-    "reserve-query": "pool reserves — sandwichable, should not be used for pricing",
-    "vault-state": "vault share price — donation-attackable, needs time-weighted protection",
-    "balance-check": "raw balance — force-send ETH / airdrop can inflate, avoid for accounting invariants",
-    "registry-lookup": "registry address — governance-mutable, verify returned address is a contract",
+    "price-feed": "spot price: flash-loan manipulable if single source, no staleness check",
+    "reserve-query": "pool reserves: sandwichable, should not be used for pricing",
+    "vault-state": "vault share price: donation-attackable, needs time-weighted protection",
+    "balance-check": "raw balance: force-send ETH / airdrop can inflate, avoid for accounting invariants",
+    "registry-lookup": "registry address: governance-mutable, verify returned address is a contract",
 }
 
 
@@ -1122,7 +1122,7 @@ def _scan_external_state_dependencies(
                     note_parts.append("no validation detected")
                 if temporal == "cross-block" and not multiblock:
                     note_parts.append(
-                        "cross-block manipulable — add multi-block protection "
+                        "cross-block manipulable: add multi-block protection "
                         "(TWAP / commit-reveal / staleness bound)"
                     )
 
@@ -1136,7 +1136,7 @@ def _scan_external_state_dependencies(
                     temporalWindow=temporal,
                     multiBlockProtected=multiblock,
                     risk=risk,
-                    note=" — ".join(p for p in note_parts if p),
+                    note=". ".join(p for p in note_parts if p),
                 ))
 
     return results
@@ -1356,7 +1356,7 @@ def run_environment_audit(
     is_soroban = "soroban" in framework
 
     if is_soroban:
-        _log("Soroban target detected — using Soroban assumption heuristics")
+        _log("Soroban target detected: using Soroban assumption heuristics")
         assumptions.extend(_assumptions_from_soroban_fingerprint(fingerprint))
         assumptions.extend(_assumptions_from_soroban_token(fingerprint))
     else:
@@ -1402,7 +1402,7 @@ def run_environment_audit(
                 setattr(result, key, val)
 
     lines = [
-        "=== Phase 2.1.3 — Environment and Assumption Audit ===",
+        "=== Phase 2.1.3: Environment and Assumption Audit ===",
         "",
         f"Total assumptions: {len(assumptions)}",
         f"Total external state dependencies: {len(ext_deps)}",

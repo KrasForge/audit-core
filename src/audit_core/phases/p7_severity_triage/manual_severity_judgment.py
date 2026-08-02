@@ -197,7 +197,7 @@ def apply_sherlock_loss_floor(
             f"Sherlock 7.3.3 strict-Medium floor: loss ${loss_usd:,.0f}"
             + (f" ({rel:.4%} of TVL)" if rel is not None else "")
             + f" below Medium floor (≥${th['medAbs']:,.0f} and ≥{th['medRel']:.4%})"
-            f" — invalid"
+            f", which is invalid"
         )
 
     # Clears Medium; a High that fails the High floor drops to Medium.
@@ -206,7 +206,7 @@ def apply_sherlock_loss_floor(
             f"Sherlock 7.3.3 High floor: loss ${loss_usd:,.0f}"
             + (f" ({rel:.4%} of TVL)" if rel is not None else "")
             + f" clears Medium but is below High floor (≥{th['highRel']:.2%})"
-            f" — capped at Medium"
+            f", so it is capped at Medium"
         )
 
     return sev, ""
@@ -833,7 +833,7 @@ def apply_platform_overrides(
             mapped = _PLATFORM_LABEL_MAP.get(eff_platform, {}).get(cur)
             if mapped and mapped != cur:
                 notes.append(
-                    f"{eff_platform} rubric: internal grade {cur} → {mapped}"
+                    f"{eff_platform} rubric: internal grade {cur} maps to {mapped}"
                 )
                 tf.severity = mapped
                 overridden += 1

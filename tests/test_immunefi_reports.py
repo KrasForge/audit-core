@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from audit_core.phases.p8_reporting.immunefi_reports import (
     immunefi_report,
     is_submittable,
@@ -282,11 +284,14 @@ class TestRiskBreakdown:
         in front of a triager."""
         f = _bad(attackScenario="the entrypoints are not permissionless on this deployment")
         md = immunefi_report(f)
-        assert "none — permissionless" not in md
+        # Anchored on the rendered PROSE. The breakdown no longer emits the raw
+        # "none, permissionless" field value, so asserting its absence would
+        # pass for free and guard nothing.
+        assert "Any address can call it" not in md
 
     def test_genuine_permissionless_is_claimed(self):
         f = _bad(attackScenario="any unprivileged caller can trigger this")
-        assert "none — permissionless" in immunefi_report(f)
+        assert "Any address can call it, with no privileged role." in immunefi_report(f)
 
     def test_explicit_required_privilege_is_authoritative(self):
         """An audit-set requiredPrivilege must win over the keyword guess, so a
@@ -296,8 +301,12 @@ class TestRiskBreakdown:
             attackScenario="an unprivileged caller could then drain the treasury",
         )
         md = immunefi_report(f)
+        # Verbatim, em dash and all. The field is the auditor's own words, and a
+        # renderer that tidies them is a renderer that can change their meaning.
+        # The output-glyph guard covers strings audit-core AUTHORS, not ones it
+        # is handed.
         assert "conditional — none IF the out-of-scope _dis is steerable" in md
-        assert "none — permissionless" not in md
+        assert "Any address can call it" not in md
 
     def test_minter_role_is_recognised(self):
         """A token whose only role is the minter must not read 'not recorded'."""
@@ -306,7 +315,9 @@ class TestRiskBreakdown:
         assert "not recorded" not in immunefi_report(f)
 
     def test_reproducibility_reflects_the_poc(self):
-        assert "Deterministic" in immunefi_report(GOOD)
+        """Both branches, so the sentence cannot silently stop distinguishing them."""
+        assert "The PoC below passes on every run." in immunefi_report(GOOD)
+        assert "reproducibility is not established" in immunefi_report(_bad(poc=""))
 
 
 # ── threat-model readiness, not just report completeness ───────────────────
@@ -536,7 +547,7 @@ class TestPrivilegeInferenceIgnoresDomainVocabulary:
             "impact": "A permissionless, permanent per-card bidding DoS.",
             "description": "newRental constrains the price only for the CURRENT OWNER.",
         })
-        assert got.startswith("none — permissionless"), got
+        assert got.startswith("none, permissionless"), got
 
     def test_possessive_role_noun_is_not_a_gate(self):
         """'any card owner's deposit' says who owns the value, not who may call."""
@@ -578,3 +589,96 @@ class TestPrivilegeInferenceStillCatchesRealRoles:
         got = _required_privilege(
             {"impact": "These functions are NOT permissionless on this deployment."})
         assert "permissionless" not in got or got == "not recorded", got
+
+
+# ── the affected-code section carries the code, not just a locus ────────────
+# A reference like "src/Vault.sol:120-140" made a reader clone the repository
+# to see the claim. That is the same failure `_embed_poc` exists to prevent,
+# and it bites harder here: the affected code IS the claim.
+
+from audit_core.phases.p8_reporting.immunefi_reports import (  # noqa: E402
+    _embed_affected_code,
+)
+
+_VAULT = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract Vault {
+    uint256 public constant FEE_BPS = 30;
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        require(balanceOf[msg.sender] >= amount, "insufficient");
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        balanceOf[msg.sender] -= amount;
+    }
+}
+"""
+
+
+@pytest.fixture
+def vault_repo(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Vault.sol").write_text(_VAULT)
+    return tmp_path
+
+
+class TestAffectedCodeIsInlined:
+    def test_explicit_range_is_honoured_exactly(self, vault_repo):
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:11-14"}, vault_repo)
+        assert "```solidity" in out
+        assert "msg.sender.call{value: amount}" in out
+        assert "function deposit" not in out, "range must not spill into a neighbour"
+
+    def test_a_bare_line_shows_its_enclosing_function(self, vault_repo):
+        """A fixed window cuts mid-statement and can show more of the NEXT
+        function than of the one the finding is about."""
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:13"}, vault_repo)
+        assert "function withdraw(uint256 amount) external {" in out
+        assert out.count("function ") == 1, "only the enclosing function"
+
+    def test_a_line_outside_any_function_falls_back_to_a_window(self, vault_repo):
+        """A constant has no enclosing declaration; report the neighbourhood."""
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:5"}, vault_repo)
+        assert "FEE_BPS" in out
+
+    def test_a_symbol_reference_ends_at_the_closing_brace(self, vault_repo):
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:withdraw()"}, vault_repo)
+        assert "function withdraw" in out
+        assert "function deposit" not in out
+
+    def test_lines_are_numbered_so_a_file_line_ref_can_be_matched(self, vault_repo):
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:11-14"}, vault_repo)
+        assert "11  " in out and "14  " in out
+
+    def test_the_original_locus_is_preserved(self, vault_repo):
+        """dedup.py parses it, and a reader greps for it."""
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:11-14"}, vault_repo)
+        assert out.startswith("src/Vault.sol:11-14")
+
+    def test_an_unreadable_file_states_the_gap(self, vault_repo):
+        """Never degrade silently to a reference-only section that looks
+        intentional."""
+        out = _embed_affected_code({"affectedCode": "src/Gone.sol:1-3"}, vault_repo)
+        assert "src/Gone.sol:1-3" in out
+        assert "could not be read" in out
+
+    def test_a_stale_symbol_states_the_gap(self, vault_repo):
+        out = _embed_affected_code({"affectedCode": "src/Vault.sol:notThere()"}, vault_repo)
+        assert "was not found" in out
+
+    def test_no_affected_code_renders_nothing(self, vault_repo):
+        assert _embed_affected_code({}, vault_repo) == ""
+
+    def test_a_huge_range_is_capped_and_says_so(self, tmp_path):
+        (tmp_path / "big.sol").write_text("\n".join(f"uint x{i};" for i in range(500)))
+        out = _embed_affected_code({"affectedCode": "big.sol:1-400"}, tmp_path)
+        assert "Truncated at 60 lines" in out
+
+    def test_the_report_embeds_it(self, vault_repo):
+        md = immunefi_report(_bad(affectedCode="src/Vault.sol:11-14"), repo=vault_repo)
+        assert "**Affected code**" in md
+        assert "msg.sender.call{value: amount}" in md

@@ -151,7 +151,7 @@ def _scan_todo_fixme_hack(repo: Path) -> list[str]:
 def _run_git_cliff(repo: Path, output_dir: Path | None) -> str:
     """Run ``git-cliff`` to generate a structured changelog."""
     if not which("git-cliff"):
-        _log("git-cliff not found — skipping")
+        _log("git-cliff not found, skipping")
         return ""
     _log("git-cliff --latest")
     result = run(["git-cliff", "--latest"], cwd=repo, timeout=60)
@@ -323,7 +323,7 @@ def run_doc_recon(
             changelog = _run_git_cliff(repo, output_dir)
     else:
         _log(
-            f"not a git work tree — skipping git history "
+            f"not a git work tree, skipping git history "
             f"({len(todos)} TODO/FIXME/HACK markers still scanned)"
         )
 

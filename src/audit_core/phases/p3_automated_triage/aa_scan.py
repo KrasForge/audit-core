@@ -171,8 +171,8 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
                              and _PAYMASTER_DISPATCH_RE.search(body)):
                 issues.append(AaIssue(
                     "paymaster-drain", path, line, f"function {name}",
-                    f"{name} sponsors the user-op unconditionally — no spend "
-                    "limit, allowlist, or sponsorship check; any user can drain "
+                    f"{name} sponsors the user-op unconditionally, with no spend "
+                    "limit, allowlist, or sponsorship check. Any user can drain "
                     "the paymaster's EntryPoint deposit and stake"))
 
             # 3. Validation reads banned environment state.
@@ -243,8 +243,8 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
                     issues.append(AaIssue(
                         "aggregate-batch-unverified", path, line,
                         f"function {name}",
-                        f"{name} does not verify every UserOp in the batch — "
-                        f"{gap}; an aggregated signature is accepted while "
+                        f"{name} does not verify every UserOp in the batch: "
+                        f"{gap}. An aggregated signature is accepted while "
                         "individual UserOps go unverified, letting a forged op "
                         "ride along in the bundle"))
 

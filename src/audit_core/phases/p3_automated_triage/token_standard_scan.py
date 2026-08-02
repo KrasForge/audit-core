@@ -211,7 +211,7 @@ def find_token_standard_issues(
                         "grant (isOperator / setOperator) and never consults the "
                         "per-id allowance; an operator approved via "
                         "setOperator(true) can move any token id, so the grant is "
-                        "over-broad — check allowance[owner][spender][id] when the "
+                        "over-broad. Check allowance[owner][spender][id] when the "
                         "caller is not an approved operator"))
                 elif has_allowance and not _ALLOWANCE_SPEND_RE.search(inner):
                     issues.append(TokenStandardIssue(
@@ -219,8 +219,8 @@ def find_token_standard_issues(
                         "function transferFrom",
                         "transferFrom reads a per-id allowance but never "
                         "decrements or spends it; the allowance is confused with "
-                        "an operator flag and can be reused without limit — "
-                        "subtract the transferred amount from "
+                        "an operator flag and can be reused without limit. "
+                        "Subtract the transferred amount from "
                         "allowance[owner][spender][id] (unless it is the max "
                         "sentinel)"))
 
@@ -235,7 +235,7 @@ def find_token_standard_issues(
                         "royaltyInfo returns a royalty amount that is not derived "
                         f"from the salePrice operand ({sale}); a flat or "
                         "unbounded amount is not capped at the sale price and can "
-                        "exceed it — compute salePrice * bps / denominator and "
+                        "exceed it. Compute salePrice * bps / denominator and "
                         "ensure royaltyAmount <= salePrice"))
 
             if has_2981 and name != "royaltyInfo" \
@@ -251,7 +251,7 @@ def find_token_standard_issues(
                     f"{name} reads royaltyInfo and pays out the returned "
                     "royaltyAmount without bounding it (no royaltyAmount <= "
                     "salePrice / min check); royaltyInfo is advisory metadata, not "
-                    "an enforced transfer — an implementation may return an amount "
+                    "an enforced transfer. An implementation may return an amount "
                     "above the sale price, over-charging or reverting the sale"))
 
             # -- 6.19 ERC-4907 rental expiry ------------------------------
@@ -263,7 +263,7 @@ def find_token_standard_issues(
                     "function userOf",
                     "userOf returns the stored user without checking the rental "
                     "expiry against block.timestamp; an expired renter keeps "
-                    "access to any userOf-gated function — return address(0) once "
+                    "access to any userOf-gated function. Return address(0) once "
                     "expires < block.timestamp"))
 
             if has_4907 and name == "setUser" \
@@ -275,7 +275,7 @@ def find_token_standard_issues(
                     "setUser assigns the rental user with no owner/approved gate "
                     "(no _isApprovedOrOwner / ownerOf / approval check); anyone "
                     "can set the user of another holder's token, leaking rental "
-                    "rights — require the caller owns or is approved for tokenId"))
+                    "rights. Require the caller owns or is approved for tokenId"))
     return issues
 
 

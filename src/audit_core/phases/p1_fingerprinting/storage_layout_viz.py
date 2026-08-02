@@ -333,7 +333,7 @@ def erc7201_namespaces(repo: Path, sources: list[Path]) -> list[dict]:
             if pinned and expected != pinned:
                 entry["mismatch"] = (
                     "the pinned constant does not equal the ERC-7201 slot for "
-                    "this namespace id — the struct lives somewhere other than "
+                    "this namespace id: the struct lives somewhere other than "
                     "the annotation claims")
             out.append(entry)
     return out
@@ -404,11 +404,11 @@ def run_sol2uml_storage(
         _log(f"sol2uml storage diagram for {name}")
 
     if failed:
-        _log(f"sol2uml storage FAILED for {', '.join(sorted(failed))} — "
-             "no upgrade baseline for these contracts")
+        _log(f"sol2uml storage FAILED for {', '.join(sorted(failed))}, so "
+             "there is no upgrade baseline for these contracts")
     if vacuous:
         _log(f"sol2uml storage produced an EMPTY diagram for "
-             f"{', '.join(sorted(vacuous))} — sequential layout is empty; if the "
+             f"{', '.join(sorted(vacuous))}: sequential layout is empty; if the "
              "contract uses ERC-7201 namespaced storage the real layout is not "
              "captured here and must be mapped separately")
     if not entries:
@@ -885,7 +885,7 @@ def _run_soroban_storage_viz(
     )
 
     lines = [
-        "=== Phase 1.7.2 — Soroban Storage Layout ===",
+        "=== Phase 1.7.2: Soroban Storage Layout ===",
         "",
         f"Source root: {source_root}",
         f"Rust files scanned: {len(rs_files)}",
@@ -1439,13 +1439,13 @@ def diff_storage_layouts(
             if shrink < added:
                 gap_undersized.append(
                     f"{contract or '(contract)'}: {added} slot(s) added but __gap "
-                    f"reduced by only {shrink} (need {added}) — layout grows and "
+                    f"reduced by only {shrink} (need {added}). Layout grows and "
                     f"downstream slots shift"
                 )
             else:
                 gap_undersized.append(
                     f"{contract or '(contract)'}: __gap reduced by {shrink} but "
-                    f"only {added} slot(s) added (need {added}) — layout shrinks "
+                    f"only {added} slot(s) added (need {added}). Layout shrinks "
                     f"and downstream slots shift"
                 )
         else:
@@ -1462,7 +1462,7 @@ def diff_storage_layouts(
                 direction = "grows" if delta > 0 else "shrinks"
                 gap_undersized.append(
                     f"{contract or '(contract)'}: __gap capacity changed by "
-                    f"{-shrink:+d} slot(s) with {added} slot(s) added — reserved "
+                    f"{-shrink:+d} slot(s) with {added} slot(s) added. Reserved "
                     f"layout {direction} by {abs(delta)} slot(s) and downstream "
                     f"slots shift"
                 )
@@ -1617,7 +1617,7 @@ def run_storage_layout_viz(
 
     # Raw summary
     lines = [
-        "=== Phase 1.7.2 — Storage Layout Visualization ===",
+        "=== Phase 1.7.2: Storage Layout Visualization ===",
         "",
         f"Source root: {source_root}",
         f"Upgradeable: {upgradeable}",
@@ -1694,7 +1694,7 @@ def capture_layout_baseline(
         result["reason"] = (
             "the target is not upgradeable (upgradeModel "
             f"{fingerprint.get('upgradeModel') or 'absent'!r}), so a storage "
-            "layout shift is not a defect and no baseline is needed — this is "
+            "layout shift is not a defect and no baseline is needed. This is "
             "'does not apply', not 'could not run'"
         )
         _write_baseline(output_dir, result)
@@ -1706,7 +1706,7 @@ def capture_layout_baseline(
         return result
     if not which("forge"):
         result["reason"] = (
-            "forge not found on PATH — no baseline captured, so a later "
+            "forge not found on PATH, so no baseline was captured and a later "
             "upgrade-safety diff will have nothing to compare against"
         )
         _write_baseline(output_dir, result)
@@ -1744,7 +1744,7 @@ def capture_layout_baseline(
         result["reason"] = (
             "forge inspect produced no layout for any in-scope contract"
             + (f" ({len(failed)} attempted)" if failed else " (none attempted)")
-            + " — no baseline, so a later upgrade-safety diff cannot run"
+            + ". No baseline, so a later upgrade-safety diff cannot run"
         )
     _write_baseline(output_dir, result)
     return result
@@ -1793,7 +1793,7 @@ def diff_against_baseline(
             "status": "skipped",
             "reason": (
                 "no storage-layout baseline was captured at the audited commit, "
-                "so there is nothing to diff against — an absent diff here is "
+                "so there is nothing to diff against. An absent diff here is "
                 "'not checked', not 'layout unchanged'"
             ),
             "diffs": {},
@@ -1801,7 +1801,7 @@ def diff_against_baseline(
     if skip_tools or not which("forge"):
         return {
             "status": "skipped",
-            "reason": "forge unavailable — cannot extract the head layout",
+            "reason": "forge unavailable, so the head layout cannot be extracted",
             "diffs": {},
         }
 

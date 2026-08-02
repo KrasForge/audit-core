@@ -311,7 +311,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                     issues.append(ValidationIssue(
                         "error", "p3_automated_triage/static-analysis.json",
                         f"{where}.file",
-                        "empty file — a finding with no location cannot be "
+                        "empty file: a finding with no location cannot be "
                         "reviewed",
                     ))
                 line = f.get("line")
@@ -358,7 +358,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                     issues.append(ValidationIssue(
                         "error", "p3_automated_triage/triage.json",
                         f"{key}[{i}].file",
-                        "empty file — a lead with no location cannot be reviewed",
+                        "empty file: a lead with no location cannot be reviewed",
                     ))
 
     # Phase 4 — the three hand-appended ledgers every later phase keys off had
@@ -372,7 +372,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
         art("p4_manual_review", "findings.json"),
         "p4_manual_review/findings.json", "findings", locator="id",
         blank_severity="error",
-        blank_message="empty id — p6/p7/p8 reference a finding by its id",
+        blank_message="empty id: p6/p7/p8 reference a finding by its id",
         check_line=True,
     )
     issues += _check_p4_ledger(
@@ -382,7 +382,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
         # what `_content_skip_reason` accepts), so a blank `file` is a warning,
         # not an error — withhold the hard signal rather than guess.
         blank_severity="warning",
-        blank_message="empty file — a site with no location cannot be tested",
+        blank_message="empty file: a site with no location cannot be tested",
     )
     issues += _check_p4_ledger(
         art("p4_manual_review", "exploit-candidates.json"),
@@ -391,7 +391,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
         # `promote_to_exploit_candidate` deliberately tolerates an empty
         # findingId (it just can't dedupe), so this stays a warning.
         blank_severity="warning",
-        blank_message="empty findingId — the candidate cannot be traced back "
+        blank_message="empty findingId: the candidate cannot be traced back "
                       "to its finding",
     )
 
@@ -690,8 +690,8 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
                 artefact=f"{phase}/{path.name}",
                 path=INCOMPLETE_KEY,
                 message=(
-                    f"produced on an incomplete upstream phase ({gaps}) — its "
-                    f"absences are UNKNOWN, not clean; re-run the producing "
+                    f"produced on an incomplete upstream phase ({gaps}). Its "
+                    f"absences are UNKNOWN, not clean. Re-run the producing "
                     f"phase(s) and regenerate, or state the gap explicitly in "
                     f"the report"
                 ),
@@ -742,7 +742,7 @@ def format_report(result: dict) -> str:
         # it at the wrong directory reported "0/108" followed by a clean bill of
         # health. Nothing examined is not nothing wrong. (#3282)
         lines.append(
-            "No artefacts found — nothing was validated. Check the output "
+            "No artefacts found, so nothing was validated. Check the output "
             "directory (it defaults to ./audit-output relative to the current "
             "directory, not to the target repo)."
         )
@@ -766,10 +766,10 @@ def format_report(result: dict) -> str:
             first = members[0]
             loc = f"{artefact}:{first['path']}" if first["path"] else artefact
             if len(members) == 1:
-                lines.append(f"  {loc} — {first['message']}")
+                lines.append(f"  {loc}: {first['message']}")
             else:
                 lines.append(
-                    f"  {artefact} — {kind} [x{len(members)}]"
+                    f"  {artefact}: {kind} [x{len(members)}]"
                     f"  e.g. {first['path']}: {first['message']}"
                 )
 

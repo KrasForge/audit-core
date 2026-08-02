@@ -202,7 +202,7 @@ def record_waiver(
     if phase not in PHASES:
         raise ValueError(f"unknown phase: {phase} (expected one of {', '.join(PHASES)})")
     if not reason.strip():
-        raise ValueError("a waiver needs a reason — that is the whole point of it")
+        raise ValueError("a waiver needs a reason, which is the whole point of it")
 
     path = ledger_path(output_dir)
     with artifact_lock(path):
@@ -318,7 +318,7 @@ class GateReport:
     def message(self, *, cli: bool = False) -> str:
         """Actionable text: what is open, and how to close or waive it."""
         lines = [
-            f"error: phase {self.phase} is gated — {self.tool} cannot run while "
+            f"error: phase {self.phase} is gated: {self.tool} cannot run while "
             f"an earlier phase is unfinished",
             "",
         ]

@@ -113,10 +113,10 @@ Cross-phase utilities that survive every `set_phase`.
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
-| `phase_status` | What each phase still has open for the phase-order gate — expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
-| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close — `tool="*"` waives everything still open in the phase |
+| `phase_status` | What each phase still has open for the phase-order gate: expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
+| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close. `tool="*"` waives everything still open in the phase |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
-| `run_pipeline` | Run the automated pipeline (phases 0→3) end to end and return a summary |
+| `run_pipeline` | Run the automated pipeline (phases 0 to 3) end to end and return a summary |
 | `set_phase` | Narrow the visible MCP tools to an audit phase (or restore the full set) |
 | `set_verbosity` | Set how much each tool returns: `full` or `terse` |
 | `tools_report` | Report which optional external tools are installed on PATH |
@@ -129,16 +129,16 @@ Cross-phase utilities that survive every `set_phase`.
 
 | Tool | What it does |
 |---|---|
-| `engagement_source` | 0.0: Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block) |
+| `engagement_source` | 0.0: Record the bounty competition link + resolved GitHub repo, writes `scope.json` (`source` block) |
 | `scope_recon` | 0.1: Auto-populate `scope.json` from a repository |
 | `provenance_check` | 0.2: Verify commit, submodules, vendored deps, build reproducibility |
 | `target_profile` | 0.3: Build `target-profile.json` from repo analysis and `scope.json` |
-| `effort_estimate` | 0.5: nSLOC × complexity staffing model → `effort-estimate.json` |
-| `deployment_set` | 0.6: Enumerate proxies, factories, and instances → `deployment-set.json` |
-| `sbom` | 0.7: Lockfile & remapping ingestion → `sbom.json` |
-| `engagement_terms` | 0.8: Rules-of-engagement capture + RoE gate → `engagement-terms.json` |
-| `build_targets` | 0M: Fold per-target `scope.json` files into a roll-up → `targets.json` |
-| `intake` | 0.9: Kickoff questionnaire + documentation-readiness gate → `intake.json` |
+| `effort_estimate` | 0.5: nSLOC × complexity staffing model, writes `effort-estimate.json` |
+| `deployment_set` | 0.6: Enumerate proxies, factories, and instances, writes `deployment-set.json` |
+| `sbom` | 0.7: Lockfile & remapping ingestion, writes `sbom.json` |
+| `engagement_terms` | 0.8: Rules-of-engagement capture + RoE gate, writes `engagement-terms.json` |
+| `build_targets` | 0M: Fold per-target `scope.json` files into a roll-up, writes `targets.json` |
+| `intake` | 0.9: Kickoff questionnaire + documentation-readiness gate, writes `intake.json` |
 | `scope_conflicts` | 0B: Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope |
 | `scope_signoff` | 0C: Client scope sign-off: agreed in-scope set, out-of-scope acknowledgements |
 
@@ -207,7 +207,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
-| `message_catalog` | 2: Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics |
+| `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
 ### `p3`: Automated triage (14 + 67 scanners)
@@ -222,14 +222,14 @@ the four `p3-scan:*` sub-groups below.
 | `standard_static_analyzers` | 3.1: Standard analyzers + custom patterns + bytecode + visualization |
 | `custom_pattern_matching` | 3.1.2: Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
 | `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
-| `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction → `visualizations.json` |
+| `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
 | `reentrancy` | 3.1.4: Read-only and cross-function reentrancy |
 | `scan_all` | 3.1.26: Run every source-level detector pass and merge into `static-analysis.json` |
-| `triage_workflow` | 3.2: Full triage pipeline: workflow → cross-ref → FP classification → output |
-| `cross_referencing` | 3.2.2: Cross-reference findings against the threat model → enriched `triage.json` |
-| `fp_classification` | 3.2.3: False-positive classification → enriched `triage.json` |
-| `triage_output` | 3.2.4: Final risk-ordered manual-review queue → `triage.json` |
-| `correlate` | 3: Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
+| `triage_workflow` | 3.2: Full triage pipeline: workflow, then cross-ref, then FP classification, then output |
+| `cross_referencing` | 3.2.2: Cross-reference findings against the threat model, writes enriched `triage.json` |
+| `fp_classification` | 3.2.3: False-positive classification, writes enriched `triage.json` |
+| `triage_output` | 3.2.4: Final risk-ordered manual-review queue, writes `triage.json` |
+| `correlate` | 3: Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known_exploit_matching` | 3.2 ext: Match pipeline artifacts against known historical DeFi exploits |
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
@@ -284,10 +284,10 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `business_logic_review` | 4.15: Business-logic / spec-conformance review lane |
 | `prepare_finding_proposals` | 4C: Prepare finding-proposal tasks from the review work-queue (prepare step) |
 | `apply_finding_proposals` | 4C: Apply your proposed findings into `findings.json` (apply step) |
-| `add_finding` | 4C: Record a manual-review finding → `findings.json` |
-| `add_suspicious_site` | 4C: Record a suspicious code site → `suspicious-sites.json` |
-| `add_untested_invariant` | 4C: Record an untested invariant → `untested-invariants.json` |
-| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate → `exploit-candidates.json` |
+| `add_finding` | 4C: Record a manual-review finding, writes `findings.json` |
+| `add_suspicious_site` | 4C: Record a suspicious code site, writes `suspicious-sites.json` |
+| `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json` |
+| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json` |
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 
 ### `p5`: Dynamic analysis (16)
@@ -336,7 +336,7 @@ prose.
 | `economic_attack_paths` | 6.8: Economic attack-path search (sized multi-step paths) |
 | `economic_modeling` | 6D: Profitability, liquidation cascades, governance cost, MEV, token emission |
 | `prepare_refutations` | 6: Prepare self-refutation tasks: safe/benign conclusions to falsify (prepare step) |
-| `apply_refutations` | 6: Apply refutation verdicts (falsified → re-open) into `refutations.json` (apply step) |
+| `apply_refutations` | 6: Apply refutation verdicts (falsified becomes re-open) into `refutations.json` (apply step) |
 
 ### `p7`: Severity triage (5)
 
@@ -350,7 +350,7 @@ propose-then-commit pair.
 | `severity_calibration` | 7B: Chain detection, condition annotation, design vs impl |
 | `prepare_severity_decisions` | 7C: Prepare severity-decision tasks (prepare step) |
 | `apply_severity_decisions` | 7C: Apply your proposed final severities (apply step) |
-| `severity_triage` | 7C: Final severity judgment → `triaged-findings.json` |
+| `severity_triage` | 7C: Final severity judgment, writes `triaged-findings.json` |
 
 ### `p8`: Reporting (8)
 
@@ -367,7 +367,7 @@ first (see [reporting](reporting.md)).
 | `apply_report_writeups` | 8C: Apply your drafted report prose (apply step) |
 | `report_write` | 8C: Exec summary, polished findings, platform format, disputes |
 | `bug_reports` | 8D: One Immunefi-structured submission per PoC-backed finding |
-| `coverage_dashboard` | 8: Merge static / coverage / manual / fuzz / mutation / monitor / invariant signals into one per-contract matrix → `coverage.json` |
+| `coverage_dashboard` | 8: Merge static / coverage / manual / fuzz / mutation / monitor / invariant signals into one per-contract matrix, writes `coverage.json` |
 | `disclosure` | 8.6: Disclosure & embargo plan |
 
 ### `p9`: Remediation (5)
@@ -383,7 +383,7 @@ verdicts.
 | `remediation_review` | 9B: Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes |
 | `prepare_rootcause_verdicts` | 9: Prepare fix-review tasks (prepare step) |
 | `apply_rootcause_verdicts` | 9: Apply your fix-review verdicts (apply step) |
-| `remediation_finalize` | 9C: Per-finding status, residual risk, sign-off → `remediation.json` |
+| `remediation_finalize` | 9C: Per-finding status, residual risk, sign-off, writes `remediation.json` |
 
 ### `p10`: Monitoring (4)
 
@@ -394,10 +394,10 @@ triggers.
 |---|---|
 | `monitoring_setup` | 10: Post-deployment monitoring, incident response & continuous audit |
 | `monitor_scaffold` | 10B: Emit runnable monitoring scaffolds (Forta / Defender / Tenderly / CI) under `scaffolds/` |
-| `monitor_finalize` | 10C: Populate ownership, incident response, bug bounty, thresholds → `monitoring.json` |
-| `reaudit_delta` | 10: Incremental re-audit delta scoped to the git diff and its reverse-dependency closure → `reaudit-delta.json` |
+| `monitor_finalize` | 10C: Populate ownership, incident response, bug bounty, thresholds, writes `monitoring.json` |
+| `reaudit_delta` | 10: Incremental re-audit delta scoped to the git diff and its reverse-dependency closure, writes `reaudit-delta.json` |
 
-## CLI ↔ MCP parity
+## CLI and MCP parity
 
 Every tool above mirrors a core `audit-core` CLI subcommand one-to-one: MCP
 names are snake-cased (`scan_all`) and CLI names dash-cased (`scan-all`), and

@@ -3,7 +3,7 @@
 This file provides guidance to agents when working with code in this repository.
 
 ## Project Overview
-- **audit-core**: a Web3 security automation framework built on an 11-phase pipeline: scoping → fingerprinting → threat modeling → triage → review → dynamic analysis → exploit development → severity → reporting → remediation → monitoring
+- **audit-core**: a Web3 security automation framework built on an 11-phase pipeline: scoping, fingerprinting, threat modeling, triage, review, dynamic analysis, exploit development, severity, reporting, remediation, monitoring
 - **Language**: Python 3.11+
 - **Build system**: Hatchling (pyproject.toml)
 - **Key dependencies**: MCP (Model Context Protocol) for LLM agent integration
@@ -43,7 +43,7 @@ This file provides guidance to agents when working with code in this repository.
 - **Type hints**: used extensively, with the dataclass models in `src/audit_core/models.py`
 - **Imports**: follow standard Python conventions; there are no unusual import patterns
 - **Formatting**: there is no specific formatter config, so follow PEP 8
-- **Naming**: CLI subcommands are kebab-case, and the mirroring MCP tool is the same name snake-cased (`scope-recon` ⇄ `scope_recon`)
+- **Naming**: CLI subcommands are kebab-case, and the mirroring MCP tool is the same name snake-cased (`scope-recon` corresponds to `scope_recon`)
 
 ## Testing Specifics
 - **Framework**: pytest, configured in `pyproject.toml`
@@ -65,7 +65,7 @@ This file provides guidance to agents when working with code in this repository.
   (`scan_repo`, the only function that touches the filesystem). Other phases
   converge to this shape opportunistically. The interleaved standard-analyzer
   wrappers are the shape to fix, not to copy.
-- **Core flow**: CLI → phase modules → external tool execution → JSON artifact generation
+- **Core flow**: CLI, then phase modules, then external tool execution, then JSON artifact generation
 - **MCP layer**: parallel to the CLI, exposing the same functionality over the MCP protocol
 - **Data models**: centralized dataclasses in `src/audit_core/models.py`, used across phases
 - **Renderer**: `src/audit_core/render.py` converts JSON artifacts to Markdown reports

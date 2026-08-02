@@ -1014,7 +1014,7 @@ class TestReportRenderGaps:
 
     def test_tools_run_appendix_is_rendered(self):
         md = self._md()
-        assert "Appendix — Tools Run" in md
+        assert "Appendix: Tools Run" in md
         assert "echidna" in md
 
     def test_a_finding_without_the_new_fields_still_renders(self):
@@ -1237,7 +1237,7 @@ class TestReviewWorkspaceDroppedFields:
         # all. (#2413)
         md = self._md()
         assert "Cross-Contract Accounting" in md
-        assert "Vault → Strategy" in md
+        assert "Vault to Strategy" in md
         assert "fee taken twice" in md
         assert "onFlashLoan" in md
         assert "fee compounds across the hop" in md
