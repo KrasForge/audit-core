@@ -963,7 +963,23 @@ class Fingerprint(_Artefact):
     ercComplianceDiff: list[ErcComplianceDiff] = field(
         default_factory=list
     )
+    #: Why a bytecode-tier fingerprint list is empty, keyed by producer name
+    #: ("metadataFingerprints", "selectorFingerprints", …). These five tools all
+    #: need deployed bytecode, so on a source-only engagement each writes `[]` —
+    #: which is byte-identical to "analysed the bytecode and found nothing to
+    #: report". Neither the list nor the artifact said which had happened, so a
+    #: whole tier of the phase read as covered when it had never had an input.
+    #: Absent key = the producer ran against real input. (#3311)
+    fingerprintCoverage: dict = field(default_factory=dict)
     compositionModel: str = ""
+    #: Set when the keyword-derived `category` disagrees with the protocol type
+    #: Phase 0 already established in target-profile.json. The category drives
+    #: downstream routing — a Cosmos bridge read as `governance-timelock` had its
+    #: bridge-replay invariant branch suppressed and got an attack tree about
+    #: proposals and a timelock it does not have. A bag-of-keywords inference and
+    #: a scoping decision disagreeing is exactly the signal worth surfacing, so
+    #: record it rather than letting the weaker one win silently. (#3311)
+    categoryDisagreement: str = ""
     unusualPatterns: list[str] = field(default_factory=list)
     specialistModule: str = ""
     notes: str = ""
@@ -1346,6 +1362,12 @@ class AttackSurfaceEntry:
     target: str = ""
     priority: str = ""
     rationale: str = ""
+    #: Externally reachable functions in `target`, when `target` names a file.
+    #: The ranking is per file, so `target` is a path — but every consumer that
+    #: wants to reason about an attack surface needs the entry points, and with
+    #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
+    #: produced empty call chains. Function names, never paths (#1766). (#3311)
+    entryFunctions: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -2150,6 +2172,11 @@ class AttackScenario:
     leaves: list[str] = field(default_factory=list)   # leaf goals in this cut set
     plausibility: str = ""                             # high | medium | low (weakest leaf)
     size: int = 0
+    #: "target" when enumerated from the boundary tree built for THIS contract,
+    #: "template" when from a protocol-class template. Without it, five
+    #: flash-loan-governance scenarios read as the analysis of a Cosmos bridge.
+    #: (#3313)
+    derivedFrom: str = ""
 
 
 @dataclass
@@ -2247,6 +2274,14 @@ class ThreatModel(_Artefact):
     hypotheses: list[Hypothesis] = field(default_factory=list)
     attackTrees: list[AttackTree] = field(default_factory=list)
     externalStateDependencies: list[ExternalStateDependency] = field(default_factory=list)
+    #: What the phase actually DECIDED, as opposed to what it emitted. Phase 5
+    #: closes on a property tally and that is why its result is trustworthy;
+    #: Phase 2 closed on a tool tally, so "53 trust boundaries" and "121
+    #: hypotheses" read as work when 0 boundaries carried a stated assumption
+    #: and every attack tree came from a template. Populated by
+    #: :func:`~audit_core.phases.p2_threat_modeling.threat_outputs.substance_tally`.
+    #: (#3313)
+    substance: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -5267,6 +5302,11 @@ class EdgeCaseScenario:
     severityHypothesis: str = ""
     replayClass: str = ""
     recommendedHarness: str = ""
+    #: "target" when the lifecycle came from this contract's own states, or
+    #: "template" when it came from the generic default. Without it, the standard
+    #: verify/commit/clear edge cases read as findings about a protocol that has
+    #: no such states — they describe the tool's template, not the code. (#3313)
+    derivedFrom: str = ""
 
 
 @dataclass

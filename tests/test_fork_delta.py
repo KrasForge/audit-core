@@ -488,7 +488,13 @@ def test_interface_file_is_not_reported_as_a_fork():
     assert declares_implementation(_SOLMATE_VAULT_FORK) is True
 
     art = run_fork_delta([("src/interfaces/IERC4626.sol", _IERC4626)])
-    assert art == {"forks": [], "reviewOrder": [], "upstreams": {}}
+    assert art["forks"] == []
+    assert art["reviewOrder"] == []
+    assert art["upstreams"] == {}
+    # An interface never reaches the matcher, so nothing was compared at all —
+    # a different statement from "compared and found no match". (#3311)
+    assert art["candidatesConsidered"] == 0
+    assert "no file was eligible to match" in art["coverageLimitation"]
     assert identify_forks([("src/interfaces/IERC4626.sol", _IERC4626)]) == []
     # The implementation next to it is still identified.
     assert run_fork_delta([("src/MyVault.sol", _SOLMATE_VAULT_FORK)])["forks"]

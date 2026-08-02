@@ -189,6 +189,25 @@ _SIG_RECOVERY_RE = re.compile(
 )
 
 
+def _declared_powers(scope_actor: dict) -> list[str]:
+    """What a scope-declared actor says it can do.
+
+    Only ``powers`` used to be read, but ``capability`` / ``capabilities`` is
+    what a hand-written scope.json actually says — every questionnaire and
+    example phrases an actor as "what it can do". Every declared capability was
+    therefore dropped, actors.json recorded ``powers: []`` for all of them, and
+    the Phase-2 privilege matrix came out EMPTY for a contract that is itself a
+    weighted multisig. A privilege matrix is how a reader sees who can move
+    value, so an empty one is a silent loss of the phase's main output. (#3313)
+    """
+    for key in ("powers", "capabilities"):
+        value = scope_actor.get(key)
+        if value:
+            return [str(x) for x in value]
+    single = scope_actor.get("capability")
+    return [str(single)] if single else []
+
+
 def _rescue_function_names(scan_results: list[_FileScanResult]) -> list[str]:
     """Declared, state-changing emergency fund-movement functions.
 
@@ -646,7 +665,7 @@ def _build_actors(
                 # `list(None)` raises when the key is PRESENT with a JSON null —
                 # a shape a hand-written scope.json really produces, and one the
                 # sibling `name` field was already hardened against. (#2796)
-                powers=[str(x) for x in (sa.get("powers") or [])],
+                powers=_declared_powers(sa),
                 type="scope-defined",
             )
 
@@ -1263,7 +1282,7 @@ def _build_soroban_actors(
                 # `list(None)` raises when the key is PRESENT with a JSON null —
                 # a shape a hand-written scope.json really produces, and one the
                 # sibling `name` field was already hardened against. (#2796)
-                powers=[str(x) for x in (sa.get("powers") or [])],
+                powers=_declared_powers(sa),
                 type="scope-defined",
             )
 

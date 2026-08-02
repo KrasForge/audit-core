@@ -1046,11 +1046,16 @@ def run_fork_delta(
     """
     forks: list[dict] = []
     scored_all: list[ScoredHunk] = []
+    #: Files that got as far as being compared against the registry. A file with
+    #: no selectors or no implementation never reaches the matcher, so counting
+    #: `sources` would overstate what "0 forks" was decided over.
+    considered = 0
 
     for path, text in sources:
         selectors = extract_selectors(text)
         if not selectors or not declares_implementation(text):
             continue
+        considered += 1
         name = _contract_name(text, Path(path).stem)
         match = match_contract(name, selectors, _target_hash(text))
         if match is None:
@@ -1069,14 +1074,35 @@ def run_fork_delta(
         forks.append(entry)
 
     scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
-    return {
+    # "0 forks" is two different statements and the artefact used to make only
+    # one of them. Matching is against a CURATED registry, so a codebase forked
+    # from something not in it — or written from scratch — both come back empty,
+    # and a reader takes the empty result for "verified not a fork". Report the
+    # corpus that was actually consulted and how many files were eligible to
+    # match, so a corpus miss is legible as a corpus miss. (#3311)
+    corpus_size = len(fork_base_index())
+    result = {
         "forks": forks,
         "reviewOrder": review_order(scored_all),
         # Which upstream tree each delta was actually taken against.
         "upstreams": resolved_upstreams(
             sorted({(f["forkBase"], f["version"]) for f in forks})
         ),
+        "upstreamsChecked": corpus_size,
+        "candidatesConsidered": considered,
     }
+    if not forks:
+        result["coverageLimitation"] = (
+            f"no match against the {corpus_size} curated upstream(s) in the "
+            f"registry, over {considered} eligible file(s). This means the "
+            f"upstream is not in the corpus, or the code is original. It is NOT "
+            f"a verified 'not a fork'. UNKNOWN, not clean"
+            if considered else
+            "no file was eligible to match: every source is body-less "
+            "(interface or purely abstract) or exposes no selector. Nothing was "
+            "compared against the registry. UNKNOWN, not clean"
+        )
+    return result
 
 
 def _base_path(match: ForkMatch) -> str:
