@@ -131,6 +131,11 @@ def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
             return match.group(0)
         return inner(match)
 
+    # A ``name = value`` shape is a *heuristic*: it is the only rule family that
+    # fires on the shape of an assignment rather than on the shape of a secret,
+    # so it is the only one that can misread code. Inside a code block it is
+    # suppressed — see :func:`_redact_prose_only`. (#3348)
+    _repl.heuristic = True  # type: ignore[attr-defined]
     return _repl
 
 
@@ -335,6 +340,28 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
 ]
 
 
+#: A fenced code block (``` or ~~~), or an inline code span. What these delimit
+#: in an audit artefact is *evidence*: the quoted source a finding rests on and
+#: the PoC that proves it.
+_CODE_SPAN_RE = re.compile(
+    r"(?s)(^|\n)[ \t]*(`{3,}|~{3,}).*?(?:\n[ \t]*\2|\Z)|`[^`\n]+`"
+)
+
+
+def _is_heuristic(replacement: object) -> bool:
+    """Whether *replacement* matches on assignment shape rather than secret shape."""
+    return bool(getattr(replacement, "heuristic", False))
+
+
+def _apply(text: str, *, skip_heuristic: bool) -> str:
+    result = text
+    for pattern, replacement in _RULES:
+        if skip_heuristic and _is_heuristic(replacement):
+            continue
+        result = pattern.sub(replacement, result)
+    return result
+
+
 def redact(text: str) -> Redacted:
     """Return *text* with common secret shapes masked as ``[REDACTED]``.
 
@@ -342,13 +369,29 @@ def redact(text: str) -> Redacted:
     short hex literals, normal prose) is left unchanged. The return type
     ``Redacted`` marks the string as having passed the guard — this is the only
     sanctioned constructor of that type (#2048).
+
+    **Inside a code block the heuristic ``name = value`` rule is suppressed.**
+    Every high-confidence rule — PEM keys, credentialled RPC URLs, AWS/GitHub/
+    Slack/Telegram tokens, bearer headers, mnemonics — still applies everywhere,
+    because a real secret pasted into a fenced block is still a real secret. But
+    the assignment rule matches on *shape*, and Solidity's ordinary vocabulary
+    has that shape: a verbatim quote of ``token = abi.decode(_data, (address));``
+    became ``token = [REDACTED]``, silently rewriting the exploit source a
+    finding rests on. ``_DECL_TYPE_RE`` already exempted ``address token = …``,
+    but a bare re-assignment carries no type to match. Masking evidence is not a
+    safe default: it invalidates the proof while looking like caution. (#3274, #3348)
     """
     if not text or not isinstance(text, str):
         return Redacted(text)
-    result = text
-    for pattern, replacement in _RULES:
-        result = pattern.sub(replacement, result)
-    return Redacted(result)
+
+    out: list[str] = []
+    last = 0
+    for m in _CODE_SPAN_RE.finditer(text):
+        out.append(_apply(text[last:m.start()], skip_heuristic=False))
+        out.append(_apply(m.group(0), skip_heuristic=True))
+        last = m.end()
+    out.append(_apply(text[last:], skip_heuristic=False))
+    return Redacted("".join(out))
 
 
 def redact_obj(obj: object) -> object:
