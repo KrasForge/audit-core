@@ -4636,6 +4636,7 @@ def _cmd_smtcheck(args: argparse.Namespace) -> None:
         engine=args.engine,
         timeout=args.timeout,
         skip_tools=args.skip_tools,
+        respect_primary=not getattr(args, "force", False),
     )
 
     sa_path = p3_dir / "static-analysis.json"
@@ -9250,6 +9251,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_smt.add_argument(
         "--engine", choices=["chc", "bmc"], default="chc",
         help="SMTChecker engine (default: chc)")
+    p_smt.add_argument(
+        "--force", action="store_true", help="Run SMTChecker even when Certora already delivered a verdict. It is a FALLBACK: it reasons about the source under a bounded model rather than about the intended policy, and runs automatically when Certora degrades")
     p_smt.add_argument(
         "--timeout", type=int, default=0,
         help="Per-query model-checker timeout in ms (0 = none)")

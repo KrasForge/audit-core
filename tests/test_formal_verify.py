@@ -98,10 +98,14 @@ def test_registry_covers_four_tools() -> None:
 
 def test_merges_and_dedupes(monkeypatch, tmp_path) -> None:
     _patch_all(monkeypatch)
-    summary = fv.run_formal_verify(tmp_path)
+    # Select explicitly: this test is about MERGING and DEDUPING several tools'
+    # results, so it must not also depend on which tools the default selection
+    # happens to include. smtcheck became a fallback in #3348 and no longer
+    # runs by default; `TestEscalation` owns that behaviour.
+    summary = fv.run_formal_verify(
+        tmp_path, tools=["certora", "scribble", "smtcheck"])
 
-    # Halmos is held back: the canned certora result is a usable verdict, so
-    # the escalation does not fire and only the default three run. (#3313)
+    # Halmos is still held back, so `check_supply` does not appear. (#3313)
     proven_names = sorted(_proven_key(p) for p in summary["provenProperties"])
     assert proven_names == ["overflow", "rule_x", "shared_prop"]
     assert summary["counts"]["proven"] == 3
@@ -119,7 +123,10 @@ def test_merges_and_dedupes(monkeypatch, tmp_path) -> None:
     assert rows["scribble"]["available"] is False
     assert rows["scribble"]["ran"] is False
     assert "not found" in rows["scribble"]["skippedReason"]
-    assert summary["fallback"]["ran"] is False
+    # smtcheck is explicitly selected above, so a fallback IS in this run. What
+    # must not have happened is an ESCALATION, which would additionally have
+    # pulled halmos in — certora delivered, so the reason says so. (#3348)
+    assert "halmos" not in summary["fallback"]["ranTools"]
     assert "usable verdict" in summary["fallback"]["reason"]
 
 
@@ -277,14 +284,15 @@ def test_writes_artefacts_and_folds(monkeypatch, tmp_path) -> None:
 
     p5 = out / "p5_dynamic_analysis"
     summary = json.loads((p5 / "formal-verification.json").read_text())
-    assert summary["counts"]["proven"] == 3
+    assert summary["counts"]["proven"] == 2
 
     tr = json.loads((p5 / "test-results.json").read_text())
-    # every tool's proven properties + violations folded in.
+    # every RUN tool's proven properties + violations folded in.
     assert any(p["property"] == "rule_x" for p in tr["provenProperties"])
-    assert any(p["property"] == "overflow" for p in tr["provenProperties"])
-    # check_supply is halmos-only, and halmos does not run when certora is fine.
+    # check_supply is halmos-only and overflow is smtchecker-only; both are
+    # fallbacks, and neither runs while certora delivers a verdict. (#3348)
     assert not any(p["property"] == "check_supply" for p in tr["provenProperties"])
+    assert not any(p["property"] == "overflow" for p in tr["provenProperties"])
 
 
 def test_folds_into_existing_test_results(monkeypatch, tmp_path) -> None:
@@ -297,7 +305,10 @@ def test_folds_into_existing_test_results(monkeypatch, tmp_path) -> None:
         "violations": [{"property": "pre_existing"}],
         "provenProperties": [{"property": "pre_existing_proof"}],
     }))
-    fv.run_formal_verify(tmp_path, output_dir=out)
+    # Explicit selection for the same reason as test_merges_and_dedupes: this
+    # is about FOLDING into a pre-existing artefact. (#3348)
+    fv.run_formal_verify(
+        tmp_path, output_dir=out, tools=["certora", "scribble", "smtcheck"])
     tr = json.loads((p5 / "test-results.json").read_text())
     assert any(v["property"] == "pre_existing" for v in tr["violations"])
     assert any(v["property"] == "check_solvency" for v in tr["violations"])
@@ -318,7 +329,7 @@ def test_cli_end_to_end(monkeypatch, tmp_path, capsys) -> None:
     main()
     summary = json.loads(
         (out / "p5_dynamic_analysis" / "formal-verification.json").read_text())
-    assert summary["counts"]["proven"] == 3
+    assert summary["counts"]["proven"] == 2
     err = capsys.readouterr().err
     assert "certora" in err and "scribble" in err
 
@@ -355,7 +366,7 @@ def test_mcp_tool(monkeypatch, tmp_path) -> None:
     repo.mkdir()
     out = tmp_path / "out"
     summary = asyncio.run(mcp_formal_verify(str(repo), output_dir=str(out)))
-    assert summary["counts"]["proven"] == 3
+    assert summary["counts"]["proven"] == 2
     assert (out / "p5_dynamic_analysis" / "formal-verification.json").is_file()
 
 
@@ -718,4 +729,86 @@ class TestHalmosIsHeldBackUntilCertoraDegrades:
         monkeypatch.setattr(fv, "run_halmos", _fake_halmos)
         fv._call_tool("halmos", self._repo(tmp_path), invariants=[],
                       engine="z3", output_dir=self._p5(tmp_path), skip_tools=False)
+        assert seen.get("respect_primary") is False
+
+
+class TestSmtCheckerIsAlsoAFallback:
+    """SMTChecker follows the same Certora-first policy as Halmos. (#3348)
+
+    It answers a bounded-model question about the *source*; a discharged CVL
+    rule is a statement about the intended policy. Re-deriving a weaker form
+    alongside a healthy Certora buys little and dilutes the merged verdict.
+    """
+
+    def _tree(self, tmp_path, **row):
+        """An audit-output root with p5 and p3 siblings, as a real run has."""
+        p5 = tmp_path / "p5_dynamic_analysis"
+        p3 = tmp_path / "p3_automated_triage"
+        p5.mkdir(exist_ok=True)
+        p3.mkdir(exist_ok=True)
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "src" / "V.sol").write_text(
+            "pragma solidity 0.8.0;\ncontract V { uint256 public x; }\n")
+        base = {"tool": "certora", "available": True, "ran": True, "ok": True,
+                "skippedReason": "", "provenCount": 3, "violationCount": 0}
+        base.update(row)
+        (p5 / "formal-verification.json").write_text(json.dumps({"tools": [base]}))
+        return p5, p3
+
+    def test_smtcheck_is_not_selected_by_default(self):
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            DEFAULT_TOOLS,
+            FALLBACKS,
+        )
+        assert "smtcheck" in FALLBACKS
+        assert "smtcheck" not in DEFAULT_TOOLS
+        assert "halmos" not in DEFAULT_TOOLS
+        assert "certora" in DEFAULT_TOOLS
+
+    def test_a_usable_certora_verdict_holds_smtchecker_back(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.smtchecker import run_smtchecker
+        _p5, p3 = self._tree(tmp_path)
+        res = run_smtchecker(tmp_path, output_dir=p3)
+        assert res["ran"] is False
+        assert "already delivered" in res["skippedReason"]
+
+    def test_the_verdict_resolves_from_a_non_p5_output_dir(self, tmp_path):
+        """smtcheck is a *p3* tool and passes p3_automated_triage. Resolving only
+        the literal path made the gate a silent no-op: it never found the
+        summary, always read "has not run", and always escalated."""
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            primary_verdict_reason,
+        )
+        p5, p3 = self._tree(tmp_path)
+        assert primary_verdict_reason(p5) == ""      # its own dir
+        assert primary_verdict_reason(p3) == ""      # sibling phase dir
+        assert primary_verdict_reason(tmp_path) == ""  # audit-output root
+
+    def test_a_degraded_certora_escalates_smtchecker(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            primary_verdict_reason,
+        )
+        _p5, p3 = self._tree(tmp_path, provenCount=0, violationCount=0)
+        assert "discharged nothing" in primary_verdict_reason(p3)
+
+    def test_respect_primary_false_overrides(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.smtchecker import run_smtchecker
+        _p5, p3 = self._tree(tmp_path)
+        res = run_smtchecker(tmp_path, output_dir=p3, respect_primary=False)
+        assert "already delivered" not in (res.get("skippedReason") or "")
+
+    def test_formal_verify_escalation_bypasses_the_gate(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import formal_verify as fv
+        seen = {}
+
+        def _fake_smt(repo, **kw):
+            seen.update(kw)
+            return {"tool": "smtchecker", "available": True, "ran": True,
+                    "ok": True, "violations": [], "provenProperties": [],
+                    "testRuns": []}
+
+        monkeypatch.setattr(fv, "run_smtchecker", _fake_smt)
+        p5, _p3 = self._tree(tmp_path)
+        fv._call_tool("smtcheck", tmp_path, invariants=[], engine="chc",
+                      output_dir=p5, skip_tools=False)
         assert seen.get("respect_primary") is False
