@@ -125,9 +125,12 @@ def test_merges_and_dedupes(monkeypatch, tmp_path) -> None:
     assert "not found" in rows["scribble"]["skippedReason"]
     # smtcheck is explicitly selected above, so a fallback IS in this run. What
     # must not have happened is an ESCALATION, which would additionally have
-    # pulled halmos in — certora delivered, so the reason says so. (#3348)
+    # pulled halmos in. (#3348) Since #3312 the reason names the filter rather
+    # than certora's health: the caller chose this set, and that decision — not
+    # the primary's verdict — is why halmos stayed out.
     assert "halmos" not in summary["fallback"]["ranTools"]
-    assert "usable verdict" in summary["fallback"]["reason"]
+    assert summary["fallback"]["suppressedByFilter"] is True
+    assert "explicit tool filter" in summary["fallback"]["reason"]
 
 
 def _proven_key(p: dict) -> str:
@@ -812,3 +815,69 @@ class TestSmtCheckerIsAlsoAFallback:
         fv._call_tool("smtcheck", tmp_path, invariants=[], engine="chc",
                       output_dir=p5, skip_tools=False)
         assert seen.get("respect_primary") is False
+
+
+class TestAnExplicitFilterIsADecision:
+    """A named `tools` filter must suppress the escalation outright.
+
+    The escalation only checked whether the fallbacks were absent from
+    `selected`, never whether the caller had *chosen* that set. So
+    `formal_verify(tools="certora")` still ran Halmos the moment Certora
+    degraded. On an engagement that excluded Halmos by instruction the tool ran
+    it anyway, and the run then un-parked a Halmos harness that broke the
+    target's `forge build`. A filter that does not filter cannot carry a
+    constraint. (#3312)
+    """
+
+    def _degraded(self) -> dict:
+        return {
+            "tool": "certora", "available": True, "ran": True, "ok": False,
+            "skippedReason": "certoraRun exited 1 and emitted no rule verdicts",
+            "violations": [], "provenProperties": [], "testRuns": [],
+        }
+
+    def test_a_degraded_certora_does_not_pull_halmos_in_when_named(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        _patch(monkeypatch, certora=self._degraded())
+        summary = fv.run_formal_verify(tmp_path, tools=["certora"])
+        assert "halmos" not in {r["tool"] for r in summary["tools"]}
+        assert summary["fallback"]["ranTools"] == []
+
+    def test_the_artefact_says_the_filter_suppressed_it(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        """"Halmos did not run" has three meanings; name which one."""
+        _patch(monkeypatch, certora=self._degraded())
+        summary = fv.run_formal_verify(tmp_path, tools=["certora"])
+        assert summary["fallback"]["suppressedByFilter"] is True
+        assert "explicit tool filter" in summary["fallback"]["reason"]
+
+    def test_smtcheck_is_suppressed_by_a_filter_too(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        _patch(monkeypatch, certora=self._degraded())
+        summary = fv.run_formal_verify(tmp_path, tools=["certora"])
+        assert "smtcheck" not in {r["tool"] for r in summary["tools"]}
+
+    def test_naming_a_fallback_still_runs_it(self, monkeypatch, tmp_path) -> None:
+        """Suppression is about what was NOT named, not a blanket veto.
+
+        Naming halmos runs halmos. smtcheck stays out because it was not named
+        — which is the same rule applied to the other fallback, not an
+        inconsistency.
+        """
+        _patch(monkeypatch, certora=self._degraded())
+        summary = fv.run_formal_verify(tmp_path, tools=["certora", "halmos"])
+        ran = {r["tool"] for r in summary["tools"]}
+        assert "halmos" in ran
+        assert "smtcheck" not in ran
+
+    def test_the_default_selection_still_escalates(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        """No filter means no decision was made, so the fallback logic stands."""
+        _patch(monkeypatch, certora=self._degraded())
+        summary = fv.run_formal_verify(tmp_path)
+        assert "halmos" in {r["tool"] for r in summary["tools"]}
+        assert summary["fallback"]["suppressedByFilter"] is False

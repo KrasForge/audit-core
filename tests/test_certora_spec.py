@@ -729,3 +729,39 @@ class TestConfResolution:
             source_rel="V.sol", spec_rel="certora/specs/V.spec")
         notes = conf.get("_auditCoreNotes") or []
         assert any("not on PATH" in n for n in notes)
+
+
+class TestANonZeroExitIsNotSilence:
+    """certoraRun exiting non-zero with nothing parseable had NO branch at all.
+
+    The run returned an empty result with an EMPTY `skippedReason` — a prover
+    that never started, recorded as a prover that decided nothing. The usual
+    cause is that certoraRun re-reads the repo's own package.json and
+    remappings.txt and aborts on a key declared in both, printing no diagnostic;
+    the audit-core Foundry harness makes that collision routine at a repo root.
+    (#3312)
+    """
+
+    def test_conflicting_package_keys_are_detected(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text(
+            '{"dependencies": {"@openzeppelin/contracts": "^4.0.0"},'
+            ' "devDependencies": {"hardhat": "^2.0.0"}}')
+        (tmp_path / "remappings.txt").write_text(
+            "@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/\n"
+            "forge-std/=lib/forge-std/src/\n")
+        assert cs._conflicting_package_keys(tmp_path) == [
+            "@openzeppelin/contracts"]
+
+    def test_no_conflict_when_the_keys_are_disjoint(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text(
+            '{"dependencies": {"hardhat": "^2.0.0"}}')
+        (tmp_path / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
+        assert cs._conflicting_package_keys(tmp_path) == []
+
+    def test_missing_files_are_not_a_conflict(self, tmp_path) -> None:
+        assert cs._conflicting_package_keys(tmp_path) == []
+
+    def test_malformed_package_json_does_not_raise(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text("{not json")
+        (tmp_path / "remappings.txt").write_text("a/=b/\n")
+        assert cs._conflicting_package_keys(tmp_path) == []

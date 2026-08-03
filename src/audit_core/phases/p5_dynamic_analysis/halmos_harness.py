@@ -532,6 +532,27 @@ def write_halmos_harness(
     stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
     stale.unlink(missing_ok=True)
     (harness_dir / name).write_text(source)
+
+    # `_halmos_cheatcodes_available` is a proxy — it greps for the name in
+    # remappings.txt / foundry.toml — so it says "resolvable" for a repo where
+    # the import still does not compile. When it is wrong the harness lands as a
+    # live `.t.sol` and breaks `forge build` for the WHOLE repository, taking out
+    # the Foundry invariant campaign in the same phase and the target's own
+    # suite. That happened on sushi-trident: a previously parked harness was
+    # un-parked and the build went red. Ask the compiler instead of trusting the
+    # proxy, and park on failure — the same verify-then-roll-back contract the
+    # invariant suite runs under (#3313). (#3312)
+    build_error = ""
+    if compilable:
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import verify_build
+
+        ok, build_error = verify_build(repo)
+        if not ok:
+            (harness_dir / _CHECK_NAME).unlink(missing_ok=True)
+            compilable = False
+            name = _CHECK_PARKED_NAME
+            rel = audit_core_test_rel(repo, name)
+            (harness_dir / name).write_text(source)
     coverage = invariant_coverage(invariants)
     manifest = {
         "contract": contract,
@@ -547,6 +568,10 @@ def write_halmos_harness(
         "scaffoldPath": rel,
         "status": "generated" if compilable else "parked",
         "blockedReason": "" if compilable else (
+            f"the harness does not compile in this repo ({build_error}); parked "
+            f"at {audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot "
+            f"break `forge build` for the whole repository"
+            if build_error else
             "halmos-cheatcodes not resolvable in this repo; harness parked at "
             f"{audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot break "
             "`forge build` "
