@@ -4791,6 +4791,72 @@ async def apply_finding_proposals(
 
 
 @mcp.tool()
+async def prepare_invariant_expressions(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2E — prepare invariant-expression tasks (MCP prepare step).
+
+    Phase 5 can only compile an invariant that carries a machine-checkable
+    ``expression``, and Phase 2 writes prose. Nothing in the pipeline ever asked
+    for that field, so measured across ten engagements 983 invariants carried 2
+    expressions and the fuzz campaigns decided nothing. This emits one task per
+    invariant that has no expression, with its description, category, locus and
+    the target's public members. The framework does NOT call an LLM: **you (the
+    connected agent) write the Solidity** and call
+    ``apply_invariant_expressions``. Writes invariant-expression-tasks.json.
+    Reads invariants.json.
+    """
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    target = str(fingerprint.get("primaryContract") or "")
+    result = prepare_invariant_expression_tasks(
+        invariants, public_members=list(public_members(r, target)), output_dir=p2,
+    )
+    return await _write_and_return(
+        p2 / "invariant-expression-tasks.json", result, ctx
+    )
+
+
+@mcp.tool()
+async def apply_invariant_expressions(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2E — apply your proposed invariant expressions (MCP apply step).
+
+    Writes ``expression`` onto the matching invariants.json records, never
+    overwriting one already present. *proposals* is a list of
+    ``{"invariantId": "...", "expression": "...", "expressionLang": "solidity"}``.
+    An empty expression is skipped, not written, so having nothing to say cannot
+    erase a real one. Phase 5 compiles each and drops what does not build.
+    """
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        apply_invariant_expressions as _apply_ie,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    if (gated := _gate_phase("invariant_expressions_apply", o)) is not None:
+        return gated
+    p2 = o / "p2_threat_modeling"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    result = _apply_ie(invariants, proposals, output_dir=p2)
+    return await _write_and_return(
+        p2 / "invariant-expression-apply.json", result, ctx
+    )
+
+
+@mcp.tool()
 async def prepare_severity_decisions(
     repo: str,
     output_dir: str | None = None,

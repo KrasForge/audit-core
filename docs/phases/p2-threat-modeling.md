@@ -97,7 +97,7 @@ missed. `threat_outputs` consolidates everything into the final `threat-model.js
 
 ## Tools
 
-The p2 surface is 21 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
+The p2 surface is 23 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
 the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most producers
 **fold into a shared `threat-model.json`**.
 
@@ -110,6 +110,8 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `attack_scenarios`, `ascn` | Minimal attack-tree cut sets enumerated via clingo. Writes `attack-scenarios.json` |
 | `adversary_hypotheses`, `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`. Writes `adversary-hypotheses.json` |
 | `spec_reconstruction`, `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists. Writes `invariants.json` (+ `threat-model.json`) |
+| `prepare_invariant_expressions`, `iep` | One authoring task per invariant that carries only prose. **Phase 5 can compile only an invariant with an `expression`**, and nothing used to ask for one. Writes `invariant-expression-tasks.json` |
+| `apply_invariant_expressions`, `iea` | Apply the proposed `expression`s into `invariants.json`, never clobbering one the auditor wrote |
 | `expected_policies`, `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations that feed the p4 spec-conformance lane. Writes `expected-policies.json` |
 | `review_planning`, `rp` | Review lanes + risk-ordered sequencing: **the plan `/review` executes**. Writes `threat-model.json` |
 | `checklist`, `cl` | Protocol-specific historical-findings checklist. Writes `checklist.json` |
@@ -118,7 +120,7 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | **Conditional: state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
-set. The load-bearing tools are the eleven named individually, and the conditional lanes run
+set. The load-bearing tools are the thirteen named individually, and the conditional lanes run
 only when the fingerprint warrants them. The count and the table are the *whole* gate.
 They previously stated 17 and omitted `attack_scenarios`, `expected_policies`,
 `message_catalog` and `cross_instance_invariants`, so a reader treating the table as

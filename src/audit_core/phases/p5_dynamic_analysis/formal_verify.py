@@ -350,16 +350,26 @@ def run_formal_verify(
 
     # Escalate to the fallbacks only when the primary produced no verdict, so a
     # healthy Certora run keeps both of them (and their wall-clock) out.
+    #
+    # An explicit *tools* filter suppresses the escalation outright. It used to
+    # not: `formal_verify(tools="certora")` still ran Halmos whenever Certora
+    # degraded, because the escalation only looked at whether the fallbacks were
+    # in `selected`, never at whether the caller had *chosen* that set. On an
+    # engagement that excluded Halmos by instruction, the tool silently ran it
+    # anyway — a filter that does not filter cannot carry a constraint, and the
+    # run then re-enabled a parked Halmos harness and broke the target's build.
+    # A named filter is a decision, not a hint. (#3312)
+    explicit = tools is not None
     escalation = ""
+    _prerun: dict = {}
     missing = [f for f in FALLBACKS if f not in selected]
-    if fallback and PRIMARY in selected and missing:
+    # An explicit filter wins outright: no probe run, no escalation.
+    if not explicit and fallback and PRIMARY in selected and missing:
         primary_result = _run_one(PRIMARY)
         escalation = degraded_reason(primary_result)
         _prerun = {PRIMARY: primary_result}
         if escalation:
             selected = [*selected, *missing]
-    else:
-        _prerun = {}
 
     for name in selected:
         result = _prerun.get(name) or _run_one(name)
@@ -398,8 +408,17 @@ def run_formal_verify(
             "enabled": bool(fallback),
             "ran": any(f in selected for f in FALLBACKS),
             "ranTools": [f for f in FALLBACKS if f in selected],
+            # Say which of the three it was, because "Halmos did not run" has
+            # opposite meanings: not needed, not wired in, or excluded on
+            # purpose. The last one is an engagement constraint and has to be
+            # legible as one in the artefact. (#3312)
+            "suppressedByFilter": bool(explicit and missing),
             "reason": escalation or (
-                "" if not fallback
+                f"caller named an explicit tool filter "
+                f"({', '.join(selected) or 'none'}), so "
+                f"{', '.join(missing)} did not run even as a fallback"
+                if explicit and missing
+                else "" if not fallback
                 else f"{PRIMARY} produced a usable verdict"
                 if PRIMARY in selected else f"{PRIMARY} was not selected"),
         },

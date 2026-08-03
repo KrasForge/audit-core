@@ -192,6 +192,8 @@ def test_all_tools_registered() -> None:
         "apply_author_field_proposals",
         "prepare_finding_proposals",
         "apply_finding_proposals",
+        "prepare_invariant_expressions",
+        "apply_invariant_expressions",
         "prepare_severity_decisions",
         "apply_severity_decisions",
         "prepare_report_writeups",

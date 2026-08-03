@@ -929,14 +929,70 @@ def run_certora(
         and not parsed.get("inconclusive")
         and bool(parsed["proven"])
     )
+    saved = (f"; console output saved under {output_dir / 'raw' / 'certora.txt'}"
+             if output_dir else "")
     if proc.returncode == 0 and not recognised:
         result["skippedReason"] = (
             "certoraRun exited 0 but emitted no parseable rule verdicts; "
-            "not treating as clean (inspect the Certora report"
-            + (f"; console output saved under {output_dir / 'raw' / 'certora.txt'}"
-               if output_dir else "")
-            + ")")
+            "not treating as clean (inspect the Certora report" + saved + ")")
+    elif proc.returncode != 0 and not recognised:
+        # A non-zero exit with nothing parseable had NO branch at all, so the
+        # run returned an empty result with an empty `skippedReason` — a prover
+        # that never started, reported as a prover that decided nothing. The
+        # usual cause is the one below: certoraRun re-reads the repo's own
+        # `package.json` and `remappings.txt` and aborts on a key present in
+        # both, printing nothing useful. We already write an explicit `packages`
+        # into the conf, but that does not stop it re-reading those files, so
+        # name the conflict rather than leaving a silent zero. (#3312)
+        clash = _conflicting_package_keys(repo)
+        cause = (
+            f"the same package key(s) appear in both package.json and "
+            f"remappings.txt ({', '.join(clash[:5])}), which certoraRun rejects "
+            f"while merging them. Run the prover from a workspace that carries "
+            f"only one of the two"
+            if clash else
+            "certoraRun exited before producing verdicts; the console output is "
+            "the only diagnostic"
+        )
+        result["skippedReason"] = (
+            f"certoraRun exited {proc.returncode} and emitted no rule verdicts, "
+            f"so NO property was decided: this is UNDECIDED, not verified. "
+            f"{cause}{saved}"
+        )
     return result
+
+
+#: Dependency-manifest keys a Certora run merges. certoraRun reads *both* the
+#: repo's ``package.json`` and its ``remappings.txt`` and refuses a key declared
+#: in each — the audit-core Foundry harness makes that collision routine at a
+#: repo root, and the abort is exit 1 with no diagnostic. (#3312)
+def _conflicting_package_keys(repo: Path) -> list[str]:
+    """Package names declared in both ``package.json`` and ``remappings.txt``."""
+    import json
+
+    root = Path(repo)
+    pkg_names: set[str] = set()
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            data = json.loads(pkg.read_text(errors="replace"))
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict):
+            for key in ("dependencies", "devDependencies"):
+                section = data.get(key)
+                if isinstance(section, dict):
+                    pkg_names.update(str(k) for k in section)
+
+    remapped: set[str] = set()
+    txt = root / "remappings.txt"
+    if txt.is_file():
+        for line in txt.read_text(errors="replace").splitlines():
+            prefix, _, target = line.strip().partition("=")
+            if prefix and target:
+                remapped.add(prefix.rstrip("/"))
+
+    return sorted(pkg_names & remapped)
 
 
 # -- folding -----------------------------------------------------------------

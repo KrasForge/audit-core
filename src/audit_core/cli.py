@@ -5396,6 +5396,51 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
+                            "invariants.json")
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json") or {}
+    target = args.target_type or str(fingerprint.get("primaryContract") or "")
+    result = prepare_invariant_expression_tasks(
+        invariants or {}, public_members=list(public_members(repo, target)),
+        output_dir=p2_dir,
+    )
+    _emit(p2_dir / "invariant-expression-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        apply_invariant_expressions,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    _gate_phase("invariant_expressions_apply", output_dir, args)
+    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
+                            "invariants.json")
+    proposals = _load_required_json(args.proposals, "invariant expressions")
+    result = apply_invariant_expressions(
+        invariants or {}, proposals or [], output_dir=p2_dir)
+    _emit(p2_dir / "invariant-expression-apply.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p7_severity_triage.severity_proposals import (
         prepare_severity_decision_tasks,
@@ -9809,6 +9854,41 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_fpa.set_defaults(func=_cmd_finding_proposals_apply)
+
+    # ── 2E invariant expressions (MCP prepare/apply handshake) ────────────
+    p_iep = sub.add_parser(
+        "invariant-expressions-prepare", aliases=["iep"],
+        help="Phase 2E: prepare invariant-expression tasks for the invariants "
+             "that carry only prose. Writes invariant-expression-tasks.json "
+             "(no LLM call)",
+    )
+    p_iep.add_argument("repo", type=Path, help="Path to the target repository")
+    p_iep.add_argument("--invariants", type=Path, default=None)
+    p_iep.add_argument("--target-type", type=Path, default=None, dest="target_type",
+                       help="Contract whose public members the expressions may name")
+    p_iep.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_iep.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_iep.set_defaults(func=_cmd_invariant_expressions_prepare)
+
+    p_iea = sub.add_parser(
+        "invariant-expressions-apply", aliases=["iea"],
+        help="Phase 2E: apply proposed expressions into invariants.json "
+             "(never clobbers one the auditor wrote)",
+    )
+    p_iea.add_argument("repo", type=Path, help="Path to the target repository")
+    p_iea.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of expressions (list of {invariantId, expression})")
+    p_iea.add_argument("--invariants", type=Path, default=None)
+    p_iea.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_iea.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
+    p_iea.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_iea.set_defaults(func=_cmd_invariant_expressions_apply)
 
     # ── 7C severity-decision proposals (MCP prepare/apply handshake) ───────
     p_sdp = sub.add_parser(

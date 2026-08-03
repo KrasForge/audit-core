@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 231 subcommands (231 core +
+The complete `audit-core` command surface: 233 subcommands (233 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -162,6 +162,8 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `adversary-hypotheses` | `adv-hyp` | Ranked adversary-hypothesis elicitation, writes `adversary-hypotheses.json` (`--top-k`) |
 | `review-planning` | `rp` | Review lanes + risk-ordered sequencing (the plan `/review` executes), writes `threat-model.json` |
 | `spec-reconstruction` | `sr` | Invariants bucketed accounting/authorization/lifecycle/economic, with a machine-checkable `expression` where one exists, writes `threat-model.json` + `invariants.json` |
+| `invariant-expressions-prepare` | `iep` | Prepare one authoring task per invariant that carries only prose, writes `invariant-expression-tasks.json` (no LLM call) |
+| `invariant-expressions-apply` | `iea` | Apply proposed `expression`s into `invariants.json`, never clobbering one the auditor wrote |
 | `threat-outputs` | `to` | Consolidate everything into the final `threat-model.json` |
 | `checklist` | `cl` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `cross-chain-code-scan` | `ccs` | Cross-chain code-pattern scan, writes `cross-chain-code-scan.json` |
