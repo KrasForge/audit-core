@@ -355,7 +355,7 @@ class TestMultiContractPropertiesBind:
         p = props[0]
         assert p.kind == "scenario"
         assert "address notOwner" in p.binders
-        assert "ghost_feeBefore" in p.ghosts
+        assert "uint256 ghost_feeBefore" in p.ghosts
 
     def test_a_cheatcode_actor_is_an_address_whatever_it_is_called(self):
         """`vm.prank(fee)` is still an address — use fixes type over name."""

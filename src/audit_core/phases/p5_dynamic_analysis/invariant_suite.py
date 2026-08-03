@@ -54,6 +54,11 @@ from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     shim_source,
     test_import,
 )
+from audit_core.phases.p5_dynamic_analysis.invariant_bindings import (
+    ghost_types,
+    resolve_binder_types,
+    resolve_return_types,
+)
 from audit_core.phases.p5_dynamic_analysis.invariant_families import IERC20_LIKE
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import _contract_body
 from audit_core.runner import audit_core_test_dir
@@ -297,7 +302,12 @@ def _binder_type(name: str) -> str:
     return "address"
 
 
-def free_bindings(expr: str, members: Sequence[str]) -> tuple[list[str], list[str]]:
+def free_bindings(
+    expr: str,
+    members: Sequence[str],
+    type_hints: Mapping[str, str] | None = None,
+    ghost_hints: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     """``(declarations, ghost names)`` for what *expr* names but nothing declares.
 
     A multi-contract protocol states its invariants across several instances —
@@ -310,6 +320,12 @@ def free_bindings(expr: str, members: Sequence[str]) -> tuple[list[str], list[st
     arguments are just as free. Every bare name that is not a known member,
     a Solidity builtin or a type is declared, and the fixture is told to assign
     it. (#3312)
+
+    *type_hints* are types read from the **callee's own signature**
+    (:func:`invariant_bindings.resolve_binder_types`) and outrank the name
+    heuristic below, which is consulted only for a value no call site
+    constrains. *ghost_hints* type an indexed ghost as the mapping it is
+    rather than as the ``uint256`` every ghost used to get. (#3312)
     """
     known = set(members) | _NEVER_A_BINDER | set(BOUND_RECEIVERS)
     forced_address: set[str] = set()
@@ -335,15 +351,24 @@ def free_bindings(expr: str, members: Sequence[str]) -> tuple[list[str], list[st
             continue
         if name.startswith(_GHOST_PREFIX):
             if name not in ghosts:
-                ghosts.append(name)
+                ghosts.append(name)  # typed below
         elif name not in names:
             names.append(name)
 
+    # Most authoritative source first: Solidity's own semantics (a cast operand
+    # and a cheatcode actor are addresses), then the callee's declared parameter
+    # type, then the name.
+    hints = dict(type_hints or {})
     decls = sorted(
-        f"{'address' if n in forced_address else _binder_type(n)} {n}"
+        f"{'address' if n in forced_address else hints.get(n) or _binder_type(n)} {n}"
         for n in names
     )
-    return decls, sorted(ghosts)
+    # A ghost is a uint256 snapshot unless the expressions INDEX it, in which
+    # case it is a mapping — declaring that as uint256 produced "Indexed
+    # expression has to be a type, mapping or array". (#3312)
+    gh = dict(ghost_hints or {})
+    ghost_decls = sorted(f"{gh.get(g) or 'uint256'} {g}" for g in ghosts)
+    return decls, ghost_decls
 
 
 def binder_names(decls: Sequence[str]) -> set[str]:
@@ -377,7 +402,10 @@ def render_bindings(binders: Sequence[str], ghosts: Sequence[str]) -> str:
         lines.append(
             "    // ghost asserts against zero, so take these in your fixture."
         )
-        lines += [f"    uint256 internal {g};" for g in ghosts]
+        lines += [
+            f"    {g.rsplit(' ', 1)[0]} internal {g.rsplit(' ', 1)[-1]};"
+            for g in ghosts
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -419,7 +447,10 @@ def function_name(invariant_id: str, description: str) -> str:
 
 
 def encodable(
-    entries: Sequence[Mapping], members: Sequence[str] = (),
+    entries: Sequence[Mapping],
+    members: Sequence[str] = (),
+    type_hints: Mapping[str, str] | None = None,
+    ghost_hints: Mapping[str, str] | None = None,
 ) -> tuple[list[Property], list[dict]]:
     """Split consolidated entries into encodable properties and skipped ones.
 
@@ -448,7 +479,7 @@ def encodable(
                 "evidence": str(e.get("evidence") or ""),
             })
             continue
-        binders, ghosts = free_bindings(expr, members)
+        binders, ghosts = free_bindings(expr, members, type_hints, ghost_hints)
         if not _TARGET_CALL_RE.search(expr):
             # Say WHY it cannot be encoded. "Does not call through target" reads
             # as an authoring mistake even when the expression is perfectly
@@ -475,7 +506,8 @@ def encodable(
                     })
                     continue
                 expr = rebound
-                binders, ghosts = free_bindings(expr, members)
+                binders, ghosts = free_bindings(
+                    expr, members, type_hints, ghost_hints)
             elif not _CAST_BINDER_RE.search(expr):
                 # Not the single-target form, and not the multi-contract form
                 # either: nothing here names a receiver anyone could bind.
@@ -1192,6 +1224,8 @@ def build(
     members: Sequence[str] = (),
     extra_imports: Sequence[str] = (),
     exclude_ids: frozenset[str] = frozenset(),
+    type_hints: Mapping[str, str] | None = None,
+    ghost_hints: Mapping[str, str] | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1203,7 +1237,7 @@ def build(
     """
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
-    props, skipped = encodable(entries, members)
+    props, skipped = encodable(entries, members, type_hints, ghost_hints)
     if exclude_ids:
         # Properties an earlier compile attempt proved uncompilable. They are
         # dropped from the emitted Solidity but stay in `skipped`, with the
@@ -1511,11 +1545,22 @@ def run_invariant_suite(
             if path and path != target_import and path not in extra_imports:
                 extra_imports.append(path)
 
+    # Type the free names from the callees' own signatures rather than from
+    # their spelling: `MasterDeployer(md).setBarFee(fee)` says what `fee` is.
+    # The name heuristic in `free_bindings` is the fallback for whatever no
+    # call site constrains. (#3312)
+    expressions = [str(e.get("expression") or "") for e in entries]
+    type_hints = resolve_binder_types(repo, expressions, target_type=inferred)
+    ghost_hints = ghost_types(
+        expressions, type_hints,
+        resolve_return_types(repo, expressions, target_type=inferred))
+
     def _make(exclude: frozenset[str]) -> tuple[InvariantSuite, dict[str, str]]:
         return build(
             consolidated, target_type=inferred, pragma=pragma,
             target_import=target_import, std_invariant=has_std_invariant(repo),
             members=members, extra_imports=extra_imports, exclude_ids=exclude,
+            type_hints=type_hints, ghost_hints=ghost_hints,
         )
 
     result, sources = _make(frozenset())
