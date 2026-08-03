@@ -35,6 +35,7 @@ from audit_core.runner import (
     SOLCX_BINARY_PATH_VAR,
     describe_process_failure,
     ensure_solcx_version,
+    installed_solc_versions,
     log,
     result_skip_reason,
     run,
@@ -550,19 +551,82 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+#: solc's "wrong pragma" diagnostic, and the source file it points at. aderyn
+#: compiles every discovered source under ONE solc version, so a single file
+#: pinning an incompatible pragma — a vendored flat dependency, an out-of-scope
+#: legacy contract — aborts the run *before any detector executes*: aderyn exits
+#: non-zero having written no report, and the tool records 0 findings, which
+#: reads as "clean" rather than "never looked". On sushi-trident one
+#: out-of-scope `contracts/flat/BentoBoxV1Flat.sol` (pragma 0.6.12, against an
+#: 0.8.7 tree) cost all 88 detectors over the 33 in-scope files; excluding it
+#: recovered 8 high-severity issue groups. (#3312)
+_ADERYN_PRAGMA_ERR_RE = re.compile(
+    r"requires different compiler version.*?-->\s*(?P<file>\S+?\.sol):",
+    re.DOTALL,
+)
+
+#: How many times to re-run aderyn, each pass excluding the sources the last
+#: one rejected. solc reports the offenders it reached, not necessarily all of
+#: them, so a tree with several distinct legacy pragmas can need more than one
+#: pass; the cap stops a pathological repo from looping.
+_ADERYN_MAX_PRAGMA_RETRIES = 4
+
+
+def _aderyn_pragma_offenders(raw: str) -> list[str]:
+    """Repo-relative ``.sol`` paths aderyn could not compile under its solc."""
+    stripped = _ANSI_RE.sub("", raw)
+    offenders: list[str] = []
+    for m in _ADERYN_PRAGMA_ERR_RE.finditer(stripped):
+        path = m.group("file").strip()
+        if path and path not in offenders:
+            offenders.append(path)
+    return offenders
+
+
 def run_aderyn(
     repo: Path,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``aderyn . --output json`` and parse findings."""
+    """Run ``aderyn`` and parse findings, excluding what it cannot compile.
+
+    Any source whose pragma the selected solc rejects is excluded and the run
+    retried — see :data:`_ADERYN_PRAGMA_ERR_RE` for why one such file otherwise
+    zeroes the whole tool. Only files aderyn *itself* reported are excluded:
+    ``-x`` matches uninterpreted path *fragments*, so a blanket generated-dir
+    list would over-exclude (the fragment ``out/`` also matches
+    ``contracts/layout/``), and aderyn auto-detects the source root anyway.
+    """
     out_file = repo / "aderyn-report.json"
+    excludes: list[str] = []
     cmd = ["aderyn", ".", "--output", str(out_file)]
 
-    _log("aderyn .")
-    result = run(cmd, cwd=repo)
+    for _ in range(_ADERYN_MAX_PRAGMA_RETRIES + 1):
+        cmd = ["aderyn", "."]
+        if excludes:
+            # `-x` takes comma-delimited path fragments; a repo-relative file
+            # path is itself a valid fragment, so an offender is dropped
+            # exactly rather than by excluding its whole directory.
+            cmd += ["-x", ",".join(excludes)]
+        cmd += ["--output", str(out_file)]
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        # A report left by an earlier attempt (or an earlier run) would
+        # otherwise be parsed as if this attempt had produced it.
+        out_file.unlink(missing_ok=True)
+
+        _log(" ".join(cmd))
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+
+        if result.returncode == 0:
+            break
+        new = [f for f in _aderyn_pragma_offenders(combined) if f not in excludes]
+        if not new:
+            break
+        excludes += new
+        _log(f"aderyn: {', '.join(new)} rejected the tree's solc version; "
+             f"excluding and retrying")
+
     save_raw(output_dir, "aderyn", combined)
 
     raw_json = ""
@@ -581,7 +645,9 @@ def run_aderyn(
         **_run_meta(result, parsed_ok=bool(findings)),
         tool="aderyn",
         command=" ".join(cmd),
-        pathFilters=[],
+        # What was excluded is part of the coverage claim: a run that skipped
+        # sources is not a run over the whole tree.
+        pathFilters=list(excludes),
         findings=findings,
     )
 
@@ -1226,6 +1292,99 @@ def _pragma_solc_version(path: Path) -> str:
     return ".".join(max(versions, key=lambda v: tuple(int(x) for x in v)))
 
 
+#: ``foundry.toml`` keys naming the compiler, and hardhat's ``version:`` field.
+_FOUNDRY_SOLC_KEYS = ("solc", "solc_version")
+_HARDHAT_SOLC_RE = re.compile(r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""")
+
+
+def _project_solc_pin(repo: Path) -> str:
+    """The solc version *repo*'s own build config pins, or ``""``.
+
+    Ground truth beats inference. A pragma like ``>=0.8.0`` names only a
+    *floor*, and the floor is routinely a version the code does not actually
+    compile under: sushi-trident pins 0.8.7 in both foundry.toml and
+    hardhat.config.ts, but 0.8.0 rejects ``@notice`` on a non-public state
+    variable, so resolving ``>=0.8.0`` to its literal killed every target that
+    reaches ``TridentHelper.sol`` with a DocstringParsingError. The project
+    builds green at its pinned version by definition, so that is the version to
+    hand the analyzer. (#3312)
+    """
+    toml = repo / "foundry.toml"
+    if toml.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(toml.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, ImportError):
+            data = {}
+        # Keyed on the active profile like `foundry_test_dir`, so a
+        # `[profile.ci]` block cannot answer for `default`.
+        profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+        profiles = data.get("profile") if isinstance(data, dict) else None
+        if isinstance(profiles, dict):
+            for name in (profile, "default"):
+                section = profiles.get(name)
+                if not isinstance(section, dict):
+                    continue
+                for key in _FOUNDRY_SOLC_KEYS:
+                    val = section.get(key)
+                    if isinstance(val, str) and _SEMVER_RE.fullmatch(val.strip()):
+                        return val.strip()
+
+    for name in ("hardhat.config.ts", "hardhat.config.js"):
+        cfg = repo / name
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        # A hardhat config may list several compilers; the newest is the one
+        # the in-scope (newest-pragma) sources build under.
+        found = _HARDHAT_SOLC_RE.findall(text)
+        if found:
+            return max(found, key=lambda v: tuple(int(x) for x in v.split(".")))
+
+    return ""
+
+
+def _resolve_solc_pin(path: Path, *, project_pin: str = "") -> str:
+    """The solc version to compile *path* with, best-available first.
+
+    In order: the project's own pinned compiler (when the file's pragma admits
+    it and it is installed), then the newest installed version the pragma
+    admits, then — unchanged from before — the highest literal in the pragma.
+    The last is what :func:`_pragma_solc_version` alone returned, and on an
+    open-ended range it names the *floor*, which is both the least likely
+    version to be installed and the most likely to reject modern syntax.
+    """
+    # Deferred like smtchecker's own cross-phase imports: p5 reaches into this
+    # module at call time, so a module-level import here would close the cycle.
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
+
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    m = _PRAGMA_RE.search(text)
+    if not m:
+        return ""
+    spec = m.group(1).strip()
+
+    installed = installed_solc_versions()
+    if project_pin:
+        try:
+            pin = tuple(int(x) for x in project_pin.split("."))
+        except ValueError:
+            pin = ()
+        if len(pin) == 3 and pin in installed and pragma_allows(spec, pin):
+            return project_pin
+    for cand in installed:  # newest first
+        if pragma_allows(spec, cand):
+            return ".".join(str(part) for part in cand)
+    return _pragma_solc_version(path)
+
+
 def _mythril_fatal_error(raw: str) -> str:
     """mythril's own error string when it reports failure, else ``""``.
 
@@ -1245,6 +1404,15 @@ def _mythril_fatal_error(raw: str) -> str:
         if isinstance(data, dict) and data.get("success") is False:
             return _as_str(data.get("error"))[:400] or "mythril reported success=false"
     return ""
+
+
+#: mythril's complaint when a target holds no *analysable* contract — an
+#: interface-only or pure-abstract file. There is nothing to symbolically
+#: execute, so this is an empty target, not a failed one. Conflating the two
+#: made the pass read far worse than it was: on sushi-trident 14 of the 28
+#: "failures" were interface files, which flipped the whole run to status
+#: ``error`` and buried the compile failures that actually mattered. (#3312)
+_MYTHRIL_NO_CONTRACT = "do not contain any valid contracts"
 
 
 def _mythril_solc_settings(repo: Path, workdir: Path) -> Path | None:
@@ -1367,14 +1535,14 @@ def run_mythril(
     solc_notes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="audit-core-myth-") as tmp:
         settings = _mythril_solc_settings(repo, Path(tmp))
-        worst, all_findings, fatal, solc_notes = _run_mythril_targets(
+        worst, all_findings, fatal, solc_notes, empty = _run_mythril_targets(
             repo, targets, settings,
             output_dir=output_dir, timeout_per_target=timeout_per_target,
         )
 
     return _mythril_result(
         worst, all_findings, fatal, solc_notes,
-        targets=targets, ordered=ordered, limitation=limitation,
+        targets=targets, ordered=ordered, limitation=limitation, empty=empty,
     )
 
 
@@ -1385,12 +1553,15 @@ def _run_mythril_targets(
     *,
     output_dir: Path | None,
     timeout_per_target: int,
-) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str]]:
-    """Analyse each target, returning ``(worst, findings, fatal, solc_notes)``."""
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str]]:
+    """Analyse each target: ``(worst, findings, fatal, solc_notes, empty)``."""
     all_findings: list[StaticAnalysisFinding] = []
     worst = None
     fatal: list[str] = []
+    empty: list[str] = []
     solc_notes: list[str] = []
+    # Read once: it is a per-project fact, not a per-file one.
+    project_pin = _project_solc_pin(repo)
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
@@ -1411,7 +1582,7 @@ def _run_mythril_targets(
         # version this host does not have degrades to mythril's default
         # compiler with the reason recorded, which is a narrower loss than
         # failing every target. (#3311)
-        solv = _pragma_solc_version(repo / sol)
+        solv = _resolve_solc_pin(repo / sol, project_pin=project_pin)
         env = None
         if solv:
             solcx_dir, why = ensure_solcx_version(solv)
@@ -1431,13 +1602,16 @@ def _run_mythril_targets(
         save_raw(output_dir, f"mythril-{safe_name}", combined)
 
         err = _mythril_fatal_error(result.stdout)
-        if err:
+        if err and _MYTHRIL_NO_CONTRACT in err:
+            _log(f"mythril: {sol} holds no analysable contract, skipping")
+            empty.append(sol)
+        elif err:
             _log(f"mythril: {sol} FAILED: {err[:120]}")
             fatal.append(f"{sol}: {err}")
 
         all_findings.extend(_parse_mythril_json(result.stdout))
 
-    return worst, all_findings, fatal, solc_notes
+    return worst, all_findings, fatal, solc_notes, empty
 
 
 def _mythril_result(
@@ -1449,11 +1623,22 @@ def _mythril_result(
     targets: list[str],
     ordered: list[str],
     limitation: str,
+    empty: list[str] | None = None,
 ) -> StaticAnalysisRun:
     """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
-    _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
+    empty = empty or []
+    analysed = [t for t in targets if t not in set(empty)]
+    _log(f"mythril: {len(all_findings)} findings across {len(analysed)} files")
 
     meta = _run_meta(worst, parsed_ok=bool(all_findings), raw_name="mythril-*")
+    if empty:
+        # Stated, not silent: a reader still needs to know these files were
+        # never symbolically executed — just that it was vacuity, not failure.
+        limitation = (limitation + " | " if limitation else "") + (
+            f"{len(empty)} of {len(targets)} target(s) hold no analysable "
+            f"contract (interface/abstract only), so mythril skipped them: "
+            + ", ".join(empty[:8]) + (", …" if len(empty) > 8 else "")
+        )
     if solc_notes:
         limitation = (limitation + " | " if limitation else "") + (
             "compiler not pinned to the source pragma on some targets: "
@@ -1466,13 +1651,14 @@ def _mythril_result(
     if fatal and not all_findings:
         meta["status"] = "error"
         meta["error"] = (
-            f"mythril failed on {len(fatal)} of {len(targets)} target(s) and "
-            f"produced no findings. This is UNKNOWN, not clean: "
+            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"target(s) and produced no findings. This is UNKNOWN, not clean: "
             + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
         )
     elif fatal:
         limitation = (limitation + " | " if limitation else "") + (
-            f"mythril failed on {len(fatal)} of {len(targets)} target(s); "
+            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"target(s); "
             f"absence of findings in those files is UNKNOWN, not clean: "
             + "; ".join(f.split(":")[0] for f in fatal[:8])
         )
@@ -1487,7 +1673,9 @@ def _mythril_result(
         pathFilters=[],
         findings=all_findings,
         coverageLimitation=limitation,
-        analysedTargets=len(targets),
+        # What was actually symbolically executed — counting the interface-only
+        # files here would overstate the coverage the pass really achieved.
+        analysedTargets=len(analysed),
         totalTargets=len(ordered),
     )
 
