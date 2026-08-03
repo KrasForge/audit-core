@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 115 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 118 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -922,6 +922,7 @@ canonical artifact with an audit-trail record. Each family has a `*Task` (one un
 |---|---|---|---|
 | Finding proposals | p4 | `FindingProposalTask`, `FindingProposalTasks`, `FindingProposalApplyResult` | `finding-proposal-tasks.json`, then `finding-proposals-applied.json` |
 | Author fields | p6 | `AuthorFieldTask`, `AuthorFieldTasks`, `AuthorFieldApplyResult` | `author-field-tasks.json`, then `author-field-proposals.json` |
+| Invariant expressions | p2 | `InvariantExpressionTask`, `InvariantExpressionTasks`, `InvariantExpressionApplyResult` | `invariant-expression-tasks.json`, then `invariant-expression-apply.json` |
 | Severity decisions | p7 | `SeverityDecisionTask`, `SeverityDecisionTasks`, `SeverityDecisionApplyResult` | `severity-decision-tasks.json`, then `severity-decisions-applied.json` |
 | Report write-ups | p8 | `ReportWriteupTask`, `ReportWriteupTasks`, `ReportWriteupApplyResult` | `report-writeup-tasks.json`, then `report-writeups-applied.json` |
 | Root-cause verdicts | p9 | `RootCauseVerdictTask`, `RootCauseVerdictTasks`, `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json`, then `rootcause-verdicts.json` |

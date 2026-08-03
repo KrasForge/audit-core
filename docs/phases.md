@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 232 MCP tools
-and 231 core CLI subcommands, or 384 with the 11 non-EVM packs, including 69
+sequences the tools and interprets the artifacts. The surface is large: 234 MCP tools
+and 233 core CLI subcommands, or 386 with the 11 non-EVM packs, including 69
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -218,11 +218,24 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `environment_audit` | Deployment config, compiler/optimizer settings, infra assumptions |
 | `threat_tooling` | Risk clusters, attack hypotheses, attack trees, folds into `threat-model.json` |
 | `spec_reconstruction` | Invariants (stated / inferred / broken / untested), writes `invariants.json` |
+| `invariant_expressions_prepare` / `_apply` | Give each prose invariant a machine-checkable Solidity `expression`. **Without this Phase 5 has nothing to compile** |
 | `review_planning` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) |
 | `checklist` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `adversary_hypotheses` | Ranked adversary hypotheses, writes `adversary-hypotheses.json` |
 | `threat_outputs` | Consolidate everything into the final `threat-model.json` |
 | **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+
+> **An invariant without an `expression` is never checked.** `spec_reconstruction`
+> writes prose; `invariant_suite` (p5) can only compile an invariant that also carries
+> a Solidity `expression`. Nothing used to ask for one, and across ten engagements 983
+> invariants carried 2 expressions — so p5 encoded 0 of 2705 properties and every fuzz
+> campaign decided nothing. Run `invariant_expressions_prepare`, author the Solidity,
+> and apply it. Two shapes work: a **predicate** the fuzzer asserts
+> (`target.totalSupply() >= target.balanceOf(address(0))`), or a **scenario** that
+> drives its own calls and ends in an assert
+> (`vm.prank(notOwner); vm.expectRevert(); target.setFee(1);`) — the latter is how
+> "only R may call F" becomes checkable. p5 compiles each and drops what does not
+> build, so a wrong guess costs one property, not the suite.
 
 **Consumes:** `p1_fingerprinting/*.json`.
 **Produces:** `threat-model.json` (the consolidation target for trust boundaries,

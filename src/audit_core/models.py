@@ -4011,6 +4011,51 @@ class AuthorFieldApplyResult(_Artefact):
     proposals: dict = field(default_factory=dict)
 
 
+# ── Phase 2E — Invariant expressions (MCP prepare/apply, posture B) ────────
+
+
+@dataclass
+class InvariantExpressionTask(_Artefact):
+    """One invariant an agent should give a machine-checkable Solidity form.
+
+    Phase 2 states invariants as prose, and the ``expression`` field that Phase 5
+    compiles into a harness is documented only in a dataclass comment — no skill,
+    command or phase doc ever asks for one. Measured across ten engagements that
+    left 983 invariants carrying 2 expressions, so p5 encoded 0 of 2705
+    properties and every fuzz campaign was vacuous. This task is the missing
+    request. (#3312)
+    """
+
+    invariantId: str = ""
+    description: str = ""
+    category: str = ""
+    locus: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+
+@dataclass
+class InvariantExpressionTasks(_Artefact):
+    tasks: list[InvariantExpressionTask] = field(default_factory=list)
+    taskCount: int = 0
+    #: Invariants that already carry an expression, so no task was emitted.
+    alreadyEncoded: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class InvariantExpressionApplyResult(_Artefact):
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+    #: What this apply step consumed, keyed by invariant id, so "proposed is not
+    #: confirmed" stays auditable from the artefact alone.
+    proposals: dict = field(default_factory=dict)
+
+
 # ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
 
 

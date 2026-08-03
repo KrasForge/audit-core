@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **232 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **234 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 69 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 232-tool surface |
+| `set_phase("all")` | Restore the full 234-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -181,7 +181,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 | `value_flow_completeness` | 1.2.4: Negative-space value-flow analysis: what should move but cannot |
 
-### `p2`: Threat modeling (21)
+### `p2`: Threat modeling (23)
 
 `p2_threat_modeling/`: trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -196,6 +196,8 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `adversary_hypotheses` | 2.1.7: Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8) |
 | `review_planning` | 2.2: Lane assignments, sub-phase ordering |
 | `spec_reconstruction` | 2.3: Invariants, flow specs from code + docs |
+| `prepare_invariant_expressions` | 2E: Prepare invariant-expression authoring tasks (prepare step) |
+| `apply_invariant_expressions` | 2E: Apply proposed invariant expressions into `invariants.json` (apply step) |
 | `threat_outputs` | 2.4: Final threat-model consolidation |
 | `vm_semantic_diff` | 2.5: Detect boundary-condition mismatches between chains |
 | `message_lifecycle_analysis` | 2.6: Replay, ordering, and duplication edge cases |
@@ -411,7 +413,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`232 MCP tools` / `231 CLI subcommands` headline numbers. See the
+`234 MCP tools` / `233 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

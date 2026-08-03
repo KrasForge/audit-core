@@ -21,7 +21,38 @@ that steer the rest of the audit. Consumes the Phase-1 fingerprint.
    `assumption_liveness_analysis`, then the world model `message_catalog` →
    `cross_instance_invariants` for a multi-instance target), complex state machines
    (`state_machine_analysis`), then `scenario_harness_generator`.
-4. Delegate to the **`threat-modeler`** lead; `/threat-model` drives this flow.
+4. **Give every invariant a machine-checkable `expression`** —
+   `invariant_expressions_prepare` emits one task per invariant that carries only
+   prose; write the Solidity and feed it back with `invariant_expressions_apply`.
+5. Delegate to the **`threat-modeler`** lead; `/threat-model` drives this flow.
+
+## An invariant without an `expression` is never checked
+
+`spec_reconstruction` writes prose. Phase 5 can only compile an invariant that also
+carries a Solidity `expression`, and **nothing used to ask for one**: measured across
+ten engagements, 983 invariants carried 2 expressions, so `invariant_suite` encoded
+0 of 2705 properties and every fuzz campaign that ran decided nothing. A beautifully
+argued invariant with an empty `expression` is a comment.
+
+Two shapes are accepted, and the second is what makes authorization properties
+statable at all:
+
+- **Predicate** — a boolean the fuzzer can assert after any call sequence:
+  `target.totalSupply() >= target.balanceOf(address(0))`. Prefer this; all three
+  engines check it.
+- **Scenario** — a `;`-separated statement sequence that drives its own calls and
+  ends in an assert: `vm.prank(notOwner); vm.expectRevert(); target.setFee(1);`.
+  This is how "only R may call F" gets encoded. Foundry only.
+
+Call through `target`, or cast an instance the fixture supplies
+(`MasterDeployer(md).barFee()`) — a free lowercase name like `md` is declared for
+you and assigned by the fixture. Name only members that exist. Phase 5 compiles
+each expression and **drops the ones that do not build**, recording the compiler's
+reason, so a wrong guess costs that one property rather than the suite.
+
+Leave `expression` empty and say why when a property genuinely cannot be stated in
+code (it needs an event-log oracle, or quantifies over a domain the fixture cannot
+enumerate). That is an honest untested invariant; a broken expression is not.
 
 ## Completeness
 
