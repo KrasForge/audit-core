@@ -9,10 +9,16 @@ all when nothing can be asserted.
 from __future__ import annotations
 
 from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+    Property,
     build,
     encodable,
+    free_bindings,
     function_name,
     infer_target_type,
+    is_statement_sequence,
+    named_types,
+    normalise_property,
+    render_handler,
     run_invariant_suite,
 )
 
@@ -143,7 +149,7 @@ class TestEncodableFilter:
         entry = dict(CHECKABLE, expression="1 + 1 == 2")
         props, skipped = encodable([entry])
         assert props == []
-        assert "cannot bind to the fixture" in skipped[0]["reason"]
+        assert "so it cannot bind" in skipped[0]["reason"]
 
     def test_the_same_expression_is_asserted_once(self):
         # 45 findings on the reference target map to one solvency family; one
@@ -276,6 +282,273 @@ class TestEmittedSolidityActuallyCompiles:
             tmp_path, _art([CHECKABLE]), test_dir=tmp_path / "t")
         assert result.buildVerified is True
         assert result.status == "generated"
+
+
+MULTI = {
+    "id": "INV-100", "description": "bar fee is bounded",
+    "expression": "assert(MasterDeployer(md).barFee() <= 10000);",
+    "evidence": "hand-recorded", "locus": "Pool",
+}
+SCENARIO = {
+    "id": "INV-101", "description": "only the owner may set the fee",
+    "expression": ('vm.prank(notOwner); vm.expectRevert("NOT_OWNER"); '
+                   'MasterDeployer(md).setBarFee(fee); '
+                   'assert(MasterDeployer(md).barFee() == ghost_feeBefore);'),
+    "evidence": "hand-recorded", "locus": "Pool",
+}
+
+
+class TestPropertyShape:
+    """A property is a predicate or a scenario; both are real, neither is prose.
+
+    Before #3312 every renderer wrapped the text in `assertTrue(<text>)`. That
+    cannot hold a `;`, so 43 of one target's 66 rejected invariants — all
+    well-formed Solidity — were thrown away for being the wrong shape, and a
+    lone `assert(x);` became `assertTrue(assert(x);, "INV")`, a syntax error.
+    """
+
+    def test_a_predicate_stays_a_predicate(self):
+        assert normalise_property("target.a() > 1") == ("target.a() > 1", "expression")
+
+    def test_a_lone_assert_is_unwrapped_back_to_its_predicate(self):
+        """Worth unwrapping: a predicate is fuzzer-driven, a scenario runs once."""
+        assert normalise_property("assert(target.a() > 1);") == (
+            "target.a() > 1", "expression")
+
+    def test_a_sequence_is_a_scenario(self):
+        text, kind = normalise_property("vm.prank(a); target.f(); assert(target.g());")
+        assert kind == "scenario"
+
+    def test_a_for_header_is_not_a_sequence(self):
+        """The `;` inside a bracket must not be read as a statement separator."""
+        assert not is_statement_sequence("target.f(for_(0; 1; 2))")
+
+    def test_an_unbalanced_unwrap_is_refused(self):
+        """A greedy match must not turn `assert(a) || f(b)` into `a) || f(b`."""
+        text, _ = normalise_property("assert(a) || f(b)")
+        assert text == "assert(a) || f(b)"
+
+    def test_a_statement_that_is_not_an_assert_is_a_scenario(self):
+        assert normalise_property("target.f();")[1] == "scenario"
+
+    def test_a_block_is_a_scenario(self):
+        assert normalise_property("if (target.a()) { target.f(); }")[1] == "scenario"
+
+
+class TestMultiContractPropertiesBind:
+    """Trident states its invariants across MasterDeployer + a pool + BentoBox.
+
+    The single-`target` model had no slot for that, so 66 already-written
+    expressions were rejected with "names no member of the target contract".
+    """
+
+    def test_a_cast_instance_is_encodable(self):
+        props, _ = encodable([MULTI])
+        assert [p.id for p in props] == ["INV-100"]
+
+    def test_the_free_instance_is_declared_as_an_address(self):
+        props, _ = encodable([MULTI])
+        assert "address md" in props[0].binders
+
+    def test_a_scenario_declares_its_actor_and_its_ghost(self):
+        props, _ = encodable([SCENARIO])
+        p = props[0]
+        assert p.kind == "scenario"
+        assert "address notOwner" in p.binders
+        assert "ghost_feeBefore" in p.ghosts
+
+    def test_a_cheatcode_actor_is_an_address_whatever_it_is_called(self):
+        """`vm.prank(fee)` is still an address — use fixes type over name."""
+        decls, _ = free_bindings("vm.prank(fee); target.f();", [])
+        assert "address fee" in decls
+
+    def test_a_numeric_looking_name_is_a_uint(self):
+        decls, _ = free_bindings("target.f(amount)", [])
+        assert "uint256 amount" in decls
+
+    def test_a_salt_is_bytes32(self):
+        decls, _ = free_bindings("target.f(salt)", [])
+        assert "bytes32 salt" in decls
+
+    def test_a_capitalised_name_is_a_type_not_a_variable(self):
+        """It gets an import, not a declaration."""
+        decls, _ = free_bindings("MasterDeployer(md).barFee()", [])
+        assert not any(d.endswith(" MasterDeployer") for d in decls)
+
+    def test_a_target_member_is_never_declared_as_free(self):
+        decls, _ = free_bindings("target.f(totalSupply)", ["totalSupply"])
+        assert decls == []
+
+    def test_builtin_receivers_are_not_unbound(self):
+        """`abi.encode(...)` and a library call were both rejected as receivers."""
+        props, skipped = encodable([dict(
+            MULTI, id="INV-102",
+            expression="assert(TridentMath.sqrt(target.k()) > 0 "
+                       "&& keccak256(abi.encode(1)) != bytes32(0));")])
+        assert [p.id for p in props] == ["INV-102"], skipped
+
+    def test_an_untypeable_receiver_is_still_refused(self):
+        """`harness.f()` names no type, so it can be neither declared nor cast."""
+        _props, skipped = encodable([dict(
+            MULTI, id="INV-103", expression="assert(harness.computeD() > 0);")])
+        assert "cannot bind" in skipped[0]["reason"]
+
+    def test_the_cast_types_are_collected_for_import(self):
+        props, _ = encodable([MULTI])
+        assert named_types(props) == ["MasterDeployer"]
+
+    def test_the_target_type_is_not_re_imported(self):
+        props, _ = encodable([MULTI])
+        assert named_types(props, "MasterDeployer") == []
+
+    def test_a_library_receiver_is_collected_for_import(self):
+        props, _ = encodable([dict(
+            MULTI, id="INV-104",
+            expression="assert(TridentMath.sqrt(target.k()) > 0);")])
+        assert named_types(props) == ["TridentMath"]
+
+
+class TestScenariosGoOnlyWhereTheyCanRun:
+    def test_a_scenario_becomes_a_test_not_an_invariant(self, tmp_path):
+        """Naming it `invariant_` would claim the fuzzer drove it. It did not."""
+        run_invariant_suite(tmp_path, _art([SCENARIO]), target_type="Pool",
+                            test_dir=tmp_path / "t", verify=False)
+        suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+        assert "function test_INV_101() public {" in suite
+        assert "invariant_INV_101" not in suite
+
+    def test_a_predicate_is_still_a_stateful_invariant(self, tmp_path):
+        run_invariant_suite(tmp_path, _art([MULTI]), target_type="Pool",
+                            test_dir=tmp_path / "t", verify=False)
+        suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+        assert "function invariant_INV_100() public {" in suite
+
+    def test_echidna_and_halmos_never_receive_a_scenario(self, tmp_path):
+        """Echidna has no cheatcodes and halmos checks are view."""
+        run_invariant_suite(tmp_path, _art([SCENARIO, MULTI]), target_type="Pool",
+                            test_dir=tmp_path / "t", verify=False)
+        for name in ("EchidnaConsolidated.sol", "HalmosConsolidated.t.sol"):
+            text = (tmp_path / "t" / name).read_text()
+            assert "INV_101" not in text, f"{name} got a scenario"
+            assert "INV_100" in text
+
+    def test_no_fuzz_file_at_all_when_every_property_is_a_scenario(self, tmp_path):
+        run_invariant_suite(tmp_path, _art([SCENARIO]), target_type="Pool",
+                            test_dir=tmp_path / "t", verify=False)
+        assert not (tmp_path / "t" / "EchidnaConsolidated.sol").exists()
+
+    def test_the_bindings_are_declared_and_explained(self, tmp_path):
+        run_invariant_suite(tmp_path, _art([SCENARIO]), target_type="Pool",
+                            test_dir=tmp_path / "t", verify=False)
+        suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+        assert "address internal notOwner;" in suite
+        assert "uint256 internal ghost_feeBefore;" in suite
+        # A ghost nobody snapshots asserts against zero — say so.
+        assert "asserts against zero" in suite
+
+
+class TestOneBadPropertyDoesNotCostTheRest:
+    """Isolation, not all-or-nothing rollback.
+
+    These expressions are hand-authored and have never been compiled, so some
+    are always wrong. Deleting the whole suite for one of them cost 68 good
+    properties on the reference target. (#3312)
+    """
+
+    def _fail_on(self, bad_marker: str):
+        def _verify(repo):
+            written = (repo / "t" / "ConsolidatedInvariants.t.sol")
+            if written.is_file() and bad_marker in written.read_text():
+                return False, "Error (7576): Undeclared identifier."
+            return True, ""
+        return _verify
+
+    def test_the_good_properties_survive(self, tmp_path, monkeypatch):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+        monkeypatch.setattr(mod, "verify_build", self._fail_on("INV_101"))
+        result = run_invariant_suite(
+            tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
+            test_dir=tmp_path / "t")
+        assert result.status == "generated"
+        assert result.buildVerified is True
+        assert result.encoded == 1
+        assert result.lostProperties == 1
+        suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+        assert "INV_100" in suite and "INV_101" not in suite
+
+    def test_the_dropped_one_is_recorded_with_the_compiler_reason(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+        monkeypatch.setattr(mod, "verify_build", self._fail_on("INV_101"))
+        result = run_invariant_suite(
+            tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
+            test_dir=tmp_path / "t")
+        dropped = [s for s in result.skipped if s["id"] == "INV-101"]
+        assert dropped and "does not compile" in dropped[0]["reason"]
+        assert "Undeclared identifier" in dropped[0]["reason"]
+
+    def test_nothing_compiling_still_removes_the_harness(self, tmp_path, monkeypatch):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+        monkeypatch.setattr(mod, "verify_build",
+                            lambda repo: (False, "Error (8961): boom"))
+        dest = tmp_path / "t"
+        result = run_invariant_suite(
+            tmp_path, _art([MULTI, SCENARIO]), target_type="Pool", test_dir=dest)
+        assert result.status == "compile-failed"
+        assert result.lostProperties >= 1
+        assert not (dest.exists() and list(dest.glob("*.sol")))
+
+
+class TestHandlerShipsWhatItsAccessorsName:
+    """An accessor's own dependencies must ship with it.
+
+    `_held_total_accessor` reads the balance through an `IERC20Like` interface.
+    `invariant_harness` emits that declaration; this renderer did not, so on any
+    target whose `heldTotal()` resolves through a token accessor the suite
+    failed to build with `Error (7576): Undeclared identifier` and was rolled
+    back — a property encoded and then LOST, reported as `compile-failed` with
+    no hint that one missing interface caused it. (#3312)
+    """
+
+    def _prop(self, accessor: str) -> Property:
+        return Property(
+            id="INV-002", fn="INV_002",
+            expression="handler.heldTotal() >= handler.ledgerTotal()",
+            description="solvency", evidence="proven-violable",
+            accessors=(accessor,),
+        )
+
+    def test_ierc20_like_is_declared_when_an_accessor_uses_it(self):
+        accessor = (
+            "  function heldTotal() public view returns (uint256) {\n"
+            "    return IERC20Like(address(target.token0())).balanceOf(address(target));\n"
+            "  }"
+        )
+        out = render_handler([self._prop(accessor)], "Pool", "^0.8.0")
+        assert "interface IERC20Like {" in out
+        assert "function balanceOf(address) external view returns (uint256);" in out
+        # Declared before the contract that calls it, or solc cannot see it.
+        assert out.index("interface IERC20Like") < out.index("abstract contract")
+
+    def test_no_declaration_when_nothing_references_it(self):
+        """Don't emit an unused interface — a native-ETH target needs none."""
+        accessor = (
+            "  function heldTotal() public view returns (uint256) {\n"
+            "    return address(target).balance;\n"
+            "  }"
+        )
+        out = render_handler([self._prop(accessor)], "Pool", "^0.8.0")
+        assert "IERC20Like" not in out
+
+    def test_the_declaration_the_families_module_owns_is_the_one_emitted(self):
+        """One definition, so the accessor and the interface cannot drift."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_families import (
+            IERC20_LIKE,
+        )
+        accessor = "  function heldTotal() public view returns (uint256) " \
+                   "{ return IERC20Like(address(0)).balanceOf(address(0)); }"
+        assert IERC20_LIKE in render_handler([self._prop(accessor)], "P", "^0.8.0")
 
 
 # ── protocol notation is rebound, not rejected (#3313) ─────────────────────
