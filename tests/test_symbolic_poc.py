@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from audit_core.symbolic_poc import (
     FindingSink,
     SolvedInput,
@@ -94,8 +96,11 @@ class TestSynthesizeDegradation:
         assert res.query_test  # the test is still emitted
 
     def test_halmos_absent(self):
-        # Halmos is not installed in CI → skipped with a reason, test still built.
-        res = synthesize(_sink())
+        # Asserted on the machine ("not installed in CI") rather than on the
+        # behaviour, so it failed wherever halmos *is* installed. Make absence
+        # the fixture instead.
+        with patch("audit_core.symbolic_poc.which", return_value=None):
+            res = synthesize(_sink())
         assert res.solved.status == "skipped"
         assert res.query_test.startswith("// SPDX")
         assert res.poc == ""

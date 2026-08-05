@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from audit_core.concolic import (
     PathConstraint,
     Seed,
@@ -69,8 +71,9 @@ class TestFuzzThenSolve:
         assert res.needs_symbolic == ("cross_var",)
 
     def test_symbolic_degradation_reason(self):
-        res = fuzz_then_solve([PathConstraint("c", "a", "a == b")], [1, 1, 1, 1])
-        # halmos absent in CI → recorded reason for the non-interval branch.
+        # Absence is the fixture, not a property of the machine running this.
+        with patch("audit_core.concolic.which", return_value=None):
+            res = fuzz_then_solve([PathConstraint("c", "a", "a == b")], [1, 1, 1, 1])
         assert "halmos/hevm" in res.skipped_reason
 
     def test_to_dict_shape(self):
