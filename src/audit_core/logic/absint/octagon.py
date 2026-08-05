@@ -591,7 +591,12 @@ def pack_from_custody(
     # make the pack depend on what the slots are called, the dependence #3091
     # removed from the engine's iteration order.
     ordered = [name for _, name in sorted(ranked, key=lambda item: item[0])]
-    capped = min(limit, MAX_PACK_VARIABLES)
+    # Clamped at BOTH ends. Only the upper clamp was there, so a negative limit
+    # reached the slices as a negative index: `ordered[:-1]` kept all but the
+    # last slot and reported one dropped "over the -1-slot pack cap" — a pack
+    # silently one short of what was asked for, explained by a sentence that
+    # means nothing.
+    capped = max(0, min(limit, MAX_PACK_VARIABLES))
     for name in ordered[capped:]:
         dropped.append(f"{name} (over the {capped}-slot pack cap)")
     return VariablePack(

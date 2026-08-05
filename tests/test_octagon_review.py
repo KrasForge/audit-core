@@ -15,7 +15,6 @@ from audit_core.logic.absint.houdini import (
     UNKNOWN,
     VIOLATED,
     Transition,
-    havoc_transition,
     parse_candidate,
 )
 from audit_core.logic.absint.interval import Interval
@@ -171,7 +170,11 @@ class TestOctagonLattice:
         head = result.states["head"]
         assert dom.bound_sum(head, "i", "j") == inf   # the growing bound was dropped
         assert dom.lower_sum(head, "i", "j") == 0     # the stable one survived
-        # `j - 2i == 0` never grows in either direction, so widening keeps it.
+        # `j` climbs twice as fast from the same start, so `i - j <= 0` holds at
+        # every iteration and never grows. Widening only drops what grew, so an
+        # ORDERING between two runaway counters survives the loop even though
+        # neither counter's own bound does. (The exact ratio `j == 2*i` carries a
+        # coefficient and is outside `±v_i ± v_j <= c` — that one is Karr's.)
         assert dom.bound_diff(head, "i", "j") == 0
 
     def test_the_termination_test_above_is_not_vacuous(self):
@@ -347,6 +350,18 @@ class TestOctagonIsPackedOnly:
         pack = pack_from_custody(None)
         assert pack.variables == ()
         assert "nothing was selected" in pack.notes
+
+    @pytest.mark.parametrize("limit", [-1, 0])
+    def test_a_non_positive_limit_packs_nothing_rather_than_slicing_backwards(
+            self, limit):
+        # `min(limit, MAX)` clamped only the top, so a negative limit reached the
+        # slices as a negative INDEX: the pack came back one slot short of
+        # everything, described as "over the -1-slot pack cap". (#3351)
+        custody = {"ledgers": [
+            {"name": f"s{i}", "classification": "value-ledger"} for i in range(5)]}
+        pack = pack_from_custody(custody, limit=limit)
+        assert pack.variables == ()
+        assert len(pack.dropped) == 5
 
     @pytest.mark.parametrize("malformed", [
         [{"name": "x"}], "text", 42, {"ledgers": {"a": 1}}, {"ledgers": None},
@@ -546,7 +561,7 @@ class TestSumBoundsReachHoudini:
         assert "not run" in run.notes
 
     def test_no_samples_is_skipped_not_a_discharged_pool(self):
-        run = mine_sum_bounds([], _PACK, [havoc_transition("f", ["fees"])])
+        run = mine_sum_bounds([], _PACK, {"f": ["fees"]})
         assert run.status == "skipped" and run.bounds == ()
         assert "false green" in run.skippedReason
 
