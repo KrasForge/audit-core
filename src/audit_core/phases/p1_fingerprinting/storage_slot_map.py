@@ -321,9 +321,9 @@ def _assembly_accesses(text: str, path: str,
         expr = _first_argument(text, m.end() - 1)
         if not expr:
             continue
-        where = {"file": path, "line": line_of(text, m.start())}
         owner = f"assembly {m.group(1)}"
-        out.append(_reduce_slot(expr, owner, declared, where))
+        out.append(_reduce_slot(expr, owner, declared, path,
+                                line_of(text, m.start())))
     return out
 
 
@@ -350,11 +350,11 @@ def _first_argument(text: str, open_paren: int) -> str:
 
 
 def _reduce_slot(expr: str, owner: str, declared: dict[str, tuple[int, int]],
-                 where: dict) -> SlotExpr:
+                 path: str, line: int) -> SlotExpr:
     """One assembly slot expression as a symbolic address, or opaque."""
     literal = _LITERAL_RE.match(expr)
     if literal:
-        return constant_slot(owner, int(expr, 0), **where)
+        return constant_slot(owner, int(expr, 0), file=path, line=line)
     dotted = re.fullmatch(r"(\w+)\s*\.\s*slot", expr)
     if dotted:
         # `balances.slot` is the mapping's BASE slot — a concrete number — not
@@ -364,16 +364,17 @@ def _reduce_slot(expr: str, owner: str, declared: dict[str, tuple[int, int]],
         known = declared.get(dotted.group(1))
         if known is not None:
             return constant_slot(f"{owner} ({dotted.group(1)}.slot)",
-                                 known[0], span=known[1], **where)
-        return opaque_slot(owner, expr, **where)
+                                 known[0], span=known[1], file=path, line=line)
+        return opaque_slot(owner, expr, file=path, line=line)
     added = re.fullmatch(r"add\s*\(\s*(.+?)\s*,\s*(.+?)\s*\)", expr)
     if added:
-        base = _reduce_slot(added.group(1), owner, declared, where)
+        base = _reduce_slot(added.group(1), owner, declared, path, line)
         step = _LITERAL_RE.match(added.group(2))
         if base.value is not None and step:
             return constant_slot(f"{owner} ({expr})",
-                                 base.value + int(added.group(2), 0), **where)
-    return opaque_slot(owner, expr, **where)
+                                 base.value + int(added.group(2), 0),
+                                 file=path, line=line)
+    return opaque_slot(owner, expr, file=path, line=line)
 
 
 def contract_slots(path: str, raw: str) -> list[ContractSlots]:
@@ -425,13 +426,12 @@ def contract_slots(path: str, raw: str) -> list[ContractSlots]:
 def _declared_expr(name: str, typ: str, slot: int, span: int, path: str,
                    line: int) -> SlotExpr:
     """A declared variable's symbolic address, by what its type makes it."""
-    where = {"file": path, "line": line}
     t = " ".join(str(typ or "").split())
     if t.startswith("mapping"):
-        return mapping_slot(name, str(slot), "key", **where)
+        return mapping_slot(name, str(slot), "key", file=path, line=line)
     if _DYN_ARRAY_RE.search(t):
-        return array_slot(name, str(slot), **where)
-    return constant_slot(name, slot, span=span, **where)
+        return array_slot(name, str(slot), file=path, line=line)
+    return constant_slot(name, slot, span=span, file=path, line=line)
 
 
 def build_slot_map(sources: list[tuple[str, str]] | None) -> SlotMap:

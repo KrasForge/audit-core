@@ -258,26 +258,36 @@ class SlotExpr:
         return out
 
 
-def constant_slot(owner: str, slot: int, *, span: int = 1, **where) -> SlotExpr:
-    return SlotExpr(CONSTANT, owner=owner, value=slot, span=span, **where)
+# The factories take `file` / `line` as explicit keywords rather than `**kwargs`:
+# a `**where` dict of mixed str/int values types as `dict[str, object]`, which
+# mypy then refuses to splat into a `str` parameter — and the looseness bought
+# nothing, since every call site knows both values.
+def constant_slot(owner: str, slot: int, *, span: int = 1, file: str = "",
+                  line: int = 0) -> SlotExpr:
+    return SlotExpr(CONSTANT, owner=owner, value=slot, span=span, file=file,
+                    line=line)
 
 
-def mapping_slot(owner: str, base: str, key: str, **where) -> SlotExpr:
-    return SlotExpr(MAPPING, owner=owner, base=base, key=key, **where)
+def mapping_slot(owner: str, base: str, key: str, *, file: str = "",
+                 line: int = 0) -> SlotExpr:
+    return SlotExpr(MAPPING, owner=owner, base=base, key=key, file=file, line=line)
 
 
-def array_slot(owner: str, base: str, index: str = "i", **where) -> SlotExpr:
-    return SlotExpr(ARRAY, owner=owner, base=base, key=index, **where)
+def array_slot(owner: str, base: str, index: str = "i", *, file: str = "",
+               line: int = 0) -> SlotExpr:
+    return SlotExpr(ARRAY, owner=owner, base=base, key=index, file=file, line=line)
 
 
 def namespace_slot(owner: str, namespace_id: str, slot: int, *, span: int = 1,
-                   **where) -> SlotExpr:
+                   file: str = "", line: int = 0) -> SlotExpr:
     return SlotExpr(NAMESPACE, owner=owner, base=namespace_id, value=slot,
-                    span=span, **where)
+                    span=span, file=file, line=line)
 
 
-def opaque_slot(owner: str, text: str, **where) -> SlotExpr:
-    return SlotExpr(OPAQUE, owner=owner, text=" ".join(str(text).split()), **where)
+def opaque_slot(owner: str, text: str, *, file: str = "",
+                line: int = 0) -> SlotExpr:
+    return SlotExpr(OPAQUE, owner=owner, text=" ".join(str(text).split()),
+                    file=file, line=line)
 
 
 @dataclass(frozen=True, slots=True)
