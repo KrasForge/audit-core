@@ -331,13 +331,39 @@ def _octagon_sum_bounds(
 
     if not state_samples:
         return None
+    custody = value_flow.get("valueCustody") if isinstance(value_flow, dict) else None
     pack = pack_from_custody(
-        (value_flow or {}).get("valueCustody"),
+        custody,
         observed={name for sample in state_samples for name in sample},
     )
     if len(pack.variables) < 2:
         return None
     return mine_sum_bounds(state_samples, pack, writes_by_function or None)
+
+
+def _suffix(note: str) -> str:
+    """*note* appended to an existing sentence, or nothing at all."""
+    return f"; {note}" if note else ""
+
+
+def _octagon_coverage_note(run) -> str:
+    """What the octagon's pack left out, for the artifact's ``notes`` (#3351).
+
+    The pack is a hard cap on coverage, and a cap nobody reports reads as "every
+    value-bearing slot was related" when it was not. Only the *cap* is surfaced:
+    a slot dropped because nothing writes it, or because no sample carries it,
+    is a selection rather than a truncation, and both are already in
+    ``VariablePack.notes`` for a caller that wants the whole picture.
+    """
+    if run is None:
+        return ""
+    truncated = [d for d in run.pack.dropped if "pack cap" in d]
+    if not truncated:
+        return ""
+    return (f"octagon sum bounds cover {len(run.pack.variables)} of "
+            f"{len(run.pack.variables) + len(truncated)} value-bearing slot(s); "
+            f"{len(truncated)} did not fit the pack and no sum relation over "
+            "them was derived")
 
 
 def run_invariant_derivation(
@@ -448,7 +474,11 @@ def run_invariant_derivation(
             notes=("no protocol-typed contracts found; the candidates are "
                    "sound-analysis seeds, not taxonomy-derived"
                    + (f" ({seeded_checkable} discharged by Houdini and promoted "
-                      "to harness assertions)" if seeded_checkable else "")))
+                      "to harness assertions)" if seeded_checkable else "")
+                   # The pack cap belongs on BOTH return paths. A target with no
+                   # protocol-typed contract is exactly the one whose only
+                   # coverage statement is this note. (#3351)
+                   + _suffix(_octagon_coverage_note(octagon_run))))
 
     engine = Datalog().add_rules(ruleset_text or load_ruleset(RULESET))
     for pred, args in facts:
@@ -492,7 +522,7 @@ def run_invariant_derivation(
         candidateHarnesses=harnesses,
         machineCheckableCount=checkable_n,
         descriptiveCount=len(invariants) - checkable_n,
-        notes="",
+        notes=_octagon_coverage_note(octagon_run),
     )
 
 

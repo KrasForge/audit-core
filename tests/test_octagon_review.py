@@ -24,6 +24,7 @@ from audit_core.logic.absint.octagon import (
     Octagon,
     OctagonDomain,
     VariablePack,
+    derive_sum_bounds,
     mine_sum_bounds,
     pack_from_custody,
     sum_bound_seeds,
@@ -347,6 +348,16 @@ class TestOctagonIsPackedOnly:
         assert pack.variables == ()
         assert "nothing was selected" in pack.notes
 
+    @pytest.mark.parametrize("malformed", [
+        [{"name": "x"}], "text", 42, {"ledgers": {"a": 1}}, {"ledgers": None},
+        {"ledgers": ["not-a-row", 7]},
+    ])
+    def test_a_malformed_custody_block_degrades_instead_of_raising(self, malformed):
+        # `value-flow.json` is read from disk, so a `valueCustody` that is a list
+        # rather than a mapping would otherwise take the whole p5 derivation down
+        # with an AttributeError. A malformed artifact packs nothing. (#3351)
+        assert pack_from_custody(malformed).variables == ()
+
 
 class TestSumBoundSeeds:
     def test_a_bound_the_unary_ranges_already_give_is_not_a_seed(self):
@@ -374,6 +385,36 @@ class TestSumBoundSeeds:
         seeds = sum_bound_seeds(dom.from_samples(_INSOLVENT), dom)
         assert "userShares + fees <= totalShares" not in [
             s["invariant"] for s in seeds]
+
+    def test_no_derived_bound_is_false_of_a_token_scale_sample(self):
+        # The scale Solidity actually runs at. float64 is exact only to 2**53,
+        # which is below ONE 1e18-scaled token, so a rounded-down sample made
+        # the derived sum bound strictly tighter than the state it came from:
+        # `userShares + fees <= 70e18` emitted while an observed state summed to
+        # `70e18 + 1`. A derived bound that is false of its own samples is a
+        # false accounting invariant, so the DBM carries exact integers. (#3351)
+        e = 10**18
+        samples = [
+            {"userShares": 60 * e + 1, "fees": 10 * e, "totalShares": 100 * e},
+            {"userShares": 30 * e, "fees": 40 * e, "totalShares": 100 * e},
+        ]
+        dom = _shares_domain()
+        state = dom.from_samples(samples)
+        assert dom.bound_sum(state, "userShares", "fees") == 70 * e + 1
+        for bound in derive_sum_bounds(state, dom):
+            limit = bound.limit
+            for sample in samples:
+                lhs = sample[bound.a] + sample[bound.b]
+                rhs = sample[limit] if isinstance(limit, str) else limit
+                assert (lhs <= rhs if bound.op == "<=" else lhs >= rhs), (
+                    f"{bound.predicate} is false of {sample}")
+
+    def test_a_uint256_extreme_survives_the_matrix(self):
+        top = 2**256 - 1
+        dom = OctagonDomain(["a", "b"])
+        state = dom.from_samples([{"a": top, "b": 0}, {"a": top - 1, "b": 1}])
+        assert dom.bound_sum(state, "a", "b") == top
+        assert dom.upper(state, "a") == top
 
     def test_a_sampled_seed_is_a_candidate_not_a_proof(self):
         # Same rule Karr's affine_seeds follows: a relation read off observed
@@ -470,6 +511,29 @@ class TestSumBoundsReachHoudini:
         assert not run.proven
         assert all("vacuously preserved" in v.reason for v in run.preservation)
 
+    def test_a_one_shot_write_model_is_not_read_as_writing_nothing(self):
+        # Both filters walk every write set, and each bound walks it again. A
+        # caller who supplied a generator would have it exhausted after the
+        # first read, after which every later bound saw a function that writes
+        # NOTHING and came back proven — a silently empty havoc, which is the
+        # false green this pass exists to avoid. (#3351)
+        model = {"skim": (c for c in _PACK)}
+        run = mine_sum_bounds(_SOLVENT, _PACK, model)
+        assert not run.proven
+        assert run.proven == mine_sum_bounds(_SOLVENT, _PACK, {"skim": _PACK}).proven
+
+    def test_a_getter_spelled_write_set_still_havocs_the_cell(self):
+        # `havoc_transition` normalises `totalShares()` to `totalShares`, but
+        # `forget` degrades silently on a name it does not track — so an
+        # un-normalised write set forgot NOTHING, left the state untouched, and
+        # reported the relation preserved. A false green out of a spelling
+        # difference, and one the Houdini lane would not have made. Both lanes
+        # go through the same cell-identity rule now. (#3351)
+        raw = mine_sum_bounds(_SOLVENT, _PACK, {"skim": ["totalShares"]})
+        getter = mine_sum_bounds(_SOLVENT, _PACK, {"skim": ["totalShares()"]})
+        assert getter.proven == raw.proven
+        assert "userShares + fees <= totalShares" not in getter.proven
+
     def test_the_havoc_transitions_are_built_from_the_same_write_model(self):
         run = mine_sum_bounds(_SOLVENT, _PACK, {"skim": ["totalShares"]})
         assert run.result.transitions == 1
@@ -514,6 +578,89 @@ class TestSumBoundsRenderToTheHarness:
         assert render_predicate(
             "userShares + fees <= 100",
             source_text=source, target_contract="Vault") == ""
+
+
+class TestReachesTheP5Derivation:
+    """The wiring half: the pack, the seeds and the cap all reach the artifact."""
+
+    _SRC = """
+    contract Vault {
+        uint256 public totalShares;
+        uint256 public userShares;
+        uint256 public fees;
+        function deposit(uint256 a) external { userShares += a; totalShares += a; }
+        function withdraw(uint256 a) external { userShares -= a; totalShares -= a; }
+        function accrue(uint256 f) external { fees += f; }
+        function claim(uint256 f) external { fees -= f; }
+    }
+    """
+
+    def _run(self, sources, samples, writes, custody_sources=None):
+        from pathlib import Path
+
+        from audit_core.phases.p1_fingerprinting.custody_structure import (
+            extract_custody,
+        )
+        from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+            run_invariant_derivation,
+        )
+        custody = extract_custody(custody_sources or sources)
+        return run_invariant_derivation(
+            Path("."), sources, None, {"valueCustody": custody}, None,
+            state_samples=samples, writes_by_function=writes)
+
+    def test_the_sum_bounds_become_candidate_invariants(self):
+        # The end-to-end claim: custody_structure picks the value ledgers, the
+        # octagon packs them, and the accounting relation neither zone nor Karr
+        # can hold arrives as a ranked candidate with its provenance. (#3351)
+        result = self._run(
+            [("src/Vault.sol", self._SRC)], _SOLVENT,
+            {"deposit": ["userShares", "totalShares"], "accrue": ["fees"]})
+        assert "octagon" in result.factSources
+        derived = [i for i in result.candidateInvariants
+                   if "octagon" in " ".join(i.preconditions)]
+        assert "userShares + fees <= totalShares" in [i.description for i in derived]
+        # A candidate, never an assertion: the interval filter cannot prove a
+        # tight sum bound, so nothing here is machine-checkable.
+        assert not any(i.machineCheckable for i in derived)
+
+    def test_a_target_with_no_custody_structure_derives_nothing_and_still_runs(self):
+        result = self._run([("src/Vault.sol", self._SRC)], _SOLVENT, {"f": ["x"]},
+                           custody_sources=[("src/E.sol", "contract E {}")])
+        assert "octagon" not in result.factSources
+        assert result.status == "run"
+
+    def test_a_pack_the_cap_truncated_says_so_in_the_artifact(self):
+        # A cap nobody reports reads as "every value-bearing slot was related"
+        # when it was not — the no-silent-caps rule. (#3351)
+        n = MAX_PACK_VARIABLES + 3
+        src = "contract W {\n" + "".join(
+            f"  uint256 public s{i};\n"
+            f"  function up{i}(uint256 a) external {{ s{i} += a; }}\n"
+            f"  function dn{i}(uint256 a) external {{ s{i} -= a; }}\n"
+            for i in range(n)) + "}"
+        samples = [{f"s{i}": i * 10 + k for i in range(n)} for k in range(3)]
+        result = self._run([("src/W.sol", src)], samples,
+                           {f"up{i}": [f"s{i}"] for i in range(n)})
+        assert "did not fit the pack" in result.notes
+        assert f"{MAX_PACK_VARIABLES} of {n}" in result.notes
+
+    def test_a_pack_that_fits_adds_no_coverage_caveat(self):
+        result = self._run(
+            [("src/Vault.sol", self._SRC)], _SOLVENT, {"accrue": ["fees"]})
+        assert "did not fit the pack" not in result.notes
+
+    def test_a_malformed_value_flow_does_not_take_the_derivation_down(self):
+        from pathlib import Path
+
+        from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+            run_invariant_derivation,
+        )
+        for broken in ({"valueCustody": ["oops"]}, {"valueCustody": "text"}, [], None):
+            result = run_invariant_derivation(
+                Path("."), [("src/Vault.sol", self._SRC)], None, broken, None,
+                state_samples=_SOLVENT, writes_by_function={"accrue": ["fees"]})
+            assert result.status in ("run", "no-target")
 
 
 class TestOctagonRendering:

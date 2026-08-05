@@ -84,10 +84,21 @@ _INT_RE = re.compile(r"^-?\d+$")
 _MAX_REDUCTION_PASSES = 4
 
 
-def _normalize(name: str) -> str:
-    """``totalSupply()`` and ``totalSupply`` name the same abstract cell."""
+def normalize_cell(name: str) -> str:
+    """``totalSupply()`` and ``totalSupply`` name the same abstract cell.
+
+    Public because it *is* the cell-identity rule, and every lane that consumes
+    a write set has to apply the same one. The octagon's preservation pass
+    (#3351) forgets cells by name against a domain that degrades silently on a
+    name it does not track, so a lane that skipped this would forget nothing and
+    report the relation preserved — a false green out of a spelling difference.
+    """
     name = name.strip()
     return name[:-2].strip() if name.endswith("()") else name
+
+
+#: The pre-#3351 spelling, kept because it reads better at the call sites here.
+_normalize = normalize_cell
 
 
 def _cell(store: Store, name: str, dom: IntervalDomain) -> Interval:
@@ -142,7 +153,10 @@ class Candidate:
         one. An empty summand makes the whole side empty rather than shifting a
         ⊥ into a range, which would read as information.
         """
-        parts = [_cell(store, name, dom) for name in self.summands()]
+        left = _cell(store, self.left, dom)
+        if not self.addends:
+            return left  # the pre-#3351 path, byte for byte: no canonicalisation
+        parts = [left, *(_cell(store, name, dom) for name in self.addends)]
         if any(part.is_empty for part in parts):
             return dom.bottom()
         total = parts[0]

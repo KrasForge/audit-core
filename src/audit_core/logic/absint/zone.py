@@ -42,25 +42,33 @@ from audit_core.logic.absint.engine import Lattice
 
 _ZERO = 0  # the implicit constant-0 variable: `v <= c` is the difference `v - 0 <= c`
 
-_Matrix = tuple[tuple[float, ...], ...]
+#: A DBM row. Entries are exact — a Python ``int`` for an integer bound — and
+#: ``inf`` is the only float that must appear. Coercing an entry to ``float``
+#: silently rounded any magnitude past 2**53, which is *below* one 1e18-scaled
+#: token, so a bound read off the matrix could come out strictly tighter than
+#: the states it was built from. (#3351)
+_Bound = int | float
+_Matrix = tuple[tuple[_Bound, ...], ...]
 
 
 def format_bound(value: float) -> str:
     """A bound as it should read inside a predicate — ``40``, not ``40.0``."""
     if value in (inf, -inf):
         return "∞" if value == inf else "-∞"
+    if isinstance(value, int):
+        return str(value)  # exact at any magnitude; float() would round it
     return str(int(value)) if float(value).is_integer() else str(value)
 
 
-def _top_rows(size: int) -> list[list[float]]:
+def _top_rows(size: int) -> list[list[_Bound]]:
     """⊤: no bound anywhere, every variable no greater than itself."""
     rows = [[inf] * size for _ in range(size)]
     for i in range(size):
-        rows[i][i] = 0.0
+        rows[i][i] = 0
     return rows
 
 
-def _close(size: int, rows: list[list[float]]) -> list[list[float]] | None:
+def _close(size: int, rows: list[list[_Bound]]) -> list[list[_Bound]] | None:
     """Floyd–Warshall shortest paths, in place; ``None`` when the zone is empty.
 
     The closed form is the tightest DBM denoting the same state set, which is
@@ -84,24 +92,24 @@ def _close(size: int, rows: list[list[float]]) -> list[list[float]] | None:
     for i in range(size):
         if rows[i][i] < 0:
             return None
-        rows[i][i] = 0.0
+        rows[i][i] = 0
     return rows
 
 
-def _freeze(rows: list[list[float]]) -> _Matrix:
+def _freeze(rows: list[list[_Bound]]) -> _Matrix:
     return tuple(tuple(row) for row in rows)
 
 
-def _thaw(matrix: _Matrix) -> list[list[float]]:
+def _thaw(matrix: _Matrix) -> list[list[_Bound]]:
     return [list(row) for row in matrix]
 
 
-def _forget_index(rows: list[list[float]], size: int, i: int) -> None:
+def _forget_index(rows: list[list[_Bound]], size: int, i: int) -> None:
     """Drop every bound mentioning index *i* (closure-preserving on a closed DBM)."""
     for j in range(size):
         rows[i][j] = inf
         rows[j][i] = inf
-    rows[i][i] = 0.0
+    rows[i][i] = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +253,7 @@ class ZoneDomain(Lattice[Zone]):
         if c >= rows_in[i][j]:
             return z  # already entailed — the guard adds nothing
         rows = _thaw(rows_in)
-        rows[i][j] = float(c)
+        rows[i][j] = c
         closed = _close(self.size, rows)
         return self.bottom() if closed is None else Zone(self.variables, _freeze(closed))
 
@@ -261,8 +269,8 @@ class ZoneDomain(Lattice[Zone]):
             return z
         rows = _thaw(rows_in)
         _forget_index(rows, self.size, i)
-        rows[i][_ZERO] = float(value)
-        rows[_ZERO][i] = float(-value)
+        rows[i][_ZERO] = value
+        rows[_ZERO][i] = -value
         closed = _close(self.size, rows)
         return self.bottom() if closed is None else Zone(self.variables, _freeze(closed))
 
@@ -278,8 +286,8 @@ class ZoneDomain(Lattice[Zone]):
             return self.shift(z, target, offset)
         rows = _thaw(rows_in)
         _forget_index(rows, self.size, i)
-        rows[i][j] = float(offset)
-        rows[j][i] = float(-offset)
+        rows[i][j] = offset
+        rows[j][i] = -offset
         closed = _close(self.size, rows)
         return self.bottom() if closed is None else Zone(self.variables, _freeze(closed))
 
@@ -338,11 +346,11 @@ class ZoneDomain(Lattice[Zone]):
     def of_sample(self, sample: dict) -> Zone:
         """The single state *sample* as a point zone; absent variables stay unbounded."""
         rows = _top_rows(self.size)
-        values: dict[int, float] = {_ZERO: 0.0}
+        values: dict[int, _Bound] = {_ZERO: 0}
         for name, i in self._index.items():
             value = sample.get(name)
             if isinstance(value, (int, float)):
-                values[i] = float(value)
+                values[i] = value
         for i, vi in values.items():
             for j, vj in values.items():
                 if i != j:

@@ -91,6 +91,7 @@ from audit_core.logic.absint.houdini import (
     Verdict,
     filter_candidates,
     havoc_transition,
+    normalize_cell,
 )
 from audit_core.logic.absint.interval import IntervalDomain
 from audit_core.logic.absint.zone import Zone, ZoneDomain, format_bound
@@ -467,8 +468,12 @@ class OctagonDomain(Lattice[Octagon]):
             value = sample.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
-            doubled[_positive(name)] = float(value)
-            doubled[_negative(name)] = -float(value)
+            # Exact: an int stays an int all the way into the DBM. `float(v)`
+            # rounds any magnitude past 2**53, which is below a single
+            # 1e18-scaled token, and a rounded-down sample makes the derived sum
+            # bound strictly tighter than the state it came from. (#3351)
+            doubled[_positive(name)] = value
+            doubled[_negative(name)] = -value
         return self._wrap(self._zone.of_sample(doubled))
 
     def from_samples(self, samples: Iterable[Mapping]) -> Octagon:
@@ -550,7 +555,12 @@ def pack_from_custody(
     carry. A packed variable with no observed value contributes nothing but
     matrix size, and the matrix size is the whole reason this function exists.
     """
-    ledgers = list((custody or {}).get("ledgers") or [])
+    # A malformed artifact must degrade, not raise: `value-flow.json` is read
+    # from disk and a `valueCustody` that is a list (or a `ledgers` that is not
+    # a sequence of rows) would otherwise take the whole p5 derivation down.
+    block = custody if isinstance(custody, Mapping) else {}
+    raw = block.get("ledgers")
+    ledgers = list(raw) if isinstance(raw, (list, tuple)) else []
     seen: set[str] = set()
     ranked: list[tuple[int, str]] = []
     dropped: list[str] = []
@@ -729,22 +739,34 @@ def preservation_verdicts(
     if not writes_by_function:
         return tuple(Verdict(_ident(i), b.predicate, UNKNOWN, _EMPTY_WRITE_MODEL)
                      for i, b in enumerate(bounds))
+    # Materialised once, up front. Each write set is walked once per bound, and a
+    # caller who supplied a generator would have it exhausted by the first one —
+    # after which every later bound would see a function that writes *nothing*
+    # and come back proven. A silently empty havoc is the false green this whole
+    # pass exists to avoid.
+    # Cell names go through the SAME identity rule Houdini's `havoc_transition`
+    # applies. `forget` degrades silently on a name the domain does not track, so
+    # an un-normalised `totalShares()` would forget nothing, leave the state
+    # untouched, and report the relation preserved — a false green out of a
+    # spelling difference, and one the Houdini lane would not have made.
+    model = {fn: tuple(normalize_cell(str(w)) for w in writes)
+             for fn, writes in sorted(writes_by_function.items())}
     out: list[Verdict] = []
     for i, bound in enumerate(bounds):
-        broken = ""
-        for fn, writes in sorted(writes_by_function.items()):
+        broken: str | None = None
+        for fn, writes in model.items():
             post = state
             for cell in writes:
                 post = dom.forget(post, cell)
             if dom.decide_sum(post, bound.a, bound.b, bound.limit, bound.op) != HOLDS:
                 broken = fn
                 break
-        if broken:
+        if broken is not None:
             out.append(Verdict(
                 _ident(i), bound.predicate, UNKNOWN,
-                f"not preserved once {broken} writes "
-                f"{sorted(set(writes_by_function[broken]))}: the relation may "
-                "hold anyway, so it stays a fuzz target rather than a refutation",
+                f"not preserved once {broken} writes {sorted(set(model[broken]))}: "
+                "the relation may hold anyway, so it stays a fuzz target rather "
+                "than a refutation",
                 transition=broken))
         else:
             out.append(Verdict(
@@ -926,6 +948,11 @@ def mine_sum_bounds(
                 "state entails every relation, so emitting that pool would be a "
                 "false green"))
     bounds = derive_sum_bounds(state, dom)
+    # Materialised before either filter reads it: both walk every write set, and
+    # a one-shot iterable would be empty by the time the second one looked.
+    if writes_by_function is not None:
+        writes_by_function = {fn: tuple(writes)
+                              for fn, writes in writes_by_function.items()}
     if transitions is None:
         transitions = [havoc_transition(fn, writes)
                        for fn, writes in sorted((writes_by_function or {}).items())]
