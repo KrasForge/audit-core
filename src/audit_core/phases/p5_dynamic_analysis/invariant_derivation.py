@@ -310,6 +310,62 @@ def _seeded_invariants(
     return out
 
 
+def _octagon_sum_bounds(
+    state_samples: list[dict] | None,
+    value_flow: dict | None,
+    writes_by_function: dict[str, list[str]] | None,
+):
+    """The octagon's sum-bound derivation over the p1 custody pack, or None (#3351).
+
+    The sum fragment (``userShares + fees <= totalShares``) is the accounting
+    shape neither the zone domain (differences) nor Karr (equalities) can hold,
+    so without this the relation reached no candidate pool at all. The pack comes
+    from ``value-flow.json``'s structured custody (#3323) intersected with the
+    cells the samples actually carry: the octagon is O((2n)^3) and is only ever
+    instantiated over the value-bearing slots, never over a whole contract.
+
+    None means the derivation could not run — no samples, or no packed slot to
+    relate — which is not the same as a run that derived nothing.
+    """
+    from audit_core.logic.absint.octagon import mine_sum_bounds, pack_from_custody
+
+    if not state_samples:
+        return None
+    custody = value_flow.get("valueCustody") if isinstance(value_flow, dict) else None
+    pack = pack_from_custody(
+        custody,
+        observed={name for sample in state_samples for name in sample},
+    )
+    if len(pack.variables) < 2:
+        return None
+    return mine_sum_bounds(state_samples, pack, writes_by_function or None)
+
+
+def _suffix(note: str) -> str:
+    """*note* appended to an existing sentence, or nothing at all."""
+    return f"; {note}" if note else ""
+
+
+def _octagon_coverage_note(run) -> str:
+    """What the octagon's pack left out, for the artifact's ``notes`` (#3351).
+
+    The pack is a hard cap on coverage, and a cap nobody reports reads as "every
+    value-bearing slot was related" when it was not. Only the *cap* is surfaced:
+    a slot dropped because nothing writes it, or because no sample carries it,
+    is a selection rather than a truncation, and both are already in
+    ``VariablePack.notes`` for a caller that wants the whole picture.
+    """
+    if run is None:
+        return ""
+    truncated = [d for d in run.pack.dropped if "pack cap" in d]
+    if not truncated:
+        return ""
+    return (f"octagon sum bounds cover {len(run.pack.variables)} of "
+            f"{len(run.pack.variables) + len(truncated)} value-bearing slot(s); "
+            f"{len(truncated)} did not fit the pack and no sum relation over "
+            "them was derived")
+
+
 def run_invariant_derivation(
     repo: Path,
     sources: list[tuple[str, str]],
@@ -337,6 +393,11 @@ def run_invariant_derivation(
         if state_samples else []
     if state_samples:
         sources_used.append("invariant-synthesis")
+    octagon_run = _octagon_sum_bounds(state_samples, value_flow, writes_by_function)
+    if octagon_run is not None and "octagon" not in sources_used:
+        # Recorded whenever the derivation RAN, not only when it found something:
+        # "the octagon ran and derived nothing" must not read like it never ran.
+        sources_used.append("octagon")
     for seed in seeds or []:
         tag = str(seed.get("source") or "").strip() or "sound-analysis"
         if tag not in sources_used:
@@ -361,7 +422,8 @@ def run_invariant_derivation(
     # without transitions, because a candidate is vacuously inductive under an
     # empty transition model. So a caller that supplies no write model gets
     # exactly the previous behaviour — every seed descriptive-only. (#3268)
-    all_seeds = synthesized + list(seeds or [])
+    all_seeds = synthesized + (
+        octagon_run.discharged_seeds() if octagon_run else []) + list(seeds or [])
     promoted_by_predicate: dict[str, str] = {}
     discharge: dict = {}
     if all_seeds and writes_by_function:
@@ -412,7 +474,11 @@ def run_invariant_derivation(
             notes=("no protocol-typed contracts found; the candidates are "
                    "sound-analysis seeds, not taxonomy-derived"
                    + (f" ({seeded_checkable} discharged by Houdini and promoted "
-                      "to harness assertions)" if seeded_checkable else "")))
+                      "to harness assertions)" if seeded_checkable else "")
+                   # The pack cap belongs on BOTH return paths. A target with no
+                   # protocol-typed contract is exactly the one whose only
+                   # coverage statement is this note. (#3351)
+                   + _suffix(_octagon_coverage_note(octagon_run))))
 
     engine = Datalog().add_rules(ruleset_text or load_ruleset(RULESET))
     for pred, args in facts:
@@ -456,7 +522,7 @@ def run_invariant_derivation(
         candidateHarnesses=harnesses,
         machineCheckableCount=checkable_n,
         descriptiveCount=len(invariants) - checkable_n,
-        notes="",
+        notes=_octagon_coverage_note(octagon_run),
     )
 
 

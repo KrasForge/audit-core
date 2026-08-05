@@ -155,6 +155,26 @@ class TestZoneSamples:
         assert dom.bound(z, "userShares", "totalShares") == -30
         assert dom.entails(z, "userShares", "totalShares")
 
+    def test_a_token_scale_sample_is_not_rounded_into_a_tighter_bound(self):
+        # The DBM used to coerce every entry to float. float64 is exact only to
+        # 2**53, which is BELOW a single 1e18-scaled token, so `60e18 + 1`
+        # rounded down to `60e18` and the zone reported an upper bound one wei
+        # tighter than the state it was built from — a bound that is false of
+        # the observed sample, which is the one thing a sound domain may never
+        # emit. Entries are exact integers now. (#3351)
+        e = 10**18
+        dom = _shares_domain()
+        z = dom.from_samples([
+            {"userShares": 60 * e + 1, "totalShares": 100 * e},
+            {"userShares": 30 * e, "totalShares": 100 * e},
+        ])
+        assert dom.upper(z, "userShares") == 60 * e + 1
+        assert dom.bound(z, "totalShares", "userShares") == 70 * e
+        # …and at the full uint256 range, where float64 is off by ~2**203.
+        wide = ZoneDomain(["a"])
+        top = 2**256 - 1
+        assert wide.upper(wide.from_samples([{"a": top}]), "a") == top
+
     def test_no_samples_is_bottom_not_top(self):
         # "empty ≠ clean": zero sampled states must not read as "every relation
         # holds everywhere" — that is ⊤'s meaning, and ⊥ is the honest one. (#3099)

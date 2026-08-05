@@ -24,11 +24,13 @@ filter → proven/unknown split*:
 
 Two boundaries are deliberate, and neither is a limitation to route around:
 
-* **The comparison fragment only.** Houdini's ``parse_candidate`` represents
-  ``var op var`` and ``var op literal`` over ``<= >= == < >``; richer affine
-  relations (``a + b == k``, the Karr shape) are not representable, so they are
-  not dischargeable, so they are not promoted. They stay descriptive review
-  targets exactly as before.
+* **The comparison and sum fragment only.** Houdini's ``parse_candidate``
+  represents ``var op var`` and ``var op literal`` over ``<= >= == < >``, plus a
+  unit-coefficient sum under an inequality (``a + b <= c``, the octagon shape
+  #3351). Affine *equalities* (``a + b == k``, the Karr shape) are not in that
+  fragment; they take the ``render_affine`` / ``discharge_affine`` lane below
+  instead, which decides them exactly. Anything in neither stays a descriptive
+  review target exactly as before.
 * **A variable must bind to a getter the target actually exposes.** A mined cell
   name is whatever the harness logged; if no zero-arg getter answers to it, the
   rendered expression would not compile. Refusing is the only safe answer —
@@ -95,9 +97,14 @@ def render_predicate(
         return (f"{instance}.{name}()"
                 if _exposes_getter(source_text, target_contract, name) else "")
 
-    left = _bind(cand.left)
-    if not left:
+    # A sum left-hand side is the octagon's shape (#3351). Every summand has to
+    # bind, and the sum is emitted as written: checked arithmetic makes an
+    # overflowing sum revert rather than silently wrap, so the assertion cannot
+    # pass for the wrong reason.
+    bound = [_bind(name) for name in cand.summands()]
+    if not all(bound):
         return ""
+    left = " + ".join(bound)
     if cand.right_is_const:
         return f"{left} {cand.op} {cand.constant}"
     right = _bind(cand.right)

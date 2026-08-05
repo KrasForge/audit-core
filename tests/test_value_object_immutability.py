@@ -14,6 +14,12 @@ import dataclasses
 
 import pytest
 
+from audit_core.logic.absint.octagon import (
+    Octagon,
+    SumBound,
+    SumBoundRun,
+    VariablePack,
+)
 from audit_core.outcome import Failed, Produced, Skipped
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
@@ -41,6 +47,13 @@ VALUE_OBJECTS = [
     BenchmarkResult,
     ShapeMetric,
     TaintFlow,
+    # The octagon domain's value objects (#3351). An abstract value that could
+    # be mutated in place would be aliased across the fixpoint's in/out states,
+    # which is the one aliasing bug a lattice cannot survive.
+    Octagon,
+    VariablePack,
+    SumBound,
+    SumBoundRun,
 ]
 
 
