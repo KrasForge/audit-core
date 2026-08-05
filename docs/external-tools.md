@@ -32,9 +32,9 @@ audit-core tools --json   # structured: {tools[], phaseSummary[], available, tot
 The report groups every tool by category, shows the binary probed on `PATH`,
 the phases that invoke it, and (for every *missing* tool) a one-line
 `→ install:` hint (empty only for proprietary / license-gated / manual-download
-tools). It then repeats the ✓/✗ marks grouped by the phase that invokes
-each (the view the Phase-0 pre-flight reconciles against) and closes with a
-grand total (`Total: X/71 external tools installed`). The install hint is what
+tools). It then repeats the ✓/✗ marks **grouped by the phase that invokes
+each** — the view the Phase-0 pre-flight reconciles against — and closes with a
+grand total (`Total: X/68 external tools installed`). The install hint is what
 makes the
 Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
 just that it exists. In the `--json` / MCP payload the same hint rides each

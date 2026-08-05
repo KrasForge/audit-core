@@ -30,7 +30,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `trust_boundaries` — Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly.
 - [ ] `vm_semantic_diff` — Phase 2.5 — VM semantic diff: detect boundary-condition mismatches between chains.
 
-## External binaries this phase invokes (14)
+## External binaries this phase invokes (10)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -38,13 +38,9 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
 - [ ] `erc20-verifier` (erc20-verifier) — install: `pipx install slither-analyzer   (slither-check-erc)`
 - [ ] `halmos` (Halmos) — install: `pipx install halmos   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `horus` (Horus)
 - [ ] `ityfuzz` (ityfuzz) — install: `curl -L https://ity.fuzz.land/ | bash && ityfuzzup`
 - [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
-- [ ] `stride-gpt` (STRIDE-GPT)
-- [ ] `threagile` (Threagile)
-- [ ] `threatspec` (Threatspec) — install: `pipx install threatspec && pipx inject threatspec 'setuptools<81'`
