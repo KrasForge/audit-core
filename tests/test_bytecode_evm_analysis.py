@@ -27,7 +27,6 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _parse_evm_cfg_output,
     _parse_heimdall_output,
     _parse_mythril_json,
-    _parse_panoramix_output,
     _resolve_ethersolve_jar,
     _selectors_from_bytecode,
     _sstore_slots_from_bytecode,
@@ -42,7 +41,6 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     run_heimdall,
     run_jumpdest_dead_code_analysis,
     run_mythril_bytecode,
-    run_panoramix,
     run_transient_storage_analysis,
     run_whatsabi,
     score_gas_cliff_functions,
@@ -278,48 +276,6 @@ class TestParseMythrilJson:
         assert len(findings[0].description) == 500
 
 
-# ── panoramix parser ──────────────────────────────────────────────────────
-
-
-class TestParsePanoramixOutput:
-    def test_empty(self):
-        assert _parse_panoramix_output("", "test") == []
-
-    def test_delegatecall(self):
-        output = "DELEGATECALL(impl, data)"
-        findings = _parse_panoramix_output(output, "Proxy")
-        assert len(findings) == 1
-        assert findings[0].detector == "delegatecall-detected"
-
-    def test_selfdestruct(self):
-        output = "selfdestruct(owner)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "selfdestruct-detected" in detectors
-
-    def test_tx_origin(self):
-        output = "require(tx.origin == owner)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "tx-origin-usage" in detectors
-
-    def test_callcode(self):
-        output = "callcode(gas, addr)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "callcode-detected" in detectors
-
-    def test_clean_output(self):
-        output = "function transfer(address to, uint amount) { }"
-        findings = _parse_panoramix_output(output, "Token")
-        assert findings == []
-
-    def test_case_insensitive(self):
-        output = "DELEGATECALL()"
-        findings = _parse_panoramix_output(output, "V")
-        assert len(findings) == 1
-
-
 # ── tool runner tests (mocked subprocess) ──────────────────────────────────
 
 
@@ -411,37 +367,6 @@ class TestRunMythrilBytecode:
             result = run_mythril_bytecode(bc, tmp_path, output_dir=tmp_path)
 
         assert result.findings == []
-
-
-class TestRunPanoramix:
-    def test_with_findings(self, tmp_path: Path):
-        bc = [{"label": "Proxy", "bytecode": "0x6060", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult(stdout="delegatecall(impl)")
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "panoramix"
-        assert len(result.findings) >= 1
-
-    def test_no_findings(self, tmp_path: Path):
-        bc = [{"label": "Token", "bytecode": "0x6060", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult(stdout="function transfer() {}")
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.findings == []
-
-    def test_empty_bytecode(self, tmp_path: Path):
-        bc = [{"label": "X", "bytecode": "", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult()
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.findings == []
-        m.assert_not_called()
-
-
-# ── whatsabi (Node shim) ───────────────────────────────────────────────────
 
 
 class TestRunWhatsabi:
@@ -649,8 +574,6 @@ class TestRunBytecodeEvmAnalysis:
                 return _FakeResult(stdout="clean output")
             if cmd[0] == "myth":
                 return _FakeResult(stdout=json.dumps({"issues": []}))
-            if cmd[0] == "panoramix":
-                return _FakeResult(stdout="function f() {}")
             return _FakeResult()
 
         with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.which",
@@ -665,7 +588,6 @@ class TestRunBytecodeEvmAnalysis:
         tools = [r.tool for r in result.runs]
         assert "heimdall" in tools
         assert "mythril-bytecode" in tools
-        assert "panoramix" in tools
 
     def test_notes_with_ercs(self, tmp_path: Path):
         fp = {"ercsDetected": ["ERC20"]}
@@ -721,7 +643,6 @@ class TestToolNames:
     def test_contains_tools(self):
         assert "heimdall" in TOOL_NAMES
         assert "mythril" in TOOL_NAMES
-        assert "panoramix" in TOOL_NAMES
 
     def test_is_tuple(self):
         assert isinstance(TOOL_NAMES, tuple)

@@ -9,9 +9,9 @@ run) is a single adequacy number.
 This pass is offline-first. It always produces the **mutation plan** — the set
 of candidate mutants a proper engine would generate — by a light structural scan
 of the in-scope Solidity, so an auditor sees exactly where the suite must have
-assertions even with no tool installed. When a mutation engine (`vertigo` /
-`vertigo-rs`, `gambit`, or `universalmutator`) is on ``PATH`` and ``skip_tools``
-is false, the pass invokes it and folds any per-mutant verdicts it emits (via a
+assertions even with no tool installed. When a mutation engine (`vertigo-rs`,
+`gambit`, or `universalmutator`) is on ``PATH`` and ``skip_tools`` is false, the
+pass invokes it and folds any per-mutant verdicts it emits (via a
 ``mutation-verdicts.json`` interchange file in the output dir) into a real
 mutation score.
 
@@ -58,23 +58,31 @@ from audit_core.sol_scope import in_scope_sol_files, select_sol_sources
 PHASE = "mutation-test"
 
 # Engine binary → tool name, in preference order.
+#
+# Both vertigo probes report as `vertigo-rs`: the maintained RareSkills fork
+# installs under upstream's own `eth-vertigo` dist name and keeps the `vertigo`
+# console script, so the fork is normally reached through the plain `vertigo`
+# binary and the `vertigo-rs` name only exists where someone has made a shim.
+# Probing `vertigo-rs` alone found neither. The abandoned PyPI eth-vertigo also
+# answers to `vertigo` and is indistinguishable by name, so the recorded engine
+# label follows the install hint (the fork) rather than a version probe.
 _ENGINES: tuple[tuple[str, str], ...] = (
     ("vertigo-rs", "vertigo-rs"),
-    ("vertigo", "vertigo"),
+    ("vertigo", "vertigo-rs"),
     ("gambit", "gambit"),
     ("mutate", "universalmutator"),
 )
 
 # Engine-appropriate campaign invocation: the subcommand to append after the
-# *binary*. vertigo / vertigo-rs take a ``run`` subcommand; gambit takes
-# ``mutate``; universalmutator's binary is already ``mutate`` and takes no
-# subcommand. Invoking a binary with the wrong subcommand (e.g. the old
+# *binary*. vertigo-rs takes a ``run`` subcommand; gambit takes ``mutate``;
+# universalmutator's binary is already ``mutate`` and takes no subcommand.
+# Invoking a binary with the wrong subcommand (e.g. the old
 # ``universalmutator run`` — wrong name *and* wrong subcommand) never runs the
 # campaign, so the in-process trigger was dead for gambit/universalmutator
-# (issue #1826). Missing entries fall back to no subcommand.
+# (issue #1826). Keyed by *tool name*, so both vertigo probes share one entry.
+# Missing entries fall back to no subcommand.
 _ENGINE_SUBCOMMANDS: dict[str, list[str]] = {
     "vertigo-rs": ["run"],
-    "vertigo": ["run"],
     "gambit": ["mutate"],
     "universalmutator": [],
 }

@@ -1815,7 +1815,7 @@ _EXCLUDED_SOURCE_DIRS = frozenset({
 _RE_CONTRACT_LIKE = re.compile(r"^[A-Za-z_]\w*$")
 #: Diagram-filename stems that are tool names, never contract names. (#2708)
 _TOOL_FILENAME_HINTS = frozenset({
-    "slither", "surya", "solgraph", "sol2uml", "panoramix", "evm-cfg",
+    "slither", "surya", "solgraph", "sol2uml", "evm-cfg",
     "call-graph", "callgraph", "inheritance", "graph", "cfg",
 })
 

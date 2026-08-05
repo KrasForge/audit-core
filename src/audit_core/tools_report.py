@@ -78,8 +78,15 @@ TOOLS: list[ToolSpec] = [
              install=f"pipx install mythril   (or {_INSTALLER})"),
     ToolSpec("Semgrep", "semgrep", "Static analysis", ("p3",),
              install=f"pipx install semgrep   (or {_INSTALLER})"),
+    # 4naly3er ships no `bin` entry — package.json exposes only the `yarn
+    # analyze` script — so the old `git clone && yarn` hint installed the repo
+    # and still left the PATH probe unsatisfiable. The recipe has to build the
+    # launcher too, and that launcher must write the report to stdout, because
+    # 4naly3er's `main` does `fs.writeFileSync('report.md', …)` and prints only
+    # its scope list. `npm install` is used over `yarn` since ts-node is a
+    # regular dependency, so no extra package manager is required.
     ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
-             install="git clone https://github.com/Picodes/4naly3er && yarn"),
+             install=f"{_INSTALLER}   (clone + npm install + a launcher script)"),
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
              install="go install github.com/byterocket/c4udit@latest"),
     ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
@@ -90,8 +97,6 @@ TOOLS: list[ToolSpec] = [
     # ── Bytecode ─────────────────────────────────────────────────────────
     ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})"),
-    ToolSpec("Panoramix", "panoramix", "Bytecode", ("p3",),
-             install=f"pipx install panoramix-decompiler   (or {_INSTALLER})"),
     # Ethpector pins mythril 0.22.40, which drags in pysha3 — unbuildable on
     # Python 3.12+ (it includes the removed pystrhex.h) — and py-evm 0.5.0a1,
     # which needs a pre-release of trie. Hence the explicit 3.10 + --prerelease;
@@ -216,10 +221,15 @@ TOOLS: list[ToolSpec] = [
     # gambit / universalmutator to score the suite", but none of the three had a
     # ToolSpec, so the instruction was unfollowable through /doctor or the p5
     # checklist. (#2323)
-    ToolSpec("Vertigo-rs", "vertigo-rs", "Coverage / mutation", ("p5",),
+    # One entry, probed on the `vertigo` binary, because the RareSkills fork
+    # keeps upstream's `eth-vertigo` dist name *and* its `vertigo` console
+    # script — no package anywhere produces a `vertigo-rs` executable, so the
+    # old separate "Vertigo-rs" spec probed a binary that could never exist and
+    # reported a permanent ✗. The abandoned PyPI eth-vertigo (1.3.0, last
+    # released 2021-01-31) is no longer offered: the install hint points at the
+    # maintained fork, which supersedes it in place.
+    ToolSpec("Vertigo-rs", "vertigo", "Coverage / mutation", ("p5",),
              install="pipx install git+https://github.com/RareSkills/vertigo-rs"),
-    ToolSpec("Vertigo", "vertigo", "Coverage / mutation", ("p5",),
-             install="pipx install eth-vertigo"),
     ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
              install="pipx install universalmutator"),
     ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",),

@@ -5,7 +5,7 @@ Recover the shape of an unknown contract: dispatcher, CFG, function
 boundaries, storage accesses, calls, logs, delegatecalls.
 
 Four categories of tools:
-  1. Decompilers (Heimdall, Dedaub, Panoramix)
+  1. Decompilers (Heimdall, Dedaub)
   2. CFG / IR lifters (EtherSolve, evm-cfg-builder, Rattle)
   3. Interactive RE (Ghidra-EVM, Ethersplay, IDA-EVM)
   4. Contract classification (Ethpector, evmdecoder)

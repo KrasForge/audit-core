@@ -1,7 +1,7 @@
 """
 Phase 3.1.3 — Bytecode / EVM Analysis
 
-Runs bytecode-level tools (Heimdall, Mythril, Panoramix) on deployed
+Runs bytecode-level tools (Heimdall, Mythril) on deployed
 or compiled bytecodes, parses output into structured findings,
 and appends ``runs[]`` entries to ``static-analysis.json``.
 
@@ -310,80 +310,10 @@ def run_mythril_bytecode(
     )
 
 
-# ── panoramix / dedaub ────────────────────────────────────────────────────
-
-_PANORAMIX_ISSUE_PATTERNS: dict[str, tuple[str, str, str]] = {
-    "delegatecall": ("delegatecall-detected", "Medium",
-                     "delegatecall found in Panoramix decompilation"),
-    "selfdestruct": ("selfdestruct-detected", "High",
-                     "selfdestruct found in Panoramix decompilation"),
-    "suicide": ("selfdestruct-detected", "High",
-                "suicide opcode found in Panoramix decompilation"),
-    "callcode": ("callcode-detected", "Medium",
-                 "callcode found in Panoramix decompilation"),
-    "tx.origin": ("tx-origin-usage", "Low",
-                  "tx.origin usage found in Panoramix decompilation"),
-}
-
-
-def _parse_panoramix_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse panoramix pseudocode output for dangerous patterns."""
-    findings: list[StaticAnalysisFinding] = []
-    lower = raw.lower()
-
-    for pattern, (detector, severity, desc) in _PANORAMIX_ISSUE_PATTERNS.items():
-        if pattern in lower:
-            findings.append(StaticAnalysisFinding(
-                detector=detector,
-                severity=severity,
-                file=label,
-                line=0,
-                description=desc,
-                confidence="Medium",
-            ))
-
-    return findings
-
-
-def run_panoramix(
-    bytecodes: list[dict],
-    repo: Path,
-    *,
-    output_dir: Path | None = None,
-) -> StaticAnalysisRun:
-    """Run ``panoramix`` decompiler on bytecodes and flag patterns."""
-    all_findings: list[StaticAnalysisFinding] = []
-
-    for target in bytecodes:
-        label = target["label"]
-        bc = _clean_hex(target["bytecode"])
-        if not bc:
-            continue
-
-        cmd = ["panoramix", bc]
-        _log(f"panoramix {label}")
-        result = run(cmd, cwd=repo, timeout=120)
-
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-        save_raw(output_dir, f"panoramix-{safe_label}", combined)
-
-        all_findings.extend(_parse_panoramix_output(combined, label))
-
-    _log(f"panoramix: {len(all_findings)} findings across {len(bytecodes)} targets")
-
-    return StaticAnalysisRun(
-        tool="panoramix",
-        command="panoramix <bytecode>",
-        pathFilters=[],
-        findings=all_findings,
-    )
-
-
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 #: Tools that can be skipped via --skip-tools
-TOOL_NAMES = ("heimdall", "mythril", "panoramix", "evm-cfg-builder", "ethersolve",
+TOOL_NAMES = ("heimdall", "mythril", "evm-cfg-builder", "ethersolve",
               "whatsabi", "evmole", "ethpector", "opcode-frequency",
               "bytecode-similarity", "create2-metamorphic",
               "dispatcher-topology", "transient-storage", "jumpdest-dead-code",
@@ -2939,7 +2869,7 @@ DEFAULT_BUDGET_SECONDS = 900
 #: this pass. On a source-available target they are supplementary; on a
 #: bytecode-only target they are the whole audit.
 _DECOMPILER_TOOLS = frozenset({
-    "heimdall", "mythril-bytecode", "panoramix", "ethpector", "ethersolve",
+    "heimdall", "mythril-bytecode", "ethpector", "ethersolve",
     "evm-cfg-builder",
 })
 
@@ -2972,8 +2902,7 @@ def run_bytecode_evm_analysis(
 ) -> StaticAnalysis:
     """Phase 3.1.3 — run bytecode / EVM analysis tools.
 
-    Executes Heimdall, Mythril (bytecode mode), and Panoramix
-    on collected bytecodes. Returns a :class:`StaticAnalysis` with
+    Executes Heimdall and Mythril (bytecode mode) on collected bytecodes. Returns a :class:`StaticAnalysis` with
     runs and findings.
 
     *budget_seconds* bounds the whole pass. When it is exhausted the remaining
@@ -3053,9 +2982,6 @@ def run_bytecode_evm_analysis(
     _stage("mythril-bytecode", bool(which("myth")),
            lambda: run_mythril_bytecode(bytecodes, repo, output_dir=output_dir),
            "mythril not found")
-    _stage("panoramix", bool(which("panoramix")),
-           lambda: run_panoramix(bytecodes, repo, output_dir=output_dir),
-           "panoramix not found")
     _stage("evm-cfg-builder", bool(which("evm-cfg-builder")),
            lambda: run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir),
            "evm-cfg-builder not found")

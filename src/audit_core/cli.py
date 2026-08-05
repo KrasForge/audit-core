@@ -8698,7 +8698,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bea.add_argument(
         "--decompilers", dest="decompilers", action="store_true", default=None,
-        help="Force the decompilers (heimdall / mythril / panoramix / ethpector "
+        help="Force the decompilers (heimdall / mythril / ethpector "
              "/ ethersolve / evm-cfg-builder) to run. They are held back by "
              "default when the audit has Solidity source, where they re-derive a "
              "weaker view of code that is already readable and cost most of this "
@@ -8714,7 +8714,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bea.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (heimdall, mythril, panoramix)",
+        help="Skip external tools (heimdall, mythril)",
     )
     p_bea.set_defaults(func=_cmd_bytecode_evm_analysis)
 

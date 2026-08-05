@@ -79,7 +79,7 @@ the binaries behind each step.
    *closes* a property; a counterexample *breaks* it. The standalone `smtcheck` tool moved
    to [Phase 3](p3-automated-triage.md): what it emits is per-line triage, not a property
    discharge.
-6. **Mutation testing**, `mutation_test` seeds faults (via `vertigo` / `vertigo-rs`, `gambit`, or
+6. **Mutation testing**, `mutation_test` seeds faults (via `vertigo-rs`, `gambit`, or
    `universalmutator`) and re-runs the suite; a surviving mutant is a fault the tests did not
    catch, a direct measure of suite adequacy (`mutationScore`).
 7. **Gas & DoS**, `gas_dos_test` finds unbounded-loop / griefing hotspots, scaling curves, and gas

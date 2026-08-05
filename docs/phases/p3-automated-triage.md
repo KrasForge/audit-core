@@ -97,7 +97,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 |---|---|
 | `standard_static_analyzers` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep, folds into `static-analysis.json` |
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors, folds into `static-analysis.json` |
-| `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `mythril_analysis` | Mythril symbolic execution: its own pass, not part of `standard_static_analyzers`. Minutes per contract, self-caps at 10 targets |
 | `smtcheck` | solc's built-in SMTChecker (CHC/BMC): per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert. Picks the newest cached solc the target pragmas all admit, probes which model-checker options that binary accepts, and folds one run row into `static-analysis.json` |
 | `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |

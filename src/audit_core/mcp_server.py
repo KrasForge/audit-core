@@ -2327,7 +2327,7 @@ async def standard_static_analyzers(
     if cpm.notes:
         result.notes = f"{result.notes}; {cpm.notes}".strip("; ") if result.notes else cpm.notes
 
-    # 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix)
+    # 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode)
     bca = run_bytecode_evm_analysis(
         r, scope, fp, atk, output_dir=p3, skip_tools=skip_tools,
     )
@@ -2413,8 +2413,8 @@ async def bytecode_evm_analysis(
     decompilers: bool | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode,
-    Panoramix) folded into static-analysis.json.
+    """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode)
+    folded into static-analysis.json.
 
     ``budget_seconds`` bounds the whole pass; tools that do not fit are recorded
     as skipped and the completed runs are kept. ``decompilers`` forces the

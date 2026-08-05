@@ -91,7 +91,7 @@ The categories and phase wiring below are exactly those in
 | Solhint | `solhint` | 3 | Solidity linter (style + security rules) |
 | Mythril | `myth` | 3 | Symbolic-execution bug finder over EVM bytecode |
 | Semgrep | `semgrep` | 3 | Pattern-based static analysis (custom Solidity rules) |
-| 4naly3er | `4naly3er` | 3 | Gas + QA/security report generator |
+| 4naly3er | `4naly3er` | 3 | Gas + QA/security report generator (needs a launcher: no `bin` entry, writes `report.md`) |
 | c4udit | `c4udit` | 3 | Fast gas/QA detector (Code4rena-style) |
 | Pyrometer | `pyrometer` | 1, 3 | Data-flow / value-range analysis for Solidity |
 | Olympix | `olympix` | 3 | AI-assisted vulnerability detection |
@@ -102,7 +102,6 @@ The categories and phase wiring below are exactly those in
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | Heimdall | `heimdall` | 1, 3 | EVM bytecode decompiler / analysis toolkit |
-| Panoramix | `panoramix` | 3 | Bytecode decompiler to readable pseudocode |
 | Ethpector | `ethpector` | 1, 3 | Bytecode inspection: selector/account/storage recovery |
 | EVMole | `evmole` | 1, 3 | Function-selector and ABI extraction from bytecode |
 | evm-cfg-builder | `evm-cfg-builder` | 1, 3 | Control-flow-graph recovery from bytecode |
@@ -232,7 +231,7 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness, the runtime backbone (+ posture-B fork-validation) |
 | `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
 | `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
-| `panoramix`, `ethpector`, `evm-cfg-builder`, `erever` | 1/3 | pipx/pip | Bytecode decompile / CFG / selector+ABI recovery for verified-source-less targets |
+| `ethpector`, `evm-cfg-builder`, `erever` | 1/3 | pipx/pip | Bytecode decompile / CFG / selector+ABI recovery for verified-source-less targets |
 | `evmole` | 1/3 | npm | Function-selector & ABI extraction from bytecode |
 | `heimdall` | 1/3 | `get.heimdall.rs` (bifrost) | EVM bytecode decompiler / analysis toolkit |
 | `sol2uml`, `surya`, `solgraph` | 1/3 | npm | UML / call-and-inheritance graphs |

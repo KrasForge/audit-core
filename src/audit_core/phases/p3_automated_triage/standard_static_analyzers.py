@@ -1807,6 +1807,26 @@ def run_4naly3er(
     result = run(cmd, cwd=repo)
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
+
+    # 4naly3er's own `main` ends in `fs.writeFileSync('report.md', …)` and puts
+    # nothing but its scope list on stdout, so parsing the captured streams
+    # alone found zero findings on every run that used an unwrapped invocation
+    # — a clean 0-finding pass rather than a visible failure. The launcher in
+    # the install hint redirects the report to stdout, but a hand-rolled one
+    # (or a plain `yarn analyze`) will not, so fall back to the report file
+    # that the tool is documented to write.
+    for candidate in (repo / "report.md", Path.cwd() / "report.md"):
+        if _ANALYSER_SEV_RE.search(combined):
+            break
+        try:
+            if candidate.is_file():
+                report_md = candidate.read_text(errors="replace")
+                if _ANALYSER_SEV_RE.search(report_md):
+                    combined = f"{combined}\n{report_md}"
+                    break
+        except OSError:
+            continue
+
     save_raw(output_dir, "4naly3er", combined)
 
     # Parse the combined stream: 4naly3er may write its markdown report to
