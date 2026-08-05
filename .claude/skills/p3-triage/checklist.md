@@ -14,7 +14,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `array_length_scan` — Phase 3.1.55: Parallel-array length mismatch.
 - [ ] `balance_scan` — Phase 3.1.28: Balance assumption / forced ether (self-balance accounting, strict balance equality).
 - [ ] `bridge_scan` — Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).
-- [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) folded into static-analysis.json.
+- [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode) folded into static-analysis.json.
 - [ ] `callback_auth_scan` — Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication.
 - [ ] `codeless_call_scan` — Phase 3.1.57: Call to a codeless address ("phantom function").
 - [ ] `conservation_scan` — Phase 3.1.61.
@@ -64,11 +64,11 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
-## External binaries this phase invokes (26)
+## External binaries this phase invokes (25)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
-- [ ] `4naly3er` (4naly3er) — install: `git clone https://github.com/Picodes/4naly3er && yarn`
+- [ ] `4naly3er` (4naly3er) — install: `bash scripts/install-audit-toolchains.sh   (clone + npm install + a launcher script)`
 - [ ] `aderyn` (Aderyn) — install: `cargo install aderyn   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `c4udit` (c4udit) — install: `go install github.com/byterocket/c4udit@latest`
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
@@ -77,7 +77,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
 - [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `evmole` (EVMole) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
@@ -86,7 +86,6 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `olympix` (Olympix)
-- [ ] `panoramix` (Panoramix) — install: `pipx install panoramix-decompiler   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `semgrep` (Semgrep) — install: `pipx install semgrep   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`

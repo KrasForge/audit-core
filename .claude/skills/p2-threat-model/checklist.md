@@ -47,4 +47,4 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `stride-gpt` (STRIDE-GPT)
 - [ ] `threagile` (Threagile)
-- [ ] `threatspec` (Threatspec) — install: `pipx install threatspec`
+- [ ] `threatspec` (Threatspec) — install: `pipx install threatspec && pipx inject threatspec 'setuptools<81'`

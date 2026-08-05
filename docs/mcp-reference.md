@@ -224,7 +224,7 @@ the four `p3-scan:*` sub-groups below.
 | `standard_static_analyzers` | 3.1: Standard analyzers + custom patterns + bytecode + visualization |
 | `mythril_analysis` | 3.1: Mythril symbolic execution as its own opt-in pass -- it dominates p3 wall-clock, so it is split out of `standard_static_analyzers` rather than pushing that tool past the MCP timeout |
 | `custom_pattern_matching` | 3.1.2: Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
-| `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
 | `reentrancy` | 3.1.4: Read-only and cross-function reentrancy |
 | `smtcheck` | 3.1.6: solc's built-in SMTChecker (CHC / BMC) over the sources; folds per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert rows into `static-analysis.json` |

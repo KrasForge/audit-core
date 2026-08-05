@@ -167,7 +167,7 @@ run is not interrupted by permission prompts (`deny` is empty). Three groups:
    spans:
    - *Static / bytecode / viz:* `slither`, `aderyn`, `wake`, `solhint`, `myth`,
      `semgrep`, `4naly3er`, `c4udit`, `pyrometer`, `olympix`, `codeql`,
-     `heimdall`, `panoramix`, `ethpector`, `evmole`, `evm-cfg-builder`,
+     `heimdall`, `ethpector`, `evmole`, `evm-cfg-builder`,
      `ethersolve`, `erever`, `surya`, `sol2uml`, `sol2seq`, `solgraph`,
      `ethersplay`.
    - *Dynamic / formal:* `forge`, `anvil`, `cast`, `echidna`, `medusa`,

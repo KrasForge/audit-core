@@ -192,7 +192,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 |---|---|---|
 | `standard-static-analyzers` | `ssa` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep, writes `static-analysis.json` |
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching, writes `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
-| `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix), writes `static-analysis.json` |
+| `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril), writes `static-analysis.json` |
 | `mythril-analysis` | `myth-analysis` | Mythril symbolic execution, writes `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
 | `reentrancy` | none | Dedicated reentrancy pass (classic / read-only / cross-function), writes `static-analysis.json` |
 | `smtcheck` | none | solc's built-in SMTChecker (CHC/BMC) over the sources; folds per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert rows into `static-analysis.json` (`--engine`, `--timeout`) |

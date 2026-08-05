@@ -567,7 +567,11 @@ def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
     passed=True with "no unsafe … found" text on empty input. review-prep.md
     then rendered two green rows for an entirely unvalidated upgradeable
     target. A validator that never ran is now recorded, not dropped."""
-    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
+    # `tool_skip_reason` re-probes PATH through `runner.which`, so patching only
+    # this module's `which` left the reason empty on a machine that really does
+    # have slither — the check then read as a bare failure with no explanation.
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None), \
+         patch("audit_core.runner.which", return_value=None):
         checks = check_upgradeability(tmp_path, skip_tools=False)
     by_tool = {c.tool: c for c in checks}
     assert {"slither-upgradeability", "forge-build"} <= set(by_tool)

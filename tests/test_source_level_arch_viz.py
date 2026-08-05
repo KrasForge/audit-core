@@ -1554,8 +1554,15 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
         raw = (out_dir / "raw" / "solgraph.txt").read_text()
         assert "no in-scope .sol files" in raw
 
+    # The note is built through `tool_skip_reason`, which re-probes PATH via
+    # `runner.which`. Patching only this module's `which` left the note naming
+    # just the binaries genuinely missing from the machine, so the assertion
+    # held only on a bare runner.
+    @patch("audit_core.runner.which", return_value=None)
     @patch(f"{_MOD}.which", return_value=False)
-    def test_absent_binaries_recorded_as_skipped_in_notes(self, mock_which, tmp_path):
+    def test_absent_binaries_recorded_as_skipped_in_notes(
+        self, mock_which, mock_runner_which, tmp_path,
+    ):
         # No runner recorded a skippedReason anywhere in the artifact — an
         # absent binary was logged to stderr and nothing else — so an empty
         # callGraphs was indistinguishable from "the code has no call graph".
