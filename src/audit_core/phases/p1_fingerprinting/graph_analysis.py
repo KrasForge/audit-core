@@ -1677,7 +1677,7 @@ def _xref_diamond_upgrade(
                 sharedAncestor=dp.sharedAncestor,
                 upgradeType=upgrade_type,
                 riskLevel="high",
-                note="diamond inheritance + upgradeable — storage collision risk",
+                note="diamond inheritance + upgradeable, so there is a storage-collision risk",
             ))
     return results
 
@@ -1815,7 +1815,7 @@ _EXCLUDED_SOURCE_DIRS = frozenset({
 _RE_CONTRACT_LIKE = re.compile(r"^[A-Za-z_]\w*$")
 #: Diagram-filename stems that are tool names, never contract names. (#2708)
 _TOOL_FILENAME_HINTS = frozenset({
-    "slither", "surya", "solgraph", "sol2uml", "panoramix", "evm-cfg",
+    "slither", "surya", "solgraph", "sol2uml", "evm-cfg",
     "call-graph", "callgraph", "inheritance", "graph", "cfg",
 })
 
@@ -2092,7 +2092,7 @@ def _scan_read_only_reentrancy(
                         note = (
                             f"{contract_name}.{view_name} reads state "
                             f"modified before external call in "
-                            f"{contract_name}.{mut_name} — inconsistent "
+                            f"{contract_name}.{mut_name}, an inconsistent "
                             f"view during callback window"
                         )
                     else:
@@ -2502,7 +2502,7 @@ def _hook_note(
             f"(access control, not a reentrancy guard)"
         )
     if dirty:
-        parts.append(f"state dirty: {', '.join(dirty)}")
+        parts.append(f"state dirty ({', '.join(dirty)})")
     if hook_type == "token-transfer":
         parts.append("external code gets execution during token transfer")
     elif hook_type == "flash-loan":
@@ -2515,7 +2515,7 @@ def _hook_note(
         parts.append("arbitrary execution to target")
     elif hook_type == "fallback-receive":
         parts.append("receiver gets execution on ETH transfer")
-    return " — ".join(parts)
+    return ", ".join(parts)
 
 
 # ── Mermaid classDiagram parsing ───────────────────────────────────────────
@@ -3125,7 +3125,7 @@ def analyze_cfg_hotspots(
                 riskReasons=reasons,
                 hasHookCallback=has_hook,
                 isHighFanIn=is_hi_fi,
-                note=" — ".join(note_parts),
+                note=", ".join(note_parts),
             )
         )
 
@@ -3261,7 +3261,7 @@ def analyze_dead_code_hotspots(
         sec_ctx = ", ".join(contexts) if contexts else "structurally-complex"
         note = (
             f"{fact.unreachableBlocks} unreachable blocks in {clean} "
-            f"({sec_ctx}) — dead guard paths may represent permanently-unprotected logic"
+            f"({sec_ctx}). Dead guard paths may represent permanently-unprotected logic"
         )
 
         results.append(
@@ -3563,7 +3563,7 @@ def run_graph_analysis(
     #   projects without Slither), build a lightweight call graph from
     #   source-level regex: function declarations and external/internal calls.
     if not all_call_edges and repo and repo.is_dir():
-        _log("no graph artifacts found — running source-level call graph fallback")
+        _log("no graph artifacts found, running source-level call graph fallback")
         sol_files = sorted(repo.rglob("*.sol"))
         _fn_decl_re = re.compile(r"function\s+(\w+)\s*\(")
         _fn_call_re = re.compile(r"\b(\w+)\s*\(")
@@ -3658,7 +3658,7 @@ def run_graph_analysis(
 
     summary = xrefs.summary
     _log(
-        f"done — {summary.totalCorrelations} correlations "
+        f"done: {summary.totalCorrelations} correlations "
         f"(C:{summary.criticalCount} H:{summary.highCount} "
         f"M:{summary.mediumCount} L:{summary.lowCount})"
     )

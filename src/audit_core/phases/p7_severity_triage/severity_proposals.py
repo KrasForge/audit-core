@@ -35,9 +35,9 @@ from audit_core.runner import log
 PHASE = "7C-proposals"
 
 _SCHEMA_HINT: dict[str, str] = {
-    "finalSeverity": "string — Critical | High | Medium | Low | Info",
-    "justification": "string — why this grade, citing the signals / rubric",
-    "overrides": "list[string] — (optional) what you overrode and why",
+    "finalSeverity": "string: Critical | High | Medium | Low | Info",
+    "justification": "string: why this grade, citing the signals / rubric",
+    "overrides": "list[string]: (optional) what you overrode and why",
 }
 
 _INSTRUCTIONS = (
@@ -45,7 +45,7 @@ _INSTRUCTIONS = (
     "final severity with a written justification. Reconcile any divergence "
     "between the calibration suggestion and the platform rubric explicitly. "
     "Return a JSON "
-    "object keyed by findingId. This is a proposal the auditor confirms — they "
+    "object keyed by findingId. This is a proposal the auditor confirms. They "
     "own the accountable grade."
 )
 
@@ -112,7 +112,7 @@ def prepare_severity_decision_tasks(
     note = (
         f"{len(tasks)} severity decision(s) prepared for the connected agent"
         if tasks else
-        "no findings in severity-prep / severity-calibration — run 7A and 7B first"
+        "no findings in severity-prep / severity-calibration. Run 7A and 7B first"
     )
     _log(note)
     result = SeverityDecisionTasks(
@@ -176,7 +176,7 @@ def apply_severity_decisions(
     # obvious. (#1959)
     no_records = not by_id
     empty_reason = (
-        "triaged-findings.json has no finding records — run severity_triage (7C) "
+        "triaged-findings.json has no finding records: run severity_triage (7C) "
         "before apply_severity_decisions"
     )
 
@@ -213,6 +213,7 @@ def apply_severity_decisions(
     _log(notes)
     result = SeverityDecisionApplyResult(
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+        proposals=props,
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -222,6 +223,6 @@ def apply_severity_decisions(
         )
         atomic_write_text(
             output_dir / "severity-decisions-applied.json",
-            json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
+            json.dumps(result.to_dict(), indent=2) + "\n"
         )
     return {"triagedFindings": triaged_findings, "apply": result.to_dict()}

@@ -565,8 +565,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     p_run = sub.add_parser(
         "move-run",
-        help="One-command Move pipeline: init → fingerprint → threat-model → "
-        "detect → exploit-gen → move-prover (+ optional findings bridge)",
+        help="One-command Move pipeline: init, fingerprint, threat-model, "
+        "detect, exploit-gen, move-prover (+ optional findings bridge)",
     )
     p_run.add_argument("package", type=Path, help="Path to the Move package")
     p_run.add_argument("--chain", default=None, help="Force target chain (aptos/sui)")

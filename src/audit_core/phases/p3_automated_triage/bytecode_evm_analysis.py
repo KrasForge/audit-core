@@ -1,7 +1,7 @@
 """
 Phase 3.1.3 — Bytecode / EVM Analysis
 
-Runs bytecode-level tools (Heimdall, Mythril, Panoramix) on deployed
+Runs bytecode-level tools (Heimdall, Mythril) on deployed
 or compiled bytecodes, parses output into structured findings,
 and appends ``runs[]`` entries to ``static-analysis.json``.
 
@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections import Counter, defaultdict
 from math import log2
 from pathlib import Path
@@ -271,7 +272,7 @@ def run_mythril_bytecode(
     all_findings: list[StaticAnalysisFinding] = []
     targets = bytecodes[:max_targets]
     if len(bytecodes) > max_targets:
-        _log(f"WARNING: mythril-bytecode capped at {max_targets}/{len(bytecodes)} targets — {len(bytecodes) - max_targets} bytecodes will NOT be analysed")
+        _log(f"WARNING: mythril-bytecode capped at {max_targets}/{len(bytecodes)} targets. {len(bytecodes) - max_targets} bytecodes will NOT be analysed")
 
     for target in targets:
         label = target["label"]
@@ -309,80 +310,10 @@ def run_mythril_bytecode(
     )
 
 
-# ── panoramix / dedaub ────────────────────────────────────────────────────
-
-_PANORAMIX_ISSUE_PATTERNS: dict[str, tuple[str, str, str]] = {
-    "delegatecall": ("delegatecall-detected", "Medium",
-                     "delegatecall found in Panoramix decompilation"),
-    "selfdestruct": ("selfdestruct-detected", "High",
-                     "selfdestruct found in Panoramix decompilation"),
-    "suicide": ("selfdestruct-detected", "High",
-                "suicide opcode found in Panoramix decompilation"),
-    "callcode": ("callcode-detected", "Medium",
-                 "callcode found in Panoramix decompilation"),
-    "tx.origin": ("tx-origin-usage", "Low",
-                  "tx.origin usage found in Panoramix decompilation"),
-}
-
-
-def _parse_panoramix_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse panoramix pseudocode output for dangerous patterns."""
-    findings: list[StaticAnalysisFinding] = []
-    lower = raw.lower()
-
-    for pattern, (detector, severity, desc) in _PANORAMIX_ISSUE_PATTERNS.items():
-        if pattern in lower:
-            findings.append(StaticAnalysisFinding(
-                detector=detector,
-                severity=severity,
-                file=label,
-                line=0,
-                description=desc,
-                confidence="Medium",
-            ))
-
-    return findings
-
-
-def run_panoramix(
-    bytecodes: list[dict],
-    repo: Path,
-    *,
-    output_dir: Path | None = None,
-) -> StaticAnalysisRun:
-    """Run ``panoramix`` decompiler on bytecodes and flag patterns."""
-    all_findings: list[StaticAnalysisFinding] = []
-
-    for target in bytecodes:
-        label = target["label"]
-        bc = _clean_hex(target["bytecode"])
-        if not bc:
-            continue
-
-        cmd = ["panoramix", bc]
-        _log(f"panoramix {label}")
-        result = run(cmd, cwd=repo, timeout=120)
-
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-        save_raw(output_dir, f"panoramix-{safe_label}", combined)
-
-        all_findings.extend(_parse_panoramix_output(combined, label))
-
-    _log(f"panoramix: {len(all_findings)} findings across {len(bytecodes)} targets")
-
-    return StaticAnalysisRun(
-        tool="panoramix",
-        command="panoramix <bytecode>",
-        pathFilters=[],
-        findings=all_findings,
-    )
-
-
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 #: Tools that can be skipped via --skip-tools
-TOOL_NAMES = ("heimdall", "mythril", "panoramix", "evm-cfg-builder", "ethersolve",
+TOOL_NAMES = ("heimdall", "mythril", "evm-cfg-builder", "ethersolve",
               "whatsabi", "evmole", "ethpector", "opcode-frequency",
               "bytecode-similarity", "create2-metamorphic",
               "dispatcher-topology", "transient-storage", "jumpdest-dead-code",
@@ -525,7 +456,7 @@ def _parse_evm_cfg_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"Unreachable basic block at CFG offset {block} — "
+                f"Unreachable basic block at CFG offset {block}: "
                 f"dead code in bytecode{detail}"
             ),
             confidence="Medium",
@@ -586,7 +517,7 @@ def _parse_ethersolve_output(raw: str, label: str) -> list[StaticAnalysisFinding
             file=label,
             line=0,
             description=(
-                f"Unresolved jump at CFG block offset {block} — target could "
+                f"Unresolved jump at CFG block offset {block}: target could "
                 f"not be resolved (no successor edge){detail}"
             ),
             confidence="Low",
@@ -765,8 +696,8 @@ def _parse_whatsabi_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"{unresolved} unresolved function selector(s) in {label} — "
-                "may indicate custom or obfuscated functions"
+                f"{unresolved} unresolved function selector(s) in {label}. "
+                "May indicate custom or obfuscated functions"
             ),
             confidence="Medium",
         ))
@@ -943,8 +874,8 @@ def _parse_evmole_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"{payable_count} payable function(s) detected — "
-                "review ETH handling logic"
+                f"{payable_count} payable function(s) detected. "
+                "Review ETH handling logic"
             ),
             confidence="High",
         ))
@@ -1040,7 +971,7 @@ def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]
         })
         desc = f"{len(delegatecalls)} delegatecall site(s) reached in {label}"
         if targets:
-            desc += " — target(s): " + ", ".join(targets[:4])
+            desc += ". Target(s): " + ", ".join(targets[:4])
         findings.append(StaticAnalysisFinding(
             detector="ethpector-delegatecall",
             severity="Medium",
@@ -1273,7 +1204,7 @@ def run_opcode_frequency_analysis(
                 line=0,
                 description=(
                     f"High SSTORE density: {sstore_count}/{total} "
-                    f"({sstore_count / total:.1%}) — potential gas bomb or DoS vector"
+                    f"({sstore_count / total:.1%}). Potential gas bomb or DoS vector"
                 ),
                 confidence="Medium",
             ))
@@ -1288,7 +1219,7 @@ def run_opcode_frequency_analysis(
                 line=0,
                 description=(
                     f"High gas-heavy opcode ratio: {gas_heavy}/{total} "
-                    f"({gas_heavy / total:.1%}) — review for gas optimisation"
+                    f"({gas_heavy / total:.1%}). Review for gas optimisation"
                 ),
                 confidence="Medium",
             ))
@@ -1307,8 +1238,8 @@ def run_opcode_frequency_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"{ext_calls} external call opcodes — "
-                    "large interaction surface, review for reentrancy "
+                    f"{ext_calls} external call opcodes. "
+                    "Large interaction surface, review for reentrancy "
                     "and callback safety"
                 ),
                 confidence="Medium",
@@ -1322,8 +1253,8 @@ def run_opcode_frequency_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"Low opcode entropy ({entropy:.2f}) — "
-                    "may indicate minimal proxy, packed contract, or stub"
+                    f"Low opcode entropy ({entropy:.2f}). "
+                    "May indicate minimal proxy, packed contract, or stub"
                 ),
                 confidence="Medium",
             ))
@@ -1465,8 +1396,8 @@ def run_bytecode_similarity(
                 file=label,
                 line=0,
                 description=(
-                    f"Very small bytecode ({size}B) — "
-                    "likely proxy, stub, or library"
+                    f"Very small bytecode ({size}B), "
+                    "likely a proxy, stub, or library"
                 ),
                 confidence="Medium",
             ))
@@ -1545,8 +1476,8 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE2 + SELFDESTRUCT in same contract — "
-                    "metamorphic pattern: contract can be destroyed and "
+                    "CREATE2 + SELFDESTRUCT in same contract. "
+                    "Metamorphic pattern: contract can be destroyed and "
                     "redeployed with different code at the same address"
                 ),
                 confidence="High",
@@ -1560,7 +1491,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "DELEGATECALL + SELFDESTRUCT — destructible proxy pattern: "
+                    "DELEGATECALL + SELFDESTRUCT. Destructible proxy pattern: "
                     "implementation can trigger selfdestruct on the proxy"
                 ),
                 confidence="Medium",
@@ -1574,7 +1505,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE + SELFDESTRUCT — factory may deploy "
+                    "CREATE + SELFDESTRUCT. Factory may deploy "
                     "self-destructing contracts, review for griefing "
                     "or fund-locking risks"
                 ),
@@ -1589,7 +1520,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE2 usage detected — deterministic deployment; "
+                    "CREATE2 usage detected. Deterministic deployment; "
                     "verify salt is not user-controllable for address "
                     "prediction attacks"
                 ),
@@ -1604,7 +1535,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "SELFDESTRUCT opcode present — contract can be "
+                    "SELFDESTRUCT opcode present. Contract can be "
                     "permanently destroyed; verify access control on "
                     "destruction path"
                 ),
@@ -1619,8 +1550,8 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CALLCODE opcode present (deprecated) — "
-                    "should use DELEGATECALL instead; callcode retains "
+                    "CALLCODE opcode present (deprecated). "
+                    "Should use DELEGATECALL instead; callcode retains "
                     "msg.sender of the caller which may cause "
                     "authorisation confusion"
                 ),
@@ -1910,8 +1841,8 @@ def run_dispatcher_topology_analysis(
                 file=label,
                 line=0,
                 description=(
-                    "CALLER check appears before first JUMPDEST — "
-                    "possible global auth gate applied to all dispatched calls; "
+                    "CALLER check appears before first JUMPDEST. "
+                    "Possible global auth gate applied to all dispatched calls; "
                     "verify it is intentional and not bypassable via fallback"
                 ),
                 confidence="Low",
@@ -2003,7 +1934,7 @@ def run_transient_storage_analysis(
                 line=0,
                 description=(
                     f"TSTORE ({tstore_count}) and external CALL ({call_count}) "
-                    "coexist — if TSTORE is used as a reentrancy guard, "
+                    "coexist. If TSTORE is used as a reentrancy guard, "
                     "a callback during the external call window can read the "
                     "transient slot before it is cleared, bypassing the guard"
                 ),
@@ -2018,8 +1949,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"TSTORE ({tstore_count}) without any TLOAD — "
-                    "transient slot written but never read in this bytecode; "
+                    f"TSTORE ({tstore_count}) without any TLOAD. "
+                    "Transient slot written but never read in this bytecode; "
                     "check whether a downstream contract or callback reads it "
                     "or if this is dead code"
                 ),
@@ -2034,8 +1965,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"TLOAD ({tload_count}) without any TSTORE in same bytecode — "
-                    "relying on another contract or prior call to initialise "
+                    f"TLOAD ({tload_count}) without any TSTORE in same bytecode. "
+                    "Relying on another contract or prior call to initialise "
                     "the transient slot; incorrect ordering can yield "
                     "stale or zero values"
                 ),
@@ -2050,8 +1981,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    "TSTORE and CALLVALUE both present — "
-                    "transient write may occur in a payable function or "
+                    "TSTORE and CALLVALUE both present. "
+                    "Transient write may occur in a payable function or "
                     "receive(); state set here persists across the tx and "
                     "may be observable by a subsequent callback"
                 ),
@@ -2254,7 +2185,7 @@ def run_jumpdest_dead_code_analysis(
                     f"reachability incomplete: {unresolved} dynamic jump(s) "
                     "unresolved (stack-passed targets), so "
                     f"{len(unreachable_jds)} JUMPDEST(s) could not be proven "
-                    "reachable — not necessarily dead code"
+                    "reachable, which is not necessarily dead code"
                 ),
                 confidence="Low",
             ))
@@ -2268,7 +2199,7 @@ def run_jumpdest_dead_code_analysis(
                 line=0,
                 description=(
                     f"{len(unreachable_jds)} unreachable JUMPDEST(s) detected "
-                    "(reachability complete — no unresolved jumps) — may indicate "
+                    "(reachability complete, no unresolved jumps). May indicate "
                     "dead code, inline assembly backdoor, or obfuscated entry "
                     f"point. PCs: {pcs_str}"
                     + (" …" if len(unreachable_jds) > 20 else "")
@@ -2446,7 +2377,7 @@ def run_bytecode_upgrade_diff(
 
         safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", pair_label)
         summary_lines = [
-            f"upgrade diff: {old_t['label']} → {new_t['label']}",
+            f"upgrade diff: {old_t['label']} to {new_t['label']}",
             f"  added selectors:   {sorted(added_sels)}",
             f"  removed selectors: {sorted(removed_sels)}",
             f"  new storage slots: {sorted(new_storage_slots)}",
@@ -2461,7 +2392,7 @@ def run_bytecode_upgrade_diff(
             file=pair_label,
             line=0,
             description=(
-                f"Upgrade diff {old_t['label']} → {new_t['label']}: "
+                f"Upgrade diff {old_t['label']} to {new_t['label']}: "
                 f"+{len(added_sels)}/−{len(removed_sels)} selectors, "
                 f"{len(new_storage_slots)} new storage slots, "
                 f"{net_new_calls:+d} call sites"
@@ -2502,8 +2433,8 @@ def run_bytecode_upgrade_diff(
                 file=pair_label,
                 line=0,
                 description=(
-                    f"{len(new_storage_slots)} new SSTORE target slot(s) in upgrade — "
-                    "verify no collision with proxy or existing layout: "
+                    f"{len(new_storage_slots)} new SSTORE target slot(s) in upgrade. "
+                    "Verify no collision with proxy or existing layout: "
                     + ", ".join(sorted(new_storage_slots)[:5])
                 ),
                 confidence="Medium",
@@ -2517,7 +2448,7 @@ def run_bytecode_upgrade_diff(
                 line=0,
                 description=(
                     f"{net_new_calls} new external CALL/DELEGATECALL/STATICCALL "
-                    "site(s) introduced in upgrade — review for new trust assumptions"
+                    "site(s) introduced in upgrade. Review for new trust assumptions"
                 ),
                 confidence="Medium",
             ))
@@ -2530,8 +2461,8 @@ def run_bytecode_upgrade_diff(
                     file=pair_label,
                     line=0,
                     description=(
-                        f"Upgrade introduced {name} opcode — "
-                        "was not present in previous implementation"
+                        f"Upgrade introduced {name} opcode. "
+                        "It was not present in previous implementation"
                     ),
                     confidence="High",
                 ))
@@ -2826,7 +2757,7 @@ def run_function_gas_analysis(
             f"function-gas-{safe_label}",
             "\n".join(
                 f"  {sel}: {gas:,} gas"
-                f"{' (LOWER BOUND — walk incomplete)' if sel in incomplete else ' (worst-case)'}"
+                f"{' (LOWER BOUND, walk incomplete)' if sel in incomplete else ' (worst-case)'}"
                 for sel, gas in sorted(results_per_fn, key=lambda x: -x[1])
             ) or "(no entry points)",
         )
@@ -2847,7 +2778,7 @@ def run_function_gas_analysis(
                 f"worst-case {max_gas:,} gas (selector {max_sel})"
                 # "empty ≠ clean": a truncated walk must not read as a cheap
                 # function. Say so, and drop the confidence accordingly. (#2784)
-                + (f" — LOWER BOUND for {len(incomplete)} function(s) whose walk "
+                + (f". LOWER BOUND for {len(incomplete)} function(s) whose walk "
                    f"hit an unresolved stack-passed jump: "
                    + ", ".join(incomplete[:5]) if incomplete else "")
             ),
@@ -2885,8 +2816,8 @@ def run_function_gas_analysis(
                     file=label,
                     line=0,
                     description=(
-                        f"High SLOAD density ({sload_count} SLOADs, {jumpi_count} branches) — "
-                        "possible SLOAD inside loop; cache storage reads in memory"
+                        f"High SLOAD density ({sload_count} SLOADs, {jumpi_count} branches). "
+                        "Possible SLOAD inside loop; cache storage reads in memory"
                     ),
                     confidence="Low",
                 ))
@@ -2927,6 +2858,37 @@ def _build_notes(
     return "; ".join(parts)
 
 
+#: Wall-clock ceiling for the whole pass, in seconds. Per-target and per-tool
+#: timeouts existed, but nothing bounded the *pass*, so ~225 decompiles ran until
+#: an external 40-minute cap killed the tool — and because runs are only folded
+#: at the end, every completed decompile went with it. (#3348)
+DEFAULT_BUDGET_SECONDS = 900
+
+#: The decompilers. Each re-derives, from bytecode, what the source already
+#: states outright, and together they are almost the entire wall-clock cost of
+#: this pass. On a source-available target they are supplementary; on a
+#: bytecode-only target they are the whole audit.
+_DECOMPILER_TOOLS = frozenset({
+    "heimdall", "mythril-bytecode", "ethpector", "ethersolve",
+    "evm-cfg-builder",
+})
+
+
+def _source_is_available(repo: Path, scope: dict) -> bool:
+    """Whether the audit has real Solidity source for the target.
+
+    When it does, the decompilers recover a strictly weaker view of code that is
+    already readable, so spending most of p3's wall-clock on them buys little.
+    """
+    in_scope = [
+        str(p) for p in (scope.get("inScope") or [])
+        if str(p).strip().endswith(".sol")
+    ]
+    if in_scope:
+        return True
+    return any(repo.rglob("*.sol"))
+
+
 def run_bytecode_evm_analysis(
     repo: Path,
     scope: dict,
@@ -2935,12 +2897,22 @@ def run_bytecode_evm_analysis(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    budget_seconds: float = DEFAULT_BUDGET_SECONDS,
+    include_decompilers: bool | None = None,
 ) -> StaticAnalysis:
     """Phase 3.1.3 — run bytecode / EVM analysis tools.
 
-    Executes Heimdall, Mythril (bytecode mode), and Panoramix
-    on collected bytecodes. Returns a :class:`StaticAnalysis` with
+    Executes Heimdall and Mythril (bytecode mode) on collected bytecodes. Returns a :class:`StaticAnalysis` with
     runs and findings.
+
+    *budget_seconds* bounds the whole pass. When it is exhausted the remaining
+    tools are recorded as skipped **with the runs completed so far kept** —
+    discarding 225 finished decompiles because the 226th did not fit was the
+    actual loss, not the timeout.
+
+    *include_decompilers* forces the expensive decompiler set on or off; the
+    default decides from whether the audit has source. Set
+    ``AUDIT_CORE_BYTECODE_DECOMPILERS=1`` to force them on. (#3348)
     """
     _log("starting bytecode / EVM analysis")
 
@@ -2951,116 +2923,130 @@ def run_bytecode_evm_analysis(
     runs: list[StaticAnalysisRun] = []
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, so all external tools are skipped")
         return StaticAnalysis(runs=runs, notes=notes)
 
     if not bytecodes:
-        _log("no bytecode targets found — nothing to analyze")
+        _log("no bytecode targets found, so there is nothing to analyze")
         return StaticAnalysis(runs=runs, notes=notes)
 
-    # ── Heimdall-rs ─────────────────────────────────────────────────────
-    if which("heimdall"):
-        runs.append(run_heimdall(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("heimdall not found — skipping")
+    if include_decompilers is None:
+        if os.environ.get("AUDIT_CORE_BYTECODE_DECOMPILERS") == "1":
+            include_decompilers = True
+        else:
+            include_decompilers = not _source_is_available(repo, scope)
+    decompiler_reason = (
+        "" if include_decompilers else
+        "the audit has Solidity source, so the decompilers would re-derive a "
+        "weaker view of code that is already readable. They are the bulk of "
+        "this pass's wall-clock. Set AUDIT_CORE_BYTECODE_DECOMPILERS=1 to run "
+        "them anyway"
+    )
+    if decompiler_reason:
+        _log(f"decompilers held back: {decompiler_reason}")
 
-    # ── Mythril bytecode mode ───────────────────────────────────────────
-    if which("myth"):
-        runs.append(run_mythril_bytecode(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("mythril not found — skipping")
+    deadline = time.monotonic() + max(float(budget_seconds), 0.0)
+    exhausted: list[str] = []
 
-    # ── Panoramix ───────────────────────────────────────────────────────
-    if which("panoramix"):
-        runs.append(run_panoramix(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("panoramix not found — skipping")
+    def _stage(tool: str, available: bool, fn, unavailable: str = "") -> None:
+        """Run one tool unless it is unavailable, gated out, or out of budget.
 
-    # ── EVM CFG Builder ─────────────────────────────────────────────────
-    if which("evm-cfg-builder"):
-        runs.append(run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("evm-cfg-builder not found — skipping")
+        Every outcome is *recorded*: a tool that did not run for a reason the
+        reader can act on is a decision, and a silent absence is not.
+        """
+        if not available:
+            _log(f"{tool} unavailable, skipping: {unavailable}")
+            return
+        if tool in _DECOMPILER_TOOLS and not include_decompilers:
+            runs.append(StaticAnalysisRun(
+                tool=tool, command="", pathFilters=[], findings=[],
+                returnCode=None, status="skipped", error=decompiler_reason,
+            ))
+            return
+        if time.monotonic() >= deadline:
+            exhausted.append(tool)
+            runs.append(StaticAnalysisRun(
+                tool=tool, command="", pathFilters=[], findings=[],
+                returnCode=None, status="skipped",
+                error=f"the {budget_seconds:g}s budget for this pass was "
+                      f"exhausted before {tool} ran, so it analysed nothing",
+            ))
+            return
+        runs.append(fn())
 
-    # ── EtherSolve (Java JAR, driven via `java -jar`) ───────────────────
     ethersolve_jar = _resolve_ethersolve_jar()
-    if which("java") and ethersolve_jar:
-        runs.append(run_ethersolve(
-            bytecodes, repo, ethersolve_jar, output_dir=output_dir,
-        ))
-    else:
-        # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
-        # no run at all, which is distinct from a clean 0-finding scan. (#1038)
-        _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR) — skipping")
 
-    # ── WhatsABI (npm install + node shim) ──────────────────────────────
+    _stage("heimdall", bool(which("heimdall")),
+           lambda: run_heimdall(bytecodes, repo, output_dir=output_dir),
+           "heimdall not found")
+    _stage("mythril-bytecode", bool(which("myth")),
+           lambda: run_mythril_bytecode(bytecodes, repo, output_dir=output_dir),
+           "mythril not found")
+    _stage("evm-cfg-builder", bool(which("evm-cfg-builder")),
+           lambda: run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir),
+           "evm-cfg-builder not found")
+    # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
+    # no run at all, which is distinct from a clean 0-finding scan. (#1038)
+    # ``or ""`` only satisfies the type checker: the availability flag already
+    # proves the jar is non-empty, so the lambda never runs with the fallback.
+    _stage("ethersolve", bool(which("java") and ethersolve_jar),
+           lambda: run_ethersolve(
+               bytecodes, repo, ethersolve_jar or "", output_dir=output_dir),
+           "ethersolve needs java + $ETHERSOLVE_JAR")
     # run_whatsabi drives `npm install` + a `node` shim (WhatsABI has no CLI
     # bin), so gate on those binaries — not `npx`, which the runner never uses.
-    if which("npm") and which("node"):
-        runs.append(run_whatsabi(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("npm+node not found — skipping whatsabi")
+    _stage("whatsabi", bool(which("npm") and which("node")),
+           lambda: run_whatsabi(bytecodes, repo, output_dir=output_dir),
+           "npm+node not found")
+    _stage("evmole", bool(which("evmole")),
+           lambda: run_evmole(bytecodes, repo, output_dir=output_dir),
+           "evmole not found")
+    _stage("ethpector", bool(which("ethpector")),
+           lambda: run_ethpector(bytecodes, repo, output_dir=output_dir),
+           "ethpector not found")
 
-    # ── EVMole ──────────────────────────────────────────────────────────
-    if which("evmole"):
-        runs.append(run_evmole(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("evmole not found — skipping")
-
-    # ── Ethpector ───────────────────────────────────────────────────────
-    if which("ethpector"):
-        runs.append(run_ethpector(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("ethpector not found — skipping")
-
-    # ── Opcode Frequency (built-in) ────────────────────────────────────
-    runs.append(run_opcode_frequency_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Bytecode Similarity (built-in) ─────────────────────────────────
-    runs.append(run_bytecode_similarity(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── CREATE2 / Metamorphic Scan (built-in) ──────────────────────────
-    runs.append(run_create2_metamorphic_scan(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Dispatcher Topology (built-in) ────────────────────────────────
-    runs.append(run_dispatcher_topology_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Transient Storage / EIP-1153 (built-in) ───────────────────────
-    runs.append(run_transient_storage_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── JUMPDEST Dead-Code (built-in) ──────────────────────────────────
-    runs.append(run_jumpdest_dead_code_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Bytecode Upgrade Diff (built-in) ──────────────────────────────
-    runs.append(run_bytecode_upgrade_diff(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Per-Function Gas Path (built-in) ──────────────────────────────
-    runs.append(run_function_gas_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
+    # The built-ins are pure in-process analysis over bytecode already collected
+    # — cheap next to a decompile — so they run whatever the source situation,
+    # and only the budget can hold them back.
+    for name, fn in (
+        ("opcode-frequency", run_opcode_frequency_analysis),
+        ("bytecode-similarity", run_bytecode_similarity),
+        ("create2-metamorphic", run_create2_metamorphic_scan),
+        ("dispatcher-topology", run_dispatcher_topology_analysis),
+        ("transient-storage", run_transient_storage_analysis),
+        ("jumpdest-dead-code", run_jumpdest_dead_code_analysis),
+        ("bytecode-upgrade-diff", run_bytecode_upgrade_diff),
+        ("function-gas-path", run_function_gas_analysis),
+    ):
+        _stage(
+            name, True,
+            lambda fn=fn: fn(bytecodes, repo, output_dir=output_dir),
+        )
 
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")
 
     result = StaticAnalysis(runs=runs, notes=notes)
 
+    # A pass that ran out of budget still analysed everything up to that point,
+    # and those runs are folded above rather than thrown away. Say what was left
+    # undone so the coverage is a recorded decision, not an apparent zero.
+    if exhausted:
+        limitation = (
+            f"the {budget_seconds:g}s budget was exhausted after "
+            f"{len(runs) - len(exhausted)} tool(s); "
+            f"{', '.join(exhausted)} did not run. Results above are partial: "
+            f"raise budget_seconds to complete the pass"
+        )
+        _log(limitation)
+        for run in runs:
+            if run.tool in exhausted:
+                run.coverageLimitation = limitation
+        result.notes = (result.notes + "\n" + limitation).strip()
+
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.1.3 — Bytecode / EVM Analysis ===",
+        "=== Phase 3.1.3: Bytecode / EVM Analysis ===",
         "",
         f"Bytecode targets: {len(bytecodes)}",
         f"Tools run: {len(runs)}",

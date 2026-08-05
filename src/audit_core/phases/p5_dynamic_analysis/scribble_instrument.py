@@ -222,7 +222,7 @@ def generate_annotations(
                 "expr": "",
                 "text": (
                     f"// TODO: Scribble annotation for '{inv.id}' references "
-                    f"'{bad_member}', a public state variable — in-contract it is "
+                    f"'{bad_member}', a public state variable. In-contract it is "
                     f"not callable, so rewrite the expression to read it directly "
                     f"(e.g. {bad_member} or {bad_member}[key])."
                 ),
@@ -509,6 +509,19 @@ def run_scribble(
         return result
     if shutil.which("scribble") is None:
         result["skippedReason"] = "scribble not found on PATH"
+        result["testRuns"] = [_arm_test_run(contract, False, False, {})]
+        return result
+
+    # No annotation was armed, so the instrumented source asserts nothing and a
+    # green scribble run would say only that unmodified code still compiles.
+    # (#3348)
+    if manifest["count"] == 0:
+        result["skippedReason"] = (
+            f"0 of {len(invs)} invariant(s) armed an annotation (none carried a "
+            f"machine-checkable expression), so the instrumented source asserts "
+            f"nothing. This is UNDECIDED, not verified. Run "
+            f"`audit-core consolidate-invariants <repo>` first"
+        )
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
 

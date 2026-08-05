@@ -86,18 +86,18 @@ def _finding(
 _READINESS_ROWS: dict[str, tuple[str, str]] = {
     "spec/whitepaper": (
         "36.1",
-        "no business-logic specification provided — invariants can only be "
+        "no business-logic specification provided: invariants can only be "
         "validated against the code's own (possibly wrong) logic, not intended "
         "behaviour",
     ),
     "architecture diagram": (
         "36.2",
-        "no system-architecture documentation provided — roles, trust "
+        "no system-architecture documentation provided: roles, trust "
         "assumptions and component interactions are undocumented",
     ),
     "threat model": (
         "36.3",
-        "no threat-model documentation provided — there is no documented "
+        "no threat-model documentation provided: there is no documented "
         "adversary model to audit the design against",
     ),
 }
@@ -161,10 +161,10 @@ def conformance_findings(
             continue
         spec = str(item.get("spec", "")).strip()
         detail = (
-            f'documentation claims "{spec}" but the code appears to diverge — '
-            "resolve the spec-vs-code gap"
+            f'documentation claims "{spec}" but the code appears to diverge. '
+            "Resolve the spec-vs-code gap"
             if spec else
-            "documentation and implementation diverge — resolve the spec-vs-code gap"
+            "documentation and implementation diverge. Resolve the spec-vs-code gap"
         )
         out.append(_finding(
             "36.4", detail, severity="low",
@@ -276,7 +276,7 @@ def natspec_findings(
                 continue
             out.append(_finding(
                 "36.6",
-                f"public/external function `{m.group(1)}` has no NatSpec — intent "
+                f"public/external function `{m.group(1)}` has no NatSpec. Intent "
                 "cannot be compared to behaviour; annotate with @notice/@dev",
                 file=path, line=_line_of(text, m.start()),
             ))
@@ -285,7 +285,7 @@ def natspec_findings(
                 continue
             out.append(_finding(
                 "36.6",
-                f"event `{m.group(1)}` has no NatSpec — annotate with @notice/@dev",
+                f"event `{m.group(1)}` has no NatSpec. Annotate with @notice/@dev",
                 file=path, line=_line_of(text, m.start()),
             ))
     return out
@@ -398,7 +398,7 @@ def construct_findings(
             out.append(_finding(
                 "36.5",
                 f"function `{name}` uses {hit} with no NatSpec documenting the "
-                "special code use — document why the construct is used and its "
+                "special code use. Document why the construct is used and its "
                 "safety argument",
                 severity="low",
                 file=path, line=_line_of(text, decl_start),

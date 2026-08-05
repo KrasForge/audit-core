@@ -589,7 +589,7 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
             file=v.file,
             line=v.line,
             description=(f"[{_DASP}] {v.contract}.{v.function}: `{v.expr}` wraps "
-                         f"silently (unchecked / pre-0.8) — {v.detail}"),
+                         f"silently (unchecked / pre-0.8) and {v.detail}"),
             confidence="medium",
         ))
     return out

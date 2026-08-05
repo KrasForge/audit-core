@@ -2862,3 +2862,63 @@ class TestFileScanMutableBuilderMarker3240:
         assert "# mutable builder:" in decl.rsplit("\n\n", 1)[-1]
         # It must stay mutable — freezing it would break the accumulator.
         assert not fq._FileScan.__dataclass_params__.frozen
+
+
+# ── the attack surface must count the calls a contract actually makes (#3311)
+
+_SAFE_ERC20_BRIDGE = """
+pragma solidity ^0.6.6;
+contract Gravity {
+    function submitBatch(address t, address to, uint256 a) public {
+        IERC20(t).safeTransfer(to, a);
+        IERC20(t).safeTransfer(msg.sender, a);
+    }
+    function submitLogicCall(address logic, bytes memory payload) public {
+        Address.functionCall(logic, payload);
+    }
+    function sendToCosmos(address t, uint256 a) public {
+        IERC20(t).safeTransferFrom(msg.sender, address(this), a);
+    }
+    function _internal(uint256 a) private returns (uint256) { return a; }
+}
+"""
+
+
+class TestExternalCallCounting:
+    def test_safe_erc20_and_address_helpers_are_external_calls(self):
+        """Counting only `.call(`/`.transfer(` missed the whole modern idiom, so
+        a bridge whose six SafeERC20 payouts and one Address.functionCall ARE the
+        attack surface was ranked "0 external calls" and dropped to medium."""
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            count_external_calls,
+        )
+        assert count_external_calls(_SAFE_ERC20_BRIDGE) == 4
+
+    def test_a_call_through_a_cast_is_counted_once(self):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            count_external_calls,
+        )
+        # Both patterns match this one expression; it is one call site.
+        assert count_external_calls("IERC20(t).safeTransfer(to, a);") == 1
+
+    def test_control_flow_keywords_are_not_read_as_casts(self):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            count_external_calls,
+        )
+        assert count_external_calls("if (a > b) { x = 1; }") == 0
+        assert count_external_calls("require(ok, 'no');") == 0
+
+
+class TestAttackSurfaceEntryFunctions:
+    def test_entry_points_are_function_names_not_paths(self):
+        """A file-level ranking still has to name its entry points: with only a
+        path the Phase-2 flow-spec matcher had nothing to bind to."""
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            entry_functions,
+        )
+        fns = entry_functions(_SAFE_ERC20_BRIDGE)
+        assert fns == ["submitBatch()", "submitLogicCall()", "sendToCosmos()"]
+        # private/internal helpers are not attacker-reachable
+        assert "_internal()" not in fns
+        # names, never paths (#1766)
+        assert not any("/" in f or f.endswith(".sol") for f in fns)

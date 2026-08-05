@@ -1,0 +1,22 @@
+{
+  "status": "",
+  "consolidatedTotal": 0,
+  "encoded": 0,
+  "skipped": [],
+  "files": [
+    {
+      "path": "",
+      "engine": "",
+      "properties": 0
+    }
+  ],
+  "properties": [],
+  "regressionProperties": 0,
+  "verifiedProperties": 0,
+  "targetType": "",
+  "testDir": "",
+  "buildVerified": false,
+  "buildError": "",
+  "lostProperties": 0,
+  "notes": ""
+}

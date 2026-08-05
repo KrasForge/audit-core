@@ -553,7 +553,7 @@ def run_gambit(
     all_mutants: list[dict] = []
     targets = sol_files[:max_targets]
     if len(sol_files) > max_targets:
-        _log(f"WARNING: gambit capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be mutation-tested")
+        _log(f"WARNING: gambit capped at {max_targets}/{len(sol_files)} files, {len(sol_files) - max_targets} files will NOT be mutation-tested")
 
     results_file = repo / "gambit_out" / "gambit_results.json"
     for sol in targets:
@@ -585,7 +585,7 @@ def run_gambit(
 
     _log(
         f"gambit: generated {len(all_mutants)} mutants across {len(targets)} "
-        "files (not executed — kill-rate unmeasured)"
+        "files (not executed, kill-rate unmeasured)"
     )
 
     return compute_mutation_score(all_mutants)
@@ -1042,7 +1042,7 @@ def run_coverage_analysis(
                 if records:
                     tool_used = "cargo-tarpaulin"
             else:
-                _log("cargo not found — skipping tarpaulin")
+                _log("cargo not found, skipping tarpaulin")
 
             if not records:
                 _log("no coverage data obtained from Rust tools")
@@ -1051,10 +1051,10 @@ def run_coverage_analysis(
             # When framework is explicitly hardhat, try hardhat first
             if is_hardhat:
                 if which("npx"):
-                    _log("framework=hardhat — trying hardhat coverage first")
+                    _log("framework=hardhat, trying hardhat coverage first")
                     records, tool_used = _try_hardhat_coverage(repo, output_dir)
                 if not records and which("forge"):
-                    _log("hardhat coverage failed — falling back to forge")
+                    _log("hardhat coverage failed, falling back to forge")
                     records, tool_used = _try_forge_coverage(repo, output_dir)
             else:
                 # Try forge first, then hardhat
@@ -1103,7 +1103,7 @@ def run_coverage_analysis(
         if not skip_tools and which("cargo"):
             mutation_score = run_cargo_mutants(repo, output_dir=output_dir)
         elif not skip_tools:
-            _log("cargo not found — skipping mutation testing")
+            _log("cargo not found, skipping mutation testing")
     else:
         if not skip_tools and which("gambit"):
             # Collect sol files for gambit (segment-anchored, see #2773)

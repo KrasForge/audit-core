@@ -208,8 +208,8 @@ class TestRunVizArchExtraction:
                  "path": "storage.txt", "upgradeBaseline": False},
             ],
             "decompilations": [
-                {"tool": "panoramix", "address": "0xabc", "format": "sol",
-                 "path": "panoramix.sol"},
+                {"tool": "heimdall", "address": "0xabc", "format": "sol",
+                 "path": "heimdall.sol"},
             ],
         }
         result = run_viz_arch_extraction(
@@ -219,7 +219,7 @@ class TestRunVizArchExtraction:
         assert len(result.storageMaps) == 1
         assert result.storageMaps[0].tool == "forge"
         assert len(result.decompilations) == 1
-        assert result.decompilations[0].tool == "panoramix"
+        assert result.decompilations[0].tool == "heimdall"
 
     def test_raw_summary_saved(self, tmp_path):
         _make_sol(tmp_path)

@@ -1271,7 +1271,7 @@ class TestBlanketRuleSeverityGate:
         # marker must still be recognised after enrichment. (#2594)
         triage = _triage_dict(suspicious=[_suspicious(
             detector="dead-code",
-            reason="high/medium finding in zero-coverage area — can't dismiss",
+            reason="high/medium finding in zero-coverage area, can't dismiss",
         )])
         result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
         assert len(result.suspicious) == 1
@@ -1397,7 +1397,7 @@ class TestInitializerBranchReachable:
             "initializer-not-disabled", "src/V.sol", "initializer left open", ctx,
         )
         assert r == (
-            "Initializer finding in non-upgradeable contract — constructor suffices"
+            "Initializer finding in non-upgradeable contract: constructor suffices"
         )
 
     def test_non_initializer_upgrade_detector_keeps_generic_reason(self):

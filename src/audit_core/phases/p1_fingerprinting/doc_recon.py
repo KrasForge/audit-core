@@ -151,7 +151,7 @@ def _scan_todo_fixme_hack(repo: Path) -> list[str]:
 def _run_git_cliff(repo: Path, output_dir: Path | None) -> str:
     """Run ``git-cliff`` to generate a structured changelog."""
     if not which("git-cliff"):
-        _log("git-cliff not found — skipping")
+        _log("git-cliff not found, skipping")
         return ""
     _log("git-cliff --latest")
     result = run(["git-cliff", "--latest"], cwd=repo, timeout=60)
@@ -239,22 +239,92 @@ def _clip(text: str, budget: int) -> str:
     return text[: max(budget - len(_TRUNCATION_MARKER), 0)] + _TRUNCATION_MARKER
 
 
+#: Directories that hold a protocol's written specification.
+_DOC_DIRS = ("docs", "doc", "spec", "specs", "specification")
+#: How far above *repo* to look for them. A Solidity tree is routinely a
+#: sub-project (``<repo>/solidity``) with the design docs at the parent level.
+_DOC_ANCESTRY = 2
+
+
+def doc_roots(repo: Path) -> list[Path]:
+    """Directories to search for protocol documentation, nearest first.
+
+    ``repo`` alone is not enough. The audited tree is often a sub-project — the
+    Solidity half of a multi-language monorepo — and the design documents sit at
+    the parent level. Rooted only at ``repo``, the policy reconstruction read no
+    documents at all and reported "no policy-bearing NatSpec, docs, or
+    requirement comments found" for a target carrying `spec/`, `docs/design/`
+    and a contract-explanation write-up one directory up. Phase 4's
+    spec-conformance lane then had nothing to diff the implementation against,
+    which is the lane that catches wrong-policy bugs. (#3313)
+
+    Ancestors are included only when they look like a project root (they carry a
+    doc directory or a README), so this never wanders into an unrelated parent.
+    """
+    roots = [repo]
+    current = repo
+    for _ in range(_DOC_ANCESTRY):
+        parent = current.parent
+        if parent == current:
+            break
+        looks_like_root = (
+            any((parent / d).is_dir() for d in _DOC_DIRS)
+            or any((parent / r).is_file()
+                   for r in ("README.md", "readme.md", "README"))
+        )
+        if looks_like_root:
+            roots.append(parent)
+        current = parent
+        # A git worktree boundary is the outermost project root.
+        if (parent / ".git").exists():
+            break
+    return roots
+
+
+def _doc_files(repo: Path) -> list[Path]:
+    """Every markdown document under a doc directory of *repo* or its roots."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root in doc_roots(repo):
+        for d in _DOC_DIRS:
+            base = root / d
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.md")):
+                resolved = path.resolve()
+                if resolved in seen or not path.is_file():
+                    continue
+                seen.add(resolved)
+                out.append(path)
+    return out
+
+
 def _collect_docs(repo: Path, sds: SpecDriftSources, *, max_chars: int = 60_000) -> str:
-    """Concatenate documentation content for the LLM prompt."""
+    """Concatenate documentation content for the LLM prompt.
+
+    README and whitepaper first, then every markdown file under a documentation
+    directory of *repo* or its project root, so a spec that lives one level up
+    from the audited sub-project is still read. (#3313)
+    """
     # README first, then the whitepaper — and only a text-based one, a .pdf has
     # no readable text here.
-    candidates = [sds.readme]
+    candidates: list[Path] = []
+    if sds.readme:
+        candidates.append(repo / sds.readme)
     if sds.whitepaper and sds.whitepaper.endswith(".md"):
-        candidates.append(sds.whitepaper)
+        candidates.append(repo / sds.whitepaper)
+    already = {p.resolve() for p in candidates if p.exists()}
+    candidates += [p for p in _doc_files(repo) if p.resolve() not in already]
 
     parts: list[str] = []
     total = 0
-    for rel in candidates:
-        if not rel:
-            continue
-        path = repo / rel
+    for path in candidates:
         if not path.exists():
             continue
+        try:
+            rel: str = str(path.relative_to(repo))
+        except ValueError:
+            rel = str(path)
         try:
             text = path.read_text(errors="replace")
         except OSError:
@@ -323,7 +393,7 @@ def run_doc_recon(
             changelog = _run_git_cliff(repo, output_dir)
     else:
         _log(
-            f"not a git work tree — skipping git history "
+            f"not a git work tree, skipping git history "
             f"({len(todos)} TODO/FIXME/HACK markers still scanned)"
         )
 

@@ -263,7 +263,7 @@ def _sybil_hypotheses(
                 "allocation, first-come limits) that assumes one-person-one-share"
             ),
             preconditions=[
-                f"'{who}' is permissionless — creating another identity is near-free",
+                f"'{who}' is permissionless, so creating another identity is near-free",
                 "a per-identity benefit exists (reward share, vote weight, allocation cap, whitelist slot)",
                 "no sybil resistance (proof-of-personhood, stake-weighting, quadratic cost) gates the benefit",
             ],
@@ -307,9 +307,9 @@ def _principal_agent_hypotheses(
             actors=[who, principal_label],
             strategy=(
                 f"{who} uses its delegated authority{power_note} to extract value "
-                f"from {principal_label} — self-dealing fee/parameter changes, "
+                f"from {principal_label}, by self-dealing fee/parameter changes, "
                 "front-running its own privileged actions, or steering flow to a "
-                "related party — while staying within the letter of its role"
+                "related party, while staying within the letter of its role"
             ),
             preconditions=[
                 f"{who} holds discretionary power over principals' funds or terms",
@@ -416,7 +416,7 @@ def run_adversary_hypotheses(
     notes = (
         "Candidate adversary hypotheses for the 4.5 economic / game-theoretic "
         "review lane (collusion 22.3, sybil 22.6, principal-agent 22.8). "
-        "Decision-support / hypothesis-generation, not a verdict — each entry is "
+        "Decision-support / hypothesis-generation, not a verdict. Each entry is "
         "a 'check this', ranked by plausibility x estProfit, with a reviewRef "
         "into manual review. Quantifiable entries (estProfit high) additionally "
         "hand off to the profitability ledger / incentive-simulation harness. "
@@ -432,7 +432,7 @@ def run_adversary_hypotheses(
     ).to_dict()
 
     lines = [
-        "=== Phase 2.1.7 — Adversary-Hypothesis Elicitation ===",
+        "=== Phase 2.1.7: Adversary-Hypothesis Elicitation ===",
         "",
         f"Status: {status}",
         f"Lenses evaluated: {len(applicable)} ({', '.join(sorted(applicable)) or 'none'})",
@@ -441,8 +441,8 @@ def run_adversary_hypotheses(
     ]
     for h in hypotheses:
         lines.append(
-            f"  [{h.bugClass}] {h.lens}: {', '.join(h.actors)} — "
-            f"score={h.score} (plaus={h.plausibility} x est={h.estProfit})"
+            f"  [{h.bugClass}] {h.lens}: {', '.join(h.actors)} "
+            f"(score={h.score}, plaus={h.plausibility} x est={h.estProfit})"
         )
     save_raw(output_dir, "adversary-hypotheses", "\n".join(lines))
 

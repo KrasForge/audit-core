@@ -693,9 +693,9 @@ class TestSorobanP1ToP2Integration:
 
         tm = run_trust_boundaries(tmp_path, actors, fp, attack, {}, environment=env)
         names = {b.name for b in tm.trustBoundaries}
-        assert "Ledger storage ↔ TTL expiry" in names
-        assert "User input ↔ panic/unwrap DoS" in names
-        assert "Public function ↔ missing require_auth" in names
+        assert "Ledger storage to TTL expiry" in names
+        assert "User input to panic/unwrap DoS" in names
+        assert "Public function without require_auth" in names
         assert "Cross-contract invoke boundary" in names
 
     def test_evm_target_stays_quiet(self, tmp_path):
@@ -715,9 +715,9 @@ class TestSorobanP1ToP2Integration:
         names = {b.name for b in tm.trustBoundaries}
         assert not any(
             n in names for n in (
-                "Ledger storage ↔ TTL expiry",
-                "User input ↔ panic/unwrap DoS",
-                "Public function ↔ missing require_auth",
+                "Ledger storage to TTL expiry",
+                "User input to panic/unwrap DoS",
+                "Public function without require_auth",
                 "Cross-contract invoke boundary",
             )
         )
@@ -780,7 +780,7 @@ class TestBoundaryNameCollisionMerge:
         ])
         result = run_trust_boundaries(tmp_path, actors, {}, {}, {}, output_dir=tmp_path)
         priv = [b for b in result.trustBoundaries
-                if b.name == "Privileged role ↔ configuration"]
+                if b.name == "Privileged role to configuration"]
         assert len(priv) == 1
         assert priv[0].riskLevel == "high"
         assert "admin" in priv[0].validation
@@ -828,3 +828,45 @@ def test_explicit_null_list_fields_do_not_crash() -> None:
          "structuralFingerprints": None})
     _boundaries_from_attack_surface(
         {"dependencies": None, "asyncBoundaries": None, "valueFlows": None})
+
+
+# ── a devDependency is not a runtime trust boundary (#3313) ────────────────
+
+class TestDependencyBoundariesNeedEvidence:
+    def test_bare_npm_devdependencies_are_not_boundaries(self):
+        """One boundary per package.json entry turned 8 real boundaries into 53,
+        and every consumer inherited the noise: the attack-tree enumeration
+        produced 45 scenarios named "Exploit boundary: Protocol to eslint"."""
+        from audit_core.phases.p2_threat_modeling.trust_boundaries import (
+            _boundaries_from_attack_surface,
+        )
+        asf = {"dependencies": [
+            {"name": "eslint", "type": "npm", "files": [], "bugFamilies": []},
+            {"name": "prettier", "type": "npm", "files": [], "bugFamilies": []},
+        ]}
+        assert _boundaries_from_attack_surface(asf) == []
+
+    def test_a_dependency_with_evidence_of_use_is_kept(self):
+        from audit_core.phases.p2_threat_modeling.trust_boundaries import (
+            _boundaries_from_attack_surface,
+        )
+        asf = {"dependencies": [
+            {"name": "OpenZeppelin ReentrancyGuard", "type": "security",
+             "files": ["contracts/Gravity.sol"], "bugFamilies": ["reentrancy"]},
+            {"name": "@openzeppelin/contracts", "type": "npm",
+             "files": ["contracts/Gravity.sol"], "bugFamilies": []},
+            {"name": "husky", "type": "npm", "files": [], "bugFamilies": []},
+        ]}
+        names = [b.name for b in _boundaries_from_attack_surface(asf)]
+        assert "Protocol to OpenZeppelin ReentrancyGuard" in names
+        assert "Protocol to @openzeppelin/contracts" in names
+        assert "Protocol to husky" not in names
+
+    def test_non_npm_dependencies_are_never_filtered(self):
+        """A dependency discovered from the source itself already carries its
+        evidence; only package.json rows are unevidenced."""
+        from audit_core.phases.p2_threat_modeling.trust_boundaries import (
+            _is_runtime_dependency,
+        )
+        assert _is_runtime_dependency({"name": "EIP-712", "type": "signature"})
+        assert not _is_runtime_dependency({"name": "mocha", "type": "npm"})

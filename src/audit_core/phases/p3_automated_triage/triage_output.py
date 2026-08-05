@@ -234,7 +234,7 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
             cat = f" [{c.category}]" if c.category else ""
             conf = f" (confidence: {c.confidence})" if c.confidence else ""
             lines.append(
-                f"{i}. [Detector: {c.detector}] [{c.file}:{c.line}] — "
+                f"{i}. [Detector: {c.detector}] [{c.file}:{c.line}]: "
                 f"{c.reason}{cluster}{cat}{conf}"
             )
     else:
@@ -249,7 +249,7 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
             cat = f" [{s.category}]" if s.category else ""
             conf = f" (confidence: {s.confidence})" if s.confidence else ""
             lines.append(
-                f"{i}. [Detector: {s.detector}] [{s.file}:{s.line}] — {s.reason}{cat}{conf}"
+                f"{i}. [Detector: {s.detector}] [{s.file}:{s.line}]: {s.reason}{cat}{conf}"
             )
     else:
         lines.append("_No suspicious items._")
@@ -261,7 +261,7 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
     if triage.dismissed:
         for i, d in enumerate(triage.dismissed, 1):
             lines.append(
-                f"{i}. [Detector: {d.detector}] [{d.file}:{d.line}] — "
+                f"{i}. [Detector: {d.detector}] [{d.file}:{d.line}]: "
                 f"{d.dismissalReason}"
             )
     else:
@@ -273,8 +273,8 @@ def generate_summary_report(triage: Triage, stats: dict) -> str:
     lines.append("")
     if triage.extraReviewTargets:
         for i, e in enumerate(triage.extraReviewTargets, 1):
-            fn = f" → {e.function}" if e.function else ""
-            lines.append(f"{i}. [{e.file}{fn}] — {e.reason}")
+            fn = f", {e.function}" if e.function else ""
+            lines.append(f"{i}. [{e.file}{fn}]: {e.reason}")
     else:
         lines.append("_No extra review targets._")
     lines.append("")
@@ -609,7 +609,7 @@ def run_phase3_synthesis(
     }
 
     _log(
-        f"synthesis complete — {triage_stats['confirmedLeads']} confirmed, "
+        f"synthesis complete: {triage_stats['confirmedLeads']} confirmed, "
         f"{len(review_priority_queue)} priority entries, "
         f"{len(uncovered_clusters)} blind-spot clusters"
     )
@@ -667,7 +667,7 @@ def run_phase3_synthesis(
         )
         _log(f"phase3-synthesis.json written to {output_dir}")
     else:
-        _log("no output_dir — phase3-synthesis.json not written")
+        _log("no output_dir, so phase3-synthesis.json was not written")
 
     save_raw(output_dir, "phase3-synthesis-summary", _synthesis_digest(result))
 
@@ -799,7 +799,7 @@ def apply_correlation(triage: dict, correlation: dict | None) -> dict:
             f"{len(index)} correlation verdict(s) applied; "
             f"{len(blocked_rows)} finding(s) suppressed by a `blocked` verdict; "
             + (f"{len(disagreements)} disagreement(s) between the imperative "
-               f"triage path and the ruleset — recorded, not silently resolved"
+               f"triage path and the ruleset. Recorded, not silently resolved"
                if disagreements else
                "the imperative path and the ruleset agree on every matched "
                "finding")

@@ -251,7 +251,7 @@ def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                     "pull-oracle-unsafe-read", path, line, f"function {name}",
                     "Pyth price read via getPriceUnsafe (or getEmaPriceUnsafe); it "
                     "skips the publish-time staleness check, so an arbitrarily old "
-                    "price is accepted — use getPriceNoOlderThan with a bounded age",
+                    "price is accepted. Use getPriceNoOlderThan with a bounded age",
                 ))
             # 4.11 — a plain read whose confidence band is ignored.
             elif _PYTH_READ_RE.search(body) and not _PYTH_CONF_RE.search(body):
@@ -259,7 +259,7 @@ def find_pull_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                     "pull-oracle-confidence-ignored", path, line, f"function {name}",
                     "Pyth price consumed without checking the confidence interval "
                     "(price.conf); a wide / uncertain band is treated as an exact "
-                    "price — reject or scale by conf relative to price",
+                    "price. Reject or scale by conf relative to price",
                 ))
             # 4.12 — a read with no atomic update / age bound anywhere in the file.
             if (_PYTH_UNSAFE_RE.search(body) or _PYTH_READ_RE.search(body)) \
@@ -313,7 +313,7 @@ def find_pull_oracle_fee(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                     f"function {name}",
                     "Pyth updatePriceFeeds is called without quoting the required "
                     "fee via getUpdateFee; a wrong msg.value makes the update revert "
-                    "(forcing a stale read) and any excess is stranded — quote the "
+                    "(forcing a stale read) and any excess is stranded. Quote the "
                     "fee with getUpdateFee and forward exactly that",
                 ))
             # B — the fee is quoted but the full msg.value is forwarded with no
@@ -325,8 +325,8 @@ def find_pull_oracle_fee(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                     f"function {name}",
                     "Pyth updatePriceFeeds forwards the full msg.value and never "
                     "refunds the excess over getUpdateFee; over-payment is stranded "
-                    "and the sponsored update path can revert with no fallback — "
-                    "forward exactly the quoted fee and refund msg.value - fee",
+                    "and the sponsored update path can revert with no fallback. "
+                    "Forward exactly the quoted fee and refund msg.value - fee",
                 ))
     return issues
 
@@ -362,7 +362,7 @@ def find_pull_oracle_expo(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                 "Pyth price.expo (a signed int32, normally negative) is cast to an "
                 "unsigned type and applied in a 10** scaling with no sign-correct "
                 "branch (expo < 0); the exponent sign is dropped, so the price is "
-                "mis-scaled by orders of magnitude — branch on expo's sign and "
+                "mis-scaled by orders of magnitude. Branch on expo's sign and "
                 "multiply or divide by 10 ** abs(expo) accordingly",
             ))
     return issues
@@ -425,7 +425,7 @@ def find_pull_oracle_publisher_trust(
                 "the pull-oracle publisher trust set (RedStone authorised signers / "
                 "unique-signer threshold, or the API3 dAPI-name / proxy mapping) is "
                 "assigned with no access-control or bound check; anyone can point "
-                "the feed at an attacker-controlled signer set or dAPI — restrict "
+                "the feed at an attacker-controlled signer set or dAPI. Restrict "
                 "the setter and require a minimum verified publisher threshold",
             ))
     return issues
@@ -463,7 +463,7 @@ def find_optimistic_oracle(sources: list[tuple[str, str]]) -> list[OracleIssue]:
                     f"function {name}",
                     "UMA optimistic-oracle assertion result read (getAssertionResult) "
                     "with no settlement or liveness check anywhere; an unsettled or "
-                    "disputed assertion is treated as resolved — only trust it after "
+                    "disputed assertion is treated as resolved. Only trust it after "
                     "the liveness window closes undisputed (settleAndGetAssertionResult)",
                 ))
     return issues

@@ -662,3 +662,46 @@ def test_run_doc_recon_reads_history_from_a_worktree(tmp_path: Path) -> None:
     assert result.gitHistory.recentChanges == ["abc1234 feat: add vault"]
     assert result.gitHistory.contributorCount == 1
 
+
+
+# ── docs above a sub-project are still found (#3313) ───────────────────────
+
+class TestDocRoots:
+    def _tree(self, tmp_path):
+        # The audited tree is the Solidity half of a monorepo; the spec is at
+        # the parent level, which is where it lives in practice.
+        root = tmp_path / "project"
+        (root / "docs" / "design").mkdir(parents=True)
+        (root / "spec").mkdir()
+        (root / "README.md").write_text("# Project\n")
+        (root / "docs" / "design" / "mint-lock.md").write_text("reward policy\n")
+        (root / "spec" / "batch.md").write_text("batch spec\n")
+        sub = root / "solidity"
+        (sub / "contracts").mkdir(parents=True)
+        return root, sub
+
+    def test_parent_project_root_is_searched(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.doc_recon import doc_roots
+        root, sub = self._tree(tmp_path)
+        assert root in doc_roots(sub)
+
+    def test_docs_one_level_up_are_collected(self, tmp_path):
+        """Rooted only at the audited sub-project, policy reconstruction read no
+        documents at all and reported "no policy-bearing docs found"."""
+        from audit_core.phases.p1_fingerprinting.doc_recon import (
+            _collect_docs,
+            _detect_spec_drift_sources,
+            _doc_files,
+        )
+        _root, sub = self._tree(tmp_path)
+        names = {p.name for p in _doc_files(sub)}
+        assert {"mint-lock.md", "batch.md"} <= names
+        text = _collect_docs(sub, _detect_spec_drift_sources(sub))
+        assert "reward policy" in text and "batch spec" in text
+
+    def test_an_unrelated_parent_is_not_walked_into(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.doc_recon import doc_roots
+        lone = tmp_path / "scratch" / "repo"
+        (lone / "contracts").mkdir(parents=True)
+        # The parent carries no docs and no README, so it is not a project root.
+        assert doc_roots(lone) == [lone]

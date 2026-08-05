@@ -6,67 +6,69 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (53)
+## MCP tools (55)
 
-- [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
-- [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate").
-- [ ] `arithmetic_scan` — Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation).
-- [ ] `array_length_scan` — Phase 3.1.55 — Parallel-array length mismatch.
-- [ ] `balance_scan` — Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality).
-- [ ] `bridge_scan` — Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive).
-- [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) folded into static-analysis.json.
-- [ ] `callback_auth_scan` — Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication.
-- [ ] `codeless_call_scan` — Phase 3.1.57 — Call to a codeless address ("phantom function").
-- [ ] `conservation_scan` — Phase 3.1.61 — Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e.
-- [ ] `context_hazard_scan` — Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
+- [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
+- [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
+- [ ] `arithmetic_scan` — Phase 3.1.8: Arithmetic safety (unsafe downcast / truncation).
+- [ ] `array_length_scan` — Phase 3.1.55: Parallel-array length mismatch.
+- [ ] `balance_scan` — Phase 3.1.28: Balance assumption / forced ether (self-balance accounting, strict balance equality).
+- [ ] `bridge_scan` — Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).
+- [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode) folded into static-analysis.json.
+- [ ] `callback_auth_scan` — Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication.
+- [ ] `codeless_call_scan` — Phase 3.1.57: Call to a codeless address ("phantom function").
+- [ ] `conservation_scan` — Phase 3.1.61.
+- [ ] `context_hazard_scan` — Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
 - [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
 - [ ] `cross_referencing` — Phase 3.2.2 — Cross-reference triaged findings against the threat model → enriched triage.json.
 - [ ] `custom_pattern_matching` — Phase 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither detectors) folded into static-analysis.json.
 - [ ] `detector_benchmark` — Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus.
-- [ ] `dos_scan` — Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).
-- [ ] `effect_scan` — Phase 3.1.62 — Effect ordering (CEI): state written after an external call.
-- [ ] `emergency_scan` — Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).
-- [ ] `encoding_scan` — Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).
-- [ ] `ethvalue_scan` — Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).
+- [ ] `dos_scan` — Phase 3.1.11: Denial of service (unbounded state-array loops, calls in loops).
+- [ ] `effect_scan` — Phase 3.1.62.
+- [ ] `emergency_scan` — Phase 3.1.21: Emergency stop / pausability (pause without unpause, unprotected pause).
+- [ ] `encoding_scan` — Phase 3.1.25: Encoding / assembly safety (encodePacked collision, code-size EOA gate).
+- [ ] `ethvalue_scan` — Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether).
 - [ ] `fp_classification` — Phase 3.2.3 — False-positive classification → enriched triage.json.
-- [ ] `gas_scan` — Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).
-- [ ] `gasparam_scan` — Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
-- [ ] `governance_scan` — Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).
-- [ ] `identifier_scan` — Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).
-- [ ] `interval_scan` — Phase 3.1.60 — interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
+- [ ] `gas_scan` — Phase 3.1.18: Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).
+- [ ] `gasparam_scan` — Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
+- [ ] `governance_scan` — Phase 3.1.16: Governance / flash-loan (live-balance voting, double execution).
+- [ ] `identifier_scan` — Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).
+- [ ] `interval_scan` — Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
 - [ ] `known_exploit_matching` — Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
-- [ ] `l2_scan` — Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss.
-- [ ] `lowlevel_scan` — Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).
-- [ ] `mev_scan` — Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).
-- [ ] `oracle_guard_scan` — Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
-- [ ] `oracle_scan` — Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation).
-- [ ] `pause_coverage_scan` — Phase 3.1.56 — Pause coverage.
-- [ ] `pragma_scan` — Phase 3.1.22 — Compiler / pragma safety (floating pragma, pre-0.8 pragma).
-- [ ] `proxy_scan` — Phase 3.1.10 — Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).
-- [ ] `randomness_scan` — Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock).
+- [ ] `l2_scan` — Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss.
+- [ ] `lowlevel_scan` — Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).
+- [ ] `mev_scan` — Phase 3.1.12: MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).
+- [ ] `mythril_analysis` — Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
+- [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
+- [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
+- [ ] `pause_coverage_scan` — Phase 3.1.56: Pause coverage.
+- [ ] `pragma_scan` — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
+- [ ] `proxy_scan` — Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).
+- [ ] `randomness_scan` — Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).
 - [ ] `reentrancy` — Phase 3.1.4 — Read-only and cross-function reentrancy.
-- [ ] `rounding_scan` — Phase 3.1.3 — Rounding / precision-direction findings.
-- [ ] `scan_all` — Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json.
-- [ ] `selfdestruct_scan` — Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics.
-- [ ] `slippage_scan` — Phase 3.1.12a — spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read — getAmountsOut / slot0 / previewRedeem / convertToAssets — instead of a caller parameter or oracle/TWAP).
-- [ ] `spec_conformance_scan` — Phase 3.1.59 — Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role — the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement.
+- [ ] `rounding_scan` — Phase 3.1.3: Rounding / precision-direction findings.
+- [ ] `scan_all` — Phase 3.1.26: Run every source-level detector pass and merge into static-analysis.json.
+- [ ] `selfdestruct_scan` — Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics.
+- [ ] `slippage_scan` — Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read such as getAmountsOut / slot0 / previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).
+- [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+- [ ] `spec_conformance_scan` — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
-- [ ] `storage_scan` — Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).
-- [ ] `stuck_value_scan` — Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked.
+- [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
+- [ ] `stuck_value_scan` — Phase 3.1.58.
 - [ ] `taint_scan` — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
 - [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
-- [ ] `unicode_scan` — Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).
-- [ ] `validation_scan` — Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).
+- [ ] `unicode_scan` — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).
+- [ ] `validation_scan` — Phase 3.1.19: Input validation (missing zero-address checks, unbounded approvals).
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
-- [ ] `vrf_scan` — Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
+- [ ] `vrf_scan` — Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
-## External binaries this phase invokes (26)
+## External binaries this phase invokes (25)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
-- [ ] `4naly3er` (4naly3er) — install: `git clone https://github.com/Picodes/4naly3er && yarn`
+- [ ] `4naly3er` (4naly3er) — install: `bash scripts/install-audit-toolchains.sh   (clone + npm install + a launcher script)`
 - [ ] `aderyn` (Aderyn) — install: `cargo install aderyn   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `c4udit` (c4udit) — install: `go install github.com/byterocket/c4udit@latest`
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
@@ -75,20 +77,19 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
 - [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `evmole` (EVMole) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
 - [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `myth` (Mythril) — install: `pipx install mythril   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `npm` (npm) — install: `install Node.js 18+ — npm ships with Node.js`
-- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
+- [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
+- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `olympix` (Olympix)
-- [ ] `panoramix` (Panoramix) — install: `pipx install panoramix-decompiler   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `semgrep` (Semgrep) — install: `pipx install semgrep   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
+- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
 - [ ] `solhint` (Solhint) — install: `npm install -g solhint   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`

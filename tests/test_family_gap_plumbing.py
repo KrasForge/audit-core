@@ -111,7 +111,7 @@ def test_planned_mutation_run_says_it_never_executed():
     """`status: planned` beside `totalMutants: 472` reads as a campaign that ran
     and killed nothing."""
     folded = fold_into_test_results({}, {
-        "engine": "vertigo", "status": "planned",
+        "engine": "vertigo-rs", "status": "planned",
         "totalMutants": 472, "killed": 0, "survived": 0, "mutationScore": None,
     })
     summary = folded["mutationSummary"]
@@ -121,7 +121,7 @@ def test_planned_mutation_run_says_it_never_executed():
 
 def test_a_real_campaign_is_not_flagged():
     folded = fold_into_test_results({}, {
-        "engine": "vertigo", "status": "run",
+        "engine": "vertigo-rs", "status": "run",
         "totalMutants": 10, "killed": 8, "survived": 2, "mutationScore": 0.8,
     })
     summary = folded["mutationSummary"]

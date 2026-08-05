@@ -582,3 +582,71 @@ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
     tr = asyncio.run(halmos_check(str(repo), str(out)))
     assert any(p["property"] == "check_solvency" for p in tr["provenProperties"])
     assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
+
+
+class TestTheHarnessNeverBreaksTheBuild:
+    """`_halmos_cheatcodes_available` is a proxy; the compiler is the authority.
+
+    It greps remappings.txt / foundry.toml for the name, so it says "resolvable"
+    for a repo where the import still does not compile. When it is wrong the
+    harness lands as a live `.t.sol` and breaks `forge build` for the WHOLE
+    repository — taking out the Foundry invariant campaign in the same phase and
+    the target's own suite. That happened on sushi-trident: a previously parked
+    harness was un-parked and the build went red. (#3312)
+    """
+
+    def _repo(self, tmp_path: Path) -> Path:
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nremappings = ["halmos-cheatcodes/=lib/x/"]\n')
+        return tmp_path
+
+    def _write(self, repo: Path) -> dict:
+        return hh.write_halmos_harness(
+            repo, contract="Vault", import_path="../../src/Vault.sol",
+            entry_points=[], invariants=[])
+
+    def test_an_uncompilable_harness_is_parked_not_left_live(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        repo = self._repo(tmp_path)
+        monkeypatch.setattr(
+            hh, "verify_build", lambda r: (False, "Error (6275): not found"),
+            raising=False)
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as isuite
+        monkeypatch.setattr(
+            isuite, "verify_build", lambda r: (False, "Error (6275): not found"))
+
+        manifest = self._write(repo)
+        assert manifest["status"] == "parked"
+        live = Path(manifest["scaffoldPath"]).name
+        assert live.endswith(".disabled")
+
+    def test_the_reason_names_the_compiler_error(self, tmp_path, monkeypatch) -> None:
+        repo = self._repo(tmp_path)
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as isuite
+        monkeypatch.setattr(
+            isuite, "verify_build", lambda r: (False, "Error (6275): not found"))
+
+        manifest = self._write(repo)
+        assert "Error (6275)" in manifest["blockedReason"]
+        assert "does not compile" in manifest["blockedReason"]
+
+    def test_no_live_t_sol_is_left_behind(self, tmp_path, monkeypatch) -> None:
+        """The live file must be removed, not merely shadowed by the parked one."""
+        repo = self._repo(tmp_path)
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as isuite
+        monkeypatch.setattr(isuite, "verify_build", lambda r: (False, "boom"))
+
+        self._write(repo)
+        from audit_core.runner import audit_core_test_dir
+        live = audit_core_test_dir(repo) / "HalmosChecks.t.sol"
+        assert not live.exists()
+
+    def test_a_compiling_harness_stays_live(self, tmp_path, monkeypatch) -> None:
+        repo = self._repo(tmp_path)
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as isuite
+        monkeypatch.setattr(isuite, "verify_build", lambda r: (True, ""))
+
+        manifest = self._write(repo)
+        assert manifest["status"] == "generated"
+        assert not manifest["scaffoldPath"].endswith(".disabled")

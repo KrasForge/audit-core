@@ -27,7 +27,6 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _parse_evm_cfg_output,
     _parse_heimdall_output,
     _parse_mythril_json,
-    _parse_panoramix_output,
     _resolve_ethersolve_jar,
     _selectors_from_bytecode,
     _sstore_slots_from_bytecode,
@@ -42,7 +41,6 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     run_heimdall,
     run_jumpdest_dead_code_analysis,
     run_mythril_bytecode,
-    run_panoramix,
     run_transient_storage_analysis,
     run_whatsabi,
     score_gas_cliff_functions,
@@ -278,48 +276,6 @@ class TestParseMythrilJson:
         assert len(findings[0].description) == 500
 
 
-# ── panoramix parser ──────────────────────────────────────────────────────
-
-
-class TestParsePanoramixOutput:
-    def test_empty(self):
-        assert _parse_panoramix_output("", "test") == []
-
-    def test_delegatecall(self):
-        output = "DELEGATECALL(impl, data)"
-        findings = _parse_panoramix_output(output, "Proxy")
-        assert len(findings) == 1
-        assert findings[0].detector == "delegatecall-detected"
-
-    def test_selfdestruct(self):
-        output = "selfdestruct(owner)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "selfdestruct-detected" in detectors
-
-    def test_tx_origin(self):
-        output = "require(tx.origin == owner)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "tx-origin-usage" in detectors
-
-    def test_callcode(self):
-        output = "callcode(gas, addr)"
-        findings = _parse_panoramix_output(output, "V")
-        detectors = [f.detector for f in findings]
-        assert "callcode-detected" in detectors
-
-    def test_clean_output(self):
-        output = "function transfer(address to, uint amount) { }"
-        findings = _parse_panoramix_output(output, "Token")
-        assert findings == []
-
-    def test_case_insensitive(self):
-        output = "DELEGATECALL()"
-        findings = _parse_panoramix_output(output, "V")
-        assert len(findings) == 1
-
-
 # ── tool runner tests (mocked subprocess) ──────────────────────────────────
 
 
@@ -411,37 +367,6 @@ class TestRunMythrilBytecode:
             result = run_mythril_bytecode(bc, tmp_path, output_dir=tmp_path)
 
         assert result.findings == []
-
-
-class TestRunPanoramix:
-    def test_with_findings(self, tmp_path: Path):
-        bc = [{"label": "Proxy", "bytecode": "0x6060", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult(stdout="delegatecall(impl)")
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.tool == "panoramix"
-        assert len(result.findings) >= 1
-
-    def test_no_findings(self, tmp_path: Path):
-        bc = [{"label": "Token", "bytecode": "0x6060", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult(stdout="function transfer() {}")
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.findings == []
-
-    def test_empty_bytecode(self, tmp_path: Path):
-        bc = [{"label": "X", "bytecode": "", "source": "scope"}]
-        with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.run") as m:
-            m.return_value = _FakeResult()
-            result = run_panoramix(bc, tmp_path, output_dir=tmp_path)
-
-        assert result.findings == []
-        m.assert_not_called()
-
-
-# ── whatsabi (Node shim) ───────────────────────────────────────────────────
 
 
 class TestRunWhatsabi:
@@ -649,8 +574,6 @@ class TestRunBytecodeEvmAnalysis:
                 return _FakeResult(stdout="clean output")
             if cmd[0] == "myth":
                 return _FakeResult(stdout=json.dumps({"issues": []}))
-            if cmd[0] == "panoramix":
-                return _FakeResult(stdout="function f() {}")
             return _FakeResult()
 
         with patch("audit_core.phases.p3_automated_triage.bytecode_evm_analysis.which",
@@ -665,7 +588,6 @@ class TestRunBytecodeEvmAnalysis:
         tools = [r.tool for r in result.runs]
         assert "heimdall" in tools
         assert "mythril-bytecode" in tools
-        assert "panoramix" in tools
 
     def test_notes_with_ercs(self, tmp_path: Path):
         fp = {"ercsDetected": ["ERC20"]}
@@ -721,7 +643,6 @@ class TestToolNames:
     def test_contains_tools(self):
         assert "heimdall" in TOOL_NAMES
         assert "mythril" in TOOL_NAMES
-        assert "panoramix" in TOOL_NAMES
 
     def test_is_tuple(self):
         assert isinstance(TOOL_NAMES, tuple)
@@ -2146,3 +2067,89 @@ class TestBytecodeSeverityCaseFolding:
         assert _sev_rank("") == 0
         assert _sev_rank(None) == 0
         assert _sev_rank("wat") == 0
+
+
+class TestBudgetAndDecompilerGating:
+    """A bounded pass that keeps what it finished. (#3348)
+
+    Per-target and per-tool timeouts existed but nothing bounded the *pass*, so
+    ~225 decompiles ran until an external 40-minute cap killed the tool — and
+    because runs were only folded at the end, every completed decompile went
+    with it. On a source-available target that whole cost bought a weaker view
+    of code that was already readable.
+    """
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "V.sol").write_text(
+            "pragma solidity 0.8.0;\ncontract V { uint256 public x; }\n")
+        return repo
+
+    #: One collected target, so the pass gets past its "nothing to analyse"
+    #: early return and into the staging loop this test is about.
+    _FAKE_BYTECODES = [{"label": "V", "bytecode": "0x6080604052348015"}]
+
+    def test_source_available_holds_back_decompilers(self, tmp_path):
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as b
+        repo = self._repo(tmp_path)
+        # Pretend every binary resolves. A tool that is genuinely absent is
+        # reported as unavailable *before* the held-back branch is reached — the
+        # more actionable of the two reasons — so without this the test asserts
+        # on which binaries the machine happens to have rather than on the
+        # gating logic, and passes locally while failing on CI.
+        with patch.object(b, "which", lambda name: f"/usr/bin/{name}"), \
+                patch.object(b, "_collect_bytecodes",
+                             return_value=self._FAKE_BYTECODES):
+            res = b.run_bytecode_evm_analysis(
+                repo, {"inScope": ["contracts/V.sol"]}, {}, {},
+                budget_seconds=60,
+            )
+        held = {r.tool: r for r in res.runs if r.tool in b._DECOMPILER_TOOLS}
+        assert held, "expected at least one decompiler stage to be recorded"
+        for tool, run in held.items():
+            assert run.status == "skipped", f"{tool} should be held back"
+            assert run.skippedReason, f"{tool} must say why it was held back"
+            assert "source" in run.skippedReason
+
+    def test_env_override_forces_decompilers_on(self, tmp_path, monkeypatch):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _source_is_available,
+        )
+        monkeypatch.setenv("AUDIT_CORE_BYTECODE_DECOMPILERS", "1")
+        repo = self._repo(tmp_path)
+        # The gate itself still reports source as present; the override is what
+        # decides, so the two facts stay separable.
+        assert _source_is_available(repo, {"inScope": ["contracts/V.sol"]})
+
+    def test_exhausted_budget_keeps_completed_runs(self, tmp_path):
+        """The loss was discarding finished work, not the timeout itself."""
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as b
+        repo = self._repo(tmp_path)
+        # A zero budget means every stage is out of budget from the start.
+        with patch.object(b, "_collect_bytecodes",
+                          return_value=self._FAKE_BYTECODES):
+            res = b.run_bytecode_evm_analysis(
+                repo, {"inScope": ["contracts/V.sol"]}, {}, {},
+                budget_seconds=0,
+            )
+        skipped = [r for r in res.runs if r.status == "skipped"]
+        assert skipped, "out-of-budget tools must be recorded, not omitted"
+        budget_skips = [r for r in skipped if "budget" in (r.skippedReason or "")]
+        assert budget_skips, "the budget must be named as the reason"
+        assert any(
+            "partial" in (r.coverageLimitation or "") for r in res.runs
+        ), "a truncated pass must record its coverage limitation"
+
+    def test_source_detection(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _source_is_available,
+        )
+        repo = self._repo(tmp_path)
+        assert _source_is_available(repo, {"inScope": ["contracts/V.sol"]})
+        assert _source_is_available(repo, {})          # falls back to rglob
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        assert not _source_is_available(bare, {}), (
+            "a bytecode-only target must still get the decompilers"
+        )

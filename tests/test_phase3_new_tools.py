@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -19,9 +20,24 @@ def _completed(stdout="", stderr="", rc=0):
 # ============================================================================
 
 SSA = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
+_RUNNER_MOD = "audit_core.runner"
+
+
+def _slither_writing(report: str, *, rc: int = 0):
+    """A ``run`` stand-in writing slither's report to its ``--json`` target.
+
+    The report is no longer read from stdout: ``--json -`` made slither fold its
+    diagnostics into the JSON payload, so a crash before that payload existed
+    left both streams empty and nothing to debug. (#3311)
+    """
+    def _run(cmd, cwd=None, timeout=600, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(report)
+        return _completed(rc=rc)
+    return _run
 
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-    SLITHERIN_DETECTORS,
+    LEGACY_SLITHERIN_DETECTORS,
     TOOL_NAMES,
     _parse_4naly3er_md,
     _parse_c4udit_text,
@@ -35,24 +51,90 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
 # ── 4naly3er parser ───────────────────────────────────────────────────────
 
 
+# Shaped exactly like 4naly3er's `analyze.ts` writes a report: an anchored
+# `###` heading per issue, then one fenced block per file in which `File:` is a
+# header for the `<line>: <source>` rows under it. The previous sample used a
+# `## [L-01]` heading and `- Found in <file>:<line>` bullets, which the tool has
+# never emitted — so these tests passed while every real report parsed to zero.
 ANALYSER_SAMPLE = """\
 # Report
 
-## [L-01] Unsafe ERC20 operation
 
-- Found in `src/Vault.sol`:42
+## Low Issues
+
+
+| |Issue|Instances|
+|-|:-|:-:|
+| [L-1](#L-1) | Unsafe ERC20 operation | 1 |
+### <a name="L-1"></a>[L-1] Unsafe ERC20 operation
+Return value not checked
+
+*Instances (1)*:
+```solidity
+File: src/Vault.sol
+
+42: token.transfer(to, amount);
+
+```
+
+## Medium Issues
+
+### <a name="M-1"></a>[M-1] Centralization risk
+
+*Instances (1)*:
+```solidity
+File: src/Token.sol
+
+10: function mint(address to) external onlyOwner {
+
+```
+
+## Non Critical Issues
+
+### <a name="NC-1"></a>[NC-1] Missing NatSpec
+
+*Instances (1)*:
+```solidity
+File: src/Utils.sol
+
+5: function helper() public {
+
+```
+
+## Gas Optimizations
+
+### <a name="GAS-1"></a>[GAS-1] Use calldata instead of memory
+
+*Instances (1)*:
+```solidity
+File: src/Router.sol
+
+20: function swap(uint[] memory path) external {
+
+```
+"""
+
+# The bullet form the parser also has to keep accepting.
+ANALYSER_LEGACY_SAMPLE = """\
+# Report
 
 ## [M-01] Centralization risk
 
 - Found in `src/Token.sol`:10
+"""
 
-## [NC-01] Missing NatSpec
+# 4naly3er's IssueTypes enum includes H; it must not land in the
+# `Informational` default.
+ANALYSER_HIGH_SAMPLE = """\
+### <a name="H-1"></a>[H-1] Arbitrary external call
 
-- Found in `src/Utils.sol`:5
+*Instances (1)*:
+```solidity
+File: src/Bridge.sol
 
-## [GAS-01] Use calldata instead of memory
+77: target.call(data);
 
-- Found in `src/Router.sol`:20
+```
 """
 
 
@@ -93,6 +175,42 @@ class TestParse4naly3er:
         findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
         vault = [f for f in findings if f.file == "src/Vault.sol"]
         assert vault[0].line == 42
+
+    def test_summary_table_is_not_a_finding(self):
+        """The `| [L-1](#L-1) | … |` index row precedes the issue bodies; it
+        must not be counted a second time."""
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        assert [f.detector for f in findings].count("4naly3er-L-1") == 1
+
+    def test_high_is_not_filed_as_informational(self):
+        findings = _parse_4naly3er_md(ANALYSER_HIGH_SAMPLE)
+        assert len(findings) == 1
+        assert findings[0].severity == "High"
+        assert findings[0].rawSeverity == "H"
+        assert findings[0].file == "src/Bridge.sol"
+        assert findings[0].line == 77
+
+    def test_legacy_bullet_form_still_parses(self):
+        findings = _parse_4naly3er_md(ANALYSER_LEGACY_SAMPLE)
+        assert len(findings) == 1
+        assert findings[0].file == "src/Token.sol"
+        assert findings[0].line == 10
+
+    def test_wrapped_snippet_line_is_not_an_instance(self):
+        """A multi-line snippet indents its continuations; source that starts
+        with `<digits>:` must not register as another instance."""
+        md = (
+            '### <a name="L-1"></a>[L-1] T\n\n'
+            "*Instances (1)*:\n"
+            "```solidity\n"
+            "File: src/A.sol\n"
+            "\n"
+            "10: function f() {\n"
+            "     11: not_a_real_instance();\n"
+            "```\n"
+        )
+        findings = _parse_4naly3er_md(md)
+        assert [f.line for f in findings] == [10]
 
 
 class TestRun4naly3er:
@@ -194,22 +312,80 @@ class TestRunPyrometer:
 
 
 class TestSlitherin:
-    def test_detectors_defined(self):
-        assert len(SLITHERIN_DETECTORS) >= 6
-
     def test_run(self, tmp_path: Path):
         slither_out = json.dumps({
             "results": {"detectors": [
-                {"check": "pess-reentrancy-via-modifier", "impact": "High",
+                {"check": "pess-ecrecover", "impact": "High",
                  "confidence": "Medium", "description": "d", "elements": []}
             ]}
         })
-        with patch(f"{SSA}.run", return_value=_completed(stdout=slither_out)), \
-             patch(f"{SSA}._slitherin_available", return_value=True):
+        with patch(f"{_RUNNER_MOD}.run", _slither_writing(slither_out)), \
+             patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-arbitrary-call")):
             result = run_slitherin(tmp_path, [], output_dir=tmp_path)
         assert result.tool == "slitherin"
         assert len(result.findings) == 1
-        assert result.findings[0].detector == "pess-reentrancy-via-modifier"
+        assert result.findings[0].detector == "pess-ecrecover"
+
+    def test_detect_list_comes_from_the_installed_registry(self, tmp_path: Path):
+        """The --detect list must be what slither actually knows.
+
+        A hardcoded wishlist goes stale: slither validates every --detect name
+        *before* compiling, so one renamed detector aborts the whole run and the
+        empty result reads as a clean codebase. (#3311)"""
+        with patch(f"{_RUNNER_MOD}.run", _slither_writing('{"results":{}}')), \
+             patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-magic-number")):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+        assert "--detect pess-ecrecover,pess-magic-number" in result.command
+        for stale in LEGACY_SLITHERIN_DETECTORS:
+            assert stale not in result.command
+
+    def test_empty_registry_skips_rather_than_guessing(self, tmp_path: Path):
+        """No enumerable detectors means skip, never a guessed list."""
+        with patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors", return_value=()):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert result.findings == []
+        # The skip must not read as a clean result.
+        assert "UNKNOWN, not clean" in (result.error or "")
+
+    def test_one_crashing_detector_does_not_zero_the_run(self, tmp_path: Path):
+        """slither runs all requested detectors in one loop, so an exception in
+        one discards every other detector's results and the run reports nothing.
+        Isolation must keep the survivors and name the casualty. (#3311)"""
+        good = json.dumps({"results": {"detectors": [
+            {"check": "pess-ecrecover", "impact": "High", "confidence": "Medium",
+             "description": "unchecked ecrecover", "elements": []}
+        ]}})
+
+        def fake(cmd, repo, *, output_dir, raw_name, timeout=600):
+            requested = cmd[cmd.index("--detect") + 1].split(",")
+            crashed = SimpleNamespace(returncode=1, stdout="", stderr="TypeError")
+            if "pess-nft-approve-warning" in requested:
+                return crashed, ""
+            if requested == ["pess-ecrecover"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr=""), good
+            return SimpleNamespace(returncode=0, stdout="", stderr=""), \
+                '{"results":{"detectors":[]}}'
+
+        with patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-nft-approve-warning",
+                                 "pess-magic-number")), \
+             patch(f"{SSA}.run_slither_json", side_effect=fake):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+
+        # The survivor's finding is kept rather than discarded with the crash.
+        assert [f.detector for f in result.findings] == ["pess-ecrecover"]
+        assert result.status == "ok"
+        # ...and the partial coverage is stated, not passed off as clean.
+        assert "pess-nft-approve-warning" in result.coverageLimitation
+        assert "UNKNOWN, not clean" in result.coverageLimitation
+        assert "pess-ecrecover" not in result.coverageLimitation
 
 
 class TestToolNames:
@@ -341,6 +517,7 @@ class TestParseSarif:
 
 
 class TestRunCodeql:
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_success(self, tmp_path: Path):
         sarif_path = tmp_path / "codeql-results.sarif"
         sarif_path.write_text(SARIF_SAMPLE)
@@ -359,12 +536,14 @@ class TestRunCodeql:
         assert len(result.findings) == 2
         assert call_count[0] == 2  # create + analyze
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_create_fails(self, tmp_path: Path):
         with patch(f"{CPM}.which", return_value=True), \
              patch(f"{CPM}.run", return_value=_completed(rc=1)):
             result = run_codeql(tmp_path, output_dir=tmp_path)
         assert result.findings == []
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_analyze_fails_not_recorded_clean(self, tmp_path: Path):
         # #1028: a failed analyze (e.g. no queries) must not record a clean run.
         sarif_path = tmp_path / "codeql-results.sarif"
@@ -378,6 +557,7 @@ class TestRunCodeql:
             result = run_codeql(tmp_path, output_dir=tmp_path)
         assert result.findings == []
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_analyze_passes_query_pack(self, tmp_path: Path):
         # #1028: the analyze invocation must pass a query pack, else CodeQL runs
         # no queries and always returns 0 findings.
@@ -630,12 +810,13 @@ class TestRunSlitherPrinters:
 
         call_count = [0]
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, cwd=None, timeout=600, **kwargs):
             nonlocal call_count
             call_count[0] += 1
-            if "vars-and-auth" in cmd:
-                return _completed(stdout=va_output)
-            return _completed(stdout=hs_output)
+            payload = va_output if "vars-and-auth" in cmd else hs_output
+            if "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text(payload)
+            return _completed()
 
         with patch(f"{_RUNNER}.which", return_value=True), \
              patch(f"{_RUNNER}.run", side_effect=fake_run):

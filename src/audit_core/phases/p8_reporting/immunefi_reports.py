@@ -92,13 +92,13 @@ def is_submittable(finding: dict) -> tuple[bool, list[str]]:
     blockers: list[str] = []
     poc = _text(finding.get("poc"))
     if not poc:
-        blockers.append("no proof of concept — Immunefi rejects reports without one")
+        blockers.append("no proof of concept: Immunefi rejects reports without one")
     elif _NOT_RUNNABLE_RE.search(poc):
         blockers.append(
             "the PoC is not runnable exploit code (pseudocode, a step list, a "
-            "scaffold or an N/A note) — Immunefi requires runnable code")
+            "scaffold or an N/A note). Immunefi requires runnable code")
     if not _text(finding.get("impact")):
-        blockers.append("no impact stated — there is nothing to price the bounty against")
+        blockers.append("no impact stated: there is nothing to price the bounty against")
     if not _text(finding.get("attackScenario")):
         blockers.append("no attack scenario / preconditions")
     if not _text(finding.get("recommendation")):
@@ -106,7 +106,7 @@ def is_submittable(finding: dict) -> tuple[bool, list[str]]:
     body = _text(finding.get("description"))
     if body and len(body.splitlines()) < _THIN_LINES and len(body) < 200:
         blockers.append(
-            "the description is under three lines — Immunefi rejects reports "
+            "the description is under three lines. Immunefi rejects reports "
             "that short")
     # Every prose field blank is not four independent omissions, it is the
     # authoring step never having run — and the per-field reasons read as though
@@ -116,7 +116,7 @@ def is_submittable(finding: dict) -> tuple[bool, list[str]]:
     if not any(_text(finding.get(k))
                for k in ("impact", "attackScenario", "recommendation", "description")):
         blockers = [
-            "no write-up authored — run prepare_report_writeups then "
+            "no write-up authored: run prepare_report_writeups then "
             "apply_report_writeups (8C) before bug_reports; every prose field "
             "is blank, which is the authoring step not having run rather than a "
             "problem with the finding",
@@ -169,7 +169,7 @@ def _trusted_role_concern(finding: dict) -> str:
     This never blocks a report; it says what must be argued before sending.
     """
     privilege = _required_privilege(finding)
-    if privilege in ("not recorded", "none — permissionless"):
+    if privilege in ("not recorded", "none, permissionless"):
         return ""
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
@@ -177,13 +177,13 @@ def _trusted_role_concern(finding: dict) -> str:
     if _ESCALATION_RE.search(haystack):
         return (
             f"the attacker must hold: {privilege}. The report cites a control "
-            "this defeats, so the escalation argument exists — state it "
+            "this defeats, so the escalation argument exists. State it "
             "EXPLICITLY up front (a compromised key escaping the bound built to "
             "contain it), or a triager will read this as admin abuse and close it")
     return (
         f"the attacker must hold: {privilege}, and no escalation past that "
         "role's intended authority is argued. Most programmes exclude "
-        "trusted-role abuse outright — establish what bound is broken, or do "
+        "trusted-role abuse outright. Establish what bound is broken, or do "
         "not submit")
 
 
@@ -230,8 +230,8 @@ def submission_readiness(finding: dict) -> tuple[str, list[str], list[str]]:
     unverified = _unverified_preconditions(finding)
     if unverified:
         caveats.append(
-            "the finding rests on precondition(s) the audit could NOT verify — "
-            "state them in the submission rather than letting a triager find "
+            "the finding rests on precondition(s) the audit could NOT verify. "
+            "State them in the submission rather than letting a triager find "
             "them: " + " | ".join(unverified))
     return ("needs-argument" if caveats else "ready"), [], caveats
 
@@ -263,6 +263,29 @@ def _brief_intro(details: str) -> str:
     return details[: match.end()].strip() if match else details
 
 
+def _details_body(details: str, brief: str) -> str:
+    """The Details text with the Brief/Intro not restated verbatim at its head.
+
+    Making the two sections merely *differ* was not enough. For a multi-paragraph
+    description ``_brief_intro`` lifts paragraph one verbatim, and Details then
+    re-rendered the whole description — so every report opened with the same
+    100-plus words twice, back to back. On one engagement that hit all nine
+    High/Medium findings, and it is most of the redundancy a reader sees. (#3342)
+
+    Only the multi-paragraph case is de-duplicated. When the description is a
+    single paragraph the Brief is one lead *sentence*, and dropping it would
+    start Details mid-thought for a one-sentence saving — the self-containment
+    the section is meant to have is worth more than that. A single-sentence
+    description keeps coinciding with its Brief, as before: there is genuinely
+    nothing shorter to say.
+    """
+    details = (details or "").strip()
+    paragraphs = [p.strip() for p in details.split("\n\n") if p.strip()]
+    if len(paragraphs) >= 2 and brief and paragraphs[0] == brief.strip():
+        return "\n\n".join(paragraphs[1:])
+    return details
+
+
 def immunefi_report(finding: dict, *, meta: dict | None = None,
                     repo: Path | None = None) -> str:
     """One finding as an Immunefi-structured markdown submission."""
@@ -272,7 +295,7 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
 
     out: list[str] = []
     # 1. Title — class + impact on one line, which is the form triagers scan.
-    out.append(f"# {fid} — {_text(finding.get('title')) or 'Untitled finding'}\n")
+    out.append(f"# {fid}: {_text(finding.get('title')) or 'Untitled finding'}\n")
 
     target = _text(meta.get("protocol") or meta.get("client"))
     line = [f"**Severity:** {severity}"]
@@ -282,7 +305,7 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
         line.append(f"**SWC:** {_text(finding.get('swc'))}")
     if target:
         line.append(f"**Target:** {target}")
-    out.append(" · ".join(line) + "\n")
+    out.append(", ".join(line) + "\n")
 
     # 2. Bug Description — Brief/Intro then Details.
     #
@@ -295,20 +318,21 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     root_cause = _text(finding.get("rootCause"))
     details = description or root_cause
     brief = _brief_intro(details)
+    body = _details_body(details, brief)
     out.append("## Bug Description\n")
     out.append("### Brief/Intro\n\n"
                + (brief or "*no summary recorded*") + "\n")
-    out.append("### Details\n\n" + (details or "*no details recorded*") + "\n")
+    out.append("### Details\n\n" + (body or "*no details recorded*") + "\n")
     if root_cause and root_cause != details:
         out.append("**Root cause**\n\n" + root_cause + "\n")
     if _text(finding.get("affectedCode")):
         out.append("**Affected code**\n\n"
-                   + _text(finding.get("affectedCode")) + "\n")
+                   + _embed_affected_code(finding, repo) + "\n")
 
     # 3-5.
     out.append(_section(
         "Impact", _text(finding.get("impact")),
-        missing="no impact recorded — a submission needs the loss quantified"))
+        missing="no impact recorded: a submission needs the loss quantified"))
     out.append(_section(
         "Risk Breakdown", _risk_breakdown(finding),
         missing="no risk breakdown recorded"))
@@ -340,6 +364,162 @@ def _has_runnable_poc(finding: dict) -> bool:
     return bool(poc) and not _NOT_RUNNABLE_RE.search(poc)
 
 
+#: The separator between the two line numbers of a locus range. An auditor
+#: types either a hyphen or an en dash, so this PARSES the glyph out of
+#: ``affectedCode``; it is never emitted. Held as its own literal so the
+#: output-glyph guard can allow-list the site (a folded implicit concatenation
+#: has no source form to key on).
+_LOCUS_DASH = "[-–]"
+
+#: A code locus inside ``affectedCode``: "src/Vault.sol:120-140", "src/Vault.sol:120",
+#: or "src/Vault.sol:deposit()". The line form is what dedup.py already parses.
+_LOCUS_RE = re.compile(
+    r"([\w./-]+\.(?:sol|vy|py|rs|cairo|move|sw|fc|tact|ts|js))"
+    rf":(?:(\d+)(?:\s*{_LOCUS_DASH}\s*(\d+))?|(\w+)\s*\(?\)?)")
+
+#: Lines of context around a bare "file:120" reference, which names a line and
+#: not a region. Enough to see the statement in its block without a page dump.
+_LOCUS_CONTEXT = 6
+#: Hard cap per locus. A finding that cites a 400-line range should still not
+#: paste 400 lines in front of a triager.
+_LOCUS_MAX_LINES = 60
+
+
+def _block_end(lines: list[str], start: int, cap: int) -> int:
+    """The line closing the brace block opened at ``start`` (1-indexed).
+
+    A symbol reference names a function, so showing a fixed window from its
+    declaration either cuts the body off or runs past it into the next one.
+    Balancing braces gets the actual function for every brace language this
+    repo handles. Falls back to ``cap`` when the block never closes, which is
+    what an unbalanced or non-brace source looks like.
+    """
+    depth = 0
+    opened = False
+    for offset, line in enumerate(lines[start - 1:start - 1 + cap]):
+        code = re.sub(r"//.*$", "", line)
+        depth += code.count("{") - code.count("}")
+        if "{" in code:
+            opened = True
+        if opened and depth <= 0:
+            return start + offset
+    return min(start + cap - 1, len(lines))
+
+
+#: A declaration a cited line can sit inside, across the languages this repo
+#: reports on. Anchored at line start so a call to `foo()` is not mistaken for
+#: the definition of `foo`.
+_DECLARATION_RE = re.compile(
+    r"^\s*(?:function|def|fn|pub fn|pub\(crate\) fn|modifier|constructor|receive|fallback)\b")
+
+
+def _enclosing_block(lines: list[str], cited: int) -> tuple[int, int]:
+    """The declaration block containing 1-indexed ``cited``, or ``(0, 0)``.
+
+    Scans back to the nearest declaration, then forward to its closing brace.
+    The block is only returned when it actually contains the cited line, so a
+    line sitting between two functions (a state variable, a constant) reports
+    no block rather than the previous function.
+    """
+    for start in range(min(cited, len(lines)), 0, -1):
+        if not _DECLARATION_RE.search(lines[start - 1]):
+            continue
+        end = _block_end(lines, start, _LOCUS_MAX_LINES)
+        return (start, end) if start <= cited <= end else (0, 0)
+    return (0, 0)
+
+
+def _snippet(path: Path, start: int, end: int, lang: str) -> str:
+    """A line-numbered fence for ``start..end``, clamped to the file."""
+    lines = path.read_text().splitlines()
+    start = max(1, min(start, len(lines)))
+    end = max(start, min(end, len(lines)))
+    if end - start + 1 > _LOCUS_MAX_LINES:
+        end = start + _LOCUS_MAX_LINES - 1
+        truncated = True
+    else:
+        truncated = False
+    width = len(str(end))
+    body = "\n".join(
+        f"{n:>{width}}  {lines[n - 1]}" for n in range(start, end + 1))
+    out = f"```{lang}\n{body}\n```"
+    if truncated:
+        out += (f"\n\n*Truncated at {_LOCUS_MAX_LINES} lines. "
+                f"The full region is `{path.name}:{start}` onward.*")
+    return out
+
+
+def _embed_affected_code(finding: dict, repo: Path | None) -> str:
+    """The cited code itself, not only a reference to it.
+
+    ``affectedCode`` carried a locus and nothing else ("src/Vault.sol:120-140"),
+    so a reader had to clone the repository and open the file to see the bug.
+    That is the same failure ``_embed_poc`` exists to prevent, and it applies
+    harder here: the affected code is the *claim*, and a claim a triager cannot
+    read without leaving the document is a claim they will discount.
+
+    The reference is kept above each snippet, because it is what a reader greps
+    for and what ``dedup.py`` parses. When the file cannot be read the locus
+    still renders and the gap is stated, rather than silently dropping to a
+    reference-only section that looks intentional.
+    """
+    raw = _text(finding.get("affectedCode"))
+    if not raw:
+        return ""
+
+    parts: list[str] = [raw]
+    seen: set[tuple[str, int, int]] = set()
+    for rel, start_s, end_s, symbol in _LOCUS_RE.findall(raw):
+        path = (Path(repo) / rel) if repo else Path(rel)
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            parts.append(
+                f"> `{rel}` could not be read from the audit workspace, so the "
+                "code is not inlined here. Check the path, or attach the file.")
+            continue
+
+        if start_s and end_s:
+            start, end = int(start_s), int(end_s)
+        elif start_s:
+            # A bare "file:120" names a line, not a region. Prefer the function
+            # that CONTAINS it: a fixed window around the line cuts off mid
+            # statement and can show more of the neighbouring function than of
+            # the one the finding is about. Fall back to the window when no
+            # enclosing declaration is found (a constant, a state variable).
+            cited = int(start_s)
+            start, end = _enclosing_block(lines, cited)
+            if start == 0:
+                start = max(1, cited - _LOCUS_CONTEXT)
+                end = cited + _LOCUS_CONTEXT
+        else:
+            # A symbol reference ("deposit()"). Anchor on its declaration.
+            declaration = re.compile(
+                rf"^\s*(?:function|def|fn|pub fn|modifier)\s+{re.escape(symbol)}\b")
+            hit = next(
+                (i for i, line in enumerate(lines, 1) if declaration.search(line)),
+                None)
+            if hit is None:
+                parts.append(
+                    f"> `{symbol}` was not found in `{rel}`, so the code is not "
+                    "inlined here. The reference may be stale.")
+                continue
+            start, end = hit, _block_end(lines, hit, _LOCUS_MAX_LINES)
+
+        key = (rel, start, end)
+        if key in seen:
+            continue
+        seen.add(key)
+        lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
+        # The heading names the range actually shown, which is not always the
+        # range cited: a bare "file:120" is widened to a context window, and the
+        # cited line is still printed above. A heading that named the citation
+        # while the fence started elsewhere read as an off-by-N.
+        shown = f"{rel}:{start}" if start == end else f"{rel}:{start}-{end}"
+        parts.append(f"`{shown}`\n\n" + _snippet(path, start, end, lang))
+    return "\n\n".join(parts)
+
+
 def _embed_poc(finding: dict, repo: Path | None) -> str:
     """The PoC section: the exploit's SOURCE, not a reference to it.
 
@@ -367,12 +547,23 @@ def _embed_poc(finding: dict, repo: Path | None) -> str:
             parts.append(
                 f"> The PoC file `{rel}` could not be read from the audit "
                 "workspace, so its source is not inlined. A submission must "
-                "carry the exploit code itself — attach it before sending.")
+                "carry the exploit code itself: attach it before sending.")
             continue
         lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
         parts.append(
-            f"**Exploit code — `{rel}`**\n\n```{lang}\n{source.rstrip()}\n```")
+            f"**Exploit code: `{rel}`**\n\n```{lang}\n{source.rstrip()}\n```")
     return "\n\n".join(parts)
+
+
+def _ends_sentence(text: str) -> str:
+    """Close a field that is about to be read as a sentence.
+
+    The risk breakdown used to drop these values into table cells, where a
+    missing full stop is invisible. In prose it is not, and several of the
+    fields (``_complexity`` in particular) already end in one.
+    """
+    text = text.strip()
+    return text if not text or text[-1] in ".!?" else text + "."
 
 
 def _risk_breakdown(finding: dict) -> str:
@@ -383,38 +574,69 @@ def _risk_breakdown(finding: dict) -> str:
     breakdown. This states, in the order a triager reads them: the severity and
     what it means for the asset, the preconditions an attacker must already
     satisfy, the capital and access required, and whether the result reproduces
-    deterministically. Confidence is deliberately absent — it is an internal
+    deterministically. Confidence is deliberately absent. It is an internal
     audit signal, and volunteering "medium confidence" to a triager invites a
     down-triage of a finding that ships with a passing PoC.
+
+    One statement per line, not a table. The old shape was a HEADERLESS
+    two-column table (``| | |``), which is a layout hack and not data: five
+    rows, each one label against one sentence. Nothing in it is tabular,
+    because there is exactly one value per label and no column to read down and
+    compare. This section renders once per finding, so a nine-finding report
+    carried nine of those grids, and a triager got a stack of stubs where the
+    argument for the severity should be.
+
+    The facts keep their order and each keeps its own line. A line break is the
+    part worth holding on to: a triager checks these one at a time, and running
+    them together into a paragraph makes the reader do the splitting. Markdown
+    collapses a single newline, so the list markers are what actually hold the
+    breaks.
     """
     severity = _severity(finding)
-    rows = [f"| Severity | **{severity}** |"]
-
-    impact = _text(finding.get("impact"))
+    facts: list[str] = []
+    impact = _one_liner(_text(finding.get("impact")))
     if impact:
-        rows.append(f"| Assets at risk | {_one_liner(impact)} |")
+        facts.append(_ends_sentence(impact))
 
     privilege = _required_privilege(finding)
-    rows.append(f"| Required privilege | {privilege} |")
-    rows.append(f"| Attack complexity | {_complexity(finding)} |")
-    rows.append(
-        "| Reproducibility | Deterministic — the PoC below passes on every run |"
-        if _has_runnable_poc(finding)
-        else "| Reproducibility | Not established — no runnable PoC |")
+    if privilege.startswith("none, permissionless"):
+        # Keep the "(prose also mentions: …)" qualifier when the inference was
+        # not clean. It is the reader's cue that a role noun sits nearby, which
+        # is exactly the #3290 case that mis-gated 6 of 9 permissionless
+        # findings, so dropping it would hide the one signal that caught it.
+        qualifier = privilege[len("none, permissionless"):].strip()
+        facts.append(
+            "Any address can call it, with no privileged role"
+            + (f" {qualifier}" if qualifier else "") + ".")
+    elif privilege == "not recorded":
+        facts.append("The privilege an attacker needs is not recorded.")
+    else:
+        facts.append(f"An attacker must already hold {privilege}.")
 
-    out = ["| | |", "|---|---|", *rows]
+    complexity = _complexity(finding)
+    facts.append(
+        "Attack complexity is not recorded." if complexity == "not recorded"
+        else _ends_sentence(complexity))
+
+    facts.append(
+        "The PoC below passes on every run."
+        if _has_runnable_poc(finding)
+        else "No runnable PoC accompanies this finding, so reproducibility is "
+             "not established.")
+
+    out = [f"**{severity} severity.**", "\n".join(f"- {f}" for f in facts)]
     scenario = _text(finding.get("attackScenario"))
     if scenario:
-        out.append("\n**Attack scenario and preconditions**\n")
+        out.append("**Attack scenario and preconditions**")
         out.append(scenario)
     else:
         out.append(
-            "\n*No attack scenario recorded — exploitation difficulty cannot be "
+            "*No attack scenario recorded. Exploitation difficulty cannot be "
             "assessed, and a submission without it will be down-triaged.*")
     scope = _scope_and_preconditions(finding)
     if scope:
-        out.append("\n" + scope)
-    return "\n".join(out)
+        out.append(scope)
+    return "\n\n".join(out)
 
 
 def _scope_and_preconditions(finding: dict) -> str:
@@ -447,7 +669,7 @@ def _scope_and_preconditions(finding: dict) -> str:
         if _ESCALATION_RE.search(haystack):
             parts.append(
                 f"This attack requires the caller to hold **{privilege}**, and it is "
-                "in scope because it escapes that role's intended authority — the "
+                "in scope because it escapes that role's intended authority. The "
                 "finding defeats a control the role was never meant to bypass (see "
                 "the mechanism above), so it is an escalation, not sanctioned "
                 "trusted-role use.")
@@ -459,7 +681,7 @@ def _scope_and_preconditions(finding: dict) -> str:
                 "assumption it depends on, stated so the reader can weigh it.")
     for pre in _unverified_preconditions(finding):
         parts.append(
-            "It rests on a precondition the audit could **not** verify — carried "
+            "It rests on a precondition the audit could **not** verify, carried "
             f"here as an assumption, not an established fact: {pre}")
     if not parts:
         return ""
@@ -588,11 +810,11 @@ def _required_privilege(finding: dict) -> str:
     if found and _claims_permissionless():
         # Both signals fired. The finding's own words win, but the roles are
         # surfaced so a triager can see what the prose brushed against.
-        return "none — permissionless (prose also mentions: " + ", ".join(found) + ")"
+        return "none, permissionless (prose also mentions: " + ", ".join(found) + ")"
     if found:
         return " or ".join(found)
     if _claims_permissionless():
-        return "none — permissionless"
+        return "none, permissionless"
     return "not recorded"
 
 
@@ -627,12 +849,12 @@ def _complexity(finding: dict) -> str:
         _text(finding.get("attackScenario")), _text(finding.get("description"))))
     if re.search(r"flash[- ]loan|sandwich|same[- ]block|atomic", haystack,
                  re.IGNORECASE):
-        return "Single transaction — atomic, no capital held across blocks"
+        return "Single transaction: atomic, no capital held across blocks"
     if re.search(r"multi[- ]block|over (?:several|multiple) blocks|wait",
                  haystack, re.IGNORECASE):
-        return "Multi-block — requires the state to persist between transactions"
+        return "Multi-block: requires the state to persist between transactions"
     if _has_runnable_poc(finding):
-        return "Low — a single call with crafted calldata; see the PoC"
+        return "Low: a single call with crafted calldata. See the PoC"
     return "not recorded"
 
 
@@ -716,7 +938,7 @@ def write_immunefi_reports(
              f"**{len(ready)} ready to submit.** {len(needs_argument)} need an "
              f"argument first; {len(excluded)} produced no report.\n",
              "A report is only written when the finding ships a runnable PoC and "
-             "is in scope. *Ready* additionally means no threat-model caveat — a "
+             "is in scope. *Ready* additionally means no threat-model caveat: a "
              "finding whose attacker must already hold a privileged role, or "
              "which rests on a precondition the audit could not verify, is "
              "written but marked **needs argument**, because a triager will "

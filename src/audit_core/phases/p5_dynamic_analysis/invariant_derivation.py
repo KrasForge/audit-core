@@ -12,7 +12,7 @@ the harness skeletons to scaffold.
 The concrete Solidity expression for a machine-checkable template is bound from
 the vetted p5 :mod:`invariant_library`, so a candidate is only ``machineCheckable``
 when a real, compiling assertion exists; everything else is a ranked descriptive
-fuzzing target. That closes the loop with ``gen_invariants`` (which can read the
+fuzzing target. That closes the loop with ``invariant_suite`` (which reads the
 machine-checkable expressions straight into a runnable suite) instead of leaving
 a review-me stub.
 
@@ -41,7 +41,10 @@ from audit_core.models import (
     DerivedInvariant,
     InvariantDerivation,
 )
-from audit_core.phases.p5_dynamic_analysis.invariant_harness import _primary_contract
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    _concrete_contracts,
+    _primary_contract,
+)
 from audit_core.phases.p5_dynamic_analysis.invariant_library import (
     _has,
     _has_getter,
@@ -88,20 +91,20 @@ _TYPE_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
 # machine-checkable template whose library expression was not bound on this target.
 _DESCRIPTIONS: dict[str, str] = {
     "vault_inflation_first_depositor": (
-        "no virtual-shares / decimals-offset defence — a first depositor can "
+        "no virtual-shares / decimals-offset defence: a first depositor can "
         "donate to inflate the share price and steal later deposits; fuzz a "
         "deposit-after-donation sequence and assert no depositor loses value"),
     "share_price_monotone": (
-        "the vault takes a fee-on-transfer asset — assert the share price does not "
+        "the vault takes a fee-on-transfer asset: assert the share price does not "
         "decrease across a deposit/withdraw that receives fewer tokens than sent"),
     "oracle_price_bounds": (
-        "a consumed price must be bounded and fresh — assert staleness, min/max, "
+        "a consumed price must be bounded and fresh: assert staleness, min/max, "
         "and non-zero on every oracle read"),
     "upgrade_storage_layout_stable": (
-        "an upgradeable contract — assert the storage layout is append-only across "
+        "an upgradeable contract: assert the storage layout is append-only across "
         "the upgrade (no slot collision / gap exhaustion)"),
     "cross_chain_value_conservation": (
-        "value crosses a domain boundary — assert Σ(value) is conserved across "
+        "value crosses a domain boundary: assert Σ(value) is conserved across "
         "instances and no message replays (drive with the two-instance relay "
         "harness, #1977)"),
     "restaking_exchange_rate_positive":
@@ -116,8 +119,15 @@ _DESCRIPTIONS: dict[str, str] = {
     "router_no_leftover_native": "the router holds no native ETH at rest",
 }
 
-_SKIP_PATH_RE = re.compile(r"(?:^|/)(?:test|tests|mock|mocks|script|scripts)/|\.t\.sol$|\.s\.sol$",
-                           re.IGNORECASE)
+# ``mock``/``mocks`` did not match ``mockups/``, the directory this repo's
+# reference target actually uses, so five mock contracts (DaiMockup,
+# RealitioMockup, BridgeMockup, SelfDestructMockup, tokenMockup) entered the
+# derivation as protocol contracts. ``mock\w*`` covers mock/mocks/mockup/mockups.
+# ``Migrations.sol`` is Truffle scaffolding and is never a protocol target. (#3313)
+_SKIP_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|mock\w*|scripts?)/|(?:^|/)Migrations\.sol$"
+    r"|\.t\.sol$|\.s\.sol$",
+    re.IGNORECASE)
 
 _ORACLE_CHAINLINK_RE = re.compile(
     r"AggregatorV3Interface|latestRoundData|chainlink", re.IGNORECASE)
@@ -177,12 +187,28 @@ def extract_facts(
     for path, text in sources:
         if _SKIP_PATH_RE.search(path):
             continue
+        # An interface or library holds no state, so it cannot carry an
+        # invariant — and `_primary_contract` falls back to the first
+        # declaration of *any* kind when a file has no concrete contract. On a
+        # six-contract protocol that made `contracts/interfaces/IERC20Dai.sol`
+        # the single derivation target: it trips `is_erc20` on its
+        # balanceOf/totalSupply declarations, so it was the only file kept. The
+        # one candidate derived from it then typed the whole downstream harness
+        # as `IERC20Dai`, and the suite failed to compile against the protocol's
+        # own accessors. Derive only from something instantiable. (#3313)
+        if not _concrete_contracts(text):
+            continue
         contract = _primary_contract(text, Path(path).stem)
         if not contract:
             continue
         types = {name for name, fn in _TYPE_CLASSIFIERS if fn(text)}
-        if not types and not _CROSS_CHAIN_RE.search(text) and not _ORACLE_CHAINLINK_RE.search(text):
-            continue  # nothing interesting on this contract
+        # A shape classifier LABELS a contract; it must not decide whether the
+        # contract is worth looking at. Using it as an admission filter meant a
+        # protocol outside the ten known shapes (a rental/prediction market, say)
+        # derived nothing at all, because every one of its contracts was dropped
+        # here before a single structural fact was extracted. Keep the contract
+        # and emit the facts that do hold; an absent shape is a missing *label*,
+        # not a missing contract. (#3313)
         contracts.append(contract)
         for name in sorted(types):
             facts.append((name, (contract,)))
@@ -240,7 +266,7 @@ def _seeded_invariants(
     A seed is the ``{"invariant", "kind", "source"}`` dict the F3 synthesizer (and
     the model-check miner) emit. Its predicate is over analysis variables, not
     Solidity, so a seed is never ``machineCheckable``: it is a ranked
-    fuzzing/review target and ``gen_invariants`` keeps compiling only vetted
+    fuzzing/review target and ``invariant_suite`` keeps compiling only vetted
     expressions. Provenance travels in ``preconditions`` — rendered like a ground
     fact, ``invariant-synthesis("fees + totalAssets == 100")`` — so a seeded
     invariant can never be read as a taxonomy-derived one. (#3079)
@@ -449,7 +475,7 @@ def derived_invariants_for_target(
 ) -> list[tuple[str, str, str]]:
     """Machine-checkable ``(id, expression, description)`` for one target contract.
 
-    Consumed by ``gen_invariants`` to fold the derived assertions into the runnable
+    Consumed by ``consolidate_invariants`` to fold the derived assertions into the runnable
     suite. Only machine-checkable candidates for *target_contract* are returned, so
     a per-contract ``target.`` expression is never emitted against the wrong deploy.
     """

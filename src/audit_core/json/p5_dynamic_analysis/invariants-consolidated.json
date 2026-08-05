@@ -1,0 +1,26 @@
+{
+  "invariants": [
+    {
+      "id": "",
+      "description": "",
+      "category": "",
+      "expression": "",
+      "expressionLang": "solidity",
+      "evidence": "",
+      "sources": [],
+      "related": [],
+      "handlerAccessors": [],
+      "sourceCount": 0,
+      "locus": "",
+      "witness": "",
+      "machineCheckable": false
+    }
+  ],
+  "totalCandidates": 0,
+  "deduped": 0,
+  "byEvidence": {},
+  "bySource": {},
+  "coverage": {},
+  "excluded": [],
+  "notes": ""
+}

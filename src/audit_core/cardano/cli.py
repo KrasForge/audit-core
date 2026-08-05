@@ -201,7 +201,7 @@ def _cmd_cardano_blueprint(args: argparse.Namespace) -> None:
     else:
         payload = {
             "title": "", "validators": [], "definitions": [],
-            "note": "no CIP-57 plutus.json found — run `aiken build` first",
+            "note": "no CIP-57 plutus.json found: run `aiken build` first",
         }
 
     output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
@@ -468,7 +468,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "cardano-prove",
         help=(
             "Generate Aiken `test` invariant property-harnesses from the p2 threat "
-            "model (the pragmatic prover substitute — no turnkey Plutus prover)"
+            "model (the pragmatic prover substitute: no turnkey Plutus prover)"
         ),
     )
     p_prove.add_argument(

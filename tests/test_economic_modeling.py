@@ -73,7 +73,7 @@ VALUE_FLOW_MEV = {
         "sandwichTargets": ["swap (contracts/Pool.sol)"],
         "frontrunTargets": ["deposit (contracts/Vault.sol)"],
         "backrunTargets": ["liquidate (contracts/Lending.sol)"],
-        "slippageProtection": "NOT DETECTED — review needed",
+        "slippageProtection": "NOT DETECTED: review needed",
         "uselessDeadlines": ["Pool.sol: deadline = block.timestamp"],
         "sequencerRisk": False,
     },
@@ -709,7 +709,7 @@ def test_mev_list_valued_slippage_protection_does_not_crash():
     value_flow = {
         "mevExposure": {
             "sandwichTargets": ["swap (contracts/Pool.sol)"],
-            "slippageProtection": ["NOT DETECTED — review needed"],
+            "slippageProtection": ["NOT DETECTED: review needed"],
         },
     }
     report = analyze_mev_extraction(value_flow, FINGERPRINT_MINIMAL, SCOPE_WITH_TVL)
@@ -900,7 +900,7 @@ def test_parse_radcad_summary_ingests_captured_output():
     # (the real sweep is never executed).
     captured = (
         "Simulation complete: 9125 rows, 2 invariant violations\n"
-        "  [!] VIOLATION: TVL dropped below zero — insolvency scenario\n"
+        "  [!] VIOLATION: TVL dropped below zero, an insolvency scenario\n"
         "  [!] VIOLATION: governance attack profitable in at least one simulation run\n"
     )
     summary = parse_radcad_summary(captured)

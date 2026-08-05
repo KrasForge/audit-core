@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -38,6 +37,7 @@ from audit_core.models import (
     ThreatModel,
 )
 from audit_core.runner import log, run, save_raw, which
+from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "2.1.4"
 
@@ -168,14 +168,9 @@ def run_threagile(
 # same way: explicit operator consent, and only for a file that shows positive
 # evidence of being a pytm model. (#2486)
 
-def _target_scripts_allowed() -> bool:
-    """Whether the operator explicitly opted into executing target-supplied
-    scripts. Off by default; enabled via ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
-    (ideally inside a container/VM/unprivileged sandbox) — the same consent
-    Phase 1's untrusted build requires."""
-    return os.environ.get(
-        "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", ""
-    ).strip().lower() in ("1", "true", "on", "yes", "allow")
+# The decision itself lives in audit_core.untrusted — this used to be an
+# independent second copy of the same env-var read, which is how the two
+# drifted from the phases that never asked at all. (#3332)
 
 
 def _pytm_installed() -> bool:
@@ -224,7 +219,7 @@ def run_pytm(
         if not c.is_file():
             continue
         if not _is_pytm_model(c):
-            _log(f"{c.name} does not import pytm — not executing it")
+            _log(f"{c.name} does not import pytm, so it is not executed")
             continue
         model_file = c
         break
@@ -233,26 +228,25 @@ def run_pytm(
         _log("no pytm model script found, skipping")
         return None
 
-    if not _target_scripts_allowed():
+    gate = untrusted_build_gate()
+    if not gate.allowed:
         # Record *why* nothing ran: a model exists, so a silent None here would
         # read as "the target has no threat-model-as-code". (#2486)
-        reason = (
-            f"pytm model {model_file.name} NOT executed — running "
-            "target-supplied scripts is DISABLED (default): it is arbitrary "
-            "code execution on this host. Set "
-            "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, ideally inside a "
-            "container/VM/unprivileged sandbox."
-        )
+        reason = f"pytm model {model_file.name} NOT executed: {gate.reason}"
         save_raw(output_dir, "pytm", reason)
         _log(reason)
         return None
 
     # The pytm probe above describes *this* interpreter's import path, so run
     # the model with it rather than with whatever ``python3`` resolves to.
+    # ``network=False``: a threat-model script has no reason to dial out, and
+    # this is the one untrusted-code path where cutting egress costs nothing.
     result = run(
         [sys.executable or "python3", str(model_file), "--dfd"],
         cwd=repo,
         timeout=120,
+        sandbox=gate.sandbox,
+        network=False,
     )
     save_raw(output_dir, "pytm", result.stdout + result.stderr)
 
@@ -560,7 +554,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "spoofing",
         "spoofing / auth-bypass",
         "signature-replay",
-        "Boundary trusts an identity it never verifies — tx.origin auth, "
+        "Boundary trusts an identity it never verifies: tx.origin auth, "
         "unbound ecrecover, replayable signatures, or a forged callback source",
         (
             "auth", "tx.origin", "signature", "signed", "ecrecover", "permit",
@@ -574,7 +568,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "tampering",
         "tampering / unprotected-setter",
         "price-manipulation",
-        "State or parameters that should be fixed can be moved — unprotected "
+        "State or parameters that should be fixed can be moved: unprotected "
         "setters, donation/price skew, delegatecall storage collision, or "
         "unvalidated oracle input",
         (
@@ -589,7 +583,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "repudiation",
         "repudiation / missing-events",
         "missing-events",
-        "Privileged or state-changing action may not be attributable — missing "
+        "Privileged or state-changing action may not be attributable: missing "
         "or under-parameterised events blind off-chain monitoring",
         (
             "event", "emit", "log", "admin", "owner", "privileged", "upgrade",
@@ -601,7 +595,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "information-disclosure",
         "info-disclosure / on-chain-secret",
         "on-chain-secret",
-        "Design relies on secrecy of on-chain data — private vars, a weak "
+        "Design relies on secrecy of on-chain data: private vars, a weak "
         "commit-reveal, or sealed bids exposed in the mempool",
         (
             "private", "secret", "commit", "reveal", "auction", "sealed",
@@ -613,7 +607,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "denial-of-service",
         "dos / griefing",
         "unbounded-loop",
-        "A cheap action makes an expensive-to-others function unusable — "
+        "A cheap action makes an expensive-to-others function unusable: "
         "unbounded loops, reverting push payments, or storage-slot exhaustion",
         (
             "loop", "batch", "queue", "unbounded", "gas", "grief", "push",
@@ -626,7 +620,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "elevation-of-privilege",
         "eop / privilege-escalation",
         "access-control",
-        "An unprivileged actor gains privileged capability — delegatecall to "
+        "An unprivileged actor gains privileged capability: delegatecall to "
         "attacker logic, a reinit/unprotected initializer, or role escalation",
         (
             "delegatecall", "initialize", "initializer", "proxy",
@@ -684,7 +678,7 @@ def run_stride_matrix(
             if not any(kw in text for kw in keywords):
                 continue  # empty cell — a defensible N/A for this boundary
             clusters.append(RiskCluster(
-                name=f"{b_name} — {label}",
+                name=f"{b_name}: {label}",
                 description=f"{framing} [{category}]",
                 risks=[category],
                 relatedBoundaries=[b_name],
@@ -1163,7 +1157,7 @@ _register("governance", "governance-takeover", _or("Governance takeover", [
 
 # Lending
 _register("lending", "lending-exploit", _or("Exploit lending protocol", [
-    _leaf("Oracle manipulation → bad liquidation price", feasibility="high"),
+    _leaf("Oracle manipulation gives a bad liquidation price", feasibility="high"),
     _leaf("Bad debt accumulation via dust positions", feasibility="medium"),
     _leaf("Interest rate manipulation via flash loan utilization spike", feasibility="medium"),
     _leaf("Liquidation bonus exceeds collateral (underwater position)", feasibility="medium"),
@@ -1187,7 +1181,7 @@ _register("soroban-auth", "soroban-auth-bypass", _or("Bypass Soroban authorizati
     _leaf("Impersonate admin via unchecked Address parameter", feasibility="high"),
     _leaf("Bypass multi-sig by calling sub-invocations directly", feasibility="medium"),
     _leaf("Auth context not verified for cross-contract calls", feasibility="medium"),
-    _leaf("Stale admin after transfer — no two-step handover", feasibility="medium"),
+    _leaf("Stale admin after transfer, with no two-step handover", feasibility="medium"),
 ]))
 
 # Soroban cross-contract invocation
@@ -1216,7 +1210,7 @@ _register("soroban-storage", "soroban-ttl-exploit", _or(
 _register("soroban-upgrade", "soroban-wasm-upgrade-exploit", _or(
     "Exploit WASM upgrade mechanism", [
         _leaf("Upgrade function callable without admin auth", feasibility="high"),
-        _leaf("No event emitted on upgrade — silent takeover", feasibility="medium"),
+        _leaf("No event emitted on upgrade, so takeover is silent", feasibility="medium"),
         _leaf("Storage layout incompatibility after upgrade", feasibility="high"),
         _leaf("Race between upgrade and pending transactions", feasibility="medium"),
         _leaf("Malicious WASM deployed via compromised build pipeline", feasibility="low"),
@@ -1243,7 +1237,7 @@ _register("soroban-resource", "soroban-resource-exhaustion", _or(
 # "Protocol ↔ EIP-712 / Permit — known exploit pattern: bridge-exploit" got a
 # full bridge attack tree. Keep the boundary half (real evidence), drop the
 # label half. (#3292)
-_PATTERN_LABEL = " — known exploit pattern:"
+_PATTERN_LABEL = ", known exploit pattern:"
 
 
 def _cluster_evidence(name: object) -> str:
@@ -1251,6 +1245,19 @@ def _cluster_evidence(name: object) -> str:
     if not isinstance(name, str):
         return ""
     return name.partition(_PATTERN_LABEL)[0]
+
+
+def _origin_key(text: object) -> str:
+    """The evidence a boundary/cluster label rests on, normalised for dedup.
+
+    A risk cluster is named ``"<boundary>: <what it exposes>"``, so several
+    clusters derived from one boundary share a prefix. Keeping the first two
+    colon-separated segments collapses them onto their origin while keeping two
+    genuinely different boundaries apart. (#3313)
+    """
+    if not isinstance(text, str):
+        return ""
+    return ": ".join(p.strip() for p in text.split(":")[:2]).lower().strip()
 
 
 def _detect_protocol_types(
@@ -1301,19 +1308,36 @@ def _detect_protocol_types(
     if upgrade and upgrade != "none":
         types.add("upgradeable")
 
-    # From trust boundaries / risk clusters
-    all_text = " ".join(
-        b.get("name", "") for b in trust_boundaries if isinstance(b, dict)
-    ) + " " + " ".join(
-        _cluster_evidence(c.get("name", "")) for c in risk_clusters
+    # From trust boundaries / risk clusters. Each entry is counted separately:
+    # a whole protocol template rests on this, and one label mentioning a word
+    # is not evidence that the protocol IS that type. A single async boundary
+    # called "governance-proposal" instantiated the governance-takeover tree for
+    # a Cosmos bridge, which then produced five flash-loan-governance attack
+    # scenarios as the analysis of a contract with no token, no proposals and no
+    # timelock. Corroboration across two distinct entries is the cheapest guard
+    # that keeps a one-off mention from asserting a protocol class. (#3313)
+    # Deduplicated by ORIGIN, because risk clusters are derived FROM trust
+    # boundaries: one async boundary named "governance-proposal" produced seven
+    # clusters, and counting those as seven witnesses is counting one fact seven
+    # times. `_origin_key` collapses a cluster back onto the boundary it came
+    # from, so corroboration means two genuinely independent mentions.
+    entries = {
+        _origin_key(b.get("name", "")) for b in trust_boundaries
+        if isinstance(b, dict)
+    } | {
+        _origin_key(_cluster_evidence(c.get("name", ""))) for c in risk_clusters
         if isinstance(c, dict)
-    )
-    lower_text = all_text.lower()
-    if "governance" in lower_text and "governance" not in types:
+    }
+    entries.discard("")
+
+    def _corroborated(keyword: str) -> bool:
+        return sum(1 for e in entries if keyword in e) >= 2
+
+    if _corroborated("governance") and "governance" not in types:
         types.add("governance")
-    if "oracle" in lower_text and not types & {"lending", "dex"}:
+    if _corroborated("oracle") and not types & {"lending", "dex"}:
         types.add("lending")
-    if "bridge" in lower_text:
+    if _corroborated("bridge"):
         types.add("bridge")
 
     # From framework — Soroban-specific types
@@ -1860,7 +1884,7 @@ def run_threat_tooling(
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
     lines = [
-        "=== Phase 2.1.4 — Threat Modeling Tooling ===",
+        "=== Phase 2.1.4: Threat Modeling Tooling ===",
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
         f"STRIDE matrix clusters: {len(stride_matrix_clusters)}",

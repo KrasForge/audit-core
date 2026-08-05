@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 
+import pytest
+
 import audit_core.phases.p1_fingerprinting.hardhat_coverage as hc
 from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
@@ -13,6 +15,21 @@ from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
     parse_hardhat_coverage_json,
     run_hardhat_coverage,
 )
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_present(monkeypatch):
+    """Pin a sandbox backend so the untrusted-build gate is host-independent.
+
+    ``hardhat coverage`` runs the target's own tests, gated by
+    ``untrusted_build_gate()`` — which refuses when the host has no sandbox
+    backend and ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD`` is unset (a CI runner).
+    Pinning a backend makes the gate resolve to allowed+isolated regardless of
+    host; the refusal test patches ``sandbox_backend`` to ``""`` locally, which
+    overrides this within its block.
+    """
+    monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+
 
 # ── sample hardhat coverage terminal output ─────────────────────────────────
 
@@ -509,6 +526,9 @@ class TestScrubbedCoverageRun:
         monkeypatch.setattr(hc, "which", lambda _: True)
         monkeypatch.setenv("PATH", "/usr/bin:/bin")
         monkeypatch.setenv("ETH_RPC_URL", "https://secret.example/key")
+        # Pin the unsandboxed host so this test stays about the *environment*
+        # scrub; the isolation wrapper is asserted separately below. (#3332)
+        monkeypatch.setattr(hc, "sandboxed_argv", lambda cmd, cwd, **kw: (cmd, "none"))
 
         captured: dict = {}
         monkeypatch.setattr(hc.subprocess, "run", self._fake_run(captured))
@@ -526,6 +546,54 @@ class TestScrubbedCoverageRun:
         assert "https://secret.example/key" not in env.values()
         # operational var kept so npx/node can still run
         assert env.get("PATH") == "/usr/bin:/bin"
+
+    def test_coverage_run_is_isolated_not_merely_scrubbed(self, tmp_path, monkeypatch):
+        # #3332: spawning locally (to *replace* rather than merge the child env)
+        # also opted this runner out of the sandbox, so the target's whole suite
+        # ran with the run of the filesystem. A secret-free environment is not
+        # a boundary.
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(
+            "audit_core.runner.sandbox_backend", lambda: "bwrap"
+        )
+        captured: dict = {}
+        monkeypatch.setattr(hc.subprocess, "run", self._fake_run(captured))
+
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+
+        assert captured["cmd"][0] == "bwrap"
+        assert captured["cmd"][-4:] == ["npx", "--no-install", "hardhat", "coverage"]
+
+    def test_coverage_refused_when_host_cannot_isolate_and_no_consent(
+        self, tmp_path, monkeypatch
+    ):
+        # The gate applies here too: this runner used to execute the target's
+        # suite without ever asking, which is how advancing a phase bypassed
+        # Phase 1's gate entirely. (#3332)
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        monkeypatch.setattr(
+            "audit_core.untrusted.sandbox_backend", lambda: ""
+        )
+        called: dict = {}
+        monkeypatch.setattr(
+            hc.subprocess, "run", self._fake_run(called),
+        )
+
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=tmp_path / "out",
+        )
+
+        assert "cmd" not in called          # nothing executed
+        # Empty ≠ clean: the raw analysis states why, and the reason is not
+        # "npx not found on PATH", which would send the operator to install a
+        # tool they already have.
+        raw = (tmp_path / "out" / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "no sandbox backend" in raw
+        assert "npx not found on PATH" not in raw
 
     def test_timeout_degrades_to_124(self, tmp_path, monkeypatch):
         def fake(cmd, **kwargs):

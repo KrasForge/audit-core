@@ -85,11 +85,21 @@ def scan_repo_signatures(repo: Path) -> list[StaticAnalysisFinding]:
 
 
 def fold_into_static_analysis(
-    existing: dict | None, findings: list[StaticAnalysisFinding], tool: str,
+    existing: dict | None,
+    findings: list[StaticAnalysisFinding],
+    tool: str,
+    repo: Path | None = None,
 ) -> dict:
-    """Append a named run to a static-analysis artefact dict."""
+    """Append a named run to a static-analysis artefact dict.
+
+    *repo* is optional for backwards compatibility, but supplying it is what
+    lets the row record ``analysedTargets`` — and be marked undecided instead of
+    clean when the corpus was empty. (#3341)
+    """
+    from ._sa_merge import annotate_source_coverage
+
     data = dict(existing) if existing else StaticAnalysis().to_dict()
     runs = list(data.get("runs") or [])
-    runs.append(asdict(build_run(tool, findings)))
+    runs.extend(annotate_source_coverage([asdict(build_run(tool, findings))], repo))
     data["runs"] = runs
     return data

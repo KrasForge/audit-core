@@ -27,8 +27,12 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
+
+if TYPE_CHECKING:
+    from audit_core.models import StaticAnalysisRun
 
 # The built-in safety targets we ask the SMTChecker to discharge by default.
 _DEFAULT_TARGETS: tuple[str, ...] = (
@@ -338,6 +342,31 @@ def parse_proven_safe(text_or_json: str | dict) -> list[str]:
     return proven
 
 
+def first_solc_error(text_or_json: str | dict) -> str:
+    """solc's own first error message, trimmed to one line, or ``""``.
+
+    Read by the ``skippedReason`` so the artefact records *which* failure
+    stopped the checker (unresolved import, version pin, internal compiler
+    error) rather than one hard-coded guess. (#3313)
+    """
+    data = _as_solc_json(text_or_json)
+    if data is not None and isinstance(data.get("errors"), list):
+        for entry in data["errors"]:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("severity") or "").lower() != "error":
+                continue
+            msg = str(entry.get("message") or "").strip()
+            if msg:
+                return " ".join(msg.split())[:240]
+    text = text_or_json if isinstance(text_or_json, str) else ""
+    m = _TEXT_ERROR_RE.search(text)
+    if m:
+        line = text[m.start():].splitlines()[0]
+        return " ".join(line.split())[:240]
+    return ""
+
+
 def _has_solc_error(text_or_json: str | dict) -> bool:
     """Whether solc emitted a compile *error* (as opposed to SMTChecker warnings).
 
@@ -399,11 +428,34 @@ def proven_targets(
 # -- solc invocation ---------------------------------------------------------
 
 
+#: The ``modelChecker`` options audit-core wants, newest-solc first. Each is
+#: dropped independently when the target compiler rejects it, because solc
+#: answers an unknown key with a ``JSONError`` that aborts the entire input
+#: rather than by ignoring the key.
+_FULL_OPTIONS: dict = {"showUnproved": True, "showProvedSafe": True}
+
+#: The option whose absence means nothing can ever be reported *proven*: without
+#: it solc prints no positive proved-safe diagnostic, and #1817 forbids
+#: inferring a proof from the absence of a warning.
+_PROVED_SAFE = "showProvedSafe"
+
+#: A contract that compiles under every solc this could pick, used only to ask
+#: the binary which model-checker options it accepts.
+_PROBE_SOURCE = (
+    "// SPDX-License-Identifier: MIT\n"
+    "pragma solidity >=0.4.0;\n"
+    "contract AuditCoreProbe { uint256 private x; }\n"
+)
+
+
 def build_standard_json(
     sources: list[tuple[str, str]],
     engine: str,
     targets: list[str],
     timeout_ms: int,
+    *,
+    remappings: list[str] | None = None,
+    options: dict | None = None,
 ) -> dict:
     """Assemble a solc Standard-JSON input with the model checker enabled.
 
@@ -413,31 +465,329 @@ def build_standard_json(
     ``showProvedSafe`` makes solc emit a positive diagnostic for every target it
     discharges, so a target is only ever reported proven on that positive signal
     rather than on the mere absence of a warning (#1817).
+
+    *remappings* carries the target's import remappings (absolute targets, from
+    :func:`_dependency_remappings`). Without them a source importing
+    ``@openzeppelin/...`` fails to resolve, solc reports a compile error and the
+    run discharges nothing, which is every OpenZeppelin-based target, i.e. most
+    of them. ``sources`` deliberately holds only the in-scope files: solc's
+    Standard-JSON reader resolves the remapped imports off disk itself, so the
+    dependency tree does not have to be inlined. (#3313)
+
+    *options* is the ``modelChecker`` option set the target compiler actually
+    accepts, from :func:`probe_model_checker`. An unknown key is a ``JSONError``,
+    not a warning, so sending a newer solc's option set to an older binary does
+    not lose one diagnostic, it loses the entire run: ``showUnproved`` alone
+    kills every run on 0.8.4, and ``showProvedSafe`` kills every run on 0.8.7.
+    The set is probed rather than derived from a version table because the
+    version table is a guess, and the first one written here was wrong about
+    0.8.4. (#3313)
     """
     model_checker: dict = {
         "engine": engine,
         "targets": list(targets),
-        "showUnproved": True,
-        "showProvedSafe": True,
     }
+    model_checker.update(options if options is not None else _FULL_OPTIONS)
     if timeout_ms > 0:
         model_checker["timeout"] = timeout_ms
+    settings: dict = {
+        "modelChecker": model_checker,
+        "outputSelection": {},
+    }
+    if remappings:
+        settings["remappings"] = list(remappings)
     return {
         "language": "Solidity",
         "sources": {rel: {"content": text} for rel, text in sources},
-        "settings": {
-            "modelChecker": model_checker,
-            "outputSelection": {},
-        },
+        "settings": settings,
     }
+
+
+def _version_of(solc: Path | str) -> tuple[int, int, int]:
+    """The ``(major, minor, patch)`` of the *solc* binary, ``(0, 0, 0)`` on doubt."""
+    try:
+        proc = subprocess.run(
+            [str(solc), "--version"], capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (0, 0, 0)
+    m = re.search(r"Version:\s*(\d+)\.(\d+)\.(\d+)", proc.stdout or "")
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
+_CLAUSE_RE = re.compile(r"(\^|~|>=|<=|>|<|=)?\s*(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def pragma_allows(spec: str, version: tuple[int, int, int]) -> bool:
+    """Whether *version* satisfies a Solidity ``pragma solidity`` *spec*.
+
+    Handles the forms real contracts use: an exact pin (``0.8.7``), a caret
+    (``^0.8.0`` = ``>=0.8.0 <0.9.0``), a tilde, and space-separated bounds
+    (``>=0.7.0 <0.9.0``), with ``||`` between alternatives. An empty or
+    unparseable spec allows everything, which keeps the caller's behaviour the
+    same as before rather than skipping on a pragma this does not model.
+
+    Exists because the *literal* in the pragma is often a version nobody has
+    installed: on a ``^0.8.0`` target the old exact-match lookup found nothing,
+    fell back to whatever ``PATH`` held, and skipped, while a perfectly legal
+    0.8.30 sat in solc-select. (#3313)
+    """
+    spec = (spec or "").strip()
+    if not spec:
+        return True
+    for alternative in spec.split("||"):
+        clauses = _CLAUSE_RE.findall(alternative)
+        if not clauses:
+            continue
+        if all(_clause_allows(c, version) for c in clauses):
+            return True
+    return False
+
+
+def _clause_allows(
+    clause: tuple[str, str, str, str], version: tuple[int, int, int],
+) -> bool:
+    op, major, minor, patch = clause
+    base = (int(major), int(minor), int(patch or 0))
+    if op in (">=", ""):
+        # A bare literal inside a multi-clause spec is a lower bound; on its own
+        # it is an exact pin. `>=` covers both without a special case, because a
+        # lone exact pin is handled by the caret/upper-bound branch below only
+        # when an operator said so.
+        return version >= base if op == ">=" else version == base
+    if op == "=":
+        return version == base
+    if op == ">":
+        return version > base
+    if op == "<":
+        return version < base
+    if op == "<=":
+        return version <= base
+    if op == "^":
+        # ^0.8.7 is >=0.8.7 <0.9.0 (0.x treats the minor as the major).
+        upper = (base[0], base[1] + 1, 0) if base[0] == 0 else (base[0] + 1, 0, 0)
+        return base <= version < upper
+    if op == "~":
+        return base <= version < (base[0], base[1] + 1, 0)
+    return True
+
+
+def _pragma_specs(repo: Path, sources: list[tuple[str, str]]) -> list[str]:
+    """Every distinct ``pragma solidity`` expression across the in-scope sources.
+
+    All of them, not the first one: a real codebase mixes ``>=0.7.5``,
+    ``^0.8.0``, ``^0.8.7`` and one file pinned to exactly ``0.8.7``, and solc
+    compiles the set as a unit, so the only usable compiler is one every pragma
+    admits. Reading the first file alone picked 0.8.30 for such a target and
+    every source with a narrower pin then failed with "requires different
+    compiler version". (#3313)
+    """
+    specs: list[str] = []
+    seen: set[str] = set()
+    for rel, text in sources:
+        if not text:
+            try:
+                text = (repo / rel).read_text(errors="replace")
+            except OSError:
+                continue
+        m = _PRAGMA_RE.search(text)
+        if not m:
+            continue
+        spec = m.group(1).strip()
+        if spec and spec not in seen:
+            seen.add(spec)
+            specs.append(spec)
+    return specs
+
+
+def _allowed_by_all(specs: list[str], version: tuple[int, int, int]) -> bool:
+    return all(pragma_allows(spec, version) for spec in specs)
+
+
+def gather_remappings(repo: Path) -> list[str]:
+    """Import remappings for *repo*, including any nested project roots.
+
+    ``_dependency_remappings`` reads one directory's ``remappings.txt`` /
+    ``node_modules`` / ``lib``. A container repo keeps its sources under
+    ``code/<project>/contracts`` and its dependencies under
+    ``code/<project>/node_modules``, so asking only at the top returns ``[]``
+    and every ``@openzeppelin`` import fails to resolve, which reads on disk as
+    a compile error rather than as "the remapping search looked in one place".
+    :func:`source_roots` already knows where the real projects are (#3341), so
+    reuse it and ask each project directory as well. (#3313)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import source_roots
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _dependency_remappings,
+    )
+
+    out: list[str] = []
+    seen: set[str] = set()
+    roots = [repo] + [root.parent for root in source_roots(repo)]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in _dependency_remappings(root):
+            if entry not in seen:
+                seen.add(entry)
+                out.append(entry)
+    return out
+
+
+def probe_model_checker(solc: Path | str) -> tuple[dict | None, str]:
+    """Which ``modelChecker`` options *solc* accepts: ``(options, reason)``.
+
+    Compiles a three-line contract with the full option set and drops whatever
+    the compiler rejects, one ``JSONError`` at a time. ``(None, reason)`` means
+    the binary cannot run the model checker at all.
+
+    Probed rather than looked up in a version table because the table is a guess
+    and the first one written here was wrong: it read "targets and showUnproved
+    land in 0.8.4", so every run on a 0.8.4-pinned target died with
+    ``Unknown key "showUnproved"`` reported as a compile error. A probe costs one
+    fast solc invocation and is right for versions nobody tested. (#3313)
+    """
+    options = dict(_FULL_OPTIONS)
+    for _attempt in range(len(_FULL_OPTIONS) + 2):
+        payload = {
+            "language": "Solidity",
+            "sources": {"AuditCoreProbe.sol": {"content": _PROBE_SOURCE}},
+            "settings": {
+                "modelChecker": {"engine": "chc", "targets": ["assert"], **options},
+                "outputSelection": {},
+            },
+        }
+        try:
+            proc = subprocess.run(
+                [str(solc), "--standard-json"], input=json.dumps(payload),
+                capture_output=True, text=True, timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"solc could not be invoked ({exc.__class__.__name__})"
+        try:
+            body = json.loads(proc.stdout or "{}")
+        except ValueError:
+            return None, "solc returned no parseable Standard-JSON output"
+        unknown = _unknown_json_key(body)
+        if unknown is None:
+            return options, ""
+        if unknown not in options:
+            # The rejected key is one audit-core cannot drop (`targets`,
+            # `engine`): this compiler predates the interface entirely.
+            return None, (
+                f"solc rejects modelChecker.{unknown}, so its SMTChecker "
+                f"predates the interface audit-core drives"
+            )
+        del options[unknown]
+    return None, "solc rejected every model-checker option offered"
+
+
+def _unknown_json_key(body: dict) -> str | None:
+    """The key name from a solc ``JSONError: Unknown key "x"``, else ``None``."""
+    for entry in body.get("errors") or []:
+        if not isinstance(entry, dict) or entry.get("type") != "JSONError":
+            continue
+        m = re.search(r'Unknown key "([^"]+)"', str(entry.get("message") or ""))
+        if m:
+            return m.group(1)
+    return None
+
+
+def _suggested_version(specs: list[str]) -> str:
+    """A concrete solc version every *spec* admits and the checker supports."""
+    literals: list[tuple[int, int, int]] = []
+    for spec in specs:
+        for clause in _CLAUSE_RE.findall(spec):
+            literals.append((int(clause[1]), int(clause[2]), int(clause[3] or 0)))
+    for candidate in sorted(set(literals), reverse=True):
+        if _allowed_by_all(specs, candidate):
+            return ".".join(str(part) for part in candidate)
+    return ""
+
+
+def select_solc(
+    repo: Path, sources: list[tuple[str, str]],
+) -> tuple[Path | None, tuple[int, int, int], dict, str]:
+    """Pick the compiler to model-check with: ``(binary, version, options, reason)``.
+
+    Walks the locally cached compilers **newest first**, keeps the ones the
+    target's own pragmas all admit, and returns the first whose model checker
+    actually answers a probe (:func:`probe_model_checker`), along with the option
+    set that binary accepts.
+
+    Newest-allowed rather than ``shutil.which("solc")``: on a normal audit box
+    those differ by a lot. This repo's box carries 0.8.1 on ``PATH`` while
+    solc-select holds 0.8.4, 0.8.7 and 0.8.30, and 0.8.1 rejects the
+    model-checker options outright, so ``which`` alone turned every SMTChecker
+    run on this host into a ``JSONError`` reported as "compile error, likely
+    missing remappings". Newest-allowed also buys the ``showProvedSafe`` signal
+    wherever the pragma leaves room, which is the only way anything is ever
+    reported proven. (#3313)
+
+    Returns ``(None, version, {}, reason)`` when nothing usable is installed,
+    with *reason* naming what ruled the candidates out and a concrete
+    ``solc-select install`` for a version the pragma admits, so the artefact says
+    which compiler was missing rather than reporting the target as clean.
+    """
+    from audit_core.runner import installed_solc_versions, local_solc_binary
+
+    specs = _pragma_specs(repo, sources)
+    installed = installed_solc_versions()
+    allowed = [v for v in installed if _allowed_by_all(specs, v)]
+
+    probe_failure = ""
+    for ver in allowed:
+        binary = local_solc_binary(".".join(str(part) for part in ver))
+        if binary is None:
+            continue
+        options, why = probe_model_checker(binary)
+        if options is not None:
+            return binary, ver, options, ""
+        probe_failure = probe_failure or f"solc {'.'.join(map(str, ver))}: {why}"
+
+    on_path = shutil.which("solc")
+    if on_path and not allowed:
+        ver = _version_of(on_path)
+        if _allowed_by_all(specs, ver):
+            options, why = probe_model_checker(on_path)
+            if options is not None:
+                return Path(on_path), ver, options, ""
+            probe_failure = probe_failure or f"solc {'.'.join(map(str, ver))}: {why}"
+
+    if not installed and not on_path:
+        return None, (0, 0, 0), {}, "solc not found on PATH"
+    newest = max(installed, default=_version_of(on_path) if on_path else (0, 0, 0))
+    if allowed:
+        # A compiler the pragma allows exists; it just cannot model-check.
+        return None, newest, {}, probe_failure or (
+            "no installed solc the target pragma allows can run the model checker"
+        )
+    need = _suggested_version(specs)
+    fix = f" (fix: solc-select install {need})" if need else ""
+    return None, newest, {}, (
+        f"no installed solc satisfies the target pragmas "
+        f"({', '.join(specs) or 'none found'}); newest installed is "
+        f"{'.'.join(str(part) for part in newest)}{fix}"
+    )
 
 
 def _run_solc(
     solc: str, stdin: str, cwd: Path, timeout: int,
 ) -> subprocess.CompletedProcess:
-    """Invoke ``solc --standard-json`` feeding *stdin*; never raises on exit."""
+    """Invoke ``solc --standard-json`` feeding *stdin*; never raises on exit.
+
+    ``--allow-paths`` is what lets the Standard-JSON reader open the files the
+    remappings point at. Without it solc resolves the import correctly and then
+    refuses to read it ("File outside of allowed directories"), which is the
+    same 36 errors as having no remappings at all. ``--base-path`` is
+    deliberately **not** passed: it re-roots resolution and reintroduces the
+    not-found errors on both 0.8.7 and 0.8.30. (#3313)
+    """
     return subprocess.run(
-        [solc, "--standard-json"],
+        [solc, "--standard-json", "--allow-paths", str(cwd)],
         cwd=cwd,
         input=stdin,
         capture_output=True,
@@ -507,6 +857,7 @@ def run_smtchecker(
     engine: str = "chc",
     timeout: int = 0,
     skip_tools: bool = False,
+    respect_primary: bool = True,
 ) -> dict:
     """Run solc's SMTChecker over the in-scope sources and fold the result.
 
@@ -520,6 +871,30 @@ def run_smtchecker(
     *output_dir* is accepted for interface parity with the other p5 tools; the
     Standard-JSON payload is not persisted.
     """
+
+    if respect_primary and not skip_tools:
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            PRIMARY,
+            primary_verdict_reason,
+        )
+        # "" means the primary DID deliver, so no fallback is needed. SMTChecker
+        # answers a bounded-model question about the source; a discharged CVL
+        # rule is a statement about the intended policy, and re-deriving a weaker
+        # form of it alongside dilutes the verdict. (#3348)
+        if not primary_verdict_reason(output_dir):
+            return {
+                "tool": "smtchecker", "available": False, "ran": False,
+                "ok": False,
+                "skippedReason": (
+                    f"{PRIMARY} already delivered a usable verdict, and "
+                    f"SMTChecker is a fallback: it reasons about the source "
+                    f"under a bounded model rather than about the intended "
+                    f"policy. It runs automatically when {PRIMARY} degrades. "
+                    f"Pass respect_primary=False to run it anyway"
+                ),
+                "engine": engine, "violations": [], "provenProperties": [],
+                "testRuns": [],
+            }
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     repo = Path(repo)
@@ -540,12 +915,23 @@ def run_smtchecker(
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
         return result
-    solc = shutil.which("solc")
-    if solc is None:
-        result["skippedReason"] = "solc not found on PATH"
+    solc_path, version, options, why = select_solc(repo, sources)
+    if solc_path is None:
+        result["skippedReason"] = why
         return result
+    solc = str(solc_path)
+    result["solc"] = ".".join(str(part) for part in version)
+    can_prove = _PROVED_SAFE in options
+    if not can_prove:
+        # Without showProvedSafe nothing can be reported proven (#1817 forbids
+        # inferring it from silence), so this compiler can only ever refute.
+        result["provenSafeSupported"] = False
 
-    stdin = json.dumps(build_standard_json(sources, engine, targets, timeout))
+    remappings = gather_remappings(repo)
+    stdin = json.dumps(build_standard_json(
+        sources, engine, targets, timeout,
+        remappings=remappings, options=options,
+    ))
     wall = 900 if timeout <= 0 else max(900, timeout // 1000 + 120)
     try:
         proc = _run_solc(solc, stdin, repo, wall)
@@ -563,10 +949,16 @@ def run_smtchecker(
     # A compile error means SMTChecker never analysed the contract, so an empty
     # findings list is not proof — bail instead of reporting every target proven.
     if _has_solc_error(stdout_or_out):
+        # Naming the compiler's own first error is the difference between a
+        # reader fixing the right thing and chasing remappings that are already
+        # correct: this target's real failure is a solc 0.8.7 SMTEncoder ICE,
+        # which the old blanket "likely missing remappings" text hid. (#3313)
+        detail = first_solc_error(stdout_or_out)
         result["skippedReason"] = (
-            "solc reported a compile error (SMTChecker did not run — likely "
-            "missing remappings/dependencies); no properties proven"
-        )
+            f"solc {result.get('solc') or ''} reported a compile error, so "
+            f"SMTChecker did not run and no property was proven: "
+            f"{detail or 'no diagnostic text'}"
+        ).replace("solc  ", "solc ")
         return result
     result["ran"] = True
     parsed = parse_smtchecker_output(stdout_or_out)
@@ -587,16 +979,119 @@ def run_smtchecker(
     recognised = bool(findings or proven)
     result["ok"] = not findings and recognised
     if not recognised and not result.get("skippedReason"):
-        result["skippedReason"] = (
-            "solc ran but emitted no SMTChecker verdicts (no warning and no "
-            "proved-safe diagnostic); nothing was discharged, so this is not a "
-            "clean result — enable modelChecker.showProvedSafe and confirm the "
-            "compiler ships an SMT solver"
-        )
+        if not can_prove:
+            result["skippedReason"] = (
+                f"solc {result['solc']} does not accept "
+                f"modelChecker.{_PROVED_SAFE}, so it can refute but never "
+                f"prove; it emitted no warning either, which is not evidence "
+                f"the targets hold (fix: solc-select install a newer solc the "
+                f"target pragma allows)"
+            )
+        else:
+            result["skippedReason"] = (
+                "solc ran but emitted no SMTChecker verdicts (no warning and no "
+                "proved-safe diagnostic); nothing was discharged, so this is not a "
+                "clean result. Enable modelChecker.showProvedSafe and confirm the "
+                "compiler ships an SMT solver"
+            )
     return result
 
 
 # -- folding -----------------------------------------------------------------
+
+
+#: SMTChecker over-approximates, so a diagnostic without a concrete
+#: counterexample is a *may*, not a *must*. Blanket-High on every one of them
+#: would be the largest false-positive injection this repo has shipped into p3,
+#: so the counterexample is what earns the higher severity. (#3313)
+_CEX_SEVERITY = "high"
+_NO_CEX_SEVERITY = "medium"
+
+
+def build_run(result: dict) -> StaticAnalysisRun:
+    """The p3 static-analysis run row for an SMTChecker result.
+
+    SMTChecker's output is triage-shaped (overflow, underflow, div-by-zero,
+    out-of-bounds, unreachable ``assert``), so it belongs beside the other p3
+    detectors rather than arriving two phases after manual review. (#3313)
+
+    Three things this must get right, each of which is a way the row could lie:
+
+    * a location-less diagnostic is **dropped**, not folded with ``file: ""``.
+      ``validate`` treats an empty ``file`` as an error and ``line < 1`` as a
+      warning, so folding contract-level summary rows unfiltered would add
+      plumbing noise to every audit's validation report;
+    * the ``skippedReason`` reaches disk as ``status``/``error``. solc without
+      z3, a compile error, and ran-but-no-verdicts all currently produce
+      nothing on disk, which is indistinguishable from a clean run;
+    * severity is earned, per :data:`_CEX_SEVERITY`.
+    """
+    from audit_core.models import StaticAnalysisFinding, StaticAnalysisRun
+
+    findings: list[StaticAnalysisFinding] = []
+    dropped = 0
+    for entry in result.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        file = str(entry.get("file") or "").strip()
+        try:
+            line = int(entry.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if not file or line < 1:
+            dropped += 1
+            continue
+        cex = str(entry.get("counterexample") or "").strip()
+        findings.append(StaticAnalysisFinding(
+            detector=str(entry.get("target") or "smtchecker"),
+            severity=_CEX_SEVERITY if cex else _NO_CEX_SEVERITY,
+            rawSeverity=f"solc {entry.get('code') or ''}"
+                        f"/{entry.get('engine') or ''}".strip("/"),
+            file=file,
+            line=line,
+            description=str(entry.get("message") or "")[:500],
+            confidence="high" if cex else "medium",
+        ))
+
+    reason = str(result.get("skippedReason") or "").strip()
+    limitation = ""
+    if dropped:
+        limitation = (
+            f"{dropped} SMTChecker diagnostic(s) carried no resolvable "
+            f"file:line and were not folded"
+        )
+    return StaticAnalysisRun(
+        tool="smtchecker",
+        command=f"solc --model-checker-engine {result.get('engine') or 'chc'}",
+        pathFilters=[],
+        findings=findings,
+        returnCode=None,
+        # A run that could not decide anything is an error, not a clean pass:
+        # "empty != clean" is the whole reason this row exists.
+        status="error" if reason else "ok",
+        error=reason,
+        coverageLimitation=limitation,
+    )
+
+
+def fold_into_static_analysis(existing: dict | None, result: dict) -> dict:
+    """Fold an SMTChecker run into ``p3_automated_triage/static-analysis.json``.
+
+    Merges by tool through :func:`_sa_merge.merge_into`, so a re-run replaces
+    the smtchecker row instead of stacking a duplicate beside it.
+
+    ``degraded`` is deliberately **not** set here. ``merge_into`` OR-s that flag
+    across producers, and ``phase_closure.status_after_run`` keys
+    ``standard_static_analyzers`` / ``custom_pattern_matching`` /
+    ``mythril_analysis`` / ``scan_all`` off it, so one degraded SMTChecker run
+    would mark all four ERRORED and make p3 uncloseable. This run reports its
+    own failure in its own row instead. (#3313)
+    """
+    from audit_core.models import StaticAnalysis
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+
+    incoming = StaticAnalysis(runs=[build_run(result)]).to_dict()
+    return merge_into(existing, incoming)
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

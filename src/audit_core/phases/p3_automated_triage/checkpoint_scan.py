@@ -268,7 +268,7 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
                         f"function {name}",
                         f"{name} is a hand-rolled checkpoint binary search where "
                         f"{why}; voting power is read from the wrong block at a "
-                        "checkpoint boundary — mirror the OZ `Checkpoints` "
+                        "checkpoint boundary. Mirror the OZ `Checkpoints` "
                         "upper-lookup (strict `>`, `low = mid + 1`, `high = mid`, "
                         "`high == 0 ? 0 : ...`)"))
 
@@ -288,7 +288,7 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
                     f"{name} overrides the ERC20Votes transfer hook but never calls "
                     "`_moveVotingPower` / `_moveDelegateVotes` (nor "
                     "`_transferVotingUnits`); transferring the token leaves the "
-                    "delegatee's checkpoint stale or double-counted — move the "
+                    "delegatee's checkpoint stale or double-counted. Move the "
                     "delegated voting power on every transfer"))
 
         # 10.8b delegation is defined but there is no move-on-transfer hook at all.
@@ -309,7 +309,7 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
                 "defines delegation and checkpoint machinery but overrides no "
                 "`_afterTokenTransfer` / `_update` hook, so a plain token transfer "
                 "never moves the delegatee's voting checkpoint (stale delegated "
-                "power) — add the move-on-transfer hook"))
+                "power). Add the move-on-transfer hook"))
     return issues
 
 

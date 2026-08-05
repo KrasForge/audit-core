@@ -364,8 +364,8 @@ def _extract_addresses(scope: dict) -> list[dict]:
     # silently empty layer. (#3113)
     if not isinstance(chains, list):
         _log(
-            f"scope.chains is {type(chains).__name__}, not a list — "
-            "no on-chain targets extracted"
+            f"scope.chains is {type(chains).__name__}, not a list, so "
+            "no on-chain targets were extracted"
         )
         return entries
     for chain in chains:
@@ -937,7 +937,7 @@ def _run_diffyscan(
     Returns raw output string.
     """
     if not which("diffyscan"):
-        _log("diffyscan not found — skipping")
+        _log("diffyscan not found, skipping")
         return ""
     _log(f"diffyscan {address} vs {contract_path}")
 
@@ -964,7 +964,7 @@ def _run_diffyscan(
             json.dump(config, f)
             config_path = f.name
     except OSError as exc:
-        _log(f"diffyscan: could not write temp config ({exc}) — skipping")
+        _log(f"diffyscan: could not write temp config ({exc}), skipping")
         return ""
 
     try:
@@ -1280,8 +1280,8 @@ def run_similarity_fingerprint(
             # found nothing. (#3249)
             results.append(SimilarityFingerprint(
                 notes=(
-                    "slither-simil not installed — function-level similarity "
-                    "not evaluated"
+                    "slither-simil not installed, so function-level similarity "
+                    "was not evaluated"
                 ),
                 source="slither-simil",
             ))
@@ -1309,7 +1309,7 @@ def run_similarity_fingerprint(
                 # A hit whose name/score could not be read is counted, never
                 # scored at a made-up strength. (#3249)
                 note_bits.append(
-                    f"{unread} carried no readable name/score — not scored"
+                    f"{unread} carried no readable name/score: not scored"
                 )
             if dropped:
                 note_bits.append(

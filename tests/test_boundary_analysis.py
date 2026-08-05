@@ -584,7 +584,7 @@ def test_promoted_bug_classes_select_p3_rule_categories(tmp_path):
 # ── #2532 — a recorded mitigation is not the risk it mitigates ─────────────
 
 #: the literal boundary p1 `control_plane_scan` emits for ANY repo using a guard
-_GUARD_PRESENT = "reentrancy guard → contract (nonReentrant / ReentrancyGuard present)"
+_GUARD_PRESENT = "reentrancy guard to contract (nonReentrant / ReentrancyGuard present)"
 
 
 def test_present_guard_boundary_raises_no_reentrancy_cluster(tmp_path):
@@ -629,8 +629,8 @@ def test_unrelated_present_marker_is_not_suppressed(tmp_path):
     risk", where "present" reports the RISK. A whole-text presence check would
     have silently dropped that cluster too. (#2532)"""
     tm = {"trustBoundaries": [
-        {"name": "selfdestruct → contract "
-                 "(self-destruct present — fund-loss / metamorphic risk)"},
+        {"name": "selfdestruct to contract "
+                 "(self-destruct present: fund-loss / metamorphic risk)"},
     ]}
     result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
     names = [c.name for c in result.riskClusters]

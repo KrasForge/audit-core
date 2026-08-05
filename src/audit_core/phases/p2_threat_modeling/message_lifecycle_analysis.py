@@ -189,7 +189,7 @@ def _detect_duplicate_transitions(
         count = seen.get(key, 0) + 1
         seen[key] = count
         if count == 2:
-            dupes.append(f"Duplicate transition: {t.fromState} → {t.toState} via '{t.action}'")
+            dupes.append(f"Duplicate transition: {t.fromState} to {t.toState} via '{t.action}'")
     return dupes
 
 
@@ -355,7 +355,7 @@ def _gen_verify_twice(
     return [EdgeCaseScenario(
         id="", title="Verify twice",
         preconditions=["Message already in 'verified' state"],
-        transitionSequence=["sent→verified", "verified→verified (replay)"],
+        transitionSequence=["sent to verified", "verified to verified (replay)"],
         safetyInvariant="Verification must be idempotent or rejected on second call",
         failureMode="Double-verification may reset commit-ready flag or corrupt state",
         severityHypothesis="High",
@@ -377,7 +377,7 @@ def _gen_commit_twice(
     return [EdgeCaseScenario(
         id="", title="Commit twice",
         preconditions=["Message already in 'committed' state"],
-        transitionSequence=["verified→committed", "committed→committed (replay)"],
+        transitionSequence=["verified to committed", "committed to committed (replay)"],
         safetyInvariant="Commit must be idempotent or rejected on second call",
         failureMode="Double-commit may overwrite stored payload or re-lock funds",
         severityHypothesis="Critical",
@@ -399,7 +399,7 @@ def _gen_clear_twice(
     return [EdgeCaseScenario(
         id="", title="Clear twice",
         preconditions=["Message already in 'cleared' state"],
-        transitionSequence=["delivered→cleared", "cleared→cleared (replay)"],
+        transitionSequence=["delivered to cleared", "cleared to cleared (replay)"],
         safetyInvariant="Clear must consume nonce exactly once",
         failureMode="Double-clear may release escrow or mint tokens twice",
         severityHypothesis="Critical",
@@ -421,7 +421,7 @@ def _gen_replay_same_nonce(
     return [EdgeCaseScenario(
         id="", title="Replay under same nonce",
         preconditions=["Nonce N already consumed for this channel"],
-        transitionSequence=["send(nonce=N)", "verify(nonce=N)", "commit(nonce=N) — should fail"],
+        transitionSequence=["send(nonce=N)", "verify(nonce=N)", "commit(nonce=N): should fail"],
         safetyInvariant="Each nonce must be accepted at most once per channel",
         failureMode="Nonce reuse allows full message replay",
         severityHypothesis="Critical",
@@ -443,7 +443,7 @@ def _gen_replay_same_guid(
     return [EdgeCaseScenario(
         id="", title="Replay under same GUID",
         preconditions=["GUID G already recorded as delivered"],
-        transitionSequence=["send(guid=G)", "deliver(guid=G) — should fail"],
+        transitionSequence=["send(guid=G)", "deliver(guid=G): should fail"],
         safetyInvariant="Each GUID must be delivered at most once",
         failureMode="GUID reuse allows message replay if nonce check is separate",
         severityHypothesis="High",
@@ -465,7 +465,7 @@ def _gen_same_payload_different_guid(
     return [EdgeCaseScenario(
         id="", title="Same payload under different GUID",
         preconditions=["Payload P delivered under GUID G1"],
-        transitionSequence=["send(guid=G2, payload=P)", "deliver(guid=G2) — may succeed"],
+        transitionSequence=["send(guid=G2, payload=P)", "deliver(guid=G2): may succeed"],
         safetyInvariant="Duplicate payload should be handled by application-level idempotency",
         failureMode="Semantically duplicate execution if receiver lacks payload dedup",
         severityHypothesis="Medium",
@@ -487,7 +487,7 @@ def _gen_out_of_order_nonce(
     return [EdgeCaseScenario(
         id="", title="Out-of-order nonce progression",
         preconditions=["Nonce N is expected next"],
-        transitionSequence=["send(nonce=N+1)", "verify(nonce=N+1) — nonce gap"],
+        transitionSequence=["send(nonce=N+1)", "verify(nonce=N+1): nonce gap"],
         safetyInvariant="Protocol must either enforce strict ordering or handle gaps safely",
         failureMode="Skipped nonce may block channel or allow selective message censorship",
         severityHypothesis="High",
@@ -543,7 +543,7 @@ def _gen_malformed_encoding(
     return [EdgeCaseScenario(
         id="", title="Malformed or ambiguous encoding",
         preconditions=["Packet uses ABI/Borsh/XDR encoding"],
-        transitionSequence=["send(malformed_payload)", "verify — may pass", "deliver — decode fails or truncates"],
+        transitionSequence=["send(malformed_payload)", "verify: may pass", "deliver: decode fails or truncates"],
         safetyInvariant="Decoder must reject all non-canonical encodings before state changes",
         failureMode="Partial decode may execute with truncated or misinterpreted arguments",
         severityHypothesis="High",
@@ -565,7 +565,7 @@ def _gen_truncated_payload(
     return [EdgeCaseScenario(
         id="", title="Truncated payload acceptance",
         preconditions=["Payload shorter than declared length"],
-        transitionSequence=["send(truncated_payload)", "verify — may pass", "deliver — silent truncation"],
+        transitionSequence=["send(truncated_payload)", "verify: may pass", "deliver: silent truncation"],
         safetyInvariant="Payload length must be validated before decode",
         failureMode="Truncated payload may zero-fill missing fields or skip validation",
         severityHypothesis="High",
@@ -588,7 +588,7 @@ def _gen_dual_valid_encoding(
         id="", title="Dual-valid encodings for same logical message",
         preconditions=["Encoding format permits multiple valid serialisations of same data"],
         transitionSequence=["send(encoding_A)", "payload_hash(encoding_A) != payload_hash(encoding_B)",
-                            "send(encoding_B) — treated as distinct message"],
+                            "send(encoding_B): treated as distinct message"],
         safetyInvariant="Payload identity must be canonical; hash must be over normalised form",
         failureMode="Non-canonical encoding allows bypass of dedup / replay checks",
         severityHypothesis="Medium",
@@ -610,7 +610,8 @@ def _gen_callback_replay(
     return [EdgeCaseScenario(
         id="", title="Callback replay via retry path",
         preconditions=["Message delivered, callback failed, retry enabled"],
-        transitionSequence=["delivered→retried", "retried→delivered (callback re-executes)"],
+        transitionSequence=["delivered to retried",
+                            "retried to delivered (callback re-executes)"],
         safetyInvariant="Callback must be idempotent or guarded against re-execution",
         failureMode="Retry path re-executes callback that already had side effects",
         severityHypothesis="Critical",
@@ -659,7 +660,7 @@ _DEFAULT_REPLAY_CLASSES: list[ReplayClass] = [
 
 def _compute_risk_summary(edge_cases: list[EdgeCaseScenario]) -> str:
     if not edge_cases:
-        return "No edge cases detected — low messaging risk (heuristic)."
+        return "No edge cases detected: low messaging risk (heuristic)."
     counts: dict[str, int] = {}
     for e in edge_cases:
         sev = e.severityHypothesis or "Unknown"
@@ -670,7 +671,7 @@ def _compute_risk_summary(edge_cases: list[EdgeCaseScenario]) -> str:
     level = top_sev.upper()
     parts = [f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -severity_rank(kv[0]))]
     return (
-        f"Heuristic risk: {level} — "
+        f"Heuristic risk: {level}. "
         f"{len(edge_cases)} edge case(s): {', '.join(parts)}. "
         "Severities are hypotheses, not confirmed findings."
     )
@@ -731,11 +732,11 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
         or ch.destChain
         or ch.identityFields
     ):
-        lines.append(f"- **Channel ID:** {ch.channelId or '—'}")
-        lines.append(f"- **Protocol:** {ch.protocol or '—'}")
-        lines.append(f"- **Version:** {ch.version or '—'}")
-        lines.append(f"- **Source chain:** {ch.sourceChain or '—'}")
-        lines.append(f"- **Dest chain:** {ch.destChain or '—'}")
+        lines.append(f"- **Channel ID:** {ch.channelId or 'none'}")
+        lines.append(f"- **Protocol:** {ch.protocol or 'none'}")
+        lines.append(f"- **Version:** {ch.version or 'none'}")
+        lines.append(f"- **Source chain:** {ch.sourceChain or 'none'}")
+        lines.append(f"- **Dest chain:** {ch.destChain or 'none'}")
         if ch.identityFields:
             lines.append(f"- **Identity fields:** {', '.join(ch.identityFields)}")
     else:
@@ -748,7 +749,7 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
     lines.append("| From | Action | To | Guard |")
     lines.append("|------|--------|----|-------|")
     for t in report.transitions:
-        lines.append(f"| {t.fromState} | {t.action} | {t.toState} | {t.guard or '—'} |")
+        lines.append(f"| {t.fromState} | {t.action} | {t.toState} | {t.guard or 'none'} |")
     lines.append("")
 
     # States
@@ -772,7 +773,7 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
         lines.append("## Unreachable Lifecycle States")
         lines.append("")
         lines.append(
-            "States a message can never enter from the entry state — a modelling / "
+            "States a message can never enter from the entry state, a modelling / "
             "wiring bug:")
         lines.append("")
         for us in report.unreachableStates:
@@ -799,7 +800,7 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
         lines.append("## Highest-Priority Replay / Order Scenarios")
         lines.append("")
         for ec in priority:
-            lines.append(f"### {ec.id} — {ec.title}")
+            lines.append(f"### {ec.id}: {ec.title}")
             lines.append("")
             lines.append(f"**Severity hypothesis:** {ec.severityHypothesis}")
             lines.append("")
@@ -877,16 +878,24 @@ def analyze_message_lifecycle(
     states = list(inp.states) if inp.states else []
     transitions = list(inp.transitions) if inp.transitions else []
 
+    # Where the lifecycle came from decides what the edge cases are evidence
+    # ABOUT. Falling back to the default states silently made every edge case a
+    # statement about the tool's own template rather than about this contract:
+    # 11 verify/commit/clear scenarios were reported for a bridge that has no
+    # such states. (#3313)
+    lifecycle_source = "target" if (states and transitions) else ""
     if not states or not transitions:
         protocol = (inp.channel.protocol or "").strip().lower()
         registered = get_protocol_lifecycle(protocol) if protocol else None
         if registered is not None:
             _log(f"using registered lifecycle for protocol '{protocol}'")
+            lifecycle_source = "registered-protocol"
             if not states:
                 states = list(registered[0])
             if not transitions:
                 transitions = list(registered[1])
         else:
+            lifecycle_source = "default-template"
             if not states:
                 states = list(_DEFAULT_STATES)
             if not transitions:
@@ -914,9 +923,17 @@ def analyze_message_lifecycle(
         hits = gen(inp, states, transitions, state_idx, surfaces)
         for ec in hits:
             ec.id = f"MLA-{idx:03d}"
+            ec.derivedFrom = (
+                "target" if lifecycle_source == "target" else "template")
             edge_cases.append(ec)
             idx += 1
 
+    if lifecycle_source != "target" and edge_cases:
+        _log(
+            f"WARNING: no lifecycle states were extracted from the target, so "
+            f"all {len(edge_cases)} edge case(s) describe the "
+            f"{lifecycle_source} lifecycle, not this contract"
+        )
     _log(f"identified {len(edge_cases)} edge case(s)")
 
     risk_summary = _compute_risk_summary(edge_cases)

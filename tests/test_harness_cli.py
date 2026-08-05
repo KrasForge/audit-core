@@ -1,4 +1,10 @@
-"""Tests for the gen-invariants CLI command and MCP tool (#253)."""
+"""Tests for the invariant-suite CLI command and MCP tool (#3313).
+
+Replaces the gen-invariants wiring tests: that tool emitted one unimplemented
+stub per derived property and encoded 0 of 2705 across ten engagements, so it
+was removed rather than rewired. These cover the CLI/MCP surface of what took
+its place — the consolidated invariants compiled into fuzz + formal harnesses.
+"""
 
 from __future__ import annotations
 
@@ -9,81 +15,89 @@ from pathlib import Path
 
 from audit_core.cli import main
 
-VAULT = """
-pragma solidity ^0.8.13;
-contract Vault {
-    function deposit(uint256 assets, address receiver) public returns (uint256) {}
-    function withdraw(uint256 assets) external returns (uint256) {}
-    function totalAssets() public view returns (uint256) {}
+CONSOLIDATED = {
+    "invariants": [
+        {"id": "INV-001", "description": "assets never below debt",
+         "expression": "target.totalAssets() >= target.totalDebt()",
+         "evidence": "hand-recorded", "locus": "Vault", "witness": ""},
+        {"id": "INV-002", "description": "only owner may set the fee",
+         "expression": "", "evidence": "policy", "locus": "Vault"},
+        {"id": "INV-003", "description": "node is never its own successor",
+         "expression": "target.next(1) != 1", "evidence": "proven-violable",
+         "locus": "Vault", "witness": "test/poc/PocSelfLoop.t.sol"},
+    ]
 }
-"""
 
 
-def _repo(tmp_path: Path) -> Path:
+def _repo(tmp_path: Path, *, consolidated: dict | None = None) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
-    (repo / "src" / "Vault.sol").write_text(VAULT)
+    (repo / "src" / "Vault.sol").write_text("pragma solidity ^0.8.13;\n")
+    p5 = repo / "audit-output" / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "invariants-consolidated.json").write_text(
+        json.dumps(CONSOLIDATED if consolidated is None else consolidated))
     return repo
 
 
-def _with_invariants(out: Path) -> None:
-    d = out / "p2_threat_modeling"
-    d.mkdir(parents=True)
-    (d / "invariants.json").write_text(json.dumps({
-        "accounting": [{"id": "solvency",
-                        "expression": "target.totalAssets() >= 0",
-                        "description": "assets non-negative"}],
-        "authorization": [], "lifecycle": [], "economic": [],
-    }))
+def _artifact(repo: Path) -> dict:
+    return json.loads(
+        (repo / "audit-output" / "p5_dynamic_analysis" / "invariant-suite.json")
+        .read_text())
 
 
-def test_cli_generates_suite_and_manifest(tmp_path, monkeypatch):
+def test_cli_writes_fuzz_and_formal_harnesses(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
-    out = tmp_path / "out"
-    _with_invariants(out)
-    monkeypatch.setattr(
-        sys, "argv",
-        ["audit-core", "gen-invariants", str(repo), "--output-dir", str(out)],
-    )
+    monkeypatch.setattr(sys, "argv", ["audit-core", "invariant-suite", str(repo)])
     main()
-    assert (repo / "test" / "audit-core" / "Handler.sol").is_file()
-    suite = repo / "test" / "audit-core" / "Invariants.t.sol"
-    assert "invariant_solvency" in suite.read_text()
 
-    tw = json.loads((out / "p5_dynamic_analysis" / "test-workspace.json").read_text())
-    assert tw["handlerScaffolds"][0]["contract"] == "Vault"
-    assert "test/audit-core/Handler.sol" in tw["invariantHarnesses"]
+    art = _artifact(repo)
+    assert art["status"] == "generated"
+    assert art["encoded"] == 2          # the prose-only entry earns nothing
+    assert art["targetType"] == "Vault"
+
+    test_dir = repo / "test" / "audit-core"
+    assert (test_dir / "ConsolidatedInvariants.t.sol").is_file()
+    assert (test_dir / "EchidnaConsolidated.sol").is_file()
+    assert (test_dir / "HalmosConsolidated.t.sol").is_file()
 
 
-def test_cli_run_folds_test_results(tmp_path, monkeypatch):
-    from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
-
+def test_cli_emits_a_regression_gate_for_proven_properties(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
-    out = tmp_path / "out"
-    _with_invariants(out)
-
-    class _Proc:
-        returncode = 1
-        stdout = "[FAIL. Reason: solvency] invariant_solvency() (runs: 1)"
-        stderr = ""
-
-    monkeypatch.setattr(ih, "which", lambda name: True)
-    monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
-    monkeypatch.setattr(
-        sys, "argv",
-        ["audit-core", "gen-invariants", str(repo), "--output-dir", str(out), "--run"],
-    )
+    monkeypatch.setattr(sys, "argv", ["audit-core", "invariant-suite", str(repo)])
     main()
-    tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
-    assert tr["violations"][0]["property"] == "invariant_solvency"
+    regression = repo / "test" / "audit-core" / "RegressionInvariants.t.sol"
+    assert regression.is_file()
+    assert "PocSelfLoop.t.sol" in regression.read_text()
 
 
-def test_mcp_tool_writes_workspace(tmp_path):
-    from audit_core.mcp_server import gen_invariants
+def test_cli_writes_nothing_when_no_property_is_encodable(tmp_path, monkeypatch):
+    # The failure this tool exists to avoid: a directory of unimplemented
+    # bodies reads as coverage while asserting nothing.
+    repo = _repo(tmp_path, consolidated={"invariants": [
+        {"id": "INV-001", "description": "prose", "expression": "",
+         "evidence": "policy"},
+    ]})
+    monkeypatch.setattr(sys, "argv", ["audit-core", "invariant-suite", str(repo)])
+    main()
+    assert _artifact(repo)["status"] == "no-encodable-properties"
+    assert not (repo / "test" / "audit-core").exists()
+
+
+def test_cli_honours_an_explicit_test_dir(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    dest = tmp_path / "elsewhere"
+    monkeypatch.setattr(sys, "argv", [
+        "audit-core", "invariant-suite", str(repo), "--test-dir", str(dest)])
+    main()
+    assert (dest / "ConsolidatedInvariants.t.sol").is_file()
+
+
+def test_mcp_tool_writes_the_artifact(tmp_path):
+    from audit_core.mcp_server import invariant_suite
 
     repo = _repo(tmp_path)
-    out = tmp_path / "out"
-    _with_invariants(out)
-    manifest = asyncio.run(gen_invariants(str(repo), str(out)))
-    assert manifest["contract"] == "Vault"
-    assert (repo / "test" / "audit-core" / "Invariants.t.sol").is_file()
+    result = asyncio.run(invariant_suite(repo=str(repo)))
+    body = result.get("summary", result)
+    assert body["status"] == "generated"
+    assert (repo / "test" / "audit-core" / "ConsolidatedInvariants.t.sol").is_file()

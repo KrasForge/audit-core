@@ -17,6 +17,14 @@ entitled to is dispatched even when another session narrowed the shared registry
 ``tools/list`` remains shared, because FastMCP serves it from one registry dict,
 so the *advertised* surface is still last-writer-wins and ``set_phase`` says so.
 ``TestPerSessionPhase`` pins both halves so neither is mistaken for the other.
+
+That per-session guarantee had a hole, closed in #3348: a session which had
+never called ``set_phase`` fell back to ``_active_groups``, and since every
+``set_phase`` overwrites that, "the process default" was really "whatever phase
+the last session chose". Two concurrent audits on one server were enough — one
+shell finishing at p9 left a second shell working in p3 with every call refused,
+and its operator dropped to the CLI mid-audit. The fallback is now a separate
+startup-only default that ``set_phase`` never moves.
 """
 
 from __future__ import annotations
@@ -247,12 +255,77 @@ class TestPerSessionPhase:
         assert "otherSessionPhases" not in result
         assert "warning" not in result
 
-    def test_a_session_that_never_set_a_phase_uses_the_process_default(self) -> None:
-        """Startup `--phase` / AUDIT_CORE_MCP_PHASES must still apply."""
+    def test_a_session_that_never_set_a_phase_uses_the_startup_default(self) -> None:
+        """Startup `--phase` / AUDIT_CORE_MCP_PHASES must still apply.
+
+        This is what the test always claimed to check. Its body checked
+        something else: it had session A call `set_phase` and asserted a fresh
+        session inherited *that*, which is the defect, not the requirement. The
+        startup default is now its own state and is the only thing a fresh
+        session is held to. (#3348)
+        """
+        original = m._default_groups
+        try:
+            m._default_groups = {"p3"}          # as `--phase p3` would set it
+            fresh = _FakeCtx(_FakeSession("FRESH"))
+            assert m._groups_for_session(m._session_key(fresh)) == {"p3"}
+        finally:
+            m._default_groups = original
+
+    def test_another_sessions_phase_does_not_leak_to_a_fresh_session(self) -> None:
+        """The live failure. (#3348)
+
+        `_groups_for_session` fell back to `_active_groups`, which every
+        `set_phase` overwrites — so "the process default" silently became
+        "whatever phase the last session chose". With one shell's audit ending
+        at p9, a second shell working in p3 had every p3 call refused, and its
+        operator abandoned the MCP surface for the CLI mid-audit.
+        """
+        a = _FakeCtx(_FakeSession("A"))
+        self._call("set_phase", {"phase": "p9"}, a)
+        fresh = _FakeCtx(_FakeSession("FRESH"))
+        assert m._groups_for_session(m._session_key(fresh)) is None, (
+            "a session that never narrowed must not inherit another's phase"
+        )
+
+    def test_a_fresh_session_can_still_call_a_tool_outside_the_other_phase(self):
+        """The symptom, end to end: A on p9, FRESH calls a p3 tool."""
+        a = _FakeCtx(_FakeSession("A"))
+        self._call("set_phase", {"phase": "p9"}, a)
+        assert "scan_all" not in m.mcp._tool_manager._tools   # listing is p9
+        fresh = _FakeCtx(_FakeSession("FRESH"))
+        self._call("scan_all", {"repo": "/tmp"}, fresh)       # must not raise
+
+    def test_list_tool_groups_reports_the_callers_own_phase(self) -> None:
+        """The diagnostic must answer "what phase am I in", not "what did the
+        last session pick". Reporting the shared listing is what hid a
+        cross-session phase leak from the operator debugging it. (#3348)"""
+        a, b = _FakeCtx(_FakeSession("A")), _FakeCtx(_FakeSession("B"))
+        self._call("set_phase", {"phase": "p3"}, a)
+        self._call("set_phase", {"phase": "p9"}, b)
+        seen = self._call("list_tool_groups", {}, a)
+        assert seen["activeGroups"] == ["p3"], "A must be told it is on p3"
+        assert seen["advertisedGroups"] == ["p9"], "and that the listing is p9"
+        assert "note" in seen
+
+    def test_list_tool_groups_is_quiet_when_the_listing_agrees(self) -> None:
         a = _FakeCtx(_FakeSession("A"))
         self._call("set_phase", {"phase": "p3"}, a)
-        fresh = _FakeCtx(_FakeSession("FRESH"))
-        assert m._groups_for_session(m._session_key(fresh)) == {"p3"}
+        seen = self._call("list_tool_groups", {}, a)
+        assert seen["activeGroups"] == ["p3"]
+        assert "advertisedGroups" not in seen
+        assert "note" not in seen
+
+    def test_set_phase_does_not_move_the_startup_default(self) -> None:
+        original = m._default_groups
+        try:
+            m._default_groups = None
+            self._call("set_phase", {"phase": "p5"}, _FakeCtx(_FakeSession("A")))
+            assert m._default_groups is None, (
+                "set_phase must move the listing, never the startup default"
+            )
+        finally:
+            m._default_groups = original
 
     def test_no_context_falls_back_to_the_default_session(self) -> None:
         """The in-process `mcp.call_tool` path must behave exactly as before."""

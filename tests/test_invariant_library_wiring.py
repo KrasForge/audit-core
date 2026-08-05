@@ -1,11 +1,15 @@
-"""Tests for seeding library invariants into gen-invariants (#401)."""
+"""Tests for seeding protocol-type library invariants (#401).
+
+Previously exercised through ``gen_invariants``, which was removed after
+encoding 0 of 2705 properties across ten engagements (#3313). The seeding
+itself survives — ``scribble_instrument`` uses it — so the coverage is
+repointed at the helper rather than deleted with the tool.
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
-    generate_from_repo,
+    _augment_with_library,
 )
 
 VAULT = """
@@ -19,36 +23,34 @@ contract Vault is ERC4626 {
 """
 
 
-def _suite(repo: Path) -> str:
-    return (repo / "test" / "audit-core" / "Invariants.t.sol").read_text()
-
-
-def test_vault_seeds_real_assertions(tmp_path):
-    manifest = generate_from_repo(tmp_path, [("src/Vault.sol", VAULT)])
-    assert manifest["status"] == "generated"
-    assert "erc4626_share_solvency" in manifest["invariants"]
-    suite = _suite(tmp_path)
+def test_vault_seeds_real_assertions():
+    invs = _augment_with_library([], VAULT)
+    ids = {i.id for i in invs}
+    assert "erc4626_share_solvency" in ids
+    expr = next(i.expression for i in invs if i.id == "erc4626_share_solvency")
     # a real assertion, not a TODO stub
-    assert 'assertTrue(target.convertToAssets(target.totalSupply()) <= target.totalAssets(),' in suite
-    assert "// TODO" not in suite
+    assert expr == (
+        "target.convertToAssets(target.totalSupply()) <= target.totalAssets()")
 
 
-def test_seed_library_can_be_disabled(tmp_path):
-    manifest = generate_from_repo(
-        tmp_path, [("src/Vault.sol", VAULT)], seed_library=False)
-    assert manifest["invariants"] == []
+def test_non_vault_source_seeds_nothing_erc4626():
+    invs = _augment_with_library([], "contract Plain { }")
+    assert "erc4626_share_solvency" not in {i.id for i in invs}
 
 
-def test_artefact_invariants_are_not_duplicated(tmp_path):
-    # supply the same expression the library would add; it must appear once
-    data = {"invariants": [
-        {"id": "my_solvency",
-         "expression": "target.convertToAssets(target.totalSupply()) <= target.totalAssets()"},
-    ]}
-    manifest = generate_from_repo(tmp_path, [("src/Vault.sol", VAULT)], data)
-    suite = _suite(tmp_path)
-    assert suite.count(
+def test_artefact_invariants_are_not_duplicated():
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import Invariant
+
+    existing = [Invariant(
+        "my_solvency",
+        "target.convertToAssets(target.totalSupply()) <= target.totalAssets()",
+        "supplied by the artefact",
+    )]
+    invs = _augment_with_library(existing, VAULT)
+    exprs = [i.expression for i in invs]
+    assert exprs.count(
         "target.convertToAssets(target.totalSupply()) <= target.totalAssets()") == 1
-    # the library's own id is dropped in favour of the artefact one
-    assert "my_solvency" in manifest["invariants"]
-    assert "erc4626_share_solvency" not in manifest["invariants"]
+    # the artefact's own id wins over the library's
+    ids = {i.id for i in invs}
+    assert "my_solvency" in ids
+    assert "erc4626_share_solvency" not in ids

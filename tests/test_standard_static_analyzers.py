@@ -54,6 +54,8 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_soroban_functions,
     _parse_wake_text,
     _pragma_solc_version,
+    _project_solc_pin,
+    _resolve_solc_pin,
     _strip_comments,
     run_aderyn,
     run_cargo_audit,
@@ -893,6 +895,20 @@ class _FakeResult:
         self.returncode = returncode
 
 
+def _slither_writing(report: str, *, stderr: str = "", returncode: int = 0):
+    """A ``run`` stand-in that writes slither's report to its ``--json`` target.
+
+    The report is no longer read from stdout: ``--json -`` made slither route
+    its own diagnostics into the JSON payload, so a crash before that payload
+    existed left both streams empty and nothing to debug. (#3311)
+    """
+    def _run(cmd, cwd=None, timeout=600, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(report)
+        return _FakeResult(stderr=stderr, returncode=returncode)
+    return _run
+
+
 class TestRunSlither:
     def test_with_findings(self, tmp_path: Path):
         slither_out = json.dumps({
@@ -908,8 +924,7 @@ class TestRunSlither:
                 ]
             }
         })
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+        with patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_slither(tmp_path, ["test/"], output_dir=tmp_path)
 
         assert result.tool == "slither"
@@ -919,8 +934,7 @@ class TestRunSlither:
 
     def test_no_findings(self, tmp_path: Path):
         out = json.dumps({"results": {"detectors": []}})
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=out)
+        with patch("audit_core.runner.run", _slither_writing(out)):
             result = run_slither(tmp_path, [], output_dir=tmp_path)
 
         assert result.findings == []
@@ -930,7 +944,7 @@ class TestRunSlither:
     def test_tool_failure_recorded_not_clean(self, tmp_path: Path):
         # #1027: a non-zero exit (e.g. a project that will not compile) is
         # recorded as an error, distinct from a clean 0-finding run.
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+        with patch("audit_core.runner.run") as m:
             m.return_value = _FakeResult(
                 stdout="", stderr="Error: compilation failed", returncode=1)
             result = run_slither(tmp_path, [], output_dir=tmp_path)
@@ -941,8 +955,7 @@ class TestRunSlither:
         assert "compilation failed" in result.error
 
     def test_bad_output(self, tmp_path: Path):
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout="not json", stderr="error")
+        with patch("audit_core.runner.run", _slither_writing("not json", stderr="error")):
             result = run_slither(tmp_path, [], output_dir=tmp_path)
 
         assert result.findings == []
@@ -956,23 +969,87 @@ class TestRunSlither:
         assert raw_file.exists()
 
 
+_ADERYN_REPORT = json.dumps({
+    "high_issues": {"issues": [
+        {"title": "Bug", "detector_name": "bug",
+         "instances": [{"contract_path": "a.sol", "line_no": 5}]}
+    ]}
+})
+
+#: What aderyn prints when one source pins a pragma the tree's solc rejects.
+#: It aborts *before* running any detector and writes no report, so the run is
+#: a hard zero until the offender is excluded. Colour codes included: aderyn
+#: emits SGR even when redirected, and the parser has to strip them.
+_ADERYN_PRAGMA_FAILURE = (
+    "# Compiling Abstract Syntax Trees\n"
+    "\x1b[1;31mCompilation Error: Error (5333)\x1b[0m: Source file requires "
+    "different compiler version (current compiler is 0.8.7+commit.e28d00a7)\n"
+    "  \x1b[34m-->\x1b[0m contracts/flat/BentoBoxV1Flat.sol:19:1:\n"
+)
+
+
+def _aderyn_writing(report: str, *, fails_on_pragma: bool = False):
+    """A ``run`` stand-in that writes aderyn's report to its ``--output`` target.
+
+    Mirrors the real tool: the report only exists once a compile succeeds, so
+    a pre-written file cannot stand in for one (that is exactly the stale-report
+    case ``run_aderyn`` now clears).
+    """
+    def _fake(cmd, *a, **kw):
+        excluded = "-x" in cmd
+        if fails_on_pragma and not excluded:
+            return _FakeResult(stdout=_ADERYN_PRAGMA_FAILURE, returncode=1)
+        Path(cmd[cmd.index("--output") + 1]).write_text(report)
+        return _FakeResult(stdout="ok")
+    return _fake
+
+
 class TestRunAderyn:
     def test_with_findings(self, tmp_path: Path):
-        report = json.dumps({
-            "high_issues": {"issues": [
-                {"title": "Bug", "detector_name": "bug",
-                 "instances": [{"contract_path": "a.sol", "line_no": 5}]}
-            ]}
-        })
-        report_file = tmp_path / "aderyn-report.json"
-        report_file.write_text(report)
-
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout="ok")
+            m.side_effect = _aderyn_writing(_ADERYN_REPORT)
             result = run_aderyn(tmp_path, output_dir=tmp_path)
 
         assert result.tool == "aderyn"
         assert len(result.findings) == 1
+        assert result.pathFilters == []
+
+    def test_incompatible_pragma_is_excluded_and_retried(self, tmp_path: Path):
+        """One out-of-scope legacy pragma must not zero the whole run.
+
+        aderyn compiles the tree under a single solc, so before #3312 a
+        vendored `flat/BentoBoxV1Flat.sol` at 0.6.12 aborted all 88 detectors
+        over the in-scope 0.8.7 sources and reported 0 findings — which reads
+        as "clean" rather than "never looked".
+        """
+        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+            m.side_effect = _aderyn_writing(_ADERYN_REPORT, fails_on_pragma=True)
+            result = run_aderyn(tmp_path, output_dir=tmp_path)
+
+        assert len(result.findings) == 1, "retry must recover the in-scope run"
+        # The exclusion is recorded, so the coverage claim stays honest.
+        assert result.pathFilters == ["contracts/flat/BentoBoxV1Flat.sol"]
+        assert "-x" in result.command
+        assert m.call_count == 2
+
+    def test_stale_report_is_not_parsed_as_this_run(self, tmp_path: Path):
+        """A report left by an earlier run must not be attributed to this one."""
+        (tmp_path / "aderyn-report.json").write_text(_ADERYN_REPORT)
+
+        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+            m.return_value = _FakeResult(stdout="", returncode=1)
+            result = run_aderyn(tmp_path, output_dir=tmp_path)
+
+        assert result.findings == []
+
+    def test_unfixable_failure_stops_retrying(self, tmp_path: Path):
+        """A failure with no reported offender must not loop."""
+        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+            m.return_value = _FakeResult(stdout="segfault", returncode=139)
+            result = run_aderyn(tmp_path, output_dir=tmp_path)
+
+        assert result.findings == []
+        assert m.call_count == 1
 
     def test_no_report_file(self, tmp_path: Path):
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
@@ -1123,6 +1200,57 @@ class TestRunMythril:
         result_run = run_mythril(tmp_path, [], output_dir=tmp_path)
         assert result_run.findings == []
 
+    def test_passes_project_remappings_via_solc_json(self, tmp_path: Path):
+        """myth shells out to solc with no remappings of its own, so without
+        these every target dies at `ParserError: Source "@openzeppelin/..." not
+        found` and the run reports a degraded zero. (#3311)"""
+        dep = tmp_path / "node_modules" / "@openzeppelin" / "contracts"
+        dep.mkdir(parents=True)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        seen: list[list[str]] = []
+        captured: dict = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            seen.append(list(cmd))
+            # Read the settings file while the run still owns its temp dir: it
+            # is deleted on the way out, which is what we want in production.
+            if "--solc-json" in cmd:
+                captured.update(json.loads(
+                    Path(cmd[cmd.index("--solc-json") + 1]).read_text()
+                ))
+            return _FakeResult(stdout=json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_mythril(tmp_path, ["src/A.sol"], output_dir=tmp_path)
+
+        cmd = next(c for c in seen if c[:2] == ["myth", "analyze"])
+        assert "--solc-json" in cmd
+        remapped = dict(
+            entry.split("=", 1) for entry in captured["remappings"]
+        )
+        assert "@openzeppelin/contracts/" in remapped
+        # The target must be absolute: solc resolves it against its own cwd, not
+        # against wherever the settings file happens to live.
+        assert remapped["@openzeppelin/contracts/"].startswith(str(tmp_path))
+
+    def test_no_dependencies_means_no_solc_json(self, tmp_path: Path):
+        """A repo that vendors nothing needs no remappings, and passing an empty
+        list would be noise rather than a fix."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen.append(list(cmd))
+            return _FakeResult(stdout=json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_mythril(tmp_path, ["src/A.sol"], output_dir=tmp_path)
+
+        cmd = next(c for c in seen if c[:2] == ["myth", "analyze"])
+        assert "--solc-json" not in cmd
+
 
 class TestRunSemgrep:
     def test_with_findings(self, tmp_path: Path):
@@ -1185,8 +1313,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, {}, {}, {}, {},
                 output_dir=tmp_path,
@@ -1214,8 +1341,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, {}, {}, {}, {}, output_dir=tmp_path,
             )
@@ -1264,8 +1390,13 @@ class TestRunStandardStaticAnalyzers:
         assert "aderyn" in tools
         assert "wake" in tools
         assert "solhint" in tools
-        assert "mythril" in tools
         assert "semgrep" in tools
+        # mythril is deliberately NOT here: it is symbolic execution, minutes
+        # per contract against seconds for everything above, so bundling it set
+        # this pass's whole wall-clock and pushed it past the MCP foreground
+        # limit. It is its own registered p3 pass now — see
+        # tests/test_mythril_analysis.py. (#3334)
+        assert "mythril" not in tools
         assert "p/smart-contracts" in result.customRuleSets
 
     def test_notes_from_threat_model(self, tmp_path: Path):
@@ -1324,8 +1455,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, scope, {}, {}, {},
                 output_dir=tmp_path,
@@ -3750,10 +3880,174 @@ class TestMythrilFatalError:
 
     def test_run_passes_solv_from_the_pragma(self, tmp_path: Path):
         (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
-        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m:
+        solcx = tmp_path / "solcx"
+        solcx.mkdir()
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m, \
+             patch(f"{MOD}.ensure_solcx_version", return_value=(solcx, "")):
             run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
         cmd = m.call_args[0][0]
         assert "--solv" in cmd and cmd[cmd.index("--solv") + 1] == "0.8.4"
+        # py-solc-x is pointed at the staged directory rather than left to
+        # download the compiler from a mirror that no longer resolves. (#3311)
+        assert m.call_args.kwargs["env"]["SOLCX_BINARY_PATH"] == str(solcx)
+
+    def test_solv_is_withheld_when_no_local_solc_exists(self, tmp_path: Path):
+        # Pinning a version py-solc-x does not have makes it *download* one,
+        # and every target then dies in urllib3 on a dead host. Falling back to
+        # mythril's default compiler is a narrower loss, and it is recorded.
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m, \
+             patch(f"{MOD}.ensure_solcx_version", return_value=(None, "no local solc")):
+            r = run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        assert "--solv" not in m.call_args[0][0]
+        assert "no local solc" in (r.coverageLimitation or "")
+
+
+class TestMythrilEmptyTargets:
+    """An interface-only file is an empty target, not a failed one.
+
+    On sushi-trident 14 of 28 "failures" were interface files with nothing to
+    symbolically execute. Counting them as failures flipped the whole run to
+    status `error` and buried the compile failures that actually mattered.
+    """
+
+    NO_CONTRACT = json.dumps(
+        {"success": False, "error": "input files do not contain any valid contracts"})
+
+    def test_interface_only_target_does_not_error_the_run(self, tmp_path: Path):
+        (tmp_path / "IPool.sol").write_text(
+            "pragma solidity 0.8.7;\ninterface IPool {}\n")
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=self.NO_CONTRACT)):
+            r = run_mythril(tmp_path, ["IPool.sol"], output_dir=tmp_path)
+
+        assert r.status != "error", "vacuity is not failure"
+        # …but it is still stated, and not counted as coverage.
+        assert "no analysable contract" in (r.coverageLimitation or "")
+        assert r.analysedTargets == 0
+
+    def test_a_real_compile_failure_still_errors(self, tmp_path: Path):
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.7;\ncontract A {}\n")
+        broken = json.dumps({"success": False, "error": "Solc experienced a fatal error"})
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=broken)):
+            r = run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+
+        assert r.status == "error"
+        assert "UNKNOWN, not clean" in (r.error or "")
+
+    def test_failure_count_is_against_analysable_targets(self, tmp_path: Path):
+        """The denominator must exclude the files that had nothing to analyse."""
+        for name in ("IA.sol", "IB.sol", "C.sol"):
+            (tmp_path / name).write_text("pragma solidity 0.8.7;\ncontract X {}\n")
+        broken = json.dumps({"success": False, "error": "Solc experienced a fatal error"})
+
+        def _by_file(cmd, *a, **kw):
+            target = cmd[2]
+            return _FakeResult(
+                stdout=self.NO_CONTRACT if target.startswith("I") else broken)
+
+        with patch(f"{MOD}.run", side_effect=_by_file):
+            r = run_mythril(tmp_path, ["IA.sol", "IB.sol", "C.sol"],
+                            output_dir=tmp_path)
+
+        assert r.status == "error"
+        assert "1 of 1 analysable target(s)" in (r.error or "")
+        assert r.analysedTargets == 1
+
+
+class TestResolveSolcPin:
+    """An open-ended pragma names a floor, not the version the code builds at.
+
+    The regression (#3312): sushi-trident pins 0.8.7 in both foundry.toml and
+    hardhat.config.ts, but every source says `pragma solidity >=0.8.0`. Taking
+    the pragma's literal handed mythril 0.8.0 — which rejects `@notice` on a
+    non-public state variable — so 14 of 28 targets died with a
+    DocstringParsingError, and the interface files pinned to `>=0.5.0` asked
+    for a compiler nobody has and the dead mirror cannot supply.
+    """
+
+    def _sol(self, tmp_path: Path, spec: str) -> Path:
+        f = tmp_path / "A.sol"
+        f.write_text(f"pragma solidity {spec};\ncontract A {{}}\n")
+        return f
+
+    def test_foundry_pin_is_read(self, tmp_path: Path):
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "contracts"\nsolc = "0.8.7"\n')
+        assert _project_solc_pin(tmp_path) == "0.8.7"
+
+    def test_ci_profile_does_not_answer_for_default(self, tmp_path: Path):
+        (tmp_path / "foundry.toml").write_text('[profile.ci]\nsolc = "0.8.30"\n')
+        assert _project_solc_pin(tmp_path) == ""
+
+    def test_hardhat_pin_is_read_and_newest_wins(self, tmp_path: Path):
+        (tmp_path / "hardhat.config.ts").write_text(
+            'solidity: { compilers: [{ version: "0.6.12" }, { version: "0.8.7" }] }')
+        assert _project_solc_pin(tmp_path) == "0.8.7"
+
+    def test_no_config(self, tmp_path: Path):
+        assert _project_solc_pin(tmp_path) == ""
+
+    def test_project_pin_beats_the_pragma_floor(self, tmp_path: Path, monkeypatch):
+        """`>=0.8.0` + a 0.8.7 project must compile at 0.8.7, not 0.8.0."""
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 30), (0, 8, 7), (0, 8, 0)])
+        f = self._sol(tmp_path, ">=0.8.0")
+        assert _pragma_solc_version(f) == "0.8.0"  # the old answer
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == "0.8.7"
+
+    def test_uninstallable_floor_resolves_to_something_present(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """`>=0.5.0` interfaces must not demand a 0.5.0 nobody can download."""
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 7), (0, 6, 12)])
+        f = self._sol(tmp_path, ">=0.5.0")
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == "0.8.7"
+
+    def test_newest_installed_when_no_project_pin(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 30), (0, 8, 7)])
+        assert _resolve_solc_pin(self._sol(tmp_path, ">=0.8.0")) == "0.8.30"
+
+    def test_project_pin_the_pragma_forbids_is_ignored(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """A repo mixing compilers must not force an out-of-range one."""
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 7), (0, 6, 12)])
+        f = self._sol(tmp_path, "0.6.12")
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == "0.6.12"
+
+    def test_pin_not_installed_is_ignored(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions", lambda: [(0, 8, 4)])
+        f = self._sol(tmp_path, ">=0.8.0")
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == "0.8.4"
+
+    def test_falls_back_to_the_literal_when_nothing_satisfies(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """Keep the old answer so `ensure_solcx_version` still names the fix."""
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions", lambda: [])
+        f = self._sol(tmp_path, "^0.8.4")
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == "0.8.4"
+
+    def test_no_pragma(self, tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions", lambda: [(0, 8, 7)])
+        f = tmp_path / "A.sol"
+        f.write_text("contract A {}\n")
+        assert _resolve_solc_pin(f, project_pin="0.8.7") == ""
+
+    def test_mythril_pins_the_project_version(self, tmp_path: Path, monkeypatch):
+        """End to end: the pin reaches `myth --solv`."""
+        (tmp_path / "foundry.toml").write_text('[profile.default]\nsolc = "0.8.7"\n')
+        self._sol(tmp_path, ">=0.8.0")
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 7), (0, 8, 0)])
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m, \
+             patch(f"{MOD}.ensure_solcx_version", return_value=(tmp_path, "")):
+            run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        cmd = m.call_args[0][0]
+        assert cmd[cmd.index("--solv") + 1] == "0.8.7"
 
 
 class TestDependencyRemappings:
@@ -3928,3 +4222,67 @@ class TestNestedLibIsOwnSourceButVendoredIsNot:
         (tmp_path / "contracts").mkdir()
         (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
         assert select_sol_sources(tmp_path, {}).files == ["contracts/Main.sol"]
+
+
+class TestSignalDeathIsNotACleanRun:
+    """A killed analyzer must never fold as a clean zero. (#3348)
+
+    Under a memory cap solhint died on a node WASM OOM and semgrep segfaulted.
+    Both were recorded as `0 findings` with nothing to explain them, which reads
+    exactly like a clean scan; re-running them uncapped recovered 4,633
+    findings. `runner.run` has stamped the signal since #2887 — `_run_meta` just
+    never read it.
+    """
+
+    def test_oom_kill_records_a_reason(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        killed = _FakeResult(stdout="", stderr="", returncode=-9)
+        killed.skipped_reason = "killed by signal 9 under the 8192 MiB memory ceiling"
+        meta = _run_meta(killed)
+        assert meta["skippedReason"], "an OOM kill must record why nothing was decided"
+        assert meta["status"] != "ok", "a killed run is not a clean run"
+
+    def test_segfault_records_a_reason(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        crashed = _FakeResult(stdout="", stderr="", returncode=-11)
+        crashed.skipped_reason = "killed by signal 11"
+        meta = _run_meta(crashed)
+        assert meta["skippedReason"]
+        assert meta["status"] != "ok"
+
+    def test_partial_output_does_not_launder_a_kill(self):
+        """`parsed_ok` exempts issues-found exit codes, NOT a death mid-run."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        killed = _FakeResult(stdout='[{"a":1}]', stderr="", returncode=-9)
+        killed.skipped_reason = "killed by signal 9"
+        meta = _run_meta(killed, parsed_ok=True)
+        assert meta["status"] != "ok", (
+            "partial output from a killed tool must not read as a completed run"
+        )
+        assert meta["skippedReason"]
+
+    def test_clean_run_records_no_reason(self):
+        """The guard must not make an ordinary zero look degraded."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        meta = _run_meta(_FakeResult(stdout="[]", stderr="", returncode=0))
+        assert meta["skippedReason"] == ""
+        assert meta["status"] == "ok"
+
+    def test_issues_found_exit_code_still_ok(self):
+        """solhint exits non-zero *because* it found issues — still a real run."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        meta = _run_meta(
+            _FakeResult(stdout='[{"a":1}]', stderr="", returncode=1), parsed_ok=True,
+        )
+        assert meta["status"] == "ok"
+        assert meta["skippedReason"] == ""

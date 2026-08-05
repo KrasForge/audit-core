@@ -187,7 +187,7 @@ def find_selfdestruct_issues(
                     "longer deletes code or storage unless it runs in the same "
                     "transaction as contract creation; the contract stays live "
                     "and callable and its storage persists, so the teardown does "
-                    "not take effect — use an explicit disabled/paused flag and "
+                    "not take effect. Use an explicit disabled/paused flag and "
                     "an explicit balance withdrawal instead"))
             elif has_create2:
                 issues.append(SelfdestructIssue(
@@ -201,8 +201,8 @@ def find_selfdestruct_issues(
                 issues.append(SelfdestructIssue(
                     "deprecated-selfdestruct", path, line, snippet,
                     "SELFDESTRUCT no longer deletes the contract's code or storage "
-                    "after EIP-6780 (Dencun) — it only forwards the ETH balance — "
-                    "and the opcode is deprecated and slated for removal; confirm "
+                    "after EIP-6780 (Dencun). It only forwards the ETH balance, "
+                    "and the opcode is deprecated and slated for removal. Confirm "
                     "no logic depends on the contract being removed, and prefer an "
                     "explicit withdrawal for fund recovery"))
     return issues

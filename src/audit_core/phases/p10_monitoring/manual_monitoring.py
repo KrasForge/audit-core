@@ -178,7 +178,7 @@ def _seed_triage_log(report: dict) -> list[str]:
         seen.add(fid)
         title = str(f.get("title") or "").strip()
         label = f"{fid}: {title}" if title and title != fid else fid
-        log.append(f"{label} — known-reported (audit finding; dedup baseline)")
+        log.append(f"{label} (known-reported: audit finding, dedup baseline)")
     return log
 
 
@@ -279,8 +279,8 @@ def run_manual_monitoring(
         bb.submissionsTriaged = _seed_triage_log(report)
     if bb.payoutTiers == PayoutTiers():
         bb.payoutTiers = PayoutTiers(
-            critical="$100k+", high="$25k–$100k",
-            medium="$5k–$25k", low="$1k–$5k",
+            critical="$100k+", high="$25k-$100k",
+            medium="$5k-$25k", low="$1k-$5k",
         )
     if bb.triageSLA == TriageSLA():
         bb.triageSLA = TriageSLA(

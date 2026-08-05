@@ -113,7 +113,7 @@ def find_vyper_issues(sources: list[tuple[str, str]]) -> list[VyperIssue]:
                             "@nonreentrant reentrancy-lock miscompilation, 0.2.15-0.3.0, "
                             "behind the July-2023 Curve exploit); this contract's "
                             "source-correct @nonreentrant guard may not hold in "
-                            "bytecode — pin an advisory-clean version")
+                            "bytecode. Pin an advisory-clean version")
                         conf = "high"
                     else:
                         rationale = (
@@ -122,7 +122,7 @@ def find_vyper_issues(sources: list[tuple[str, str]]) -> list[VyperIssue]:
                             "miscompilation (0.2.15-0.3.0, July-2023 Curve exploit); "
                             "this contract declares no @nonreentrant guard, so that "
                             "specific exposure does not apply, but the pinned version "
-                            "still carries the advisory — pin an advisory-clean version")
+                            "still carries the advisory. Pin an advisory-clean version")
                         conf = "medium"
                     issues.append(VyperIssue(
                         "vyper-known-bad-version", path, i, raw.strip()[:80],
@@ -132,7 +132,7 @@ def find_vyper_issues(sources: list[tuple[str, str]]) -> list[VyperIssue]:
                     "vyper-floating-version", path, i, raw.strip()[:80],
                     f"floating Vyper version pragma ({spec}); the contract can "
                     "compile under an unintended compiler, including an "
-                    "advisory-affected one — pin an exact, advisory-clean version",
+                    "advisory-affected one. Pin an exact, advisory-clean version",
                 ))
     return issues
 

@@ -963,7 +963,23 @@ class Fingerprint(_Artefact):
     ercComplianceDiff: list[ErcComplianceDiff] = field(
         default_factory=list
     )
+    #: Why a bytecode-tier fingerprint list is empty, keyed by producer name
+    #: ("metadataFingerprints", "selectorFingerprints", …). These five tools all
+    #: need deployed bytecode, so on a source-only engagement each writes `[]` —
+    #: which is byte-identical to "analysed the bytecode and found nothing to
+    #: report". Neither the list nor the artifact said which had happened, so a
+    #: whole tier of the phase read as covered when it had never had an input.
+    #: Absent key = the producer ran against real input. (#3311)
+    fingerprintCoverage: dict = field(default_factory=dict)
     compositionModel: str = ""
+    #: Set when the keyword-derived `category` disagrees with the protocol type
+    #: Phase 0 already established in target-profile.json. The category drives
+    #: downstream routing — a Cosmos bridge read as `governance-timelock` had its
+    #: bridge-replay invariant branch suppressed and got an attack tree about
+    #: proposals and a timelock it does not have. A bag-of-keywords inference and
+    #: a scoping decision disagreeing is exactly the signal worth surfacing, so
+    #: record it rather than letting the weaker one win silently. (#3311)
+    categoryDisagreement: str = ""
     unusualPatterns: list[str] = field(default_factory=list)
     specialistModule: str = ""
     notes: str = ""
@@ -989,6 +1005,13 @@ class Actor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: power -> the modifier or role check that enforces it, e.g.
+    #: ``"setTokenURI (contracts/X.sol)" -> "onlyRole(DEFAULT_ADMIN_ROLE)"``.
+    #: The extractor knows this (it is how the power was attributed to the
+    #: actor) and used to discard it, which left p2 emitting the prose "Only
+    #: default-admin can setTokenURI" with no handle on *how* that is enforced
+    #: — so the property could never be checked mechanically. (#3313)
+    enforcedBy: dict = field(default_factory=dict)
     instant: bool = False
     timelocked: bool = False
     timelockDelay: str = ""
@@ -1339,6 +1362,12 @@ class AttackSurfaceEntry:
     target: str = ""
     priority: str = ""
     rationale: str = ""
+    #: Externally reachable functions in `target`, when `target` names a file.
+    #: The ranking is per file, so `target` is a path — but every consumer that
+    #: wants to reason about an attack surface needs the entry points, and with
+    #: only a path the Phase-2 flow-spec matcher had nothing to bind to and
+    #: produced empty call chains. Function names, never paths (#1766). (#3311)
+    entryFunctions: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -2143,6 +2172,11 @@ class AttackScenario:
     leaves: list[str] = field(default_factory=list)   # leaf goals in this cut set
     plausibility: str = ""                             # high | medium | low (weakest leaf)
     size: int = 0
+    #: "target" when enumerated from the boundary tree built for THIS contract,
+    #: "template" when from a protocol-class template. Without it, five
+    #: flash-loan-governance scenarios read as the analysis of a Cosmos bridge.
+    #: (#3313)
+    derivedFrom: str = ""
 
 
 @dataclass
@@ -2240,6 +2274,14 @@ class ThreatModel(_Artefact):
     hypotheses: list[Hypothesis] = field(default_factory=list)
     attackTrees: list[AttackTree] = field(default_factory=list)
     externalStateDependencies: list[ExternalStateDependency] = field(default_factory=list)
+    #: What the phase actually DECIDED, as opposed to what it emitted. Phase 5
+    #: closes on a property tally and that is why its result is trustworthy;
+    #: Phase 2 closed on a tool tally, so "53 trust boundaries" and "121
+    #: hypotheses" read as work when 0 boundaries carried a stated assumption
+    #: and every attack tree came from a template. Populated by
+    #: :func:`~audit_core.phases.p2_threat_modeling.threat_outputs.substance_tally`.
+    #: (#3313)
+    substance: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -2273,6 +2315,117 @@ class Invariants(_Artefact):
     authorization: list[InvariantEntry] = field(default_factory=list)
     lifecycle: list[InvariantEntry] = field(default_factory=list)
     economic: list[InvariantEntry] = field(default_factory=list)
+    #: Set when the per-actor power cap truncated the authorization set. An
+    #: uncapped-looking list that silently dropped 41 of 68 powers reads as the
+    #: complete set; mythril's target cap already records its own limit this
+    #: way. (#3313)
+    coverageLimitation: str = ""
+
+
+# ── invariants-consolidated.json ────────────────────────────────────────────
+# The pipeline states the protocol's invariants in four artefacts across three
+# phases and nothing merged them, so p5 read one of the four and threw away the
+# two best-evidenced. This is the single merge point. (#3312)
+
+
+@dataclass
+class ConsolidatedInvariant:
+    """One invariant, merged across every artefact that stated it."""
+
+    id: str = ""
+    description: str = ""
+    category: str = ""
+    #: A boolean expression over the deployed ``target``. Empty until somebody
+    #: authors one; that emptiness is the reason p5 asserts nothing, so it is
+    #: reported rather than inferred (see ``coverage.machineCheckable``).
+    expression: str = ""
+    expressionLang: str = "solidity"
+    #: How the property is known: ``proven-violable`` | ``hand-recorded`` |
+    #: ``source-derived`` | ``policy``. Ranked, and a merge keeps the best.
+    evidence: str = ""
+    #: Every artefact that stated this property: ``{artifact, id, evidence}``.
+    sources: list[dict] = field(default_factory=list)
+    #: Structured operands the upstream artefact carried, e.g. p2's
+    #: ``["factory", "unPauseMarket (contracts/RCTreasury.sol)"]`` for an
+    #: authorisation property. Dropping these forced downstream to regex the
+    #: prose instead, which misfires ("the intended holders" read as a role).
+    related: list[str] = field(default_factory=list)
+    #: Ghost-accessor implementations a finding-derived expression needs on the
+    #: handler. Carried so the suite can emit them rather than reference
+    #: accessors nothing defines.
+    handlerAccessors: list[str] = field(default_factory=list)
+    sourceCount: int = 0
+    locus: str = ""
+    #: The PoC that demonstrates the violation, for ``proven-violable`` entries.
+    #: A ready-made regression test — the fix must make this one pass.
+    witness: str = ""
+    machineCheckable: bool = False
+
+
+@dataclass
+class ConsolidatedInvariants(_Artefact):
+    invariants: list[ConsolidatedInvariant] = field(default_factory=list)
+    totalCandidates: int = 0
+    deduped: int = 0
+    byEvidence: dict = field(default_factory=dict)
+    bySource: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)
+    #: Upstream artefacts deliberately not adopted, with the reason. Padding the
+    #: count with environmental assumptions would repeat the failure this
+    #: artefact exists to expose.
+    excluded: list[dict] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── invariant-suite.json ────────────────────────────────────────────────────
+# What the consolidated invariants compiled into. Replaces gen_invariants,
+# which emitted one unimplemented stub per property and encoded 0 of 2705
+# across ten engagements. (#3313)
+
+
+@dataclass
+class InvariantSuiteFile:
+    path: str = ""
+    engine: str = ""          # foundry | echidna | halmos | regression
+    properties: int = 0
+
+
+@dataclass
+class InvariantSuite(_Artefact):
+    #: ``generated`` or ``no-encodable-properties``. The second writes no
+    #: Solidity at all: a harness of unimplemented bodies reads as coverage
+    #: while asserting nothing, which is the failure this replaces.
+    status: str = ""
+    consolidatedTotal: int = 0
+    encoded: int = 0
+    #: Every entry that earned no harness function, with the reason.
+    skipped: list[dict] = field(default_factory=list)
+    files: list[InvariantSuiteFile] = field(default_factory=list)
+    properties: list[dict] = field(default_factory=list)
+    #: Properties a PoC already proved false — emitted as a fix-branch gate,
+    #: and expected to FAIL on the audited commit.
+    regressionProperties: int = 0
+    #: Properties that were encoded AND whose harness compiled. This is the
+    #: number to quote: `encoded` alone is a claim, and `machineCheckable`
+    #: upstream is only "a template produced a string" — #3301 recorded
+    #: `encodableInvariants: 1` when the true figure was 0.
+    verifiedProperties: int = 0
+    targetType: str = ""
+    testDir: str = ""
+    #: True when `forge build` was run against the emitted harness and passed.
+    #: The generator compiles what it wrote because the files land in the
+    #: target's own test tree, where a build error breaks every other test.
+    buildVerified: bool = False
+    buildError: str = ""
+    #: Properties that encoded into real assertion bodies and were then thrown
+    #: away because the harness did not compile. Non-zero means the phase LOST
+    #: checkable properties — the loudest number in this artefact, and the one
+    #: that has to be read as a failure rather than as a status. On a 0.6.12
+    #: target this silently sat at 24 while `status: "compile-failed"` read as
+    #: routine: the properties were sound and a hardcoded forge-std import was
+    #: the only thing wrong. (#3348)
+    lostProperties: int = 0
+    notes: str = ""
 
 
 # ── expected-policies.json ──────────────────────────────────────────────────
@@ -2343,8 +2496,18 @@ class StaticAnalysisRun:
     # code means the tool errored (e.g. a project that will not compile), which is
     # distinct from a clean run that simply found nothing. (#1027)
     returnCode: int | None = None
-    status: str = "ok"     # ok | error
+    status: str = "ok"     # ok | error | skipped
     error: str = ""        # short failure detail when status == error
+    #: Why the run decided nothing — a timeout, an unrunnable binary, or a
+    #: signal death (an OOM kill or a segfault). Empty means the tool ran to
+    #: completion, so zero findings is a real zero.
+    #:
+    #: Without this a killed analyzer was indistinguishable from a clean scan.
+    #: Under a memory cap, solhint died on a node WASM OOM and semgrep
+    #: segfaulted; both were folded as `0 findings` with no reason recorded, and
+    #: re-running them uncapped recovered 4,633 findings. `runner.run` has
+    #: stamped the signal since #2887 — the analyzers just never read it. (#3348)
+    skippedReason: str = ""
     # What the run did NOT cover, when it analysed less than the in-scope set.
     # Mythril self-caps at a target count and logged the truncation to stderr
     # only, so the artefact recorded "mythril → 0 findings" for a pass that saw a
@@ -2354,6 +2517,20 @@ class StaticAnalysisRun:
     coverageLimitation: str = ""
     analysedTargets: int | None = None
     totalTargets: int | None = None
+
+    def __post_init__(self) -> None:
+        """A skipped run always states why, without every call site repeating it.
+
+        Six producers built a ``status="skipped"`` run with a good explanation in
+        ``error`` and nothing in ``skippedReason`` — so a reader looking for the
+        field the rest of the pipeline uses found it empty and read the run as an
+        unexplained zero. CodeQL was the clearest case: it correctly reports that
+        no Solidity extractor exists, and that reason was invisible under the
+        name anyone would grep for. Mirroring it here makes the invariant hold
+        for future producers too. (#3348)
+        """
+        if self.status == "skipped" and not self.skippedReason:
+            self.skippedReason = self.error
 
 
 @dataclass
@@ -2750,10 +2927,18 @@ class ExistingSuiteResults:
     # indistinguishable from a genuinely passing empty suite (#2244);
     # "timeout" = the suite compiled and started but exceeded its budget, which
     # was previously mislabelled "compile-failed" (#2327).
+    # "degraded" = the suite ran but its tally is not a verdict — e.g. its fork
+    # setup never reached a chain, so tests aborted in `before all` and were
+    # counted as failures when their state is actually UNKNOWN (#3333).
     status: str = "ok"
     #: Why the suite did not produce a verdict, when ``status`` is not "ok".
     #: Empty for a real run. (#2244)
     skippedReason: str = ""
+    #: Credentials this run handed to the target's own test code (names only,
+    #: never values). Declaring a fork endpoint is a real exposure — the target's
+    #: suite can read it — so it is recorded rather than left to be inferred from
+    #: the code. (#3333)
+    credentialsExposed: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -2908,8 +3093,8 @@ class DynamicAnalysisResults(_Artefact):
 # (logic/rules/invariant_derivation.dl) over facts extracted from the source and
 # the p1 artefacts. Each derived candidate carries the preconditions that fired
 # (why-provenance, #1989), a taxonomy family, and a severity weight; the ranked
-# list feeds gen_invariants so the machine-checkable ones become runnable
-# assertions instead of a review-me stub.
+# list feeds consolidate_invariants, and from there invariant_suite, so the
+# machine-checkable ones become runnable assertions instead of a review-me stub.
 
 
 @dataclass
@@ -3817,6 +4002,58 @@ class AuthorFieldApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
+
+
+# ── Phase 2E — Invariant expressions (MCP prepare/apply, posture B) ────────
+
+
+@dataclass
+class InvariantExpressionTask(_Artefact):
+    """One invariant an agent should give a machine-checkable Solidity form.
+
+    Phase 2 states invariants as prose, and the ``expression`` field that Phase 5
+    compiles into a harness is documented only in a dataclass comment — no skill,
+    command or phase doc ever asks for one. Measured across ten engagements that
+    left 983 invariants carrying 2 expressions, so p5 encoded 0 of 2705
+    properties and every fuzz campaign was vacuous. This task is the missing
+    request. (#3312)
+    """
+
+    invariantId: str = ""
+    description: str = ""
+    category: str = ""
+    locus: str = ""
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+
+@dataclass
+class InvariantExpressionTasks(_Artefact):
+    tasks: list[InvariantExpressionTask] = field(default_factory=list)
+    taskCount: int = 0
+    #: Invariants that already carry an expression, so no task was emitted.
+    alreadyEncoded: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class InvariantExpressionApplyResult(_Artefact):
+    applied: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+    #: What this apply step consumed, keyed by invariant id, so "proposed is not
+    #: confirmed" stays auditable from the artefact alone.
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
@@ -3848,6 +4085,13 @@ class SeverityDecisionApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 8C — Report-writeup proposals (MCP prepare/apply, posture B) ─────
@@ -3880,6 +4124,13 @@ class ReportWriteupApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 9 — Root-cause fix-verdict proposals (MCP prepare/apply, posture B) ─
@@ -4179,11 +4430,26 @@ class TriagedFinding:
     # carries the CAND-### chain forward, so joins against
     # validated-findings.json must use ``id``, not ``sourceId``. (#2218)
     sourceId: str = ""
+    #: What this record actually IS. Everything reaching p7 is re-keyed into the
+    #: positional ``CAND-NNN`` namespace, which erases the distinction between a
+    #: defect and the bookkeeping that travelled with it: one run produced 148
+    #: records of which only 105 were findings — 17 were p5 property-violation
+    #: rows and 26 were p6 scaffold artefacts keyed to a *file path* rather than
+    #: to a bug. Counted naively that publishes ~1.4x the real finding count, and
+    #: renders test-harness paths as gradeable findings.
+    #:
+    #: Only ``finding`` may be counted, graded or reported. (#3348)
+    recordKind: str = "finding"   # finding | property-violation | scaffold-artifact
 
 
 @dataclass
 class TriagedFindings(_Artefact):
     findings: list[TriagedFinding] = field(default_factory=list)
+
+    @property
+    def realFindings(self) -> list[TriagedFinding]:
+        """The subset that is actually a defect — the only countable set."""
+        return [f for f in self.findings if f.recordKind == "finding"]
 
 
 # ── Phase 8A — Automated Report Prep ─────────────────────────────────────
@@ -5128,6 +5394,11 @@ class EdgeCaseScenario:
     severityHypothesis: str = ""
     replayClass: str = ""
     recommendedHarness: str = ""
+    #: "target" when the lifecycle came from this contract's own states, or
+    #: "template" when it came from the generic default. Without it, the standard
+    #: verify/commit/clear edge cases read as findings about a protocol that has
+    #: no such states — they describe the tool's template, not the code. (#3313)
+    derivedFrom: str = ""
 
 
 @dataclass

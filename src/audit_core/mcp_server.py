@@ -129,6 +129,24 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
+def _formal_invariants(output_dir: Path) -> dict:
+    """The invariant set a formal tool should verify.
+
+    Prefers p5 ``invariants-consolidated.json`` over p2 ``invariants.json``. The
+    MCP counterpart of the CLI's ``_load_formal_invariants``, and the same fix:
+    every formal tool read the p2 artefact, where ``expression`` is empty by
+    construction because no p2 tool can write one — so halmos_check,
+    certora_prep, scribble_arm and formal_verify each submitted nothing to a
+    solver and reported success, while the consolidated artefact next door
+    carried real expressions. (#3348)
+    """
+    consolidated = _upstream(
+        output_dir, "p5_dynamic_analysis", "invariants-consolidated.json")
+    if consolidated:
+        return consolidated
+    return _upstream(output_dir, "p2_threat_modeling", "invariants.json")
+
+
 def _gate_phase(key: str, output_dir: Path) -> dict | None:
     """Enforce *key*'s declared phase preconditions; return an error dict or None.
 
@@ -307,6 +325,20 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return await _return_persisted(path, data, ctx)
+
+
+def _stamped(key: str, output_dir: Path, data: dict) -> dict:
+    """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
+
+    The MCP counterpart of the CLI's ``_stamped``. ``_gate_phase`` above covers
+    ``GATE_REFUSE``; this is the ``GATE_DEGRADE`` half, which was declared and
+    never wired — no producer wrote the key, so ``validate``'s backstop could
+    not fire and a producer that ran on an entirely absent upstream still
+    validated clean. (#3301)
+    """
+    from audit_core.phase_inputs import degrade_stamp
+
+    return {**data, **degrade_stamp(key, output_dir, reader=_load_json_file)}
 
 
 #: artifact filename → the path the tool that produced it wrote to, this session.
@@ -1030,6 +1062,7 @@ async def metadata_fingerprint(
 ) -> dict:
     """Phase 1.3.1 — Compiler metadata fingerprinting per contract."""
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
         run_metadata_fingerprint,
     )
 
@@ -1040,6 +1073,9 @@ async def metadata_fingerprint(
     result = run_metadata_fingerprint(r, scope, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "metadataFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1051,6 +1087,9 @@ async def selector_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.2 — Function selector collision & shadow detection."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
         scan_erc_compliance_diff,
@@ -1064,6 +1103,9 @@ async def selector_fingerprint(
     result = run_selector_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "selectorFingerprints", result, scope,
+    )
     existing_fp["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(r, existing_fp)
     ]
@@ -1081,6 +1123,9 @@ async def abi_fingerprint(
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
     )
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
 
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
@@ -1090,6 +1135,9 @@ async def abi_fingerprint(
     result = run_abi_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["abiFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "abiFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1101,6 +1149,9 @@ async def structural_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.4 — AST structural fingerprinting for code similarity."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
@@ -1113,6 +1164,9 @@ async def structural_fingerprint(
     result = run_structural_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "structuralFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1124,6 +1178,9 @@ async def similarity_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.5 — Cross-contract similarity detection."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
         run_similarity_fingerprint,
     )
@@ -1136,6 +1193,9 @@ async def similarity_fingerprint(
     result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "similarityFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1793,7 +1853,8 @@ async def review_planning(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return await _write_and_return(p2 / "threat-model.json", out, ctx)
+    return await _write_and_return(
+        p2 / "threat-model.json", _stamped("review_planning", o, out), ctx)
 
 
 @mcp.tool()
@@ -1932,7 +1993,8 @@ async def state_machine_analysis(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_state_machine_analysis(r, graph_analysis=ga, output_dir=p2)
     return await _write_and_return(
-        p2 / "state-machine-analysis.json", result.to_dict(), ctx,
+        p2 / "state-machine-analysis.json",
+        _stamped("state_machine_analysis", o, result.to_dict()), ctx,
     )
 
 
@@ -1992,7 +2054,7 @@ async def config_interaction_analysis(
     protocol: str = "",
     source_chain: str = "",
     dest_chain: str = "",
-    eras: str = "",
+    eras: str | list[str] = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -2008,7 +2070,13 @@ async def config_interaction_analysis(
 
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
-    era_list = [e.strip() for e in eras.split(",") if e.strip()] if eras else []
+    # A list passes through untouched. Splitting on "," mangled every era label
+    # that contains one ("v2, post-migration" became two eras), and an era name
+    # is free text the caller chooses. (#3313)
+    if isinstance(eras, list):
+        era_list = [str(e).strip() for e in eras if str(e).strip()]
+    else:
+        era_list = [e.strip() for e in eras.split(",") if e.strip()] if eras else []
 
     # Auto-scan the repo for config surfaces
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
@@ -2259,7 +2327,7 @@ async def standard_static_analyzers(
     if cpm.notes:
         result.notes = f"{result.notes}; {cpm.notes}".strip("; ") if result.notes else cpm.notes
 
-    # 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix)
+    # 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode)
     bca = run_bytecode_evm_analysis(
         r, scope, fp, atk, output_dir=p3, skip_tools=skip_tools,
     )
@@ -2274,7 +2342,18 @@ async def standard_static_analyzers(
     )
     await _write_and_return(p3 / "visualizations.json", viz.to_dict(), ctx)
 
-    return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
+    # Merge rather than overwrite. #3290 made exactly this fix on the CLI
+    # handler and stopped there, so the MCP path -- the one CLAUDE.md tells you
+    # to drive an audit with -- still threw away every foreign row: run
+    # `scan_all` (65 detector rows) or `smtcheck` first and this wrote them out
+    # of existence, leaving an artefact that looks like a clean analyzer sweep.
+    # `merge_runs` keys by tool, so this producer's own rows still replace their
+    # previous versions. (#3313)
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+
+    existing_sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    merged = merge_into(existing_sa or None, result.to_dict())
+    return await _write_and_return(p3 / "static-analysis.json", merged, ctx)
 
 
 # ── individually-addressable Phase-3 sub-steps ──────────────────────────────
@@ -2330,10 +2409,18 @@ async def bytecode_evm_analysis(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    budget_seconds: float = 900,
+    decompilers: bool | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode,
-    Panoramix) folded into static-analysis.json."""
+    """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode)
+    folded into static-analysis.json.
+
+    ``budget_seconds`` bounds the whole pass; tools that do not fit are recorded
+    as skipped and the completed runs are kept. ``decompilers`` forces the
+    expensive decompiler set on or off — by default they are held back when the
+    audit has Solidity source, where they re-derive a weaker view of code that is
+    already readable and cost most of this pass's wall-clock. (#3348)"""
     from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
         run_bytecode_evm_analysis,
     )
@@ -2346,6 +2433,51 @@ async def bytecode_evm_analysis(
         _upstream(o, "p1_fingerprinting", "fingerprint.json"),
         _upstream(o, "p1_fingerprinting", "attack-surface.json"),
         output_dir=p3, skip_tools=skip_tools,
+        budget_seconds=budget_seconds,
+        include_decompilers=decompilers,
+    )
+    sa = p3 / "static-analysis.json"
+    return await _write_and_return(
+        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def mythril_analysis(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    max_targets: int = 10,
+    timeout_per_target: int = 600,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
+
+    Split out of ``standard_static_analyzers`` because it is minutes-per-contract
+    symbolic execution against seconds for every other analyzer there, so it set
+    that pass's wall-clock on its own and pushed it past the 120s foreground
+    limit — delaying the cheap, high-signal analyzers triage keys off. Run it
+    deliberately, and expect it to take a while: it is offloaded to a thread so
+    the server stays responsive meanwhile (#3282), and it self-caps at
+    *max_targets* files, recording the ones it did not reach as UNKNOWN rather
+    than clean. (#3334)
+    """
+    from audit_core.phases.p3_automated_triage.mythril_analysis import (
+        run_mythril_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = await asyncio.to_thread(
+        run_mythril_analysis,
+        r,
+        _upstream(o, "p0_scoping", "scope.json"),
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        _upstream(o, "p1_fingerprinting", "attack-surface.json"),
+        _upstream(o, "p2_threat_modeling", "threat-model.json"),
+        output_dir=p3,
+        skip_tools=skip_tools,
+        max_targets=max_targets,
+        timeout_per_target=timeout_per_target,
     )
     sa = p3 / "static-analysis.json"
     return await _write_and_return(
@@ -2446,7 +2578,8 @@ async def triage_output(
         # beside it as a parallel opinion. (#3315)
         correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
         output_dir=p3)
-    return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p3 / "triage.json", _stamped("triage_output", o, result.to_dict()), ctx)
 
 
 # ── uniform Phase-3.1 scan producers (table-driven) ─────────────────────────
@@ -2461,113 +2594,113 @@ async def triage_output(
 # own explicit ``@mcp.tool()`` definitions.
 _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
     ('conservation_scan', 'audit_core.phases.p3_automated_triage.conservation_scan',
-     'Phase 3.1.61 — Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
+     'Phase 3.1.61. Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
     ('effect_scan', 'audit_core.phases.p3_automated_triage.effect_scan',
-     'Phase 3.1.62 — Effect ordering (CEI): state written after an external call.'),
+     'Phase 3.1.62. Effect ordering (CEI): state written after an external call.'),
     ('rounding_scan', 'audit_core.phases.p3_automated_triage.rounding_scan',
-     'Phase 3.1.3 — Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
+     'Phase 3.1.3: Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
     ('oracle_scan', 'audit_core.phases.p3_automated_triage.oracle_scan',
-     'Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation).'),
+     'Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).'),
     ('proxy_scan', 'audit_core.phases.p3_automated_triage.proxy_scan',
-     'Phase 3.1.10 — Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).'),
+     'Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).'),
     ('dos_scan', 'audit_core.phases.p3_automated_triage.dos_scan',
-     'Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).'),
+     'Phase 3.1.11: Denial of service (unbounded state-array loops, calls in loops).'),
     ('mev_scan', 'audit_core.phases.p3_automated_triage.mev_scan',
-     'Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
+     'Phase 3.1.12: MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).'),
     ('slippage_scan', 'audit_core.phases.p3_automated_triage.slippage_scan',
-     'Phase 3.1.12a — spoofable slippage bound (non-zero minimum-out computed in-tx '
-     'from a manipulable spot/preview read — getAmountsOut / slot0 / previewRedeem / '
-     'convertToAssets — instead of a caller parameter or oracle/TWAP).'),
+     'Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx '
+     'from a manipulable spot/preview read such as getAmountsOut / slot0 / '
+     'previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).'),
     ('lowlevel_scan', 'audit_core.phases.p3_automated_triage.lowlevel_scan',
-     'Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).'),
+     'Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).'),
     ('randomness_scan', 'audit_core.phases.p3_automated_triage.randomness_scan',
-     'Phase 3.1.14 — Randomness / time dependence (block-derived entropy, block.number clock).'),
+     'Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).'),
     ('vrf_scan', 'audit_core.phases.p3_automated_triage.vrf_scan',
-     'Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated '
+     'Phase 3.1.14a: Chainlink VRF integration misuse (unauthenticated '
      'fulfillRandomWords callback not gated to the coordinator / not inheriting '
      'VRFConsumerBaseV2; requestId not bound to a tracked request).'),
     ('vault_scan', 'audit_core.phases.p3_automated_triage.vault_scan',
-     'Phase 3.1.15 — ERC4626 vault safety (inflation attack, preview rounding).'),
+     'Phase 3.1.15: ERC4626 vault safety (inflation attack, preview rounding).'),
     ('governance_scan', 'audit_core.phases.p3_automated_triage.governance_scan',
-     'Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).'),
+     'Phase 3.1.16: Governance / flash-loan (live-balance voting, double execution).'),
     ('bridge_scan', 'audit_core.phases.p3_automated_triage.bridge_scan',
-     'Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive).'),
+     'Phase 3.1.17: Cross-chain / bridge safety (untrusted remote, blocking receive).'),
     ('gas_scan', 'audit_core.phases.p3_automated_triage.gas_scan',
-     'Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).'),
+     'Phase 3.1.18: Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).'),
     ('validation_scan', 'audit_core.phases.p3_automated_triage.validation_scan',
-     'Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).'),
+     'Phase 3.1.19: Input validation (missing zero-address checks, unbounded approvals).'),
     ('nft_scan', 'audit_core.phases.p3_automated_triage.nft_scan',
-     'Phase 3.1.20 — NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).'),
+     'Phase 3.1.20: NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).'),
     ('emergency_scan', 'audit_core.phases.p3_automated_triage.emergency_scan',
-     'Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).'),
+     'Phase 3.1.21: Emergency stop / pausability (pause without unpause, unprotected pause).'),
     ('pragma_scan', 'audit_core.phases.p3_automated_triage.pragma_scan',
-     'Phase 3.1.22 — Compiler / pragma safety (floating pragma, pre-0.8 pragma).'),
+     'Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).'),
     ('ethvalue_scan', 'audit_core.phases.p3_automated_triage.ethvalue_scan',
-     'Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).'),
+     'Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether).'),
     ('storage_scan', 'audit_core.phases.p3_automated_triage.storage_scan',
-     'Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
+     'Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
     ('stuck_value_scan', 'audit_core.phases.p3_automated_triage.stuck_value_scan',
-     'Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).'),
+     'Phase 3.1.58. Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug: the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).'),
     ('spec_conformance_scan', 'audit_core.phases.p3_automated_triage.spec_conformance_scan',
-     'Phase 3.1.59 — Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role — the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement. Advisory review seeds (not in scan_all); each is a locus to verify against the intended policy.'),
+     'Phase 3.1.59. Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role, the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement. Advisory review seeds (not in scan_all); each is a locus to verify against the intended policy.'),
     ('encoding_scan', 'audit_core.phases.p3_automated_triage.encoding_scan',
-     'Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
+     'Phase 3.1.25: Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
     ('context_hazard_scan', 'audit_core.phases.p3_automated_triage.context_hazard_scan',
-     'Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).'),
+     'Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).'),
     ('hook_scan', 'audit_core.phases.p3_automated_triage.hook_scan',
-     'Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).'),
+     'Phase 3.1.35: Uniswap V4 / singleton-AMM hook safety (callback auth, unsettled deltas, permission mismatch).'),
     ('eip7702_scan', 'audit_core.phases.p3_automated_triage.eip7702_scan',
-     'Phase 3.1.36 — EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).'),
+     'Phase 3.1.36: EIP-7702 delegated-EOA safety (broken is-EOA checks, storage collisions, unprotected init).'),
     ('aa_scan', 'audit_core.phases.p3_automated_triage.aa_scan',
-     'Phase 3.1.37 — ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).'),
+     'Phase 3.1.37: ERC-4337 account-abstraction depth (paymaster drain, EntryPoint checks, validation rules).'),
     ('async_vault_scan', 'audit_core.phases.p3_automated_triage.async_vault_scan',
-     'Phase 3.1.38 — ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).'),
+     'Phase 3.1.38: ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).'),
     ('restaking_scan', 'audit_core.phases.p3_automated_triage.restaking_scan',
-     'Phase 3.1.39 — restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg).'),
+     'Phase 3.1.39: restaking / LST-LRT safety (withdrawal-queue accounting, exchange-rate donation, slashing rounding, delegation share math, collateral depeg).'),
     ('intent_scan', 'audit_core.phases.p3_automated_triage.intent_scan',
-     'Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment).'),
+     'Phase 3.1.40: ERC-7683 cross-chain intent settlement safety (unvalidated filler data, unbound settlement oracle, missing deadline enforcement, filler-controlled repayment).'),
     ('modular_account_scan', 'audit_core.phases.p3_automated_triage.modular_account_scan',
-     'Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).'),
+     'Phase 3.1.41: ERC-6900 / ERC-7579 modular smart-account safety (unguarded module install, missing module-type check, validator selector bypass, unnamespaced module storage).'),
     ('tba_scan', 'audit_core.phases.p3_automated_triage.tba_scan',
-     'Phase 3.1.42 — ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check).'),
+     'Phase 3.1.42: ERC-6551 token-bound-account safety (unauthorized execute, cached owner not following the NFT, signer validation without an owner check).'),
     ('account_sig_scan', 'audit_core.phases.p3_automated_triage.account_sig_scan',
-     'Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).'),
+     'Phase 3.1.43: ERC-6492 / ERC-7739 smart-account signature validation (cross-account replay from missing account-domain binding, no ERC-6492 support for counterfactual signers).'),
     ('xerc20_scan', 'audit_core.phases.p3_automated_triage.xerc20_scan',
-     'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation).'),
+     'Phase 3.1.44: ERC-7281 (xERC20) / ERC-7802 crosschain-token safety (mint/burn with no per-bridge rate limit, crosschainMint/Burn with no caller authorisation).'),
     ('aa_ext_scan', 'audit_core.phases.p3_automated_triage.aa_ext_scan',
-     'Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).'),
+     'Phase 3.1.45: ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions (delegation with no caveat enforcement, module install with no registry attestation, transient approval live across an external call).'),
     ('erc3009_scan', 'audit_core.phases.p3_automated_triage.erc3009_scan',
-     'Phase 3.1.46 — ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).'),
+     'Phase 3.1.46: ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).'),
     ('erc2771_scan', 'audit_core.phases.p3_automated_triage.erc2771_scan',
-     'Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).'),
+     'Phase 3.1.46b: ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).'),
     ('safe_module_scan', 'audit_core.phases.p3_automated_triage.safe_module_scan',
-     'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).'),
+     'Phase 3.1.46c: Safe module / transaction-guard reachability (unguarded value-moving execTransactionFromModule, enableModule reachable from a non-owner/non-self path, checkTransaction guard that ignores the delegatecall operation, or a guard that can revert unconditionally and brick the Safe).'),
     ('permit_scan', 'audit_core.phases.p3_automated_triage.permit_scan',
-     'Phase 3.1.48 — Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).'),
+     'Phase 3.1.48: Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).'),
     ('token_standard_scan', 'audit_core.phases.p3_automated_triage.token_standard_scan',
-     'Phase 3.1.48 — emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate).'),
+     'Phase 3.1.48: emerging token-standard safety (ERC-6909 operator/allowance model, ERC-2981 royalty not enforced/unbounded, ERC-4907 rental expiry & setUser gate).'),
     ('checkpoint_scan', 'audit_core.phases.p3_automated_triage.checkpoint_scan',
-     'Phase 3.1.46a — governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
+     'Phase 3.1.46a: governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
     ('transient_scan', 'audit_core.phases.p3_automated_triage.transient_scan',
-     'Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
+     'Phase 3.1.48: Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
     ('attested_settlement_scan', 'audit_core.phases.p3_automated_triage.attested_settlement_scan',
-     'Phase 3.1.49 — off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay → retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
+     'Phase 3.1.49: off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay, which allows retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
     ('code_hygiene_scan', 'audit_core.phases.p3_automated_triage.code_hygiene_scan',
-     'Phase 3.1 — code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
+     'Phase 3.1: code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
     ('vyper_scan', 'audit_core.phases.p3_automated_triage.vyper_scan',
-     'Phase 3.1.47 — Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
+     'Phase 3.1.47: Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
     ('interval_scan', 'audit_core.phases.p3_automated_triage.interval_scan',
-     'Phase 3.1.60 — interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites. Opt-in standalone — deliberately kept out of scan_all so its "unknown" residue never reads as a confirmed vuln in the curated aggregate.'),
+     'Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites. Opt-in standalone, deliberately kept out of scan_all so its "unknown" residue never reads as a confirmed vuln in the curated aggregate.'),
     ('precompile_crypto_scan', 'audit_core.phases.p3_automated_triage.precompile_crypto_scan',
-     'Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
+     'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
-     'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform → no finding. Maps to zk-proof-forgery.'),
+     'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class). For a PLONK / Halo2 / Nova / Bulletproofs verifier, enumerate the values the challenge transcript should absorb (all public inputs + every prover commitment / round message) and flag any not absorbed before its challenge is drawn (fiat-shamir-incomplete-transcript). When the transcript can\'t be statically reconstructed, emit a fiat-shamir-review-checklist (absorbed-vs-expected) for 4.19 / 5.12 expert review rather than a false pass. Groth16 has no Fiat-Shamir transform, so there is no finding. Maps to zk-proof-forgery.'),
     ('selfdestruct_scan', 'audit_core.phases.p3_automated_triage.selfdestruct_scan',
-     'Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
+     'Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.'),
     ('l2_scan', 'audit_core.phases.p3_automated_triage.l2_scan',
-     'Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1→L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific — on Arbitrum it is the L1 block number — flagged only inside an L2-aware file).'),
+     'Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss. Each detector is gated on an L2-specific token so ordinary L1 code is untouched: l2-alias-check-missing (Arbitrum L1-to-L2 message arrives with msg.sender = L1 address + alias offset; authenticating an l1*/counterpart address against raw msg.sender without applyL1ToL2Alias/AddressAliasHelper is broken or spoofable), l2-xdomain-sender-unvalidated (OP-Stack contract reads xDomainMessageSender() but never requires msg.sender == the L2 CrossDomainMessenger, so the cross-domain sender is spoofable by a direct caller), l2-retryable-unsafe (unsafeCreateRetryableTicket does not check the value covers submission+redemption cost, so a ticket can be silently lost), and l2-block-number-timing (block.number as a duration/deadline is rollup-specific, and on Arbitrum it is the L1 block number. Flagged only inside an L2-aware file).'),
     ('accrual_scan', 'audit_core.phases.p3_automated_triage.accrual_scan',
-     'Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). '
+     'Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate"). '
      'Fingerprint-gated to files that define both an accumulator and a sync '
      'routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare '
      '/ Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate '
@@ -2576,7 +2709,7 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'before the mutation, so rewards/debt price against a stale accumulator. '
      'emergencyWithdraw and sync-first paths are silent.'),
     ('callback_auth_scan', 'audit_core.phases.p3_automated_triage.callback_auth_scan',
-     'Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication. '
+     'Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication. '
      'Fingerprint-gated to files that define one of the distinctive callback '
      'functions by name (ERC-3156 onFlashLoan, Aave executeOperation, '
      'Balancer/Morpho receiveFlashLoan/onMorphoFlashLoan, Uniswap V2/V3 '
@@ -2589,27 +2722,27 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      '(unverified-flashloan-initiator). Receiver-side twin of hook_scan\'s V4 '
      'unlockCallback check.'),
     ('identifier_scan', 'audit_core.phases.p3_automated_triage.identifier_scan',
-     'Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
+     'Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).'),
     ('account_compat_scan', 'audit_core.phases.p3_automated_triage.account_compat_scan',
-     'Phase 3.1.32 — Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).'),
+     'Phase 3.1.32: Smart-account assumptions (unsafe ERC721 transferFrom, ecrecover-only auth).'),
     ('oracle_guard_scan', 'audit_core.phases.p3_automated_triage.oracle_guard_scan',
-     'Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).'),
+     'Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).'),
     ('unicode_scan', 'audit_core.phases.p3_automated_triage.unicode_scan',
-     'Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).'),
+     'Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).'),
     ('gasparam_scan', 'audit_core.phases.p3_automated_triage.gasparam_scan',
-     'Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).'),
+     'Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).'),
     ('balance_scan', 'audit_core.phases.p3_automated_triage.balance_scan',
-     'Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality).'),
+     'Phase 3.1.28: Balance assumption / forced ether (self-balance accounting, strict balance equality).'),
     ('erc20_scan', 'audit_core.phases.p3_automated_triage.erc20_scan',
-     'Phase 3.1.27 — ERC20 return-value safety (unchecked transfer / transferFrom / approve).'),
+     'Phase 3.1.27: ERC20 return-value safety (unchecked transfer / transferFrom / approve).'),
     ('scan_all', 'audit_core.phases.p3_automated_triage.scan_all',
-     'Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json.'),
+     'Phase 3.1.26: Run every source-level detector pass and merge into static-analysis.json.'),
     ('access_scan', 'audit_core.phases.p3_automated_triage.access_scan',
-     'Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).'),
+     'Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).'),
     ('arithmetic_scan', 'audit_core.phases.p3_automated_triage.arithmetic_scan',
-     'Phase 3.1.8 — Arithmetic safety (unsafe downcast / truncation).'),
+     'Phase 3.1.8: Arithmetic safety (unsafe downcast / truncation).'),
     ('array_length_scan', 'audit_core.phases.p3_automated_triage.array_length_scan',
-     'Phase 3.1.55 — Parallel-array length mismatch. Flags a function that '
+     'Phase 3.1.55: Parallel-array length mismatch. Flags a function that '
      'iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a '
      'loop with no length-equality check, so a caller passing arrays of '
      'different lengths reverts the batch partway (griefing) or, under unchecked '
@@ -2617,14 +2750,14 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'ERC-1155-specific check to airdrop / batch-transfer / governance-execute '
      'entry points; the ERC-1155 *batch* ids/amounts case is left to nft_scan.'),
     ('pause_coverage_scan', 'audit_core.phases.p3_automated_triage.pause_coverage_scan',
-     'Phase 3.1.56 — Pause coverage. In a contract that pause-gates at least one '
+     'Phase 3.1.56: Pause coverage. In a contract that pause-gates at least one '
      'function, flags a permissionless, value-moving external/public function '
      'that omits the pause guard (no whenNotPaused / require(!paused())), so the '
      'emergency stop does not halt this drain path during an incident. '
      'Access-controlled admin paths and unpause/rescue/recover/emergency names '
      'are excluded. Per-function complement to emergency_scan.'),
     ('codeless_call_scan', 'audit_core.phases.p3_automated_triage.codeless_call_scan',
-     'Phase 3.1.57 — Call to a codeless address ("phantom function"). Flags a '
+     'Phase 3.1.57: Call to a codeless address ("phantom function"). Flags a '
      'low-level call/staticcall that encodes a function invocation and checks '
      'its success bool but never verifies the target has code; a call to an EOA '
      '/ not-yet-deployed / post-selfdestruct address returns success=true with '
@@ -2649,11 +2782,19 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         ctx: Context | None = None,
     ) -> dict:
         import importlib
+
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            annotate_changed_runs,
+        )
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
         sa_path = o / "p3_automated_triage" / "static-analysis.json"
         existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+        before = list((existing or {}).get("runs") or [])
         data = mod.fold_into_static_analysis(existing, mod.scan_repo(r))
+        # Stamp analysedTargets on this producer's rows so a zero-source pass is
+        # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
+        data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
         return await _write_and_return(sa_path, data, ctx)
 
     _scan_tool.__name__ = name
@@ -3099,7 +3240,9 @@ async def review_workspace(
         environment=arts["environment"],
         scope=arts["scope"],
     )
-    return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p4 / "review-workspace.json",
+        _stamped("review_workspace", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -3233,7 +3376,8 @@ async def lane_briefing(
         taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
         output_dir=p4,
     )
-    return await _write_and_return(p4 / "lane-briefing.json", result, ctx)
+    return await _write_and_return(
+        p4 / "lane-briefing.json", _stamped("lane_briefing", o, result), ctx)
 
 
 @mcp.tool()
@@ -3534,67 +3678,34 @@ async def test_workspace(
 
 
 @mcp.tool()
-async def gen_invariants(
+async def invariant_suite(
     repo: str,
     output_dir: str | None = None,
-    target: str | None = None,
-    run_forge: bool = False,
-    skip_tools: bool = False,
+    target_type: str = "",
+    pragma: str = "^0.8.0",
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
+    """Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 
-    Writes Handler.sol and Invariants.t.sol under test/audit-core/ and records
-    them in test-workspace.json. With run_forge, runs the suite and folds any
-    violations into test-results.json.
+    Replaces gen_invariants, which emitted one unimplemented stub per derived
+    property and encoded 0 of 2705 across ten engagements. Reads
+    invariants-consolidated.json and writes a harness function ONLY for entries
+    carrying a machine-checkable expression, across foundry + echidna (fuzzing)
+    and halmos (formal). Properties a PoC already proved violable are emitted
+    separately as a fix-branch regression gate. When nothing is encodable it
+    writes no Solidity at all and says so, because a suite of unimplemented
+    bodies reads as coverage while asserting nothing. (#3313)
     """
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
-        fold_into_test_results,
-        fold_into_test_workspace,
-        generate_from_repo,
-        run_invariants,
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        run_invariant_suite,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
-    derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
-    # A regression property per confirmed p4 finding rides in the same suite:
-    # the durable role of generic invariant generation is a regression net, not
-    # discovery. (#3304)
-    findings = _upstream(o, "p4_manual_review", "findings.json")
-    manifest = generate_from_repo(
-        r, gather_sources(r), inv, target, derivation=derivation or None,
-        findings=findings or None)
-
-    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
-    # fuzzer otherwise explores blind — no notion of the attack shapes p2
-    # just enumerated — and the Critical on the reference run sits at the
-    # end of a three-call sequence a scenario describes exactly. (#3320)
-    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
-        run_scenario_seeds,
-    )
-
-    run_scenario_seeds(
-        r,
-        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
-        driven_functions=list(manifest.get("functions") or []),
-        target_contract=str(manifest.get("contract") or ""),
-        import_path=str(manifest.get("importPath") or ""),
-        output_dir=p5,
-    )
-    tw_path = p5 / "test-workspace.json"
-    existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
-    tw = fold_into_test_workspace(existing_tw or None, manifest)
-    await _write_and_return(tw_path, tw, ctx)
-
-    if run_forge:
-        result = run_invariants(r, skip_tools=skip_tools)
-        existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-        tr = fold_into_test_results(existing_tr or None, result)
-        return await _write_and_return(p5 / "test-results.json", tr, ctx)
-    return manifest
+    consolidated = _upstream(o, "p5_dynamic_analysis", "invariants-consolidated.json")
+    result = run_invariant_suite(
+        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5)
+    return await _write_and_return(p5 / "invariant-suite.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -3755,8 +3866,8 @@ async def derive_invariants(
     invariant-derivation.json — each candidate carrying its taxonomy family, a
     severity weight, the preconditions that fired (why-provenance), and a compiling
     Solidity expression where the invariant_library binds one. The machine-checkable
-    candidates feed gen_invariants so they become runnable assertions instead of
-    review-me stubs. (#1986)
+    candidates feed consolidate_invariants, and from there invariant_suite, so a
+    declaratively-derived invariant becomes a runnable assertion. (#1986, #3313)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
@@ -3770,6 +3881,58 @@ async def derive_invariants(
     result = run_invariant_derivation(r, gather_sources(r), fingerprint, value_flow)
     return await _write_and_return(
         p5 / "invariant-derivation.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def consolidate_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
+
+    The pipeline states the protocol's invariants in four artefacts across three
+    phases and nothing merged them: gen_invariants read p2 invariants.json alone
+    and ignored the two best-evidenced sources — the properties a review lane
+    recorded by hand as untested (p4 untested-invariants.json) and the ones a
+    passing PoC already proved violable (invariantViolated on the p6 validated
+    findings). Writes invariants-consolidated.json, ranked by how each property
+    is known (proven-violable > hand-recorded > source-derived > policy), each
+    entry carrying its provenance, and reports how many are machine-checkable —
+    which is what says whether the fuzz lane can assert anything at all. (#3312)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import (
+        run_consolidate_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    sources = {
+        "invariants": _upstream(o, "p2_threat_modeling", "invariants.json"),
+        "expected_policies": _upstream(
+            o, "p2_threat_modeling", "expected-policies.json"),
+        "assumption_liveness": _upstream(
+            o, "p2_threat_modeling", "assumption-liveness.json"),
+        "composability_assumptions": _upstream(
+            o, "p1_fingerprinting", "composability-assumptions.json"),
+        "untested_invariants": _upstream(
+            o, "p4_manual_review", "untested-invariants.json"),
+        "invariant_derivation": _upstream(
+            o, "p5_dynamic_analysis", "invariant-derivation.json"),
+        # p6 runs after p5, so this is empty on a first pass and populated on a
+        # re-run — which is exactly when the proven-violable set is wanted, as a
+        # regression suite for the fix.
+        "validated_findings": _upstream(
+            o, "p6_exploit_development", "validated-findings.json"),
+        # Confirmed findings become properties that carry an expression; the
+        # source text is what the structural family is instantiated against.
+        "findings": _upstream(o, "p4_manual_review", "findings.json"),
+        "source_text": "\n".join(t for _p, t in gather_sources(r)),
+    }
+    result = run_consolidate_invariants(r, sources, output_dir=p5)
+    return await _write_and_return(
+        p5 / "invariants-consolidated.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -3855,6 +4018,7 @@ async def halmos_check(
     output_dir: str | None = None,
     target: str | None = None,
     skip_tools: bool = False,
+    force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
@@ -3863,6 +4027,13 @@ async def halmos_check(
     symbolic input) under test/audit-core/, runs halmos, and folds any
     counterexamples into violations and proved functions into provenProperties in
     test-results.json. Degrades gracefully when halmos is absent.
+
+    Halmos is the FALLBACK prover. It duplicates much of Certora's coverage at a
+    much higher wall-clock cost, so it is held back until Certora fails to
+    deliver a verdict, and `formal_verify` escalates to it automatically when
+    that happens. Calling this directly while Certora has already delivered
+    returns a recorded skip rather than burning the campaign; pass force=True to
+    override. (#3348)
     """
     from audit_core.phases.p5_dynamic_analysis.halmos_harness import (
         fold_into_test_results,
@@ -3871,12 +4042,13 @@ async def halmos_check(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     result = run_halmos(
         r, invariants_data=inv or None, target_name=target,
         # Raw halmos output under `raw/`, so "inspect the halmos output" is
         # actionable. (#2340)
         output_dir=p5, skip_tools=skip_tools,
+        respect_primary=not force,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
@@ -3906,7 +4078,7 @@ async def certora_prep(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_certora(
         r, invariants_data=inv or None, fingerprint=fp or None,
@@ -3945,7 +4117,7 @@ async def scribble_arm(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     result = run_scribble(
         r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
     )
@@ -3961,31 +4133,41 @@ async def smtcheck(
     engine: str = "chc",
     timeout: int = 0,
     skip_tools: bool = False,
+    force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+    """Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 
     Gathers the in-scope Solidity sources, feeds them to solc via Standard-JSON
     with the model checker enabled for the chosen engine (chc or bmc) over the
     built-in safety targets (assert, overflow, underflow, divByZero, outOfBounds,
-    ...), then folds SMTChecker warnings into violations and every warning-free
-    target into provenProperties in test-results.json. No external dependency is
-    needed. Degrades gracefully (available: false) when solc is absent, was built
-    without an SMT solver (no z3), or skip_tools is set.
+    ...), then folds each warning into a static-analysis finding in
+    p3_automated_triage/static-analysis.json. No external dependency is needed
+    beyond solc itself. Degrades gracefully (available: false) when no installed
+    solc satisfies the target pragma and the model checker's own 0.8.4 minimum,
+    when solc was built without an SMT solver (no z3), or when skip_tools is set.
+
+    It sits in triage rather than dynamic analysis because what it produces is
+    triage: per-line overflow / underflow / divByZero / out-of-bounds /
+    unreachable-assert diagnostics over the source, the same shape the other p3
+    detectors emit, and useful for prioritising manual review rather than two
+    phases after it. (#3313)
     """
     from audit_core.phases.p5_dynamic_analysis.smtchecker import (
-        fold_into_test_results,
+        fold_into_static_analysis,
         run_smtchecker,
     )
 
     r, o = _resolve(repo, output_dir)
-    p5 = o / "p5_dynamic_analysis"
-    result = run_smtchecker(
-        r, output_dir=p5, engine=engine, timeout=timeout, skip_tools=skip_tools,
+    p3 = o / "p3_automated_triage"
+    result = await asyncio.to_thread(
+        run_smtchecker,
+        r, output_dir=p3, engine=engine, timeout=timeout, skip_tools=skip_tools,
+        respect_primary=not force,
     )
-    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    sa = fold_into_static_analysis(existing or None, result)
+    return await _write_and_return(p3 / "static-analysis.json", sa, ctx)
 
 
 @mcp.tool()
@@ -4013,7 +4195,7 @@ async def formal_verify(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     tool_list = (
         [t.strip() for t in tools.split(",") if t.strip()] if tools else None
     )
@@ -4034,6 +4216,8 @@ async def mutation_test(
     output_dir: str | None = None,
     max_per_file: int = 40,
     skip_tools: bool = False,
+    max_mutants: int = 100,
+    campaign: bool = True,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5.10 — Mutation testing: measure test-suite adequacy.
@@ -4046,6 +4230,13 @@ async def mutation_test(
     (from a mutation-verdicts.json interchange file) into a mutation score;
     surviving mutants are concrete test-adequacy gaps. Degrades gracefully with
     no engine (status "planned"). Writes p5_dynamic_analysis/mutation-results.json.
+
+    On a Foundry target ``campaign`` (default on) executes the mutants against
+    the target's own suite — patch a line, `forge test`, read the verdict off
+    the exit code, restore — which is what produces a real mutation score. It
+    gates on the unmutated suite being green first, because against a red suite
+    every mutant reads as killed. ``max_mutants`` caps it (0 = the full plan);
+    each mutant is a full test run, so the default samples. (#3348)
     """
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
         fold_into_test_results,
@@ -4061,6 +4252,8 @@ async def mutation_test(
         output_dir=o,
         skip_tools=skip_tools,
         max_per_file=max_per_file,
+        max_mutants=max_mutants,
+        run_campaign=campaign,
     )
     await _write_and_return(p5 / "mutation-results.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
@@ -4594,6 +4787,72 @@ async def apply_finding_proposals(
     result = _apply_fp(proposals, output_dir=p4)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
+    )
+
+
+@mcp.tool()
+async def prepare_invariant_expressions(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2E — prepare invariant-expression tasks (MCP prepare step).
+
+    Phase 5 can only compile an invariant that carries a machine-checkable
+    ``expression``, and Phase 2 writes prose. Nothing in the pipeline ever asked
+    for that field, so measured across ten engagements 983 invariants carried 2
+    expressions and the fuzz campaigns decided nothing. This emits one task per
+    invariant that has no expression, with its description, category, locus and
+    the target's public members. The framework does NOT call an LLM: **you (the
+    connected agent) write the Solidity** and call
+    ``apply_invariant_expressions``. Writes invariant-expression-tasks.json.
+    Reads invariants.json.
+    """
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    target = str(fingerprint.get("primaryContract") or "")
+    result = prepare_invariant_expression_tasks(
+        invariants, public_members=list(public_members(r, target)), output_dir=p2,
+    )
+    return await _write_and_return(
+        p2 / "invariant-expression-tasks.json", result, ctx
+    )
+
+
+@mcp.tool()
+async def apply_invariant_expressions(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2E — apply your proposed invariant expressions (MCP apply step).
+
+    Writes ``expression`` onto the matching invariants.json records, never
+    overwriting one already present. *proposals* is a list of
+    ``{"invariantId": "...", "expression": "...", "expressionLang": "solidity"}``.
+    An empty expression is skipped, not written, so having nothing to say cannot
+    erase a real one. Phase 5 compiles each and drops what does not build.
+    """
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        apply_invariant_expressions as _apply_ie,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    if (gated := _gate_phase("invariant_expressions_apply", o)) is not None:
+        return gated
+    p2 = o / "p2_threat_modeling"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    result = _apply_ie(invariants, proposals, output_dir=p2)
+    return await _write_and_return(
+        p2 / "invariant-expression-apply.json", result, ctx
     )
 
 
@@ -5381,7 +5640,9 @@ async def remediation_check(
         # "unreadable" must not read as "not supplied". (#2231, #1279)
         notes = str(merged_rem.get("notes") or "").strip()
         merged_rem["notes"] = f"{notes}; {dep_info_note}".lstrip("; ")
-    return await _write_and_return(p9 / "remediation.json", merged_rem, ctx)
+    return await _write_and_return(
+        p9 / "remediation.json",
+        _stamped("remediation_check", o, merged_rem), ctx)
 
 
 # ── Phase 10 Tool ──────────────────────────────────────────────────────
@@ -5417,7 +5678,9 @@ async def monitoring_setup(
         fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json"),
         output_dir=p10,
     )
-    return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p10 / "monitoring.json",
+        _stamped("monitoring_setup", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -5461,7 +5724,8 @@ async def remediation_review(
         output_dir=p9, skip_tools=skip_tools,
     )
     return await _write_and_return(
-        p9 / "remediation-review.json", result.to_dict(), ctx,
+        p9 / "remediation-review.json",
+        _stamped("remediation_review", o, result.to_dict()), ctx,
     )
 
 
@@ -5507,7 +5771,9 @@ async def remediation_finalize(
         rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9,
     )
-    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p9 / "remediation.json",
+        _stamped("remediation_finalize", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -5769,9 +6035,11 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
     "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
     "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
-    "formal-verification.json": ("p2_threat_modeling", "Formal-verification plan / results"),
+    "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
+    "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
+    "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
     "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
@@ -5782,14 +6050,14 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "skeleton.json": ("p1_fingerprinting", "Signature-level source skeleton (function bodies elided)"),
     "actors.json": ("p1_fingerprinting", "Actors: privileged roles, auth model"),
     "value-flow.json": ("p1_fingerprinting", "Value flow: token surface, custody, fees, MEV"),
-    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings — the missing-mechanism class (#1980)"),
+    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings. The missing-mechanism class (#1980)"),
     "attack-surface.json": ("p1_fingerprinting", "Attack surface: dependencies, lifecycle, coverage"),
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
     "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
     "expected-policies.json": ("p2_threat_modeling", "Expected policies: intended behaviours reconstructed from NatSpec/docs/comments, value-affecting first, for the p4 spec-conformance diff (#1979)"),
-    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn→payload→dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
+    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn to payload to dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
     "cross-instance-invariants.json": ("p2_threat_modeling", "Cross-instance invariant schemas: conservation/valuation/ordering/round-trip/liveness for a multi-instance target (#1977)"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
@@ -5806,7 +6074,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "graph-analysis.json": ("p1_fingerprinting", "Graph analysis: call graph, inheritance, dependency metrics"),
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
-    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map (#1968)"),
+    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint. The enumerate-them-all completeness map (#1968)"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "lifecycle-review.json": ("p4_manual_review", "Lifecycle-state review lane: states, hazards, invariants"),
@@ -5833,7 +6101,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
     "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),
-    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified → re-open (MCP apply step, durable overlay)"),
+    "refutations-applied.json": ("p6_exploit_development", "6D refutation verdicts applied, with this run's raw input proposals (audit trail)"),
+    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified, then re-opened (MCP apply step, durable overlay)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
     "severity-decision-tasks.json": ("p7_severity_triage", "7C severity-decision tasks (7A/7B signals) for a connected agent (MCP prepare step)"),
@@ -5841,6 +6110,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-writeup-tasks.json": ("p8_reporting", "8C report-writeup tasks (per-finding prose + summary) for a connected agent (MCP prepare step)"),
     "report-writeups-applied.json": ("p8_reporting", "8C report prose applied to report.json, fill-blank-only (MCP apply step, audit trail)"),
     "rootcause-verdict-tasks.json": ("p9_remediation", "9 fix-review tasks (diff + rootCause + PoC result) for a connected agent (MCP prepare step)"),
+    "rootcause-verdicts-applied.json": ("p9_remediation", "9C root-cause verdicts applied, with this run's raw input proposals (audit trail)"),
     "rootcause-verdicts.json": ("p9_remediation", "9 root-cause fix verdicts overlay (fixed-root-cause/symptom-only/new-issue) from the connected agent (MCP apply step)"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
@@ -6156,7 +6426,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": ["THEGRAPH_API_KEY"],
         "phases": ["4.1 value-flow", "4.2 accounting", "4.5 economic-review", "6A exploit-prep"],
         "feeds": ["recon.json", "attack-surface.json", "exploit-prep.json"],
-        "description": "The Graph: subgraph queries for protocol-indexed data — historical state, events, entity relationships. GraphQL.",
+        "description": "The Graph: subgraph queries for protocol-indexed data. Historical state, events, entity relationships. GraphQL.",
         "rateLimit": {"requests": 1000, "window": "minute"},
         "fallbacks": ["alchemy", "evm"],
     },
@@ -6188,7 +6458,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": [],
         "phases": ["1.2.3 value-flow", "4.4 external-deps", "10 monitoring"],
         "feeds": ["value-flow.json", "attack-surface.json", "monitoring.json"],
-        "description": "GoPlus Security via mcp-fetch: token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety — the 'is this token or counterparty hostile?' layer. Public REST GET, no key (an app-key goplus-mcp package for higher rate limits is wired in .vscode/mcp.json for those who want it).",
+        "description": "GoPlus Security via mcp-fetch: token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety. The 'is this token or counterparty hostile?' layer. Public REST GET, no key (an app-key goplus-mcp package for higher rate limits is wired in .vscode/mcp.json for those who want it).",
         "rateLimit": {"requests": 30, "window": "minute"},
         "fallbacks": ["revokecash"],
         "fetchEndpoints": [
@@ -6207,7 +6477,7 @@ _EXTERNAL_SERVERS: list[dict] = [
         "envVars": [],
         "phases": ["0.2 provenance", "1.4 dependencies", "4.4 external-deps"],
         "feeds": ["provenance.json", "sbom.json", "fingerprint.json"],
-        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency — supply-chain risk over the SBOM. Free, no key.",
+        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency. Supply-chain risk over the SBOM. Free, no key.",
         "rateLimit": None,
         "fallbacks": ["github"],
         "fetchEndpoints": [
@@ -6753,17 +7023,25 @@ def check_external_server_env(name: str | None = None) -> dict:
 
 
 @mcp.tool()
-def tools_report() -> dict:
+def tools_report(deep: bool = False) -> dict:
     """Report which optional external tools are installed on PATH.
 
     The framework orchestrates ~40 optional analysis tools that degrade
     gracefully when missing; this reports availability grouped by pipeline
     phase and category, so an agent knows how much of each phase will run.
     Distinct from ``check_external_server_env`` (which checks MCP-server env).
+
+    With *deep*, each present binary is additionally run once to check it can
+    start, so an installed-but-crashing tool reports missing with an ``error``
+    instead of ✓. Costs one subprocess per tool.
     """
     from audit_core.tools_report import report_dict
 
-    return report_dict()
+    # `deep` additionally runs each present binary once to check it can start,
+    # which catches a tool that answers PATH and then crashes. It costs a
+    # subprocess per tool, so it is opt-in here to stay inside the MCP call
+    # budget; the CLI (`audit-core tools`) runs it by default.
+    return report_dict(deep=deep)
 
 
 # ── Phase-based tool gating (see audit_core.mcp_phases) ─────────────────────
@@ -6775,21 +7053,93 @@ def tools_report() -> dict:
 
 
 @mcp.tool()
-def list_tool_groups() -> dict:
+def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> dict:
+    """What each pipeline phase still has open before the next one may run.
+
+    The phase-order gate refuses a tool while an earlier phase has unaccounted
+    tools; this is how you see what those are. Each entry reports the phase's
+    expected tool count, how many are accounted for (ran / skipped / degraded /
+    waived), and the names still open. Read it when a call is refused, and at
+    the end of a phase to reconcile the surface before moving on.
+    """
+    from audit_core.phase_closure import closure, gate_enabled, ledger_path
+
+    _r, o = _resolve(repo, output_dir)
+    reports = [r.to_dict() for r in closure(o)]
+    if phase:
+        reports = [r for r in reports if r["phase"] == phase]
+        if not reports:
+            return {"error": f"unknown phase: {phase}"}
+    return {
+        "gateEnabled": gate_enabled(),
+        "ledger": str(ledger_path(o)),
+        "phases": reports,
+    }
+
+
+@mcp.tool()
+def phase_waive(
+    repo: str,
+    phase: str,
+    tool: str,
+    reason: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Record a tool as not applicable to this target, so its phase can close.
+
+    The completeness contract says an unrun tool must be a decision, not an
+    oversight — this is where the decision is recorded. *tool* is a name, a
+    comma-separated list, or ``"*"`` for everything still open in *phase*.
+    *reason* is required and is kept in the ledger beside the waiver.
+
+    Use it for a tool the target genuinely has no surface for. A tool you simply
+    have not run yet is not a waiver; run it.
+    """
+    from audit_core.phase_closure import record_waiver
+
+    _r, o = _resolve(repo, output_dir)
+    names = tuple(t.strip() for t in tool.split(",") if t.strip())
+    if not names:
+        return {"error": "tool needs at least one name"}
+    try:
+        return record_waiver(o, phase, names, reason, via="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def list_tool_groups(ctx: Context | None = None) -> dict:
     """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
     are active.
 
     Tools are grouped by audit phase (``p0``..``p10``), plus ``core`` utilities;
     phase 3's ~54 source-level scanners are split into ``p3-scan:*`` sub-groups.
     Use ``set_phase`` to narrow the visible tool set to the phase you are working
-    in (``scan_all`` in ``p3`` still runs every scanner). Returns each group with
-    its tool count and the currently active groups (``all`` = ungated)."""
+    in (``scan_all`` in ``p3`` still runs every scanner).
+
+    ``activeGroups`` is **this session's** phase — what its calls are judged
+    against. It used to report the shared ``tools/list`` state instead, so an
+    operator debugging a phase problem was shown whichever phase another session
+    had selected last and had no way to see their own. ``advertisedGroups`` is
+    that shared listing, reported separately and only when the two disagree.
+    (#3348)"""
     summ = mcp_phases.groups_summary(_GROUP_MAP)
-    return {
-        "activeGroups": sorted(_active_groups) if _active_groups else "all",
+    mine = _groups_for_session(_session_key(ctx))
+    out: dict[str, object] = {
+        "activeGroups": sorted(mine) if mine else "all",
         "alwaysOn": sorted(mcp_phases.ALWAYS_ON_GROUPS),
         "groups": {g: {"count": len(names), "tools": names} for g, names in sorted(summ.items())},
     }
+    if sorted(mine or ()) != sorted(_active_groups or ()):
+        out["advertisedGroups"] = (
+            sorted(_active_groups) if _active_groups else "all"
+        )
+        out["note"] = (
+            "another session narrowed the shared tools/list registry. Your calls "
+            "are judged against activeGroups, so a tool missing from the listing "
+            "is still callable if it is in your phase"
+        )
+    return out
 
 
 @mcp.tool()
@@ -6822,9 +7172,12 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     prev_groups = _groups_for_session(key)
     previous = sorted(prev_groups) if prev_groups else None
     _active_groups_by_session[key] = requested
-    # The process default also moves, because `tools/list` is served from a single
-    # registry FastMCP does not partition per session. Enforcement is per-session
-    # (see `_install_gated_call_diagnostic`); the *listing* is last-writer-wins.
+    # The *listing* moves, because `tools/list` is served from a single registry
+    # FastMCP does not partition per session, so this is last-writer-wins by
+    # construction. What must NOT move is the startup default `_default_groups`:
+    # it is what a session that never called `set_phase` is enforced against, and
+    # moving it here is what let one shell's phase refuse another shell's calls.
+    # Enforcement reads `_groups_for_session`, never this. (#3301, #3348)
     _active_groups = requested
     _apply_gating()
     if ctx is not None:
@@ -6877,7 +7230,26 @@ def set_verbosity(mode: str) -> dict:
 # the control tools above) is registered. All gating filters from this snapshot.
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
+#: What ``tools/list`` currently advertises. FastMCP serves the listing from one
+#: ``mcp._tool_manager._tools`` dict it does not partition per session, so this
+#: is unavoidably last-writer-wins. It is a **listing** state and nothing else:
+#: enforcement must never read it (see :func:`_groups_for_session`).
 _active_groups: set[str] | None = None
+
+#: The phase a session that has never called ``set_phase`` is held to. Set once
+#: at startup from ``--phase`` / ``AUDIT_CORE_MCP_PHASES`` and never moved
+#: afterwards.
+#:
+#: This used to be ``_active_groups`` itself, which ``set_phase`` overwrites on
+#: every call — so "the process default" silently became "whatever phase the
+#: last session selected". A fresh session inherited it and had its calls
+#: enforced against a *foreign* phase: with one shell's audit finishing at p9,
+#: another shell working in p3 had every p3 call refused, and the operator's
+#: only way forward was to abandon the MCP surface for the CLI mid-audit. The
+#: #3301 note below claimed cross-session interference could no longer make a
+#: permitted call fail; that held only for a session that had itself called
+#: ``set_phase``. (#3348)
+_default_groups: set[str] | None = None
 
 # Per-session phase state (#3301).
 #
@@ -6915,10 +7287,18 @@ def _session_key(context: object | None) -> str:
 
 
 def _groups_for_session(key: str) -> set[str] | None:
-    """The phase groups active for *key*, falling back to the process default."""
+    """The phase groups *key* is enforced against.
+
+    Falls back to the **startup** default, never to ``_active_groups`` — that is
+    the shared listing state, which every ``set_phase`` overwrites, so falling
+    back to it made a fresh session inherit another session's phase and refused
+    calls it was entitled to make. Narrowing is opt-in per session: a session
+    that has not chosen a phase is held only to what the operator configured at
+    startup, which is usually nothing. (#3348)
+    """
     if key in _active_groups_by_session:
         return _active_groups_by_session[key]
-    return _active_groups
+    return _default_groups
 
 
 def _known_groups() -> set[str]:
@@ -6979,6 +7359,69 @@ def _groups_exposing(name: str) -> list[str]:
     return [*out, "all"]
 
 
+def _gate_output_root(arguments: dict) -> Path | None:
+    """The audit-output root a tool call will write under, or ``None``.
+
+    Resolved from the call's own arguments with the same rule the tools use, so
+    the gate reads the ledger the tool is about to write to. A call with no
+    resolvable repo is left alone — it will fail on its own terms, and a
+    bookkeeping check must not be the thing that reports it.
+    """
+    repo = arguments.get("repo")
+    if not isinstance(repo, str) or not repo:
+        return None
+    try:
+        return _resolve(repo, arguments.get("output_dir"))[1]
+    except (RepoNotFound, OSError, ValueError):
+        return None
+
+
+def _phase_order_gate(name: str, arguments: dict):
+    """The phase-order decision for one tool call, or ``None`` to allow it."""
+    from audit_core.phase_closure import check_phase_order
+
+    output_dir = _gate_output_root(arguments)
+    if output_dir is None:
+        return None
+    return check_phase_order(name, output_dir)
+
+
+def _record_phase_run(name: str, arguments: dict, result: object = None) -> None:
+    """Record a completed tool call in the phase ledger.
+
+    Reached only after the tool returned: a call that raises records nothing, so
+    a phase cannot be closed by a tool that failed. ``skipped`` (the binary was
+    absent) and ``degraded`` (it ran on an unmet upstream) both still *account*
+    for the tool — the distinction is kept for the operator reading
+    ``phase_status``, not for the gate.
+    """
+    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
+    from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
+
+    key = canonical_tool(name)
+    if key is None:
+        return
+    output_dir = _gate_output_root(arguments)
+    if output_dir is None:
+        return
+    # An analyzer whose own runs failed does not account for the tool: the phase
+    # stays open until it is re-run or the gap is waived. (#3311)
+    status = status_after_run(key, output_dir)
+    if status == "ran" and isinstance(result, dict) and str(
+        result.get("skippedReason") or ""
+    ).strip():
+        status = "skipped"
+    spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
+    if status == "ran" and spec is not None and not check_preconditions(
+        spec.key, output_dir, reader=_load_json_file,
+    ).ok():
+        status = "degraded"
+    try:
+        record_run(output_dir, key, via="mcp", status=status)
+    except OSError:
+        pass
+
+
 def _install_gated_call_diagnostic() -> None:
     """Make a *gated-out* tool call say so instead of "Unknown tool".
 
@@ -7024,6 +7467,16 @@ def _install_gated_call_diagnostic() -> None:
             return await original(
                 name, arguments, context=context, convert_result=convert_result)
 
+        # ── phase-order gate ────────────────────────────────────────────
+        # Sequencing, not visibility: `set_phase` narrows what an agent *sees*
+        # and is voluntary, so nothing stopped a p4 tool from running on a p3
+        # that never finished. This refuses that call and says what is open.
+        # Dispatch is the right seam — it covers all 214 phase tools, where the
+        # declared-input gate covers the eleven that declare inputs. (#3301)
+        gate = _phase_order_gate(name, arguments)
+        if gate is not None:
+            raise ToolError(gate.message())
+
         if tm.get_tool(name) is not None:
             # Advertised in the live registry, so it must be callable. Refusing a
             # tool that `tools/list` offers would be incoherent, and checking the
@@ -7032,8 +7485,10 @@ def _install_gated_call_diagnostic() -> None:
             # narrow phase over a full registry, and a perfectly visible tool
             # started erroring. The registry is the authority on visibility; the
             # phase only decides what to do when a tool is *absent* from it.
-            return await original(
+            result = await original(
                 name, arguments, context=context, convert_result=convert_result)
+            _record_phase_run(name, arguments, result)
+            return result
 
         # Absent from the live registry: either this session's phase excludes it
         # (a real gating refusal) or another session narrowed the shared registry
@@ -7047,14 +7502,16 @@ def _install_gated_call_diagnostic() -> None:
         if name in permitted:
             # Dispatch from the snapshot so cross-session interference cannot
             # deny a call this session is entitled to make.
-            return await _ALL_TOOLS[name].run(
+            result = await _ALL_TOOLS[name].run(
                 arguments, context=context, convert_result=convert_result,
             )
+            _record_phase_run(name, arguments, result)
+            return result
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"
         raise ToolError(
-            f"tool {name!r} is gated out of the active phase, not absent — "
-            f"it belongs to group {_GROUP_MAP.get(name, '?')!r} while this "
+            f"tool {name!r} is gated out of the active phase, not absent. "
+            f"It belongs to group {_GROUP_MAP.get(name, '?')!r} while this "
             f"session's active group(s) are {active}. Expose it with "
             f"{selectors}, then retry."
         )
@@ -7075,7 +7532,7 @@ def main() -> None:
     import sys
 
     # Allow --output-dir to set the resource root
-    global _resource_root, _active_groups, _terse
+    global _resource_root, _active_groups, _default_groups, _terse
     args = sys.argv[1:]
     phase_selector = os.environ.get("AUDIT_CORE_MCP_PHASES")
     if os.environ.get("AUDIT_CORE_MCP_TERSE", "").strip().lower() in ("1", "true", "on", "terse"):
@@ -7102,6 +7559,10 @@ def main() -> None:
             file=sys.stderr,
         )
         _active_groups = _active_groups or None
+    # The operator's startup choice is the one thing a session that never calls
+    # `set_phase` should be held to, so it is captured separately here and left
+    # alone for the life of the process. (#3348)
+    _default_groups = _active_groups
     _apply_gating()
 
     mcp.run()

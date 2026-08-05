@@ -37,7 +37,20 @@ import math
 import re
 from pathlib import Path
 
-from audit_core.runner import log, run, which
+from audit_core.foundry_env import target_pragma
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+    SHIM_FILENAME,
+    needs_shim,
+    shim_source,
+    test_import,
+)
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    log,
+    run,
+    which,
+)
 
 PHASE = "incentive-sim"
 
@@ -51,7 +64,7 @@ PHASE = "incentive-sim"
 
 _RACE_BODIES: dict[str, str] = {
     "first-mover-exit": """\
-    // 22.4 — N-actor bank run: reserves deplete in exit order. The first out
+    // 22.4. N-actor bank run: reserves deplete in exit order. The first out
     // redeems a full claim while reserves last; everyone waiting shares the
     // shortfall pro-rata. Exiting first beats waiting under partial backing.
     function test_firstMoverExit_bankRun() public {{
@@ -66,14 +79,14 @@ _RACE_BODIES: dict[str, str] = {
             "22.4 first-mover-exit reproduces: under-backed redemption race");
     }}""",
     "reflexive-collateral": """\
-    // 22.5 — reflexivity / death spiral: a two-step short -> trigger-liquidation
+    // 22.5. reflexivity / death spiral: a two-step short -> trigger-liquidation
     // strategy on self-referential collateral. Profit requires BOTH steps in
     // order, so a single-step attacker gains nothing.
     function test_reflexiveCollateral_shortThenTrigger() public {{
         // TODO: fork the target, open the short, then trigger the liquidation
         // cascade and read realised PnL instead of the surfaced payoffs.
         uint256 honest = {honest};               // hold / do nothing
-        uint256 shortOnly = {honest};            // unrealised — no cascade
+        uint256 shortOnly = {honest};            // unrealised, no cascade
         uint256 shortThenTrigger = {adversarial}; // short -> trigger-liquidation
         assertGe(shortOnly, 0);
         // Honest is dominant iff the ordered two-step race yields no excess profit.
@@ -81,7 +94,7 @@ _RACE_BODIES: dict[str, str] = {
             "22.5 reflexive-collateral reproduces: short -> trigger-liquidation");
     }}""",
     "corruption-budget": """\
-    // 22.7 — cost-of-corruption < profit-from-corruption: bribe / rent the
+    // 22.7. cost-of-corruption < profit-from-corruption: bribe / rent the
     // trusted set iff the cost to do so is below the value it guards.
     function test_corruptionBudget_bribeVsGuarded() public {{
         // TODO: measure the real cost to corrupt the trusted set (bribe
@@ -93,7 +106,7 @@ _RACE_BODIES: dict[str, str] = {
             "22.7 corruption-budget reproduces: cost-to-corrupt < value guarded");
     }}""",
     "reward-gaming": """\
-    // 22.10 — reward / fee gaming without real depth: wash-farm emissions vs
+    // 22.10. reward / fee gaming without real depth: wash-farm emissions vs
     // earn the honest fee yield.
     function test_rewardGaming_washFarm() public {{
         // TODO: execute a wash-trading / JIT-liquidity farm on the target and
@@ -105,7 +118,7 @@ _RACE_BODIES: dict[str, str] = {
             "22.10 reward-gaming reproduces: emissions farmable without real depth");
     }}""",
     "tokenomics-solvency": """\
-    // 22.11 — unsustainable tokenomics / last-cohort insolvency: inflow-funded
+    // 22.11. unsustainable tokenomics / last-cohort insolvency: inflow-funded
     // rewards let the early cohort extract while the last cohort cannot exit.
     function test_tokenomicsSolvency_earlyCohortExtracts() public {{
         // TODO: replace with a radCAD sweep (see radcad_simulation) or an
@@ -117,11 +130,11 @@ _RACE_BODIES: dict[str, str] = {
             "22.11 tokenomics-solvency reproduces: inflow-funded last-cohort insolvency");
     }}""",
     "rational-deviation": """\
-    // 22.1 — general rational deviation: the mechanism assumed honest is the
+    // 22.1. general rational deviation: the mechanism assumed honest is the
     // dominant strategy, but a unilateral deviation strictly beats it. Payoffs
     // come from the small normal-form game the equilibrium solver analysed.
     function test_rationalDeviation_unilateralDeviation() public {{
-        // TODO: measure both payoffs on a fork — the honest protocol-prescribed
+        // TODO: measure both payoffs on a fork, the honest protocol-prescribed
         // action vs the best unilateral deviation the mechanism assumed away.
         uint256 honest = {honest};               // protocol-prescribed action
         uint256 deviate = {adversarial};         // best unilateral deviation
@@ -130,12 +143,12 @@ _RACE_BODIES: dict[str, str] = {
             "22.1 rational-deviation reproduces: unilateral deviation dominates honest");
     }}""",
     "auction-gaming": """\
-    // 22.9 — auction / mechanism gaming: bid-sniping / last-look or collusive
+    // 22.9. auction / mechanism gaming: bid-sniping / last-look or collusive
     // (ring) bidding vs an honest sealed bid. cf. MEV class 5 for the on-chain
     // transaction-ordering variant of the same timing edge.
     function test_auctionGaming_snipeOrCollude() public {{
-        // TODO: drive the target auction/settlement — place an honest sealed bid,
-        // then a last-look snipe / collusive ring — and read realised surplus.
+        // TODO: drive the target auction/settlement. Place an honest sealed bid,
+        // then a last-look snipe / collusive ring, and read realised surplus.
         uint256 honest = {honest};               // honest sealed bid
         uint256 gamed = {adversarial};           // snipe / last-look / collude
         // Honest is dominant iff gaming the mechanism does not beat honest bidding.
@@ -145,7 +158,7 @@ _RACE_BODIES: dict[str, str] = {
 }
 
 _GENERIC_BODY = """\
-    // {bug_class} — {title}. Generic economic-race invariant: the adversarial
+    // {bug_class}: {title}. Generic economic-race invariant: the adversarial
     // best response must not beat the honest baseline.
     function test_economicRace() public {{
         // TODO: measure both payoffs on a fork of the target instead of using
@@ -157,7 +170,8 @@ _GENERIC_BODY = """\
     }}"""
 
 #: Where a runnable harness must live for Foundry to compile it. (#2276)
-_HARNESS_REL_DIR = "test/audit-core/sim-harnesses"
+#: Subdirectory under the generated-harness root. (#3313)
+_HARNESS_SUBDIR = "sim-harnesses"
 
 #: Revert/skip reason marking a harness whose payoffs still come from the
 #: abstract engine rather than the target. (#2275)
@@ -199,7 +213,7 @@ def _safe_filename(name: str) -> str:
 
 _HARNESS_TEMPLATE = """\
 // SPDX-License-Identifier: MIT
-// audit-core Phase 5D — posture-C economic-race harness for strategy `{sid}` ({bug_class})
+// audit-core Phase 5D: posture-C economic-race harness for strategy `{sid}` ({bug_class})
 // Target: {target}
 // Surfaced by the abstract incentive engine (honest {honest_raw} vs adversarial
 // {adversarial_raw}, profit delta {delta_raw}). This harness encodes that race
@@ -209,9 +223,9 @@ _HARNESS_TEMPLATE = """\
 //
 // Run:  forge test --match-path {rel_path} -vvv
 //   (or drive with echidna once the target wiring below is completed)
-pragma solidity ^0.8.0;
+pragma solidity {pragma};
 
-import {{Test}} from "forge-std/Test.sol";
+{test_import}
 // TODO: import and deploy the real target ({target}).
 // import {{Target}} from "../../../src/{target}.sol";
 
@@ -284,12 +298,15 @@ def _write_sim_harness(
     # the audit output dir was NEVER discovered: posture B's
     # `forge test --match-path <path>` matched nothing and `forkValidation` was
     # structurally always "unknown" with degraded=True, whatever the target.
-    # Write into the repo's `test/audit-core/` like `gen_invariants` and
-    # `two_instance_harness` already do. (#2276)
-    harness_dir = Path(repo) / _HARNESS_REL_DIR
+    # Write into the repo's `test/audit-core/` like `two_instance_harness`
+    # already does. (#2276)
+    # The root follows foundry.toml's `test` key: hardcoding `test/` wrote the
+    # harness where `forge test` never collects it, so `--match-path` matched
+    # nothing and the campaign silently ran zero tests. (#2261, #3313)
+    harness_dir = audit_core_test_dir(repo) / _HARNESS_SUBDIR
     harness_dir.mkdir(parents=True, exist_ok=True)
     harness_file = harness_dir / f"{_safe_filename(sid)}.t.sol"
-    rel_path = f"{_HARNESS_REL_DIR}/{harness_file.name}"
+    rel_path = audit_core_test_rel(repo, _HARNESS_SUBDIR, harness_file.name)
 
     honest = _scaled(strategy.get("honestPayoff"))
     adversarial = _scaled(strategy.get("adversarialPayoff"))
@@ -304,13 +321,24 @@ def _write_sim_harness(
 
     body = _WIRED_FLAG_DECL + "\n" + _guard_unwired(body)
 
+    # These land in the target's OWN test tree, so a pragma the target cannot
+    # compile does not merely skip this harness — it breaks `forge build` for
+    # the whole repository, taking the target's suite, the p5 property suite and
+    # every hand-written PoC with it. The template hardcoded `^0.8.0` and a
+    # forge-std import; on a 0.6.12 target that wrote five uncompilable files
+    # into the workspace and left them there. Adopt the target's own pragma and
+    # the shim that already exists for exactly this. (#3278, #3348)
+    pragma = target_pragma(repo)
     content = _HARNESS_TEMPLATE.format(
         sid=sid, bug_class=bug_class, target=target_ref, rel_path=rel_path,
         contract=_contract_name(sid), body=body,
+        pragma=pragma, test_import=test_import(pragma),
         honest_raw=strategy.get("honestPayoff"),
         adversarial_raw=strategy.get("adversarialPayoff"),
         delta_raw=strategy.get("profitDelta"),
     )
+    if needs_shim(pragma):
+        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
     harness_file.write_text(content)
     log(PHASE, f"wrote sim-harness scaffold: {harness_file}")
     return rel_path

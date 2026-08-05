@@ -12,10 +12,10 @@
 #                               -> invariant/property fuzzing + fork harness run.
 #   Formal / symbolic (p2/p5):  halmos  (+ mythril above doubles as symbolic)
 #                               -> the formal-verification harnesses run.
-#   Bytecode (p1/p3):           panoramix, ethpector, evm-cfg-builder, erever,
+#   Bytecode (p1/p3):           ethpector, evm-cfg-builder, erever,
 #                               evmole, heimdall -> decompile / CFG / selector +
 #                               ABI recovery for verified-source-less targets.
-#   Visualization (p1/p3):      sol2uml, surya, solgraph, sol2seq -> call/inherit
+#   Visualization (p1/p3):      sol2uml, surya, sol2seq -> call/inherit
 #                               graphs, UML, sequence diagrams.
 #   Economic sim (p5/p6):       nashpy, radcad (pip) -> equilibrium mixed-strategy
 #                               enrichment + radCAD economic sweeps run.
@@ -86,6 +86,36 @@ npm_cli solhint solhint
 if have aderyn; then ok "aderyn already on PATH"
 elif have cargo && cargo install aderyn >/dev/null 2>&1; then ok "installed aderyn (cargo)"
 else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degraded"; fi
+
+# 4naly3er ships no `bin` entry (package.json exposes only `yarn analyze`) and
+# writes its markdown to ./report.md instead of stdout, so cloning it is not
+# enough to satisfy a PATH probe — the launcher below supplies both the missing
+# executable and the missing stdout. npm is used over yarn because ts-node is a
+# regular dependency; --legacy-peer-deps is required because the pinned eslint
+# plugins do not resolve under npm's stricter peer rules.
+if have 4naly3er; then ok "4naly3er already on PATH"
+elif have npm && have git; then
+  a3_home="$HOME/.local/lib/4naly3er"
+  [ -d "$a3_home/.git" ] || git clone --depth 1 https://github.com/Picodes/4naly3er "$a3_home" >/dev/null 2>&1
+  if (cd "$a3_home" && npm install --legacy-peer-deps --no-audit --no-fund >/dev/null 2>&1); then
+    mkdir -p "$HOME/.local/bin"
+    cat > "$HOME/.local/bin/4naly3er" <<'A3EOF'
+#!/bin/sh
+set -e
+ROOT="${FOUR_NALY3ER_HOME:-$HOME/.local/lib/4naly3er}"
+cd "$ROOT"
+rm -f report.md
+./node_modules/.bin/ts-node src/index.ts "$@" >&2
+cat report.md
+A3EOF
+    chmod +x "$HOME/.local/bin/4naly3er"
+    ok "installed 4naly3er (git + npm + launcher)"
+  else
+    warn "4naly3er deps failed to install — gas/QA report stays degraded"
+  fi
+else
+  skip "4naly3er skipped (needs npm + git)"
+fi
 
 # 2. Formal / symbolic (Phase 2/5) --------------------------------------------
 echo "[formal] halmos  (pip)   (mythril above covers symbolic execution)"
@@ -183,8 +213,7 @@ fi
 # 7. Bytecode (Phase 1/3) -----------------------------------------------------
 # Decompilers / CFG / selector+ABI recovery — used when the target has no
 # verified source. Lightweight (pip/npm) except heimdall (its own installer).
-echo "[bytecode] panoramix / ethpector / evm-cfg-builder / erever (pip) + evmole (npm) + heimdall"
-py_cli  panoramix       panoramix-decompiler
+echo "[bytecode] ethpector / evm-cfg-builder / erever (pip) + evmole (npm) + heimdall"
 py_cli  ethpector       ethpector
 py_cli  evm-cfg-builder evm-cfg-builder
 py_cli  erever          erever
@@ -199,11 +228,23 @@ else
   warn "heimdall not installed (get.heimdall.rs reachable?) — bytecode decompile stays degraded"
 fi
 
+# 7b. Mutation engine (Phase 5) -----------------------------------------------
+# Without one of these `mutation_test` can only ever emit a plan, so test
+# adequacy is reported as unmeasured. The RareSkills fork is installed rather
+# than PyPI's eth-vertigo, which was last released in 2021; it keeps upstream's
+# dist name and `vertigo` console script, so `vertigo` is the binary to probe.
+echo "[mutation] vertigo-rs (pipx, RareSkills fork)"
+py_cli vertigo "git+https://github.com/RareSkills/vertigo-rs"
+
 # 8. Visualization (Phase 1/3) ------------------------------------------------
-echo "[viz] sol2uml / surya / solgraph (npm) + sol2seq (pip)"
+echo "[viz] sol2uml / surya (npm) + sol2seq (pip)"
 npm_cli sol2uml  sol2uml
 npm_cli surya    surya
-npm_cli solgraph solgraph
+# solgraph is deliberately not installed: 1.0.2 (npm, 2022-12-04) is the last
+# release and its shipped dist calls `commander.version()`, removed in
+# commander 7, so it dies at module load on any current Node. Installing it
+# only produces a binary that answers PATH and then crashes. sol2uml and surya
+# cover the same p1 call graphs.
 py_cli  sol2seq  sol2seq
 
 if [ "$mode" = "analysis" ]; then
@@ -242,8 +283,9 @@ echo
 echo "Summary (PATH now):"
 for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
          halmos:bin forge:bin anvil:bin echidna:bin medusa:bin \
-         panoramix:bin ethpector:bin evm-cfg-builder:bin erever:bin evmole:bin \
-         heimdall:bin sol2uml:bin surya:bin solgraph:bin sol2seq:bin; do
+         ethpector:bin evm-cfg-builder:bin erever:bin evmole:bin \
+         vertigo:bin 4naly3er:bin \
+         heimdall:bin sol2uml:bin surya:bin sol2seq:bin; do
   name="${t%%:*}"
   have "$name" && ok "$name" || skip "$name — gated path stays degraded"
 done

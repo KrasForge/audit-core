@@ -1046,11 +1046,16 @@ def run_fork_delta(
     """
     forks: list[dict] = []
     scored_all: list[ScoredHunk] = []
+    #: Files that got as far as being compared against the registry. A file with
+    #: no selectors or no implementation never reaches the matcher, so counting
+    #: `sources` would overstate what "0 forks" was decided over.
+    considered = 0
 
     for path, text in sources:
         selectors = extract_selectors(text)
         if not selectors or not declares_implementation(text):
             continue
+        considered += 1
         name = _contract_name(text, Path(path).stem)
         match = match_contract(name, selectors, _target_hash(text))
         if match is None:
@@ -1069,14 +1074,35 @@ def run_fork_delta(
         forks.append(entry)
 
     scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
-    return {
+    # "0 forks" is two different statements and the artefact used to make only
+    # one of them. Matching is against a CURATED registry, so a codebase forked
+    # from something not in it — or written from scratch — both come back empty,
+    # and a reader takes the empty result for "verified not a fork". Report the
+    # corpus that was actually consulted and how many files were eligible to
+    # match, so a corpus miss is legible as a corpus miss. (#3311)
+    corpus_size = len(fork_base_index())
+    result = {
         "forks": forks,
         "reviewOrder": review_order(scored_all),
         # Which upstream tree each delta was actually taken against.
         "upstreams": resolved_upstreams(
             sorted({(f["forkBase"], f["version"]) for f in forks})
         ),
+        "upstreamsChecked": corpus_size,
+        "candidatesConsidered": considered,
     }
+    if not forks:
+        result["coverageLimitation"] = (
+            f"no match against the {corpus_size} curated upstream(s) in the "
+            f"registry, over {considered} eligible file(s). This means the "
+            f"upstream is not in the corpus, or the code is original. It is NOT "
+            f"a verified 'not a fork'. UNKNOWN, not clean"
+            if considered else
+            "no file was eligible to match: every source is body-less "
+            "(interface or purely abstract) or exposes no selector. Nothing was "
+            "compared against the registry. UNKNOWN, not clean"
+        )
+    return result
 
 
 def _base_path(match: ForkMatch) -> str:
@@ -1089,6 +1115,115 @@ def _base_path(match: ForkMatch) -> str:
 
 
 _SKIP_DIRS = {"lib", "node_modules", "out", ".git", "test", "tests", "mocks"}
+
+#: Never descend into these while *searching for* a nested source root. They are
+#: either build output or the pipeline's own artefacts, and several of them
+#: (``node_modules``, ``lib``) contain thousands of dependency ``contracts/``
+#: dirs that would swamp the corpus if one were mistaken for the target's.
+_ROOT_SEARCH_SKIP = _SKIP_DIRS | {
+    "audit-output", "artifacts", "cache", "coverage", "broadcast", "build",
+    "typechain", "typechain-types", "forge-out", "scribble", "forge-doc",
+}
+
+#: How deep to look for a nested ``src``/``contracts`` when the repo root has
+#: neither. Three levels covers the shapes seen in practice — a container of
+#: sibling projects (``<repo>/<project>/contracts``), a yarn/pnpm workspace
+#: (``<repo>/packages/<pkg>/contracts``), and one level of nesting beyond that.
+_MAX_ROOT_SEARCH_DEPTH = 3
+
+
+def _nested_source_roots(
+    repo: Path, max_depth: int = _MAX_ROOT_SEARCH_DEPTH,
+) -> list[Path]:
+    """``src``/``contracts`` dirs below *repo*, for a root that has neither.
+
+    Depth-limited and pruned by :data:`_ROOT_SEARCH_SKIP`; a directory that
+    *is* a source root is not descended into, so a project's own
+    ``contracts/lib`` cannot register as a second root.
+    """
+    roots: list[Path] = []
+
+    def walk(directory: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(p for p in directory.iterdir() if p.is_dir())
+        except OSError:
+            return
+        for p in entries:
+            if p.name.startswith(".") or p.name in _ROOT_SEARCH_SKIP:
+                continue
+            if p.name in ("src", "contracts"):
+                roots.append(p)
+                continue
+            walk(p, depth + 1)
+
+    walk(repo, 1)
+    return roots
+
+
+def source_roots(repo: Path) -> list[Path]:
+    """The directories :func:`gather_sources` enumerates Solidity from.
+
+    ``<repo>/src`` and ``<repo>/contracts`` when either exists — the shape of a
+    single-project repo, and the only shape this ever handled. A **container**
+    root has neither: sibling projects (``code/<project>/contracts``) or a
+    workspace (``packages/<pkg>/contracts``). That returned an empty corpus, so
+    all ~71 p3 detectors reported ``status: "ok"`` with zero findings — a
+    vacuous pass indistinguishable from clean code. On one engagement that hid
+    255 findings across two sibling Hardhat projects. The fallback fires only
+    when the fast path finds nothing, so it can add coverage but never change
+    an existing single-project result. (#3341)
+    """
+    direct = [repo / d for d in ("src", "contracts") if (repo / d).is_dir()]
+    return direct or _nested_source_roots(repo)
+
+
+def iter_source_paths(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Relative paths of the in-scope Solidity under *repo*, deterministically ordered.
+
+    Split out of :func:`gather_sources` so a caller can size the corpus without
+    reading every file — which is what lets a producer record ``analysedTargets``
+    and refuse to render a zero-source run as clean. (#3341)
+    """
+    repo = Path(repo)
+    in_scope = _scope_in_scope_entries(repo, scope)
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for base in source_roots(repo):
+        for p in sorted(base.rglob("*.sol")):
+            # Only consider path components INSIDE the repo — testing the full
+            # absolute ``p.parts`` let a parent dir named lib/out/test/mocks (e.g.
+            # a checkout under /audits/test/…) match _SKIP_DIRS and silently drop
+            # every in-scope source, yielding an empty fork-delta.
+            #
+            # The relative path is computed once and reused: the second
+            # ``p.relative_to(repo)`` used to sit under a handler that catches
+            # only OSError, so the very ValueError this fallback exists for would
+            # have escaped there and aborted gather_sources — the shared source
+            # enumerator for the later phases — instead of degrading (#3244).
+            try:
+                rel = p.relative_to(repo)
+            except ValueError:
+                rel = p
+            rel_posix = rel.as_posix()
+            explicit = any(rel_posix.startswith(s) for s in in_scope)
+            if not explicit and _SKIP_DIRS & set(rel.parts):
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+    # A path the auditor named in scope is in scope wherever it lives. The
+    # #3301 override could only ever rescue a file this loop already visited,
+    # so an inScope entry outside src/contracts stayed invisible — scope.json
+    # said one thing and every detector silently scanned another. (#3341)
+    for entry in in_scope:
+        candidate = repo / entry
+        rel = Path(entry)
+        if candidate.is_file() and candidate.suffix == ".sol" and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
 
 
 def _scope_in_scope_entries(repo: Path, scope: dict | None) -> list[str]:
@@ -1126,36 +1261,18 @@ def gather_sources(
     codebase's value logic — and the heuristic used to win unconditionally, so
     every p3 detector silently scanned zero of those files while scope.json
     listed them as in scope and no artifact recorded the contradiction. (#3301)
+
+    When the root is a *container* of nested projects it falls back to
+    :func:`source_roots`' search, keeping every path relative to *repo* so the
+    sub-project prefix survives into the artefacts. (#3341)
     """
-    in_scope = _scope_in_scope_entries(Path(repo), scope)
+    repo = Path(repo)
     out: list[tuple[str, str]] = []
-    for d in ("src", "contracts"):
-        base = repo / d
-        if not base.is_dir():
+    for rel in iter_source_paths(repo, scope):
+        try:
+            out.append((str(rel), (repo / rel).read_text(errors="replace")))
+        except OSError:
             continue
-        for p in sorted(base.rglob("*.sol")):
-            # Only consider path components INSIDE the repo — testing the full
-            # absolute ``p.parts`` let a parent dir named lib/out/test/mocks (e.g.
-            # a checkout under /audits/test/…) match _SKIP_DIRS and silently drop
-            # every in-scope source, yielding an empty fork-delta.
-            #
-            # The relative path is computed once and reused: the second
-            # ``p.relative_to(repo)`` used to sit under a handler that catches
-            # only OSError, so the very ValueError this fallback exists for would
-            # have escaped there and aborted gather_sources — the shared source
-            # enumerator for the later phases — instead of degrading (#3244).
-            try:
-                rel = p.relative_to(repo)
-            except ValueError:
-                rel = p
-            rel_posix = rel.as_posix()
-            explicit = any(rel_posix.startswith(s) for s in in_scope)
-            if not explicit and _SKIP_DIRS & set(rel.parts):
-                continue
-            try:
-                out.append((str(rel), p.read_text(errors="replace")))
-            except OSError:
-                continue
     return out
 
 

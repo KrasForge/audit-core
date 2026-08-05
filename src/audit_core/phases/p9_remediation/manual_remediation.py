@@ -305,7 +305,7 @@ def derive_statuses(
             hint = f"root-cause review: {rc['rootCauseVerdict']}"
             rationale = str(rc.get("rootCauseRationale", "")).strip()
             if rationale:
-                hint += f" — {rationale}"
+                hint += f", {rationale}"
             note = f"{note}; {hint}" if note else hint
 
         statuses.append(RemediationStatus(

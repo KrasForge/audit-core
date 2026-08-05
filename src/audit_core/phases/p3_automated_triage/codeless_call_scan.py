@@ -184,7 +184,7 @@ def find_codeless_call_issues(
                 f"verifies '{recv}' has code; a call to a codeless address "
                 f"(EOA, not-yet-deployed on this chain, post-selfdestruct) "
                 f"returns success=true with empty returndata, so the "
-                f"require passes against a silent no-op — guard with "
+                f"require passes against a silent no-op. Guard with "
                 f"{recv}.code.length > 0 or use Address.functionCall"))
     return issues
 

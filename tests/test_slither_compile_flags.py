@@ -10,6 +10,7 @@ scan. These tests pin the flags onto every project-mode invocation.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -18,13 +19,33 @@ import pytest
 
 from audit_core.runner import (
     SLITHER_FORCE_COMPILE_VAR,
+    current_build_info_platform,
     slither_compile_flags,
 )
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "audit_core"
 
+#: The shape crytic-compile actually reads: the compiler version, the
+#: standard-json input, and the output. An empty ``{}`` is not a build-info —
+#: it is the metadata stub foundry writes for a cached build, and parsing it
+#: raises rather than yielding zero contracts.
+_FULL_BUILD_INFO = json.dumps({
+    "_format": "hh-sol-build-info-1",
+    "solcVersion": "0.8.7",
+    "input": {"language": "Solidity", "settings": {}, "sources": {}},
+    "output": {"contracts": {}, "sources": {}},
+})
 
-def _project(tmp_path: Path, *, build_info: bool, stale: bool = False) -> Path:
+#: What ``forge`` drops beside a full record for an incremental build.
+_STUB_BUILD_INFO = json.dumps({
+    "id": "abc", "language": "Solidity", "source_id_to_path": {},
+})
+
+
+def _project(
+    tmp_path: Path, *, build_info: bool, stale: bool = False,
+    content: str = _FULL_BUILD_INFO,
+) -> Path:
     """A repo with a .sol source and optionally a hardhat build-info artifact."""
     (tmp_path / "contracts").mkdir()
     sol = tmp_path / "contracts" / "A.sol"
@@ -33,7 +54,7 @@ def _project(tmp_path: Path, *, build_info: bool, stale: bool = False) -> Path:
         bi = tmp_path / "artifacts" / "build-info"
         bi.mkdir(parents=True)
         info = bi / "abc123.json"
-        info.write_text("{}")
+        info.write_text(content)
         # Source newer than the build ⇒ stale artifacts.
         newest = sol.stat().st_mtime
         os.utime(info, (newest - 100, newest - 100) if stale
@@ -93,7 +114,7 @@ class TestIgnoreCompile:
         # build — it is evidence the sources are somewhere else.
         bi = tmp_path / "artifacts" / "build-info"
         bi.mkdir(parents=True)
-        (bi / "x.json").write_text("{}")
+        (bi / "x.json").write_text(_FULL_BUILD_INFO)
         assert "--ignore-compile" not in slither_compile_flags(tmp_path)
 
     def test_foundry_out_build_info_counts(self, tmp_path):
@@ -103,7 +124,7 @@ class TestIgnoreCompile:
         bi = tmp_path / "out" / "build-info"
         bi.mkdir(parents=True)
         info = bi / "x.json"
-        info.write_text("{}")
+        info.write_text(_FULL_BUILD_INFO)
         os.utime(info, (sol.stat().st_mtime + 100,) * 2)
         assert "--ignore-compile" in slither_compile_flags(tmp_path)
 
@@ -122,6 +143,80 @@ class TestIgnoreCompile:
         vendored.write_text("contract E {}")
         os.utime(vendored, (vendored.stat().st_mtime + 10_000,) * 2)
         assert "--ignore-compile" in slither_compile_flags(repo)
+
+
+def _fresh(directory: Path, name: str, content: str, sol: Path) -> Path:
+    """Write a build-info file newer than *sol*."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(content)
+    os.utime(path, (sol.stat().st_mtime + 100,) * 2)
+    return path
+
+
+class TestUnparseableBuildInfoIsNotCurrent:
+    """``--ignore-compile`` means "trust what is on disk", so what is on disk
+    has to be parseable. crytic-compile reads *every* build-info file in the
+    directory, so one stub aborts the whole run. (#3311)"""
+
+    def test_stub_only_directory_is_rejected(self, tmp_path):
+        repo = _project(tmp_path, build_info=True, content=_STUB_BUILD_INFO)
+        assert "--ignore-compile" not in slither_compile_flags(repo)
+
+    def test_one_stub_beside_a_full_record_rejects_the_directory(self, tmp_path):
+        # Exactly the observed foundry layout: a real build plus the metadata
+        # stubs a later incremental build dropped next to it.
+        repo = _project(tmp_path, build_info=False)
+        sol = repo / "contracts" / "A.sol"
+        out = repo / "out" / "build-info"
+        _fresh(out, "full.json", _FULL_BUILD_INFO, sol)
+        _fresh(out, "stub.json", _STUB_BUILD_INFO, sol)
+        assert current_build_info_platform(repo) is None
+
+    def test_v3_layout_sibling_output_file_is_accepted(self, tmp_path):
+        repo = _project(tmp_path, build_info=False)
+        sol = repo / "contracts" / "A.sol"
+        out = repo / "artifacts" / "build-info"
+        _fresh(out, "x.json", json.dumps({"input": {}, "solcVersion": "0.8.7"}), sol)
+        _fresh(out, "x.output.json", json.dumps({"output": {}}), sol)
+        assert current_build_info_platform(repo) == "hardhat"
+
+    def test_a_large_record_is_trusted_without_being_parsed(self, tmp_path):
+        # Reading a 46 MB standard-json blob to check three keys is not worth
+        # it, and only a payload-bearing file can get that big.
+        repo = _project(tmp_path, build_info=False)
+        sol = repo / "contracts" / "A.sol"
+        out = repo / "artifacts" / "build-info"
+        _fresh(out, "big.json", "x" * 1_000_001, sol)
+        assert current_build_info_platform(repo) == "hardhat"
+
+
+class TestFrameworkIsPinned:
+    """crytic-compile picks a framework by marker-file priority, not by which
+    one has usable artifacts. Left to itself it reads a different build than
+    the freshness check validated. (#3311)"""
+
+    def test_pinned_to_the_platform_that_was_validated(self, tmp_path):
+        repo = _project(tmp_path, build_info=True)
+        flags = slither_compile_flags(repo)
+        assert flags.count("--compile-force-framework") == 1
+        assert flags[flags.index("--compile-force-framework") + 1] == "hardhat"
+
+    def test_hardhat_wins_when_foundry_artifacts_are_stubs(self, tmp_path):
+        # The p5/p6 Foundry harness adds foundry.toml to a hardhat target, which
+        # flips crytic-compile's choice to a build directory full of stubs.
+        repo = _project(tmp_path, build_info=True)
+        (repo / "foundry.toml").write_text("[profile.default]\n")
+        sol = repo / "contracts" / "A.sol"
+        _fresh(repo / "out" / "build-info", "stub.json", _STUB_BUILD_INFO, sol)
+        flags = slither_compile_flags(repo)
+        assert flags[flags.index("--compile-force-framework") + 1] == "hardhat"
+
+    def test_no_pin_without_ignore_compile(self, tmp_path):
+        # Nothing to trust ⇒ a real compile, and crytic-compile may pick the
+        # framework itself.
+        flags = slither_compile_flags(_project(tmp_path, build_info=False))
+        assert "--compile-force-framework" not in flags
 
 
 #: A ``slither`` command literal built in the source tree. Address-mode

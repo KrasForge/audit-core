@@ -90,6 +90,63 @@ def _minimal(sets: list[frozenset[int]]) -> list[frozenset[int]]:
             if not any(other < s for other in uniq)]
 
 
+#: Tree ids/types built from the target's own boundaries rather than a template.
+_TARGET_DERIVED = frozenset({"boundary-derived", "cross-cutting"})
+
+
+def _is_target_derived(tree: dict) -> bool:
+    """Whether *tree* was built from this target, not from a protocol template.
+
+    A scenario enumerated from a template describes the protocol *class*; one
+    enumerated from the boundary tree describes THIS contract. Reporting them
+    without distinction let five flash-loan-governance scenarios stand as the
+    analysis of a Cosmos bridge. (#3313)
+    """
+    return (str(tree.get("id") or "") in _TARGET_DERIVED
+            or str(tree.get("protocolType") or "") in _TARGET_DERIVED)
+
+
+def _leaf_count(node: dict) -> int:
+    """Achievable leaves under *node*, matching :func:`_flatten`'s accounting."""
+    if bool(node.get("mitigated")) or str(node.get("type", "")).upper() == "DEFENSE":
+        return 0
+    children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+    if str(node.get("type", "OR")).upper() == "LEAF" or not children:
+        return 1
+    return sum(_leaf_count(c) for c in children)
+
+
+def _tractable_subtrees(root: dict) -> tuple[list[dict], int]:
+    """Split *root* into subtrees within the leaf cap. ``(subtrees, unsplittable)``.
+
+    The cap exists because the solver enumerates every satisfying set, which is
+    exponential in the leaf count. Dropping the whole tree at the boundary threw
+    away the only tree derived from the target under review while keeping a
+    generic template's results — the enumeration then described a protocol the
+    target is not.
+
+    An OR root is a disjunction: each branch is an independent way to reach the
+    goal, so enumerating the branches separately yields exactly the same cut sets
+    as enumerating the whole. That turns one intractable tree into several
+    tractable ones. An AND node cannot be split this way (its cut sets span the
+    branches), so an oversized AND subtree is reported as unsplittable rather
+    than silently dropped. (#3313)
+    """
+    if _leaf_count(root) <= _MAX_LEAVES:
+        return [root], 0
+    if str(root.get("type", "OR")).upper() != "OR":
+        return [], 1
+    out: list[dict] = []
+    unsplittable = 0
+    for child in (root.get("children") or []):
+        if not isinstance(child, dict):
+            continue
+        sub, bad = _tractable_subtrees(child)
+        out.extend(sub)
+        unsplittable += bad
+    return out, unsplittable
+
+
 def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
     """Enumerate minimal attack scenarios per attack tree in *threat_model* (#2013).
 
@@ -107,36 +164,56 @@ def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
 
     scenarios: list[AttackScenario] = []
     truncated: list[str] = []
-    for ti, tree in enumerate(trees):
+    # Analyse the trees derived from THIS target before any generic template, so
+    # that if a budget is ever exhausted the survivors are the relevant ones.
+    ordered = sorted(
+        enumerate(trees), key=lambda it: not _is_target_derived(it[1]))
+    for ti, tree in ordered:
         root = tree.get("root")
         if not isinstance(root, dict):
             continue
         tid = str(tree.get("id") or f"tree-{ti}")
-        facts, leaf_goal, leaf_feas, n_leaves = _flatten(root)
-        if n_leaves > _MAX_LEAVES:
+        origin = "target" if _is_target_derived(tree) else "template"
+        subtrees, unsplittable = _tractable_subtrees(root)
+        if unsplittable:
             truncated.append(tid)
-            continue
-        cut_sets = _minimal(_enumerate("\n".join(facts)))
-        ranked = sorted(
-            cut_sets,
-            key=lambda s: (-min((leaf_feas[i] for i in s), default=1), len(s),
-                           sorted(leaf_goal[i] for i in s)))
-        for cut in ranked:
-            plaus = min((leaf_feas[i] for i in cut), default=1)
-            scenarios.append(AttackScenario(
-                treeId=tid,
-                rootGoal=str(root.get("goal", "")),
-                leaves=sorted(leaf_goal[i] for i in cut),
-                plausibility=_RANK_FEAS.get(plaus, "low"),
-                size=len(cut),
-            ))
+        for sub in subtrees:
+            facts, leaf_goal, leaf_feas, _n = _flatten(sub)
+            cut_sets = _minimal(_enumerate("\n".join(facts)))
+            ranked = sorted(
+                cut_sets,
+                key=lambda s: (-min((leaf_feas[i] for i in s), default=1), len(s),
+                               sorted(leaf_goal[i] for i in s)))
+            for cut in ranked:
+                plaus = min((leaf_feas[i] for i in cut), default=1)
+                scenarios.append(AttackScenario(
+                    treeId=tid,
+                    # The whole tree's goal, not the branch's: a scenario reached
+                    # through one disjunct still achieves the root objective.
+                    rootGoal=str(root.get("goal", "")),
+                    leaves=sorted(leaf_goal[i] for i in cut),
+                    plausibility=_RANK_FEAS.get(plaus, "low"),
+                    size=len(cut),
+                    derivedFrom=origin,
+                ))
 
+    from_target = sum(1 for s in scenarios if s.derivedFrom == "target")
     notes = (
         f"enumerated {len(scenarios)} minimal attack scenario(s) across "
-        f"{len(trees)} tree(s)"
-        + (f"; {len(truncated)} tree(s) skipped (> {_MAX_LEAVES} leaves)"
-           if truncated else "")
+        f"{len(trees)} tree(s); {from_target} derived from this target and "
+        f"{len(scenarios) - from_target} from a protocol template"
+        + (f"; {len(truncated)} tree(s) partly skipped (an AND subtree over "
+           f"{_MAX_LEAVES} leaves cannot be decomposed)" if truncated else "")
         if trees else "no attack trees in the threat model")
+    # A run whose scenarios are ALL from templates has described the protocol
+    # class, not this contract. That is the shape that produced flash-loan
+    # governance attacks for a bridge, so say it rather than leaving the reader
+    # to notice. (#3313)
+    if scenarios and not from_target:
+        notes += (
+            ". WARNING: every scenario comes from a protocol template, so none "
+            "of them is evidence about this target's own boundaries"
+        )
     return AttackScenarios(
         status="run",
         solver="clingo",

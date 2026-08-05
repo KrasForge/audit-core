@@ -9,7 +9,7 @@ the pure-Python shim [`audit_core.kernel`](../src/audit_core/kernel.py).
 Building this crate is **never required**. The `audit_core.kernel` shim imports
 `audit_core._kernel` if present and otherwise routes to the existing regex /
 `_solparse` path, so a machine without the compiled wheel keeps working
-unchanged — the framework's "degrade with a reason, never crash" contract. The
+unchanged: the framework's "degrade with a reason, never crash" contract. The
 main `audit-core` package stays pure-Python (hatchling); this is a separate,
 opt-in build.
 
@@ -23,14 +23,14 @@ bash kernel/build.sh python3.12 # ...or against a specific interpreter
 Then `audit_core.kernel.is_available()` returns `True` and
 `audit-core doctor` reports the kernel as **native** instead of **fallback**.
 
-Use the script rather than a bare maturin invocation — two things bite otherwise:
+Use the script rather than a bare maturin invocation. Two things bite otherwise:
 
 * **`maturin develop` installs into the *active virtualenv*.** audit-core is
   normally driven without one (`.mcp.json` runs plain `python3` with
   `PYTHONPATH=src`), so that recipe can succeed and still leave the shim on the
   fallback path.
 * **The wheel is not laid out the way `module-name` implies.** maturin cannot
-  see the `audit_core` package — it lives in `../src`, outside this crate — so
+  see the `audit_core` package (it lives in `../src`, outside this crate), so
   it emits a *top-level* `_kernel/` instead of `audit_core/_kernel`. Installing
   that wheel gives you `import _kernel`, never `import audit_core._kernel`. The
   script copies the extension to the path the shim imports.

@@ -45,7 +45,7 @@ class GovernanceFlashloan:
                     confidence=0.45,
                     message=(
                         f"governance message '{m.group('name')}' derives voting power "
-                        f"from spot balance; flash-loan votable — use a snapshot/lock"
+                        f"from spot balance; flash-loan votable. Use a snapshot/lock"
                     ),
                     file=sf.path,
                     line=text.count("\n", 0, m.start()) + 1,

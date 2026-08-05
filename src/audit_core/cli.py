@@ -46,12 +46,81 @@ def _load_json(
             if isinstance(data, dict):
                 return data
             print(
-                f"warning: {label} is a {type(data).__name__}, not an object — "
+                f"warning: {label} is a {type(data).__name__}, not an object, "
                 f"ignoring it",
                 file=sys.stderr,
             )
             return {}
     return {}
+
+
+#: Families `invariants-consolidated.json` and p2 `invariants.json` keep their
+#: entries under. The consolidated artefact uses a flat `invariants` list; p2
+#: uses one list per family.
+_INVARIANT_BUCKETS = (
+    "invariants", "accounting", "authorization", "lifecycle", "economic",
+)
+
+
+def _expression_count(data: dict) -> tuple[int, int]:
+    """``(entries, entries carrying a non-empty expression)`` in *data*."""
+    total = expressed = 0
+    for bucket in _INVARIANT_BUCKETS:
+        for entry in data.get(bucket) or []:
+            if not isinstance(entry, dict):
+                continue
+            total += 1
+            if str(entry.get("expression") or "").strip():
+                expressed += 1
+    return total, expressed
+
+
+def _load_formal_invariants(
+    explicit: Path | None, output_dir: Path, tool: str,
+) -> dict:
+    """The invariant set a formal tool should verify.
+
+    Prefers p5 ``invariants-consolidated.json`` over p2 ``invariants.json``.
+    Every formal command read the p2 artefact directly, and p2 has no tool that
+    can *write* an ``expression`` — so certora_prep, scribble_arm, formal_verify
+    and halmos_check each loaded a set where the field is empty by construction,
+    submitted nothing to a solver, and reported success. Meanwhile
+    ``consolidate_invariants`` had already merged p2 + p4-untested + p5-derived +
+    p6-violated into an artefact carrying real expressions (28 of 84 on the run
+    that exposed this), and only ``invariant_suite`` was reading it.
+
+    ``invariants_from_artefacts`` already accepts the consolidated artefact's
+    flat ``invariants`` list alongside p2's family buckets, so no parsing changes.
+
+    Falls back to p2 when consolidation has not run, and says which it used and
+    how many entries carry an expression — a formal lane fed 0 expressions
+    decides nothing, and that has to be visible before the solver reports a
+    clean sheet. (#3348)
+    """
+    consolidated = output_dir / "p5_dynamic_analysis" / "invariants-consolidated.json"
+    p2 = output_dir / "p2_threat_modeling" / "invariants.json"
+    data = _load_json(explicit, consolidated, p2, "invariants")
+    if not data:
+        return data
+
+    source = explicit or (consolidated if consolidated.exists() else p2)
+    total, expressed = _expression_count(data)
+    if expressed:
+        print(
+            f"[{tool}] {expressed}/{total} invariant(s) carry a machine-checkable "
+            f"expression, from {source.name}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"warning: [{tool}] {source.name} holds {total} invariant(s) and NONE "
+            f"carries an expression, so nothing can be submitted to a solver. "
+            f"Run `audit-core consolidate-invariants <repo>` first, or author "
+            f"`expression` on the entries. A clean result here would mean "
+            f"'nothing was checked', not 'nothing is wrong'.",
+            file=sys.stderr,
+        )
+    return data
 
 
 def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
@@ -257,6 +326,145 @@ def _gate_phase(key: str, output_dir: Path, args: argparse.Namespace) -> None:
         sys.exit(f"{exc}\n\n(override: --allow-incomplete-upstream)")
 
 
+def _gate_output_dir(args: argparse.Namespace) -> Path | None:
+    """The audit-output root this invocation will write under, or ``None``.
+
+    Mirrors what every phase handler computes for itself. ``None`` for the
+    commands that take no repo (``init``, ``config``) — there is no run to
+    sequence, so the phase gate has nothing to say about them.
+    """
+    out = getattr(args, "output_dir", None)
+    if out:
+        return Path(out).resolve()
+    repo = getattr(args, "repo", None)
+    if repo is None:
+        return None
+    try:
+        return Path(repo).resolve() / DEFAULT_OUTPUT_DIR
+    except OSError:
+        return None
+
+
+def _gate_phase_order(args: argparse.Namespace) -> Path | None:
+    """Refuse a phase-N command while an earlier phase is still open.
+
+    The coarse sequencing gate (see :mod:`audit_core.phase_closure`), applied
+    once at dispatch so it covers every subcommand rather than the eleven that
+    happen to declare their inputs. Returns the output root so the caller can
+    record the run afterwards.
+    """
+    from audit_core.phase_closure import check_phase_order
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        return None
+    if getattr(args, "allow_open_phases", False):
+        return output_dir
+    report = check_phase_order(getattr(args, "command", "") or "", output_dir)
+    if report is not None:
+        sys.exit(report.message(cli=True))
+    return output_dir
+
+
+def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
+    """Record the completed command in the phase ledger.
+
+    Called only after the handler returns normally: a command that exits
+    non-zero records nothing, so a failure can never close a phase.
+    """
+    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
+    from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
+
+    if output_dir is None:
+        return
+    command = getattr(args, "command", "") or ""
+    key = canonical_tool(command)
+    if key is None:
+        return
+    # A producer that ran on an unmet upstream is recorded as such: it counts as
+    # accounted for — the phase moves on — but the ledger says degraded, and its
+    # artifact carries the stamp `validate` refuses to call clean.
+    #
+    # An analyzer whose *own* runs failed is stricter: it does not account for
+    # the tool at all, so the phase stays open until it is re-run or waived.
+    status = status_after_run(key, output_dir)
+    spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
+    if status == "ran" and spec is not None and not check_preconditions(
+        spec.key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
+    ).ok():
+        status = "degraded"
+    try:
+        record_run(output_dir, key, via="cli", status=status)
+    except OSError:
+        pass
+
+
+def _cmd_phase_status(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import closure, gate_enabled
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    reports = [r.to_dict() for r in closure(output_dir)]
+    if args.phase:
+        reports = [r for r in reports if r["phase"] == args.phase]
+        if not reports:
+            sys.exit(f"error: unknown phase: {args.phase}")
+    print(json.dumps({
+        "gateEnabled": gate_enabled(),
+        "ledger": str(output_dir / "phase-ledger.json"),
+        "phases": reports,
+    }, indent=2))
+
+
+def _cmd_phase_waive(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_waiver
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    tools = tuple(
+        t.strip() for raw in args.tool for t in str(raw).split(",") if t.strip()
+    )
+    if not tools:
+        sys.exit("error: --tool needs at least one tool name")
+    try:
+        result = record_waiver(
+            output_dir, args.phase, tools, args.reason, via="cli",
+        )
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
+def _stamped(
+    key: str,
+    output_dir: Path,
+    data: dict,
+    *,
+    overrides: dict[str, Path | None] | None = None,
+) -> dict:
+    """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
+
+    The CLI half of the degrade gate. ``_gate_phase`` stops a ``GATE_REFUSE``
+    phase outright; a ``GATE_DEGRADE`` phase runs and records that it ran short,
+    which is only true if the producer actually writes the stamp — it did not,
+    so ``validate`` was checking for a key nothing ever wrote. Wrap the dict at
+    the ``_emit`` call site, not around the inputs, so a producer that loads its
+    upstream ad hoc is covered without rewiring how it reads. (#3301)
+    """
+    from audit_core.phase_inputs import degrade_stamp
+
+    return {
+        **data,
+        **degrade_stamp(
+            key, output_dir,
+            reader=lambda p: _load_json(None, p, None, p.name),
+            overrides=overrides,
+        ),
+    }
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     from audit_core.init import init_output
 
@@ -299,10 +507,14 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 def _cmd_tools(args: argparse.Namespace) -> None:
     from audit_core.tools_report import format_report, report_dict
 
+    # Deep by default: this is the pre-flight an auditor reads to decide how
+    # much of a phase will run, and a tool that answers `which` and then dies
+    # on startup is the one answer that must not read as ✓.
+    deep = not getattr(args, "fast", False)
     if getattr(args, "json", False):
-        print(json.dumps(report_dict(), indent=2))
+        print(json.dumps(report_dict(deep=deep), indent=2))
     else:
-        print(format_report())
+        print(format_report(deep=deep))
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
@@ -358,7 +570,7 @@ def _cmd_review_diff(args: argparse.Namespace) -> None:
         c = review["counts"]
         print(str(path), file=sys.stderr)
         print(f"diff-review: {c['total']} finding(s) over {c['changedFiles']} "
-              f"changed file(s) — {c['onChangedLine']} on changed lines, "
+              f"changed file(s): {c['onChangedLine']} on changed lines, "
               f"{c['dependent']} in dependents")
 
 
@@ -494,7 +706,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
     src_dir = output_dir / "src"
     src_dir.mkdir(exist_ok=True)
 
-    print(f"Bootstrapping {address} (chain {chain_id}) → {output_dir}", file=sys.stderr)
+    print(f"Bootstrapping {address} (chain {chain_id}) into {output_dir}", file=sys.stderr)
 
     # ── fetch verified source ────────────────────────────────────────────
     sources_written: list[str] = []
@@ -848,7 +1060,7 @@ def _cmd_targets(args: argparse.Namespace) -> None:
             "error: no readable --scope file(s): " + ", ".join(unreadable)
         )
     for path in unreadable:
-        print(f"warning: --scope {path} is missing or unreadable — skipped",
+        print(f"warning: --scope {path} is missing or unreadable, skipped",
               file=sys.stderr)
 
     engagement = None
@@ -1412,6 +1624,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
         run_metadata_fingerprint,
     )
 
@@ -1455,6 +1668,9 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["metadataFingerprints"] = [asdict(f) for f in fps]
+    record_fingerprint_coverage(
+        fp_data, "metadataFingerprints", fps, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1462,6 +1678,9 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
         scan_erc_compliance_diff,
@@ -1515,6 +1734,9 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "selectorFingerprints", sfs, scope,
+    )
     fp_data["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(repo, fp_data)
     ]
@@ -1527,6 +1749,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
+    )
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
     )
 
     repo = args.repo.resolve()
@@ -1577,6 +1802,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["abiFingerprints"] = [asdict(f) for f in afs]
+    record_fingerprint_coverage(
+        fp_data, "abiFingerprints", afs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1584,6 +1812,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
@@ -1636,6 +1867,9 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["structuralFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "structuralFingerprints", sfs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1643,6 +1877,9 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
         run_similarity_fingerprint,
     )
@@ -1694,6 +1931,9 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["similarityFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "similarityFingerprints", sfs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -2587,7 +2827,16 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = _merge_threat_model(existing_tm, result.to_dict())
-    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
+    # The explicit `--<input>` flags are passed to the stamp as overrides too,
+    # so a run that supplied an input from a non-default path is not stamped for
+    # a file that was never meant to be there.
+    _emit(tm_path, _stamped("review_planning", output_dir, out, overrides={
+        "fingerprint": args.fingerprint,
+        "actors": args.actors,
+        "attack_surface": args.attack_surface,
+        "existing_tm": args.threat_model,
+        "scope": getattr(args, "scope", None),
+    }), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
@@ -3222,7 +3471,9 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
 
     out_path = tm_dir / "state-machine-analysis.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path,
+          _stamped("state_machine_analysis", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
 
 
 def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
@@ -3271,10 +3522,18 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
 
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        DEFAULT_BUDGET_SECONDS,
+    )
     result = run_bytecode_evm_analysis(
         repo, scope, fingerprint, attack_surface,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
+        budget_seconds=(
+            args.budget_seconds if args.budget_seconds is not None
+            else DEFAULT_BUDGET_SECONDS
+        ),
+        include_decompilers=args.decompilers,
     )
 
     # Merge into existing static-analysis.json if present
@@ -3292,6 +3551,63 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     if result.notes:
         prev_notes = merged.get("notes", "")
         merged["notes"] = f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.mythril_analysis import (
+        run_mythril_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    triage_dir = output_dir / "p3_automated_triage"
+
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    attack_surface = _load_json(
+        args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
+    )
+    threat_model = _load_json(
+        args.threat_model,
+        output_dir / "p2_threat_modeling" / "threat-model.json",
+        None,
+        "threat-model.json",
+    )
+
+    result = run_mythril_analysis(
+        repo, scope, fingerprint, attack_surface, threat_model,
+        output_dir=triage_dir,
+        skip_tools=args.skip_tools,
+        max_targets=args.max_targets,
+        timeout_per_target=args.timeout_per_target,
+    )
+
+    # Merge into existing static-analysis.json if present, mirroring the sibling
+    # sub-steps: this pass contributes one run, it does not own the artifact.
+    sa_path = triage_dir / "static-analysis.json"
+    sa_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict = {}
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    merged = existing.copy()
+    merged["runs"] = existing.get("runs", []) + result.to_dict()["runs"]
+    if result.notes:
+        prev_notes = merged.get("notes", "")
+        merged["notes"] = (
+            f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+        )
     _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
@@ -3320,7 +3636,9 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(triage_path,
+          _stamped("triage_output", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -3673,7 +3991,7 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
+    _emit(sa_path, fold_into_static_analysis(existing, findings, tool, args.repo.resolve()))
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -3725,7 +4043,7 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
+    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo), repo))
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
@@ -3998,6 +4316,56 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
 
 
+def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import (
+        run_consolidate_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p2 = output_dir / "p2_threat_modeling"
+    sources = {
+        "invariants": _load_json(
+            args.invariants, p2 / "invariants.json", None, "invariants.json"),
+        "expected_policies": _load_json(
+            args.expected_policies, p2 / "expected-policies.json", None,
+            "expected-policies.json"),
+        "assumption_liveness": _load_json(
+            None, p2 / "assumption-liveness.json", None,
+            "assumption-liveness.json"),
+        "composability_assumptions": _load_json(
+            None, output_dir / "p1_fingerprinting" / "composability-assumptions.json",
+            None, "composability-assumptions.json"),
+        "untested_invariants": _load_json(
+            args.untested_invariants,
+            output_dir / "p4_manual_review" / "untested-invariants.json", None,
+            "untested-invariants.json"),
+        "invariant_derivation": _load_json(
+            None, p5_dir / "invariant-derivation.json", None,
+            "invariant-derivation.json"),
+        # Empty on a first pass (p6 runs later) and populated on a re-run, which
+        # is when the proven-violable set matters — as a regression suite.
+        "validated_findings": _load_json(
+            args.validated_findings,
+            output_dir / "p6_exploit_development" / "validated-findings.json",
+            None, "validated-findings.json"),
+        # Confirmed findings become properties that carry an expression; the
+        # source text is what the structural family is instantiated against.
+        "findings": _load_json(
+            None, output_dir / "p4_manual_review" / "findings.json", None,
+            "findings.json"),
+        "source_text": "\n".join(t for _p, t in gather_sources(repo)),
+    }
+    result = run_consolidate_invariants(repo, sources, output_dir=p5_dir)
+    _emit(p5_dir / "invariants-consolidated.json", result.to_dict(), markdown=True)
+
+
 def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.invariant_discharge import (
         run_invariant_discharge,
@@ -4113,13 +4481,9 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
-def _cmd_gen_invariants(args: argparse.Namespace) -> None:
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
-        fold_into_test_results,
-        fold_into_test_workspace,
-        generate_from_repo,
-        run_invariants,
+def _cmd_invariant_suite(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        run_invariant_suite,
     )
 
     repo: Path = args.repo.resolve()
@@ -4129,61 +4493,14 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
-    )
-    derivation = _read_json_or_none(p5_dir / "invariant-derivation.json")
-    # The regression net: a property per confirmed Phase-4 finding, folded into
-    # the same suite. This is the role generic invariant generation actually
-    # earns its keep in — the property comes from the finding, not a protocol
-    # guess. (#3304)
-    findings = _read_json_or_none(
-        output_dir / "p4_manual_review" / "findings.json",
-    )
-    manifest = generate_from_repo(
-        repo, gather_sources(repo), invariants_data, args.target,
-        derivation=derivation, findings=findings)
-
-    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
-    # fuzzer otherwise explores blind — no notion of the attack shapes p2
-    # just enumerated — and the Critical on the reference run sits at the
-    # end of a three-call sequence a scenario describes exactly. (#3320)
-    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
-        run_scenario_seeds,
-    )
-
-    run_scenario_seeds(
-        repo,
-        harnesses=_read_json_or_none(output_dir / "p2_threat_modeling" / "scenario-harnesses.json"),
-        driven_functions=list(manifest.get("functions") or []),
-        target_contract=str(manifest.get("contract") or ""),
-        import_path=str(manifest.get("importPath") or ""),
+    consolidated = _load_json(
+        args.consolidated, p5_dir / "invariants-consolidated.json", None,
+        "invariants-consolidated.json")
+    result = run_invariant_suite(
+        repo, consolidated, target_type=args.target_type, pragma=args.pragma,
         output_dir=p5_dir,
-    )
-
-    tw_path = p5_dir / "test-workspace.json"
-    existing_tw = None
-    if tw_path.is_file():
-        try:
-            existing_tw = json.loads(tw_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing_tw = None
-    _emit(tw_path, fold_into_test_workspace(existing_tw, manifest))
-
-    if args.run:
-        result = run_invariants(repo, skip_tools=args.skip_tools)
-        tr_path = p5_dir / "test-results.json"
-        existing_tr = None
-        if tr_path.is_file():
-            try:
-                existing_tr = json.loads(tr_path.read_text())
-            except (json.JSONDecodeError, OSError):
-                existing_tr = None
-        _emit(tr_path, fold_into_test_results(existing_tr, result))
+        test_dir=args.test_dir.resolve() if args.test_dir else None)
+    _emit(p5_dir / "invariant-suite.json", result.to_dict(), markdown=True)
 
 
 def _cmd_halmos_check(args: argparse.Namespace) -> None:
@@ -4200,16 +4517,14 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "halmos-check",
     )
     result = run_halmos(
         repo,
         invariants_data=invariants_data or None,
         target_name=args.target,
+        respect_primary=not getattr(args, "force", False),
         # Persist the raw halmos output under `raw/`; the skippedReason tells the
         # auditor to inspect it, which was impossible while nothing was saved.
         # (#2340)
@@ -4241,11 +4556,8 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "certora-prep",
     )
     fingerprint = _load_json(
         getattr(args, "fingerprint", None),
@@ -4288,11 +4600,8 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "scribble-arm",
     )
     result = run_scribble(
         repo,
@@ -4313,7 +4622,7 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
 
 def _cmd_smtcheck(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.smtchecker import (
-        fold_into_test_results,
+        fold_into_static_analysis,
         run_smtchecker,
     )
 
@@ -4323,24 +4632,25 @@ def _cmd_smtcheck(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
-    p5_dir = output_dir / "p5_dynamic_analysis"
+    p3_dir = output_dir / "p3_automated_triage"
 
     result = run_smtchecker(
         repo,
-        output_dir=p5_dir,
+        output_dir=p3_dir,
         engine=args.engine,
         timeout=args.timeout,
         skip_tools=args.skip_tools,
+        respect_primary=not getattr(args, "force", False),
     )
 
-    tr_path = p5_dir / "test-results.json"
-    existing_tr = None
-    if tr_path.is_file():
+    sa_path = p3_dir / "static-analysis.json"
+    existing = None
+    if sa_path.is_file():
         try:
-            existing_tr = json.loads(tr_path.read_text())
+            existing = json.loads(sa_path.read_text())
         except (json.JSONDecodeError, OSError):
-            existing_tr = None
-    _emit(tr_path, fold_into_test_results(existing_tr, result))
+            existing = None
+    _emit(sa_path, fold_into_static_analysis(existing, result))
 
 
 def _cmd_formal_verify(args: argparse.Namespace) -> None:
@@ -4357,11 +4667,8 @@ def _cmd_formal_verify(args: argparse.Namespace) -> None:
         [t.strip() for t in args.tools.split(",") if t.strip()]
         if args.tools else None
     )
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "formal-verify",
     )
     summary = run_formal_verify(
         repo,
@@ -4417,12 +4724,20 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
     )
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        DEFAULT_MAX_MUTANTS,
+    )
     result = run_mutation_testing(
         repo,
         scope=scope or None,
         output_dir=output_dir,
         skip_tools=args.skip_tools,
         max_per_file=args.max_per_file,
+        max_mutants=(
+            args.max_mutants if args.max_mutants is not None
+            else DEFAULT_MAX_MUTANTS
+        ),
+        run_campaign=args.campaign,
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -5085,6 +5400,51 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        prepare_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
+                            "invariants.json")
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json") or {}
+    target = args.target_type or str(fingerprint.get("primaryContract") or "")
+    result = prepare_invariant_expression_tasks(
+        invariants or {}, public_members=list(public_members(repo, target)),
+        output_dir=p2_dir,
+    )
+    _emit(p2_dir / "invariant-expression-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+        apply_invariant_expressions,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    _gate_phase("invariant_expressions_apply", output_dir, args)
+    invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
+                            "invariants.json")
+    proposals = _load_required_json(args.proposals, "invariant expressions")
+    result = apply_invariant_expressions(
+        invariants or {}, proposals or [], output_dir=p2_dir)
+    _emit(p2_dir / "invariant-expression-apply.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p7_severity_triage.severity_proposals import (
         prepare_severity_decision_tasks,
@@ -5271,7 +5631,7 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     findings_json = _load_json(None, findings_path, None, f"{pack}/findings.json")
     if not findings_json:
         print(
-            f"warning: no findings at {findings_path} — writing an empty payload",
+            f"warning: no findings at {findings_path}, writing an empty payload",
             file=sys.stderr,
         )
 
@@ -5285,7 +5645,7 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
 
     counts = payload.get("counts", {})
     summary = ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
-    print(f"pack-bridge: {pack} — {payload['findingCount']} finding(s) [{summary}]")
+    print(f"pack-bridge: {pack}, {payload['findingCount']} finding(s) [{summary}]")
     print(f"  read:  {findings_path}")
     print(f"  wrote: {vf_path}")
 
@@ -5996,7 +6356,9 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         ),
         output_dir=p4,
     )
-    _emit(p4 / "lane-briefing.json", result, markdown=getattr(args, "markdown", False))
+    _emit(p4 / "lane-briefing.json",
+          _stamped("lane_briefing", output_dir, result),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_lane_convergence(args: argparse.Namespace) -> None:
@@ -6081,7 +6443,10 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path,
+          _stamped("review_workspace", output_dir, result.to_dict(),
+                   overrides=overrides),
+          markdown=getattr(args, "markdown", False))
 
 
 # ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
@@ -6282,7 +6647,8 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
-    _emit(out_path, merged_rem, markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_check", output_dir, merged_rem),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
@@ -6340,7 +6706,8 @@ def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
 
     out_path = p10_dir / "monitoring.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("monitoring_setup", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_review(args: argparse.Namespace) -> None:
@@ -6384,7 +6751,8 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_review", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
@@ -6436,7 +6804,8 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_finalize", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
@@ -6613,133 +6982,133 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
 # prior-phase reads) stay explicit as their own _cmd_* functions.
 # spec = (subcommand, aliases, help, scan_module, fold_label)
 _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
-    ('aa-ext-scan', (), 'Phase 3.1.45 — ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions → static-analysis.json',
+    ('aa-ext-scan', (), 'Phase 3.1.45: ERC-7710/7715 / ERC-7484 / ERC-7674 smart-account & approval extensions. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.aa_ext_scan', 'aa-ext-scan'),
-    ('aa-scan', (), 'Phase 3.1.37 — ERC-4337 account-abstraction depth → static-analysis.json',
+    ('aa-scan', (), 'Phase 3.1.37: ERC-4337 account-abstraction depth. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.aa_scan', 'aa-scan'),
-    ('access-scan', (), 'Phase 3.1.9 — access control / privilege → static-analysis.json',
+    ('access-scan', (), 'Phase 3.1.9: access control / privilege. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.access_scan', 'access-scan'),
-    ('account-compat-scan', (), 'Phase 3.1.32 — smart-account assumptions (unsafe ERC721 transfer, missing EIP-1271) → static-analysis.json',
+    ('account-compat-scan', (), 'Phase 3.1.32: smart-account assumptions (unsafe ERC721 transfer, missing EIP-1271). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.account_compat_scan', 'account-compat-scan'),
-    ('account-sig-scan', (), 'Phase 3.1.43 — ERC-6492 / ERC-7739 smart-account signature validation → static-analysis.json',
+    ('account-sig-scan', (), 'Phase 3.1.43: ERC-6492 / ERC-7739 smart-account signature validation. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.account_sig_scan', 'account-sig-scan'),
-    ('accrual-scan', (), 'Phase 3.1.53 — stale reward/interest accumulator: a stake/deposit/withdraw (MasterChef/Synthetix) or borrow/repay/redeem (Compound-fork) path that mutates balances without first syncing the accumulator (no updatePool/updateReward/accrueInterest modifier and no sync call before the mutation), so rewards/debt price against a stale accRewardPerShare/rewardPerToken/borrowIndex → static-analysis.json',
+    ('accrual-scan', (), 'Phase 3.1.53: stale reward/interest accumulator: a stake/deposit/withdraw (MasterChef/Synthetix) or borrow/repay/redeem (Compound-fork) path that mutates balances without first syncing the accumulator (no updatePool/updateReward/accrueInterest modifier and no sync call before the mutation), so rewards/debt price against a stale accRewardPerShare/rewardPerToken/borrowIndex. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.accrual_scan', 'accrual-scan'),
-    ('arithmetic-scan', (), 'Phase 3.1.8 — unsafe downcast / precision → static-analysis.json',
+    ('arithmetic-scan', (), 'Phase 3.1.8: unsafe downcast / precision. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.arithmetic_scan', 'arithmetic-scan'),
-    ('array-length-scan', (), 'Phase 3.1.55 — parallel-array length mismatch: a function that iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a loop with no length-equality check, so a caller passing arrays of different lengths reverts the batch partway (griefing) or, under unchecked indexing, pairs mismatched elements; generalises the ERC-1155-specific nft-scan check to airdrop/batch-transfer/governance-execute entry points → static-analysis.json',
+    ('array-length-scan', (), 'Phase 3.1.55: parallel-array length mismatch: a function that iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a loop with no length-equality check, so a caller passing arrays of different lengths reverts the batch partway (griefing) or, under unchecked indexing, pairs mismatched elements; generalises the ERC-1155-specific nft-scan check to airdrop/batch-transfer/governance-execute entry points. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.array_length_scan', 'array-length-scan'),
-    ('async-vault-scan', (), 'Phase 3.1.38 — ERC-7540 async-vault safety → static-analysis.json',
+    ('async-vault-scan', (), 'Phase 3.1.38: ERC-7540 async-vault safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.async_vault_scan', 'async-vault-scan'),
-    ('attested-settlement-scan', (), 'Phase 3.1.49 — off-chain-attested reward settlement / Merkle distributor (root swappable with no timelock, claim payout not bound to the earner, index-only nullifier replayable across root updates, deadline-less unclaimed sweep) → static-analysis.json',
+    ('attested-settlement-scan', (), 'Phase 3.1.49: off-chain-attested reward settlement / Merkle distributor (root swappable with no timelock, claim payout not bound to the earner, index-only nullifier replayable across root updates, deadline-less unclaimed sweep). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.attested_settlement_scan', 'attested-settlement-scan'),
-    ('balance-scan', (), 'Phase 3.1.28 — balance assumption / forced ether → static-analysis.json',
+    ('balance-scan', (), 'Phase 3.1.28: balance assumption / forced ether. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.balance_scan', 'balance-scan'),
-    ('bridge-scan', (), 'Phase 3.1.17 — cross-chain / bridge safety → static-analysis.json',
+    ('bridge-scan', (), 'Phase 3.1.17: cross-chain / bridge safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.bridge_scan', 'bridge-scan'),
-    ('callback-auth-scan', (), 'Phase 3.1.54 — receiver-side flash-loan / DEX pool callback authentication: a callback the lender/pool invokes (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks) that never verifies msg.sender is the lender/pool (no msg.sender check, caller-authority modifier or verifyCallback), so anyone can call it directly with forged arguments; plus onFlashLoan/executeOperation that check the caller but never bind initiator == address(this) → static-analysis.json',
+    ('callback-auth-scan', (), 'Phase 3.1.54: receiver-side flash-loan / DEX pool callback authentication: a callback the lender/pool invokes (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks) that never verifies msg.sender is the lender/pool (no msg.sender check, caller-authority modifier or verifyCallback), so anyone can call it directly with forged arguments; plus onFlashLoan/executeOperation that check the caller but never bind initiator == address(this). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.callback_auth_scan', 'callback-auth-scan'),
-    ('checkpoint-scan', (), 'Phase 3.1.46a — governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer → static-analysis.json',
+    ('checkpoint-scan', (), 'Phase 3.1.46a: governance checkpoint binary-search off-by-one + delegation-not-moved-on-transfer. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.checkpoint_scan', 'checkpoint-scan'),
-    ('code-hygiene-scan', (), 'Phase 3.1 — code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns → static-analysis.json',
+    ('code-hygiene-scan', (), 'Phase 3.1: code-hygiene class 34: evaluation-order (34.3) + magic-number (34.6) patterns. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.code_hygiene_scan', 'code-hygiene-scan'),
-    ('codeless-call-scan', (), 'Phase 3.1.57 — call to a codeless address ("phantom function"): a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code, so a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata and the require passes against a silent no-op → static-analysis.json',
+    ('codeless-call-scan', (), 'Phase 3.1.57: call to a codeless address ("phantom function"): a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code, so a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata and the require passes against a silent no-op. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.codeless_call_scan', 'codeless-call-scan'),
-    ('context-hazard-scan', (), 'Phase 3.1.34 — latent context hazards (immutable in upgradeable, tx.gasprice logic) → static-analysis.json',
+    ('context-hazard-scan', (), 'Phase 3.1.34: latent context hazards (immutable in upgradeable, tx.gasprice logic). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.context_hazard_scan', 'context-hazard-scan'),
-    ('dos-scan', (), 'Phase 3.1.11 — denial-of-service / griefing → static-analysis.json',
+    ('dos-scan', (), 'Phase 3.1.11: denial-of-service / griefing. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.dos_scan', 'dos-scan'),
-    ('eip7702-scan', (), 'Phase 3.1.36 — EIP-7702 delegated-EOA safety → static-analysis.json',
+    ('eip7702-scan', (), 'Phase 3.1.36: EIP-7702 delegated-EOA safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.eip7702_scan', 'eip7702-scan'),
-    ('emergency-scan', (), 'Phase 3.1.21 — emergency stop / pausability → static-analysis.json',
+    ('emergency-scan', (), 'Phase 3.1.21: emergency stop / pausability. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.emergency_scan', 'emergency-scan'),
-    ('encoding-scan', (), 'Phase 3.1.25 — encoding / assembly safety → static-analysis.json',
+    ('encoding-scan', (), 'Phase 3.1.25: encoding / assembly safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.encoding_scan', 'encoding-scan'),
-    ('erc20-scan', (), 'Phase 3.1.27 — ERC20 return-value safety (unchecked transfer/approve) → static-analysis.json',
+    ('erc20-scan', (), 'Phase 3.1.27: ERC20 return-value safety (unchecked transfer/approve). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.erc20_scan', 'erc20-scan'),
-    ('erc2771-scan', (), 'Phase 3.1.46b — ERC-2771 trusted-forwarder context spoofing (mixed _msgSender()/msg.sender identity, settable forwarder, unguarded override) → static-analysis.json',
+    ('erc2771-scan', (), 'Phase 3.1.46b: ERC-2771 trusted-forwarder context spoofing (mixed _msgSender()/msg.sender identity, settable forwarder, unguarded override). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.erc2771_scan', 'erc2771-scan'),
-    ('erc3009-scan', (), 'Phase 3.1.46 — ERC-3009 transferWithAuthorization safety → static-analysis.json',
+    ('erc3009-scan', (), 'Phase 3.1.46: ERC-3009 transferWithAuthorization safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.erc3009_scan', 'erc3009-scan'),
-    ('ethvalue-scan', (), 'Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether) → static-analysis.json',
+    ('ethvalue-scan', (), 'Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.ethvalue_scan', 'ethvalue-scan'),
-    ('fiat-shamir-scan', (), 'Phase 3.1.50 — Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class): for a PLONK / Halo2 / Nova / Bulletproofs verifier, flag a public input or prover commitment not absorbed into the challenge transcript before it is drawn; a transcript that can\'t be reconstructed emits a review checklist. Groth16 has no Fiat-Shamir → no finding → static-analysis.json',
+    ('fiat-shamir-scan', (), 'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class): for a PLONK / Halo2 / Nova / Bulletproofs verifier, flag a public input or prover commitment not absorbed into the challenge transcript before it is drawn; a transcript that can\'t be reconstructed emits a review checklist. Groth16 has no Fiat-Shamir, so no finding. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.fiat_shamir_scan', 'fiat-shamir-scan'),
-    ('gas-scan', (), 'Phase 3.1.18 — gas / griefing depth → static-analysis.json',
+    ('gas-scan', (), 'Phase 3.1.18: gas / griefing depth. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.gas_scan', 'gas-scan'),
-    ('gasparam-scan', (), 'Phase 3.1.29 — gas parameter / gas dependence (hardcoded call gas, gasleft branch) → static-analysis.json',
+    ('gasparam-scan', (), 'Phase 3.1.29: gas parameter / gas dependence (hardcoded call gas, gasleft branch). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.gasparam_scan', 'gasparam-scan'),
-    ('governance-scan', (), 'Phase 3.1.16 — governance / flash-loan safety → static-analysis.json',
+    ('governance-scan', (), 'Phase 3.1.16: governance / flash-loan safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.governance_scan', 'governance-scan'),
-    ('hook-scan', (), 'Phase 3.1.35 — Uniswap V4 / singleton-AMM hook safety → static-analysis.json',
+    ('hook-scan', (), 'Phase 3.1.35: Uniswap V4 / singleton-AMM hook safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.hook_scan', 'hook-scan'),
-    ('identifier-scan', (), 'Phase 3.1.33 — identifier / name safety (state-var shadowing, homoglyphs) → static-analysis.json',
+    ('identifier-scan', (), 'Phase 3.1.33: identifier / name safety (state-var shadowing, homoglyphs). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.identifier_scan', 'identifier-scan'),
-    ('intent-scan', (), 'Phase 3.1.40 — ERC-7683 cross-chain intent settlement safety → static-analysis.json',
+    ('intent-scan', (), 'Phase 3.1.40: ERC-7683 cross-chain intent settlement safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.intent_scan', 'intent-scan'),
-    ('l2-scan', (), 'Phase 3.1.52 — L2 / rollup execution semantics (Arbitrum L1→L2 address-alias auth, OP-Stack xDomainMessageSender without a messenger caller guard, unsafe retryable ticket, block.number-as-time on L2) → static-analysis.json',
+    ('l2-scan', (), 'Phase 3.1.52: L2 / rollup execution semantics (Arbitrum L1-to-L2 address-alias auth, OP-Stack xDomainMessageSender without a messenger caller guard, unsafe retryable ticket, block.number-as-time on L2). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.l2_scan', 'l2-scan'),
-    ('lowlevel-scan', (), 'Phase 3.1.13 — low-level call safety (unchecked, arbitrary) → static-analysis.json',
+    ('lowlevel-scan', (), 'Phase 3.1.13: low-level call safety (unchecked, arbitrary). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.lowlevel_scan', 'lowlevel-scan'),
-    ('mev-scan', (), 'Phase 3.1.12 — MEV / ordering (slippage, deadline) → static-analysis.json',
+    ('mev-scan', (), 'Phase 3.1.12: MEV / ordering (slippage, deadline). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.mev_scan', 'mev-scan'),
-    ('modular-account-scan', (), 'Phase 3.1.41 — ERC-6900 / ERC-7579 modular smart-account safety → static-analysis.json',
+    ('modular-account-scan', (), 'Phase 3.1.41: ERC-6900 / ERC-7579 modular smart-account safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.modular_account_scan', 'modular-account-scan'),
-    ('nft-scan', (), 'Phase 3.1.20 — NFT safety (safe-mint reentrancy, batch length) → static-analysis.json',
+    ('nft-scan', (), 'Phase 3.1.20: NFT safety (safe-mint reentrancy, batch length). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.nft_scan', 'nft-scan'),
-    ('oracle-guard-scan', (), 'Phase 3.1.31 — oracle answer validation (chainlink bounds, sequencer uptime) → static-analysis.json',
+    ('oracle-guard-scan', (), 'Phase 3.1.31: oracle answer validation (chainlink bounds, sequencer uptime). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.oracle_guard_scan', 'oracle-guard-scan'),
-    ('oracle-scan', (), 'Phase 3.1.7 — stale oracle / spot-price manipulation → static-analysis.json',
+    ('oracle-scan', (), 'Phase 3.1.7: stale oracle / spot-price manipulation. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.oracle_scan', 'oracle-scan'),
-    ('pause-coverage-scan', (), 'Phase 3.1.56 — pause coverage: a permissionless, value-moving external/public function that omits the pause guard in a contract that pause-gates other functions (whenNotPaused / require(!paused())), so the emergency stop does not halt this drain path during an incident; access-controlled admin paths and unpause/rescue/emergency names are excluded → static-analysis.json',
+    ('pause-coverage-scan', (), 'Phase 3.1.56: pause coverage: a permissionless, value-moving external/public function that omits the pause guard in a contract that pause-gates other functions (whenNotPaused / require(!paused())), so the emergency stop does not halt this drain path during an incident; access-controlled admin paths and unpause/rescue/emergency names are excluded. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.pause_coverage_scan', 'pause-coverage-scan'),
-    ('permit-scan', (), 'Phase 3.1.48 — Permit2 + EIP-2612 permit safety → static-analysis.json',
+    ('permit-scan', (), 'Phase 3.1.48: Permit2 + EIP-2612 permit safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.permit_scan', 'permit-scan'),
-    ('pragma-scan', (), 'Phase 3.1.22 — compiler / pragma safety → static-analysis.json',
+    ('pragma-scan', (), 'Phase 3.1.22: compiler / pragma safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.pragma_scan', 'pragma-scan'),
-    ('precompile-crypto-scan', (), 'Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 success flag / pairing == 1 / point on-curve, BLS12-381 subgroup, P-256 low-s, WebAuthn challenge binding, ZK nullifier / context binding) → static-analysis.json',
+    ('precompile-crypto-scan', (), 'Phase 3.1.49: crypto-precompile / on-chain-verifier missing guards (BN254 success flag / pairing == 1 / point on-curve, BLS12-381 subgroup, P-256 low-s, WebAuthn challenge binding, ZK nullifier / context binding). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.precompile_crypto_scan', 'precompile-crypto-scan'),
-    ('proxy-scan', (), 'Phase 3.1.10 — upgradeability / proxy safety → static-analysis.json',
+    ('proxy-scan', (), 'Phase 3.1.10: upgradeability / proxy safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.proxy_scan', 'proxy-scan'),
-    ('randomness-scan', (), 'Phase 3.1.14 — randomness / time dependence → static-analysis.json',
+    ('randomness-scan', (), 'Phase 3.1.14: randomness / time dependence. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.randomness_scan', 'randomness-scan'),
-    ('restaking-scan', (), 'Phase 3.1.39 — restaking / LST-LRT safety → static-analysis.json',
+    ('restaking-scan', (), 'Phase 3.1.39: restaking / LST-LRT safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.restaking_scan', 'restaking-scan'),
-    ('safe-module-scan', (), 'Phase 3.1.46c — Safe module / transaction-guard reachability (unguarded execTransactionFromModule / enableModule, guard delegatecall bypass or unconditional-revert brick) → static-analysis.json',
+    ('safe-module-scan', (), 'Phase 3.1.46c: Safe module / transaction-guard reachability (unguarded execTransactionFromModule / enableModule, guard delegatecall bypass or unconditional-revert brick). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.safe_module_scan', 'safe-module-scan'),
-    ('selfdestruct-scan', (), 'Phase 3.1.51 — EIP-6780 SELFDESTRUCT-semantics reliance (post-Dencun SELFDESTRUCT no longer deletes code/storage outside the creation tx): kill-switch / state-reset reliance, CREATE2 destroy-then-redeploy reliance, and deprecated selfdestruct → static-analysis.json',
+    ('selfdestruct-scan', (), 'Phase 3.1.51: EIP-6780 SELFDESTRUCT-semantics reliance (post-Dencun SELFDESTRUCT no longer deletes code/storage outside the creation tx): kill-switch / state-reset reliance, CREATE2 destroy-then-redeploy reliance, and deprecated selfdestruct. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.selfdestruct_scan', 'selfdestruct-scan'),
-    ('slippage-scan', (), 'Phase 3.1.12a — spoofable slippage bound: a swap whose non-zero minimum-out is computed in-tx from a manipulable spot/preview read (getAmountsOut / slot0 / previewRedeem / convertToAssets) rather than a caller parameter or oracle/TWAP, so a sandwich moves the bound with the pool → static-analysis.json',
+    ('slippage-scan', (), 'Phase 3.1.12a: spoofable slippage bound: a swap whose non-zero minimum-out is computed in-tx from a manipulable spot/preview read (getAmountsOut / slot0 / previewRedeem / convertToAssets) rather than a caller parameter or oracle/TWAP, so a sandwich moves the bound with the pool. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.slippage_scan', 'slippage-scan'),
-    ('spec-conformance-scan', (), 'Phase 3.1.59 — spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority — "Allows the owner to…" — while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all → static-analysis.json',
+    ('spec-conformance-scan', (), 'Phase 3.1.59: spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority ("Allows the owner to…") while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.spec_conformance_scan', 'spec-conformance-scan'),
-    ('storage-scan', (), 'Phase 3.1.24 — storage / memory safety → static-analysis.json',
+    ('storage-scan', (), 'Phase 3.1.24: storage / memory safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
-    ('stuck-value-scan', (), 'Phase 3.1.58 — value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow — no decrement, reset, delete, or transfer that spends it, so recoverable value is permanently locked → static-analysis.json',
+    ('stuck-value-scan', (), 'Phase 3.1.58: value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow (no decrement, reset, delete, or transfer that spends it), so recoverable value is permanently locked. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.stuck_value_scan', 'stuck-value-scan'),
-    ('tba-scan', (), 'Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json',
+    ('tba-scan', (), 'Phase 3.1.42: ERC-6551 token-bound-account safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.tba_scan', 'tba-scan'),
-    ('token-standard-scan', (), 'Phase 3.1.48 — emerging token-standard safety (ERC-6909 / ERC-2981 / ERC-4907) → static-analysis.json',
+    ('token-standard-scan', (), 'Phase 3.1.48: emerging token-standard safety (ERC-6909 / ERC-2981 / ERC-4907). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.token_standard_scan', 'token-standard-scan'),
-    ('transient-scan', (), 'Phase 3.1.48 — Transient-storage (EIP-1153) failure modes (lock not cleared on exit, transient approval surviving intra-tx) → static-analysis.json',
+    ('transient-scan', (), 'Phase 3.1.48: Transient-storage (EIP-1153) failure modes (lock not cleared on exit, transient approval surviving intra-tx). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.transient_scan', 'transient-scan'),
-    ('unicode-scan', (), 'Phase 3.1.30 — unicode source safety (Trojan Source, invisible chars) → static-analysis.json',
+    ('unicode-scan', (), 'Phase 3.1.30: unicode source safety (Trojan Source, invisible chars). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.unicode_scan', 'unicode-scan'),
-    ('validation-scan', (), 'Phase 3.1.19 — input validation (zero-address, approvals) → static-analysis.json',
+    ('validation-scan', (), 'Phase 3.1.19: input validation (zero-address, approvals). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.validation_scan', 'validation-scan'),
-    ('vault-scan', (), 'Phase 3.1.15 — ERC4626 vault safety (inflation, rounding) → static-analysis.json',
+    ('vault-scan', (), 'Phase 3.1.15: ERC4626 vault safety (inflation, rounding). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.vault_scan', 'vault-scan'),
-    ('vrf-scan', (), 'Phase 3.1.14a — Chainlink VRF integration misuse: a hand-rolled fulfillRandomWords / rawFulfillRandomWords callback that is externally callable, does not inherit VRFConsumerBaseV2/V2Plus, and never checks msg.sender against the coordinator (forgeable randomness), or one that drops its requestId (fulfillment not bound to a tracked request) → static-analysis.json',
+    ('vrf-scan', (), 'Phase 3.1.14a: Chainlink VRF integration misuse: a hand-rolled fulfillRandomWords / rawFulfillRandomWords callback that is externally callable, does not inherit VRFConsumerBaseV2/V2Plus, and never checks msg.sender against the coordinator (forgeable randomness), or one that drops its requestId (fulfillment not bound to a tracked request). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.vrf_scan', 'vrf-scan'),
-    ('vyper-scan', (), 'Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json',
+    ('vyper-scan', (), 'Phase 3.1.47: Vyper compiler version-advisory (@nonreentrant miscompilation). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
-    ('interval-scan', (), 'Phase 3.1.60 — interval-domain abstract interpretation: proven-violable silent (pre-0.8/unchecked) arithmetic wraparound → static-analysis.json',
+    ('interval-scan', (), 'Phase 3.1.60: interval-domain abstract interpretation: proven-violable silent (pre-0.8/unchecked) arithmetic wraparound. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.interval_scan', 'interval-scan'),
-    ('conservation-scan', (), 'Phase 3.1.61 — asset-conservation: value credited (mint / balance increase) with no matching debit or inflow → static-analysis.json',
+    ('conservation-scan', (), 'Phase 3.1.61: asset-conservation: value credited (mint / balance increase) with no matching debit or inflow. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.conservation_scan', 'conservation-scan'),
-    ('effect-scan', (), 'Phase 3.1.62 — effect ordering (CEI): state written after an external call → static-analysis.json',
+    ('effect-scan', (), 'Phase 3.1.62: effect ordering (CEI): state written after an external call. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.effect_scan', 'effect-scan'),
-    ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
+    ('xerc20-scan', (), 'Phase 3.1.44: ERC-7281 (xERC20) / ERC-7802 crosschain-token safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.xerc20_scan', 'xerc20-scan'),
 )
 
@@ -6793,6 +7162,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--config", type=Path, default=None, dest="config_path",
         help=f"Config file path (default: ./{CONFIG_NAME} if present)",
     )
+    parser.add_argument(
+        "--allow-open-phases", action="store_true",
+        help=(
+            "Run this command even though an earlier phase still has unaccounted "
+            "tools (see `audit-core phase-status`). One-shot override of the "
+            "phase-order gate; the phase stays open for the next command."
+        ),
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ── init ────────────────────────────────────────────────────────────
@@ -6841,12 +7218,56 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_doctor.set_defaults(func=_cmd_doctor)
 
+    p_pstatus = sub.add_parser(
+        "phase-status",
+        help="Show what each phase still has open for the phase-order gate "
+             "(run / skipped / degraded / waived vs unaccounted)",
+    )
+    p_pstatus.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pstatus.add_argument(
+        "--phase", default="", help="Limit the report to one phase (p0..p10)",
+    )
+    p_pstatus.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pstatus.set_defaults(func=_cmd_phase_status)
+
+    p_pwaive = sub.add_parser(
+        "phase-waive",
+        help="Record a phase's tool as not applicable to this target, with a "
+             "reason, so the phase can close honestly",
+    )
+    p_pwaive.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pwaive.add_argument(
+        "--phase", required=True, help="Phase the tool belongs to (p0..p10)",
+    )
+    p_pwaive.add_argument(
+        "--tool", action="append", default=[], required=True, metavar="NAME",
+        help='Tool to waive; repeatable, comma-separated, or "*" for everything '
+             "still open in the phase",
+    )
+    p_pwaive.add_argument(
+        "--reason", required=True,
+        help="Why the tool does not apply to this target (recorded in the ledger)",
+    )
+    p_pwaive.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pwaive.set_defaults(func=_cmd_phase_waive)
+
     p_tools = sub.add_parser(
         "tools",
         help="Report which optional external tools are installed on PATH",
     )
     p_tools.add_argument(
         "--json", action="store_true", help="Emit JSON instead of a table"
+    )
+    p_tools.add_argument(
+        "--fast", action="store_true",
+        help="Probe PATH only. Skips the startup check that catches an "
+             "installed-but-broken tool, so a crashing binary reads as present",
     )
     p_tools.set_defaults(func=_cmd_tools)
 
@@ -6905,7 +7326,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_run = sub.add_parser(
         "run",
         aliases=["all"],
-        help="Run the automated pipeline (phases 0→3) end to end",
+        help="Run the automated pipeline (phases 0 to 3) end to end",
     )
     p_run.add_argument("repo", type=Path, help="Path to the target repository")
     p_run.add_argument(
@@ -6918,7 +7339,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--to", type=int, default=3, dest="to_phase", choices=[0, 1, 2, 3],
-        help="Last phase to run (default: 3 — the automated sweep stops here)",
+        help="Last phase to run (default: 3, the automated sweep stops here)",
     )
     p_run.add_argument(
         "--only", type=int, default=None, dest="only_phase", choices=[0, 1, 2, 3],
@@ -6983,8 +7404,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_es = sub.add_parser(
         "engagement-source",
         aliases=["es"],
-        help="Phase 0.0 — record the bounty competition link + resolved "
-             "GitHub repo → scope.json",
+        help="Phase 0.0: record the bounty competition link + resolved "
+             "GitHub repo. Writes scope.json",
     )
     p_es.add_argument(
         "repo", type=Path,
@@ -7011,7 +7432,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sr0 = sub.add_parser(
         "scope-recon",
         aliases=["s0"],
-        help="Phase 0.1 — auto-populate scope.json from repo → scope.json",
+        help="Phase 0.1: auto-populate scope.json from repo. Writes scope.json",
     )
     p_sr0.add_argument("repo", type=Path, help="Path to the target repository")
     p_sr0.add_argument(
@@ -7042,7 +7463,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc = sub.add_parser(
         "provenance-check",
         aliases=["pc"],
-        help="Phase 0.2 — verify commit, submodules, build → provenance.json",
+        help="Phase 0.2: verify commit, submodules, build. Writes provenance.json",
     )
     p_pc.add_argument("repo", type=Path, help="Path to the target repository")
     p_pc.add_argument("--scope", type=Path, default=None)
@@ -7060,7 +7481,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tp = sub.add_parser(
         "target-profile",
         aliases=["tpr"],
-        help="Phase 0.3 — detect protocol type, map objectives → target-profile.json",
+        help="Phase 0.3: detect protocol type, map objectives. Writes target-profile.json",
     )
     p_tp.add_argument("repo", type=Path, help="Path to the target repository")
     p_tp.add_argument("--scope", type=Path, default=None)
@@ -7078,7 +7499,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ee = sub.add_parser(
         "effort-estimate",
         aliases=["ee"],
-        help="Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json",
+        help="Phase 0.5: nSLOC × complexity staffing model. Writes effort-estimate.json",
     )
     p_ee.add_argument("repo", type=Path, help="Path to the target repository")
     p_ee.add_argument("--scope", type=Path, default=None)
@@ -7105,7 +7526,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ds = sub.add_parser(
         "deployment-set",
         aliases=["dset"],
-        help="Phase 0.6 — enumerate proxies/factories/instances → deployment-set.json",
+        help="Phase 0.6: enumerate proxies/factories/instances. Writes deployment-set.json",
     )
     p_ds.add_argument("repo", type=Path, help="Path to the target repository")
     p_ds.add_argument("--scope", type=Path, default=None)
@@ -7127,7 +7548,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tg = sub.add_parser(
         "targets",
         aliases=["multi-target"],
-        help="Phase 0M — fold per-target scopes into a multi-target roll-up → targets.json",
+        help="Phase 0M: fold per-target scopes into a multi-target roll-up. Writes targets.json",
     )
     p_tg.add_argument("repo", type=Path, help="Path to the target repository")
     p_tg.add_argument(
@@ -7150,7 +7571,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sb = sub.add_parser(
         "sbom",
         aliases=["sb"],
-        help="Phase 0.7 — lockfile/remapping ingestion → sbom.json",
+        help="Phase 0.7: lockfile/remapping ingestion. Writes sbom.json",
     )
     p_sb.add_argument("repo", type=Path, help="Path to the target repository")
     p_sb.add_argument("--scope", type=Path, default=None)
@@ -7165,7 +7586,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_et = sub.add_parser(
         "engagement-terms",
         aliases=["roe"],
-        help="Phase 0.8 — rules-of-engagement capture + RoE gate → engagement-terms.json",
+        help="Phase 0.8: rules-of-engagement capture + RoE gate. Writes engagement-terms.json",
     )
     p_et.add_argument("repo", type=Path, help="Path to the target repository")
     p_et.add_argument("--scope", type=Path, default=None)
@@ -7183,7 +7604,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_in = sub.add_parser(
         "intake",
         aliases=["ik"],
-        help="Phase 0.9 — kickoff questionnaire + readiness gate → intake.json",
+        help="Phase 0.9: kickoff questionnaire + readiness gate. Writes intake.json",
     )
     p_in.add_argument("repo", type=Path, help="Path to the target repository")
     p_in.add_argument("--scope", type=Path, default=None)
@@ -7201,7 +7622,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_env = sub.add_parser(
         "environment-setup",
         aliases=["env"],
-        help="Phase 1.1 — build, test, coverage → environment.json",
+        help="Phase 1.1: build, test, coverage. Writes environment.json",
     )
     p_env.add_argument("repo", type=Path, help="Path to the target repository")
     p_env.add_argument("--scope", type=Path, default=None)
@@ -7217,12 +7638,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 1.2.0 skeleton ──────────────────────────────────────────────────
     p_skel = sub.add_parser(
         "skeleton",
-        help="Phase 1 — signature-level source skeleton (function bodies elided) → skeleton.md",
+        help="Phase 1: signature-level source skeleton (function bodies elided). Writes skeleton.md",
     )
     p_skel.add_argument("repo", type=Path, help="Path to the target repository")
     p_skel.add_argument(
         "--scope", type=Path, default=None,
-        help="scope.json — restricts the skeleton to the engagement scope (#2982)",
+        help="scope.json: restricts the skeleton to the engagement scope (#2982)",
     )
     p_skel.add_argument(
         "--output-dir", type=Path, default=None,
@@ -7234,7 +7655,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss = sub.add_parser(
         "surface-scan",
         aliases=["ss"],
-        help="Phase 1.2.1 — line counts, ERCs, category → fingerprint.json",
+        help="Phase 1.2.1: line counts, ERCs, category. Writes fingerprint.json",
     )
     p_ss.add_argument("repo", type=Path, help="Path to the target repository")
     p_ss.add_argument("--scope", type=Path, default=None)
@@ -7253,7 +7674,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cp = sub.add_parser(
         "control-plane-scan",
         aliases=["cp"],
-        help="Phase 1.2.2 — actors, access control → actors.json",
+        help="Phase 1.2.2: actors, access control. Writes actors.json",
     )
     p_cp.add_argument("repo", type=Path, help="Path to the target repository")
     p_cp.add_argument("--scope", type=Path, default=None)
@@ -7273,7 +7694,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vf = sub.add_parser(
         "value-flow-scan",
         aliases=["vf"],
-        help="Phase 1.2.3 — value custody, fees, MEV → value-flow.json",
+        help="Phase 1.2.3: value custody, fees, MEV. Writes value-flow.json",
     )
     p_vf.add_argument("repo", type=Path, help="Path to the target repository")
     p_vf.add_argument("--scope", type=Path, default=None)
@@ -7293,8 +7714,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vfc = sub.add_parser(
         "value-flow-completeness",
         aliases=["vfc"],
-        help="Phase 1.2.4 — negative-space value-flow: sinks with no drain, "
-             "locks never cleared, write-only mappings → value-flow-completeness.json",
+        help="Phase 1.2.4: negative-space value-flow: sinks with no drain, "
+             "locks never cleared, write-only mappings. Writes value-flow-completeness.json",
     )
     p_vfc.add_argument("repo", type=Path, help="Path to the target repository")
     p_vfc.add_argument("--scope", type=Path, default=None)
@@ -7313,7 +7734,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fd = sub.add_parser(
         "fork-delta",
         aliases=["fd"],
-        help="Phase 1 — diff forks against canonical upstreams → fork-delta.json",
+        help="Phase 1: diff forks against canonical upstreams. Writes fork-delta.json",
     )
     p_fd.add_argument("repo", type=Path, help="Path to the target repository")
     p_fd.add_argument(
@@ -7330,7 +7751,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_zk = sub.add_parser(
         "zk-provenance",
         aliases=["zkp"],
-        help="Phase 1.9 — diff regenerated VK vs deployed verifier → zk-provenance.json",
+        help="Phase 1.9: diff regenerated VK vs deployed verifier. Writes zk-provenance.json",
     )
     p_zk.add_argument("repo", type=Path, help="Path to the target repository")
     p_zk.add_argument(
@@ -7363,8 +7784,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rd = sub.add_parser(
         "reaudit-delta",
         aliases=["rd"],
-        help="Phase 10 — diff-aware re-audit: bucket findings vs a baseline "
-             "(new/changed/still-open/newly-fixed) → reaudit-delta.json",
+        help="Phase 10: diff-aware re-audit: bucket findings vs a baseline "
+             "(new/changed/still-open/newly-fixed). Writes reaudit-delta.json",
     )
     p_rd.add_argument("repo", type=Path, help="Path to the target repository")
     p_rd.add_argument(
@@ -7399,7 +7820,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ds = sub.add_parser(
         "dependency-scan",
         aliases=["ds"],
-        help="Phase 1.2.4 — external deps, bug families → fingerprint.json",
+        help="Phase 1.2.4: external deps, bug families. Writes fingerprint.json",
     )
     p_ds.add_argument("repo", type=Path, help="Path to the target repository")
     p_ds.add_argument("--scope", type=Path, default=None)
@@ -7419,7 +7840,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ts = sub.add_parser(
         "test-scan",
         aliases=["ts"],
-        help="Phase 1.2.5 — test coverage, adversarial → fingerprint.json",
+        help="Phase 1.2.5: test coverage, adversarial. Writes fingerprint.json",
     )
     p_ts.add_argument("repo", type=Path, help="Path to the target repository")
     p_ts.add_argument("--scope", type=Path, default=None)
@@ -7439,7 +7860,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mf = sub.add_parser(
         "metadata-fingerprint",
         aliases=["mf"],
-        help="Phase 1.3.1 — CBOR metadata, Sourcify, artifacts → fingerprint.json",
+        help="Phase 1.3.1: CBOR metadata, Sourcify, artifacts. Writes fingerprint.json",
     )
     p_mf.add_argument("repo", type=Path, help="Path to the target repository")
     p_mf.add_argument("--scope", type=Path, default=None)
@@ -7458,7 +7879,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sf = sub.add_parser(
         "selector-fingerprint",
         aliases=["sf"],
-        help="Phase 1.3.2 — selectors, interfaces → fingerprint.json",
+        help="Phase 1.3.2: selectors, interfaces. Writes fingerprint.json",
     )
     p_sf.add_argument("repo", type=Path, help="Path to the target repository")
     p_sf.add_argument("--scope", type=Path, default=None)
@@ -7478,7 +7899,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af = sub.add_parser(
         "abi-fingerprint",
         aliases=["af"],
-        help="Phase 1.3.3 — ABI recovery, mutability, proxy → fingerprint.json",
+        help="Phase 1.3.3: ABI recovery, mutability, proxy. Writes fingerprint.json",
     )
     p_af.add_argument("repo", type=Path, help="Path to the target repository")
     p_af.add_argument("--scope", type=Path, default=None)
@@ -7498,7 +7919,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rf = sub.add_parser(
         "structural-fingerprint",
         aliases=["rf"],
-        help="Phase 1.3.4 — CFG, storage, delegatecalls, classification → fingerprint.json",
+        help="Phase 1.3.4: CFG, storage, delegatecalls, classification. Writes fingerprint.json",
     )
     p_rf.add_argument("repo", type=Path, help="Path to the target repository")
     p_rf.add_argument("--scope", type=Path, default=None)
@@ -7518,7 +7939,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cf = sub.add_parser(
         "similarity-fingerprint",
         aliases=["cf"],
-        help="Phase 1.3.5 — Similarity & clone detection → fingerprint.json",
+        help="Phase 1.3.5: Similarity & clone detection. Writes fingerprint.json",
     )
     p_cf.add_argument("repo", type=Path, help="Path to the target repository")
     p_cf.add_argument("--scope", type=Path, default=None)
@@ -7538,7 +7959,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fq = sub.add_parser(
         "fingerprinting-questions",
         aliases=["fq"],
-        help="Phase 1.4 — 20 fingerprinting questions → attack-surface.json",
+        help="Phase 1.4: 20 fingerprinting questions. Writes attack-surface.json",
     )
     p_fq.add_argument("repo", type=Path, help="Path to the target repository")
     p_fq.add_argument("--scope", type=Path, default=None)
@@ -7555,7 +7976,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fc = sub.add_parser(
         "forge-coverage",
         aliases=["fc"],
-        help="Phase 1.5.1 — forge coverage analysis → attack-surface.json",
+        help="Phase 1.5.1: forge coverage analysis. Writes attack-surface.json",
     )
     p_fc.add_argument("repo", type=Path, help="Path to the target repository")
     p_fc.add_argument("--scope", type=Path, default=None)
@@ -7576,7 +7997,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_hc = sub.add_parser(
         "hardhat-coverage",
         aliases=["hc"],
-        help="Phase 1.5.2 — hardhat coverage analysis → attack-surface.json",
+        help="Phase 1.5.2: hardhat coverage analysis. Writes attack-surface.json",
     )
     p_hc.add_argument("repo", type=Path, help="Path to the target repository")
     p_hc.add_argument("--scope", type=Path, default=None)
@@ -7597,7 +8018,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_recon = sub.add_parser(
         "doc-recon",
         aliases=["recon"],
-        help="Phase 1.6 — documentation & ecosystem recon → recon.json",
+        help="Phase 1.6: documentation & ecosystem recon. Writes recon.json",
     )
     p_recon.add_argument("repo", type=Path, help="Path to the target repository")
     p_recon.add_argument("--scope", type=Path, default=None)
@@ -7616,7 +8037,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_slv = sub.add_parser(
         "source-level-arch-viz",
         aliases=["slv", "source-level-viz"],
-        help="Phase 1.7.1 — source-level architecture visualization → visualizations.json",
+        help="Phase 1.7.1: source-level architecture visualization. Writes visualizations.json",
     )
     p_slv.add_argument("repo", type=Path, help="Path to the target repository")
     p_slv.add_argument("--scope", type=Path, default=None)
@@ -7637,7 +8058,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_stv = sub.add_parser(
         "storage-layout-viz",
         aliases=["stv"],
-        help="Phase 1.7.2 — storage layout visualization → visualizations.json",
+        help="Phase 1.7.2: storage layout visualization. Writes visualizations.json",
     )
     p_stv.add_argument("repo", type=Path, help="Path to the target repository")
     p_stv.add_argument("--scope", type=Path, default=None)
@@ -7662,8 +8083,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sld = sub.add_parser(
         "storage-layout-diff",
         aliases=["sld"],
-        help="Phase 1.7.2 ext — diff two storage layouts for upgrade safety "
-             "→ storage-layout-diff.json",
+        help="Phase 1.7.2 ext: diff two storage layouts for upgrade safety. "
+             "Writes storage-layout-diff.json",
     )
     p_sld.add_argument("repo", type=Path, help="Path to the target repository")
     p_sld.add_argument(
@@ -7690,7 +8111,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_bav = sub.add_parser(
         "bytecode-arch-viz",
         aliases=["bav"],
-        help="Phase 1.7.3 — bytecode-side architecture visualization → visualizations.json",
+        help="Phase 1.7.3: bytecode-side architecture visualization. Writes visualizations.json",
     )
     p_bav.add_argument("repo", type=Path, help="Path to the target repository")
     p_bav.add_argument("--scope", type=Path, default=None)
@@ -7710,7 +8131,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ga = sub.add_parser(
         "graph-analysis",
         aliases=["ga"],
-        help="Phase 1.7.5 — parse graph artifacts, extract structural facts → graph-analysis.json",
+        help="Phase 1.7.5: parse graph artifacts, extract structural facts. Writes graph-analysis.json",
     )
     p_ga.add_argument("repo", type=Path, help="Path to the target repository")
     p_ga.add_argument("--scope", type=Path, default=None)
@@ -7729,7 +8150,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rva = sub.add_parser(
         "return-value-assumptions",
         aliases=["rva"],
-        help="Phase 1.2.6 — external-call return-value handling → composability-assumptions.json",
+        help="Phase 1.2.6: external-call return-value handling. Writes composability-assumptions.json",
     )
     p_rva.add_argument("repo", type=Path, help="Path to the target repository")
     p_rva.add_argument("--scope", type=Path, default=None)
@@ -7743,7 +8164,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tcm = sub.add_parser(
         "token-compatibility-matrix",
         aliases=["tcm"],
-        help="Phase 1.2.6 — per-function token weird-behaviour safety → token-compatibility.json",
+        help="Phase 1.2.6: per-function token weird-behaviour safety. Writes token-compatibility.json",
     )
     p_tcm.add_argument("repo", type=Path, help="Path to the target repository")
     p_tcm.add_argument("--scope", type=Path, default=None)
@@ -7757,7 +8178,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ror = sub.add_parser(
         "read-only-reentrancy",
         aliases=["ror"],
-        help="Phase 1.7.6 — read-only reentrancy surface map → read-only-reentrancy.json",
+        help="Phase 1.7.6: read-only reentrancy surface map. Writes read-only-reentrancy.json",
     )
     p_ror.add_argument("repo", type=Path, help="Path to the target repository")
     p_ror.add_argument("--scope", type=Path, default=None)
@@ -7771,7 +8192,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_p2 = sub.add_parser(
         "permit2-scan",
         aliases=["permit2"],
-        help="Phase 1.2.6 — Permit2 allowance/signature-transfer exposure → permit2-usage.json",
+        help="Phase 1.2.6: Permit2 allowance/signature-transfer exposure. Writes permit2-usage.json",
     )
     p_p2.add_argument("repo", type=Path, help="Path to the target repository")
     p_p2.add_argument("--scope", type=Path, default=None)
@@ -7785,7 +8206,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ivp = sub.add_parser(
         "integration-packs-scan",
         aliases=["integration-packs"],
-        help="Phase 1.2.6 — version-specific integration hazards → integration-hazards.json",
+        help="Phase 1.2.6: version-specific integration hazards. Writes integration-hazards.json",
     )
     p_ivp.add_argument("repo", type=Path, help="Path to the target repository")
     p_ivp.add_argument("--scope", type=Path, default=None)
@@ -7799,7 +8220,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cba = sub.add_parser(
         "composability-scan",
         aliases=["composability"],
-        help="Phase 1.2.6 — aggregate all composability detectors → composability.json",
+        help="Phase 1.2.6: aggregate all composability detectors. Writes composability.json",
     )
     p_cba.add_argument("repo", type=Path, help="Path to the target repository")
     p_cba.add_argument("--scope", type=Path, default=None)
@@ -7813,7 +8234,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tb = sub.add_parser(
         "trust-boundaries",
         aliases=["tb"],
-        help="Phase 2.1.1 — identify trust boundaries → threat-model.json",
+        help="Phase 2.1.1: identify trust boundaries. Writes threat-model.json",
     )
     p_tb.add_argument("repo", type=Path, help="Path to the target repository")
     p_tb.add_argument("--fingerprint", type=Path, default=None)
@@ -7830,8 +8251,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_as = sub.add_parser(
         "attack-scenarios",
         aliases=["ascn"],
-        help="Phase 2.1 — enumerate minimal attack scenarios per attack tree via "
-             "clingo → attack-scenarios.json",
+        help="Phase 2.1: enumerate minimal attack scenarios per attack tree via "
+             "clingo. Writes attack-scenarios.json",
     )
     p_as.add_argument("repo", type=Path, help="Path to the target repository")
     p_as.add_argument("--threat-model", type=Path, default=None, dest="threat_model",
@@ -7848,7 +8269,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ba = sub.add_parser(
         "boundary-analysis",
         aliases=["ba"],
-        help="Phase 2.1.2 — boundary analysis → threat-model.json",
+        help="Phase 2.1.2: boundary analysis. Writes threat-model.json",
     )
     p_ba.add_argument("repo", type=Path, help="Path to the target repository")
     p_ba.add_argument("--actors", type=Path, default=None)
@@ -7865,7 +8286,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ea = sub.add_parser(
         "environment-audit",
         aliases=["ea"],
-        help="Phase 2.1.3 — environment and assumption audit → threat-model.json",
+        help="Phase 2.1.3: environment and assumption audit. Writes threat-model.json",
     )
     p_ea.add_argument("repo", type=Path, help="Path to the target repository")
     p_ea.add_argument("--scope", type=Path, default=None)
@@ -7888,7 +8309,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tt = sub.add_parser(
         "threat-tooling",
         aliases=["tt"],
-        help="Phase 2.1.4 — run threat modeling tools → threat-model.json",
+        help="Phase 2.1.4: run threat modeling tools. Writes threat-model.json",
     )
     p_tt.add_argument("repo", type=Path, help="Path to the target repository")
     p_tt.add_argument("--scope", type=Path, default=None)
@@ -7908,7 +8329,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cl = sub.add_parser(
         "checklist",
         aliases=["cl"],
-        help="Phase 2 — historical-findings checklist → checklist.json",
+        help="Phase 2: historical-findings checklist. Writes checklist.json",
     )
     p_cl.add_argument("repo", type=Path, help="Path to the target repository")
     p_cl.add_argument("--fingerprint", type=Path, default=None)
@@ -7926,7 +8347,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rp = sub.add_parser(
         "review-planning",
         aliases=["rp"],
-        help="Phase 2.2 — review planning and prioritization → threat-model.json",
+        help="Phase 2.2: review planning and prioritization. Writes threat-model.json",
     )
     p_rp.add_argument("repo", type=Path, help="Path to the target repository")
     p_rp.add_argument("--fingerprint", type=Path, default=None)
@@ -7948,7 +8369,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sr = sub.add_parser(
         "spec-reconstruction",
         aliases=["sr"],
-        help="Phase 2.3 — spec reconstruction → threat-model.json + invariants.json",
+        help="Phase 2.3: spec reconstruction. Writes threat-model.json + invariants.json",
     )
     p_sr.add_argument("repo", type=Path, help="Path to the target repository")
     p_sr.add_argument("--fingerprint", type=Path, default=None)
@@ -7970,9 +8391,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ah = sub.add_parser(
         "adversary-hypotheses",
         aliases=["adv-hyp"],
-        help="Phase 2.1.7 — adversary-hypothesis elicitation "
-             "(collusion 22.3, sybil 22.6, principal-agent 22.8) "
-             "→ adversary-hypotheses.json",
+        help="Phase 2.1.7: adversary-hypothesis elicitation "
+             "(collusion 22.3, sybil 22.6, principal-agent 22.8). "
+             "Writes adversary-hypotheses.json",
     )
     p_ah.add_argument("repo", type=Path, help="Path to the target repository")
     p_ah.add_argument("--fingerprint", type=Path, default=None)
@@ -7993,8 +8414,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ep = sub.add_parser(
         "expected-policies",
         aliases=["exp-pol"],
-        help="Phase 2.4 — reconstruct intended policy from NatSpec/docs/comments "
-             "into checkable expectations → expected-policies.json",
+        help="Phase 2.4: reconstruct intended policy from NatSpec/docs/comments "
+             "into checkable expectations. Writes expected-policies.json",
     )
     p_ep.add_argument("repo", type=Path, help="Path to the target repository")
     p_ep.add_argument("--fingerprint", type=Path, default=None)
@@ -8010,8 +8431,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mc = sub.add_parser(
         "message-catalog",
         aliases=["msgcat"],
-        help="Phase 2 — typed cross-chain message edges (srcFn→payload→dstHandler) "
-             "+ delivery semantics → message-catalog.json",
+        help="Phase 2: typed cross-chain message edges (srcFn to payload to dstHandler) "
+             "+ delivery semantics. Writes message-catalog.json",
     )
     p_mc.add_argument("repo", type=Path, help="Path to the target repository")
     p_mc.add_argument("--code-scan", type=Path, default=None, dest="code_scan")
@@ -8028,8 +8449,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xi = sub.add_parser(
         "cross-instance-invariants",
         aliases=["xinv"],
-        help="Phase 2 — cross-instance invariant schemas (conservation/valuation/"
-             "ordering/round-trip/liveness) → cross-instance-invariants.json",
+        help="Phase 2: cross-instance invariant schemas (conservation/valuation/"
+             "ordering/round-trip/liveness). Writes cross-instance-invariants.json",
     )
     p_xi.add_argument("repo", type=Path, help="Path to the target repository")
     p_xi.add_argument(
@@ -8046,7 +8467,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_to = sub.add_parser(
         "threat-outputs",
         aliases=["to"],
-        help="Phase 2.4 — aggregate threat model outputs → threat-model.json",
+        help="Phase 2.4: aggregate threat model outputs. Writes threat-model.json",
     )
     p_to.add_argument("repo", type=Path, help="Path to the target repository")
     p_to.add_argument("--actors", type=Path, default=None)
@@ -8062,7 +8483,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vmd = sub.add_parser(
         "vm-diff",
         aliases=["vmd", "vm-semantic-diff"],
-        help="Phase 2.5 — VM semantic diff → vm-semantic-diff.json",
+        help="Phase 2.5: VM semantic diff. Writes vm-semantic-diff.json",
     )
     p_vmd.add_argument("repo", type=Path, help="Path to the target repository")
     p_vmd.add_argument(
@@ -8084,7 +8505,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mla = sub.add_parser(
         "message-lifecycle",
         aliases=["mla", "message-lifecycle-analysis"],
-        help="Phase 2.6 — message lifecycle analysis → message-lifecycle.json",
+        help="Phase 2.6: message lifecycle analysis. Writes message-lifecycle.json",
     )
     p_mla.add_argument("repo", type=Path, help="Path to the target repository")
     p_mla.add_argument(
@@ -8118,7 +8539,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cia = sub.add_parser(
         "config-interaction",
         aliases=["cia", "config-interaction-analysis"],
-        help="Phase 2.7 — config interaction analysis → config-interactions.json",
+        help="Phase 2.7: config interaction analysis. Writes config-interactions.json",
     )
     p_cia.add_argument("repo", type=Path, help="Path to the target repository")
     p_cia.add_argument(
@@ -8148,7 +8569,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oim = sub.add_parser(
         "oapp-integration-misuse",
         aliases=["oim", "oapp-integration-misuse-analysis"],
-        help="Phase 2.8 — OApp integration misuse analysis → oapp-integration-misuse.json",
+        help="Phase 2.8: OApp integration misuse analysis. Writes oapp-integration-misuse.json",
     )
     p_oim.add_argument("repo", type=Path, help="Path to the target repository")
     p_oim.add_argument(
@@ -8174,7 +8595,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_al = sub.add_parser(
         "assumption-liveness",
         aliases=["al", "assumption-liveness-analysis"],
-        help="Phase 2.9 — assumption liveness analysis → assumption-liveness.json",
+        help="Phase 2.9: assumption liveness analysis. Writes assumption-liveness.json",
     )
     p_al.add_argument("repo", type=Path, help="Path to the target repository")
     p_al.add_argument(
@@ -8199,7 +8620,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sh = sub.add_parser(
         "scenario-harness",
         aliases=["sh", "scenario-harness-generator"],
-        help="Phase 2.10 — scenario harness generator → scenario-harnesses.json",
+        help="Phase 2.10: scenario harness generator. Writes scenario-harnesses.json",
     )
     p_sh.add_argument("repo", type=Path, help="Path to the target repository")
     p_sh.add_argument(
@@ -8225,7 +8646,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sma = sub.add_parser(
         "state-machine-analysis",
         aliases=["sma"],
-        help="Phase 2.11 — state machine extraction and risk analysis → state-machine-analysis.json",
+        help="Phase 2.11: state machine extraction and risk analysis. Writes state-machine-analysis.json",
     )
     p_sma.add_argument("repo", type=Path, help="Path to the target repository")
     p_sma.add_argument(
@@ -8238,7 +8659,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ccs = sub.add_parser(
         "cross-chain-code-scan",
         aliases=["ccs"],
-        help="Phase 2.x — cross-chain code pattern scan → cross-chain-code-scan.json",
+        help="Phase 2.x: cross-chain code pattern scan. Writes cross-chain-code-scan.json",
     )
     p_ccs.add_argument("repo", type=Path, help="Path to the target repository")
     p_ccs.add_argument(
@@ -8251,7 +8672,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssa = sub.add_parser(
         "standard-static-analyzers",
         aliases=["ssa"],
-        help="Phase 3.1.1 — standard static analyzers → static-analysis.json",
+        help="Phase 3.1.1: standard static analyzers. Writes static-analysis.json",
     )
     p_ssa.add_argument("repo", type=Path, help="Path to the target repository")
     p_ssa.add_argument("--scope", type=Path, default=None)
@@ -8272,27 +8693,78 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_bea = sub.add_parser(
         "bytecode-evm-analysis",
         aliases=["bea"],
-        help="Phase 3.1.3 — bytecode / EVM analysis → static-analysis.json",
+        help="Phase 3.1.3: bytecode / EVM analysis. Writes static-analysis.json",
     )
     p_bea.add_argument("repo", type=Path, help="Path to the target repository")
     p_bea.add_argument("--scope", type=Path, default=None)
     p_bea.add_argument("--fingerprint", type=Path, default=None)
     p_bea.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_bea.add_argument(
+        "--budget-seconds", type=float, default=None, dest="budget_seconds",
+        help="Wall-clock ceiling for the whole pass. Tools that do not fit are "
+             "recorded as skipped and the completed runs are kept "
+             "(default: 900)",
+    )
+    p_bea.add_argument(
+        "--decompilers", dest="decompilers", action="store_true", default=None,
+        help="Force the decompilers (heimdall / mythril / ethpector "
+             "/ ethersolve / evm-cfg-builder) to run. They are held back by "
+             "default when the audit has Solidity source, where they re-derive a "
+             "weaker view of code that is already readable and cost most of this "
+             "pass's wall-clock",
+    )
+    p_bea.add_argument(
+        "--no-decompilers", dest="decompilers", action="store_false",
+        help="Never run the decompilers, even on a bytecode-only target",
+    )
+    p_bea.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_bea.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (heimdall, mythril, panoramix)",
+        help="Skip external tools (heimdall, mythril)",
     )
     p_bea.set_defaults(func=_cmd_bytecode_evm_analysis)
+
+    # ── 3.1.5 mythril-analysis ─────────────────────────────────────────
+    p_myth = sub.add_parser(
+        "mythril-analysis",
+        aliases=["myth-analysis"],
+        help="Phase 3.1.5: mythril symbolic execution. Writes static-analysis.json",
+    )
+    p_myth.add_argument("repo", type=Path, help="Path to the target repository")
+    p_myth.add_argument("--scope", type=Path, default=None)
+    p_myth.add_argument("--fingerprint", type=Path, default=None)
+    p_myth.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+    )
+    p_myth.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+    )
+    p_myth.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_myth.add_argument(
+        "--skip-tools", action="store_true", help="Skip mythril",
+    )
+    p_myth.add_argument(
+        "--max-targets", type=int, default=10, dest="max_targets",
+        help="Contracts to analyse before capping (default: 10). Files beyond "
+             "the cap are recorded as UNKNOWN, not clean.",
+    )
+    p_myth.add_argument(
+        "--timeout-per-target", type=int, default=600, dest="timeout_per_target",
+        help="Seconds allowed per contract (default: 600)",
+    )
+    p_myth.set_defaults(func=_cmd_mythril_analysis)
 
     # ── 3.1.4 viz-arch-extraction ──────────────────────────────────────
     p_vae = sub.add_parser(
         "viz-arch-extraction",
         aliases=["vae"],
-        help="Phase 3.1.4 — visualization & architecture extraction → visualizations.json",
+        help="Phase 3.1.4: visualization & architecture extraction. Writes visualizations.json",
     )
     p_vae.add_argument("repo", type=Path, help="Path to the target repository")
     p_vae.add_argument("--scope", type=Path, default=None)
@@ -8313,7 +8785,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tw = sub.add_parser(
         "triage-workflow",
         aliases=["tw"],
-        help="Phase 3.2.1 — triage workflow → triage.json",
+        help="Phase 3.2.1: triage workflow. Writes triage.json",
     )
     p_tw.add_argument("repo", type=Path, help="Path to the target repository")
     p_tw.add_argument("--static-analysis", type=Path, default=None, dest="static_analysis")
@@ -8329,8 +8801,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3 correlate (declarative triage promotion, #1987/#2018) ──────────
     p_corr = sub.add_parser(
         "correlate",
-        help="Phase 3 — correlate static-analysis findings against the threat "
-             "model (promote/needs-review/blocked with provenance) → correlation.json",
+        help="Phase 3: correlate static-analysis findings against the threat "
+             "model (promote/needs-review/blocked with provenance). Writes correlation.json",
     )
     p_corr.add_argument("repo", type=Path, help="Path to the target repository")
     p_corr.add_argument("--static-analysis", type=Path, default=None,
@@ -8347,8 +8819,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3 taint-scan (inter-procedural taint over Slither IR, #1988/#2018) ──
     p_taint = sub.add_parser(
         "taint-scan",
-        help="Phase 3 — inter-procedural taint (source→sink) over Slither "
-             "data-dependency IR → taint.json",
+        help="Phase 3: inter-procedural taint (source to sink) over Slither "
+             "data-dependency IR. Writes taint.json",
     )
     p_taint.add_argument("repo", type=Path, help="Path to the target repository")
     p_taint.add_argument(
@@ -8382,7 +8854,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xref = sub.add_parser(
         "cross-referencing",
         aliases=["xref"],
-        help="Phase 3.2.2 — cross-referencing → enriched triage.json",
+        help="Phase 3.2.2: cross-referencing. Writes enriched triage.json",
     )
     p_xref.add_argument("repo", type=Path, help="Path to the target repository")
     p_xref.add_argument("--triage", type=Path, default=None)
@@ -8406,7 +8878,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpc = sub.add_parser(
         "fp-classification",
         aliases=["fpc"],
-        help="Phase 3.2.3 — false positive classification → enriched triage.json",
+        help="Phase 3.2.3: false positive classification. Writes enriched triage.json",
     )
     p_fpc.add_argument("repo", type=Path, help="Path to the target repository")
     p_fpc.add_argument("--triage", type=Path, default=None)
@@ -8423,7 +8895,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_to = sub.add_parser(
         "triage-output",
         aliases=["tout"],
-        help="Phase 3.2.4 — triage output → final triage.json + summary",
+        help="Phase 3.2.4: triage output. Writes final triage.json + summary",
     )
     p_to.add_argument("repo", type=Path, help="Path to the target repository")
     p_to.add_argument("--triage", type=Path, default=None)
@@ -8437,7 +8909,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cpm = sub.add_parser(
         "custom-pattern-matching",
         aliases=["cpm"],
-        help="Phase 3.1.2 — custom pattern matching → static-analysis.json",
+        help="Phase 3.1.2: custom pattern matching. Writes static-analysis.json",
     )
     p_cpm.add_argument("repo", type=Path, help="Path to the target repository")
     p_cpm.add_argument("--fingerprint", type=Path, default=None)
@@ -8464,7 +8936,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.3 rounding-scan ──────────────────────────────────────────
     p_rs = sub.add_parser(
         "rounding-scan",
-        help="Phase 3.1.3 — rounding / precision-direction findings → static-analysis.json",
+        help="Phase 3.1.3: rounding / precision-direction findings. Writes static-analysis.json",
     )
     p_rs.add_argument("repo", type=Path, help="Path to the target repository")
     p_rs.add_argument(
@@ -8476,7 +8948,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.4 reentrancy ─────────────────────────────────────────────
     p_re = sub.add_parser(
         "reentrancy",
-        help="Phase 3.1.4 — read-only / cross-function reentrancy → static-analysis.json",
+        help="Phase 3.1.4: read-only / cross-function reentrancy. Writes static-analysis.json",
     )
     p_re.add_argument("repo", type=Path, help="Path to the target repository")
     p_re.add_argument("--graph-analysis", type=Path, default=None, dest="graph_analysis")
@@ -8490,7 +8962,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.26 scan-all ──────────────────────────────────────────────
     p_all = sub.add_parser(
         "scan-all",
-        help="Phase 3.1.26 — run every source-level detector pass → static-analysis.json",
+        help="Phase 3.1.26: run every source-level detector pass. Writes static-analysis.json",
     )
     p_all.add_argument("repo", type=Path, help="Path to the target repository")
     p_all.add_argument(
@@ -8503,9 +8975,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.48 process-defect-scan ───────────────────────────────────
     p_pd = sub.add_parser(
         "process-defect-scan",
-        help="Phase 3.1.48 — process/specification defects (class 36: missing "
+        help="Phase 3.1.48: process/specification defects (class 36: missing "
              "spec/architecture/threat-model, spec drift, undocumented dangerous "
-             "constructs, missing NatSpec) → static-analysis.json",
+             "constructs, missing NatSpec). Writes static-analysis.json",
     )
     p_pd.add_argument("repo", type=Path, help="Path to the target repository")
     p_pd.add_argument(
@@ -8517,7 +8989,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.4 detector-benchmark ───────────────────────────────────────
     p_db = sub.add_parser(
         "detector-benchmark",
-        help="Phase 3.4 — precision / recall of every source-level detector over the labeled corpus",
+        help="Phase 3.4: precision / recall of every source-level detector over the labeled corpus",
     )
     p_db.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8528,7 +9000,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.5 token-scan ─────────────────────────────────────────────
     p_tk = sub.add_parser(
         "token-scan",
-        help="Phase 3.1.5 — unsafe token assumptions → static-analysis.json",
+        help="Phase 3.1.5: unsafe token assumptions. Writes static-analysis.json",
     )
     p_tk.add_argument("repo", type=Path, help="Path to the target repository")
     p_tk.add_argument(
@@ -8540,7 +9012,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 3.1.6 signature-scan ─────────────────────────────────────────
     p_sg = sub.add_parser(
         "signature-scan",
-        help="Phase 3.1.6 — EIP-712 signature replay → static-analysis.json",
+        help="Phase 3.1.6: EIP-712 signature replay. Writes static-analysis.json",
     )
     p_sg.add_argument("repo", type=Path, help="Path to the target repository")
     p_sg.add_argument(
@@ -8553,7 +9025,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cov = sub.add_parser(
         "coverage-analysis",
         aliases=["cov"],
-        help="Phase 3.3 — coverage analysis → coverage-analysis.json",
+        help="Phase 3.3: coverage analysis. Writes coverage-analysis.json",
     )
     p_cov.add_argument("repo", type=Path, help="Path to the target repository")
     p_cov.add_argument("--fingerprint", type=Path, default=None)
@@ -8572,7 +9044,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tp = sub.add_parser(
         "test-prep",
         aliases=["tp"],
-        help="Phase 5A — automated test prep → test-prep.json",
+        help="Phase 5A: automated test prep. Writes test-prep.json",
     )
     p_tp.add_argument("repo", type=Path, help="Path to the target repository")
     p_tp.add_argument("--scope", type=Path, default=None)
@@ -8591,7 +9063,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5 derive-invariants (taxonomy → invariant/harness derivation, #1986) ──
     p_di = sub.add_parser(
         "derive-invariants",
-        help="Phase 5 — derive ranked candidate invariants + harness skeletons "
+        help="Phase 5: derive ranked candidate invariants + harness skeletons "
              "from the taxonomy rules",
     )
     p_di.add_argument("repo", type=Path, help="Path to the target repository")
@@ -8605,12 +9077,36 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
 
+    # ── 5 consolidate-invariants (merge every phase's invariants, #3312) ──
+    p_ci = sub.add_parser(
+        "consolidate-invariants",
+        help="Phase 5: merge the invariants stated across p1/p2/p4/p6 into one "
+             "set ranked by evidence",
+    )
+    p_ci.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ci.add_argument("--invariants", type=Path, default=None,
+                      help="Path to invariants.json (default: <output>/p2_threat_modeling)")
+    p_ci.add_argument("--expected-policies", type=Path, default=None,
+                      dest="expected_policies",
+                      help="Path to expected-policies.json (default: <output>/p2_threat_modeling)")
+    p_ci.add_argument("--untested-invariants", type=Path, default=None,
+                      dest="untested_invariants",
+                      help="Path to untested-invariants.json (default: <output>/p4_manual_review)")
+    p_ci.add_argument("--validated-findings", type=Path, default=None,
+                      dest="validated_findings",
+                      help="Path to validated-findings.json (default: <output>/p6_exploit_development)")
+    p_ci.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ci.set_defaults(func=_cmd_consolidate_invariants)
+
     # ── 5 invariant-discharge (z3 CHC/SMT discharge, #2014) ──────────────
     p_id = sub.add_parser(
         "invariant-discharge",
         aliases=["idis"],
-        help="Phase 5 — statically discharge the derived invariants with z3 "
-             "→ invariant-discharge.json",
+        help="Phase 5: statically discharge the derived invariants with z3. "
+             "Writes invariant-discharge.json",
     )
     p_id.add_argument("repo", type=Path, help="Path to the target repository")
     p_id.add_argument(
@@ -8624,31 +9120,34 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_id.set_defaults(func=_cmd_invariant_discharge)
 
-    # ── 5B gen-invariants ────────────────────────────────────────────
-    p_gi = sub.add_parser(
-        "gen-invariants",
-        help="Phase 5B — generate a runnable Foundry invariant suite",
+    # ── 5B invariant-suite (consolidated invariants → fuzz + FV, #3313) ──
+    p_is = sub.add_parser(
+        "invariant-suite",
+        help="Phase 5B: compile the consolidated invariants into fuzz "
+             "(foundry/echidna) and formal (halmos) harnesses",
     )
-    p_gi.add_argument("repo", type=Path, help="Path to the target repository")
-    p_gi.add_argument("--invariants", type=Path, default=None)
-    p_gi.add_argument("--target", type=str, default=None, help="Target contract name")
-    p_gi.add_argument(
-        "--run", action="store_true",
-        help="Run the suite with forge test and ingest violations",
-    )
-    p_gi.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
-    p_gi.add_argument(
+    p_is.add_argument("repo", type=Path, help="Path to the target repository")
+    p_is.add_argument("--consolidated", type=Path, default=None,
+                      help="Path to invariants-consolidated.json "
+                           "(default: <output>/p5_dynamic_analysis)")
+    p_is.add_argument("--target-type", type=str, default="", dest="target_type",
+                      help="Solidity type of the contract under test")
+    p_is.add_argument("--pragma", type=str, default="^0.8.0",
+                      help="pragma for the emitted harnesses")
+    p_is.add_argument("--test-dir", type=Path, default=None, dest="test_dir",
+                      help="Where to write harnesses (default: <repo>/test/audit-core)")
+    p_is.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
-    p_gi.set_defaults(func=_cmd_gen_invariants)
+    p_is.set_defaults(func=_cmd_invariant_suite)
 
     # ── 5B.5 differential-harness (weird-token differential, #3301) ───
     p_dh = sub.add_parser(
         "differential-harness",
         aliases=["diffh"],
-        help="Phase 5B.5 — generate + run the weird-token differential harness "
-             "(same sequence vs a compliant and a non-compliant token) → "
+        help="Phase 5B.5: generate + run the weird-token differential harness "
+             "(same sequence vs a compliant and a non-compliant token). Writes "
              "differential-harness.json",
     )
     p_dh.add_argument("repo", type=Path, help="Path to the target repository")
@@ -8669,8 +9168,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mm = sub.add_parser(
         "metamorphic",
         aliases=["meta"],
-        help="Phase 5B.6 — derive metamorphic relations (split-equivalence: one "
-             "op of size N ≡ N ops of size 1) → metamorphic.json",
+        help="Phase 5B.6: derive metamorphic relations (split-equivalence: one "
+             "op of size N ≡ N ops of size 1). Writes metamorphic.json",
     )
     p_mm.add_argument("repo", type=Path, help="Path to the target repository")
     p_mm.add_argument("--target", type=str, default=None, help="Target contract name")
@@ -8698,7 +9197,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_bb = sub.add_parser(
         "bugbench",
         help="Score completed runs against a real labelled-bug corpus "
-             "(L-class recall, per-tool attribution, FP budget) → bugbench.json",
+             "(L-class recall, per-tool attribution, FP budget). Writes bugbench.json",
     )
     p_bb.add_argument(
         "ground_truth", type=Path,
@@ -8727,8 +9226,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_2ih = sub.add_parser(
         "two-instance-harness",
         aliases=["2ih"],
-        help="Phase 5 — scaffold a two-instance adversarial cross-chain harness "
-             "(2 instances + a controllable relayer) → two-instance-harness.json",
+        help="Phase 5: scaffold a two-instance adversarial cross-chain harness "
+             "(2 instances + a controllable relayer). Writes two-instance-harness.json",
     )
     p_2ih.add_argument("repo", type=Path, help="Path to the target repository")
     p_2ih.add_argument(
@@ -8745,12 +9244,19 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5B halmos-check ──────────────────────────────────────────────
     p_hc = sub.add_parser(
         "halmos-check",
-        help="Phase 5B — generate + run Halmos symbolic property tests",
+        help="Phase 5B: generate + run Halmos symbolic property tests",
     )
     p_hc.add_argument("repo", type=Path, help="Path to the target repository")
     p_hc.add_argument("--invariants", type=Path, default=None)
     p_hc.add_argument("--target", type=str, default=None, help="Target contract name")
     p_hc.add_argument("--skip-tools", action="store_true", help="Do not invoke halmos")
+    p_hc.add_argument(
+        "--force", action="store_true",
+        help="Run halmos even when Certora already delivered a verdict. Halmos "
+             "is the FALLBACK prover: it duplicates much of Certora's coverage "
+             "at a much higher wall-clock cost, so it is held back and runs "
+             "automatically when Certora degrades",
+    )
     p_hc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8760,7 +9266,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5B certora-prep ──────────────────────────────────────────────
     p_cp = sub.add_parser(
         "certora-prep",
-        help="Phase 5B — scaffold + run Certora CVL prover verification",
+        help="Phase 5B: scaffold + run Certora CVL prover verification",
     )
     p_cp.add_argument("repo", type=Path, help="Path to the target repository")
     p_cp.add_argument("--invariants", type=Path, default=None)
@@ -8777,7 +9283,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5B scribble-arm ──────────────────────────────────────────────
     p_sa = sub.add_parser(
         "scribble-arm",
-        help="Phase 5B — derive Scribble annotations + run scribble --arm",
+        help="Phase 5B: derive Scribble annotations + run scribble --arm",
     )
     p_sa.add_argument("repo", type=Path, help="Path to the target repository")
     p_sa.add_argument("--invariants", type=Path, default=None)
@@ -8790,15 +9296,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sa.set_defaults(func=_cmd_scribble_arm)
 
-    # ── 5B smtcheck ──────────────────────────────────────────────────
+    # ── 3.1.6 smtcheck ───────────────────────────────────────────────
     p_smt = sub.add_parser(
         "smtcheck",
-        help="Phase 5B — run solc's built-in SMTChecker (CHC/BMC) over the sources",
+        help="Phase 3.1.6: run solc's built-in SMTChecker (CHC/BMC) over the sources",
     )
     p_smt.add_argument("repo", type=Path, help="Path to the target repository")
     p_smt.add_argument(
         "--engine", choices=["chc", "bmc"], default="chc",
         help="SMTChecker engine (default: chc)")
+    p_smt.add_argument(
+        "--force", action="store_true", help="Run SMTChecker even when Certora already delivered a verdict. It is a FALLBACK: it reasons about the source under a bounded model rather than about the intended policy, and runs automatically when Certora degrades")
     p_smt.add_argument(
         "--timeout", type=int, default=0,
         help="Per-query model-checker timeout in ms (0 = none)")
@@ -8813,7 +9321,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5B formal-verify ─────────────────────────────────────────────
     p_fv = sub.add_parser(
         "formal-verify",
-        help="Phase 5B — run the available EVM formal tools and merge one verdict",
+        help="Phase 5B: run the available EVM formal tools and merge one verdict",
     )
     p_fv.add_argument("repo", type=Path, help="Path to the target repository")
     p_fv.add_argument(
@@ -8838,7 +9346,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mt = sub.add_parser(
         "mutation-test",
         aliases=["mt"],
-        help="Phase 5.10 — mutation testing (test-suite adequacy) → "
+        help="Phase 5.10: mutation testing (test-suite adequacy). Writes "
              "mutation-results.json",
     )
     p_mt.add_argument("repo", type=Path, help="Path to the target repository")
@@ -8850,6 +9358,18 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mt.add_argument(
         "--skip-tools", action="store_true",
         help="Do not invoke a mutation engine; emit the static plan only",
+    )
+    p_mt.add_argument(
+        "--max-mutants", type=int, default=None, dest="max_mutants",
+        help="How many mutants to execute against the Foundry suite. Each is a "
+             "full `forge test`, so the default samples; 0 runs the whole plan "
+             "(default: 100)",
+    )
+    p_mt.add_argument(
+        "--no-campaign", dest="campaign", action="store_false", default=True,
+        help="Only plan the mutants. By default the mutants are executed "
+             "against the target's Foundry suite, which is what produces a real "
+             "mutation score; the pass otherwise only ever plans",
     )
     p_mt.add_argument(
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
@@ -8864,7 +9384,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_gdt = sub.add_parser(
         "gas-dos-test",
         aliases=["gdt"],
-        help="Phase 5.11 — dynamic gas & DoS testing → gas-dos.json",
+        help="Phase 5.11: dynamic gas & DoS testing. Writes gas-dos.json",
     )
     p_gdt.add_argument("repo", type=Path, help="Path to the target repository")
     p_gdt.add_argument("--scope", type=Path, default=None)
@@ -8894,7 +9414,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 5D incentive-sim ─────────────────────────────────────────────
     p_is = sub.add_parser(
         "incentive-sim",
-        help="Phase 5D — incentive / agent-strategy simulation (bug class 22) → incentive-simulation.json",
+        help="Phase 5D: incentive / agent-strategy simulation (bug class 22). Writes incentive-simulation.json",
     )
     p_is.add_argument("repo", type=Path, help="Path to the target repository")
     p_is.add_argument("--fingerprint", type=Path, default=None)
@@ -8920,7 +9440,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ft = sub.add_parser(
         "fork-test",
         aliases=["ft"],
-        help="Phase 5.2 — mainnet-fork test harness + scenarios → fork-testing.json",
+        help="Phase 5.2: mainnet-fork test harness + scenarios. Writes fork-testing.json",
     )
     p_ft.add_argument("repo", type=Path, help="Path to the target repository")
     p_ft.add_argument("--scope", type=Path, default=None)
@@ -8949,7 +9469,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tw = sub.add_parser(
         "test-workspace",
         aliases=["twk"],
-        help="Phase 5B — semi-automated testing → test-workspace.json",
+        help="Phase 5B: semi-automated testing. Writes test-workspace.json",
     )
     p_tw.add_argument("repo", type=Path, help="Path to the target repository")
     p_tw.add_argument("--fingerprint", type=Path, default=None)
@@ -8971,7 +9491,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tr = sub.add_parser(
         "test-results",
         aliases=["tr"],
-        help="Phase 5C — manual dynamic analysis → test-results.json",
+        help="Phase 5C: manual dynamic analysis. Writes test-results.json",
     )
     p_tr.add_argument("repo", type=Path, help="Path to the target repository")
     p_tr.add_argument("--test-workspace", type=Path, default=None, dest="test_workspace")
@@ -8998,7 +9518,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ep = sub.add_parser(
         "exploit-prep",
         aliases=["ep"],
-        help="Phase 6A — automated exploit prep → exploit-prep.json",
+        help="Phase 6A: automated exploit prep. Writes exploit-prep.json",
     )
     p_ep.add_argument("repo", type=Path, help="Path to the target repository")
     p_ep.add_argument("--findings", type=Path, default=None)
@@ -9018,7 +9538,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ev = sub.add_parser(
         "exploit-validation",
         aliases=["ev"],
-        help="Phase 6B — semi-automated validation → exploit-validation.json",
+        help="Phase 6B: semi-automated validation. Writes exploit-validation.json",
     )
     p_ev.add_argument("repo", type=Path, help="Path to the target repository")
     p_ev.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
@@ -9038,7 +9558,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vf = sub.add_parser(
         "validated-findings",
         aliases=["vfi"],
-        help="Phase 6C — validated findings → validated-findings.json",
+        help="Phase 6C: validated findings. Writes validated-findings.json",
     )
     p_vf.add_argument("repo", type=Path, help="Path to the target repository")
     p_vf.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
@@ -9053,7 +9573,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xc = sub.add_parser(
         "exploit-chains",
         aliases=["xc"],
-        help="Phase 6.7 — construct multi-step exploit chains → exploit-chains.json",
+        help="Phase 6.7: construct multi-step exploit chains. Writes exploit-chains.json",
     )
     p_xc.add_argument("repo", type=Path, help="Path to the target repository")
     p_xc.add_argument(
@@ -9077,8 +9597,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oxc = sub.add_parser(
         "optimal-exploit-chains",
         aliases=["oxc"],
-        help="Phase 6.7 — impact-optimal exploit-chain composition via clingo ASP "
-             "→ optimal-exploit-chains.json",
+        help="Phase 6.7: impact-optimal exploit-chain composition via clingo ASP. "
+             "Writes optimal-exploit-chains.json",
     )
     p_oxc.add_argument("repo", type=Path, help="Path to the target repository")
     p_oxc.add_argument(
@@ -9099,7 +9619,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pl = sub.add_parser(
         "profitability-ledger",
         aliases=["pl"],
-        help="Phase 6.3 — attack-cost vs attack-profit ledger → profitability-ledger.json",
+        help="Phase 6.3: attack-cost vs attack-profit ledger. Writes profitability-ledger.json",
     )
     p_pl.add_argument("repo", type=Path, help="Path to the target repository")
     p_pl.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
@@ -9119,7 +9639,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pl.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (cast) — force offline parametric estimates",
+        help="Skip external tools (cast) and force offline parametric estimates",
     )
     p_pl.add_argument(
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
@@ -9134,8 +9654,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_eo = sub.add_parser(
         "economic-optimum",
         aliases=["eo"],
-        help="Phase 6.3 — optimal attack portfolio under a capital budget via "
-             "clingo → economic-optimum.json",
+        help="Phase 6.3: optimal attack portfolio under a capital budget via "
+             "clingo. Writes economic-optimum.json",
     )
     p_eo.add_argument("repo", type=Path, help="Path to the target repository")
     p_eo.add_argument(
@@ -9162,8 +9682,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         # the MCP tool use; without it `audit-core erc-compliance ./target`
         # died with "invalid choice". (#2725)
         aliases=["ercc", "erc-compliance"],
-        help="Phase 1 ext — ERC compliance matrix (4626 rounding, 2612 replay, "
-             "4337 validation, 1155 batch) → erc-compliance.json",
+        help="Phase 1 ext: ERC compliance matrix (4626 rounding, 2612 replay, "
+             "4337 validation, 1155 batch). Writes erc-compliance.json",
     )
     p_ercc.add_argument("repo", type=Path, help="Path to the target repository")
     p_ercc.add_argument("--scope", type=Path, default=None)
@@ -9180,8 +9700,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_kem = sub.add_parser(
         "known-exploits",
         aliases=["kem"],
-        help="Phase 3.2 ext — match artifacts against known historical DeFi "
-             "exploits (Euler, Curve, Nomad, Wormhole, …) → known-exploit-matches.json",
+        help="Phase 3.2 ext: match artifacts against known historical DeFi "
+             "exploits (Euler, Curve, Nomad, Wormhole, …). Writes known-exploit-matches.json",
     )
     p_kem.add_argument("repo", type=Path, help="Path to the target repository")
     p_kem.add_argument("--triage", type=Path, default=None)
@@ -9204,8 +9724,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_em = sub.add_parser(
         "economic-modeling",
         aliases=["em"],
-        help="Phase 6D — economic modeling: profitability, liquidation cascades, "
-             "governance cost, MEV, token emission → economic-modeling.json",
+        help="Phase 6D: economic modeling: profitability, liquidation cascades, "
+             "governance cost, MEV, token emission. Writes economic-modeling.json",
     )
     p_em.add_argument("repo", type=Path, help="Path to the target repository")
     p_em.add_argument(
@@ -9234,8 +9754,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         # `invalid choice` dump of every subcommand — easy to misread as the
         # tool having failed rather than having been misnamed.
         aliases=["eap", "economic-attack-paths"],
-        help="Phase 6.8 — search profitable multi-step economic attack paths "
-             "(sized) → economic-attack-paths.json",
+        help="Phase 6.8: search profitable multi-step economic attack paths "
+             "(sized). Writes economic-attack-paths.json",
     )
     p_ep.add_argument("repo", type=Path, help="Path to the target repository")
     p_ep.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
@@ -9263,8 +9783,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afp = sub.add_parser(
         "author-fields-prepare",
         aliases=["afp"],
-        help="Phase 6C — prepare author-field drafting tasks for an agent "
-             "→ author-field-tasks.json (no LLM call)",
+        help="Phase 6C: prepare author-field drafting tasks for an agent. "
+             "Writes author-field-tasks.json (no LLM call)",
     )
     p_afp.add_argument("repo", type=Path, help="Path to the target repository")
     p_afp.add_argument(
@@ -9283,7 +9803,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afa = sub.add_parser(
         "author-fields-apply",
         aliases=["afa"],
-        help="Phase 6C — apply agent-drafted author fields into "
+        help="Phase 6C: apply agent-drafted author fields into "
              "validated-findings.json (fill-empty-only)",
     )
     p_afa.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9305,8 +9825,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpp = sub.add_parser(
         "finding-proposals-prepare",
         aliases=["fpp"],
-        help="Phase 4C — prepare finding-proposal tasks from the review "
-             "work-queue → finding-proposal-tasks.json (no LLM call)",
+        help="Phase 4C: prepare finding-proposal tasks from the review "
+             "work-queue. Writes finding-proposal-tasks.json (no LLM call)",
     )
     p_fpp.add_argument("repo", type=Path, help="Path to the target repository")
     p_fpp.add_argument(
@@ -9329,7 +9849,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpa = sub.add_parser(
         "finding-proposals-apply",
         aliases=["fpa"],
-        help="Phase 4C — apply agent-proposed findings into findings.json "
+        help="Phase 4C: apply agent-proposed findings into findings.json "
              "as status=proposed (never clobbers confirmed findings)",
     )
     p_fpa.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9344,11 +9864,46 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_fpa.set_defaults(func=_cmd_finding_proposals_apply)
 
+    # ── 2E invariant expressions (MCP prepare/apply handshake) ────────────
+    p_iep = sub.add_parser(
+        "invariant-expressions-prepare", aliases=["iep"],
+        help="Phase 2E: prepare invariant-expression tasks for the invariants "
+             "that carry only prose. Writes invariant-expression-tasks.json "
+             "(no LLM call)",
+    )
+    p_iep.add_argument("repo", type=Path, help="Path to the target repository")
+    p_iep.add_argument("--invariants", type=Path, default=None)
+    p_iep.add_argument("--target-type", type=Path, default=None, dest="target_type",
+                       help="Contract whose public members the expressions may name")
+    p_iep.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_iep.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_iep.set_defaults(func=_cmd_invariant_expressions_prepare)
+
+    p_iea = sub.add_parser(
+        "invariant-expressions-apply", aliases=["iea"],
+        help="Phase 2E: apply proposed expressions into invariants.json "
+             "(never clobbers one the auditor wrote)",
+    )
+    p_iea.add_argument("repo", type=Path, help="Path to the target repository")
+    p_iea.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of expressions (list of {invariantId, expression})")
+    p_iea.add_argument("--invariants", type=Path, default=None)
+    p_iea.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_iea.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
+    p_iea.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_iea.set_defaults(func=_cmd_invariant_expressions_apply)
+
     # ── 7C severity-decision proposals (MCP prepare/apply handshake) ───────
     p_sdp = sub.add_parser(
         "severity-decisions-prepare", aliases=["sdp"],
-        help="Phase 7C — prepare severity-decision tasks (7A/7B signals) "
-             "→ severity-decision-tasks.json (no LLM call)",
+        help="Phase 7C: prepare severity-decision tasks (7A/7B signals). "
+             "Writes severity-decision-tasks.json (no LLM call)",
     )
     p_sdp.add_argument("repo", type=Path, help="Path to the target repository")
     p_sdp.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
@@ -9361,7 +9916,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
 
     p_sda = sub.add_parser(
         "severity-decisions-apply", aliases=["sda"],
-        help="Phase 7C — apply proposed finalSeverity/justification into "
+        help="Phase 7C: apply proposed finalSeverity/justification into "
              "triaged-findings.json (never clobbers an auditor grade)",
     )
     p_sda.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9382,8 +9937,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 6 self-refutation proposals (MCP prepare/apply handshake) ──────────
     p_refp = sub.add_parser(
         "refutations-prepare", aliases=["refp"],
-        help="Phase 6 — prepare self-refutation tasks (safe/benign conclusions to "
-             "falsify) → refutation-tasks.json (no LLM call)",
+        help="Phase 6: prepare self-refutation tasks (safe/benign conclusions to "
+             "falsify). Writes refutation-tasks.json (no LLM call)",
     )
     p_refp.add_argument("repo", type=Path, help="Path to the target repository")
     p_refp.add_argument("--validated-findings", type=Path, default=None,
@@ -9399,8 +9954,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
 
     p_refa = sub.add_parser(
         "refutations-apply", aliases=["refa"],
-        help="Phase 6 — apply refutation verdicts (which safe/benign conclusions "
-             "were falsified → re-open) into refutations.json",
+        help="Phase 6: apply refutation verdicts (which safe/benign conclusions "
+             "were falsified, so they re-open) into refutations.json",
     )
     p_refa.add_argument("repo", type=Path, help="Path to the target repository")
     p_refa.add_argument("--proposals", type=Path, required=True,
@@ -9414,8 +9969,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 8C report-writeup proposals (MCP prepare/apply handshake) ──────────
     p_rwp = sub.add_parser(
         "report-writeups-prepare", aliases=["rwup"],
-        help="Phase 8C — prepare report-writeup tasks (per-finding prose + "
-             "summary) → report-writeup-tasks.json (no LLM call)",
+        help="Phase 8C: prepare report-writeup tasks (per-finding prose + "
+             "summary). Writes report-writeup-tasks.json (no LLM call)",
     )
     p_rwp.add_argument("repo", type=Path, help="Path to the target repository")
     p_rwp.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
@@ -9426,7 +9981,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
 
     p_rwa = sub.add_parser(
         "report-writeups-apply", aliases=["rwa"],
-        help="Phase 8C — apply drafted report prose into report.json "
+        help="Phase 8C: apply drafted report prose into report.json "
              "(fill-blank-only; run report-write first)",
     )
     p_rwa.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9441,15 +9996,15 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 9 root-cause fix-verdict proposals (MCP prepare/apply handshake) ───
     p_rvp = sub.add_parser(
         "rootcause-verdicts-prepare", aliases=["rvp"],
-        help="Phase 9 — prepare fix-review tasks (diff + rootCause + PoC "
-             "result) → rootcause-verdict-tasks.json (no LLM call)",
+        help="Phase 9: prepare fix-review tasks (diff + rootCause + PoC "
+             "result). Writes rootcause-verdict-tasks.json (no LLM call)",
     )
     p_rvp.add_argument("repo", type=Path, help="Path to the target repository")
     p_rvp.add_argument("--remediation", type=Path, default=None)
     p_rvp.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
     p_rvp.add_argument("--skip-tools", action="store_true",
-                       help="Skip git (offline) — omit fix diffs")
+                       help="Skip git (offline) and omit fix diffs")
     p_rvp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rvp.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
@@ -9457,7 +10012,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
 
     p_rva = sub.add_parser(
         "rootcause-verdicts-apply", aliases=["rcva"],
-        help="Phase 9 — apply fix-review verdicts into the durable "
+        help="Phase 9: apply fix-review verdicts into the durable "
              "rootcause-verdicts.json overlay (never clobbers a verdict)",
     )
     p_rva.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9472,7 +10027,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pb = sub.add_parser(
         "pack-bridge",
         aliases=["pb"],
-        help="Bridge a pack's findings.json → validated-findings.json for p7",
+        help="Bridge a pack's findings.json into validated-findings.json for p7",
     )
     p_pb.add_argument("pack", help="Pack name (e.g. solana) whose findings.json to bridge")
     p_pb.add_argument(
@@ -9489,7 +10044,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sp = sub.add_parser(
         "severity-prep",
         aliases=["sp"],
-        help="Phase 7A — automated severity prep → severity-prep.json",
+        help="Phase 7A: automated severity prep. Writes severity-prep.json",
     )
     p_sp.add_argument("repo", type=Path, help="Path to the target repository")
     p_sp.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
@@ -9518,7 +10073,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sc = sub.add_parser(
         "severity-calibration",
         aliases=["sc"],
-        help="Phase 7B — semi-automated calibration → severity-calibration.json",
+        help="Phase 7B: semi-automated calibration. Writes severity-calibration.json",
     )
     p_sc.add_argument("repo", type=Path, help="Path to the target repository")
     p_sc.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
@@ -9539,7 +10094,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_st = sub.add_parser(
         "severity-triage",
         aliases=["st"],
-        help="Phase 7C — manual severity judgment → triaged-findings.json",
+        help="Phase 7C: manual severity judgment. Writes triaged-findings.json",
     )
     p_st.add_argument("repo", type=Path, help="Path to the target repository")
     p_st.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
@@ -9567,7 +10122,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rep = sub.add_parser(
         "report-prep",
         aliases=["rep"],
-        help="Phase 8A — automated report prep → report-prep.json",
+        help="Phase 8A: automated report prep. Writes report-prep.json",
     )
     p_rep.add_argument("repo", type=Path, help="Path to the target repository")
     p_rep.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
@@ -9596,7 +10151,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_covd = sub.add_parser(
         "coverage-dashboard",
         aliases=["covdash"],
-        help="Phase 8 — unified coverage dashboard (contract × tier) → coverage.json",
+        help="Phase 8: unified coverage dashboard (contract × tier). Writes coverage.json",
     )
     p_covd.add_argument("repo", type=Path, help="Path to the target repository")
     p_covd.add_argument("--static-analysis", type=Path, default=None, dest="static_analysis")
@@ -9620,7 +10175,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rv = sub.add_parser(
         "report-validation",
         aliases=["rv"],
-        help="Phase 8B — semi-automated report validation → report-validation.json",
+        help="Phase 8B: semi-automated report validation. Writes report-validation.json",
     )
     p_rv.add_argument("repo", type=Path, help="Path to the target repository")
     p_rv.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
@@ -9637,13 +10192,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rw = sub.add_parser(
         "report-write",
         aliases=["rw"],
-        help="Phase 8C — manual report writing → report.json",
+        help="Phase 8C: manual report writing. Writes report.json",
     )
     p_bugs = sub.add_parser(
         "bug-reports",
         aliases=["bugs"],
-        help="Phase 8D — one Immunefi-structured submission per PoC-backed "
-             "finding → p8_reporting/immunefi/",
+        help="Phase 8D: one Immunefi-structured submission per PoC-backed "
+             "finding. Writes p8_reporting/immunefi/",
     )
     p_bugs.add_argument("repo", type=Path, help="Path to the target repository")
     p_bugs.add_argument("--report", type=Path, default=None)
@@ -9689,7 +10244,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_disc = sub.add_parser(
         "disclosure",
         aliases=["disc"],
-        help="Phase 8.6 — disclosure & embargo plan → disclosure.json",
+        help="Phase 8.6: disclosure & embargo plan. Writes disclosure.json",
     )
     p_disc.add_argument("repo", type=Path, help="Path to the target repository")
     p_disc.add_argument("--triaged-findings", type=Path, default=None, dest="triaged_findings")
@@ -9731,7 +10286,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rwp = sub.add_parser(
         "review-prep",
         aliases=["rwp"],
-        help="Phase 4A — automated review prep → review-prep.json",
+        help="Phase 4A: automated review prep. Writes review-prep.json",
     )
     p_rwp.add_argument("repo", type=Path, help="Path to the target repository")
     p_rwp.add_argument(
@@ -9756,8 +10311,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssw = sub.add_parser(
         "surface-sweep",
         aliases=["ssw"],
-        help="Phase 4 — enumerate every downstream consequence per "
-             "attacker-controlled/privileged entrypoint → surface-sweep.json",
+        help="Phase 4: enumerate every downstream consequence per "
+             "attacker-controlled/privileged entrypoint. Writes surface-sweep.json",
     )
     p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
     p_ssw.add_argument("--scope", type=Path, default=None)
@@ -9779,7 +10334,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rws = sub.add_parser(
         "review-workspace",
         aliases=["rws"],
-        help="Phase 4B — semi-automated review → review-workspace.json",
+        help="Phase 4B: semi-automated review. Writes review-workspace.json",
     )
     p_rws.add_argument("repo", type=Path, help="Path to the target repository")
     p_rws.add_argument("--review-prep", type=Path, default=None, dest="review_prep")
@@ -9819,7 +10374,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ac = sub.add_parser(
         "async-composition",
         aliases=["ac"],
-        help="Phase 4.8 — async-composition review lane → async-composition.json",
+        help="Phase 4.8: async-composition review lane. Writes async-composition.json",
     )
     p_ac.add_argument("repo", type=Path, help="Path to the target repository")
     p_ac.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
@@ -9837,7 +10392,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lcr = sub.add_parser(
         "lifecycle-review",
         aliases=["lcr"],
-        help="Phase 4.6 — lifecycle-state review lane → lifecycle-review.json",
+        help="Phase 4.6: lifecycle-state review lane. Writes lifecycle-review.json",
     )
     p_lcr.add_argument("repo", type=Path, help="Path to the target repository")
     p_lcr.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
@@ -9852,7 +10407,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_blr = sub.add_parser(
         "business-logic-review",
         aliases=["blr"],
-        help="Phase 4.15 — business-logic / spec-conformance review → "
+        help="Phase 4.15: business-logic / spec-conformance review. Writes "
              "business-logic-review.json",
     )
     p_blr.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9869,8 +10424,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lb = sub.add_parser(
         "lane-briefing",
         aliases=["lbrief"],
-        help="Phase 4.17 — derive the per-lane review briefing (protocol model "
-             "+ structural leads) → lane-briefing.json",
+        help="Phase 4.17: derive the per-lane review briefing (protocol model "
+             "+ structural leads). Writes lane-briefing.json",
     )
     p_lb.add_argument("repo", type=Path, help="Path to the target repository")
     p_lb.add_argument("--scope", type=Path, default=None)
@@ -9885,7 +10440,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lc = sub.add_parser(
         "lane-convergence",
         aliases=["lconv"],
-        help="Phase 4.16 — rank findings by independent-lane convergence → "
+        help="Phase 4.16: rank findings by independent-lane convergence. Writes "
              "lane-convergence.json",
     )
     p_lc.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9905,7 +10460,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af = sub.add_parser(
         "add-finding",
         aliases=["adf"],
-        help="Phase 4C — record a manual review finding → findings.json",
+        help="Phase 4C: record a manual review finding. Writes findings.json",
     )
     p_af.add_argument("repo", type=Path, help="Path to the target repository")
     p_af.add_argument("--title", type=str, required=True)
@@ -9927,7 +10482,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--attack-objective", type=int, default=None, dest="attack_objective",
         metavar="N",
         help="attack-checklist objective NUMBER (an int index, not a "
-             "description) — see the objectives in p0 target-profile.json",
+             "description). See the objectives in p0 target-profile.json",
     )
     p_af.add_argument("--hypothesis", type=str, default=None)
     p_af.add_argument("--needs-poc", action="store_true", default=None, dest="needs_poc")
@@ -9952,7 +10507,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss = sub.add_parser(
         "add-suspicious-site",
         aliases=["ass"],
-        help="Phase 4C — record a suspicious code site → suspicious-sites.json",
+        help="Phase 4C: record a suspicious code site. Writes suspicious-sites.json",
     )
     p_ss.add_argument("repo", type=Path, help="Path to the target repository")
     p_ss.add_argument("--file", type=str, required=True)
@@ -9976,7 +10531,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc = sub.add_parser(
         "promote-candidate",
         aliases=["prc"],
-        help="Phase 4C — promote finding to exploit candidate → exploit-candidates.json",
+        help="Phase 4C: promote finding to exploit candidate. Writes exploit-candidates.json",
     )
     p_pc.add_argument("repo", type=Path, help="Path to the target repository")
     p_pc.add_argument("--finding-id", type=str, required=True, dest="finding_id")
@@ -9999,7 +10554,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ui = sub.add_parser(
         "add-untested-invariant",
         aliases=["aui"],
-        help="Phase 4C — record untested invariant → untested-invariants.json",
+        help="Phase 4C: record untested invariant. Writes untested-invariants.json",
     )
     p_ui.add_argument("repo", type=Path, help="Path to the target repository")
     p_ui.add_argument("--description", type=str, required=True)
@@ -10020,7 +10575,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rc = sub.add_parser(
         "remediation-check",
         aliases=["rc"],
-        help="Phase 9A — automated remediation verification → remediation.json",
+        help="Phase 9A: automated remediation verification. Writes remediation.json",
     )
     p_rc.add_argument("repo", type=Path, help="Path to the target repository")
     p_rc.add_argument(
@@ -10058,7 +10613,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mon = sub.add_parser(
         "monitoring-setup",
         aliases=["monitoring", "ms"],
-        help="Phase 10 — derive post-deployment monitoring plan → monitoring.json",
+        help="Phase 10: derive post-deployment monitoring plan. Writes monitoring.json",
     )
     p_mon.add_argument("repo", type=Path, help="Path to the target repository")
     p_mon.add_argument("--remediation", type=Path, default=None)
@@ -10074,7 +10629,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_md = sub.add_parser(
         "monitor-derive",
         aliases=["md-mon"],
-        help="Phase 10A — derive abstract monitors → monitoring.json",
+        help="Phase 10A: derive abstract monitors. Writes monitoring.json",
     )
     p_md.add_argument("repo", type=Path, help="Path to the target repository")
     p_md.add_argument("--remediation", type=Path, default=None)
@@ -10090,7 +10645,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_msc = sub.add_parser(
         "monitor-scaffold",
         aliases=["mscaf"],
-        help="Phase 10B — emit runnable monitoring scaffolds → scaffolds/",
+        help="Phase 10B: emit runnable monitoring scaffolds. Writes scaffolds/",
     )
     p_msc.add_argument("repo", type=Path, help="Path to the target repository")
     p_msc.add_argument("--monitoring", type=Path, default=None)
@@ -10107,7 +10662,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mfi = sub.add_parser(
         "monitor-finalize",
         aliases=["mfin"],
-        help="Phase 10C — populate ownership, IR, bounty, thresholds → monitoring.json",
+        help="Phase 10C: populate ownership, IR, bounty, thresholds. Writes monitoring.json",
     )
     p_mfi.add_argument("repo", type=Path, help="Path to the target repository")
     p_mfi.add_argument("--monitoring", type=Path, default=None)
@@ -10143,7 +10698,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rr = sub.add_parser(
         "remediation-review",
         aliases=["rr"],
-        help="Phase 9B — semi-automated fix-diff review → remediation-review.json",
+        help="Phase 9B: semi-automated fix-diff review. Writes remediation-review.json",
     )
     p_rr.add_argument("repo", type=Path, help="Path to the target repository")
     p_rr.add_argument("--remediation", type=Path, default=None)
@@ -10172,7 +10727,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rf = sub.add_parser(
         "remediation-finalize",
         aliases=["rfin"],
-        help="Phase 9C — finalise per-finding status, residual risk, sign-off → remediation.json",
+        help="Phase 9C: finalise per-finding status, residual risk, sign-off. Writes remediation.json",
     )
     p_rf.add_argument("repo", type=Path, help="Path to the target repository")
     p_rf.add_argument("--remediation", type=Path, default=None)
@@ -10205,7 +10760,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_scf = sub.add_parser(
         "scope-conflicts",
         aliases=["scc"],
-        help="Phase 0B — semi-automated scope reconciliation → scope-conflicts.json",
+        help="Phase 0B: semi-automated scope reconciliation. Writes scope-conflicts.json",
     )
     p_scf.add_argument("repo", type=Path, help="Path to the target repository")
     p_scf.add_argument("--scope", type=Path, default=None)
@@ -10223,7 +10778,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sso = sub.add_parser(
         "scope-signoff",
         aliases=["sso"],
-        help="Phase 0C — client scope sign-off record → scope-signoff.json",
+        help="Phase 0C: client scope sign-off record. Writes scope-signoff.json",
     )
     p_sso.add_argument("repo", type=Path, help="Path to the target repository")
     p_sso.add_argument("--scope", type=Path, default=None)
@@ -10345,7 +10900,12 @@ def main() -> None:
     # help text false. Either spelling now enables it. (#2981)
     if getattr(args, "markdown_local", False):
         args.markdown = True
+    # Sequencing gate before the work, ledger entry after it: a command that
+    # raises or exits non-zero never records, so a failed run leaves its phase
+    # open. (#3301)
+    gate_output = _gate_phase_order(args)
     args.func(args)
+    _record_phase_run(args, gate_output)
 
 
 if __name__ == "__main__":

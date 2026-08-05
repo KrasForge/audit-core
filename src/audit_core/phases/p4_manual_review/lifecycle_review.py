@@ -19,7 +19,7 @@ PHASE = "lifecycle-review"
 
 _DEFAULT_INVARIANT = {
     "no-exit": (
-        "a caller/asset that enters this state can always leave it — there is a "
+        "a caller/asset that enters this state can always leave it: there is a "
         "reachable, guarded exit transition (no permanent stuck state)"
     ),
     "unreachable-state": (
@@ -222,8 +222,8 @@ def run_lifecycle_review(
             hazard=hazard,
             invariant=invariant,
             reviewerPrompt=(
-                f"In state '{name}' (enter: {', '.join(entry) or '—'}; "
-                f"exit: {', '.join(exit_) or '—'}), confirm: {invariant}"
+                f"In state '{name}' (enter: {', '.join(entry) or 'none'}; "
+                f"exit: {', '.join(exit_) or 'none'}), confirm: {invariant}"
             ),
             severity=severity,
         ))
@@ -246,7 +246,7 @@ def run_lifecycle_review(
             "no lifecycle states found"
             + (f" in any of the shapes searched ({searched})" if searched else
                " in the attack surface")
-            + " — 'none detected', not 'only one encoding was considered'"
+            + ". This is 'none detected', not 'only one encoding was considered'"
         )
 
     # Count reviewed states, not raw entries — skipped non-dict / nameless

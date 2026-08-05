@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from audit_core.logic.absint.interval import Interval
 from audit_core.logic.refinement import (
     RefinementType,
@@ -38,8 +40,11 @@ class TestEntails:
         assert not r.ok and r.discharged_by == "interval"
 
     def test_outside_fragment_degrades(self):
-        # A cross-variable goal is not interval-decidable; z3 absent → unknown.
-        r = entails("v > 0", "v <= cap", "v")
+        # A cross-variable goal is not interval-decidable. z3's absence is the
+        # fixture; asserting it was absent from the machine made this fail
+        # wherever z3 is installed.
+        with patch("audit_core.logic.refinement._z3_available", return_value=False):
+            r = entails("v > 0", "v <= cap", "v")
         assert not r.ok and r.discharged_by == "unknown"
         assert "z3 is not installed" in r.reason
 

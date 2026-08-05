@@ -239,7 +239,7 @@ def _gen_from_config_interactions(
             src_id = str(row.get("id") or f"{kind}-{idx}")
             harnesses.append(HarnessScenario(
                 id=f"H-cfg-{idx}",
-                title=f"Harness: config conflict — {desc[:60]}",
+                title=f"Harness: config conflict, {desc[:60]}",
                 category="config-conflict",
                 severity=severity,
                 setupSteps=["Deploy contracts with initial config",
@@ -305,7 +305,7 @@ def _gen_from_message_lifecycle(
             src_id = str(edge.get("id") or f"edge-{idx}")
             harnesses.append(HarnessScenario(
                 id=f"H-msg-{idx}",
-                title=f"Harness: message edge — {desc[:60]}",
+                title=f"Harness: message edge, {desc[:60]}",
                 category="message-lifecycle",
                 severity=severity,
                 setupSteps=["Deploy messaging contracts",
@@ -382,7 +382,7 @@ def _gen_from_vm_diff(
                 assertions.append(f"Assert the impact does not occur: {impact}")
             harnesses.append(HarnessScenario(
                 id=f"H-vm-{idx}",
-                title=f"Harness: VM mismatch — {desc[:60]}",
+                title=f"Harness: VM mismatch, {desc[:60]}",
                 category="vm-semantic-diff",
                 severity=severity,
                 setupSteps=["Deploy contracts targeting both VM environments"],
@@ -428,7 +428,7 @@ def _gen_from_state_machine(
             if cat == "unguarded-transition":
                 action.append(f"Attempt transition to {to_st} from any state")
             elif cat == "backward-transition":
-                action.append(f"Attempt backward transition {from_st} → {to_st}")
+                action.append(f"Attempt backward transition {from_st} to {to_st}")
             elif cat == "no-access-control":
                 action.append(f"Call {func}() from unauthorized account")
 
@@ -440,7 +440,7 @@ def _gen_from_state_machine(
 
             harnesses.append(HarnessScenario(
                 id=f"H-sm-{idx}",
-                title=f"Harness: state-machine {cat} — {func}",
+                title=f"Harness: state-machine {cat}, {func}",
                 category="state-machine",
                 severity=sev,
                 setupSteps=setup,
@@ -531,7 +531,7 @@ def _gen_from_attack_scenarios(
 
             harnesses.append(HarnessScenario(
                 id=f"H-atk-{idx}",
-                title=f"Harness: attack path — {root} ({len(leaves)}-step)",
+                title=f"Harness: attack path, {root} ({len(leaves)}-step)",
                 category="attack-path",
                 severity=severity,
                 setupSteps=setup,
@@ -612,7 +612,7 @@ def _gen_from_attack_trees(
                 desc = str(leaf.get("description") or "")
                 harnesses.append(HarnessScenario(
                     id=f"H-tree-{_slug(tree_id)}-{idx}",
-                    title=f"Harness: {root_goal} — {goal[:60]}",
+                    title=f"Harness: {root_goal}, {goal[:60]}",
                     category="attack-path",
                     severity=severity,
                     setupSteps=setup,
@@ -662,7 +662,7 @@ def _build_actions(sc: dict) -> list[str]:
 def _validate_input(inp: ScenarioHarnessInput) -> list[str]:
     errs: list[str] = []
     if not inp.priorArtifacts:
-        errs.append("No prior artifacts specified — no scenarios can be generated")
+        errs.append("No prior artifacts specified, so no scenarios can be generated")
     return errs
 
 

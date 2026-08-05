@@ -534,8 +534,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     p_run = sub.add_parser(
         "cosmwasm-run",
-        help="Run the whole CosmWasm pack pipeline (init → fingerprint → "
-             "threat-model → detect → exploit-gen → kani) in one command",
+        help="Run the whole CosmWasm pack pipeline (init, fingerprint, "
+             "threat-model, detect, exploit-gen, then kani) in one command",
     )
     p_run.add_argument("contract", type=Path, help="Path to the CosmWasm contract / crate")
     p_run.add_argument(

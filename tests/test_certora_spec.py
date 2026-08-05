@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -86,11 +87,30 @@ class TestGenerateSpec:
         # zero-arg view getter is declared envfree.
         assert "function totalAssets() external returns (uint256) envfree" in spec
 
-    def test_expressionless_invariant_becomes_rule_stub(self):
+    def test_expressionless_invariant_is_commented_out_not_asserted_true(self):
+        """A rule body of `assert true` is discharged and reported as a PASS, so
+        the stub counted an unwritten property as a proven one. On the reference
+        target that was 46 of 47 rules. (#3313)"""
         invs = [Invariant("mystery", "", "hard to encode")]
         spec = cs.generate_cvl_spec(invs, "Vault")
-        assert "rule mystery()" in spec
-        assert "// TODO: encode invariant: hard to encode" in spec
+        assert "assert true" not in spec
+        # No LIVE rule declaration: every mention is inside a comment.
+        assert not re.search(r"^\s*rule mystery\(", spec, re.M)
+        # It is still reviewable, and says why it is commented out.
+        assert "UNENCODED INVARIANT: hard to encode" in spec
+        assert "// rule mystery()" in spec
+        # ...and the spec states its own encoded ratio.
+        assert "0 of 1 invariant(s) encoded" in spec
+
+    def test_encoded_and_unencoded_are_counted_separately(self):
+        invs = [
+            Invariant("solvency", "target.totalAssets() >= 0", ""),
+            Invariant("mystery", "", "hard to encode"),
+        ]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert "invariant solvency()" in spec
+        assert "1 of 2 invariant(s) encoded" in spec
+        assert cs.count_encoded_invariants(invs) == 1
 
     def test_duplicate_ids_are_disambiguated(self):
         invs = [Invariant("dup", "a == b", ""), Invariant("dup", "c == d", "")]
@@ -205,16 +225,18 @@ class TestCvlFragmentSafety:
         assert '    x == \\"y\\";' in spec
         assert '"y"' not in spec
 
-    def test_id_newline_in_rule_todo_is_collapsed(self):
-        # #1813: an expressionless invariant emits a rule stub whose TODO
-        # interpolates the RAW id; a newline there breaks out of the `//` comment.
+    def test_id_newline_in_unencoded_block_is_collapsed(self):
+        # #1813: an expressionless invariant interpolates the RAW id into a
+        # comment; a newline there breaks out of the `//`. Still true now that
+        # the whole block is commented out (#3313) — every line must stay a
+        # comment, or the raw newline escapes into live CVL.
         invs = [Invariant("weird\nid", "", "")]
         spec = cs.generate_cvl_spec(invs, "Vault")
         # ident is sanitised for the rule header, id is collapsed in the comment.
-        assert "rule weird_id()" in spec
-        assert "// TODO: encode invariant: weird id" in spec
+        assert "// rule weird_id()" in spec
+        assert "UNENCODED INVARIANT: weird id" in spec
         # the comment isn't broken by the raw newline.
-        assert "encode invariant: weird\nid" not in spec
+        assert "UNENCODED INVARIANT: weird\nid" not in spec
 
     def test_description_newline_and_quote_are_neutralised(self):
         # #1813: a description with a newline (would break its `//` comment) and
@@ -400,7 +422,18 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[
+                Invariant("solvency", "totalAssets() >= 0", "solvent"),
+                Invariant("no_free_withdraw", "totalAssets() >= 0",
+                          "no free withdraw"),
+            ],
+        )
         assert res["available"] is True and res["ran"] is True and res["ok"] is False
         assert res["violations"][0]["property"] == "no_free_withdraw"
         assert res["violations"][0]["tool"] == "certora"
@@ -418,7 +451,15 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[Invariant("solvency", "totalAssets() >= 0",
+                                  "solvent")],
+        )
         assert res["ok"] is True and res["violations"] == []
         assert res["provenProperties"][0]["property"] == "solvency"
         assert res["provenProperties"][0]["tool"] == "certora"
@@ -440,7 +481,15 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[Invariant("solvency", "totalAssets() >= 0",
+                                  "solvent")],
+        )
         assert res["ran"] is True
         assert res["ok"] is False
         assert res["violations"] == []
@@ -613,3 +662,106 @@ class TestConfPathsAreRepoRelative2331:
             spec_rel=str(repo / "certora" / "specs" / "Vault.spec"))
         assert conf["files"] == ["src/Vault.sol"]
         assert conf["verify"] == "Vault:certora/specs/Vault.spec"
+
+
+class TestVacuousRuleGuard:
+    """A rule the prover cannot fail is not evidence. (#3313)"""
+
+    def test_tautological_rules_are_detected_in_a_spec_on_disk(self, tmp_path):
+        # The generator no longer emits these, but a spec can be hand-edited or
+        # left over from an older run, so the guard reads the file that was
+        # actually verified.
+        spec = tmp_path / "Vault.spec"
+        spec.write_text(
+            "rule vacuous() {\n"
+            "    assert true;\n"
+            "}\n"
+            "rule alsoVacuous() {\n"
+            "    assert 1 == 1, 'nope';\n"
+            "}\n"
+            "rule real() {\n"
+            "    assert totalAssets() >= 0;\n"
+            "}\n"
+        )
+        assert cs.vacuous_rule_names(spec) == {"vacuous", "alsoVacuous"}
+
+    def test_a_rule_with_one_real_assertion_is_not_vacuous(self, tmp_path):
+        spec = tmp_path / "Vault.spec"
+        spec.write_text(
+            "rule mixed() {\n"
+            "    assert true;\n"
+            "    assert totalAssets() >= 0;\n"
+            "}\n"
+        )
+        assert cs.vacuous_rule_names(spec) == set()
+
+    def test_missing_spec_file_is_not_an_error(self, tmp_path):
+        assert cs.vacuous_rule_names(tmp_path / "nope.spec") == set()
+
+
+class TestConfResolution:
+    def test_packages_are_limited_to_what_the_sources_import(self, tmp_path):
+        """The remapping helper synthesises one entry per vendored directory,
+        which on a Hardhat repo is every transitive npm package (869 against the
+        2 the contracts import). (#3313)"""
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "V.sol").write_text(
+            'import "@openzeppelin/contracts/token/ERC20/IERC20.sol";\n'
+            'import "./Local.sol";\n'
+            "contract V { function f() external {} }\n"
+        )
+        for pkg in ("@openzeppelin/contracts", "@babel/core", "lodash"):
+            (repo / "node_modules" / pkg).mkdir(parents=True)
+        conf = cs.generate_certora_conf(
+            repo, "V", "0.8.19",
+            source_rel="contracts/V.sol", spec_rel="certora/specs/V.spec")
+        pkgs = conf.get("packages", [])
+        assert pkgs == ["@openzeppelin/contracts=node_modules/@openzeppelin/contracts"]
+        # a relative import is not a package, and unimported deps are excluded
+        assert not any(p.startswith("@babel") or p.startswith("lodash") for p in pkgs)
+
+    def test_absent_compiler_is_reported_not_silently_emitted(self, tmp_path):
+        """certoraRun resolves the compiler by name, so a conf naming a binary
+        that is not on PATH aborts before any rule is checked."""
+        conf = cs.generate_certora_conf(
+            tmp_path, "V", "0.4.11",
+            source_rel="V.sol", spec_rel="certora/specs/V.spec")
+        notes = conf.get("_auditCoreNotes") or []
+        assert any("not on PATH" in n for n in notes)
+
+
+class TestANonZeroExitIsNotSilence:
+    """certoraRun exiting non-zero with nothing parseable had NO branch at all.
+
+    The run returned an empty result with an EMPTY `skippedReason` — a prover
+    that never started, recorded as a prover that decided nothing. The usual
+    cause is that certoraRun re-reads the repo's own package.json and
+    remappings.txt and aborts on a key declared in both, printing no diagnostic;
+    the audit-core Foundry harness makes that collision routine at a repo root.
+    (#3312)
+    """
+
+    def test_conflicting_package_keys_are_detected(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text(
+            '{"dependencies": {"@openzeppelin/contracts": "^4.0.0"},'
+            ' "devDependencies": {"hardhat": "^2.0.0"}}')
+        (tmp_path / "remappings.txt").write_text(
+            "@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/\n"
+            "forge-std/=lib/forge-std/src/\n")
+        assert cs._conflicting_package_keys(tmp_path) == [
+            "@openzeppelin/contracts"]
+
+    def test_no_conflict_when_the_keys_are_disjoint(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text(
+            '{"dependencies": {"hardhat": "^2.0.0"}}')
+        (tmp_path / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
+        assert cs._conflicting_package_keys(tmp_path) == []
+
+    def test_missing_files_are_not_a_conflict(self, tmp_path) -> None:
+        assert cs._conflicting_package_keys(tmp_path) == []
+
+    def test_malformed_package_json_does_not_raise(self, tmp_path) -> None:
+        (tmp_path / "package.json").write_text("{not json")
+        (tmp_path / "remappings.txt").write_text("a/=b/\n")
+        assert cs._conflicting_package_keys(tmp_path) == []

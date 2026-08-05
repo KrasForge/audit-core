@@ -1027,3 +1027,113 @@ def test_eip712_signer_alone_is_not_erc2612(tmp_path: Path) -> None:
         "}\n"
     )
     assert "ERC-2612" not in _scan_source_content([f])[1]
+
+
+# ── category inference reads code, not prose (#3311) ───────────────────────
+
+def test_comments_cannot_evidence_a_protocol_category(tmp_path: Path) -> None:
+    """A bag-of-keywords over raw source reads prose as implementation.
+
+    Every signal that put a Cosmos bridge into `governance-timelock` came out of
+    a comment: "once a quorum of signatures", "contracts that execute arbitrary
+    logic", "how much voting power is needed". The category then drives
+    downstream routing, so the bridge lost its replay-invariant branch and got an
+    attack tree about proposals and a timelock it does not have."""
+    f = tmp_path / "Bridge.sol"
+    f.write_text(
+        "contract Bridge {\n"
+        "    // stop verifying once a quorum of signatures is reached\n"
+        "    // contracts that execute arbitrary logic\n"
+        "    // how much voting power is needed to approve operations\n"
+        "    // for the use of relayers submitting batches\n"
+        "    uint256 public state_powerThreshold;\n"
+        "}\n"
+    )
+    assert _scan_source_content([f])[0] == []
+
+
+def test_signal_must_be_an_identifier_not_a_substring(tmp_path: Path) -> None:
+    """`vote` must not match `voting`, while `execute` still matches
+    `executeTransaction` — these tokens name identifier components."""
+    from audit_core.phases.p1_fingerprinting.surface_scan import signal_present
+
+    assert not signal_present("vote", "uint256 votingPower;")
+    assert not signal_present("stake", "function unstakeAll() external {}")
+    assert signal_present("execute", "function executeTransaction() external {}")
+    assert signal_present("deposit", "function depositFor(address a) external {}")
+    assert signal_present("quorum", "function quorum() public view {}")
+
+
+def test_bespoke_bridge_is_classified_without_vendor_vocabulary(
+    tmp_path: Path,
+) -> None:
+    """A bridge that ships its own message format matches none of the
+    LayerZero/CCIP/Axelar tokens, yet is exactly the kind of target where a
+    wrong category is most expensive."""
+    f = tmp_path / "Gravity.sol"
+    f.write_text(
+        "contract Gravity {\n"
+        "    bytes32 public state_lastValsetCheckpoint;\n"
+        "    mapping(address => uint256) public state_lastBatchNonces;\n"
+        "    uint256 public state_lastEventNonce;\n"
+        "    function submitBatch(uint256 _batchNonce) public {}\n"
+        "    function updateValset(uint256 valsetNonce) public {}\n"
+        "}\n"
+    )
+    assert "bridge-messaging" in _scan_source_content([f])[0]
+
+
+def test_phase0_protocol_type_disagreement_is_recorded(tmp_path: Path) -> None:
+    """The keyword inference is the weaker evidence and it drives routing, so a
+    contradiction with Phase 0's scoping decision must be visible."""
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _category_disagreement,
+    )
+    out = tmp_path / "audit-output" / "p1_fingerprinting"
+    profile = tmp_path / "audit-output" / "p0_scoping" / "target-profile.json"
+    profile.parent.mkdir(parents=True)
+    profile.write_text('{"protocolType": "bridge"}')
+
+    note = _category_disagreement("governance-timelock", tmp_path, out)
+    assert "bridge" in note and "governance-timelock" in note
+    # Agreement is silent, and so is an unmapped profile type.
+    assert _category_disagreement("bridge-messaging", tmp_path, out) == ""
+    profile.write_text('{"protocolType": "something-else"}')
+    assert _category_disagreement("governance-timelock", tmp_path, out) == ""
+
+
+# ── bytecode-tier coverage is stated, not implied (#3311) ──────────────────
+
+def test_empty_fingerprint_list_records_why() -> None:
+    """`[]` from a bytecode producer is byte-identical to "analysed and found
+    nothing". On a source-only engagement all five wrote `[]`, so a whole tier of
+    Phase 1 read as covered when it never had an input."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
+
+    fp: dict = {}
+    record_fingerprint_coverage(fp, "metadataFingerprints", [], {"chains": []})
+    note = fp["fingerprintCoverage"]["metadataFingerprints"]
+    assert "no deployed bytecode in scope" in note
+    assert "UNKNOWN, not clean" in note
+
+    # A scope that DOES declare an address means the producer really did look.
+    fp2: dict = {}
+    record_fingerprint_coverage(
+        fp2, "abiFingerprints", [], {"chains": [{"addresses": ["0xabc"]}]},
+    )
+    assert "recovered nothing" in fp2["fingerprintCoverage"]["abiFingerprints"]
+    assert "UNKNOWN" not in fp2["fingerprintCoverage"]["abiFingerprints"]
+
+
+def test_non_empty_result_clears_a_stale_coverage_note() -> None:
+    """A re-run against a scope that now declares an address must not leave the
+    previous run's excuse behind."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
+
+    fp = {"fingerprintCoverage": {"abiFingerprints": "no deployed bytecode"}}
+    record_fingerprint_coverage(fp, "abiFingerprints", [object()], {"chains": []})
+    assert fp["fingerprintCoverage"] == {}

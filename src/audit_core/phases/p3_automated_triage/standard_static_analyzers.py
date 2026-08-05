@@ -13,8 +13,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, cast
 
 from audit_core.models import (
     CrossContractGap,
@@ -29,11 +32,19 @@ from audit_core.models import (
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import (
+    SOLCX_BINARY_PATH_VAR,
+    describe_process_failure,
+    ensure_solcx_version,
+    installed_solc_versions,
     log,
+    result_skip_reason,
     run,
+    run_slither_json,
     save_raw,
     semgrep_env,
     slither_compile_flags,
+    slither_detector_exclusions,
+    slither_plugin_detectors,
     which,
 )
 
@@ -200,10 +211,10 @@ def _coverage_verdict(
         )
         notes = (notes + "\n" if notes else "") + (
             f"DEGRADED COVERAGE: {len(errored)} of {len(runs)} analyzer run(s) "
-            f"errored and examined nothing — their zero findings are UNKNOWN, "
+            f"errored and examined nothing, so their zero findings are UNKNOWN, "
             f"not clean: {detail}" + (" …" if len(errored) > 10 else "")
         )
-        _log(f"WARNING: {len(errored)} analyzer run(s) errored — {detail}")
+        _log(f"WARNING: {len(errored)} analyzer run(s) errored: {detail}")
     return notes, bool(errored) or not any(r.status == "ok" for r in runs)
 
 
@@ -314,6 +325,7 @@ def _run_meta(
     *,
     success_returncodes: tuple[int, ...] = (0,),
     parsed_ok: bool = False,
+    raw_name: str = "",
 ) -> dict:
     """returnCode / status / error for a :class:`StaticAnalysisRun`, derived from a
     process result. A non-zero exit means the tool errored (e.g. a project that
@@ -326,17 +338,47 @@ def _run_meta(
     ``parsed_ok=True`` when the run produced parseable findings (a non-zero exit
     then reflects issues-found, not a tool failure), and/or ``success_returncodes``
     to whitelist a tool's known "issues found" exit code. A genuine crash still
-    exits non-zero *without* usable output, so it stays an error."""
+    exits non-zero *without* usable output, so it stays an error.
+
+    A failed run always carries a non-empty ``error``. Reading it straight off
+    ``stderr`` assumed a failing tool always says something there; one that says
+    nothing on either stream was filed with ``error: ""``, so a dead analyzer's
+    zero findings entered the artefact with nothing at all to explain them.
+    :func:`~audit_core.runner.describe_process_failure` always yields a reason —
+    pass *raw_name* so it can point at the raw capture. (#3311)"""
     rc = getattr(result, "returncode", None)
+
+    # A child that died by signal, timed out, or could not be executed decided
+    # NOTHING, and that verdict does not depend on whether some partial output
+    # happened to parse. `parsed_ok` exists for tools that exit non-zero *because
+    # they found issues* — a solhint that lints cleanly and exits 1. It must not
+    # launder an OOM kill into a clean run, which is exactly what happened when a
+    # memory cap killed solhint and semgrep and both were filed as `0 findings`
+    # with nothing to explain them. `runner.run` has stamped the signal since
+    # #2887; reading it here is what makes the artefact say so. (#3348)
+    # ``result`` is typed ``object`` because callers pass process-shaped stand-ins
+    # as well as real ``CompletedProcess``. ``result_skip_reason`` is pure
+    # ``getattr`` with defaults, so it is safe on both.
+    skipped_reason = (
+        result_skip_reason(cast("subprocess.CompletedProcess[Any]", result))
+        if result is not None else ""
+    )
+
     failed = (
         rc is not None
         and rc not in success_returncodes
-        and not parsed_ok
+        # `parsed_ok` exempts a tool that exits non-zero *because it found
+        # issues*. It must not exempt one that never finished: a signal death or
+        # a timeout decided nothing whatever partial output happened to parse.
+        and not (parsed_ok and not skipped_reason)
     )
     return {
         "returnCode": rc,
         "status": "error" if failed else "ok",
-        "error": (getattr(result, "stderr", "") or "").strip()[:200] if failed else "",
+        "error": (
+            describe_process_failure(result, raw_name=raw_name) if failed else ""
+        ),
+        "skippedReason": skipped_reason,
     }
 
 
@@ -348,7 +390,7 @@ def _no_target_run(tool: str, command: str, what: str) -> StaticAnalysisRun:
     exactly like a clean scan — and the artefact-level ``degraded`` flag stayed
     False even though no analyzer examined a single line. Empty ≠ clean: record
     the run as ``skipped`` with the reason instead. (#2713)"""
-    _log(f"{tool}: no {what} — nothing analysed")
+    _log(f"{tool}: no {what}, nothing analysed")
     return StaticAnalysisRun(
         returnCode=None,
         status="skipped",
@@ -412,41 +454,47 @@ def run_slither(
         commands: list[str] = []
         worst = None
         for address in addresses:
-            cmd = ["slither", address, "--json", "-", "--no-fail"]
+            cmd = ["slither", address, "--no-fail"]
+            cmd += slither_detector_exclusions()
             if api_key:
                 cmd += ["--etherscan-apikey", api_key]
             _log(f"slither (etherscan) {address}")
-            result = run(cmd, cwd=repo)
+            result, raw_json = run_slither_json(
+                cmd, repo,
+                output_dir=output_dir, raw_name=f"slither-{address[:10]}",
+            )
             worst = _worst_result(worst, result)
-            combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            save_raw(output_dir, f"slither-{address[:10]}", combined)
-            all_findings.extend(_parse_slither_json(result.stdout))
+            all_findings.extend(_parse_slither_json(raw_json))
             commands.append(" ".join(cmd[:3] + ["..."]))
         _log(f"slither (etherscan): {len(all_findings)} findings")
         return StaticAnalysisRun(
-            **_run_meta(worst),
+            **_run_meta(worst, raw_name="slither-address"),
             tool="slither",
             command="; ".join(commands) or "slither <address>",
             pathFilters=path_filters,
             findings=all_findings,
         )
 
-    cmd = ["slither", ".", "--json", "-"]
+    cmd = ["slither", "."]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
     cmd += slither_compile_flags(repo)
+    # Keep third-party detectors out of the general run: one of them raising
+    # aborts slither's whole detector loop, and the builtin coverage that
+    # already ran is reported as zero findings. run_slitherin covers them under
+    # a record of their own. (#3311)
+    cmd += slither_detector_exclusions()
 
     _log(f"slither {' '.join(cmd[1:])}")
-    result = run(cmd, cwd=repo)
+    result, raw_json = run_slither_json(
+        cmd, repo, output_dir=output_dir, raw_name="slither-full",
+    )
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "slither-full", combined)
-
-    findings = _parse_slither_json(result.stdout)
+    findings = _parse_slither_json(raw_json)
     _log(f"slither: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **_run_meta(result, parsed_ok=bool(findings), raw_name="slither-full"),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -503,19 +551,82 @@ def _parse_aderyn_json(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+#: solc's "wrong pragma" diagnostic, and the source file it points at. aderyn
+#: compiles every discovered source under ONE solc version, so a single file
+#: pinning an incompatible pragma — a vendored flat dependency, an out-of-scope
+#: legacy contract — aborts the run *before any detector executes*: aderyn exits
+#: non-zero having written no report, and the tool records 0 findings, which
+#: reads as "clean" rather than "never looked". On sushi-trident one
+#: out-of-scope `contracts/flat/BentoBoxV1Flat.sol` (pragma 0.6.12, against an
+#: 0.8.7 tree) cost all 88 detectors over the 33 in-scope files; excluding it
+#: recovered 8 high-severity issue groups. (#3312)
+_ADERYN_PRAGMA_ERR_RE = re.compile(
+    r"requires different compiler version.*?-->\s*(?P<file>\S+?\.sol):",
+    re.DOTALL,
+)
+
+#: How many times to re-run aderyn, each pass excluding the sources the last
+#: one rejected. solc reports the offenders it reached, not necessarily all of
+#: them, so a tree with several distinct legacy pragmas can need more than one
+#: pass; the cap stops a pathological repo from looping.
+_ADERYN_MAX_PRAGMA_RETRIES = 4
+
+
+def _aderyn_pragma_offenders(raw: str) -> list[str]:
+    """Repo-relative ``.sol`` paths aderyn could not compile under its solc."""
+    stripped = _ANSI_RE.sub("", raw)
+    offenders: list[str] = []
+    for m in _ADERYN_PRAGMA_ERR_RE.finditer(stripped):
+        path = m.group("file").strip()
+        if path and path not in offenders:
+            offenders.append(path)
+    return offenders
+
+
 def run_aderyn(
     repo: Path,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``aderyn . --output json`` and parse findings."""
+    """Run ``aderyn`` and parse findings, excluding what it cannot compile.
+
+    Any source whose pragma the selected solc rejects is excluded and the run
+    retried — see :data:`_ADERYN_PRAGMA_ERR_RE` for why one such file otherwise
+    zeroes the whole tool. Only files aderyn *itself* reported are excluded:
+    ``-x`` matches uninterpreted path *fragments*, so a blanket generated-dir
+    list would over-exclude (the fragment ``out/`` also matches
+    ``contracts/layout/``), and aderyn auto-detects the source root anyway.
+    """
     out_file = repo / "aderyn-report.json"
+    excludes: list[str] = []
     cmd = ["aderyn", ".", "--output", str(out_file)]
 
-    _log("aderyn .")
-    result = run(cmd, cwd=repo)
+    for _ in range(_ADERYN_MAX_PRAGMA_RETRIES + 1):
+        cmd = ["aderyn", "."]
+        if excludes:
+            # `-x` takes comma-delimited path fragments; a repo-relative file
+            # path is itself a valid fragment, so an offender is dropped
+            # exactly rather than by excluding its whole directory.
+            cmd += ["-x", ",".join(excludes)]
+        cmd += ["--output", str(out_file)]
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        # A report left by an earlier attempt (or an earlier run) would
+        # otherwise be parsed as if this attempt had produced it.
+        out_file.unlink(missing_ok=True)
+
+        _log(" ".join(cmd))
+        result = run(cmd, cwd=repo)
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+
+        if result.returncode == 0:
+            break
+        new = [f for f in _aderyn_pragma_offenders(combined) if f not in excludes]
+        if not new:
+            break
+        excludes += new
+        _log(f"aderyn: {', '.join(new)} rejected the tree's solc version; "
+             f"excluding and retrying")
+
     save_raw(output_dir, "aderyn", combined)
 
     raw_json = ""
@@ -534,7 +645,9 @@ def run_aderyn(
         **_run_meta(result, parsed_ok=bool(findings)),
         tool="aderyn",
         command=" ".join(cmd),
-        pathFilters=[],
+        # What was excluded is part of the coverage claim: a run that skipped
+        # sources is not a run over the whole tree.
+        pathFilters=list(excludes),
         findings=findings,
     )
 
@@ -814,7 +927,7 @@ def run_wake(
             "timed out" if rc == 124
             else "killed (out of memory / signal) during whole-program analysis"
         )
-        _log(f"wake {reason} — recording as skipped")
+        _log(f"wake {reason}, recording as skipped")
         return StaticAnalysisRun(
             returnCode=rc,
             status="skipped",
@@ -1179,6 +1292,99 @@ def _pragma_solc_version(path: Path) -> str:
     return ".".join(max(versions, key=lambda v: tuple(int(x) for x in v)))
 
 
+#: ``foundry.toml`` keys naming the compiler, and hardhat's ``version:`` field.
+_FOUNDRY_SOLC_KEYS = ("solc", "solc_version")
+_HARDHAT_SOLC_RE = re.compile(r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""")
+
+
+def _project_solc_pin(repo: Path) -> str:
+    """The solc version *repo*'s own build config pins, or ``""``.
+
+    Ground truth beats inference. A pragma like ``>=0.8.0`` names only a
+    *floor*, and the floor is routinely a version the code does not actually
+    compile under: sushi-trident pins 0.8.7 in both foundry.toml and
+    hardhat.config.ts, but 0.8.0 rejects ``@notice`` on a non-public state
+    variable, so resolving ``>=0.8.0`` to its literal killed every target that
+    reaches ``TridentHelper.sol`` with a DocstringParsingError. The project
+    builds green at its pinned version by definition, so that is the version to
+    hand the analyzer. (#3312)
+    """
+    toml = repo / "foundry.toml"
+    if toml.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(toml.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, ImportError):
+            data = {}
+        # Keyed on the active profile like `foundry_test_dir`, so a
+        # `[profile.ci]` block cannot answer for `default`.
+        profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+        profiles = data.get("profile") if isinstance(data, dict) else None
+        if isinstance(profiles, dict):
+            for name in (profile, "default"):
+                section = profiles.get(name)
+                if not isinstance(section, dict):
+                    continue
+                for key in _FOUNDRY_SOLC_KEYS:
+                    val = section.get(key)
+                    if isinstance(val, str) and _SEMVER_RE.fullmatch(val.strip()):
+                        return val.strip()
+
+    for name in ("hardhat.config.ts", "hardhat.config.js"):
+        cfg = repo / name
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        # A hardhat config may list several compilers; the newest is the one
+        # the in-scope (newest-pragma) sources build under.
+        found = _HARDHAT_SOLC_RE.findall(text)
+        if found:
+            return max(found, key=lambda v: tuple(int(x) for x in v.split(".")))
+
+    return ""
+
+
+def _resolve_solc_pin(path: Path, *, project_pin: str = "") -> str:
+    """The solc version to compile *path* with, best-available first.
+
+    In order: the project's own pinned compiler (when the file's pragma admits
+    it and it is installed), then the newest installed version the pragma
+    admits, then — unchanged from before — the highest literal in the pragma.
+    The last is what :func:`_pragma_solc_version` alone returned, and on an
+    open-ended range it names the *floor*, which is both the least likely
+    version to be installed and the most likely to reject modern syntax.
+    """
+    # Deferred like smtchecker's own cross-phase imports: p5 reaches into this
+    # module at call time, so a module-level import here would close the cycle.
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
+
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    m = _PRAGMA_RE.search(text)
+    if not m:
+        return ""
+    spec = m.group(1).strip()
+
+    installed = installed_solc_versions()
+    if project_pin:
+        try:
+            pin = tuple(int(x) for x in project_pin.split("."))
+        except ValueError:
+            pin = ()
+        if len(pin) == 3 and pin in installed and pragma_allows(spec, pin):
+            return project_pin
+    for cand in installed:  # newest first
+        if pragma_allows(spec, cand):
+            return ".".join(str(part) for part in cand)
+    return _pragma_solc_version(path)
+
+
 def _mythril_fatal_error(raw: str) -> str:
     """mythril's own error string when it reports failure, else ``""``.
 
@@ -1198,6 +1404,67 @@ def _mythril_fatal_error(raw: str) -> str:
         if isinstance(data, dict) and data.get("success") is False:
             return _as_str(data.get("error"))[:400] or "mythril reported success=false"
     return ""
+
+
+#: mythril's complaint when a target holds no *analysable* contract — an
+#: interface-only or pure-abstract file. There is nothing to symbolically
+#: execute, so this is an empty target, not a failed one. Conflating the two
+#: made the pass read far worse than it was: on sushi-trident 14 of the 28
+#: "failures" were interface files, which flipped the whole run to status
+#: ``error`` and buried the compile failures that actually mattered. (#3312)
+_MYTHRIL_NO_CONTRACT = "do not contain any valid contracts"
+
+
+def _mythril_solc_settings(repo: Path, workdir: Path) -> Path | None:
+    """Write mythril a solc standard-json ``settings`` file, or ``None``.
+
+    ``myth analyze`` shells out to solc with no import remappings of its own, so
+    on any target whose sources import a dependency every file died at
+    ``ParserError: Source "@openzeppelin/contracts/..." not found`` and the
+    analyzer reported zero findings for a reason that had nothing to do with the
+    code. ``--solc-json`` takes the ``settings`` object of solc's standard-json
+    input, and ``remappings`` is a key of it.
+
+    This is a *separate* failure from the compiler-version one (#3306/#3311):
+    staging a solc binary into py-solc-x fixes version resolution and gets the
+    run as far as the parser, where it then dies for want of remappings. Both
+    fixes are needed on a Foundry or Hardhat project.
+
+    Sources are unioned widest-first: the project's own ``remappings.txt``, then
+    ``forge remappings`` (which resolves foundry.toml's ``remappings`` key, the
+    one place a Foundry project may declare them and a bare file does not), then
+    the vendored ``node_modules`` / ``lib`` layouts. First writer wins per
+    prefix, so an explicit declaration always beats a synthesised one. (#3311)
+    """
+    lines: list[str] = []
+    existing = repo / "remappings.txt"
+    if existing.is_file():
+        lines += existing.read_text(encoding="utf-8", errors="replace").splitlines()
+    # Only shell out on a project that could actually declare remappings in
+    # foundry.toml; elsewhere `forge remappings` costs a subprocess to say
+    # nothing the vendored-layout scan does not already cover.
+    if (repo / "foundry.toml").is_file() and which("forge"):
+        proc = run(["forge", "remappings"], cwd=repo, timeout=120)
+        if proc.returncode == 0:
+            lines += (proc.stdout or "").splitlines()
+
+    remaps: list[str] = []
+    seen: set[str] = set()
+    for entry in [*_absolutise_remappings(repo, lines), *_dependency_remappings(repo)]:
+        prefix = entry.split("=", 1)[0]
+        if prefix in seen:
+            continue
+        seen.add(prefix)
+        remaps.append(entry)
+    if not remaps:
+        return None
+
+    # A real file, not a process substitution: mythril seeks the handle, and
+    # `<(...)` is not seekable, which fails as a JSONDecodeError that reads like
+    # malformed content rather than an unreadable stream.
+    path = workdir / "solc-settings.json"
+    path.write_text(json.dumps({"remappings": remaps}), encoding="utf-8")
+    return path
 
 
 def run_mythril(
@@ -1261,20 +1528,73 @@ def run_mythril(
             f"findings in those files is UNKNOWN, not clean: "
             + ", ".join(dropped[:8]) + (", …" if len(dropped) > 8 else "")
         )
-        _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files — "
+        _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files, "
              f"{len(dropped)} files will NOT be analysed")
 
     fatal: list[str] = []
+    solc_notes: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="audit-core-myth-") as tmp:
+        settings = _mythril_solc_settings(repo, Path(tmp))
+        worst, all_findings, fatal, solc_notes, empty = _run_mythril_targets(
+            repo, targets, settings,
+            output_dir=output_dir, timeout_per_target=timeout_per_target,
+        )
+
+    return _mythril_result(
+        worst, all_findings, fatal, solc_notes,
+        targets=targets, ordered=ordered, limitation=limitation, empty=empty,
+    )
+
+
+def _run_mythril_targets(
+    repo: Path,
+    targets: list[str],
+    settings: Path | None,
+    *,
+    output_dir: Path | None,
+    timeout_per_target: int,
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str]]:
+    """Analyse each target: ``(worst, findings, fatal, solc_notes, empty)``."""
+    all_findings: list[StaticAnalysisFinding] = []
+    worst = None
+    fatal: list[str] = []
+    empty: list[str] = []
+    solc_notes: list[str] = []
+    # Read once: it is a per-project fact, not a per-file one.
+    project_pin = _project_solc_pin(repo)
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
+        # Without the project's remappings solc cannot resolve a single
+        # dependency import, so every target dies at ParserError before any
+        # analysis happens. (#3311)
+        if settings is not None:
+            cmd += ["--solc-json", str(settings)]
         # Pin solc to the source pragma, or mythril compiles with its default
         # and aborts on any target that is not on that exact version. (#3306)
-        solv = _pragma_solc_version(repo / sol)
+        #
+        # Pinning alone is not enough: when py-solc-x has no binary for the
+        # pinned version it *downloads* one, from a mirror that no longer
+        # resolves. Every target then died in urllib3 with a name-resolution
+        # error and the analyzer reported zero findings for a reason that had
+        # nothing to do with the code. Stage a locally installed solc into
+        # py-solc-x's directory first, and only pin when one is available; a
+        # version this host does not have degrades to mythril's default
+        # compiler with the reason recorded, which is a narrower loss than
+        # failing every target. (#3311)
+        solv = _resolve_solc_pin(repo / sol, project_pin=project_pin)
+        env = None
         if solv:
-            cmd += ["--solv", solv]
-        _log(f"myth analyze {sol}" + (f" --solv {solv}" if solv else ""))
-        result = run(cmd, cwd=repo, timeout=timeout_per_target)
+            solcx_dir, why = ensure_solcx_version(solv)
+            if solcx_dir is not None:
+                cmd += ["--solv", solv]
+                env = {SOLCX_BINARY_PATH_VAR: str(solcx_dir)}
+            else:
+                if why not in solc_notes:
+                    solc_notes.append(why)
+                _log(f"mythril: not pinning solc {solv} for {sol}: {why}")
+        _log(f"myth analyze {sol}" + (f" --solv {solv}" if env else ""))
+        result = run(cmd, cwd=repo, timeout=timeout_per_target, env=env)
         worst = _worst_result(worst, result)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -1282,15 +1602,48 @@ def run_mythril(
         save_raw(output_dir, f"mythril-{safe_name}", combined)
 
         err = _mythril_fatal_error(result.stdout)
-        if err:
-            _log(f"mythril: {sol} FAILED — {err[:120]}")
+        if err and _MYTHRIL_NO_CONTRACT in err:
+            _log(f"mythril: {sol} holds no analysable contract, skipping")
+            empty.append(sol)
+        elif err:
+            _log(f"mythril: {sol} FAILED: {err[:120]}")
             fatal.append(f"{sol}: {err}")
 
         all_findings.extend(_parse_mythril_json(result.stdout))
 
-    _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
+    return worst, all_findings, fatal, solc_notes, empty
 
-    meta = _run_meta(worst, parsed_ok=bool(all_findings))
+
+def _mythril_result(
+    worst: object,
+    all_findings: list[StaticAnalysisFinding],
+    fatal: list[str],
+    solc_notes: list[str],
+    *,
+    targets: list[str],
+    ordered: list[str],
+    limitation: str,
+    empty: list[str] | None = None,
+) -> StaticAnalysisRun:
+    """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
+    empty = empty or []
+    analysed = [t for t in targets if t not in set(empty)]
+    _log(f"mythril: {len(all_findings)} findings across {len(analysed)} files")
+
+    meta = _run_meta(worst, parsed_ok=bool(all_findings), raw_name="mythril-*")
+    if empty:
+        # Stated, not silent: a reader still needs to know these files were
+        # never symbolically executed — just that it was vacuity, not failure.
+        limitation = (limitation + " | " if limitation else "") + (
+            f"{len(empty)} of {len(targets)} target(s) hold no analysable "
+            f"contract (interface/abstract only), so mythril skipped them: "
+            + ", ".join(empty[:8]) + (", …" if len(empty) > 8 else "")
+        )
+    if solc_notes:
+        limitation = (limitation + " | " if limitation else "") + (
+            "compiler not pinned to the source pragma on some targets: "
+            + "; ".join(solc_notes[:3])
+        )
     # A target mythril could not even compile analysed nothing. Without this the
     # run lands as status "ok" with zero findings — a hard failure filed as a
     # clean pass, which is worse than an error because nothing downstream can
@@ -1298,13 +1651,14 @@ def run_mythril(
     if fatal and not all_findings:
         meta["status"] = "error"
         meta["error"] = (
-            f"mythril failed on {len(fatal)} of {len(targets)} target(s) and "
-            f"produced no findings — this is UNKNOWN, not clean: "
+            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"target(s) and produced no findings. This is UNKNOWN, not clean: "
             + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
         )
     elif fatal:
         limitation = (limitation + " | " if limitation else "") + (
-            f"mythril failed on {len(fatal)} of {len(targets)} target(s); "
+            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"target(s); "
             f"absence of findings in those files is UNKNOWN, not clean: "
             + "; ".join(f.split(":")[0] for f in fatal[:8])
         )
@@ -1319,7 +1673,9 @@ def run_mythril(
         pathFilters=[],
         findings=all_findings,
         coverageLimitation=limitation,
-        analysedTargets=len(targets),
+        # What was actually symbolically executed — counting the interface-only
+        # files here would overstate the coverage the pass really achieved.
+        analysedTargets=len(analysed),
         totalTargets=len(ordered),
     )
 
@@ -1383,21 +1739,68 @@ def run_semgrep(
 
 # ── 4naly3er ───────────────────────────────────────────────────────────────
 
+# 4naly3er's `analyze.ts` emits each issue as
+#     ### <a name="NC-1"></a>[NC-1] <title>
+# and this matched only a bare ``## [NC-1] <title>``, which the tool has never
+# written — so every real report parsed to zero findings while the unit tests
+# passed against a sample invented in the same shape as the regex. Accept the
+# anchored form the generator actually produces, and stay lenient about the
+# heading depth and the anchor so an older report still parses.
 _ANALYSER_SEV_RE = re.compile(
-    r"^##\s+\[(?P<tag>[A-Z]+)-(?P<num>\d+)\]\s+(?P<title>.+)$",
+    r"^#{2,4}[ \t]+(?:<a\s+name=\"[^\"]*\"></a>[ \t]*)?"
+    r"\[(?P<tag>[A-Z]+)-(?P<num>\d+)\][ \t]+(?P<title>.+)$",
     re.MULTILINE,
 )
 
+# Instances are rendered as a fenced block per file:
+#     ```solidity
+#     File: contracts/Vault.sol
+#
+#     42: <source line>
+# so the file name is a header for the line numbers that follow it, not a
+# field repeated on each one. Both anchors must sit at column 0 — a wrapped
+# snippet line is indented, and stripping first would let source that happens
+# to start with ``<digits>:`` register as an instance.
+_ANALYSER_FILE_RE = re.compile(r"^File:[ \t]*(?P<file>\S+\.sol)[ \t]*$")
+_ANALYSER_SNIPPET_RE = re.compile(r"^(?P<line>\d+):[ \t]")
+
+# Older/hand-written reports put the location on a bullet instead.
 _ANALYSER_LOC_RE = re.compile(
     r"-\s+\*?\*?(?:Found in|File)?\*?\*?\s*`?(?P<file>[^\s`:]+\.sol)`?(?::(?P<line>\d+))?",
 )
 
+# `H` completes the set in 4naly3er's own `IssueTypes` enum. Without it a High
+# fell through the `.get(tag, "Informational")` default and was filed as
+# Informational — the one severity that must never be lost.
 _ANALYSER_SEV_MAP: dict[str, str] = {
+    "H": "High",
     "M": "Medium",
     "L": "Low",
     "NC": "Informational",
     "GAS": "Informational",
 }
+
+
+def _analyser_locations(body: str) -> list[tuple[str, int]]:
+    """The ``(file, line)`` pairs named in one 4naly3er issue body."""
+    found: list[tuple[str, int]] = []
+    current_file = ""
+    for raw in body.splitlines():
+        file_match = _ANALYSER_FILE_RE.match(raw)
+        if file_match:
+            current_file = file_match.group("file")
+            continue
+        snippet_match = _ANALYSER_SNIPPET_RE.match(raw)
+        if snippet_match and current_file:
+            found.append((current_file, int(snippet_match.group("line"))))
+            continue
+        bullet_match = _ANALYSER_LOC_RE.match(raw.strip())
+        if bullet_match:
+            found.append((
+                bullet_match.group("file"),
+                int(bullet_match.group("line") or 0),
+            ))
+    return found
 
 
 def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
@@ -1415,17 +1818,18 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
         raw_sev = tag
         canon_sev = _normalize_severity("4naly3er", _ANALYSER_SEV_MAP.get(tag, "Informational"))
         detector = f"4naly3er-{tag}-{sections[i + 1]}"
-        for m in _ANALYSER_LOC_RE.finditer(body):
+        locations = _analyser_locations(body)
+        for file_name, line_no in locations:
             findings.append(StaticAnalysisFinding(
                 detector=detector,
                 severity=canon_sev,
                 rawSeverity=raw_sev,
-                file=m.group("file"),
-                line=int(m.group("line")) if m.group("line") else 0,
+                file=file_name,
+                line=line_no,
                 description=title.strip()[:500],
                 confidence="",
             ))
-        if not _ANALYSER_LOC_RE.search(body):
+        if not locations:
             findings.append(StaticAnalysisFinding(
                 detector=detector,
                 severity=canon_sev,
@@ -1451,6 +1855,26 @@ def run_4naly3er(
     result = run(cmd, cwd=repo)
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
+
+    # 4naly3er's own `main` ends in `fs.writeFileSync('report.md', …)` and puts
+    # nothing but its scope list on stdout, so parsing the captured streams
+    # alone found zero findings on every run that used an unwrapped invocation
+    # — a clean 0-finding pass rather than a visible failure. The launcher in
+    # the install hint redirects the report to stdout, but a hand-rolled one
+    # (or a plain `yarn analyze`) will not, so fall back to the report file
+    # that the tool is documented to write.
+    for candidate in (repo / "report.md", Path.cwd() / "report.md"):
+        if _ANALYSER_SEV_RE.search(combined):
+            break
+        try:
+            if candidate.is_file():
+                report_md = candidate.read_text(errors="replace")
+                if _ANALYSER_SEV_RE.search(report_md):
+                    combined = f"{combined}\n{report_md}"
+                    break
+        except OSError:
+            continue
+
     save_raw(output_dir, "4naly3er", combined)
 
     # Parse the combined stream: 4naly3er may write its markdown report to
@@ -1569,13 +1993,81 @@ def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+#: A non-relative Solidity import — ``@openzeppelin/…``, ``solmate/…`` — i.e.
+#: one that only resolves through a remapping.
+_BARE_IMPORT_RE = re.compile(
+    r"""^\s*import\s+[^;]*?["'](?P<path>[^"'.][^"']*)["']""",
+    re.MULTILINE,
+)
+
+
+def _has_bare_imports(repo: Path, sol_files: list[str]) -> bool:
+    """Whether any of *sol_files* imports through a remapping prefix."""
+    for rel in sol_files:
+        try:
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _BARE_IMPORT_RE.search(text):
+            return True
+    return False
+
+
+def _absolutise_remappings(repo: Path, lines: Iterable[str]) -> list[str]:
+    """Rewrite ``prefix=target`` remappings so *target* is an absolute path.
+
+    pyrometer resolves a remapping's target relative to **the remappings file's
+    own directory**, not the project root, so handing it a file written
+    anywhere but the repo root silently pointed every dependency at a path that
+    does not exist. Absolute targets make the file's location irrelevant, which
+    is what lets it live in a temporary directory instead of being written into
+    the target repo. The trailing slash is load-bearing (``@openzeppelin/`` is a
+    directory prefix), and both ``Path`` and ``normpath`` strip it. (#3311)
+    """
+    out: list[str] = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        prefix, target = line.split("=", 1)
+        if not target:
+            continue
+        slash = "/" if target.endswith("/") else ""
+        absolute = os.path.normpath(os.path.join(str(repo), target)) + slash
+        out.append(f"{prefix}={absolute}")
+    return out
+
+
+def _pyrometer_remappings(repo: Path, workdir: Path) -> Path | None:
+    """Write an absolute-path remappings file for pyrometer, or ``None``.
+
+    Prefers the project's own ``remappings.txt``, then ``forge remappings``,
+    which resolves foundry.toml's ``remappings`` key and the ``node_modules`` /
+    ``lib`` layouts a bare file does not spell out.
+    """
+    sources: list[str] = []
+    existing = repo / "remappings.txt"
+    if existing.is_file():
+        sources = existing.read_text(encoding="utf-8", errors="replace").splitlines()
+    elif which("forge"):
+        proc = run(["forge", "remappings"], cwd=repo, timeout=120)
+        if proc.returncode == 0:
+            sources = (proc.stdout or "").splitlines()
+    mapped = _absolutise_remappings(repo, sources)
+    if not mapped:
+        return None
+    path = workdir / "remappings.txt"
+    path.write_text("\n".join(mapped) + "\n", encoding="utf-8")
+    return path
+
+
 def run_pyrometer(
     repo: Path,
     sol_files: list[str],
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``pyrometer analyze`` on contracts and parse findings."""
+    """Run ``pyrometer`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
     worst = None
     targets = sol_files[:20]
@@ -1589,31 +2081,53 @@ def run_pyrometer(
     # one made `analyze` bind to <PATH> and the real file land as an extra
     # positional, so every invocation died with "unexpected argument ... found"
     # and the tool contributed nothing while still being counted as a run.
-    remappings = repo / "remappings.txt"
-    for sol in targets:
-        cmd = ["pyrometer"]
-        if remappings.is_file():
-            cmd += ["-r", "remappings.txt"]
-        cmd.append(sol)
-        _log(f"pyrometer {sol}")
-        # pyrometer does whole-program range analysis and is genuinely slow on
-        # a real contract; 120s killed it mid-analysis on every file once the
-        # argv bug above was fixed and it actually started working.
-        result = run(cmd, cwd=repo, timeout=600)
-        worst = _worst_result(worst, result)
+    with tempfile.TemporaryDirectory(prefix="audit-core-pyrometer-") as tmp:
+        remappings = _pyrometer_remappings(repo, Path(tmp))
+        # pyrometer has no dependency resolution of its own: an unmapped
+        # `@openzeppelin/…` import is looked up beside the importing file and
+        # the process *panics* on the miss, taking every target with it. That
+        # is a missing input, not a defect in the code under analysis, so say
+        # so rather than filing 20 crashed runs as a failed analyzer. (#3311)
+        if remappings is None and _has_bare_imports(repo, targets):
+            _log("pyrometer: no remappings for non-relative imports, skipping")
+            return StaticAnalysisRun(
+                returnCode=None,
+                status="skipped",
+                error="sources import through remapping prefixes (e.g. "
+                      "@openzeppelin/) but no remappings could be resolved, and "
+                      "pyrometer panics on an unresolvable import (fix: add "
+                      "remappings.txt, or install foundry so `forge remappings` "
+                      "can derive them)",
+                tool="pyrometer",
+                command="pyrometer -r <remappings> <contracts>",
+                pathFilters=[],
+                findings=[],
+            )
 
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        safe_name = Path(sol).stem
-        save_raw(output_dir, f"pyrometer-{safe_name}", combined)
+        for sol in targets:
+            cmd = ["pyrometer"]
+            if remappings is not None:
+                cmd += ["-r", str(remappings)]
+            cmd.append(sol)
+            _log(f"pyrometer {sol}")
+            # pyrometer does whole-program range analysis and is genuinely slow
+            # on a real contract; 120s killed it mid-analysis on every file once
+            # the argv bug above was fixed and it actually started working.
+            result = run(cmd, cwd=repo, timeout=600)
+            worst = _worst_result(worst, result)
 
-        all_findings.extend(_parse_pyrometer_text(combined))
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            safe_name = Path(sol).stem
+            save_raw(output_dir, f"pyrometer-{safe_name}", combined)
+
+            all_findings.extend(_parse_pyrometer_text(combined))
 
     _log(f"pyrometer: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
-        **_run_meta(worst),
+        **_run_meta(worst, raw_name="pyrometer-*"),
         tool="pyrometer",
-        command="pyrometer analyze <contracts>",
+        command="pyrometer -r <remappings> <contracts>",
         pathFilters=[],
         findings=all_findings,
     )
@@ -1621,8 +2135,15 @@ def run_pyrometer(
 
 # ── slitherin (extra slither detectors) ────────────────────────────────────
 
-#: Pessimistic Security slitherin detector names
-SLITHERIN_DETECTORS = (
+#: Pessimistic Security slitherin detector names this used to request.
+#:
+#: Kept only as documentation of the old behaviour: it is no longer sent to
+#: slither. Four of these six names no longer exist upstream —
+#: ``pess-readonly-reentrancy`` split into ``pess-balancer-…``/``pess-curve-…``,
+#: ``pess-double-entry-token`` gained an ``-alert`` suffix, and
+#: ``pess-reentrancy-via-modifier`` / ``pess-msg-value-loop`` were dropped. See
+#: :func:`slitherin_detectors` for what runs now.
+LEGACY_SLITHERIN_DETECTORS = (
     "pess-reentrancy-via-modifier",
     "pess-msg-value-loop",
     "pess-double-entry-token",
@@ -1630,6 +2151,28 @@ SLITHERIN_DETECTORS = (
     "pess-arbitrary-call",
     "pess-readonly-reentrancy",
 )
+
+
+def slitherin_detectors() -> tuple[str, ...]:
+    """The slitherin detectors installed on this host.
+
+    Enumerated from slither's own registry rather than hardcoded. A hardcoded
+    wishlist fails *closed and silently*: slither validates every ``--detect``
+    name before it compiles anything, so a single name the installed plugin no
+    longer knows aborts the whole invocation with
+    ``ValueError: <name> is not a detector``. The run then records zero findings
+    and ``analysedTargets: null``, which is indistinguishable from a clean
+    codebase. On a real audit that cost the single highest-value automated
+    finding on the target (``pess-ecrecover`` on a hand-rolled ``ecrecover``
+    quorum check) — and ``pess-ecrecover`` was not even in the wishlist, so
+    curating the list by hand had narrowed the run twice over.
+
+    Running the installed set instead also matches the phase-3 contract: run the
+    full applicable detector surface, not a hand-picked few. The isolation this
+    buys is unchanged — a crash inside one plugin detector still degrades only
+    this run, never the builtin slither pass. (#3311)
+    """
+    return slither_plugin_detectors()
 
 
 def run_slitherin(
@@ -1648,38 +2191,96 @@ def run_slitherin(
     # matching the graceful-degradation contract every other optional tool
     # follows. (#3xxx)
     if not _slitherin_available():
-        _log("slitherin plugin not installed — skipping")
+        _log("slitherin plugin not installed, skipping")
         return StaticAnalysisRun(
             returnCode=None,
             status="skipped",
             error="slitherin plugin not installed (install: pipx inject "
-                  "slither-analyzer slitherin  — or  pip install slitherin)",
+                  "slither-analyzer slitherin, or pip install slitherin)",
             tool="slitherin",
             command="slither --detect <slitherin detectors>",
             pathFilters=path_filters,
             findings=[],
         )
-    detect_list = ",".join(SLITHERIN_DETECTORS)
-    cmd = ["slither", ".", "--detect", detect_list, "--json", "-"]
-    cmd += _filter_paths_arg(path_filters)
-    cmd += ["--no-fail"]
-    cmd += slither_compile_flags(repo)
+    detectors = slitherin_detectors()
+    # The plugin is importable but slither's registry named none of its
+    # detectors, so there is no valid --detect list to send. Guessing one is how
+    # this failed before: an unknown name aborts slither before it compiles
+    # anything, and the empty result reads as a clean codebase. Skip loudly
+    # instead. (#3311)
+    if not detectors:
+        _log("slitherin installed but no pess-* detectors enumerated, skipping")
+        return StaticAnalysisRun(
+            returnCode=None,
+            status="skipped",
+            error="slitherin is installed but `slither --list-detectors-json` "
+                  "named no pess-* detectors, so no detector list could be "
+                  "built. This is UNKNOWN, not clean.",
+            tool="slitherin",
+            command="slither --detect <slitherin detectors>",
+            pathFilters=path_filters,
+            findings=[],
+        )
+    def _slitherin_cmd(names: tuple[str, ...]) -> list[str]:
+        cmd = ["slither", ".", "--detect", ",".join(names)]
+        cmd += _filter_paths_arg(path_filters)
+        cmd += ["--no-fail"]
+        cmd += slither_compile_flags(repo)
+        return cmd
 
-    _log(f"slitherin ({len(SLITHERIN_DETECTORS)} detectors)")
-    result = run(cmd, cwd=repo)
+    cmd = _slitherin_cmd(detectors)
+    _log(f"slitherin ({len(detectors)} detectors)")
+    result, raw_json = run_slither_json(
+        cmd, repo, output_dir=output_dir, raw_name="slitherin",
+    )
+    findings = _parse_slither_json(raw_json)
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "slitherin", combined)
+    # slither runs every requested detector inside one loop, so an exception in
+    # one of them propagates out and discards the results of all the others —
+    # the run exits non-zero having reported nothing, which is indistinguishable
+    # from a clean codebase. slitherin's ``pess-nft-approve-warning`` does
+    # exactly this (``TypeError: 'LibraryCall' object is not subscriptable``).
+    # Re-run detector by detector so a crash costs only the detector that
+    # crashed, and name the casualties. (#3311)
+    crashed: list[str] = []
+    if result.returncode not in (0, None) and not findings:
+        _log("slitherin aborted as a batch, isolating detectors one at a time")
+        for name in detectors:
+            one_result, one_json = run_slither_json(
+                _slitherin_cmd((name,)),
+                repo,
+                output_dir=output_dir,
+                raw_name=f"slitherin-{name}",
+            )
+            one_findings = _parse_slither_json(one_json)
+            if one_result.returncode not in (0, None) and not one_findings:
+                crashed.append(name)
+                continue
+            findings.extend(one_findings)
+            result = one_result
+        _log(
+            f"slitherin isolation: {len(detectors) - len(crashed)} of "
+            f"{len(detectors)} detectors ran, {len(crashed)} crashed"
+        )
 
-    findings = _parse_slither_json(result.stdout)
+    meta = _run_meta(result, parsed_ok=bool(findings), raw_name="slitherin")
+    # A partial run is not a clean run. Name the detectors that examined
+    # nothing, so the zero they contributed is never read as an absence of bugs.
+    coverage_limitation = (
+        f"{len(crashed)} of {len(detectors)} slitherin detector(s) crashed and "
+        f"examined nothing, so their zero findings are UNKNOWN, not clean: "
+        f"{', '.join(crashed)}"
+    ) if crashed else ""
+
     _log(f"slitherin: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **meta,
         tool="slitherin",
         command=" ".join(cmd),
         pathFilters=path_filters,
         findings=findings,
+        coverageLimitation=coverage_limitation,
     )
 
 
@@ -2567,8 +3168,8 @@ def _find_shared_state_conflicts(
                 guardedWriters=writers["guarded"],
                 unguardedWriters=writers["unguarded"],
                 risk=risk,
-                note=" — ".join(note_parts)
-                + " — cross-function reentrancy via callback in unguarded path",
+                note=". ".join(note_parts)
+                + ". Cross-function reentrancy via callback in unguarded path",
             ))
 
     return conflicts
@@ -2674,7 +3275,7 @@ def _detect_tstore_try_catch(
                 function=f"{fn['name']}()",
                 risk="high",
                 note=f"{contract_name}.{fn['name']}() uses TSTORE lock with "
-                f"try/catch around external call — callback within try block "
+                f"try/catch around external call. A callback within the try block "
                 f"may bypass transient storage lock via controlled revert",
             ))
     return vulns
@@ -2707,7 +3308,7 @@ def _detect_upgradeable_lock_risk(
             contract=cname,
             function="",
             risk="medium",
-            note=f"{cname} uses {lock} but contract is upgradeable — "
+            note=f"{cname} uses {lock} but contract is upgradeable, so a "
             f"new implementation may omit or bypass the lock",
         ))
     return vulns
@@ -3172,7 +3773,7 @@ def run_standard_static_analyzers(
         reentrancy_lock_scope = scan_reentrancy_lock_scope(repo, scope)
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, skipping all external tools")
         return StaticAnalysis(
             runs=runs,
             customRuleSets=custom_rule_sets,
@@ -3191,7 +3792,7 @@ def run_standard_static_analyzers(
         if which("cargo"):
             runs.append(run_cargo_clippy(cargo_root, output_dir=output_dir))
         else:
-            _log("cargo not found — skipping clippy")
+            _log("cargo not found, skipping clippy")
 
         # run_cargo_audit invokes `cargo audit`, which needs `cargo` itself on
         # PATH — the standalone `cargo-audit` binary alone can't satisfy the
@@ -3200,13 +3801,13 @@ def run_standard_static_analyzers(
         if which("cargo"):
             runs.append(run_cargo_audit(cargo_root, output_dir=output_dir))
         else:
-            _log("cargo not found — skipping audit")
+            _log("cargo not found, skipping audit")
 
         if which("semgrep"):
             runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir))
             custom_rule_sets.append("p/rust")
         else:
-            _log("semgrep not found — skipping")
+            _log("semgrep not found, skipping")
 
     else:
         # ── Solidity tools ──────────────────────────────────────────────
@@ -3225,46 +3826,50 @@ def run_standard_static_analyzers(
         if which("slither"):
             runs.append(run_slither(sol_root, path_filters, output_dir=output_dir, scope=scope))
         else:
-            _log("slither not found — skipping")
+            _log("slither not found, skipping")
 
         if which("aderyn"):
             runs.append(run_aderyn(sol_root, output_dir=output_dir))
         else:
-            _log("aderyn not found — skipping")
+            _log("aderyn not found, skipping")
 
         if which("wake"):
             runs.append(run_wake(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("wake not found — skipping")
+            _log("wake not found, skipping")
 
         if which("solhint"):
             runs.append(run_solhint(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("solhint not found — skipping")
+            _log("solhint not found, skipping")
 
         # Layer 3: research / specialized
-        if which("myth"):
-            addr_targets = _scope_addresses(scope) if not sol_files else []
-            runs.append(run_mythril(
-                sol_root, sol_files_rooted, addresses=addr_targets, output_dir=output_dir))
-        else:
-            _log("mythril not found — skipping")
+        #
+        # mythril is NOT run here. It is symbolic execution — minutes per
+        # contract against seconds for everything above, and self-capped at 10
+        # targets because it cannot cover a codebase — so bundling it made this
+        # whole pass as slow as its slowest member and pushed it past the MCP
+        # foreground limit, delaying the fast analyzers triage actually keys
+        # off. It is its own registered p3 pass now: `mythril_analysis` /
+        # `audit-core mythril-analysis`, folding into the same
+        # static-analysis.json. Still ledger-tracked, so it cannot silently sit
+        # out — only deliberately deferred. (#3334)
 
         # Layer 2: competition / specialised
         if which("4naly3er"):
             runs.append(run_4naly3er(sol_root, output_dir=output_dir))
         else:
-            _log("4naly3er not found — skipping")
+            _log("4naly3er not found, skipping")
 
         if which("c4udit"):
             runs.append(run_c4udit(sol_root, output_dir=output_dir))
         else:
-            _log("c4udit not found — skipping")
+            _log("c4udit not found, skipping")
 
         if which("pyrometer"):
             runs.append(run_pyrometer(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
-            _log("pyrometer not found — skipping")
+            _log("pyrometer not found, skipping")
 
         # Slitherin runs as a slither plugin — need slither present
         if which("slither"):
@@ -3274,14 +3879,14 @@ def run_standard_static_analyzers(
         if which("olympix"):
             runs.append(run_olympix(sol_root, output_dir=output_dir))
         else:
-            _log("olympix not found — skipping")
+            _log("olympix not found, skipping")
 
         # Layer 4: meta-frameworks
         if which("semgrep"):
             runs.append(run_semgrep(sol_root, output_dir=output_dir))
             custom_rule_sets.append("p/smart-contracts")
         else:
-            _log("semgrep not found — skipping")
+            _log("semgrep not found, skipping")
 
     # ── normalize wrapped-tool lints into the code-hygiene class (#1592) ──
     # Route the already-produced Slither / Solhint / SMTChecker hygiene lints
@@ -3320,7 +3925,7 @@ def run_standard_static_analyzers(
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.1.1 — Standard Static Analyzers ===",
+        "=== Phase 3.1.1: Standard Static Analyzers ===",
         "",
         f"Tools run: {len(runs)}",
         f"Total findings: {total}",

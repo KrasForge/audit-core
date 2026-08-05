@@ -526,8 +526,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     p_run = sub.add_parser(
         "cairo-run",
-        help="One-command Cairo pipeline: init → fingerprint → threat-model → "
-             "detect → exploit-gen → cairo-prove → findings bridge",
+        help="One-command Cairo pipeline: init, fingerprint, threat-model, "
+             "detect, exploit-gen, cairo-prove, then findings bridge",
     )
     p_run.add_argument("contract", type=Path, help="Path to the Cairo contract / package")
     p_run.add_argument("--abi", type=Path, default=None, help="Explicit ABI JSON path")

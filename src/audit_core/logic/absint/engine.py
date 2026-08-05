@@ -804,13 +804,13 @@ class ContractFixpointResult(Generic[A]):
     def notes(self) -> str:
         """One line an artifact can carry: what was proven, under what."""
         if not self.converged:
-            note = (f"no contract invariant established after {self.rounds} round(s) — "
-                    "the state below is not a post-fixpoint and proves nothing")
+            note = (f"no contract invariant established after {self.rounds} round(s). "
+                    "The state below is not a post-fixpoint and proves nothing")
         else:
             note = (f"contract fixpoint over {len(self.state)} storage cell(s) reached "
                     f"in {self.rounds} round(s)")
         if self.reentrancy == NON_REENTRANT and self.reentry_points:
-            note += ("; assumes the non-reentrant fragment — it does not hold under "
+            note += ("; assumes the non-reentrant fragment, which does not hold under "
                      "mid-transition reentry, and "
                      f"{', '.join(self.reentry_points)} make external calls")
         elif self.reentry_points:
@@ -960,7 +960,7 @@ def contract_fixpoint(
             narrowing_rounds += 1
 
     if withheld:
-        degraded["base domain publishes no ⊤ — a write could not be havocked"] = None
+        degraded["base domain publishes no ⊤, so a write could not be havocked"] = None
     return ContractFixpointResult(
         state=state,
         rounds=rounds,

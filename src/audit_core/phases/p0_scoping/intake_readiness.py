@@ -427,14 +427,14 @@ def _roe_gate_state(terms: dict | None) -> tuple[bool, bool, str]:
     terms = _as_dict(terms)
     gate = _as_str(terms.get("roeGate")).strip().lower()
     if not gate:
-        return False, False, ("engagement-terms.roeGate not recorded — "
-                              "run Phase 0.8 (engagement-terms)")
+        return False, False, ("engagement-terms.roeGate not recorded. "
+                              "Run Phase 0.8 (engagement-terms)")
     if gate == "pass":
         return True, True, "engagement-terms.roeGate=pass"
     gaps = [g for g in _as_list(terms.get("blockingGaps")) if isinstance(g, str)]
     detail = f"engagement-terms.roeGate={gate}"
     if gaps:
-        detail += " — " + "; ".join(gaps[:3])
+        detail += ": " + "; ".join(gaps[:3])
         if len(gaps) > 3:
             detail += f"; +{len(gaps) - 3} more"
     return False, True, detail
@@ -481,7 +481,7 @@ def compute_readiness(
         items.append(ReadinessItem(
             item=name, passed=passed, blocking=blocks, detail=detail))
         if not passed and blocks:
-            blocking.append(f"{name} — {detail}")
+            blocking.append(f"{name}: {detail}")
 
     gate = "pass" if not blocking else "fail"
     return DocumentationReadiness(
@@ -513,6 +513,6 @@ def run_intake(
         f"blocking={len(dr.blockingGaps)}"
     )
     if dr.gate == "fail":
-        intake.notes = ("readiness gate FAIL — do not start the clock; "
-                        "return blocking gaps to the client")
+        intake.notes = ("readiness gate FAIL: do not start the clock. "
+                        "Return the blocking gaps to the client")
     return intake

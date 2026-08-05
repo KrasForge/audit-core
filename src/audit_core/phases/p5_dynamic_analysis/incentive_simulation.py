@@ -529,7 +529,7 @@ _TEMPLATES: tuple[_Template, ...] = (
         "honest is dominant at deviationGain <= 0 (the mechanism is "
         "incentive-compatible: no unilateral deviation strictly beats honest)",
         "the protocol assumed honest participation is the dominant strategy, but a "
-        "unilateral deviation strictly beats it under the modelled payoffs — honest "
+        "unilateral deviation strictly beats it under the modelled payoffs, so honest "
         "is neither dominant nor Nash-stable (22.1, general rational deviation)"),
     _Template(
         "auction-gaming", "22.9", "Auction / mechanism gaming (sniping / collusion)",
@@ -734,7 +734,7 @@ def run_incentive_simulation(
     if not engaged:
         notes_prefix = (
             "the economic lane never engaged: no protocol category, no flagged "
-            "economic signal and no value-flow text to route on — this is not "
+            "economic signal and no value-flow text to route on. This is not "
             "\"ran and found nothing\". "
         )
     else:
@@ -744,15 +744,15 @@ def run_incentive_simulation(
         "review lane; 5D surfaces strategies (a positive profit delta where the "
         "protocol assumed non-positive), it does not prove severity. Each carries "
         "the payoff parameters and the break-even assumption under which honest "
-        "becomes dominant — tune them via --params or the upstream artefacts. "
+        "becomes dominant. Tune them via --params or the upstream artefacts. "
         "Provenance is carried in each strategy's confidence: 'candidate' means at "
         "least one of its payoff signals was supplied by a real source (upstream "
         "artefact / actors.json / --params), whereas 'default-assumption' means "
         "the row rests purely on the adversarial-plausible _DEFAULTS because no "
-        "economic signal was provided for it — a category-level hypothesis to "
+        "economic signal was provided for it, a category-level hypothesis to "
         "verify, not a measured finding; supply the signal to promote it to a "
         "candidate (#1679). "
-        "The dynamic rows (22.4/22.5/22.10/22.11) also carry a fidelityModel — a "
+        "The dynamic rows (22.4/22.5/22.10/22.11) also carry a fidelityModel, a "
         "concrete parameterized scenario (withdrawal-queue solvency, reflexive "
         "price path, reward extraction ratio, tokenomics runway) for the 4.5 lane; "
         "on a default-assumption row that scenario likewise rests on the defaults. "
@@ -761,7 +761,7 @@ def run_incentive_simulation(
     if default_assumption_rows:
         notes += (
             f" ({default_assumption_rows} of {len(strategies)} surfaced "
-            "strategies rest on default assumptions — no economic signal was "
+            "strategies rest on default assumptions. No economic signal was "
             "supplied for those rows.)"
         )
     result = IncentiveSimResults(
@@ -803,7 +803,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
             method="adversarial", tool="incentive-simulation",
             target=result.get("protocolType", ""), property=s.get("bugClass", ""),
             result="candidate", counterexample=seq,
-            notes=(f"[lane: incentive-simulation] {s.get('title', '')} — honest "
+            notes=(f"[lane: incentive-simulation] {s.get('title', '')}: honest "
                    f"{s.get('honestPayoff')} vs adversarial "
                    f"{s.get('adversarialPayoff')} (delta {s.get('profitDelta')}); "
                    f"{s.get('assumption', '')}"))))

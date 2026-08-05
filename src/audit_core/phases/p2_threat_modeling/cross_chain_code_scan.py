@@ -124,11 +124,19 @@ def _line_of(text: str, offset: int) -> int:
 # word-final group carries the trailing `\b`. (#2511)
 
 # Solidity cross-chain message sending
+#: Every name below is a VENDOR's: LayerZero, CCIP, Hyperlane, Stargate. A
+#: bridge that defines its own message format matches none of them, so the world
+#: model reported "no cross-chain message patterns found" for a contract with
+#: five outbound events and three signature-gated inbound handlers — the exact
+#: target class the model exists to describe. The vendor-neutral alternates
+#: below key on the SHAPE instead: an outbound message is an event carrying a
+#: sequence number, an inbound one is a handler named for a submission. (#3313)
 _MSG_SEND_SOL = re.compile(
     r"\b(?:(?:_lzSend|lzSend|endpoint\.send|"
     r"ILayerZeroEndpoint.*\.send|sendMessage|ccipSend|"
     r"IBridge.*\.send|IMailbox.*\.dispatch|"
-    r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens)\b"
+    r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens|"
+    r"sendTo[A-Z]\w*|depositFor|lockAndSend)\b"
     r"|(?:send|_send|_dispatch)\s*\()",
     re.IGNORECASE,
 )
@@ -137,8 +145,18 @@ _MSG_RECV_SOL = re.compile(
     r"\b(?:(?:lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
     r"_nonblockingLzReceive|ccipReceive|handleReceiveMessage|handleReceive|"
     r"handle\s*\(\s*uint32|onOFTReceived|sgReceive|_credit|"
-    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\b"
+    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived|"
+    r"submitBatch|submitLogicCall|processBatch|executeMessage|"
+    r"claimTokens|mintFromRemote)\b"
     r"|_execute\s*\()",
+)
+
+#: An outbound message with no vendor SDK: an event whose payload carries a
+#: monotonic sequence number, which is what the counterparty orders on.
+_MSG_SEND_EVENT_SOL = re.compile(
+    r"emit\s+\w*(?:Event|Sent|Deposit|Locked|Executed|Updated)\w*\s*\([^;]*"
+    r"\b\w*(?:[Nn]once|[Ss]equence|[Ss]eqNum)\w*\b",
+    re.DOTALL,
 )
 # Nonce checking
 _NONCE_CHECK_SOL = re.compile(
@@ -409,6 +427,7 @@ def scan_message_patterns(
 
     patterns_sol: list[tuple[re.Pattern[str], str]] = [
         (_MSG_SEND_SOL, "send"),
+        (_MSG_SEND_EVENT_SOL, "send"),
         (_MSG_RECV_SOL, "receive"),
         (_NONCE_CHECK_SOL, "nonce-check"),
         (_GUID_CHECK_SOL, "guid-check"),
@@ -1243,7 +1262,7 @@ def _detect_weak_dvn_threshold(
             description=(
                 "LayerZero ULN security stack configured below a safe DVN "
                 "threshold (single/zero required DVN); one faulty or "
-                "compromised DVN can unilaterally verify — forge or censor — "
+                "compromised DVN can unilaterally verify, forge or censor "
                 "a cross-chain message"
             ),
             hypothesis=(
@@ -1318,7 +1337,7 @@ def _detect_compose_ordering_review(
             snippet=line_text.strip()[:200],
             description=(
                 f"lzCompose handler {guard_note}. LayerZero-v2 separate-compose "
-                f"delivery makes ordering/reentrancy — not revert-blocking — "
+                f"delivery makes ordering/reentrancy, not revert-blocking, "
                 f"the relevant risk axis (manual-review item, bug class 11.14)"
             ),
             hypothesis=(
@@ -1506,7 +1525,7 @@ def _detect_cross_chain_relay_risk(
             snippet=hit.snippet,
             description=(
                 f"Contract {contract} both sends and receives cross-chain "
-                f"messages and is on a cross-contract call path — "
+                f"messages and is on a cross-contract call path: "
                 f"relay/bridge pattern requires accounting review"
             ),
             hypothesis=(
