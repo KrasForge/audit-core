@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 233 subcommands (233 core +
+The complete `audit-core` command surface: 235 subcommands (235 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -129,6 +129,7 @@ architecture, lineage) plus the signature-level `skeleton`. See
 | `source-level-arch-viz` | `slv`, `source-level-viz` | Source-level architecture visualization, writes `visualizations.json` |
 | `storage-layout-viz` | `stv` | Storage layout visualization, writes `visualizations.json` |
 | `storage-layout-diff` | `sld` | Diff two storage layouts for upgrade safety, writes `storage-layout-diff.json` |
+| `storage-slot-map` | `ssm` | Symbolic storage-slot map: every access as the address it writes (declared + assembly + ERC-7201), writes `visualizations.json` |
 | `bytecode-arch-viz` | `bav` | Bytecode-side architecture visualization, writes `visualizations.json` |
 | `graph-analysis` | `ga` | Parse graph artifacts, extract structural facts, writes `graph-analysis.json` |
 | `erc-compliance-diff` | `ercc`, `erc-compliance` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch), writes `erc-compliance.json` |
@@ -387,7 +388,7 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 69 source-level detectors are the `*-scan` producers that fold
+The 70 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -419,7 +420,8 @@ reconciled against the live registry; never infer a sub-group from this section.
 `stuck-value-scan`, `conservation-scan`, `effect-scan`
 
 **Storage, EVM semantics & compiler:**
-`storage-scan`, `encoding-scan`, `transient-scan`, `selfdestruct-scan`,
+`storage-scan`, `slot-alias-scan`, `encoding-scan`, `transient-scan`,
+`selfdestruct-scan`,
 `context-hazard-scan`, `pragma-scan`, `unicode-scan`, `randomness-scan`,
 `vrf-scan`, `signature-scan`, `vyper-scan`
 

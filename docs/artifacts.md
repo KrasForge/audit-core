@@ -253,7 +253,8 @@ Rendered call/inheritance/sequence graphs, storage maps, CFG/DFG, decompilations
 | Field | Type | Notes |
 |---|---|---|
 | `callGraphs` / `inheritanceGraphs` / `sequenceDiagrams` | `list[VisualizationEntry]` | Diagram assets |
-| `storageMaps` | `list[StorageMapEntry]` | Storage layout maps |
+| `storageMaps` | `list[StorageMapEntry]` | Storage layout maps (rendered, sequential) |
+| `storageSlotMap` | `dict` | Symbolic slot map (#3352): every access as the address it writes, including assembly `sstore` and ERC-7201 bases. Carries the keccak-injectivity assumption; an irreducible slot is `unknown` |
 | `cfgs` / `dfgs` / `decompilations` | `list[…]` | Flow/decomp assets |
 
 ### `erc-compliance.json`: `ErcComplianceMatrix`
@@ -287,6 +288,7 @@ Upgrade-safety storage-slot diff between two commits.
 | `diffs` | `list[StorageSlotDiff]` | Per-slot changes |
 | `gapExhausted` / `gapUndersized` | `list[str]` | `__gap` issues |
 | `newSlotCollisions` / `namespaceCollisions` | `list[str]` | Collision risks |
+| `assemblySlotDrift` | `list[str]` | Assembly-computed slots that moved across the upgrade, which the declared layout cannot see (#3352) |
 | `safe` | `bool` | Upgrade-safe verdict |
 
 ### `zk-provenance.json`: `ZkProvenance`

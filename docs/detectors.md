@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **69 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **70 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
@@ -586,6 +586,19 @@ live balance, both broken by a forced `selfdestruct` send or a token donation.
 Flags deleting a whole mapping (a silent no-op that leaves every entry) and an
 uninitialized struct-typed storage local (aliases slot zero, corrupts state).
 
+**`slot_alias_scan`**: tag `storage-aliasing`. Symbolic storage-slot aliasing:
+two accesses alias iff their symbolic addresses can be equal (#3352).
+`proxy-implementation-slot-clash` (H/H), `assembly-slot-aliases-declared` (H/M),
+`erc7201-namespace-collision` (H/H), `erc7201-noncanonical-base` (M/M),
+`state-after-storage-gap` (M/M).
+Flags a delegatecalling contract that also declares sequential state (the
+implementation counts from zero into the same space), an `sstore` whose reduced
+slot lands inside a declared variable's region, a namespace pinned to something
+other than `keccak256(keccak256(id) - 1) & ~0xff`, two namespaces whose structs
+overlap, and a variable declared past `__gap`. Every verdict carries the
+keccak-injectivity assumption, and an assembly slot that does not reduce is
+reported `unknown` in the p1 slot map rather than raised as a finding.
+
 ## Compiler & pragma
 
 **`pragma_scan`**: tag `compiler-safety`. Solidity build configuration.
@@ -704,7 +717,7 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector, MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`,
-  the 59 curated modules (60 passes) as the zero-false-positive sweep
+  the 60 curated modules (61 passes) as the zero-false-positive sweep
   (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
@@ -714,7 +727,7 @@ vulnerabilities).
   (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
   anything. An empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 69 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 70 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

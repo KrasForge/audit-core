@@ -1457,6 +1457,12 @@ class Visualizations(_Artefact):
     sequenceDiagrams: list[VisualizationEntry] = field(default_factory=list)
     flattenedFiles: list[VisualizationEntry] = field(default_factory=list)
     storageMaps: list[StorageMapEntry] = field(default_factory=list)
+    # The SYMBOLIC slot map (#3352): every storage access as the address it
+    # writes, including the assembly `sstore` the compiler's layout cannot see
+    # and the ERC-7201 namespace `storageMaps` renders as an empty diagram.
+    # Carries the keccak-injectivity assumption every downstream disjointness
+    # claim rests on.
+    storageSlotMap: dict = field(default_factory=dict)
     cfgs: list[CfgEntry] = field(default_factory=list)
     dfgs: list[DfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
@@ -1492,6 +1498,11 @@ class StorageLayoutDiffReport(_Artefact):
     gapUndersized: list[str] = field(default_factory=list)
     newSlotCollisions: list[str] = field(default_factory=list)
     namespaceCollisions: list[str] = field(default_factory=list)
+    # Assembly-computed slots that moved across the upgrade (#3352). The declared
+    # layout cannot see these at all — solc does not know an `sstore` to a
+    # computed slot happened — so a proxy whose assembly slot drifted read as a
+    # clean diff. Fed from the symbolic slot map.
+    assemblySlotDrift: list[str] = field(default_factory=list)
     safe: bool = True
     notes: str = ""
 
