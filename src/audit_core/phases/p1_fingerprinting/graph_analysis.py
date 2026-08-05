@@ -1815,7 +1815,7 @@ _EXCLUDED_SOURCE_DIRS = frozenset({
 _RE_CONTRACT_LIKE = re.compile(r"^[A-Za-z_]\w*$")
 #: Diagram-filename stems that are tool names, never contract names. (#2708)
 _TOOL_FILENAME_HINTS = frozenset({
-    "slither", "surya", "solgraph", "sol2uml", "evm-cfg",
+    "slither", "surya", "sol2uml", "evm-cfg",
     "call-graph", "callgraph", "inheritance", "graph", "cfg",
 })
 
@@ -1823,7 +1823,8 @@ _TOOL_FILENAME_HINTS = frozenset({
 def _contract_hint_from_filename(rel_path: str) -> str:
     """A contract-name hint from a diagram filename, or ``""``. (#2708)"""
     stem = Path(rel_path).name.split(".")[0]
-    # solgraph flattens the source path into the filename: `src_Vault` → `Vault`.
+    # Some producers flatten the source path into the filename:
+    # `src_Vault` → `Vault`.
     if "_" in stem and not stem.startswith("_"):
         tail = stem.rsplit("_", 1)[-1]
         if _RE_CONTRACT_LIKE.match(tail) and tail[:1].isupper():
@@ -3373,11 +3374,11 @@ def run_graph_analysis(
         else:
             edges = parse_mermaid_flowchart_file(path)
         # Prefix bare (dotless) function nodes with a contract hint from the file
-        # name so solgraph-style call graphs aren't left dotless (which zeroed
+        # name so flattened call graphs aren't left dotless (which zeroed
         # cross-contract detection). Already-qualified nodes are unchanged. (#937)
         # The hint is a CONTRACT name, so a diagram filename that is not one
         # must not be used: `slither-call-graph.dot` labelled every dotless node
-        # `slither-call-graph.f`, and solgraph's `src_Vault.dot` labelled them
+        # `slither-call-graph.f`, and a flattened `src_Vault.dot` labelled them
         # `src_Vault.f` — mislabelling every internal call in the graph. Only a
         # filename that reads like a Solidity identifier is trusted, and a
         # `src_`-style path-flattened stem is reduced to its last segment. (#2708)

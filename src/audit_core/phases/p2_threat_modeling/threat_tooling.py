@@ -4,7 +4,6 @@ Phase 2.1.4 — Threat Modeling Tooling
 Runs external threat-modeling and property-specification tools:
   - threagile  (YAML → risk report)
   - pytm       (Python → DFD diagrams)
-  - threatspec (annotation scanning)
   - scribble   (Solidity annotation → instrumented contracts)
   - echidna    (property-based fuzzing config)
   - certora    (CVL formal spec scaffold)
@@ -263,33 +262,6 @@ def run_pytm(
         _log(f"pytm model script failed (exit {result.returncode}), no DFD")
     else:
         _log("pytm produced no output")
-    return None
-
-
-def run_threatspec(
-    repo: Path,
-    output_dir: Path,
-) -> str | None:
-    """Run ``threatspec`` to scan annotations in source code."""
-    if not which("threatspec"):
-        _log("threatspec not found, skipping")
-        return None
-
-    result = run(
-        ["threatspec", "report", str(repo)],
-        cwd=repo,
-        timeout=120,
-    )
-    save_raw(output_dir, "threatspec", result.stdout + result.stderr)
-
-    if result.stdout.strip():
-        out_file = output_dir / "threatspec-report.md"
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(result.stdout)
-        _log("threatspec report generated")
-        return str(out_file.relative_to(output_dir))
-
-    _log("threatspec produced no output")
     return None
 
 
@@ -1770,7 +1742,6 @@ def run_threat_tooling(
         new_clusters.extend(threagile_clusters)
 
         tool_outputs["pytm"] = run_pytm(repo, tool_dir)
-        tool_outputs["threatspec"] = run_threatspec(repo, tool_dir)
 
         # AI-assisted STRIDE
         stride_clusters = run_stride_gpt(repo, tool_dir)

@@ -21,7 +21,6 @@ from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
     run_slither_inheritance_graph,
     run_sol2seq,
     run_sol2uml_class,
-    run_solgraph,
     run_source_level_arch_viz,
     run_surya_graph,
     run_surya_inheritance,
@@ -259,31 +258,6 @@ class TestRunSlitherInheritanceGraph:
         assert list(tmp_path.glob("*.dot")) == []
 
 
-class TestRunSolgraph:
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=False)
-    def test_skip_when_not_installed(self, mock_which, tmp_path):
-        assert run_solgraph(tmp_path, tmp_path, tmp_path) == []
-
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run")
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
-    def test_success(self, mock_which, mock_run, tmp_path):
-        _make_sol(tmp_path)
-        out_dir = tmp_path / "viz"
-        out_dir.mkdir()
-        mock_run.return_value = _fake_run_ok("digraph { f1 -> f2 }")
-        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
-        assert len(entries) == 1
-        assert entries[0].tool == "solgraph"
-        assert entries[0].format == "dot"
-
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run", return_value=_fake_run_empty())
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
-    def test_empty_output(self, mock_which, mock_run, tmp_path):
-        _make_sol(tmp_path)
-        entries = run_solgraph(tmp_path, tmp_path / "src", tmp_path)
-        assert entries == []
-
-
 class TestRunSol2seq:
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=False)
     def test_skip_when_not_installed(self, mock_which, tmp_path):
@@ -378,7 +352,6 @@ class TestRunSourceLevelArchViz:
             mock_soroban.assert_called_once()
 
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_sol2seq", return_value=[])
-    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_solgraph", return_value=[])
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_slither_inheritance_graph", return_value=None)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_slither_call_graph", return_value=None)
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_surya_inheritance")
@@ -386,7 +359,7 @@ class TestRunSourceLevelArchViz:
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.run_sol2uml_class")
     def test_collects_tool_outputs(
         self, mock_sol2uml, mock_surya_g, mock_surya_i,
-        mock_sl_cg, mock_sl_ig, mock_solgraph, mock_sol2seq, tmp_path,
+        mock_sl_cg, mock_sl_ig, mock_sol2seq, tmp_path,
     ):
         _make_sol(tmp_path)
         out = tmp_path / "out"
@@ -465,23 +438,6 @@ _MOD = "audit_core.phases.p1_fingerprinting.source_level_arch_viz"
 
 class TestPerFileNameCollision:
     """#1768 MEDIUM: per-file outputs must not collide on basename."""
-
-    @patch(f"{_MOD}.run")
-    @patch(f"{_MOD}.which", return_value=True)
-    def test_solgraph_no_basename_collision(self, mock_which, mock_run, tmp_path):
-        # Same basename in two directories used to both write solgraph/Vault.dot.
-        _make_sol(tmp_path, "src/v1/Vault.sol")
-        _make_sol(tmp_path, "src/v2/Vault.sol")
-        out_dir = tmp_path / "viz"
-        out_dir.mkdir()
-        mock_run.return_value = _fake_run_ok("digraph { f1 -> f2 }")
-
-        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
-
-        assert len(entries) == 2
-        # Distinct output paths, and both files actually survive on disk.
-        assert len({e.path for e in entries}) == 2
-        assert len(list((out_dir / "solgraph").glob("*.dot"))) == 2
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which", return_value=True)
@@ -743,7 +699,7 @@ class TestRunnerExitCodes:
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which", return_value=True)
-    def test_solgraph_and_sol2seq_skip_failed_files(
+    def test_sol2seq_skips_failed_files(
         self, mock_which, mock_run, tmp_path,
     ):
         # (#2892)
@@ -752,12 +708,11 @@ class TestRunnerExitCodes:
         out_dir.mkdir()
         mock_run.return_value = _fake_run_fail(stdout="digraph { f1 -> ")
 
-        assert run_solgraph(tmp_path, tmp_path / "src", out_dir) == []
         assert run_sol2seq(tmp_path, tmp_path / "src", out_dir) == []
 
 
 class TestPerFileToolsSkipVendoredDirs:
-    """#2893: solgraph / sol2seq / forge-flatten used a raw ``rglob("*.sol")``,
+    """#2893: sol2seq / forge-flatten used a raw ``rglob("*.sol")``,
     so a repo-root fallback source root graphed every dependency file."""
 
     @staticmethod
@@ -766,21 +721,6 @@ class TestPerFileToolsSkipVendoredDirs:
         _make_sol(repo, "lib/forge-std/src/Test.sol")
         _make_sol(repo, "node_modules/@openzeppelin/contracts/ERC20.sol")
         _make_sol(repo, "out/Compiled.sol")
-
-    @patch(f"{_MOD}.run")
-    @patch(f"{_MOD}.which", return_value=True)
-    def test_solgraph_only_in_scope_files(self, mock_which, mock_run, tmp_path):
-        # One 60-second subprocess per vendored file, and the dependency graphs
-        # then skew every Phase 1.7.5 cross-contract statistic. (#2893)
-        self._monorepo(tmp_path)
-        out_dir = tmp_path / "viz"
-        out_dir.mkdir()
-        mock_run.return_value = _fake_run_ok("digraph { f1 -> f2 }")
-
-        entries = run_solgraph(tmp_path, tmp_path, out_dir)
-
-        assert [e.scope for e in entries] == ["packages/core/contracts/Vault.sol"]
-        assert mock_run.call_count == 1
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which", return_value=True)
@@ -1098,7 +1038,7 @@ class TestInScopeFileOrderIsStable:
         out_dir.mkdir()
         mock_run.return_value = _fake_run_ok("digraph { a -> b }")
 
-        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
+        entries = run_sol2seq(tmp_path, tmp_path / "src", out_dir)
 
         assert [e.scope for e in entries] == [
             "src/alpha/A.sol", "src/mid/M.sol", "src/zeta/Z.sol",
@@ -1487,28 +1427,6 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which", return_value=True)
-    def test_solgraph_raw_keeps_tool_diagnostics(self, mock_which, mock_run, tmp_path):
-        # solgraph installed but erroring on every file wrote its reason to
-        # stderr; raw/solgraph.txt recorded only "generated 0 per-file call
-        # graphs", so nothing in the artifact separated that from "not
-        # installed" or "no .sol files". (#3250)
-        _make_sol(tmp_path, "src/Vault.sol")
-        out_dir = tmp_path / "viz"
-        out_dir.mkdir()
-        mock_run.return_value = subprocess.CompletedProcess(
-            [], 1, stdout="", stderr="ParserError: unsupported pragma",
-        )
-
-        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
-
-        assert entries == []
-        raw = (out_dir / "raw" / "solgraph.txt").read_text()
-        assert "ParserError: unsupported pragma" in raw
-        assert "src/Vault.sol" in raw
-        assert "exit 1" in raw
-
-    @patch(f"{_MOD}.run")
-    @patch(f"{_MOD}.which", return_value=True)
     def test_sol2seq_raw_keeps_tool_diagnostics(self, mock_which, mock_run, tmp_path):
         # Same for the sequence-diagram producer. (#3250)
         _make_sol(tmp_path, "src/Vault.sol")
@@ -1549,9 +1467,9 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
-        assert run_solgraph(tmp_path, tmp_path / "src", out_dir) == []
+        assert run_sol2seq(tmp_path, tmp_path / "src", out_dir) == []
 
-        raw = (out_dir / "raw" / "solgraph.txt").read_text()
+        raw = (out_dir / "raw" / "sol2seq.txt").read_text()
         assert "no in-scope .sol files" in raw
 
     # The note is built through `tool_skip_reason`, which re-probes PATH via
@@ -1577,7 +1495,7 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
 
         assert result.callGraphs == []
         assert "Phase 1.7.1 tools skipped:" in result.notes
-        for binary in ("sol2uml", "surya", "slither", "solgraph", "sol2seq", "forge"):
+        for binary in ("sol2uml", "surya", "slither", "sol2seq", "forge"):
             assert binary in result.notes
         assert "not found on PATH" in result.notes
 

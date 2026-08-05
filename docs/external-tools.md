@@ -102,11 +102,9 @@ The categories and phase wiring below are exactly those in
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | Heimdall | `heimdall` | 1, 3 | EVM bytecode decompiler / analysis toolkit |
-| Ethpector | `ethpector` | 1, 3 | Bytecode inspection: selector/account/storage recovery |
 | EVMole | `evmole` | 1, 3 | Function-selector and ABI extraction from bytecode |
 | evm-cfg-builder | `evm-cfg-builder` | 1, 3 | Control-flow-graph recovery from bytecode |
 | Ethersolve | `ethersolve` | 1, 3 | CFG + opcode-level bytecode analysis |
-| Erever | `erever` | 1 | Bytecode disassembler / tracer |
 
 ### Visualization (4)
 
@@ -114,10 +112,11 @@ The categories and phase wiring below are exactly those in
 |---|---|---|---|
 | sol2uml | `sol2uml` | 1 | UML class diagrams from Solidity source |
 | Surya | `surya` | 1, 3 | Call graphs, inheritance graphs, function summaries |
-| Solgraph | `solgraph` | 1 | Control-flow DOT graph of a contract |
 | sol2seq | `sol2seq` | 1 | Sequence diagrams from Solidity call flows |
 
 > Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary.
+> Solgraph was removed: unmaintained since 2022 and it crashes at module load on
+> any current Node, so no install could make it run.
 
 ### Dynamic / fuzzing (7)
 
@@ -236,10 +235,10 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness, the runtime backbone (+ posture-B fork-validation) |
 | `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
 | `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
-| `ethpector`, `evm-cfg-builder`, `erever` | 1/3 | pipx/pip | Bytecode decompile / CFG / selector+ABI recovery for verified-source-less targets |
+| `evm-cfg-builder` | 1/3 | pipx/pip | CFG recovery for verified-source-less targets |
 | `evmole` | 1/3 | npm | Function-selector & ABI extraction from bytecode |
 | `heimdall` | 1/3 | `get.heimdall.rs` (bifrost) | EVM bytecode decompiler / analysis toolkit |
-| `sol2uml`, `surya`, `solgraph` | 1/3 | npm | UML / call-and-inheritance graphs |
+| `sol2uml`, `surya` | 1/3 | npm | UML / call-and-inheritance graphs |
 | `sol2seq` | 1 | pipx/pip | Sequence diagrams from Solidity call flows |
 | `nashpy`, `radcad` | 5/6 | pip (`audit-core[sim]`) | Equilibrium mixed-strategy enrichment + radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
 | `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |

@@ -34,10 +34,10 @@ class ToolSpec:
     liveness: tuple[str, ...] = ("--version",)
 
 
-# A tool can be on PATH and still be incapable of running: solgraph 1.0.2 dies
-# in `commander` before parsing argv, and threatspec dies importing the
-# `pkg_resources` that setuptools>=81 removed. Both answered `which`, so both
-# reported ✓ and were only discovered when a phase produced nothing.
+# A tool can be on PATH and still be incapable of running: evm-cfg-builder was
+# installed here and died importing the `pkg_resources` that setuptools>=81
+# removed. It answered `which`, so it reported ✓ across p1 and p3 and was only
+# discovered when those phases produced nothing.
 #
 # The probe cannot key on the exit code: plenty of healthy tools reject
 # `--version` outright (gambit answers "unexpected argument", c4udit "flag
@@ -150,14 +150,6 @@ TOOLS: list[ToolSpec] = [
     # ── Bytecode ─────────────────────────────────────────────────────────
     ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})"),
-    # Ethpector pins mythril 0.22.40, which drags in pysha3 — unbuildable on
-    # Python 3.12+ (it includes the removed pystrhex.h) — and py-evm 0.5.0a1,
-    # which needs a pre-release of trie. Hence the explicit 3.10 + --prerelease;
-    # the venv also needs setuptools because mythril's `eth` imports
-    # pkg_resources. A bare `pipx install ethpector` cannot resolve.
-    ToolSpec("Ethpector", "ethpector", "Bytecode", ("p1", "p3"),
-             install=("pipx install --python 3.10 --pip-args=--prerelease=allow "
-                      "ethpector && pipx inject ethpector 'setuptools<81'")),
     # EVMole ships *bindings*, never an executable: the npm/PyPI/crates packages
     # are all libraries (`cargo install evmole` errors "has no binaries"). The
     # old `npm install -g evmole` hint could therefore never satisfy a PATH
@@ -179,20 +171,16 @@ TOOLS: list[ToolSpec] = [
                       "&& printf '#!/bin/sh\\nexec java -jar $HOME/.local/lib/"
                       "ethersolve/EtherSolve.jar \"$@\"\\n' > ~/.local/bin/ethersolve "
                       "&& chmod +x ~/.local/bin/ethersolve")),
-    ToolSpec("Erever", "erever", "Bytecode", ("p1",),
-             install=f"pipx install erever   (or {_INSTALLER})"),
     # ── Visualization ────────────────────────────────────────────────────
     ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1",),
              install=f"npm install -g sol2uml   (or {_INSTALLER})"),
     ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
              install=f"npm install -g surya   (or {_INSTALLER})"),
-    # No install hint on purpose: solgraph is unmaintained (1.0.2, npm-published
-    # 2022-12-04) and its shipped `dist/bin.js` calls `commander.version()`,
-    # which stopped being a function in commander 7. It therefore dies at module
-    # load on any current Node, and `npm install -g solgraph` reinstalls exactly
-    # that. The deep probe reports it broken; sol2uml and surya cover the p1
-    # call graphs meanwhile.
-    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",)),
+    # Solgraph was removed with the rest of the dead engines: unmaintained since
+    # 1.0.2 (npm, 2022-12-04) and its shipped `dist/bin.js` calls a
+    # `commander.version()` that stopped being a function in commander 7, so it
+    # died at module load on any current Node and no install could fix it.
+    # sol2uml and surya cover the p1 call graphs.
     # Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary, so
     # `which` can never satisfy it and the liveness probe has nothing to run —
     # it could only ever report ✗ with no way to fix it.

@@ -39,7 +39,6 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_stride_matrix,
     run_threagile,
     run_threat_tooling,
-    run_threatspec,
 )
 from audit_core.untrusted import BuildGate
 
@@ -150,27 +149,6 @@ class TestRunPytm:
     def test_no_output(self, mock_installed, mock_gate, mock_run, tmp_path):
         (tmp_path / "tm.py").write_text("from pytm import *")
         assert run_pytm(tmp_path, tmp_path) is None
-
-
-# ── run_threatspec ─────────────────────────────────────────────────────────
-
-
-class TestRunThreatspec:
-    @patch(f"{MOD}.which", return_value=None)
-    def test_not_installed(self, mock_which, tmp_path):
-        assert run_threatspec(tmp_path, tmp_path) is None
-
-    @patch(f"{MOD}.run", return_value=_ok("# Threats\n- T1"))
-    @patch(f"{MOD}.which", return_value="/usr/bin/threatspec")
-    def test_with_output(self, mock_which, mock_run, tmp_path):
-        result = run_threatspec(tmp_path, tmp_path)
-        assert result is not None
-        assert (tmp_path / "threatspec-report.md").exists()
-
-    @patch(f"{MOD}.run", return_value=_ok(""))
-    @patch(f"{MOD}.which", return_value="/usr/bin/threatspec")
-    def test_no_output(self, mock_which, mock_run, tmp_path):
-        assert run_threatspec(tmp_path, tmp_path) is None
 
 
 # ── run_scribble ───────────────────────────────────────────────────────────
@@ -297,7 +275,6 @@ class TestRunThreatTooling:
     @patch(f"{MOD}.run_certora_check", return_value=None)
     @patch(f"{MOD}.run_echidna_config", return_value=None)
     @patch(f"{MOD}.run_scribble", return_value=None)
-    @patch(f"{MOD}.run_threatspec", return_value=None)
     @patch(f"{MOD}.run_pytm", return_value=None)
     @patch(f"{MOD}.run_threagile", return_value=[])
     def test_all_tools_unavailable(self, *mocks, tmp_path=None):
@@ -656,7 +633,6 @@ class TestRunThreatToolingNewTools:
     @patch(f"{MOD}.run_certora_check", return_value=None)
     @patch(f"{MOD}.run_echidna_config", return_value=None)
     @patch(f"{MOD}.run_scribble", return_value=None)
-    @patch(f"{MOD}.run_threatspec", return_value=None)
     @patch(f"{MOD}.run_pytm", return_value=None)
     @patch(f"{MOD}.run_stride_gpt", return_value=[])
     @patch(f"{MOD}.run_threagile", return_value=[])
@@ -1706,7 +1682,6 @@ class TestRunThreatToolingSoroban:
              patch(f"{MOD}.run_ityfuzz_check") as mock_ityfuzz, \
              patch(f"{MOD}.run_threagile", return_value=[]), \
              patch(f"{MOD}.run_pytm", return_value=None), \
-             patch(f"{MOD}.run_threatspec", return_value=None), \
              patch(f"{MOD}.run_stride_gpt", return_value=[]), \
              patch(f"{MOD}.run_cargo_fuzz_check", return_value=None), \
              patch(f"{MOD}.run_proptest_check", return_value=None), \
@@ -1730,7 +1705,6 @@ class TestRunThreatToolingSoroban:
         fp = {"framework": "soroban"}
         with patch(f"{MOD}.run_threagile", return_value=[]), \
              patch(f"{MOD}.run_pytm", return_value=None), \
-             patch(f"{MOD}.run_threatspec", return_value=None), \
              patch(f"{MOD}.run_stride_gpt", return_value=[]), \
              patch(f"{MOD}.run_cargo_fuzz_check", return_value=None) as mock_fuzz, \
              patch(f"{MOD}.run_proptest_check", return_value=None) as mock_proptest, \
@@ -1749,7 +1723,6 @@ class TestRunThreatToolingSoroban:
         fp = {"framework": "soroban"}
         with patch(f"{MOD}.run_threagile", return_value=[]) as mock_threagile, \
              patch(f"{MOD}.run_pytm", return_value=None) as mock_pytm, \
-             patch(f"{MOD}.run_threatspec", return_value=None) as mock_threatspec, \
              patch(f"{MOD}.run_stride_gpt", return_value=[]) as mock_stride, \
              patch(f"{MOD}.run_cargo_fuzz_check", return_value=None), \
              patch(f"{MOD}.run_proptest_check", return_value=None), \
@@ -1760,7 +1733,6 @@ class TestRunThreatToolingSoroban:
             )
             mock_threagile.assert_called_once()
             mock_pytm.assert_called_once()
-            mock_threatspec.assert_called_once()
             mock_stride.assert_called_once()
 
     def test_soroban_serializable(self, tmp_path):

@@ -200,10 +200,9 @@ class TestFormatReport:
 class TestStartupFailure:
     """A binary can answer `which` and still be unable to start.
 
-    solgraph 1.0.2 dies in `commander` before parsing argv, and threatspec /
-    evm-cfg-builder die importing the `pkg_resources` setuptools>=81 removed.
-    All three answered PATH, so all three reported ✓ and the phases that
-    invoke them simply produced nothing.
+    evm-cfg-builder was installed here and died importing the `pkg_resources`
+    setuptools>=81 removed. It answered PATH, so it reported ✓ across p1 and
+    p3 and the phases that invoke it simply produced nothing.
     """
 
     def test_python_startup_crash_detected(self):
@@ -218,7 +217,7 @@ class TestStartupFailure:
     def test_node_startup_crash_detected(self):
         out = (
             "TypeError: _commander.default.version is not a function\n"
-            "    at Object.<anonymous> (/x/solgraph/dist/bin.js:9:37)\n"
+            "    at Object.<anonymous> (/x/tool/dist/bin.js:9:37)\n"
             "    at Module._compile (node:internal/modules/cjs/loader:1705:14)\n"
         )
         assert "is not a function" in _startup_failure(out)

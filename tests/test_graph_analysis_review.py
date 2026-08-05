@@ -101,7 +101,7 @@ def test_label_matches_does_not_match_every_sol_file():
 def test_contract_hint_rejects_tool_filenames():
     # The hint is a CONTRACT name; the diagram file stem mislabelled every
     # dotless node (`slither-call-graph.f`, `src_Vault.f`). (#2708)
-    assert ga._contract_hint_from_filename("solgraph/src_Vault.dot") == "Vault"
+    assert ga._contract_hint_from_filename("callgraph/src_Vault.dot") == "Vault"
     assert ga._contract_hint_from_filename("Vault.dot") == "Vault"
     assert ga._contract_hint_from_filename("slither-call-graph.dot") == ""
     assert ga._contract_hint_from_filename("inheritance.dot") == ""

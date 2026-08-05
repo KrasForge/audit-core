@@ -12,8 +12,7 @@
 #                               -> invariant/property fuzzing + fork harness run.
 #   Formal / symbolic (p2/p5):  halmos  (+ mythril above doubles as symbolic)
 #                               -> the formal-verification harnesses run.
-#   Bytecode (p1/p3):           ethpector, evm-cfg-builder, erever,
-#                               evmole, heimdall -> decompile / CFG / selector +
+#   Bytecode (p1/p3):           evm-cfg-builder, evmole, heimdall -> CFG / selector +
 #                               ABI recovery for verified-source-less targets.
 #   Visualization (p1/p3):      sol2uml, surya, sol2seq -> call/inherit
 #                               graphs, UML, sequence diagrams.
@@ -213,10 +212,8 @@ fi
 # 7. Bytecode (Phase 1/3) -----------------------------------------------------
 # Decompilers / CFG / selector+ABI recovery — used when the target has no
 # verified source. Lightweight (pip/npm) except heimdall (its own installer).
-echo "[bytecode] ethpector / evm-cfg-builder / erever (pip) + evmole (npm) + heimdall"
-py_cli  ethpector       ethpector
+echo "[bytecode] evm-cfg-builder (pip) + evmole (npm) + heimdall"
 py_cli  evm-cfg-builder evm-cfg-builder
-py_cli  erever          erever
 npm_cli evmole          evmole
 if have heimdall; then
   ok "heimdall already on PATH"
@@ -240,11 +237,6 @@ py_cli vertigo "git+https://github.com/RareSkills/vertigo-rs"
 echo "[viz] sol2uml / surya (npm) + sol2seq (pip)"
 npm_cli sol2uml  sol2uml
 npm_cli surya    surya
-# solgraph is deliberately not installed: 1.0.2 (npm, 2022-12-04) is the last
-# release and its shipped dist calls `commander.version()`, removed in
-# commander 7, so it dies at module load on any current Node. Installing it
-# only produces a binary that answers PATH and then crashes. sol2uml and surya
-# cover the same p1 call graphs.
 py_cli  sol2seq  sol2seq
 
 if [ "$mode" = "analysis" ]; then
@@ -283,7 +275,7 @@ echo
 echo "Summary (PATH now):"
 for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
          halmos:bin forge:bin anvil:bin echidna:bin medusa:bin \
-         ethpector:bin evm-cfg-builder:bin erever:bin evmole:bin \
+         evm-cfg-builder:bin evmole:bin \
          vertigo:bin 4naly3er:bin \
          heimdall:bin sol2uml:bin surya:bin sol2seq:bin; do
   name="${t%%:*}"

@@ -70,8 +70,8 @@ digraph "Token" {
 }
 """
 
-# Solgraph-style unquoted
-SOLGRAPH_DOT = """\
+# Unquoted node names, no contract qualifier
+UNQUOTED_DOT = """\
 digraph {
     deposit -> _mint
     _mint -> _update
@@ -134,8 +134,8 @@ class TestParseDot:
         assert ("Vault._mint", "Vault._update") in edges
         assert len(edges) == 3
 
-    def test_solgraph_unquoted(self):
-        edges = parse_dot(SOLGRAPH_DOT)
+    def test_unquoted_node_names(self):
+        edges = parse_dot(UNQUOTED_DOT)
         assert ("deposit", "_mint") in edges
         assert ("_mint", "_update") in edges
         assert ("_update", "balanceOf") in edges
@@ -334,7 +334,7 @@ class TestNormalizeNode:
         assert norm2 == "Vault.deposit"
         assert full2 == "deposit(uint256)"
 
-    def test_solgraph_bare(self):
+    def test_bare_node_with_contract_hint(self):
         norm, full = normalize_node("_mint", contract_hint="Token")
         assert norm == "Token._mint"
         assert full == "_mint"
