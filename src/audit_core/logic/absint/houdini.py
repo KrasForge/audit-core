@@ -32,8 +32,11 @@ Nothing here guesses. A candidate the domain cannot express, a transition whose
 post-image cannot be computed, an abstract state that collapses to ⊥, and a run
 with no transition abstraction at all all yield ``unknown``: a filter that could
 not run must never read as a discharged pool. The only domain contact points are
-:meth:`Candidate.check` / :meth:`Candidate.assume`, so the affine (#3098) and
-zone (#3099) domains slot in without touching the loop.
+:meth:`Candidate.check` / :meth:`Candidate.assume`, so the affine (#3098), zone
+(#3099) and octagon (#3351) domains slot in without touching the loop — the
+octagon's unit-coefficient sum shape (``a + b <= c``) is the one addition the
+representable fragment has needed, since a sum of two ranges is a range and the
+interval domain decides it outright.
 """
 
 from __future__ import annotations
@@ -66,6 +69,12 @@ _UNPARSED = (
 
 # Longest-first: `<=` must win over `<` at the same index.
 _OPS = ("<=", ">=", "==", "<", ">")
+#: Operators a *sum* left-hand side is accepted under — the octagon fragment
+#: (#3351). `==` is deliberately absent: `a + b == k` is an affine equality, and
+#: Karr (#3098) decides those exactly where the interval domain would need both
+#: sides pinned to a point. Letting this parser claim it would swap an exact
+#: filter for a much weaker one.
+_SUM_OPS = ("<=", ">=", "<", ">")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _INT_RE = re.compile(r"^-?\d+$")
 
@@ -96,8 +105,14 @@ class Candidate:
     """A candidate invariant parsed into the interval domain.
 
     Only the comparison fragment is representable: ``var op var`` and
-    ``var op literal`` over ``<= >= == < >``. Everything else is withheld by
+    ``var op literal`` over ``<= >= == < >``, plus a unit-coefficient **sum** on
+    the left under an inequality (``a + b <= c``). Everything else is withheld by
     :func:`parse_candidate` rather than approximated.
+
+    The sum shape is the octagon domain's output (#3351). Intervals decide it
+    perfectly well — a sum of two ranges is a range — and without it every
+    derived sum bound would land ``unknown`` for want of a parser rather than for
+    want of a decision, which would make the three-way split a formality.
     """
 
     id: str
@@ -107,12 +122,36 @@ class Candidate:
     right: str
     right_is_const: bool
     constant: int = 0
+    #: The remaining summands of the left-hand side; empty for ``var op …``.
+    addends: tuple[str, ...] = ()
+
+    def summands(self) -> tuple[str, ...]:
+        """Every term of the left-hand side, in written order."""
+        return (self.left, *self.addends)
 
     def variables(self) -> tuple[str, ...]:
-        return (self.left,) if self.right_is_const else (self.left, self.right)
+        names = self.summands()
+        return names if self.right_is_const else (*names, self.right)
+
+    def _left(self, store: Store, dom: IntervalDomain) -> Interval:
+        """The left-hand side's range — the sum of its summands' ranges.
+
+        ``dom.add`` reports whether the sum leaves ``uint<bits>``; that flag is
+        deliberately dropped. The candidate is a statement about the values, and
+        whether their sum can overflow is ``interval_scan``'s question, not this
+        one. An empty summand makes the whole side empty rather than shifting a
+        ⊥ into a range, which would read as information.
+        """
+        parts = [_cell(store, name, dom) for name in self.summands()]
+        if any(part.is_empty for part in parts):
+            return dom.bottom()
+        total = parts[0]
+        for part in parts[1:]:
+            total = dom.add(total, part).interval
+        return total
 
     def _operands(self, store: Store, dom: IntervalDomain) -> tuple[Interval, Interval]:
-        left = _cell(store, self.left, dom)
+        left = self._left(store, dom)
         right = (dom.const(self.constant) if self.right_is_const
                  else _cell(store, self.right, dom))
         return left, right
@@ -164,6 +203,9 @@ class Candidate:
         is checked against is the one where every survivor already holds, which
         is where the mutual formulation gets its strength.
         """
+        if self.addends:
+            self._assume_sum(store, dom)
+            return
         a, b = self._operands(store, dom)
         op = self.op
         if op in ("<=", "<"):
@@ -184,6 +226,42 @@ class Candidate:
             if not self.right_is_const:
                 store[self.right] = met
 
+    def _assume_sum(self, store: dict[str, Interval], dom: IntervalDomain) -> None:
+        """Refine *store* with the states ``Σ summands op right`` admits (#3351).
+
+        Each summand is capped by what the others' *opposite* extremes leave it:
+        ``a + b <= c`` gives ``a <= c.hi - b.lo``, which is valid for any ``b`` in
+        its range and so drops no state the candidate permits. The right-hand
+        side gains the mirror bound. ``==`` never reaches here — the parser keeps
+        an equality sum out of this fragment — and is left unrefined if it ever
+        does: imprecise, never unsound.
+        """
+        names = self.summands()
+        parts = [_cell(store, name, dom) for name in names]
+        right = (dom.const(self.constant) if self.right_is_const
+                 else _cell(store, self.right, dom))
+        if right.is_empty or any(part.is_empty for part in parts):
+            return  # a ⊥ operand says the state is unreachable, not that a bound holds
+        op = self.op
+        if op in ("<=", "<"):
+            ceiling = right.hi if op == "<=" else right.hi - 1
+            floor = sum(part.lo for part in parts)
+            for name, part in zip(names, parts, strict=True):
+                cap = ceiling - (floor - part.lo)
+                store[name] = Interval(part.lo, min(part.hi, cap))
+            if not self.right_is_const:
+                store[self.right] = Interval(
+                    max(right.lo, floor if op == "<=" else floor + 1), right.hi)
+        elif op in (">=", ">"):
+            base = right.lo if op == ">=" else right.lo + 1
+            ceiling = sum(part.hi for part in parts)
+            for name, part in zip(names, parts, strict=True):
+                least = base - (ceiling - part.hi)
+                store[name] = Interval(max(part.lo, least), part.hi)
+            if not self.right_is_const:
+                store[self.right] = Interval(
+                    right.lo, min(right.hi, ceiling if op == ">=" else ceiling - 1))
+
 
 def parse_candidate(expression: str, *, id: str = "") -> Candidate | None:
     """Parse a candidate into the interval fragment, or None when it does not fit.
@@ -191,22 +269,31 @@ def parse_candidate(expression: str, *, id: str = "") -> Candidate | None:
     A product (``reserve0() * reserve1() >= kLast()``), a conjunction, or a call
     with arguments is *not* approximated — an unrepresentable candidate is
     ``unknown`` downstream, which keeps it in the fuzz queue where it belongs.
+
+    A unit-coefficient sum on the left (``userShares + fees <= totalShares``) is
+    accepted under an inequality only. That is the octagon fragment (#3351); the
+    same shape under ``==`` is an affine equality and stays with Karr, which
+    decides it exactly.
     """
     split = _split(expression or "")
     if split is None:
         return None
     left_s, op, right_s = split
-    left = _normalize(left_s)
-    right = _normalize(right_s)
-    if not _IDENT_RE.match(left):
+    summands = [_normalize(part) for part in left_s.split("+")]
+    if len(summands) > 1 and op not in _SUM_OPS:
         return None
+    if not all(_IDENT_RE.match(part) for part in summands):
+        return None
+    left, addends = summands[0], tuple(summands[1:])
+    right = _normalize(right_s)
     if _INT_RE.match(right):
         return Candidate(id=id, expression=expression.strip(), left=left, op=op,
-                         right=right, right_is_const=True, constant=int(right))
+                         right=right, right_is_const=True, constant=int(right),
+                         addends=addends)
     if not _IDENT_RE.match(right):
         return None
     return Candidate(id=id, expression=expression.strip(), left=left, op=op,
-                     right=right, right_is_const=False)
+                     right=right, right_is_const=False, addends=addends)
 
 
 def _split(expression: str) -> tuple[str, str, str] | None:

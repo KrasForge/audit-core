@@ -310,6 +310,36 @@ def _seeded_invariants(
     return out
 
 
+def _octagon_sum_bounds(
+    state_samples: list[dict] | None,
+    value_flow: dict | None,
+    writes_by_function: dict[str, list[str]] | None,
+):
+    """The octagon's sum-bound derivation over the p1 custody pack, or None (#3351).
+
+    The sum fragment (``userShares + fees <= totalShares``) is the accounting
+    shape neither the zone domain (differences) nor Karr (equalities) can hold,
+    so without this the relation reached no candidate pool at all. The pack comes
+    from ``value-flow.json``'s structured custody (#3323) intersected with the
+    cells the samples actually carry: the octagon is O((2n)^3) and is only ever
+    instantiated over the value-bearing slots, never over a whole contract.
+
+    None means the derivation could not run — no samples, or no packed slot to
+    relate — which is not the same as a run that derived nothing.
+    """
+    from audit_core.logic.absint.octagon import mine_sum_bounds, pack_from_custody
+
+    if not state_samples:
+        return None
+    pack = pack_from_custody(
+        (value_flow or {}).get("valueCustody"),
+        observed={name for sample in state_samples for name in sample},
+    )
+    if len(pack.variables) < 2:
+        return None
+    return mine_sum_bounds(state_samples, pack, writes_by_function or None)
+
+
 def run_invariant_derivation(
     repo: Path,
     sources: list[tuple[str, str]],
@@ -337,6 +367,11 @@ def run_invariant_derivation(
         if state_samples else []
     if state_samples:
         sources_used.append("invariant-synthesis")
+    octagon_run = _octagon_sum_bounds(state_samples, value_flow, writes_by_function)
+    if octagon_run is not None and "octagon" not in sources_used:
+        # Recorded whenever the derivation RAN, not only when it found something:
+        # "the octagon ran and derived nothing" must not read like it never ran.
+        sources_used.append("octagon")
     for seed in seeds or []:
         tag = str(seed.get("source") or "").strip() or "sound-analysis"
         if tag not in sources_used:
@@ -361,7 +396,8 @@ def run_invariant_derivation(
     # without transitions, because a candidate is vacuously inductive under an
     # empty transition model. So a caller that supplies no write model gets
     # exactly the previous behaviour — every seed descriptive-only. (#3268)
-    all_seeds = synthesized + list(seeds or [])
+    all_seeds = synthesized + (
+        octagon_run.discharged_seeds() if octagon_run else []) + list(seeds or [])
     promoted_by_predicate: dict[str, str] = {}
     discharge: dict = {}
     if all_seeds and writes_by_function:

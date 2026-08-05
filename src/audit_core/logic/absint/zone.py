@@ -26,8 +26,10 @@ transfer (:meth:`ZoneDomain.assume`) is load-bearing — a zone that enters a
 function at ⊤ and never filters learns nothing.
 
 The matrix machinery is index-based and knows nothing about what a row *means*,
-so octagons (``±v_i ± v_j <= c``) are a later drop-in over a doubled variable
-set rather than a rewrite of this file.
+which is what let octagons (``±v_i ± v_j <= c``) land as
+:mod:`~audit_core.logic.absint.octagon` — this domain run over a doubled variable
+set, reusing the closure and the widening below verbatim — rather than as a
+rewrite of this file. (#3351)
 """
 
 from __future__ import annotations
