@@ -34,7 +34,7 @@ the phases that invoke it, and — **for every *missing* tool** — a one-line
 `→ install:` hint (empty only for proprietary / license-gated / manual-download
 tools). It then repeats the ✓/✗ marks **grouped by the phase that invokes
 each** — the view the Phase-0 pre-flight reconciles against — and closes with a
-grand total (`Total: X/68 external tools installed`). The install hint is what
+grand total (`Total: X/64 external tools installed`). The install hint is what
 makes the
 Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
 just that it exists. In the `--json` / MCP payload the same hint rides each
@@ -109,17 +109,18 @@ The categories and phase wiring below are exactly those in
 | Ethersolve | `ethersolve` | 1, 3 | CFG + opcode-level bytecode analysis |
 | Erever | `erever` | 1 | Bytecode disassembler / tracer |
 
-### Visualization (5)
+### Visualization (4)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | sol2uml | `sol2uml` | 1 | UML class diagrams from Solidity source |
 | Surya | `surya` | 1, 3 | Call graphs, inheritance graphs, function summaries |
 | Solgraph | `solgraph` | 1 | Control-flow DOT graph of a contract |
-| Ethersplay | `ethersplay` | 1 | EVM disassembly visualization |
 | sol2seq | `sol2seq` | 1 | Sequence diagrams from Solidity call flows |
 
-### Dynamic / fuzzing (10)
+> Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary.
+
+### Dynamic / fuzzing (7)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -130,9 +131,11 @@ The categories and phase wiring below are exactly those in
 | ityfuzz | `ityfuzz` | 2 | Snapshot-based hybrid (concolic) fuzzer |
 | slither-prop | `slither-prop` | 5 | Auto-generate ERC property tests for Echidna |
 | Ape | `ape` | 5 | Python smart-contract testing / dev framework |
-| InvCon+ | `invcon-plus` | 5 | Dynamic invariant inference |
-| InvSol | `invsol` | 5 | Invariant synthesis |
-| Trace2Inv | `trace2inv` | 5 | Mine invariants from historical execution traces |
+
+> InvCon+, InvSol and Trace2Inv were removed: academic research code with no
+> install path. Their technique — Daikon-style dynamic invariant mining over real
+> transaction histories — is implemented in-tree instead
+> (`logic/absint/invariant_synth`), so the capability is owned, not shelled out.
 
 ### Formal verification (6)
 
@@ -140,7 +143,7 @@ The categories and phase wiring below are exactly those in
 |---|---|---|---|
 | Halmos | `halmos` | 2, 5 | Symbolic-execution bounded prover over Foundry tests |
 | Certora | `certoraRun` | 5 | Commercial formal verification (CVL specs) |
-| Kontrol | `kontrol` | 2 | K/KEVM symbolic testing of Foundry tests |
+| Kontrol | `kontrol` | 2, 5 | K/KEVM symbolic testing of Foundry tests |
 | Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
 | Scribble | `scribble` | 2 | Spec-annotation → runtime-assertion instrumentation |
 | solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
@@ -154,22 +157,24 @@ The categories and phase wiring below are exactly those in
 | solidity-metrics | `solidity-metrics` | 1 | Solidity complexity / nSLOC report |
 | solidity-code-metrics | `solidity-code-metrics` | 2 | Solidity complexity metrics |
 
-### Threat modeling (5)
+### Threat modeling (1)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Threagile | `threagile` | 2 | Agile threat modeling (YAML model → risk set) |
-| Threatspec | `threatspec` | 2 | Code-annotation-driven threat modeling |
-| STRIDE-GPT | `stride-gpt` | 2 | STRIDE threat-model generation |
-| Horus | `horus` | 2 | Attack / threat analysis |
 | erc20-verifier | `erc20-verifier` | 2 | Formal ERC-20 compliance verifier (Slither-based) |
+
+> Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the Horus
+> research tool were removed: STRIDE/DFD models map poorly to DeFi bug classes,
+> none is an invokable PATH binary, and STRIDE-GPT duplicated the driving agent's
+> own reasoning. SC-appropriate threat modeling is the in-tree p2 modules plus the
+> comprehension aids (Slither printers, Surya, sol2uml).
 
 ### Coverage / mutation (2)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | Gambit | `gambit` | 3 | Solidity mutation generator (Certora) |
-| cargo-tarpaulin | `cargo-tarpaulin` | 1 | Rust code-coverage (pack targets) |
+| cargo-tarpaulin | `cargo-tarpaulin` | 1, 3 | Rust code-coverage (pack targets) |
 
 ### Dependencies (3)
 

@@ -126,7 +126,8 @@ TOOLS: list[ToolSpec] = [
              install=f"npm install -g surya   (or {_INSTALLER})"),
     ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",),
              install=f"npm install -g solgraph   (or {_INSTALLER})"),
-    ToolSpec("Ethersplay", "ethersplay", "Visualization", ("p1",)),  # Binary Ninja plugin
+    # Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary, so
+    # it could only ever report ✗ with no way to fix it.
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
              install=""),  # not on PyPI; the GitHub repo ships no pyproject.toml
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
@@ -164,15 +165,20 @@ TOOLS: list[ToolSpec] = [
              install="pipx install slither-analyzer"),
     ToolSpec("Ape", "ape", "Dynamic", ("p5",),
              install="pipx install eth-ape"),
-    ToolSpec("InvCon+", "invcon-plus", "Dynamic", ("p5",)),  # research tool
-    ToolSpec("InvSol", "invsol", "Dynamic", ("p5",)),  # research tool
-    ToolSpec("Trace2Inv", "trace2inv", "Dynamic", ("p5",)),  # research tool
+    # InvCon+, InvSol and Trace2Inv were removed: all three are academic research
+    # code with no install path, so they could only ever report ✗ unactionably.
+    # Their technique — Daikon-style dynamic invariant mining over real
+    # transaction histories — is implemented in-tree instead
+    # (`logic/absint/invariant_synth`, plus the fork-history/block-delta sample
+    # sources), so the capability is owned rather than shelled out to.
     # ── Formal verification ──────────────────────────────────────────────
     ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5"),
              install=f"pipx install halmos   (or {_INSTALLER})"),
     ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",),
              install="pipx install certora-cli   (needs CERTORAKEY)"),
-    ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2",),
+    # p5 too: `manual_dynamic_analysis` drives kontrol alongside the other
+    # formal backends, not only p2's `threat_tooling`.
+    ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2", "p5"),
              install="kup install kontrol"),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",),
              install="cargo install --locked kani-verifier && cargo kani setup"),
@@ -218,7 +224,9 @@ TOOLS: list[ToolSpec] = [
              install="pipx install eth-vertigo"),
     ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
              install="pipx install universalmutator"),
-    ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",),
+    # p3 too: `coverage_analysis` reads tarpaulin coverage, not only p1's
+    # `test_scan` / `environment_setup`.
+    ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1", "p3"),
              install="cargo install cargo-tarpaulin"),
     ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4"),
              install="cargo install cargo-audit"),

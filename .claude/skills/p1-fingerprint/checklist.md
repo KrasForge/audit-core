@@ -38,7 +38,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (32)
+## External binaries this phase invokes (31)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -54,7 +54,6 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
 - [ ] `erever` (Erever) — install: `pipx install erever   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
-- [ ] `ethersplay` (Ethersplay)
 - [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
 - [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `evmole` (EVMole) — install: `pip install evmole`

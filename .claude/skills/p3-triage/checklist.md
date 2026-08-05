@@ -62,7 +62,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
-## External binaries this phase invokes (26)
+## External binaries this phase invokes (27)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -72,6 +72,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - [ ] `cargo-audit` (cargo-audit) — install: `cargo install cargo-audit`
 - [ ] `cargo-call-stack` (cargo-call-stack) — install: `cargo install cargo-call-stack`
+- [ ] `cargo-tarpaulin` (cargo-tarpaulin) — install: `cargo install cargo-tarpaulin`
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
 - [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
