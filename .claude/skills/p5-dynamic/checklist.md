@@ -25,7 +25,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
 - [ ] `two_instance_harness` — Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
 
-## External binaries this phase invokes (22)
+## External binaries this phase invokes (20)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -39,9 +39,8 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `fuzz-utils` (fuzz-utils) — install: `pipx install fuzz-utils`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
 - [ ] `halmos` (Halmos) — install: `pipx install halmos   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `invcon-plus` (InvCon+)
-- [ ] `invsol` (InvSol)
 - [ ] `kani` (Kani) — install: `cargo install --locked kani-verifier && cargo kani setup`
+- [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `mutate` (universalmutator) — install: `pipx install universalmutator`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
@@ -49,5 +48,4 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
 - [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
-- [ ] `trace2inv` (Trace2Inv)
 - [ ] `vertigo` (Vertigo-rs) — install: `pipx install git+https://github.com/RareSkills/vertigo-rs`
