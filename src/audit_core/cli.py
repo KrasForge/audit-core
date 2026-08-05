@@ -2050,6 +2050,37 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
     _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_storage_slot_map(args: argparse.Namespace) -> None:
+    """Phase 1.7.2 ext — the symbolic storage-slot map. (#3352)"""
+    from audit_core.phases.p1_fingerprinting.storage_slot_map import (
+        run_storage_slot_map,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    scope = _load_json(
+        args.scope,
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json",
+        "scope.json",
+    )
+    existing_viz = _load_json(
+        args.visualizations,
+        fp_dir / "visualizations.json",
+        None,
+        "visualizations.json",
+    )
+    result = run_storage_slot_map(repo, scope, existing_viz, output_dir=fp_dir)
+    viz_path = fp_dir / "visualizations.json"
+    viz_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     """Phase 1.7.2 ext — diff two storage layouts for upgrade safety. (#2725)"""
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
@@ -2070,8 +2101,24 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError, ValueError) as exc:
             sys.exit(f"error: cannot read storage layout {path}: {exc}")
 
+    # The symbolic maps, when supplied: solc's storageLayout has no row for an
+    # `sstore` to a computed slot, so drift there reads as a clean upgrade on the
+    # declared diff alone. (#3352)
+    slot_maps = []
+    for path in (getattr(args, "base_slot_map", None),
+                 getattr(args, "head_slot_map", None)):
+        if not path:
+            slot_maps.append(None)
+            continue
+        try:
+            slot_maps.append(json.loads(
+                Path(path).read_text(encoding="utf-8", errors="replace")))
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            sys.exit(f"error: cannot read slot map {path}: {exc}")
+
     result = diff_storage_layouts(
         layouts[0], layouts[1], args.base_commit, args.head_commit,
+        base_slot_map=slot_maps[0], head_slot_map=slot_maps[1],
     )
     out_path = output_dir / "p1_fingerprinting" / "storage-layout-diff.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7080,6 +7127,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.selfdestruct_scan', 'selfdestruct-scan'),
     ('slippage-scan', (), 'Phase 3.1.12a: spoofable slippage bound: a swap whose non-zero minimum-out is computed in-tx from a manipulable spot/preview read (getAmountsOut / slot0 / previewRedeem / convertToAssets) rather than a caller parameter or oracle/TWAP, so a sandwich moves the bound with the pool. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.slippage_scan', 'slippage-scan'),
+    ('slot-alias-scan', (), 'Phase 3.1.60: symbolic storage-slot aliasing: two accesses alias iff their symbolic addresses can be equal (proxy/implementation sequential-slot clash, assembly sstore landing inside a declared variable region, non-canonical or colliding ERC-7201 namespace, state declared past __gap). Disjointness is modulo keccak injectivity, and an assembly slot that does not reduce is unknown rather than a finding. Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.slot_alias_scan', 'slot-alias-scan'),
     ('spec-conformance-scan', (), 'Phase 3.1.59: spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority ("Allows the owner to…") while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.spec_conformance_scan', 'spec-conformance-scan'),
     ('storage-scan', (), 'Phase 3.1.24: storage / memory safety. Writes static-analysis.json',
@@ -8075,6 +8124,27 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_stv.set_defaults(func=_cmd_storage_layout_viz)
 
+    # ── 1.7.2 ext storage-slot-map ─────────────────────────────────────
+    # The SYMBOLIC half of 1.7.2. `storage-layout-viz` renders the sequential
+    # layout and goes vacuous on ERC-7201 namespaced storage; this emits every
+    # access as the address it writes, including the assembly `sstore` no
+    # rendered layout can show. It is also the first consumer #2097's slot
+    # engine has ever had. (#3352)
+    p_ssm = sub.add_parser(
+        "storage-slot-map",
+        aliases=["ssm"],
+        help="Phase 1.7.2 ext: symbolic storage-slot map (declared + assembly + "
+             "ERC-7201). Writes visualizations.json",
+    )
+    p_ssm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ssm.add_argument("--scope", type=Path, default=None)
+    p_ssm.add_argument("--visualizations", type=Path, default=None)
+    p_ssm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ssm.set_defaults(func=_cmd_storage_slot_map)
+
     # ── 1.7.2 ext storage-layout-diff ──────────────────────────────────
     # A real subcommand, not an alias of storage-layout-viz: that command
     # *visualizes* one layout, this one *diffs* two for upgrade safety. The
@@ -8104,6 +8174,15 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sld.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sld.add_argument(
+        "--base-slot-map", type=Path, default=None, dest="base_slot_map",
+        help="Base revision's storageSlotMap JSON (from storage-slot-map). "
+             "Catches assembly-computed slot drift the declared layout cannot see",
+    )
+    p_sld.add_argument(
+        "--head-slot-map", type=Path, default=None, dest="head_slot_map",
+        help="Head revision's storageSlotMap JSON (from storage-slot-map)",
     )
     p_sld.set_defaults(func=_cmd_storage_layout_diff)
 

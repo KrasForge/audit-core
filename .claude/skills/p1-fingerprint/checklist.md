@@ -4,7 +4,7 @@
 
 Call `set_phase("p1")` first. **Run every tool below whose precondition the target meets** — route by what the target repo itself shows (framework and build system, contract layout, upgrade model, engagement type, whether an RPC endpoint or client answers are available). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `fingerprint-analyst` · command: `/fingerprint`.
 
-## MCP tools (31)
+## MCP tools (32)
 
 - [ ] `abi_fingerprint` — Phase 1.3.3 — ABI-level fingerprinting for known vulnerability patterns.
 - [ ] `bytecode_arch_viz` — Phase 1.7.3 — Bytecode-level CFGs and decompilation.
@@ -30,6 +30,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `source_level_arch_viz` — Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams.
 - [ ] `storage_layout_diff` — Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
 - [ ] `storage_layout_viz` — Phase 1.7.2 — Storage layout extraction and upgrade baseline.
+- [ ] `storage_slot_map` — Phase 1.7.2 extension — Symbolic storage-slot map (declared + assembly).
 - [ ] `structural_fingerprint` — Phase 1.3.4 — AST structural fingerprinting for code similarity.
 - [ ] `surface_scan` — Phase 1.2.1 — Protocol category, scope, ERCs, nSLOC, inheritance.
 - [ ] `test_scan` — Phase 1.2.5 — Existing test suite analysis, coverage baseline.

@@ -1325,12 +1325,42 @@ async def storage_layout_viz(
 
 
 @mcp.tool()
+async def storage_slot_map(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.7.2 extension — Symbolic storage-slot map (declared + assembly).
+
+    Emits every storage access as the symbolic address it writes: a constant
+    slot for a value type (packing-aware), ``keccak256(key . base)`` for a
+    mapping element, ``keccak256(base) + i`` for array data, the ERC-7201 base
+    for a namespaced struct, and the parsed expression for an assembly
+    ``sstore`` (opaque when it does not reduce). This is the fact
+    ``slot_alias_scan`` reasons over, and it is non-vacuous on a fully
+    namespaced contract where the rendered layout draws nothing.
+    """
+    from audit_core.phases.p1_fingerprinting.storage_slot_map import (
+        run_storage_slot_map,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    result = run_storage_slot_map(r, scope, viz, output_dir=p1)
+    return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def storage_layout_diff(
     repo: str,
     base_layout_json: str,
     head_layout_json: str,
     base_commit: str = "",
     head_commit: str = "",
+    base_slot_map_json: str = "",
+    head_slot_map_json: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -1338,6 +1368,11 @@ async def storage_layout_diff(
 
     Pass the JSON output of ``forge inspect <Contract> storageLayout``
     (or solc ``--storage-layout``) for both a base and head revision.
+
+    Optionally pass the two revisions' ``storageSlotMap`` blocks (from
+    ``storage_slot_map``) as well: the declared layout cannot represent an
+    assembly ``sstore`` to a computed slot, so drift there is invisible to this
+    diff without them.
     """
     import json as _json
 
@@ -1349,7 +1384,14 @@ async def storage_layout_diff(
     head = _json.loads(head_layout_json)
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
-    result = diff_storage_layouts(base, head, base_commit, head_commit)
+    # The symbolic maps, when the caller has them: an `sstore` to a computed slot
+    # is not in solc's storageLayout at all, so a drift there reads as a clean
+    # upgrade on the declared diff alone. (#3352)
+    result = diff_storage_layouts(
+        base, head, base_commit, head_commit,
+        base_slot_map=_json.loads(base_slot_map_json) if base_slot_map_json else None,
+        head_slot_map=_json.loads(head_slot_map_json) if head_slot_map_json else None,
+    )
     return await _write_and_return(
         p1 / "storage-layout-diff.json", result.to_dict(), ctx,
     )
@@ -2611,6 +2653,13 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx '
      'from a manipulable spot/preview read such as getAmountsOut / slot0 / '
      'previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).'),
+    ('slot_alias_scan', 'audit_core.phases.p3_automated_triage.slot_alias_scan',
+     'Phase 3.1.60: symbolic storage-slot aliasing. Two accesses alias iff their '
+     'symbolic addresses can be equal: proxy/implementation sequential-slot clash, '
+     'an assembly sstore landing inside a declared variable region, a non-canonical '
+     'or colliding ERC-7201 namespace, and state declared past __gap. Disjointness '
+     'is modulo keccak injectivity, which every result carries; an assembly slot '
+     'that does not reduce is reported unknown rather than as a finding.'),
     ('lowlevel_scan', 'audit_core.phases.p3_automated_triage.lowlevel_scan',
      'Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).'),
     ('randomness_scan', 'audit_core.phases.p3_automated_triage.randomness_scan',

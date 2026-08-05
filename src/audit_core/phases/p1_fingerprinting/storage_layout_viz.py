@@ -1215,6 +1215,9 @@ def diff_storage_layouts(
     head_layout: dict,
     base_commit: str = "",
     head_commit: str = "",
+    *,
+    base_slot_map: dict | None = None,
+    head_slot_map: dict | None = None,
 ) -> StorageLayoutDiffReport:
     """Compare two storage layout JSONs and return a diff report.
 
@@ -1474,10 +1477,19 @@ def diff_storage_layouts(
     # An upgrade is unsafe if a slot's meaning collides, any variable moves /
     # is removed (high/critical), the gap fails to absorb appended variables, or
     # a namespaced slot overlaps. Pure renames and appends preserve layout.
+    # Assembly-computed slots the declared layout structurally cannot see. Folded
+    # in here rather than reported separately so one report answers "is this
+    # upgrade layout-safe?" — a drift that only the symbolic map found is exactly
+    # as unsafe as one the declared diff found. (#3352)
+    from audit_core.phases.p1_fingerprinting.storage_slot_map import diff_slot_maps
+
+    assembly_drift = diff_slot_maps(base_slot_map, head_slot_map)
+
     safe = (
         not collisions
         and not gap_undersized
         and not namespace_collisions
+        and not assembly_drift
         and not any(d.risk in ("high", "critical") for d in diffs)
     )
 
@@ -1494,6 +1506,10 @@ def diff_storage_layouts(
         notes_parts.append(f"{len(gap_undersized)} undersized gaps")
     if namespace_collisions:
         notes_parts.append(f"{len(namespace_collisions)} namespace collisions")
+    if assembly_drift:
+        notes_parts.append(
+            f"{len(assembly_drift)} assembly-computed slot(s) drifted, which the "
+            "declared layout cannot see")
 
     return StorageLayoutDiffReport(
         baseCommit=base_commit,
@@ -1504,6 +1520,7 @@ def diff_storage_layouts(
         gapUndersized=gap_undersized,
         newSlotCollisions=collisions,
         namespaceCollisions=namespace_collisions,
+        assemblySlotDrift=assembly_drift,
         safe=safe,
         notes="; ".join(notes_parts) if notes_parts else "no changes detected",
     )
@@ -1610,9 +1627,30 @@ def run_storage_layout_viz(
     else:
         _log("skip-tools: all external tools skipped")
 
+    # The SYMBOLIC slot map, alongside the rendered diagrams (#3352). sol2uml
+    # draws the *sequential* layout, so a contract holding all of its state in an
+    # ERC-7201 namespace renders an empty diagram and this phase reports success
+    # over an artefact that maps nothing. The symbolic map covers exactly that
+    # case, plus the assembly `sstore` no rendered layout can show, and it is
+    # computed here rather than preserved so the two producers never disagree
+    # about which one owns the field.
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p1_fingerprinting.storage_slot_map import (
+        build_slot_map,
+    )
+
+    try:
+        slot_map = build_slot_map(gather_sources(repo, scope)).to_dict()
+    except Exception as exc:  # a source tree this cannot read must not fail 1.7.2
+        slot_map = {
+            "status": "skipped",
+            "skippedReason": f"the symbolic slot map could not be built: {exc}",
+        }
+
     # Build result, preserving every existing viz field 1.7.2 doesn't produce
     result = _preserve_existing(
-        Visualizations(storageMaps=storage_maps), existing_viz,
+        Visualizations(storageMaps=storage_maps, storageSlotMap=slot_map),
+        existing_viz,
     )
 
     # Raw summary

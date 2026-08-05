@@ -97,6 +97,9 @@ UNCOVERED: dict[str, str] = {
     "l2-scan": "the sequencer-uptime guard is pinned by the oracle-guard-scan case",
     "precompile-crypto-scan": "no case yet mutates the ecrecover zero-address guard",
     "signature-scan": "SignatureEscrow's ECDSA guards have no mutation case yet",
+    "slot-alias-scan": (
+        "the clean corpus holds no proxy, no assembly sstore and no ERC-7201 "
+        "namespace, so every shape this pass reads is absent rather than guarded"),
     "stuck-value-scan": "sink-with-no-drain is pinned by the ethvalue-scan case",
 }
 
