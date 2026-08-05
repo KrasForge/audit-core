@@ -26,9 +26,6 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
-from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-    run_ethpector_summary,
-)
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _normalize_severity,
 )
@@ -314,7 +311,7 @@ def run_mythril_bytecode(
 
 #: Tools that can be skipped via --skip-tools
 TOOL_NAMES = ("heimdall", "mythril", "evm-cfg-builder", "ethersolve",
-              "whatsabi", "evmole", "ethpector", "opcode-frequency",
+              "whatsabi", "evmole", "opcode-frequency",
               "bytecode-similarity", "create2-metamorphic",
               "dispatcher-topology", "transient-storage", "jumpdest-dead-code",
               "bytecode-upgrade-diff", "function-gas")
@@ -914,156 +911,6 @@ def run_evmole(
     return StaticAnalysisRun(
         tool="evmole",
         command="evmole -c <bytecode> --format json",
-        pathFilters=[],
-        findings=all_findings,
-    )
-
-
-# ── ethpector ───────────────────────────────────────────────────────────────
-
-
-#: Call types that hand control to foreign code in the *caller's* storage
-#: context — the proxy / arbitrary-code-execution surface.
-_ETHPECTOR_DELEGATE_TYPES = frozenset({"DELEGATECALL", "CALLCODE"})
-
-
-def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse an ethpector ``summary.json`` payload into findings.
-
-    Every key this used to read — ``classification``, ``proxy``/``isProxy``,
-    ``senderConstraints``, ``storage`` — is absent from ethpector's schema, so the
-    function returned an empty list for every input it was ever given. The real
-    report nests its results under ``symbolic``, whose lists are read here.
-    """
-    findings: list[StaticAnalysisFinding] = []
-
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return findings
-
-    # A valid-but-non-dict payload (``null`` → ``None``, ``[]`` → ``list``) has no
-    # ``.get`` — guard it rather than raising on ``None.get`` / ``list.get``.
-    if not isinstance(data, dict):
-        return findings
-
-    symbolic = data.get("symbolic")
-    if not isinstance(symbolic, dict):
-        return findings
-
-    def _entries(*keys: str) -> list:
-        out: list = []
-        for key in keys:
-            value = symbolic.get(key)
-            if isinstance(value, list):
-                out.extend(value)
-        return out
-
-    # Delegatecall — foreign code running against this contract's storage.
-    delegatecalls = [
-        c for c in _entries("calls")
-        if isinstance(c, dict)
-        and str(c.get("type", "")).upper() in _ETHPECTOR_DELEGATE_TYPES
-    ]
-    if delegatecalls:
-        targets = sorted({
-            str(c["to"]) for c in delegatecalls if c.get("to")
-        })
-        desc = f"{len(delegatecalls)} delegatecall site(s) reached in {label}"
-        if targets:
-            desc += ". Target(s): " + ", ".join(targets[:4])
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-delegatecall",
-            severity="Medium",
-            file=label,
-            line=0,
-            description=desc,
-            confidence="High",
-        ))
-
-    selfdestructs = _entries("selfdestructs")
-    if selfdestructs:
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-selfdestruct",
-            severity="High",
-            file=label,
-            line=0,
-            description=(
-                f"{len(selfdestructs)} SELFDESTRUCT site(s) reachable in {label}"
-            ),
-            confidence="High",
-        ))
-
-    creates = _entries("creates", "create2s")
-    if creates:
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-contract-creation",
-            severity="Informational",
-            file=label,
-            line=0,
-            description=f"{len(creates)} contract-creation site(s) in {label}",
-            confidence="High",
-        ))
-
-    constraints = _entries("sender_constraint_functions")
-    if constraints:
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-access-control",
-            severity="Informational",
-            file=label,
-            line=0,
-            description=(
-                f"{len(constraints)} function(s) constrained on msg.sender "
-                f"in {label}"
-            ),
-            confidence="Medium",
-        ))
-
-    storage = _entries("storage_reads", "storage_writes")
-    if storage:
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-storage",
-            severity="Informational",
-            file=label,
-            line=0,
-            description=f"{len(storage)} storage slot access(es) inferred from bytecode",
-            confidence="Medium",
-        ))
-
-    return findings
-
-
-def run_ethpector(
-    bytecodes: list[dict],
-    repo: Path,
-    *,
-    output_dir: Path | None = None,
-) -> StaticAnalysisRun:
-    """Run ``ethpector`` for contract classification from bytecode."""
-    all_findings: list[StaticAnalysisFinding] = []
-
-    for target in bytecodes:
-        label = target["label"]
-        bc = _clean_hex(target["bytecode"])
-        if not bc:
-            continue
-
-        _log(f"ethpector {label}")
-        # Shares p1's runner so the corrected CLI contract lives in one place —
-        # the bytecode is positional, and the report lands on disk, never stdout.
-        summary = run_ethpector_summary(bc)
-
-        payload = json.dumps(summary, indent=2) if summary else ""
-        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-        save_raw(output_dir, f"ethpector-{safe_label}", payload)
-
-        all_findings.extend(_parse_ethpector_output(payload, label))
-
-    _log(f"ethpector: {len(all_findings)} findings across {len(bytecodes)} targets")
-
-    return StaticAnalysisRun(
-        tool="ethpector",
-        command="ethpector --offline -f --output_dir <dir> <bytecode> --output all",
         pathFilters=[],
         findings=all_findings,
     )
@@ -2869,7 +2716,7 @@ DEFAULT_BUDGET_SECONDS = 900
 #: this pass. On a source-available target they are supplementary; on a
 #: bytecode-only target they are the whole audit.
 _DECOMPILER_TOOLS = frozenset({
-    "heimdall", "mythril-bytecode", "ethpector", "ethersolve",
+    "heimdall", "mythril-bytecode", "ethersolve",
     "evm-cfg-builder",
 })
 
@@ -3001,9 +2848,6 @@ def run_bytecode_evm_analysis(
     _stage("evmole", bool(which("evmole")),
            lambda: run_evmole(bytecodes, repo, output_dir=output_dir),
            "evmole not found")
-    _stage("ethpector", bool(which("ethpector")),
-           lambda: run_ethpector(bytecodes, repo, output_dir=output_dir),
-           "ethpector not found")
 
     # The built-ins are pure in-process analysis over bytecode already collected
     # — cheap next to a decompile — so they run whatever the source situation,

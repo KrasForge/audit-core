@@ -169,7 +169,7 @@ def _per_file_raw(
 ) -> str:
     """One labelled ``raw/`` block for a per-file tool invocation.
 
-    The per-file runners (solgraph, sol2seq, forge-flatten) persisted only a
+    The per-file runners (sol2seq, forge-flatten) persisted only a
     count, so the exit code and the tool's own explanation — the only things
     that tell an auditor whether the tool failed or had nothing to do — never
     reached the artifact. (#3250)
@@ -458,65 +458,6 @@ def run_slither_inheritance_graph(
     )
 
 
-def run_solgraph(
-    repo: Path,
-    source_root: Path,
-    output_dir: Path,
-) -> list[VisualizationEntry]:
-    """Run ``solgraph`` per contract to produce per-file DOT call graphs."""
-    if not which("solgraph"):
-        _log("solgraph not found, skipping")
-        return []
-
-    # ``_in_scope_sol_files`` rather than a raw rglob: with a repo-root fallback
-    # source root this used to spawn one 60-second solgraph per ``lib/`` /
-    # ``node_modules/`` / ``out/`` file and fold the resulting dependency graphs
-    # into ``callGraphs``, skewing every downstream cross-contract statistic.
-    # (#2893)
-    sol_files = _in_scope_sol_files(repo, source_root)
-    if not sol_files:
-        # "no in-scope files" and "every file failed" both yield zero entries;
-        # say which one happened. (#3250)
-        save_raw(output_dir, "solgraph", "no in-scope .sol files under the source root")
-        _log("no in-scope .sol files for solgraph")
-        return []
-
-    entries: list[VisualizationEntry] = []
-    failed = 0
-    # The per-file stdout/stderr used to be dropped on the floor and only a
-    # count persisted, so a solgraph that errored on every file (an unsupported
-    # pragma, say) left ``raw/solgraph.txt`` reading "generated 0 per-file call
-    # graphs" with the reason nowhere in the artifact. (#3250)
-    raw_chunks: list[str] = []
-    for sol in sol_files:
-        out_file = output_dir / "solgraph" / f"{_rel_out_stem(sol, repo)}.dot"
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-
-        result = run(["solgraph", str(sol)], cwd=repo, timeout=60)
-        raw_chunks.append(_per_file_raw(sol, repo, result))
-        # A non-zero exit means the DOT on stdout is partial, not a graph. (#2892)
-        if result.returncode != 0:
-            failed += 1
-            continue
-        if result.stdout.strip():
-            out_file.write_text(result.stdout)
-            entries.append(VisualizationEntry(
-                tool="solgraph",
-                scope=_rel_or_str(sol, repo),
-                format="dot",
-                path=str(out_file.relative_to(output_dir)),
-            ))
-
-    save_raw(
-        output_dir, "solgraph",
-        f"generated {len(entries)} per-file call graphs "
-        f"({len(sol_files)} in-scope files, {failed} failed)\n\n"
-        + "\n".join(raw_chunks),
-    )
-    _log(f"solgraph: {len(entries)} graphs generated, {failed} failed")
-    return entries
-
-
 def run_sol2seq(
     repo: Path,
     source_root: Path,
@@ -527,7 +468,7 @@ def run_sol2seq(
         _log("sol2seq not found, skipping sequence diagrams")
         return []
 
-    # Same dependency/build-output filter as solgraph — a sequence diagram of
+    # Same dependency/build-output filter as the other per-file runners — a sequence diagram of
     # ``node_modules/@openzeppelin`` is out-of-scope noise, and one subprocess
     # per dependency file is pure wall time. (#2893)
     sol_files = _in_scope_sol_files(repo, source_root)
@@ -538,7 +479,7 @@ def run_sol2seq(
 
     entries: list[VisualizationEntry] = []
     failed = 0
-    # Same as solgraph: keep the per-file diagnostics, not just a count. (#3250)
+    # Keep the per-file diagnostics, not just a count. (#3250)
     raw_chunks: list[str] = []
     for sol in sol_files:
         out_file = output_dir / "sol2seq" / f"{_rel_out_stem(sol, repo)}.mmd"
@@ -625,7 +566,7 @@ def run_forge_flatten(
     flat_dir = output_dir / "flattened"
     flat_dir.mkdir(parents=True, exist_ok=True)
 
-    # Same as solgraph/sol2seq: persist forge's own diagnostics, not a count.
+    # Same as sol2seq: persist forge's own diagnostics, not a count.
     # (#3250)
     raw_chunks: list[str] = []
     for sol in sol_files:
@@ -1259,7 +1200,7 @@ def _run_soroban_arch_viz(
 # ── skipped-tool notes ─────────────────────────────────────────────────────
 
 #: The external binaries each orchestrator drives, in the order it runs them.
-_EVM_VIZ_BINARIES = ("sol2uml", "surya", "slither", "solgraph", "sol2seq", "forge")
+_EVM_VIZ_BINARIES = ("sol2uml", "surya", "slither", "sol2seq", "forge")
 _SOROBAN_VIZ_BINARIES = ("cargo-call-stack",)
 
 _SKIP_NOTE_PREFIX = "Phase 1.7.1 tools skipped:"
@@ -1355,8 +1296,6 @@ def run_source_level_arch_viz(
         if entry:
             call_graphs.append(entry)
 
-        solgraph_entries = run_solgraph(repo, source_root, viz_dir)
-        call_graphs.extend(solgraph_entries)
 
         # ── inheritance graphs ──
         entry = run_surya_inheritance(repo, source_root, viz_dir)

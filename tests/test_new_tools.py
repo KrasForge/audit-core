@@ -1,7 +1,7 @@
 """Tests for new Phase 1 tool additions.
 
 Covers: solidity-metrics, bulloak, openchain, etherface,
-        pyrometer, erever, diffyscan, forge-flatten.
+        pyrometer, diffyscan, forge-flatten.
 """
 
 from __future__ import annotations
@@ -303,50 +303,6 @@ class TestPyrometer:
             m.return_value = _cp(0, "range output")
             _run_pyrometer(tmp_path, "Vault.sol", out_dir)
         raw_file = out_dir / "raw" / "pyrometer-Vault.txt"
-        assert raw_file.exists()
-
-
-# ── erever ───────────────────────────────────────────────────────────────
-
-
-class TestErever:
-    """Tests for _run_erever in structural_fingerprint.py."""
-
-    def test_no_binary(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_erever,
-        )
-        with patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=False):
-            result = _run_erever("0x6080", tmp_path, None, "test")
-        assert result == ""
-
-    def test_run_success(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_erever,
-        )
-        out_dir = tmp_path / "out"
-        out_dir.mkdir()
-        with (
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=True),
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.run") as m,
-        ):
-            m.return_value = _cp(0, "PUSH1 0x80\nPUSH1 0x40")
-            result = _run_erever("0x6080604052", tmp_path, out_dir, "test")
-        assert "PUSH1" in result
-
-    def test_run_saves_raw(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_erever,
-        )
-        out_dir = tmp_path / "out"
-        out_dir.mkdir()
-        with (
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=True),
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.run") as m,
-        ):
-            m.return_value = _cp(0, "disasm output")
-            _run_erever("0x6080", tmp_path, out_dir, "contract-a")
-        raw_file = out_dir / "raw" / "erever-contract-a.txt"
         assert raw_file.exists()
 
 

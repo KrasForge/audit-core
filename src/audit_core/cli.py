@@ -7931,7 +7931,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rf.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (cast, heimdall, ethpector)",
+        help="Skip external tools (cast, heimdall)",
     )
     p_rf.set_defaults(func=_cmd_structural_fingerprint)
 
@@ -8050,7 +8050,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_slv.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (sol2uml, surya, slither, solgraph, sol2seq)",
+        help="Skip external tools (sol2uml, surya, slither, sol2seq)",
     )
     p_slv.set_defaults(func=_cmd_source_level_arch_viz)
 
@@ -8321,7 +8321,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_tt.add_argument(
         "--skip-tools", action="store_true",
-        help="Skip external tools (threagile, pytm, threatspec, scribble, echidna, certoraRun, forge)",
+        help="Skip external tools (threagile, pytm, scribble, echidna, certoraRun, forge)",
     )
     p_tt.set_defaults(func=_cmd_threat_tooling)
 
@@ -8707,7 +8707,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bea.add_argument(
         "--decompilers", dest="decompilers", action="store_true", default=None,
-        help="Force the decompilers (heimdall / mythril / ethpector "
+        help="Force the decompilers (heimdall / mythril "
              "/ ethersolve / evm-cfg-builder) to run. They are held back by "
              "default when the audit has Solidity source, where they re-derive a "
              "weaker view of code that is already readable and cost most of this "
