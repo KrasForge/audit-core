@@ -29,6 +29,59 @@ class ToolSpec:
     #: publishes bindings to npm/PyPI/crates but no executable at all, so a PATH
     #: probe reported "missing" on a machine where the tool was perfectly usable.
     module: str = ""
+    #: Arguments for the optional liveness probe (``deep=True``). Empty means
+    #: "do not probe" — for tools with no cheap no-op invocation.
+    liveness: tuple[str, ...] = ("--version",)
+
+
+# A tool can be on PATH and still be incapable of running: solgraph 1.0.2 dies
+# in `commander` before parsing argv, and threatspec dies importing the
+# `pkg_resources` that setuptools>=81 removed. Both answered `which`, so both
+# reported ✓ and were only discovered when a phase produced nothing.
+#
+# The probe cannot key on the exit code: plenty of healthy tools reject
+# `--version` outright (gambit answers "unexpected argument", c4udit "flag
+# provided but not defined"), and treating that as broken would be worse than
+# the bug. What separates the two cases is *where* the failure happens — a
+# startup crash unwinds through the interpreter and prints its stack, so
+# require a crash marker together with a frame marker from the same runtime.
+_PY_CRASH_MARKERS = ("ModuleNotFoundError", "ImportError", "SyntaxError")
+_NODE_CRASH_MARKERS = ("Cannot find module", "is not a function", "SyntaxError")
+_NODE_FRAME_MARKERS = ("node:internal/modules", "at Module._compile", "at require (")
+
+
+def _startup_failure(output: str) -> str:
+    """Why *output* shows the binary failing before it could do any work."""
+    if "Traceback (most recent call last):" in output:
+        for marker in _PY_CRASH_MARKERS:
+            if marker in output:
+                return f"python startup crash ({marker})"
+    if any(frame in output for frame in _NODE_FRAME_MARKERS):
+        for marker in _NODE_CRASH_MARKERS:
+            if marker in output:
+                return f"node startup crash ({marker})"
+    return ""
+
+
+def _liveness_error(spec: ToolSpec) -> str:
+    """Run *spec*'s liveness probe; return why it is unusable, else ``""``.
+
+    ``runner.run`` already swallows non-zero exits and timeouts, so only a
+    genuinely unexpected failure (an unreadable cwd, say) can raise here. That
+    is reported as no-error rather than as broken: a probe must not invent a
+    fault it did not observe.
+    """
+    if not spec.liveness:
+        return ""
+    from pathlib import Path
+
+    from audit_core.runner import run
+
+    try:
+        proc = run([spec.binary, *spec.liveness], Path.home(), timeout=20)
+    except OSError:
+        return ""
+    return _startup_failure((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
 
 def _importable(module: str) -> bool:
@@ -111,8 +164,12 @@ TOOLS: list[ToolSpec] = [
     # probe, so audit-core consumes it as a Python library instead.
     ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
              install="pip install evmole", module="evmole"),
+    # `evm_cfg_builder.__main__` imports `pkg_resources` at module scope, which
+    # setuptools>=81 no longer ships, so a plain install lands a binary that
+    # dies on every invocation. The pin is part of the install, not an extra.
     ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
-             install=f"pipx install evm-cfg-builder   (or {_INSTALLER})"),
+             install=("pipx install evm-cfg-builder && pipx inject evm-cfg-builder "
+                      f"'setuptools<81'   (or {_INSTALLER})")),
     # No PyPI/npm package and the GitHub releases carry no assets, but the repo
     # commits a prebuilt artifact/EtherSolve.jar that runs on a modern JDK.
     # Building from source is not viable (gradle 6.3 + Java 8).
@@ -129,8 +186,13 @@ TOOLS: list[ToolSpec] = [
              install=f"npm install -g sol2uml   (or {_INSTALLER})"),
     ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
              install=f"npm install -g surya   (or {_INSTALLER})"),
-    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",),
-             install=f"npm install -g solgraph   (or {_INSTALLER})"),
+    # No install hint on purpose: solgraph is unmaintained (1.0.2, npm-published
+    # 2022-12-04) and its shipped `dist/bin.js` calls `commander.version()`,
+    # which stopped being a function in commander 7. It therefore dies at module
+    # load on any current Node, and `npm install -g solgraph` reinstalls exactly
+    # that. The deep probe reports it broken; sol2uml and surya cover the p1
+    # call graphs meanwhile.
+    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",)),
     ToolSpec("Ethersplay", "ethersplay", "Visualization", ("p1",)),  # Binary Ninja plugin
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
              install=""),  # not on PyPI; the GitHub repo ships no pyproject.toml
@@ -204,8 +266,10 @@ TOOLS: list[ToolSpec] = [
              install="npm install -g solidity-code-metrics"),
     # ── Threat modeling ──────────────────────────────────────────────────
     ToolSpec("Threagile", "threagile", "Threat modeling", ("p2",)),  # docker image
+    # Same pkg_resources-vs-setuptools>=81 breakage as evm-cfg-builder above.
     ToolSpec("Threatspec", "threatspec", "Threat modeling", ("p2",),
-             install="pipx install threatspec"),
+             install=("pipx install threatspec && pipx inject threatspec "
+                      "'setuptools<81'")),
     ToolSpec("STRIDE-GPT", "stride-gpt", "Threat modeling", ("p2",)),  # web app
     ToolSpec("Horus", "horus", "Threat modeling", ("p2",)),  # research tool
     ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
@@ -288,20 +352,49 @@ TOOLS: list[ToolSpec] = [
 ]
 
 
-def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
-    """Probe each tool — ``which`` on PATH, or an import for library-only tools."""
+def probe_tools(
+    tools: list[ToolSpec] | None = None,
+    *,
+    deep: bool = False,
+) -> list[dict]:
+    """Probe each tool — ``which`` on PATH, or an import for library-only tools.
+
+    With *deep*, every tool that PATH says is present is additionally run once
+    to check it can start. One that cannot is reported missing, with ``error``
+    naming the crash, because a tool that answers ``which`` and then dies is
+    indistinguishable from a working one in the ✓/✗ table this feeds.
+    """
     registry = TOOLS if tools is None else tools
-    return [
-        {
+    results = []
+    for t in registry:
+        available = _importable(t.module) if t.module else bool(which(t.binary))
+        row = {
             "name": t.name,
             "binary": t.binary,
             "category": t.category,
             "phases": list(t.phases),
-            "available": _importable(t.module) if t.module else which(t.binary),
+            "available": available,
             "install": t.install,
         }
-        for t in registry
+        results.append(row)
+
+    if not deep:
+        return results
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    probes = [
+        (row, t) for row, t in zip(results, registry, strict=True)
+        if row["available"] and not t.module
     ]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for (row, _), error in zip(
+            probes, pool.map(_liveness_error, [t for _, t in probes]), strict=True
+        ):
+            if error:
+                row["available"] = False
+                row["error"] = error
+    return results
 
 
 def _phase_summary(results: list[dict]) -> list[dict]:
@@ -339,11 +432,11 @@ def _phase_summary(results: list[dict]) -> list[dict]:
     return summary
 
 
-def report_dict(tools: list[ToolSpec] | None = None) -> dict:
+def report_dict(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> dict:
     """Structured report for ``--json`` / MCP consumption."""
     from audit_core.kernel import kernel_info
 
-    results = probe_tools(tools)
+    results = probe_tools(tools, deep=deep)
     available = sum(1 for r in results if r["available"])
     return {
         "tools": results,
@@ -356,9 +449,9 @@ def report_dict(tools: list[ToolSpec] | None = None) -> dict:
     }
 
 
-def format_report(tools: list[ToolSpec] | None = None) -> str:
+def format_report(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> str:
     """Human-readable ✓/✗ table, grouped by category *and* by phase."""
-    results = probe_tools(tools)
+    results = probe_tools(tools, deep=deep)
     lines: list[str] = []
 
     # Detailed table, grouped by category (each tool listed once).

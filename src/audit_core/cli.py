@@ -507,10 +507,14 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 def _cmd_tools(args: argparse.Namespace) -> None:
     from audit_core.tools_report import format_report, report_dict
 
+    # Deep by default: this is the pre-flight an auditor reads to decide how
+    # much of a phase will run, and a tool that answers `which` and then dies
+    # on startup is the one answer that must not read as ✓.
+    deep = not getattr(args, "fast", False)
     if getattr(args, "json", False):
-        print(json.dumps(report_dict(), indent=2))
+        print(json.dumps(report_dict(deep=deep), indent=2))
     else:
-        print(format_report())
+        print(format_report(deep=deep))
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
@@ -7259,6 +7263,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_tools.add_argument(
         "--json", action="store_true", help="Emit JSON instead of a table"
+    )
+    p_tools.add_argument(
+        "--fast", action="store_true",
+        help="Probe PATH only. Skips the startup check that catches an "
+             "installed-but-broken tool, so a crashing binary reads as present",
     )
     p_tools.set_defaults(func=_cmd_tools)
 

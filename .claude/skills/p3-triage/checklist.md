@@ -77,7 +77,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
 - [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `evmole` (EVMole) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`

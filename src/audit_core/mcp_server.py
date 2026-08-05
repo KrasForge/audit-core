@@ -7023,17 +7023,25 @@ def check_external_server_env(name: str | None = None) -> dict:
 
 
 @mcp.tool()
-def tools_report() -> dict:
+def tools_report(deep: bool = False) -> dict:
     """Report which optional external tools are installed on PATH.
 
     The framework orchestrates ~40 optional analysis tools that degrade
     gracefully when missing; this reports availability grouped by pipeline
     phase and category, so an agent knows how much of each phase will run.
     Distinct from ``check_external_server_env`` (which checks MCP-server env).
+
+    With *deep*, each present binary is additionally run once to check it can
+    start, so an installed-but-crashing tool reports missing with an ``error``
+    instead of ✓. Costs one subprocess per tool.
     """
     from audit_core.tools_report import report_dict
 
-    return report_dict()
+    # `deep` additionally runs each present binary once to check it can start,
+    # which catches a tool that answers PATH and then crashes. It costs a
+    # subprocess per tool, so it is opt-in here to stay inside the MCP call
+    # budget; the CLI (`audit-core tools`) runs it by default.
+    return report_dict(deep=deep)
 
 
 # ── Phase-based tool gating (see audit_core.mcp_phases) ─────────────────────

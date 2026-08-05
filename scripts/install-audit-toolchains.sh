@@ -15,7 +15,7 @@
 #   Bytecode (p1/p3):           ethpector, evm-cfg-builder, erever,
 #                               evmole, heimdall -> decompile / CFG / selector +
 #                               ABI recovery for verified-source-less targets.
-#   Visualization (p1/p3):      sol2uml, surya, solgraph, sol2seq -> call/inherit
+#   Visualization (p1/p3):      sol2uml, surya, sol2seq -> call/inherit
 #                               graphs, UML, sequence diagrams.
 #   Economic sim (p5/p6):       nashpy, radcad (pip) -> equilibrium mixed-strategy
 #                               enrichment + radCAD economic sweeps run.
@@ -237,10 +237,14 @@ echo "[mutation] vertigo-rs (pipx, RareSkills fork)"
 py_cli vertigo "git+https://github.com/RareSkills/vertigo-rs"
 
 # 8. Visualization (Phase 1/3) ------------------------------------------------
-echo "[viz] sol2uml / surya / solgraph (npm) + sol2seq (pip)"
+echo "[viz] sol2uml / surya (npm) + sol2seq (pip)"
 npm_cli sol2uml  sol2uml
 npm_cli surya    surya
-npm_cli solgraph solgraph
+# solgraph is deliberately not installed: 1.0.2 (npm, 2022-12-04) is the last
+# release and its shipped dist calls `commander.version()`, removed in
+# commander 7, so it dies at module load on any current Node. Installing it
+# only produces a binary that answers PATH and then crashes. sol2uml and surya
+# cover the same p1 call graphs.
 py_cli  sol2seq  sol2seq
 
 if [ "$mode" = "analysis" ]; then
@@ -281,7 +285,7 @@ for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
          halmos:bin forge:bin anvil:bin echidna:bin medusa:bin \
          ethpector:bin evm-cfg-builder:bin erever:bin evmole:bin \
          vertigo:bin 4naly3er:bin \
-         heimdall:bin sol2uml:bin surya:bin solgraph:bin sol2seq:bin; do
+         heimdall:bin sol2uml:bin surya:bin sol2seq:bin; do
   name="${t%%:*}"
   have "$name" && ok "$name" || skip "$name — gated path stays degraded"
 done
