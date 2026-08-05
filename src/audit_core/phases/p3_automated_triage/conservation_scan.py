@@ -124,10 +124,15 @@ class ConservationIssue:
     line: int
     kind: str  # inflation | leak
     detail: str
+    #: Source file the issue is in. Omitted until #3348, so every finding shipped
+    #: with ``file: ""`` and the locus lived only in the description prose —
+    #: unroutable, and dropped or misrouted by anything keyed on ``file``.
+    file: str = ""
 
     def to_dict(self) -> dict:
         return {"contract": self.contract, "function": self.function,
-                "line": self.line, "kind": self.kind, "detail": self.detail}
+                "line": self.line, "kind": self.kind, "detail": self.detail,
+                "file": self.file}
 
 
 def find_conservation_issues(sources: list[tuple[str, str]]) -> list[ConservationIssue]:
@@ -156,7 +161,8 @@ def find_conservation_issues(sources: list[tuple[str, str]]) -> list[Conservatio
                     out.append(ConservationIssue(
                         contract.name, fn.name, fn.line, "inflation",
                         "credits value (mint / balance increase) with no matching debit "
-                        "or inflow — value is duplicated off the conservation law",
+                        "or inflow, so value is duplicated off the conservation law",
+                        file=unit.path,
                     ))
     return out
 
@@ -167,7 +173,7 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
         out.append(StaticAnalysisFinding(
             detector="asset-conservation",
             severity="high",
-            file="",
+            file=issue.file,
             line=issue.line,
             description=f"[{_DASP}] {issue.contract}.{issue.function}: {issue.detail}",
             confidence="medium",

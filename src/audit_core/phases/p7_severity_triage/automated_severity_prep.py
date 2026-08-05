@@ -569,7 +569,7 @@ _PLATFORM_ALIASES: dict[str, str] = {
 # Concise per-platform summary, used as the rubric note when no adjustment
 # rule fires (otherwise the applied rules themselves are the note).
 _RUBRIC_NOTES: dict[str, str] = {
-    "code4rena": "Code4rena: assets-at-risk test — direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
+    "code4rena": "Code4rena: assets-at-risk test. Direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
     # Cantina grades purely off the impact×likelihood grid (`_rubric_cantina`),
     # bypasses the generic caps, and has no QA tier. The former note described
     # an assets-at-risk rubric with a QA tier that Cantina no longer uses. It is
@@ -577,9 +577,9 @@ _RUBRIC_NOTES: dict[str, str] = {
     # `notes` never falls back to the base note — but a wrong description does
     # not belong in the platform notes table. (#2223)
     "cantina": "Cantina: impact × likelihood grid (see severity_rubrics.json); full Critical/High/Medium/Low/Informational scale, no QA tier",
-    "codehawks": "CodeHawks: assets-at-risk rubric — direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
-    "sherlock": "Sherlock: strict Medium definition — findings requiring external conditions capped at Medium; sub-Medium is invalid (no Low bucket)",
-    "immunefi": "Immunefi: impact-first — scaled by funds-at-risk; runnable PoC required for Critical/High",
+    "codehawks": "CodeHawks: assets-at-risk rubric. Direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
+    "sherlock": "Sherlock: strict Medium definition. Findings requiring external conditions capped at Medium; sub-Medium is invalid (no Low bucket)",
+    "immunefi": "Immunefi: impact-first, scaled by funds-at-risk; runnable PoC required for Critical/High",
     "private": "Private: map to client rubric; include remediation priority; informational notes expected",
 }
 
@@ -659,7 +659,7 @@ def _rubric_code4rena(sev: str, ctx: dict) -> tuple[str, list[str]]:
     """
     rules: list[str] = []
     if sev == "Critical":
-        rules.append("Code4rena: no Critical tier — top severity is High")
+        rules.append("Code4rena: no Critical tier, so top severity is High")
         sev = "High"
     if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
             and sev == "High"):
@@ -669,7 +669,7 @@ def _rubric_code4rena(sev: str, ctx: dict) -> tuple[str, list[str]]:
         rules.append("Code4rena: low-confidence non-fund-loss issue drops to QA")
         sev = "QA"
     if sev == "Low":
-        rules.append("Code4rena: no Low tier — sub-Medium collapses to QA")
+        rules.append("Code4rena: no Low tier, so sub-Medium collapses to QA")
         sev = "QA"
     return sev, rules
 
@@ -750,7 +750,7 @@ def _rubric_cantina(sev: str, ctx: dict) -> tuple[str, list[str]]:
     graded = _CANTINA_LI_GRID[(likelihood, impact)]
     return graded, [
         f"Cantina L×I grid (7.3.4): Impact {impact} × Likelihood {likelihood} "
-        f"→ {graded}"
+        f"grades to {graded}"
     ]
 
 
@@ -762,7 +762,7 @@ def _rubric_codehawks(sev: str, ctx: dict) -> tuple[str, list[str]]:
     """
     rules: list[str] = []
     if sev == "Critical":
-        rules.append("CodeHawks: no Critical tier — top severity is High")
+        rules.append("CodeHawks: no Critical tier, so top severity is High")
         sev = "High"
     if (not ctx["isDirectLoss"] and ctx["scope"] == "single-user"
             and sev == "High"):
@@ -772,7 +772,7 @@ def _rubric_codehawks(sev: str, ctx: dict) -> tuple[str, list[str]]:
         rules.append("CodeHawks: low-confidence non-fund-loss issue drops to QA")
         sev = "QA"
     if sev == "Low":
-        rules.append("CodeHawks: no Low tier — sub-Medium collapses to QA")
+        rules.append("CodeHawks: no Low tier, so sub-Medium collapses to QA")
         sev = "QA"
     return sev, rules
 
@@ -788,10 +788,10 @@ def _rubric_sherlock(sev: str, ctx: dict) -> tuple[str, list[str]]:
         rules.append("Sherlock: requires external conditions, capped at Medium")
         sev = "Medium"
     if sev == "Medium" and ctx["confidence"] == "low":
-        rules.append("Sherlock: strict Medium threshold — low-confidence Medium falls below threshold (invalid)")
+        rules.append("Sherlock: strict Medium threshold, so low-confidence Medium falls below threshold (invalid)")
         sev = "invalid"
     if sev == "Low":
-        rules.append("Sherlock: no Low bucket — sub-Medium is invalid (non-payable)")
+        rules.append("Sherlock: no Low bucket, so sub-Medium is invalid (non-payable)")
         sev = "invalid"
     return sev, rules
 

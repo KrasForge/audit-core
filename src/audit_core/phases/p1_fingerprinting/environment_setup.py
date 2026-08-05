@@ -15,7 +15,15 @@ from pathlib import Path
 
 from audit_core.models import Environment, Optimizer
 from audit_core.redact import redact
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import (
+    FORK_ENV,
+    SANDBOX_VAR,
+    log,
+    run,
+    save_raw,
+    which,
+)
+from audit_core.untrusted import BuildGate, build_gate_note, untrusted_build_gate
 
 PHASE = "1.1"
 
@@ -102,7 +110,7 @@ def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
         return
     first = next((ln.strip() for ln in stderr.splitlines() if ln.strip()), "")
     env.notes += (
-        f"{label} exited {rc} — its tallies are UNKNOWN, not zero"
+        f"{label} exited {rc}. Its tallies are UNKNOWN, not zero"
         + (f" ({redact(_bound(first))[:200]})" if first else "") + ".\n"
     )
 
@@ -243,7 +251,7 @@ def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> N
     save_raw(output_dir, "forge-install", redact(_combine(r)))
     if r.returncode != 0:
         env.notes += (
-            f"forge install exited {r.returncode} — the build below ran without "
+            f"forge install exited {r.returncode}. The build below ran without "
             "(all) dependencies; compile errors may not be the target's.\n"
         )
 
@@ -275,6 +283,7 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         ["forge", "test", "-vvv", "--no-match-test", "DOESNOTEXIST_PLACEHOLDER_xyz"],
         cwd=repo,
         timeout=600,
+        env_passthrough=FORK_ENV,
     )
 
     combined = _combine(r)
@@ -375,7 +384,7 @@ def _hardhat_install(
     save_raw(output_dir, f"{mgr}-install", redact(_combine(r)))
     if r.returncode != 0:
         env.notes += (
-            f"{mgr} install exited {r.returncode} — the build below ran without "
+            f"{mgr} install exited {r.returncode}. The build below ran without "
             "(all) dependencies; compile errors may not be the target's.\n"
         )
 
@@ -453,7 +462,8 @@ def _hardhat_test(
     env: Environment, repo: Path, node_env: dict | None = None
 ) -> str:
     _log("npx hardhat test")
-    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600, env=node_env)
+    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600, env=node_env,
+            env_passthrough=FORK_ENV)
 
     combined = _combine(r)
     _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "")
@@ -730,7 +740,7 @@ def _soroban_coverage(env: Environment, repo: Path) -> str:
     ws = _find_soroban_workspace(repo)
 
     if not which("cargo-tarpaulin"):
-        _log("cargo-tarpaulin not found — skipping Soroban coverage")
+        _log("cargo-tarpaulin not found, skipping Soroban coverage")
         env.notes += (
             "cargo-tarpaulin not found. Install: cargo install cargo-tarpaulin\n"
         )
@@ -990,24 +1000,17 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
 # Building/testing the target executes ITS build, test, and dependency scripts
 # on this host — arbitrary code execution with the auditor's environment
 # (`forge test`/`vm.ffi`, `npm` postinstall, `hardhat.config.js`, `build.rs`).
-# The build is therefore gated behind explicit operator consent and, once
-# allowed, runs with a minimized/secret-free environment and forge FFI off.
-# (#1800)
-
-def _untrusted_build_allowed() -> bool:
-    """Whether the operator explicitly opted into building/testing the untrusted
-    target. Off by default; enabled via ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
-    (ideally inside a container/VM/unprivileged sandbox)."""
-    return os.environ.get(
-        "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", ""
-    ).strip().lower() in ("1", "true", "on", "yes", "allow")
-
+# The decision of whether that may happen, and under what isolation, lives in
+# audit_core.untrusted so every phase that runs the target's code makes it the
+# same way — p1 used to be one of only two callers, and p5 ran the same
+# target's test suite without asking at all. (#1800, #3332)
 
 # Variables a build toolchain genuinely needs. Everything else in os.environ
 # (ETHERSCAN/GITHUB tokens, private RPC URLs, seed mnemonics, …) is withheld
-# from the untrusted build. run() (runner.py) merges over os.environ, so the
-# only way to *minimize* what a child sees is to narrow os.environ itself for
-# the duration of the executing steps.
+# from the untrusted build. This narrowing predates the runner's own allowlist
+# (child_env, #2878) and is now belt-and-braces for it: it still covers the
+# steps that shell out through anything other than run(), and it is what forces
+# FOUNDRY_FFI off for the whole build.
 _ENV_KEEP = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TERM",
     "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LANGUAGE",
@@ -1029,17 +1032,45 @@ _ENV_KEEP_PREFIX = ("LC_",)
 
 
 def _env_is_safe(name: str) -> bool:
-    return name in _ENV_KEEP or name.startswith(_ENV_KEEP_PREFIX)
+    """Whether *name* survives the scrub into ``os.environ`` for the build block.
+
+    Surviving the scrub is NOT the same as reaching a child. ``run()`` builds
+    each child's environment by its own allowlist plus whatever that call
+    *declares* (``env_passthrough``), so a fork endpoint kept here still reaches
+    only the test steps that asked for it — ``forge build`` and
+    ``npx hardhat compile`` never see it. That two-stage gate is what lets the
+    fork credential be present for the suite without widening the #1800
+    secret-scrubbing boundary for the build. (#3333)
+    """
+    return (
+        name in _ENV_KEEP
+        or name in FORK_ENV
+        or name.startswith(_ENV_KEEP_PREFIX)
+    )
 
 
 @contextlib.contextmanager
-def _scrubbed_environ():
+def _scrubbed_environ(gate: BuildGate | None = None):
     """Temporarily narrow os.environ to a minimal, secret-free build environment
     (forge cheatcode FFI forced off, overriding any ``ffi = true`` in the
-    target's foundry.toml), restoring the full environment afterwards. (#1800)"""
+    target's foundry.toml), restoring the full environment afterwards. (#1800)
+
+    When *gate* resolved to an isolated run this also raises the runner's
+    sandbox policy for the duration, which is what actually confines the
+    target's code: ``run()`` leaves isolation to :data:`runner.SANDBOX_VAR`
+    unless a call asks for it, and that defaults to ``off`` — so before #3332
+    the "gated" build ran with exactly the ambient authority the gate existed
+    to withhold. Setting the policy here rather than passing ``sandbox=True``
+    to each of the ten build/install/test helpers means every child the block
+    spawns is covered, including ones added later. ``require`` (not ``auto``)
+    because the gate already established a backend exists: if it disappears
+    mid-run the tool must refuse, not silently fall back to running bare.
+    """
     saved = dict(os.environ)
     minimal = {k: v for k, v in saved.items() if _env_is_safe(k)}
     minimal["FOUNDRY_FFI"] = "false"
+    if gate is not None and gate.isolated:
+        minimal[SANDBOX_VAR] = "require"
     try:
         os.environ.clear()
         os.environ.update(minimal)
@@ -1182,30 +1213,31 @@ def run_environment_setup(
         is_soroban = False
 
     # Building/testing the target executes its (untrusted) build, test, and
-    # dependency scripts on this host. Gate it behind explicit operator consent
-    # (default off) and, when allowed, run every tool with a minimized/secret-
-    # free environment and forge FFI disabled. Raw captures are redacted before
-    # they touch disk. (#1800)
+    # dependency scripts on this host. Isolate them where the host can, refuse
+    # where it cannot and the operator has not opted in, and either way run
+    # every tool with a minimized/secret-free environment and forge FFI
+    # disabled. Raw captures are redacted before they touch disk. (#1800, #3332)
     want_build = is_foundry or is_hardhat or is_soroban
-    if want_build and not _untrusted_build_allowed():
-        # Lead with the disambiguation: because the gate is off by default, the
-        # normal run leaves `buildSuccess` at its `False` default having never
-        # invoked a compiler, and both the artifact and render.py's
-        # "**Build Success:** No" then read as "this target does not compile".
-        # Same "empty ≠ clean" hazard `_note_failure` guards for the test
-        # tallies, so say it in the same words. (#3111)
-        env.notes += (
-            "BUILD NOT ATTEMPTED — buildSuccess=false below means no compiler "
-            "was ever invoked, NOT that the target failed to compile; the test "
-            "and coverage tallies are likewise UNKNOWN, not zero. "
-            "Untrusted-build execution is DISABLED (default): building/testing "
-            "the target runs its build, test, and dependency (postinstall) "
-            "scripts on this host with your environment — arbitrary code "
-            "execution. Set AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, "
-            "ideally inside a container/VM/unprivileged sandbox.\n"
+    gate = untrusted_build_gate()
+    if want_build:
+        # Record the outcome either way. On the refused path this leads with the
+        # disambiguation, because `buildSuccess` stays at its `False` default
+        # having never invoked a compiler and both the artifact and render.py's
+        # "**Build Success:** No" otherwise read as "this target does not
+        # compile" — the same "empty ≠ clean" hazard `_note_failure` guards for
+        # the test tallies. On the allowed path it records whether the target's
+        # code was actually confined, since unsandboxed ≠ isolated. (#3111)
+        env.notes += build_gate_note(
+            gate,
+            subject="build",
+            consequence=(
+                "buildSuccess=false below means no compiler was ever invoked, "
+                "NOT that the target failed to compile; the test and coverage "
+                "tallies are likewise UNKNOWN, not zero."
+            ),
         )
-    elif want_build:
-        with _scrubbed_environ():
+    if want_build and gate.allowed:
+        with _scrubbed_environ(gate):
             # Built inside the scrub so the override prepends to the *scrubbed*
             # PATH the child would otherwise inherit. (#3108)
             node_env = _path_env(node_bin)

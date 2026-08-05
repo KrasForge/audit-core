@@ -1,0 +1,454 @@
+"""The phase-order gate: a phase cannot be entered while an earlier one is open.
+
+``phase_inputs`` gates a *consumer* on the specific artifacts it declares. That
+is a real check and it is not the same as sequencing the pipeline: it covers 11
+of the 214 phase-tagged tools, and an undeclared tool — which is almost all of
+them — has nothing standing between it and a phase that never ran. Driving a
+real audit, the p3 detectors ran, ``triage-output`` never did, and the whole of
+phase 4 proceeded on a triage queue that did not exist. Nothing refused,
+nothing warned; the gap only surfaced in a hand-read of the artifacts.
+
+The rule here is the coarse one the pipeline actually needs, stated once:
+
+    **no tool of phase N may run while any phase < N still has an unaccounted
+    tool.**
+
+"Accounted for" is deliberately broad, because the point is a *recorded
+decision*, not a forced run of all 214 tools:
+
+``ran``       the tool completed and wrote its artifact.
+``skipped``   it ran and no-op'd because its external binary is absent — the
+              framework's graceful-degradation contract, recorded, not hidden.
+``degraded``  it ran on an incomplete upstream and stamped itself (see
+              :mod:`audit_core.phase_inputs`); the user asked for degraded to
+              count as finished, and it does — ``validate`` still refuses to
+              call such a run clean.
+``waived``    an operator recorded it N/A for this target, with a reason.
+
+Anything else — never invoked, or invoked and raised — leaves the phase open.
+That is the whole design: a tool that did not run is a *decision* somebody made
+and can be shown, or it is a gap that stops the pipeline.
+
+The ledger lives at ``<audit-output>/phase-ledger.json`` and is written by both
+entrypoints at their dispatch layer, so a phase closed from the CLI is closed
+for the MCP server and vice versa.
+
+Off switch: ``AUDIT_CORE_PHASE_GATE=off`` in the environment, or the CLI's
+``--allow-open-phases``. Both are per-invocation escape hatches for a
+deliberate partial run; neither suppresses a degrade stamp, and neither is
+recorded as closure — the phase stays open for the next command.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from audit_core.phase_inputs import PHASE_DIRS, audit_root
+from audit_core.phase_surface import SATISFIED_BY, TOOLS
+
+#: Ledger file name, at the audit-output root (not inside a phase directory, so
+#: it is never mistaken for an artifact by ``validate`` or ``list_artifacts``).
+LEDGER_NAME = "phase-ledger.json"
+
+#: Phase ids in pipeline order: ``p0`` … ``p10``.
+PHASES: tuple[str, ...] = tuple(d.split("_", 1)[0] for d in PHASE_DIRS)
+
+#: Statuses that account for a tool. A failed call records nothing at all, so an
+#: exception can never close a phase.
+ACCOUNTED: frozenset[str] = frozenset({"ran", "skipped", "degraded", "waived"})
+
+#: Deliberately **not** in :data:`ACCOUNTED`. A producer whose own analyzers
+#: failed leaves the phase open until it is re-run or the gap is waived.
+ERRORED = "errored"
+
+#: Producers whose artefact-level ``degraded`` flag means *their own* analyzer
+#: surface partly failed, rather than an upstream artefact being thin. Only for
+#: these does ``degraded`` block: elsewhere the flag is a normal, expected state
+#: (``sim_harness`` is structurally degraded on every target, ``zk_provenance``
+#: whenever there are no circuits), and gating on it would refuse to let any
+#: audit proceed.
+#: Each maps to the artefact whose ``degraded`` flag reports its coverage. They
+#: all fold into the one static-analysis artefact.
+COVERAGE_CRITICAL: dict[str, str] = {
+    "standard_static_analyzers": "p3_automated_triage/static-analysis.json",
+    "custom_pattern_matching": "p3_automated_triage/static-analysis.json",
+    "mythril_analysis": "p3_automated_triage/static-analysis.json",
+    "scan_all": "p3_automated_triage/static-analysis.json",
+}
+
+#: Tools whose failure evidence is their **own run row**, not the artefact-level
+#: ``degraded`` flag: ``{tool: (artefact, runs[].tool)}``.
+#:
+#: :data:`COVERAGE_CRITICAL` reads one boolean for the whole file, which is right
+#: for the aggregate analyzer passes but wrong for a single detector sharing the
+#: artefact: ``degraded: true`` set by a failing slither would mark an unrelated
+#: tool ERRORED, and a tool that recorded its own failure only in its row would
+#: still close as ``ran``. ``smtcheck`` is the second kind: it folds one row into
+#: ``static-analysis.json`` carrying its own ``status``/``error`` and
+#: deliberately never sets the shared ``degraded`` flag. (#3313)
+RUN_SCOPED: dict[str, tuple[str, str]] = {
+    "smtcheck": ("p3_automated_triage/static-analysis.json", "smtchecker"),
+}
+
+
+def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
+    """The ledger status for a completed *tool*, read from what it wrote.
+
+    A static analyzer that exits non-zero examines nothing, yet its zero
+    findings land in ``static-analysis.json`` shaped exactly like a clean scan.
+    The artefact said so — ``degraded: true``, with the dead tools named in
+    ``notes`` — but nothing acted on it: the run was recorded ``ran``, the phase
+    closed, and manual review proceeded over a codebase six of its analyzers had
+    never successfully read. Recording it as :data:`ERRORED` leaves the phase
+    open, so the operator either re-runs the analyzer or waives the gap on the
+    record — exactly what the phase-order gate already requires of a tool that
+    never ran at all.
+
+    Read from disk rather than from the tool's return value so both entrypoints
+    agree: the CLI recorder never sees a result, and under ``AUDIT_CORE_MCP_TERSE``
+    the MCP one sees a digest rather than the artefact. (#3311)
+    """
+    key = canonical_tool(tool)
+    scoped = RUN_SCOPED.get(key or "")
+    relative = scoped[0] if scoped else COVERAGE_CRITICAL.get(key or "")
+    if relative is None:
+        return default
+    try:
+        raw = (Path(output_dir) / relative).read_text(encoding="utf-8", errors="replace")
+        body = json.loads(raw)
+    except (OSError, ValueError):
+        return default
+    if not isinstance(body, dict):
+        return default
+    if scoped:
+        for run in body.get("runs") or []:
+            if not isinstance(run, dict) or run.get("tool") != scoped[1]:
+                continue
+            if str(run.get("status") or "") == "error" or run.get("error"):
+                return ERRORED
+        return default
+    if body.get("degraded") is True:
+        return ERRORED
+    return default
+
+_ENV = "AUDIT_CORE_PHASE_GATE"
+
+#: Waiver wildcard: close out every remaining tool of a phase in one decision.
+ALL = "*"
+
+
+def _by_tool() -> dict[str, str]:
+    return {tool: phase for tool, _cli, phase in TOOLS}
+
+
+def _by_cli() -> dict[str, str]:
+    return {cli: tool for tool, cli, _phase in TOOLS if cli}
+
+
+TOOL_PHASE: dict[str, str] = _by_tool()
+CLI_TO_TOOL: dict[str, str] = _by_cli()
+
+
+def phase_of_tool(name: str) -> str | None:
+    """The phase a tool belongs to, or ``None`` for an ungated core utility.
+
+    Accepts either spelling — the MCP tool name (``surface_scan``) or the CLI
+    subcommand (``surface-scan``) — so the two entrypoints write and read the
+    same ledger keys.
+    """
+    if name in TOOL_PHASE:
+        return TOOL_PHASE[name]
+    tool = CLI_TO_TOOL.get(name)
+    return TOOL_PHASE.get(tool) if tool else None
+
+
+def canonical_tool(name: str) -> str | None:
+    """The ledger key for *name* (the MCP tool name), or ``None`` if ungated."""
+    if name in TOOL_PHASE:
+        return name
+    return CLI_TO_TOOL.get(name)
+
+
+def expected_tools(phase: str) -> frozenset[str]:
+    """Every tool whose run (or waiver) phase *phase* needs to be closed."""
+    return frozenset(t for t, _c, p in TOOLS if p == phase)
+
+
+def gate_enabled() -> bool:
+    """False when ``AUDIT_CORE_PHASE_GATE`` is set to an off-ish value."""
+    return os.environ.get(_ENV, "on").strip().lower() not in {
+        "0", "off", "false", "no", "",
+    }
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def ledger_path(output_dir: Path) -> Path:
+    return audit_root(Path(output_dir)) / LEDGER_NAME
+
+
+def load_ledger(output_dir: Path) -> dict:
+    """The ledger under *output_dir*, or an empty one.
+
+    An unreadable ledger reads as empty rather than raising: a corrupt bookkeeping
+    file must not make the tools themselves unreachable.
+    """
+    path = ledger_path(output_dir)
+    if not path.is_file():
+        return {"version": 1, "runs": {}, "waivers": {}}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {"version": 1, "runs": {}, "waivers": {}}
+    if not isinstance(data, dict):
+        return {"version": 1, "runs": {}, "waivers": {}}
+    data.setdefault("runs", {})
+    data.setdefault("waivers", {})
+    return data
+
+
+def _save(output_dir: Path, data: dict) -> None:
+    from audit_core.artifact_io import atomic_write_text
+
+    path = ledger_path(output_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def record_run(
+    output_dir: Path,
+    tool: str,
+    *,
+    via: str = "",
+    status: str = "ran",
+) -> None:
+    """Record that *tool* is accounted for. No-op for an ungated core utility.
+
+    Read-modify-write under the shared artifact lock: phase 4 dispatches its
+    lanes in parallel, and an unlocked ledger would lose exactly the entries
+    that prove the phase closed.
+
+    Skipped entirely when the gate is switched off, because the ledger exists to
+    serve the gate: with ``AUDIT_CORE_PHASE_GATE=off`` the feature is off, not
+    half-on writing bookkeeping nobody reads. A waiver is still honoured — that
+    is an explicit operator decision, not automatic bookkeeping.
+    """
+    from audit_core.filelock import artifact_lock
+
+    if not gate_enabled():
+        return
+    key = canonical_tool(tool)
+    if key is None:
+        return
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        entry = {"phase": TOOL_PHASE[key], "status": status, "at": _now()}
+        if via:
+            entry["via"] = via
+        data["runs"][key] = entry
+        _save(output_dir, data)
+
+
+def record_waiver(
+    output_dir: Path,
+    phase: str,
+    tools: tuple[str, ...],
+    reason: str,
+    *,
+    via: str = "",
+) -> dict:
+    """Record *tools* as N/A for this target, with *reason*.
+
+    ``tools=("*",)`` waives whatever is still open in *phase* at the moment of
+    the call — the honest "I accept this gap" lever. A waiver always carries a
+    reason: the point of the gate is that an unrun tool is a decision somebody
+    can show, and a blank reason is not one.
+    """
+    from audit_core.filelock import artifact_lock
+
+    if phase not in PHASES:
+        raise ValueError(f"unknown phase: {phase} (expected one of {', '.join(PHASES)})")
+    if not reason.strip():
+        raise ValueError("a waiver needs a reason, which is the whole point of it")
+
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        if ALL in tools:
+            targets = sorted(_phase_closure(data, phase).open_tools)
+        else:
+            targets = []
+            for raw in tools:
+                key = canonical_tool(raw)
+                if key is None or TOOL_PHASE[key] != phase:
+                    raise ValueError(f"{raw!r} is not a tool of phase {phase}")
+                targets.append(key)
+        for key in targets:
+            data["waivers"][key] = {
+                "phase": phase, "reason": reason.strip(), "at": _now(),
+                **({"via": via} if via else {}),
+            }
+        _save(output_dir, data)
+    return {"phase": phase, "waived": targets, "reason": reason.strip()}
+
+
+@dataclass(frozen=True)
+class PhaseClosure:
+    """What phase *phase* still owes before a later phase may run."""
+
+    phase: str
+    expected: int
+    accounted: int
+    open_tools: tuple[str, ...] = ()
+    degraded: tuple[str, ...] = ()
+    waived: tuple[str, ...] = ()
+    started: bool = False
+
+    def closed(self) -> bool:
+        return not self.open_tools
+
+    def to_dict(self) -> dict:
+        return {
+            "phase": self.phase,
+            "expected": self.expected,
+            "accounted": self.accounted,
+            "open": list(self.open_tools),
+            "degraded": list(self.degraded),
+            "waived": list(self.waived),
+            "started": self.started,
+            "closed": self.closed(),
+        }
+
+
+def _phase_closure(data: dict, phase: str) -> PhaseClosure:
+    expected = expected_tools(phase)
+    runs = data.get("runs", {})
+    waivers = data.get("waivers", {})
+
+    satisfied: set[str] = set()
+    for tool, entry in runs.items():
+        if not isinstance(entry, dict) or entry.get("status") not in ACCOUNTED:
+            continue
+        satisfied.add(tool)
+        # An aggregate runner closes out what it ran (``scan_all`` → every p3
+        # detector). Without this the surface CLAUDE.md tells you to run with a
+        # single command could never close its own phase.
+        satisfied.update(SATISFIED_BY.get(tool, ()))
+    satisfied.update(t for t in waivers if isinstance(waivers.get(t), dict))
+
+    accounted = expected & satisfied
+    return PhaseClosure(
+        phase=phase,
+        expected=len(expected),
+        accounted=len(accounted),
+        open_tools=tuple(sorted(expected - satisfied)),
+        degraded=tuple(sorted(
+            t for t in accounted
+            if isinstance(runs.get(t), dict) and runs[t].get("status") == "degraded"
+        )),
+        waived=tuple(sorted(t for t in accounted if t in waivers)),
+        started=bool(accounted),
+    )
+
+
+def closure(output_dir: Path) -> list[PhaseClosure]:
+    """Per-phase closure for the whole pipeline, in order."""
+    data = load_ledger(output_dir)
+    return [_phase_closure(data, p) for p in PHASES]
+
+
+def open_before(output_dir: Path, phase: str) -> list[PhaseClosure]:
+    """Every phase strictly before *phase* that is not closed."""
+    if phase not in PHASES:
+        return []
+    limit = PHASES.index(phase)
+    data = load_ledger(output_dir)
+    out = []
+    for earlier in PHASES[:limit]:
+        rep = _phase_closure(data, earlier)
+        if not rep.closed():
+            out.append(rep)
+    return out
+
+
+@dataclass
+class GateReport:
+    """The decision for one attempted call, and why."""
+
+    tool: str
+    phase: str
+    blocked_by: list[PhaseClosure] = field(default_factory=list)
+
+    def ok(self) -> bool:
+        return not self.blocked_by
+
+    def message(self, *, cli: bool = False) -> str:
+        """Actionable text: what is open, and how to close or waive it."""
+        lines = [
+            f"error: phase {self.phase} is gated: {self.tool} cannot run while "
+            f"an earlier phase is unfinished",
+            "",
+        ]
+        for rep in self.blocked_by:
+            shown = rep.open_tools[:12]
+            more = len(rep.open_tools) - len(shown)
+            state = "not started" if not rep.started else (
+                f"{rep.accounted}/{rep.expected} accounted for")
+            lines.append(f"  {rep.phase}: {state}; {len(rep.open_tools)} open")
+            lines.append(f"        {', '.join(shown)}{f' … (+{more} more)' if more else ''}")
+        first = self.blocked_by[0].phase if self.blocked_by else self.phase
+        waive = (
+            f"audit-core phase-waive <repo> --phase {first} --tool <name> "
+            f'--reason "..."'
+            if cli else
+            f'phase_waive(repo, phase="{first}", tool="<name>", reason="...")'
+        )
+        lines += [
+            "",
+            "Close the phase by running what is open, or record what does not "
+            "apply to this target:",
+            f"  {waive}",
+            '  (use --tool "*" / tool="*" to waive everything still open in a phase)',
+        ]
+        if cli:
+            lines.append("  (override for one command: --allow-open-phases)")
+        else:
+            lines.append(f"  (override for the session: {_ENV}=off in the server env)")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return {
+            "error": f"phase {self.phase} is gated on an unfinished earlier phase",
+            "tool": self.tool,
+            "phase": self.phase,
+            "blockedBy": [r.to_dict() for r in self.blocked_by],
+            "message": self.message(),
+        }
+
+
+def check_phase_order(tool: str, output_dir: Path) -> GateReport | None:
+    """The gate. ``None`` when *tool* is ungated, disabled, or clear to run.
+
+    Cheap by construction — one small JSON read — because it runs before every
+    single tool call on both entrypoints.
+    """
+    if not gate_enabled():
+        return None
+    phase = phase_of_tool(tool)
+    if phase is None or phase == PHASES[0]:
+        return None
+    try:
+        blocked = open_before(Path(output_dir), phase)
+    except OSError:
+        return None
+    if not blocked:
+        return None
+    return GateReport(tool=canonical_tool(tool) or tool, phase=phase,
+                      blocked_by=blocked)

@@ -38,6 +38,7 @@ from audit_core.review_routing import lane_routing_block
 from audit_core.runner import (
     log,
     run,
+    run_slither_json,
     save_raw,
     slither_compile_flags,
     tool_skip_reason,
@@ -136,7 +137,7 @@ def _log_if_no_sol_sources(repo: Path, dirs: list[Path], what: str) -> None:
     """
     if not _sol_files(repo, dirs):
         _log(
-            f"no Solidity sources found under {[str(d) for d in dirs]} — "
+            f"no Solidity sources found under {[str(d) for d in dirs]}, so "
             f"{what} read no files (empty result is 'not scanned', not 'clean')"
         )
 
@@ -902,16 +903,21 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
 
 def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
     """Use ``slither . --print vars-and-auth`` for precise extraction."""
-    result = run(
-        ["slither", ".", "--print", "vars-and-auth", "--json", "-",
+    # The report goes to a file rather than to stdout: ``--json -`` makes
+    # slither route its diagnostics into the JSON payload, so a run that dies
+    # before emitting it leaves nothing on either stream. (#3311)
+    result, raw_json = run_slither_json(
+        ["slither", ".", "--print", "vars-and-auth",
          *slither_compile_flags(repo)],
-        cwd=repo,
+        repo,
+        output_dir=None,
+        raw_name="slither-vars-and-auth",
         timeout=120,
     )
-    if result.returncode != 0 or not result.stdout:
+    if result.returncode != 0 or not raw_json:
         return []
     try:
-        data = json.loads(result.stdout)
+        data = json.loads(raw_json)
     except json.JSONDecodeError:
         return []
 
@@ -1312,7 +1318,7 @@ def dependency_cve_skips(repo: Path, *, skip_tools: bool = False) -> list[str]:
 def _cve_scan_note(skips: list[str]) -> str:
     """The ``notes`` line recording an unscanned/partly-scanned 4A.3 lane. (#2410)"""
     return (
-        "4A.3 dependency CVE scan incomplete — " + "; ".join(skips)
+        "4A.3 dependency CVE scan incomplete: " + "; ".join(skips)
         + ". An empty CVE list is NOT a clean dependency tree."
     )
 
@@ -1439,7 +1445,7 @@ def check_upgradeability(
     # explicitly declares no upgrade model. An empty/unknown model still runs,
     # so graph-only callers that pass no fingerprint are unaffected. (#1099)
     if str((fingerprint or {}).get("upgradeModel") or "").lower() == "none":
-        _log("upgradeModel=none — skipping 4A.4 upgrade checks")
+        _log("upgradeModel=none, skipping 4A.4 upgrade checks")
         return []
 
     ga = graph_analysis or {}
@@ -1535,12 +1541,12 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
                 passed = False
                 findings.append(
                     f"{rel}:{i + 1}: update_current_contract_wasm in "
-                    f"'{fn_name}' — no require_auth found in enclosing scope"
+                    f"'{fn_name}': no require_auth found in enclosing scope"
                 )
             else:
                 findings.append(
                     f"{rel}:{i + 1}: update_current_contract_wasm in "
-                    f"'{fn_name}' — require_auth present (OK)"
+                    f"'{fn_name}': require_auth present (OK)"
                 )
 
     if not findings:
@@ -1673,7 +1679,7 @@ def _slither_upgrade_check(
     )
     slither_errored = _slither_run_errored(result)
     if slither_errored:
-        findings.append("slither detector run did not execute — result inconclusive")
+        findings.append("slither detector run did not execute, so the result is inconclusive")
     else:
         _collect_slither_lines(result.stdout, findings, result.stderr)
 
@@ -1687,7 +1693,7 @@ def _slither_upgrade_check(
         if _slither_run_errored(result2):
             findings.append(
                 f"slither-check-upgradeability did not execute for '{contract}' "
-                "(argparse/tool error) — upgrade validation inconclusive"
+                "(argparse/tool error), so upgrade validation is inconclusive"
             )
             upgrade_passed = False
         else:
@@ -1695,7 +1701,7 @@ def _slither_upgrade_check(
             upgrade_passed = result2.returncode == 0
     else:
         findings.append(
-            "slither-check-upgradeability skipped — no proxy/implementation "
+            "slither-check-upgradeability skipped: no proxy/implementation "
             "contract resolvable from fingerprint/scope"
         )
         upgrade_passed = False  # skipped is not passed
@@ -2242,7 +2248,7 @@ def run_automated_review_prep(
     # "skipped" rather than "clean". (#2410)
     cve_skips = dependency_cve_skips(repo, skip_tools=skip_tools)
     if cve_skips:
-        _log("4A.3 scanners that did not run — " + "; ".join(cve_skips))
+        _log("4A.3 scanners that did not run: " + "; ".join(cve_skips))
         prep.notes = "\n".join(
             n for n in (prep.notes, _cve_scan_note(cve_skips)) if n
         )
@@ -2290,7 +2296,7 @@ def run_automated_review_prep(
         skippedReason=str(block.get("skippedReason", "")),
     )
     if prep.laneRouting.skippedReason:
-        _log("4A.7 review-lane routing did not run — " + prep.laneRouting.skippedReason)
+        _log("4A.7 review-lane routing did not run: " + prep.laneRouting.skippedReason)
     else:
         lanes = [le.lane for le in prep.laneRouting.lanes]
         _log(f"4A.7 routed {len(lanes)} review lane(s): {', '.join(lanes) or '(none)'}")
@@ -2317,7 +2323,7 @@ def _forge_build_check(repo: Path) -> UpgradeCheck:
             tool="forge-build",
             passed=False,
             findings=[
-                "forge build failed — storage layouts are not extractable, so "
+                "forge build failed. Storage layouts are not extractable, so "
                 "no layout check is possible on this target.",
             ],
         )
@@ -2325,7 +2331,7 @@ def _forge_build_check(repo: Path) -> UpgradeCheck:
         tool="forge-build",
         passed=True,
         findings=[
-            "forge build succeeded — storage layouts are extractable. NOTE: "
+            "forge build succeeded. Storage layouts are extractable. NOTE: "
             "this is a compile check, not a storage-collision check; diff the "
             "layout against the deployed implementation with p9 "
             "storage-layout-viz.",
@@ -2374,8 +2380,8 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
             tool="two-step-role-scan",
             passed=False,
             skippedReason=(
-                "graph-analysis.json unavailable and no Solidity sources found — "
-                "two-step role check not performed"
+                "graph-analysis.json unavailable and no Solidity sources found, so "
+                "the two-step role check was not performed"
             ),
         )
 
@@ -2400,7 +2406,7 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
             findings=[
                 "Role migration (transferOwnership/transferAdmin) declared "
                 "without a two-step accept mechanism. Susceptible to fat-finger "
-                "errors. (Source scan — graph analysis unavailable; an accept "
+                "errors. (Source scan, graph analysis unavailable; an accept "
                 "step inherited from an out-of-scope base would not be seen.)"
             ],
         )
@@ -2410,7 +2416,7 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
             passed=True,
             findings=[
                 "Found two-step role migration pattern (transfer + accept/claim) "
-                "in sources - OK. (Source scan — graph analysis unavailable.)"
+                "in sources - OK. (Source scan, graph analysis unavailable.)"
             ],
         )
     return UpgradeCheck(
@@ -2418,7 +2424,7 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
         passed=True,
         findings=[
             "No role transfer mechanism declared in the scanned sources, so "
-            "there is no migration step to two-step. (Source scan — graph "
+            "there is no migration step to two-step. (Source scan, graph "
             "analysis unavailable.)"
         ],
     )

@@ -1,13 +1,13 @@
 # Troubleshooting
 
-Problem → cause → fix for the failure modes you actually hit running `audit-core`
-— install/import, the MCP server, external data sources, skipped tools, missing
-artifacts, terse output, non-EVM packs, and redaction — plus a short FAQ. This
+Problem, cause, then fix for the failure modes you actually hit running `audit-core`
+(install/import, the MCP server, external data sources, skipped tools, missing
+artifacts, terse output, non-EVM packs, and redaction), plus a short FAQ. This
 complements the *Common gotchas* list in
 [getting started](getting-started.md#common-gotchas); the entries here go deeper
 and add the ones that only show up mid-run.
 
-Every entry is **Symptom** (what you see) → **Cause** → **Fix** (concrete
+Every entry gives the **Symptom** (what you see), the **Cause**, then the **Fix** (concrete
 commands). Start with the quick index, then jump to the section.
 
 ## Quick index
@@ -17,8 +17,8 @@ commands). Start with the quick index, then jump to the section.
 | `ModuleNotFoundError: No module named 'audit_core'` | [Install & import](#install--import) |
 | `audit-core: command not found` | [Install & import](#install--import) |
 | Wrong Python / `mcp` not found | [Install & import](#install--import) |
-| MCP server never connects; no `mcp__audit-core__*` tools | [MCP server won't connect](#mcp-server-wont-connect-or-tools-are-missing) |
-| A tool I used yesterday is gone | [MCP server won't connect](#mcp-server-wont-connect-or-tools-are-missing) (phase gating) |
+| MCP server never connects; no `mcp__audit-core__*` tools | [MCP server will not connect](#mcp-server-wont-connect-or-tools-are-missing) |
+| A tool I used yesterday is gone | [MCP server will not connect](#mcp-server-wont-connect-or-tools-are-missing) (phase gating) |
 | Etherscan / GitHub / evm tools absent | [External data sources](#external-data-source-servers-arent-connecting) |
 | A tool returned `skippedReason` / "did nothing" | [Skipped tools](#a-tool-did-nothing-or-returned-a-skippedreason) |
 | No artifacts / later phase has nothing to read | [Missing or empty artifacts](#missing-or-empty-artifacts) |
@@ -35,38 +35,38 @@ commands). Start with the quick index, then jump to the section.
 **Symptom.** Running `python -m audit_core.mcp_server` (or the MCP server via a
 client) fails with `ModuleNotFoundError: No module named 'audit_core'`.
 
-**Cause.** The interpreter can't import the package. `audit_core` lives under
-`src/`, so it's importable only via an **editable install** (`pip install -e .`)
+**Cause.** The interpreter cannot import the package. `audit_core` lives under
+`src/`, so it is importable only via an **editable install** (`pip install -e .`)
 or with **`src/` on `PYTHONPATH`**. This is the single most common setup failure.
 
 **Fix.** Either install editable, or set the path for a source checkout:
 
 ```bash
 pip install -e .                                  # preferred: registers the package + console scripts
-# — or, if a system-package conflict blocks the editable install —
+# or, if a system-package conflict blocks the editable install:
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
 
 The shipped [`.mcp.json`](../.mcp.json) already sets `PYTHONPATH=src` in the
 server env and self-bootstraps the dependency, so a fresh container needs neither
-step done by hand — see
-[MCP server won't connect](#mcp-server-wont-connect-or-tools-are-missing). For the
+step done by hand. See
+[MCP server will not connect](#mcp-server-wont-connect-or-tools-are-missing). For the
 full env-var story see [configuration](configuration.md).
 
 ### `audit-core: command not found`
 
-**Symptom.** The `audit-core` / `audit-core-mcp` console scripts aren't on
+**Symptom.** The `audit-core` / `audit-core-mcp` console scripts are not on
 `PATH`.
 
 **Cause.** The two entry points (`audit_core.cli:main`,
 `audit_core.mcp_server:main`) are created by the install step. Without
-`pip install -e .` they don't exist.
+`pip install -e .` they do not exist.
 
 **Fix.** Install the package, or invoke the modules directly:
 
 ```bash
 pip install -e .                          # creates `audit-core` + `audit-core-mcp`
-# — or bypass the scripts entirely —
+# or bypass the scripts entirely:
 PYTHONPATH=src python -m audit_core.cli --help
 PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 ```
@@ -76,13 +76,13 @@ PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 **Symptom.** The CLI works but the MCP server aborts importing `mcp`.
 
 **Cause.** `mcp>=1.0.0` is the one hard runtime dependency; everything else
-degrades gracefully. A bare interpreter doesn't have it.
+degrades gracefully. A bare interpreter does not have it.
 
 **Fix.**
 
 ```bash
 pip install -e .                          # pulls in mcp>=1.0.0
-# — or, if the editable install is blocked —
+# or, if the editable install is blocked:
 pip install --ignore-installed 'mcp>=1.0.0'
 ```
 
@@ -118,7 +118,7 @@ pip install -e ".[sim]"    # nashpy, radcad (economic-simulation enrichment; pul
 ```
 
 The `[sim]` extra un-degrades a *reasoning-enrichment* path, not a hard
-requirement — see the degradation notes in [external tools](external-tools.md).
+requirement. See the degradation notes in [external tools](external-tools.md).
 
 ---
 
@@ -130,13 +130,13 @@ requirement — see the degradation notes in [external tools](external-tools.md)
 as disconnected, or none of its tools are callable.
 
 **Cause.** Usually one of: the server in [`.mcp.json`](../.mcp.json) was never
-**approved**; the interpreter can't import `audit_core` (no `PYTHONPATH`/editable
-install); or the `mcp` dependency isn't installed in the server's environment.
+**approved**; the interpreter cannot import `audit_core` (no `PYTHONPATH`/editable
+install); or the `mcp` dependency is not installed in the server's environment.
 
 **Fix.**
 
 1. **Approve the server.** On first run the client prompts to trust the
-   `audit-core` MCP server declared in `.mcp.json` — approve it. If you declined,
+   `audit-core` MCP server declared in `.mcp.json`. Approve it. If you declined,
    re-approve via the client's MCP settings.
 2. **Trust the self-bootstrap.** The server command self-installs its dependency
    and sets the path, so a fresh container needs no manual `pip install`:
@@ -158,20 +158,20 @@ install); or the `mcp` dependency isn't installed in the server's environment.
    zero-arg control tool such as `list_tool_groups` / `list_artifacts`. If those
    answer, the server is up.
 
-Deep dive on the wiring: [MCP reference](mcp-reference.md) and
+More on the wiring: [MCP reference](mcp-reference.md) and
 [configuration](configuration.md).
 
 ### "A tool I was just using disappeared" (phase gating)
 
-**Symptom.** A tool that worked earlier is no longer visible/callable — e.g. an
+**Symptom.** A tool that worked earlier is no longer visible/callable, e.g. an
 individual `*_scan` vanished after you moved phases.
 
 **Cause.** **This is almost always phase gating, not a bug.** The server tags
 every tool by phase and only exposes the active set. Calling `set_phase("p3")`
-narrows the 228-tool surface to 28, and folds the 69 individual scanners into
+narrows the 234-tool surface to 32, and folds the 69 individual scanners into
 `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into on demand. Starting the
 server with `--phase p3` or `AUDIT_CORE_MCP_PHASES=p3` does the same up front.
-Nothing is removed — it's one `set_phase` away.
+Nothing is removed. It is one `set_phase` away.
 
 **Fix.**
 
@@ -207,12 +207,12 @@ runtime with `set_phase("all")`.
 appear or silently return nothing.
 
 **Cause.** Those servers are separate from audit-core and each reads an API key
-from the environment. **Without its key a server simply doesn't connect — no
-error, it just isn't there.** `etherscan` needs `ETHERSCAN_API_KEY`; `github`
+from the environment. **Without its key a server simply does not connect: no
+error, it just is not there.** `etherscan` needs `ETHERSCAN_API_KEY`; `github`
 needs `GITHUB_TOKEN` (mapped to `GITHUB_PERSONAL_ACCESS_TOKEN` in
 [`.mcp.json`](../.mcp.json)). Keyless servers (`evm`, `selectors`, `fetch`,
 `context7`, `duckduckgo`) connect without keys. `blockscout` is a hosted HTTP
-server that must be **authorized interactively** in the client — it can't
+server that must be **authorized interactively** in the client. It cannot
 complete OAuth non-interactively.
 
 **Fix.** Put the keys in the environment before launching the client:
@@ -223,7 +223,7 @@ cp .env.example .env
 set -a && source .env && set +a          # or use direnv
 ```
 
-Then confirm from inside the session — audit-core ships an introspection pair:
+Then confirm from inside the session. audit-core ships an introspection pair:
 
 ```text
 check_external_server_env   # which servers have their required env vars set
@@ -256,23 +256,23 @@ reported as "clean". The degraded-tracked artifacts are
 `p5_dynamic_analysis/test-results.json`, and
 `p9_remediation/remediation-review.json`.
 
-**Fix.** See what's installed, then install what you want to un-degrade:
+**Fix.** See what is installed, then install what you want to un-degrade:
 
 ```bash
 audit-core tools                 # ✓/✗ availability table, grouped by category + phase
 audit-core tools --json          # machine-readable {tools[], phaseSummary[], available, total}
-# in Claude Code: /doctor   (runs the tools_report MCP tool — same registry)
+# in Claude Code: /doctor   (runs the tools_report MCP tool, same registry)
 bash scripts/install-audit-toolchains.sh   # installs the common load-bearing binaries
 ```
 
-Installing a tool upgrades its gated path in place — the next time that phase
+Installing a tool upgrades its gated path in place. The next time that phase
 runs, the degraded result becomes a real one, no reconfiguration.
 
-> **Don't confuse `tools` with `doctor`.** `audit-core tools` (CLI) /
+> **Do not confuse `tools` with `doctor`.** `audit-core tools` (CLI) /
 > `tools_report` (MCP) / `/doctor` (slash) report **external-tool availability**.
-> `audit-core doctor` (CLI) is a *different* command — a **cross-artefact
-> consistency linter** that checks a *completed run* for producer→consumer
-> breaks and exits non-zero on a 🔴. If you want "what's installed", you want
+> `audit-core doctor` (CLI) is a *different* command: a **cross-artefact
+> consistency linter** that checks a *completed run* for producer-to-consumer
+> breaks and exits non-zero on a 🔴. If you want "what is installed", you want
 > `audit-core tools`. Full contract: [external tools](external-tools.md).
 
 ---
@@ -285,7 +285,7 @@ runs, the degraded result becomes a real one, no reconfiguration.
 artifact (`static-analysis.json`, `findings.json`, …) is missing.
 
 **Cause.** **Later phases consume earlier artifacts.** If the earlier phase never
-ran — or wrote to a *different* output directory — the consumer finds nothing.
+ran (or wrote to a *different* output directory), the consumer finds nothing.
 
 **Fix.** Run the missing upstream phase first, then re-run the consumer. Read the
 artifact after each step before deciding the next:
@@ -302,7 +302,7 @@ validate                         # (MCP) same schema + cross-phase integrity che
 
 ### Output landed somewhere unexpected / nothing under my cwd
 
-**Symptom.** You look for `audit-output/` in your current directory and it's not
+**Symptom.** You look for `audit-output/` in your current directory and it is not
 there.
 
 **Cause.** The default output dir is **`audit-output/` inside the target repo**,
@@ -325,7 +325,7 @@ in [getting started](getting-started.md#where-output-goes).
 
 ### An artifact is empty and I can't tell if that's clean or skipped
 
-**Symptom.** A JSON artifact has no findings and you're unsure whether the target
+**Symptom.** A JSON artifact has no findings and you are unsure whether the target
 is clean or the tool was skipped.
 
 **Cause.** Empty is ambiguous unless you read the `degraded` flag (see the
@@ -342,7 +342,7 @@ artifact that is empty *and* `degraded=false` as ambiguous (🟡).
 **Symptom.** An MCP tool returns a compact digest (counts + an
 `audit://<name>` URI) instead of the full artifact JSON you expected.
 
-**Cause.** **Terse returns are on by default in this repo** — `.mcp.json` sets
+**Cause.** **Terse returns are on by default in this repo.** `.mcp.json` sets
 `AUDIT_CORE_MCP_TERSE=1`. Every tool writes its full artifact to disk *and*
 returns a short digest, to save context across a multi-phase run.
 
@@ -351,7 +351,7 @@ returns a short digest, to save context across a multi-phase run.
 ```text
 # read the resource the digest points at:
 audit://static-analysis            # (open the audit://<name> URI from the digest)
-# — or switch the whole session to full inline JSON:
+# or switch the whole session to full inline JSON:
 set_verbosity("full")
 ```
 
@@ -367,8 +367,8 @@ in [tool surface](tool-surface.md) and [configuration](configuration.md).
 ink! / Soroban / Stylus / Sway / TON / Cardano program and the Solidity-oriented
 tools skip or find nothing meaningful.
 
-**Cause.** Those ecosystems have their own self-contained packs — the Solidity
-detectors don't apply. Each pack exposes `<pack>-*` subcommands through the main
+**Cause.** Those ecosystems have their own self-contained packs. The Solidity
+detectors do not apply. Each pack exposes `<pack>-*` subcommands through the main
 `audit-core` CLI.
 
 **Fix.** Route to the pack, or use the cross-cutting slash command:
@@ -388,7 +388,7 @@ Every pack ships its own `<pack>-doctor` (`audit-core cairo-doctor`,
 
 ## Secrets & redaction
 
-**Symptom.** You're about to paste an artifact, report, or PoC into chat, a
+**Symptom.** You are about to paste an artifact, report, or PoC into chat, a
 ticket, or a client deliverable and it may contain an RPC URL, API key, or seed
 mnemonic pulled from `.env` or on-chain tooling.
 
@@ -401,13 +401,13 @@ the fail-closed redaction guard first:
 ```python
 from audit_core.redact import redact, redact_obj, contains_secret
 
-contains_secret(text)     # True iff the text still contains a secret — gate before publishing
+contains_secret(text)     # True iff the text still contains a secret. Gate before publishing
 redact(text)              # scrub one string; secrets masked as [REDACTED]
 redact_obj(artifact)      # recurse dict/list/tuple, scrubbing every string leaf (keys preserved)
 ```
 
 The report and disclosure paths already route through `redact_obj`, and the
-Phase 8 `disclosure-redaction-reviewer` hand-scans PoCs/logs as a backstop —
+Phase 8 `disclosure-redaction-reviewer` hand-scans PoCs/logs as a backstop,
 but anything you copy out manually is on you. Details:
 [reporting](reporting.md).
 
@@ -420,8 +420,8 @@ No. The framework is the tooling and data layer; it makes **no** LLM API calls.
 *You* (or the driving agent) are the reasoning layer that sequences tools and
 interprets artifacts.
 
-**CLI or MCP — which do I use?**
-Same pipeline, two front-ends. The **CLI** (`audit-core`, 227 subcommands) is for
+**CLI or MCP: which do I use?**
+Same pipeline, two front-ends. The **CLI** (`audit-core`, 233 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
 (`audit-core-mcp`, 219 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
@@ -439,30 +439,30 @@ which calls `set_phase("pN")` first so only that phase's tools are visible.
 `/audit` orchestrates the whole sequence.
 
 **Which external tools do I actually need?**
-None are required — the pipeline is offline-first and degrades gracefully. Run
-`audit-core tools` (or `/doctor`) to see what's installed and what each missing
+None are required. The pipeline is offline-first and degrades gracefully. Run
+`audit-core tools` (or `/doctor`) to see what is installed and what each missing
 binary would upgrade. See [external tools](external-tools.md).
 
-**A tool returned `skippedReason` — is my run broken?**
-No. That's the graceful-degradation contract: the binary isn't on `PATH`, the
-tool no-oped, and the run continues. Install it if you want that path to run —
-[skipped tools](#a-tool-did-nothing-or-returned-a-skippedreason).
+**A tool returned `skippedReason`: is my run broken?**
+No. That is the graceful-degradation contract: the binary is not on `PATH`, the
+tool no-oped, and the run continues. Install it if you want that path to run.
+See [skipped tools](#a-tool-did-nothing-or-returned-a-skippedreason).
 
 **`audit-core tools` vs `audit-core doctor`?**
 `tools` = external-tool **availability** (also `tools_report` / `/doctor`).
 `doctor` = a **cross-artefact consistency linter** over a completed run. Different
 commands, easily confused.
 
-**My tools vanished mid-session — why?**
+**My tools vanished mid-session: why?**
 Phase gating. Call `set_phase("all")` to reveal everything, or `list_tool_groups`
-to see what's active. Nothing is ever removed, only hidden.
+to see what is active. Nothing is ever removed, only hidden.
 
 ## See also
 
-- [getting started](getting-started.md) — install and run the three ways
-- [configuration](configuration.md) — env vars, `.mcp.json`, phase/verbosity flags
-- [external tools](external-tools.md) — wrapped binaries + external MCP data sources
-- [tool surface](tool-surface.md) — CLI + MCP surfaces, phase gating, terse returns
-- [MCP reference](mcp-reference.md) — the MCP server, its control tools, and resources
-- [Claude Code](claude-code.md) — slash commands and specialist subagents
-- [reporting](reporting.md) — report assembly and the redaction guard
+- [getting started](getting-started.md) covers install and the three ways to run it
+- [configuration](configuration.md) covers env vars, `.mcp.json`, and phase/verbosity flags
+- [external tools](external-tools.md) covers wrapped binaries and external MCP data sources
+- [tool surface](tool-surface.md) covers CLI and MCP surfaces, phase gating, and terse returns
+- [MCP reference](mcp-reference.md) covers the MCP server, its control tools, and resources
+- [Claude Code](claude-code.md) covers slash commands and specialist subagents
+- [reporting](reporting.md) covers report assembly and the redaction guard

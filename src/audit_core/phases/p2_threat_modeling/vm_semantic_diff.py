@@ -77,9 +77,31 @@ def register_framework_profile(name: str, profile: ChainSemanticProfile) -> None
     _FRAMEWORK_PROFILES[name.lower()] = profile
 
 
+#: What an auditor calls a chain, mapped to the VM profile that models it. The
+#: registry is keyed by VM ("evm", "cosmwasm"), but a threat model names the
+#: CHAIN ("ethereum", "cosmos"), so the obvious input was rejected and the lane
+#: had to be driven with a name nobody would guess. An unknown framework returns
+#: None and the diff silently has nothing to compare. (#3313)
+_FRAMEWORK_ALIASES: dict[str, str] = {
+    "ethereum": "evm", "eth": "evm", "mainnet": "evm", "l1": "evm",
+    "arbitrum": "evm", "optimism": "evm", "base": "evm", "polygon": "evm",
+    "bsc": "evm", "avalanche": "evm", "solidity": "evm",
+    "cosmos": "cosmwasm", "cosmos-sdk": "cosmwasm", "cosmossdk": "cosmwasm",
+    "tendermint": "cosmwasm", "wasm": "cosmwasm",
+    "stellar": "soroban",
+    "svm": "solana",
+}
+
+
+def resolve_framework_name(name: str) -> str:
+    """Normalise a chain or VM name to a registered profile key."""
+    key = (name or "").strip().lower()
+    return _FRAMEWORK_ALIASES.get(key, key)
+
+
 def get_framework_profile(name: str) -> ChainSemanticProfile | None:
     """Return a registered profile or ``None``."""
-    return _FRAMEWORK_PROFILES.get(name.lower())
+    return _FRAMEWORK_PROFILES.get(resolve_framework_name(name))
 
 
 def list_framework_profiles() -> list[str]:
@@ -121,7 +143,7 @@ register_framework_profile("soroban", ChainSemanticProfile(
     # sent auditors hunting a nonexistent flag instead of that call site — the
     # mechanism the Soroban pack detectors actually search for (#2555).
     upgradeModel=(
-        "env.deployer().update_current_contract_wasm(wasm_hash) — guarded by "
+        "env.deployer().update_current_contract_wasm(wasm_hash), guarded by "
         "the contract's own require_auth"
     ),
 ))
@@ -280,13 +302,13 @@ def _test_hint(category: str, src: str, dst: str) -> str:
 def _compute_risk_summary(mismatches: list[SemanticMismatch]) -> str:
     """Heuristic risk summary (clearly labeled as heuristic)."""
     if not mismatches:
-        return "No mismatches detected — low cross-chain semantic risk (heuristic)."
+        return "No mismatches detected: low cross-chain semantic risk (heuristic)."
     scores = [m.riskScore for m in mismatches]
     avg = sum(scores) / len(scores)
     high = [m for m in mismatches if m.riskScore >= 0.8]
     level = "HIGH" if high else ("MEDIUM" if avg >= 0.5 else "LOW")
     return (
-        f"Heuristic risk: {level} — "
+        f"Heuristic risk: {level}, "
         f"{len(mismatches)} mismatch(es), "
         f"{len(high)} high-risk, "
         f"avg score {avg:.2f}. "
@@ -357,8 +379,8 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
     lines.append("|----------|--------|-------------|")
     for cat in _CATEGORIES:
         fn = _CATEGORY_FIELD[cat]
-        sv = getattr(src, fn, "") or "—"
-        dv = getattr(dst, fn, "") or "—"
+        sv = getattr(src, fn, "") or "not declared"
+        dv = getattr(dst, fn, "") or "not declared"
         lines.append(f"| {cat} | {_escape_cell(sv)} | {_escape_cell(dv)} |")
     lines.append("")
 
@@ -384,7 +406,7 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
         lines.append("## Highest-Risk Clusters")
         lines.append("")
         for m in high:
-            lines.append(f"### {m.id} — {m.category} (risk {m.riskScore:.1f})")
+            lines.append(f"### {m.id}: {m.category} (risk {m.riskScore:.1f})")
             lines.append("")
             lines.append(f"**Source:** {m.sourceEnv}")
             lines.append("")
@@ -446,7 +468,7 @@ def build_vm_semantic_diff(
     _log("starting VM semantic diff")
     src = inp.source
     dst = inp.dest
-    _log(f"comparing {src.chain or '(unnamed)'} → {dst.chain or '(unnamed)'}")
+    _log(f"comparing {src.chain or '(unnamed)'} to {dst.chain or '(unnamed)'}")
 
     mismatches: list[SemanticMismatch] = []
     idx = 1

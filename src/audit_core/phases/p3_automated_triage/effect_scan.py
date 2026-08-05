@@ -31,10 +31,16 @@ class EffectViolation:
     function: str
     line: int
     detail: str
+    #: Source file the violation is in. It was omitted, so every finding shipped
+    #: with ``file: ""`` and the locus survived only inside the description
+    #: prose — unroutable, and dropped or misrouted by anything keyed on
+    #: ``file`` (the cross-tier dedup, the p8 per-finding renderer). The path was
+    #: on ``SourceUnit`` all along. (#3348)
+    file: str = ""
 
     def to_dict(self) -> dict:
         return {"contract": self.contract, "function": self.function,
-                "line": self.line, "detail": self.detail}
+                "line": self.line, "detail": self.detail, "file": self.file}
 
 
 def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolation]:
@@ -54,6 +60,7 @@ def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolati
                         contract.name, fn.name, fn.line,
                         "external-call effect dominates a later state-write on the same "
                         "path with no declared guard (CEI violation)",
+                        file=unit.path,
                     ))
     return out
 
@@ -65,7 +72,7 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
         out.append(StaticAnalysisFinding(
             detector="effect-ordering-cei",
             severity="high",
-            file="",
+            file=v.file,
             line=v.line,
             description=f"[{_DASP}] {v.contract}.{v.function}: {v.detail}",
             confidence="medium",

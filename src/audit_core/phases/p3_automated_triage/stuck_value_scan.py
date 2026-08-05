@@ -371,7 +371,7 @@ def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIs
                     snippet=name,
                     rationale=(
                         f"'{name}' is credited (incremented) but has no reachable "
-                        f"outflow in this contract — no decrement, reset, delete, "
+                        f"outflow in this contract: no decrement, reset, delete, "
                         f"or transfer that spends it. If the credited value is "
                         f"meant to be recoverable this is a permanent fund lock; "
                         f"confirm recoverability (a deliberate burn/donation looks "

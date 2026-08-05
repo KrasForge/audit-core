@@ -162,7 +162,7 @@ def test_detect_pause_paths_honors_remediation(tmp_path):
 
 
 _STATIC_PAYOUT_DEFAULTS = PayoutTiers(
-    critical="$100k+", high="$25k–$100k", medium="$5k–$25k", low="$1k–$5k",
+    critical="$100k+", high="$25k-$100k", medium="$5k-$25k", low="$1k-$5k",
 )
 
 
@@ -207,7 +207,7 @@ def test_derive_payout_tiers_critical_band_nondegenerate_large_tvl():
     # high_v exceeded the $1M cap.
     scope = {"target": {"tvl": "$100,000,000"}}
     tiers = derive_payout_tiers(scope, {})
-    low_s, high_s = tiers.critical.split("–")
+    low_s, high_s = tiers.critical.split("-")
     low = int(low_s.replace("$", "").replace(",", ""))
     high = int(high_s.replace("$", "").replace(",", ""))
     assert low < high  # non-degenerate critical band

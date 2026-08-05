@@ -702,7 +702,7 @@ class TestExtractInformationals:
     def test_discarded_with_reason(self):
         vf = {"discarded": [{"title": "Test", "reason": "FP"}]}
         info = _extract_informationals(vf, {"findings": []})
-        assert info[0] == "Test — FP"
+        assert info[0] == "Test: FP"
 
     def test_discarded_with_discard_reason(self):
         vf = {"discarded": [{"title": "Test", "discardReason": "below threshold"}]}

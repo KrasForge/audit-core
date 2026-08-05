@@ -235,7 +235,7 @@ def find_precompile_crypto_issues(
                 "a BLS12-381 G1 / G2 point is consumed with no subgroup / on-curve "
                 "check (nor a proof-of-possession gate); the EIP-2537 add/mul "
                 "precompiles do not perform the subgroup check for you, so a point "
-                "in a small subgroup or off the curve is accepted — enabling "
+                "in a small subgroup or off the curve is accepted, enabling "
                 "rogue-key / signature forgery. Subgroup-check every input point"))
 
         # -- P-256 / RIP-7212 ------------------------------------------------

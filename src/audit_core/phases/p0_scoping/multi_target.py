@@ -319,7 +319,7 @@ def _cross_target(targets: list[EngagementTarget], scopes: list[dict]) -> CrossT
         divergent_addresses = len({tuple(sorted(a)) for a in addr_sets}) > 1
         note = (
             "Same chain reached by multiple targets with differing declared "
-            "addresses — verify these are distinct deployments, not a scope gap."
+            "addresses. Verify these are distinct deployments, not a scope gap."
             if divergent_addresses else
             "Same chain reached by multiple targets."
         )

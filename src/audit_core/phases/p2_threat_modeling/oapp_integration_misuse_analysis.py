@@ -626,16 +626,16 @@ def _value_conservation_invariants(inp: OAppIntegrationInput) -> list[ProtocolAs
 
 def compute_risk_summary(scenarios: list[MisuseScenario]) -> str:
     if not scenarios:
-        return "low — no OApp integration misuse scenarios detected"
+        return "low: no OApp integration misuse scenarios detected"
     severities = [s.severity.lower() for s in scenarios]
     if "critical" in severities:
         n = severities.count("critical")
-        return f"critical — {n} critical OApp misuse scenario(s) detected"
+        return f"critical: {n} critical OApp misuse scenario(s) detected"
     if "high" in severities:
         n = severities.count("high")
-        return f"high — {n} high-severity OApp misuse scenario(s) detected"
+        return f"high: {n} high-severity OApp misuse scenario(s) detected"
     n = len(scenarios)
-    return f"medium — {n} OApp misuse scenario(s) detected"
+    return f"medium: {n} OApp misuse scenario(s) detected"
 
 
 # ── Validation ───────────────────────────────────────────────────────

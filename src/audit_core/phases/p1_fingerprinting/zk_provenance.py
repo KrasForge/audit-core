@@ -228,7 +228,8 @@ def compare_vk(vk: dict, verifier_source: str) -> tuple[bool | str, str]:
     if not deployed:
         return UNKNOWN, (
             "VK reproduced from circuit source, but the deployed verifier embeds "
-            "no verifying-key constants to diff against — unknown, not clean."
+            "no verifying-key constants to diff against, so this is unknown, "
+            "not clean."
         )
     missing = [e for e in regenerated if e not in deployed]
     if not missing:
@@ -245,14 +246,14 @@ def compare_vk(vk: dict, verifier_source: str) -> tuple[bool | str, str]:
         return False, (
             f"VK MISMATCH: {counts} field elements of the verifying key "
             "regenerated from the circuit source are absent from the deployed "
-            "snarkjs verifier — the on-chain verifying key is not the audited "
+            "snarkjs verifier, so the on-chain verifying key is not the audited "
             "circuit's (taxonomy 16.6)."
         )
     return UNKNOWN, (
         f"VK reproduced from circuit source; {counts} of its field elements are "
         "not embedded in the deployed verifier. Too few to separate a "
         "substituted key from a different verifier encoding, so the match is "
-        "withheld as unknown — compare the key material by hand."
+        "withheld as unknown. Compare the key material by hand."
     )
 
 
@@ -431,7 +432,7 @@ def _resolve_final_zkey(
     )
     save_raw(output_dir, "zk-groth16-setup", (r.stdout or "") + (r.stderr or ""))
     if r.returncode != 0 or not final_zkey.is_file():
-        _log("groth16 setup failed — degrading")
+        _log("groth16 setup failed, degrading")
         return None
     return final_zkey
 
@@ -489,11 +490,11 @@ def _regenerate_vk_in(
     )
     save_raw(output_dir, "zk-circom", (r1.stdout or "") + (r1.stderr or ""))
     if r1.returncode != 0:
-        _log("circom compilation failed — degrading")
+        _log("circom compilation failed, degrading")
         return None
     r1cs = next(iter(sorted(work.glob("*.r1cs"))), None)
     if r1cs is None:
-        _log("circom produced no r1cs — degrading")
+        _log("circom produced no r1cs, degrading")
         return None
     # A VK can only be exported from a final.zkey; produce or locate one first
     # (the previous code exported from a final.zkey that was never created).
@@ -508,7 +509,7 @@ def _regenerate_vk_in(
     )
     save_raw(output_dir, "zk-snarkjs-vk", (r2.stdout or "") + (r2.stderr or ""))
     if r2.returncode != 0 or not vk_path.is_file():
-        _log("snarkjs VK export failed — degrading")
+        _log("snarkjs VK export failed, degrading")
         return None
     try:
         vk = json.loads(vk_path.read_text())
@@ -530,7 +531,7 @@ def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | 
     ptau, why_ptau = _resolve_transcript_part(repo, "*.ptau", zkey)
     if r1cs is None or ptau is None:
         reasons = "; ".join(w for w in (why_r1cs, why_ptau) if w)
-        _log(f"ceremony transcript unusable ({reasons}) — unknown")
+        _log(f"ceremony transcript unusable ({reasons}), verdict unknown")
         return UNKNOWN
     r = run(
         ["snarkjs", "zkey", "verify", str(r1cs), str(ptau), str(zkey)],
@@ -544,7 +545,7 @@ def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | 
     # about a ceremony that was never actually checked. (#2944)
     skipped = result_skip_reason(r)
     if skipped:
-        _log(f"ceremony verification did not complete ({skipped}) — unknown")
+        _log(f"ceremony verification did not complete ({skipped}), verdict unknown")
         return UNKNOWN
     if r.returncode != 0:
         return False
@@ -649,7 +650,7 @@ def run_zk_provenance(
     if prov.degraded:
         prov.vkMatch = UNKNOWN
         prov.notes = (
-            "VK regeneration failed despite an available toolchain — treat as "
+            "VK regeneration failed despite an available toolchain. Treat as "
             "unknown, not clean."
         )
     else:

@@ -194,7 +194,7 @@ def _cmd_ton_sandbox_gen(args: argparse.Namespace) -> None:
     for p in written:
         print(p)
     if not written:
-        print("no invariants found in the threat model — nothing to generate")
+        print("no invariants found in the threat model, so there is nothing to generate")
 
 
 def _cmd_ton_abi(args: argparse.Namespace) -> None:
@@ -211,7 +211,7 @@ def _cmd_ton_abi(args: argparse.Namespace) -> None:
     else:
         payload = {
             "name": "", "receivers": [], "getters": [],
-            "note": "no Tact .abi found — compile the contract with the Tact compiler first",
+            "note": "no Tact .abi found. Compile the contract with the Tact compiler first",
         }
 
     output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)

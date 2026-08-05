@@ -94,6 +94,17 @@ class TestArtefacts:
 
 class TestSummary:
     def test_summary_printed(self, tmp_path, monkeypatch, capsys):
+        # `kaniAvailable` reports whether the binary is on PATH, which
+        # `--skip-tools` does not change — so asserting False here only held on
+        # a machine without kani. Make its absence the fixture, the same way
+        # TestKaniTolerance does.
+        import shutil
+
+        real_which = shutil.which
+        monkeypatch.setattr(
+            shutil, "which",
+            lambda name, *a, **k: None if "kani" in name else real_which(name, *a, **k),
+        )
         _run(tmp_path, monkeypatch, ["--skip-tools"])
         out = capsys.readouterr().out
         assert "ink-run summary" in out

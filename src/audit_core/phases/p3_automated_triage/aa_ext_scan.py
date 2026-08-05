@@ -123,7 +123,7 @@ def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
                     f"function {name}",
                     f"{name} executes a delegation without enforcing its caveats "
                     "(the scope the delegator granted); the delegate can act beyond "
-                    "the intended permission — run the caveat enforcers before "
+                    "the intended permission. Run the caveat enforcers before "
                     "executing"))
 
             # 2. module install with no registry attestation check.
@@ -134,7 +134,7 @@ def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
                     f"function {name}",
                     f"{name} installs a module without querying the ERC-7484 "
                     "attestation registry (registry.check(module)); unvetted module "
-                    "code is installed — check the module against the trusted "
+                    "code is installed. Check the module against the trusted "
                     "attesters before install"))
 
             # 3. transient approval set, then an external call in the same
@@ -149,7 +149,7 @@ def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
                     f"{name} sets an ERC-7674 transient approval and then makes an "
                     "external call in the same function without clearing it; the "
                     "transient allowance lives until the end of the transaction, so "
-                    "a reentrant callee can spend it — clear it before the call"))
+                    "a reentrant callee can spend it. Clear it before the call"))
     return issues
 
 

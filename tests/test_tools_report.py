@@ -7,6 +7,7 @@ from unittest.mock import patch
 from audit_core.tools_report import (
     PHASE_LABELS,
     TOOLS,
+    _startup_failure,
     format_report,
     probe_tools,
     report_dict,
@@ -190,4 +191,80 @@ class TestFormatReport:
 
         with patch("audit_core.tools_report.which", side_effect=fake_which):
             text = format_report()
-        assert "→ install: pipx install mythril" in text
+        assert "install: pipx install mythril" in text
+
+
+# ── deep liveness probe ────────────────────────────────────────────────────
+
+
+class TestStartupFailure:
+    """A binary can answer `which` and still be unable to start.
+
+    solgraph 1.0.2 dies in `commander` before parsing argv, and threatspec /
+    evm-cfg-builder die importing the `pkg_resources` setuptools>=81 removed.
+    All three answered PATH, so all three reported ✓ and the phases that
+    invoke them simply produced nothing.
+    """
+
+    def test_python_startup_crash_detected(self):
+        out = (
+            "Traceback (most recent call last):\n"
+            '  File "/x/bin/evm-cfg-builder", line 4, in <module>\n'
+            "    from pkg_resources import require\n"
+            "ModuleNotFoundError: No module named 'pkg_resources'\n"
+        )
+        assert "ModuleNotFoundError" in _startup_failure(out)
+
+    def test_node_startup_crash_detected(self):
+        out = (
+            "TypeError: _commander.default.version is not a function\n"
+            "    at Object.<anonymous> (/x/solgraph/dist/bin.js:9:37)\n"
+            "    at Module._compile (node:internal/modules/cjs/loader:1705:14)\n"
+        )
+        assert "is not a function" in _startup_failure(out)
+
+    def test_healthy_tool_rejecting_the_flag_is_not_a_crash(self):
+        """gambit and c4udit exit non-zero on `--version` and work fine; a
+        probe that read the exit code would call both of them broken."""
+        assert _startup_failure("error: unexpected argument '--version' found") == ""
+        assert _startup_failure("flag provided but not defined: -version") == ""
+
+    def test_plain_version_output_is_not_a_crash(self):
+        assert _startup_failure("0.11.6") == ""
+        assert _startup_failure("") == ""
+
+    def test_traceback_without_a_startup_marker_is_not_a_crash(self):
+        """A tool that runs and then raises on its input is working."""
+        out = (
+            "Traceback (most recent call last):\n"
+            '  File "/x/tool.py", line 9, in main\n'
+            "ValueError: bad contract\n"
+        )
+        assert _startup_failure(out) == ""
+
+
+class TestDeepProbe:
+    def test_deep_marks_a_crashing_tool_missing(self):
+        crash = "Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'\n"
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._liveness_error", return_value=crash):
+            rows = probe_tools(deep=True)
+        path_probed = {t.binary for t in TOOLS if not t.module}
+        assert path_probed
+        marked = [r for r in rows if r["binary"] in path_probed]
+        assert all(not r["available"] for r in marked)
+        assert all(r["error"] == crash for r in marked)
+
+    def test_shallow_probe_does_not_run_anything(self):
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._liveness_error") as probe:
+            rows = probe_tools(deep=False)
+        probe.assert_not_called()
+        assert all("error" not in r for r in rows)
+
+    def test_healthy_tool_survives_the_deep_probe(self):
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._liveness_error", return_value=""):
+            rows = probe_tools(deep=True)
+        path_probed = {t.binary for t in TOOLS if not t.module}
+        assert all(r["available"] for r in rows if r["binary"] in path_probed)

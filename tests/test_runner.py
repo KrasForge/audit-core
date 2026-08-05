@@ -365,6 +365,34 @@ def _fake_bwrap_which(name, *args, **kwargs):
     return "/usr/bin/bwrap" if name == "bwrap" else shutil.which(name)
 
 
+def test_relative_cwd_does_not_mount_the_repo_over_the_root(tmp_path: Path):
+    # #3333 HIGH: bwrap resolves a relative bind destination against the NEW
+    # root, so `Path(".")` — legal everywhere else here, since subprocess takes
+    # cwd verbatim — produced `--bind . .` and mounted the target repo over `/`.
+    # The system tree vanished and every tool died with
+    # `execvp <tool>: No such file or directory`, i.e. the sandbox silently
+    # looked broken, which is the surest way to get it switched off.
+    from audit_core.runner import _bwrap_argv
+
+    argv = _bwrap_argv(["npx", "hardhat", "test"], Path("."), network=True)
+    binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
+    assert "." not in binds
+    assert all(b.startswith("/") for b in binds), binds
+    # …and the working directory is absolute too, or the tool starts in `/`.
+    assert argv[argv.index("--chdir") + 1] == str(Path.cwd().resolve())
+
+
+def test_duplicate_binds_are_collapsed(tmp_path: Path, monkeypatch):
+    # $TMPDIR is very often /tmp, and a second --bind of the same source stacks
+    # a mount on the first rather than being a harmless no-op. (#3333)
+    from audit_core.runner import _bwrap_argv
+
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    argv = _bwrap_argv(["true"], tmp_path, network=True)
+    binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
+    assert len(binds) == len(set(binds)), binds
+
+
 def test_sandbox_wraps_the_command_and_cuts_egress(tmp_path: Path):
     # A tool that has no reason to dial out runs in a network namespace of its
     # own, with the system tree read-only and the target repo bound. (#2875)

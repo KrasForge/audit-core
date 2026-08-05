@@ -18,6 +18,7 @@
       "returnCode": null,
       "status": "",
       "error": "",
+      "skippedReason": "",
       "coverageLimitation": "",
       "analysedTargets": null,
       "totalTargets": null

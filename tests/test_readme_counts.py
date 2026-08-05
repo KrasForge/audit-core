@@ -115,7 +115,7 @@ def test_mcp_reference_section_headers_match_group_sizes() -> None:
     live = _group_counts()
     stale = []
     for group, name, stated in re.findall(
-            r"### `(p\d+|core)` — ([^(]+?) \((\d+)", text):
+            r"### `(p\d+|core)`[ ]?[—:] ([^(]+?) \((\d+)", text):
         if group == "p3":
             continue  # spelled "(14 + 63 scanners)" — covered by the p3 test below
         if int(stated) != live.get(group, 0):
@@ -133,12 +133,17 @@ def test_mcp_reference_scan_subgroups_match_registry() -> None:
     for group in ("p3-scan:core", "p3-scan:erc", "p3-scan:aa", "p3-scan:crypto"):
         live = {t for t, g in _GROUP_MAP.items() if g == group}
         m = re.search(
-            rf"\*\*`{re.escape(group)}` \((\d+)\)\*\* — [^\n]*\n((?:(?!\n\*\*|\n#)[^\n]*\n)*)",
+            # The count may sit inside or outside the bold, and the separator
+            # after it is prose ("- general..." / "covers general..."). The
+            # NUMBER and the tool list are the contract.
+            rf"\*\*`{re.escape(group)}`(?: \((\d+)\))?\*\*(?: \((\d+)\))?"
+            rf"[^\n]*\n((?:(?!\n\*\*|\n#)[^\n]*\n)*)",
             text)
         assert m, f"docs/mcp-reference.md has no `{group}` block"
-        assert int(m.group(1)) == len(live), (
-            f"`{group}` block says {m.group(1)}, registry has {len(live)}")
-        listed = set(re.findall(r"`(\w+)`", m.group(2)))
+        stated = m.group(1) or m.group(2)
+        assert stated and int(stated) == len(live), (
+            f"`{group}` block says {stated}, registry has {len(live)}")
+        listed = set(re.findall(r"`(\w+)`", m.group(3)))
         assert listed == live, (
             f"`{group}` block drifted: missing {sorted(live - listed)}, "
             f"extra {sorted(listed - live)}")

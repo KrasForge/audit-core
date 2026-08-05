@@ -205,7 +205,7 @@ def find_array_length_issues(
                 f"({', '.join(paired)}) with no length-equality check; a caller "
                 f"passing arrays of different lengths reverts the batch partway "
                 f"(griefing / batch DoS) or, under unchecked/assembly indexing, "
-                f"pairs mismatched elements — require "
+                f"pairs mismatched elements. Require "
                 f"{pair[0]}.length == {pair[1]}.length before the loop"))
     return issues
 

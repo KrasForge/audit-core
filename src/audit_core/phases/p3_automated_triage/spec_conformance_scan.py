@@ -3,7 +3,7 @@
 The hardest bug class is code that is internally consistent and plausible but
 wrong relative to *intent* — no smell, no missing check, no type error for a
 detector or a careful reader to trip on. The only handle on it is the intent the
-developers wrote down. This pass surfaces two deterministic, high-signal intent
+developers wrote down. This pass surfaces four deterministic, high-signal intent
 seeds so they reach the manual-review queue instead of being dropped:
 
 1. **NatSpec-vs-code access contradiction** (`natspec-access-contradiction`) — a
@@ -20,6 +20,29 @@ seeds so they reach the manual-review queue instead of being dropped:
    ("TODO: make the more recent snapshot compulsory" — Karak F-006 was exactly
    this). Scoped to markers carrying a requirement word so cosmetic TODOs stay
    quiet.
+
+3. **Documented precondition, unenforced** (`natspec-precondition-unenforced`) —
+   documentation states a requirement about protocol *state* or *timing*
+   ("Needs to be before auction starts") and the function enforces no guard that
+   reads state: only caller and parameter checks, which say who may call and
+   what they may pass, never *when*. The doc is read from the function's own
+   NatSpec **and** from the docs of the events it emits, because a protocol
+   often states the policy on the event rather than the setter.
+
+4. **Sibling-guard asymmetry** (`sibling-guard-asymmetry`) — within one
+   contract, a family of same-prefixed mutators where a majority enforce a guard
+   and at least one omits it. This needs no external spec at all: the siblings
+   *are* the developers' statement of the intended policy, which makes it the
+   highest-signal shape here.
+
+Shapes 1 and 2 need the doc and the code to contradict each other, or a
+developer to have written TODO. Neither catches the commonest spec-conformance
+bug: a precondition the docs state plainly and the code simply omits. On Sushi
+MISO, ``setAuctionTime`` and ``setAuctionPrice`` both enforce
+``require(marketStatus.commitmentsTotal == 0)`` while ``setAuctionWallet`` — the
+one that redirects the entire raise after bidders have committed — does not, and
+the NatSpec on ``AuctionWalletUpdated`` states the missing rule outright. Every
+detector in the p3 sweep walked past it; shapes 3 and 4 both catch it. (#3348)
 
 Advisory / review-seed pass (NOT in the zero-false-positive ``scan_all`` sweep):
 these are leads for a spec-conformance review, not confirmed vulnerabilities.
@@ -130,6 +153,61 @@ _SPEC_MARKER_RE = re.compile(
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
+# ── shapes 3 & 4: a stated precondition the code does not enforce ────────────
+#
+# The two shapes above need the doc and the code to *contradict* each other, or a
+# developer to have written TODO. Neither catches the commonest spec-conformance
+# bug there is: a precondition the docs state plainly and the code simply omits.
+# On Sushi MISO, `DutchAuction` documents "Needs to be before auction starts" for
+# the wallet update, `setAuctionTime` and `setAuctionPrice` both enforce
+# `require(marketStatus.commitmentsTotal == 0)`, and `setAuctionWallet` — the one
+# that redirects the entire raise — does not. Every detector in the p3 sweep
+# walked past it. (#3348)
+
+#: A doc phrase that states a requirement rather than describing behaviour.
+_REQUIREMENT_RE = re.compile(
+    r"\b(?:needs?\s+to\s+be|must\s+be|must\s+not|should\s+be|should\s+only|"
+    r"can\s+only|may\s+only|only\s+(?:be\s+)?(?:called|set|updated|changed)|"
+    r"cannot\s+be|can't\s+be|is\s+required\s+to\s+be|has\s+to\s+be)\b",
+    re.IGNORECASE,
+)
+
+#: …and the requirement has to be about protocol *state* or *time*, not about a
+#: parameter's shape ("must be a valid address"), which is ordinary input
+#: validation rather than a policy the state machine has to hold.
+_TEMPORAL_STATE_RE = re.compile(
+    r"\b(?:before|after|once|while|until|during|start(?:s|ed)?|end(?:s|ed)?|"
+    r"begin(?:s|un)?|open(?:ed)?|clos(?:e|ed)|activ(?:e|ated)|live|"
+    r"initiali[sz]ed|finali[sz]ed|paused|settled|expired|live|pending)\b",
+    re.IGNORECASE,
+)
+
+#: The guard forms a function can carry.
+_GUARD_RE = re.compile(r"\b(?:require|assert)\s*\(", re.IGNORECASE)
+#: Text of each `require(...)` / `assert(...)` predicate, up to the message arg.
+_REQUIRE_PRED_RE = re.compile(r"\b(?:require|assert)\s*\(")
+
+#: A guard that only checks the CALLER or a PARAMETER is auth / input validation.
+#: A precondition on protocol state has to read protocol state.
+_AUTH_OR_PARAM_RE = re.compile(
+    r"\bmsg\s*\.\s*sender\b|\bhas\w*Role\b|\bonly\w+\b|\b_?checkRole\b"
+    r"|\b_?checkOwner\b|\bowner\s*\(\s*\)",
+    re.IGNORECASE,
+)
+
+#: `emit SomeEvent(` inside a function body.
+_EMIT_RE = re.compile(r"\bemit\s+(\w+)\s*\(")
+#: An event declaration, so its doc comment can be attached to the emitter.
+_EVENT_DECL_RE = re.compile(r"\bevent\s+(\w+)\s*\(")
+
+#: A setter family shares this much of its name (`setAuction` from
+#: `setAuctionTime` / `setAuctionPrice` / `setAuctionWallet`).
+_CAMEL_SEGMENT_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
+
+#: Below this many siblings a "family" is too small for an omission to be
+#: evidence of anything.
+_MIN_FAMILY = 3
+
 
 @dataclass(frozen=True)
 class SpecConformanceIssue:
@@ -221,6 +299,190 @@ def _signature_span(lines: list[str], i: int) -> str:
     return sig.split("{", 1)[0]
 
 
+def _require_predicates(body: str) -> list[str]:
+    """The predicate text of each ``require`` / ``assert`` in *body*.
+
+    Brace/paren-matched so a nested call (``require(a.b(c) == 0, "msg")``) is
+    read whole, and the revert-message argument is dropped so two siblings that
+    enforce the same condition with different wording still compare equal.
+    """
+    out: list[str] = []
+    for m in _REQUIRE_PRED_RE.finditer(body or ""):
+        depth = 0
+        start = m.end()
+        i = start - 1
+        for i in range(start - 1, len(body)):
+            ch = body[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+        inner = body[start:i]
+        # Drop the message argument: split on the top-level comma only.
+        depth = 0
+        cut = len(inner)
+        for j, ch in enumerate(inner):
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                cut = j
+                break
+        pred = " ".join(inner[:cut].split())
+        if pred:
+            out.append(pred)
+    return out
+
+
+#: Chain context a guard can read. ``require(block.timestamp <= deadline)`` in a
+#: `permit` is a real temporal enforcement even though `deadline` is a parameter,
+#: so treating only declared state vars as "state" made every EIP-2612 permit a
+#: false positive.
+_CHAIN_STATE_RE = re.compile(
+    r"\bblock\s*\.\s*(?:timestamp|number)\b|\bnow\b"
+    r"|\baddress\s*\(\s*this\s*\)\s*\.\s*balance\b",
+)
+
+
+def _reads_state(pred: str, state_vars: set[str]) -> bool:
+    """Whether *pred* checks protocol state rather than the caller or a param."""
+    if _AUTH_OR_PARAM_RE.search(pred):
+        return False
+    if _CHAIN_STATE_RE.search(pred):
+        return True
+    return any(re.search(rf"\b{re.escape(v)}\b", pred) for v in state_vars)
+
+
+def _family(name: str) -> str:
+    """The sibling family a function name belongs to (``setAuction`` for
+    ``setAuctionWallet``). Two leading CamelCase segments, so ``setAuctionTime``
+    and ``setAuctionWallet`` group while ``setWallet`` and ``setFee`` do not."""
+    segs = _CAMEL_SEGMENT_RE.findall(name or "")
+    if len(segs) < 3:
+        return ""
+    return "".join(segs[:2])
+
+
+def _event_docs(raw: str) -> dict[str, str]:
+    """Event name → the doc block above its declaration.
+
+    MISO states the missing precondition on the *event* (``Event for updating
+    auction wallet. Needs to be before auction starts.``), not on the setter, so
+    a detector that only reads function docs cannot see it.
+    """
+    lines = raw.splitlines()
+    out: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        m = _EVENT_DECL_RE.search(line)
+        if m:
+            doc = _preceding_doc(lines, i)
+            if doc:
+                out[m.group(1)] = doc
+    return out
+
+
+def _find_precondition_issues(
+    path: str, raw: str,
+) -> list[SpecConformanceIssue]:
+    """Shapes 3 and 4: a documented precondition the code does not enforce."""
+    from audit_core.frontend import parse
+
+    issues: list[SpecConformanceIssue] = []
+    try:
+        unit = parse(raw, path)
+    except Exception:                       # a malformed source degrades, never crashes
+        return issues
+
+    raw_lines = raw.splitlines()
+    ev_docs = _event_docs(raw)
+
+    for contract in unit.contracts:
+        state_vars = {v.name for v in contract.state_vars}
+        # Mapping/struct slots the frontend does not model as state vars still
+        # read as state in a guard, so recover the bare identifiers a predicate
+        # could name. Conservative: a name that is neither a state var nor a
+        # parameter simply does not count as a state read.
+        mutators = [
+            fn for fn in contract.functions
+            if fn.kind == "function" and fn.reachable
+            and fn.mutability not in ("view", "pure")
+        ]
+
+        # ── shape 4: sibling-guard asymmetry ──
+        families: dict[str, list] = {}
+        for fn in mutators:
+            fam = _family(fn.name)
+            if fam:
+                families.setdefault(fam, []).append(fn)
+        for fam, members in families.items():
+            if len(members) < _MIN_FAMILY:
+                continue
+            preds = {fn.name: set(_require_predicates(fn.body)) for fn in members}
+            # A guard is "shared" when a strict majority of the family carries it
+            # and at least one does not.
+            counts: dict[str, int] = {}
+            for pset in preds.values():
+                for p in pset:
+                    counts[p] = counts.get(p, 0) + 1
+            for pred, n in sorted(counts.items()):
+                if n < 2 or n == len(members):
+                    continue
+                if not _reads_state(pred, state_vars):
+                    continue           # auth / input validation, not a policy
+                for fn in members:
+                    if pred in preds[fn.name]:
+                        continue
+                    holders = sorted(m.name for m in members if pred in preds[m.name])
+                    issues.append(SpecConformanceIssue(
+                        shape="sibling-guard-asymmetry",
+                        file=path,
+                        line=fn.line,
+                        snippet=fn.name,
+                        rationale=(
+                            f"'{fn.name}' omits the guard `{pred}` that "
+                            f"{n} of its {len(members)} siblings in the "
+                            f"'{fam}*' family enforce ({', '.join(holders)}). "
+                            f"The siblings state the intended policy, so either "
+                            f"the omission is a missing check or the policy is "
+                            f"not what the siblings imply (spec-conformance seed)."
+                        ),
+                    ))
+
+        # ── shape 3: a documented precondition with no state guard ──
+        for fn in mutators:
+            idx = fn.line - 1
+            doc = _preceding_doc(raw_lines, idx) if 0 <= idx < len(raw_lines) else ""
+            emitted = [ev_docs.get(e, "") for e in _EMIT_RE.findall(fn.body or "")]
+            full_doc = " ".join([doc, *emitted]).strip()
+            if not full_doc:
+                continue
+            if not (_REQUIREMENT_RE.search(full_doc)
+                    and _TEMPORAL_STATE_RE.search(full_doc)):
+                continue
+            # Any guard that reads protocol state discharges the concern. Auth
+            # and parameter validation do not: they say who may call and what
+            # they may pass, never *when*.
+            if any(_reads_state(p, state_vars)
+                   for p in _require_predicates(fn.body)):
+                continue
+            issues.append(SpecConformanceIssue(
+                shape="natspec-precondition-unenforced",
+                file=path,
+                line=fn.line,
+                snippet=fn.name,
+                rationale=(
+                    f"documentation for '{fn.name}' states a precondition on "
+                    f"protocol state or timing, but the function enforces no "
+                    f"guard that reads state, only caller and parameter checks. "
+                    f"Doc: \"{full_doc[:160].strip()}\" (spec-conformance seed)."
+                ),
+            ))
+    return issues
+
+
 def find_spec_conformance_issues(
     sources: list[tuple[str, str]],
 ) -> list[SpecConformanceIssue]:
@@ -245,8 +507,8 @@ def find_spec_conformance_issues(
                 line=_line_of(raw, m.start()),
                 snippet=m.group(0).strip()[:120],
                 rationale=(
-                    "developer marker states an unmet requirement — a spec seed; "
-                    "confirm the intended behaviour is actually enforced."
+                    "developer marker states an unmet requirement, which is a spec "
+                    "seed. Confirm the intended behaviour is actually enforced."
                 ),
             ))
 
@@ -287,11 +549,13 @@ def find_spec_conformance_issues(
                     snippet=fm.group(1),
                     rationale=(
                         f"NatSpec ascribes control to {sorted(claimed)} but "
-                        f"function '{fm.group(1)}' enforces {sorted(enforced)} — "
-                        f"doc and code disagree about who may call it; one is "
+                        f"function '{fm.group(1)}' enforces {sorted(enforced)}. "
+                        f"Doc and code disagree about who may call it, so one is "
                         f"wrong (spec-conformance seed)."
                     ),
                 ))
+
+        issues.extend(_find_precondition_issues(path, raw))
     return issues
 
 
@@ -310,6 +574,11 @@ _TAG = "spec-conformance"
 _META: dict[str, tuple[str, str]] = {
     "natspec-access-contradiction": ("medium", "medium"),
     "spec-todo-marker": ("informational", "low"),
+    # A guard a majority of siblings enforce is the developers' own statement of
+    # the intended policy, so an omission is high-signal and needs no external
+    # spec. On MISO this is a redirect-the-whole-raise bug.
+    "sibling-guard-asymmetry": ("medium", "high"),
+    "natspec-precondition-unenforced": ("medium", "medium"),
 }
 
 

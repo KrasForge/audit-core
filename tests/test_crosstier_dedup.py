@@ -242,3 +242,36 @@ def test_bare_basename_still_merges_with_full_path():
     b = {"affectedCode": "Vault.sol:deposit()", "classification": "theft",
          "severity": "medium"}
     assert len(merge_findings_by_locus([a, b])) == 1
+
+
+def test_shared_poc_file_is_not_a_locus():
+    """Findings sharing one PoC test file must not merge. (#3348)
+
+    p6 groups several unrelated bugs into one ``Exploit_*.t.sol``, and p7 writes
+    records with no ``file``. ``_raw_file`` used to fall back to ``poc.file``, so
+    every such record keyed on the *test* path: on a real run p8's report_prep
+    collapsed 80 findings to 64, dropping three Highs and five Mediums.
+    """
+    a = {"id": "F-1", "function": "cancelAuction", "classification": "theft",
+         "severity": "high", "poc": {"file": "test/Exploit_DutchMisc.t.sol"}}
+    b = {"id": "F-2", "function": "setDevPercentage", "classification": "theft",
+         "severity": "high", "poc": {"file": "test/Exploit_DutchMisc.t.sol"}}
+    assert len(merge_findings_by_locus([a, b])) == 2
+
+
+def test_locus_less_finding_has_empty_fingerprint():
+    """A finding with only a PoC path has no code locus, so it is unmergeable."""
+    assert locus_fingerprint(
+        {"classification": "theft", "poc": {"file": "test/Exploit_A.t.sol"}}
+    ) == ""
+
+
+def test_real_source_locus_still_merges_when_poc_differs():
+    """The fix must not block a genuine merge: a real ``file`` still governs."""
+    a = {"id": "F-1", "file": "contracts/Vault.sol", "function": "deposit",
+         "classification": "theft", "severity": "high",
+         "poc": {"file": "test/Exploit_A.t.sol"}}
+    b = {"id": "F-2", "file": "contracts/Vault.sol", "function": "deposit",
+         "classification": "theft", "severity": "medium",
+         "poc": {"file": "test/Exploit_B.t.sol"}}
+    assert len(merge_findings_by_locus([a, b])) == 1

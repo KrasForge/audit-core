@@ -189,6 +189,25 @@ _SIG_RECOVERY_RE = re.compile(
 )
 
 
+def _declared_powers(scope_actor: dict) -> list[str]:
+    """What a scope-declared actor says it can do.
+
+    Only ``powers`` used to be read, but ``capability`` / ``capabilities`` is
+    what a hand-written scope.json actually says — every questionnaire and
+    example phrases an actor as "what it can do". Every declared capability was
+    therefore dropped, actors.json recorded ``powers: []`` for all of them, and
+    the Phase-2 privilege matrix came out EMPTY for a contract that is itself a
+    weighted multisig. A privilege matrix is how a reader sees who can move
+    value, so an empty one is a silent loss of the phase's main output. (#3313)
+    """
+    for key in ("powers", "capabilities"):
+        value = scope_actor.get(key)
+        if value:
+            return [str(x) for x in value]
+    single = scope_actor.get("capability")
+    return [str(single)] if single else []
+
+
 def _rescue_function_names(scan_results: list[_FileScanResult]) -> list[str]:
     """Declared, state-changing emergency fund-movement functions.
 
@@ -646,7 +665,7 @@ def _build_actors(
                 # `list(None)` raises when the key is PRESENT with a JSON null —
                 # a shape a hand-written scope.json really produces, and one the
                 # sibling `name` field was already hardened against. (#2796)
-                powers=[str(x) for x in (sa.get("powers") or [])],
+                powers=_declared_powers(sa),
                 type="scope-defined",
             )
 
@@ -693,6 +712,7 @@ def _build_actors(
                 power = f"{func_name} ({res.path})"
                 if power not in actor_map[actor_name].powers:
                     actor_map[actor_name].powers.append(power)
+                actor_map[actor_name].enforcedBy[power] = mod
         # Seed an actor for every declared custom modifier even if no function
         # could be tied to it, so the role is still visible in the actor map.
         for mod in sorted(declared_custom):
@@ -718,6 +738,7 @@ def _build_actors(
             power = f"{func_name} ({res.path})"
             if power not in actor_map[actor_name].powers:
                 actor_map[actor_name].powers.append(power)
+            actor_map[actor_name].enforcedBy[power] = f"onlyRole({role_const})"
             role_handled.add((func_name, res.path))
 
     # Assign powers from guarded functions
@@ -731,6 +752,7 @@ def _build_actors(
                 power = f"{func_name} ({res.path})"
                 if power not in actor_map[actor_name].powers:
                     actor_map[actor_name].powers.append(power)
+                actor_map[actor_name].enforcedBy[power] = mod
 
         # NOTE: setters are NOT bulk-attributed to a file's first modifier actor
         # (#899) — a guarded setter is already credited via guarded_functions
@@ -869,17 +891,17 @@ def _detect_trust_boundaries(
     actor_names = {a.name for a in actors}
 
     if "owner" in actor_names or "admin" in actor_names:
-        boundaries.append("admin → protocol (privileged configuration)")
+        boundaries.append("admin to protocol (privileged configuration)")
     if "keeper" in actor_names or "operator" in actor_names:
-        boundaries.append("keeper/operator → protocol (automated operations)")
+        boundaries.append("keeper/operator to protocol (automated operations)")
     if any("onlyRole" in r.modifiers_found for r in scan_results):
-        boundaries.append("role-gated → protocol (role-based access)")
+        boundaries.append("role-gated to protocol (role-based access)")
 
     # Unprotected setters — the missing-access-control class (#899).
     for res in scan_results:
         for s in res.unprotected_setters:
             boundaries.append(
-                f"anyone → {s} ({res.path}) — unprotected setter, "
+                f"anyone to {s} ({res.path}): unprotected setter, "
                 f"no access-control modifier"
             )
 
@@ -888,60 +910,60 @@ def _detect_trust_boundaries(
         "pause" in fn for r in scan_results for fn in r.emergency_functions
     )
     if has_pause:
-        boundaries.append("emergency → protocol (pause/unpause)")
+        boundaries.append("emergency to protocol (pause/unpause)")
 
     has_init = any(r.initializers for r in scan_results)
     if has_init:
-        boundaries.append("deployer → protocol (initialization)")
+        boundaries.append("deployer to protocol (initialization)")
 
     has_timelock = any(r.timelock_present for r in scan_results)
     if has_timelock:
-        boundaries.append("timelock → protocol (delayed execution)")
+        boundaries.append("timelock to protocol (delayed execution)")
 
     # EVM upgrade authority (#942).
     if any(r.upgrade_present for r in scan_results):
-        boundaries.append("upgrader → protocol (implementation upgrade)")
+        boundaries.append("upgrader to protocol (implementation upgrade)")
 
     has_create2 = any(r.create2_present for r in scan_results)
     if has_create2:
-        boundaries.append("factory → child contracts (CREATE2 deterministic deployment)")
+        boundaries.append("factory to child contracts (CREATE2 deterministic deployment)")
 
     # Additional per-file risk signals — collected by _scan_file but previously
     # never surfaced downstream. (#1778)
     if any(r.selfdestruct_present for r in scan_results):
         boundaries.append(
-            "selfdestruct → contract (self-destruct present — fund-loss / metamorphic risk)"
+            "selfdestruct to contract (self-destruct present: fund-loss / metamorphic risk)"
         )
     if any(r.transient_storage for r in scan_results):
         boundaries.append(
-            "transient storage → contract (EIP-1153 tstore/tload — transient cross-call state)"
+            "transient storage to contract (EIP-1153 tstore/tload: transient cross-call state)"
         )
     if any(r.reentrancy_guards for r in scan_results):
         boundaries.append(
-            "reentrancy guard → contract (nonReentrant / ReentrancyGuard present)"
+            "reentrancy guard to contract (nonReentrant / ReentrancyGuard present)"
         )
     if any(r.immutables for r in scan_results):
         n_immutable = sum(len(r.immutables) for r in scan_results)
         boundaries.append(
-            f"immutable config → contract ({n_immutable} immutable variable(s) fixed at construction)"
+            f"immutable config to contract ({n_immutable} immutable variable(s) fixed at construction)"
         )
 
     # Role misconfiguration (2.6): roles managed but DEFAULT_ADMIN_ROLE not assigned
     has_role_mgmt = any(r.role_mgmt_present or r.role_setup_in_init for r in scan_results)
     has_default_admin = any(r.default_admin_role_assigned for r in scan_results)
     if has_role_mgmt and not has_default_admin:
-        boundaries.append("role misconfiguration → DEFAULT_ADMIN_ROLE not explicitly assigned")
+        boundaries.append("role misconfiguration: DEFAULT_ADMIN_ROLE not explicitly assigned")
 
     # Timelock bypass (2.7): timelock present but delay can be set to 0
     has_timelock_bypass = any(r.timelock_bypass_risks for r in scan_results)
     if has_timelock and has_timelock_bypass:
         bypass_details = [risk for r in scan_results for risk in r.timelock_bypass_risks]
-        boundaries.append(f"timelock bypass risk → delay may be set to 0 ({', '.join(bypass_details)})")
+        boundaries.append(f"timelock bypass risk: delay may be set to 0 ({', '.join(bypass_details)})")
 
     # ecrecover zero-address (2.8): flag when any ecrecover call's own function
     # lacks an address(0) guard (per-call scoped, not file-global). (#901)
     if any(r.ecrecover_unchecked for r in scan_results):
-        boundaries.append("signature → ecrecover without address(0) check")
+        boundaries.append("signature to ecrecover without address(0) check")
 
     # Emergency fund-movement surface: collected by EMERGENCY_PATTERN but never
     # surfaced by any consumer, so an admin drain path was invisible. (#2996)
@@ -949,7 +971,7 @@ def _detect_trust_boundaries(
     if rescue_fns:
         shown = ", ".join(rescue_fns[:6]) + ("…" if len(rescue_fns) > 6 else "")
         boundaries.append(
-            f"privileged → emergency fund movement ({shown})")
+            f"privileged to emergency fund movement ({shown})")
 
     return boundaries
 
@@ -959,7 +981,7 @@ def _detect_trust_boundaries(
 def _run_slither_vars_and_auth(repo: Path) -> str | None:
     """Run slither --print vars-and-auth."""
     if not which("slither"):
-        _log("slither not found — skipping vars-and-auth")
+        _log("slither not found, skipping vars-and-auth")
         return None
     _log("slither --print vars-and-auth")
     r = run(
@@ -995,7 +1017,7 @@ def _run_surya_describe(repo: Path, source_root: Path) -> str | None:
     Reuse the already-filtered set. (#2999)
     """
     if not which("surya"):
-        _log("surya not found — skipping")
+        _log("surya not found, skipping")
         return None
     sol_files = _collect_source_files(repo, source_root)
     if not sol_files:
@@ -1260,7 +1282,7 @@ def _build_soroban_actors(
                 # `list(None)` raises when the key is PRESENT with a JSON null —
                 # a shape a hand-written scope.json really produces, and one the
                 # sibling `name` field was already hardened against. (#2796)
-                powers=[str(x) for x in (sa.get("powers") or [])],
+                powers=_declared_powers(sa),
                 type="scope-defined",
             )
 
@@ -1346,33 +1368,33 @@ def _detect_soroban_trust_boundaries(
     actor_names = {a.name for a in actors}
 
     if "admin" in actor_names or "owner" in actor_names:
-        boundaries.append("admin → contract (privileged configuration)")
+        boundaries.append("admin to contract (privileged configuration)")
 
     has_auth = any(r.auth_calls for r in scan_results)
     if has_auth:
-        boundaries.append("caller → contract (require_auth boundary)")
+        boundaries.append("caller to contract (require_auth boundary)")
 
     has_init = any(r.initializers for r in scan_results)
     if has_init:
-        boundaries.append("deployer → contract (initialization)")
+        boundaries.append("deployer to contract (initialization)")
 
     has_upgrade = any(r.upgrade_present for r in scan_results)
     if has_upgrade:
-        boundaries.append("upgrader → contract (WASM code replacement)")
+        boundaries.append("upgrader to contract (WASM code replacement)")
 
     has_cross = any(r.cross_contract_calls > 0 for r in scan_results)
     if has_cross:
-        boundaries.append("contract → external contract (cross-contract invocations)")
+        boundaries.append("contract to external contract (cross-contract invocations)")
 
     has_panic = any(r.panics_in_code > 0 for r in scan_results)
     if has_panic:
         total_panics = sum(r.panics_in_code for r in scan_results)
-        boundaries.append(f"panic/unwrap risk → {total_panics} instances (DoS vector)")
+        boundaries.append(f"panic/unwrap risk: {total_panics} instances (DoS vector)")
 
     has_pause = any(   # substring, not exact membership (#2816)
         "pause" in fn for r in scan_results for fn in r.emergency_functions)
     if has_pause:
-        boundaries.append("emergency → contract (pause/unpause)")
+        boundaries.append("emergency to contract (pause/unpause)")
 
     return boundaries
 

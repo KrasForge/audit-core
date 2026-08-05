@@ -7,25 +7,25 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 ## MCP tools (18)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
+- [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
 - [ ] `derive_invariants` — Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
 - [ ] `differential_harness` — Phase 5B.5 — Weird-token DIFFERENTIAL harness (the comparison oracle).
 - [ ] `fork_test` — Phase 5.2 — Fork testing.
 - [ ] `formal_verify` — Phase 5B — Run the available EVM formal tools and merge one verdict.
 - [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.
-- [ ] `gen_invariants` — Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
 - [ ] `halmos_check` — Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
 - [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
+- [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split-equivalence).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
-- [ ] `smtcheck` — Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
 - [ ] `two_instance_harness` — Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
 
-## External binaries this phase invokes (21)
+## External binaries this phase invokes (20)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -43,10 +43,9 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `mutate` (universalmutator) — install: `pipx install universalmutator`
-- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
+- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
 - [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`
-- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
-- [ ] `vertigo` (Vertigo) — install: `pipx install eth-vertigo`
-- [ ] `vertigo-rs` (Vertigo-rs) — install: `pipx install git+https://github.com/RareSkills/vertigo-rs`
+- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
+- [ ] `vertigo` (Vertigo-rs) — install: `pipx install git+https://github.com/RareSkills/vertigo-rs`

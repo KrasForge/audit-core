@@ -752,7 +752,7 @@ def update_findings_with_violations(
         # destroyed every manual finding. An *empty* non-list carries nothing, so
         # it still degrades to `[]` as #1805 intended. (#2361, #1805)
         _log(
-            "findings.json 'findings' is not a list — refusing to overwrite it "
+            "findings.json 'findings' is not a list. Refusing to overwrite it "
             "with violation rows; leaving the artifact untouched",
         )
         return findings
@@ -1234,13 +1234,13 @@ def run_manual_dynamic_analysis(
     if result.degraded:
         if skip_tools or _no_test_runner(is_soroban):
             result.notes += (
-                " Test runners did not execute (skipped/absent) — empty results "
+                " Test runners did not execute (skipped/absent). Empty results "
                 "are unknown, not a clean pass."
             )
         else:
             result.notes += (
                 " A test runner is installed but produced no results (no result "
-                "files, no campaign run) — empty results are unknown, not a "
+                "files, no campaign run). Empty results are unknown, not a "
                 "clean pass."
             )
 

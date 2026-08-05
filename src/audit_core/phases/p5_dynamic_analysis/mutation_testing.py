@@ -9,12 +9,21 @@ run) is a single adequacy number.
 This pass is offline-first. It always produces the **mutation plan** — the set
 of candidate mutants a proper engine would generate — by a light structural scan
 of the in-scope Solidity, so an auditor sees exactly where the suite must have
-assertions even with no tool installed. When a mutation engine (`vertigo` /
-`vertigo-rs`, `gambit`, or `universalmutator`) is on ``PATH`` and ``skip_tools``
-is false, the pass invokes it and folds any per-mutant verdicts it emits (via a
+assertions even with no tool installed. When a mutation engine (`vertigo-rs`,
+`gambit`, or `universalmutator`) is on ``PATH`` and ``skip_tools`` is false, the
+pass invokes it and folds any per-mutant verdicts it emits (via a
 ``mutation-verdicts.json`` interchange file in the output dir) into a real
-mutation score. Absent an engine, the plan stands on its own and the score is
-left unset.
+mutation score.
+
+On a Foundry target audit-core also drives the campaign **itself**: patch one
+source line, run the target's suite, read the verdict off the exit code, restore.
+That is what turns the plan into a measurement. Every engine path here hands the
+auditor a plan and asks them to produce the verdicts by hand, so before this the
+pass reported "N mutants enumerated, 0 executed" on every target it ran against
+and adequacy was never measured. The campaign gates on the unmutated suite being
+green (against a red suite every mutant reads as killed), excludes audit-core's
+own generated harnesses (p5 regression properties and p6 PoCs are *supposed* to
+fail), and samples by default because each mutant costs a full test run. (#3348)
 
 Mutation operators applied by the static planner:
 
@@ -30,6 +39,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 from audit_core import runner
@@ -48,23 +58,31 @@ from audit_core.sol_scope import in_scope_sol_files, select_sol_sources
 PHASE = "mutation-test"
 
 # Engine binary → tool name, in preference order.
+#
+# Both vertigo probes report as `vertigo-rs`: the maintained RareSkills fork
+# installs under upstream's own `eth-vertigo` dist name and keeps the `vertigo`
+# console script, so the fork is normally reached through the plain `vertigo`
+# binary and the `vertigo-rs` name only exists where someone has made a shim.
+# Probing `vertigo-rs` alone found neither. The abandoned PyPI eth-vertigo also
+# answers to `vertigo` and is indistinguishable by name, so the recorded engine
+# label follows the install hint (the fork) rather than a version probe.
 _ENGINES: tuple[tuple[str, str], ...] = (
     ("vertigo-rs", "vertigo-rs"),
-    ("vertigo", "vertigo"),
+    ("vertigo", "vertigo-rs"),
     ("gambit", "gambit"),
     ("mutate", "universalmutator"),
 )
 
 # Engine-appropriate campaign invocation: the subcommand to append after the
-# *binary*. vertigo / vertigo-rs take a ``run`` subcommand; gambit takes
-# ``mutate``; universalmutator's binary is already ``mutate`` and takes no
-# subcommand. Invoking a binary with the wrong subcommand (e.g. the old
+# *binary*. vertigo-rs takes a ``run`` subcommand; gambit takes ``mutate``;
+# universalmutator's binary is already ``mutate`` and takes no subcommand.
+# Invoking a binary with the wrong subcommand (e.g. the old
 # ``universalmutator run`` — wrong name *and* wrong subcommand) never runs the
 # campaign, so the in-process trigger was dead for gambit/universalmutator
-# (issue #1826). Missing entries fall back to no subcommand.
+# (issue #1826). Keyed by *tool name*, so both vertigo probes share one entry.
+# Missing entries fall back to no subcommand.
 _ENGINE_SUBCOMMANDS: dict[str, list[str]] = {
     "vertigo-rs": ["run"],
-    "vertigo": ["run"],
     "gambit": ["mutate"],
     "universalmutator": [],
 }
@@ -393,6 +411,137 @@ def _summarise(mutants: list[Mutant]) -> tuple[dict[str, int], list[FileMutation
     return counts, summaries
 
 
+#: How many mutants a Foundry campaign executes by default. Each one is a full
+#: `forge test`, so 1,254 mutants (the count on one real target) is hours. The
+#: default samples; ``max_mutants=0`` runs the census.
+DEFAULT_MAX_MUTANTS = 100
+
+#: Per-mutant `forge test` ceiling. A mutant can turn a bounded loop unbounded,
+#: so a mutant that hangs is a *timeout* verdict, not a stuck campaign.
+_FORGE_TEST_TIMEOUT = 180
+
+#: The whole campaign's wall-clock ceiling.
+_CAMPAIGN_TIMEOUT = 3600
+
+
+def _forge_test_cmd() -> list[str]:
+    """`forge test`, with audit-core's own generated harnesses excluded.
+
+    p5 deliberately emits regression properties that FAIL on the audited commit
+    — they are the gate a fix branch has to pass — and p6 emits PoCs that assert
+    an exploit reproduces. Both are *supposed* to be red, so leaving them in the
+    baseline makes the suite permanently non-green and the campaign can never
+    run. The mutation score is about the TARGET's suite, so score against that.
+    (#3348)
+    """
+    return [
+        "forge", "test",
+        "--no-match-path", f"*/{runner.AUDIT_CORE_TEST_SUBDIR}/*",
+    ]
+
+
+def _forge_suite_is_green(repo: Path) -> tuple[bool, str]:
+    """Whether `forge test` passes on the unmutated tree.
+
+    This gate is not optional. Against an already-red suite **every** mutant is
+    "killed" — for the wrong reason — and the campaign reports a perfect
+    mutation score while measuring nothing at all. That is a worse output than
+    no campaign.
+    """
+    proc = runner.run(_forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
+    rc = getattr(proc, "returncode", 1)
+    if rc == 0:
+        return True, ""
+    reason = runner.result_skip_reason(proc) or (
+        f"`forge test` exited {rc}. If the target's own suite is red, fix or "
+        f"exclude those tests first; a mutation score against a red suite is "
+        f"meaningless"
+    )
+    return False, reason
+
+
+def _run_foundry_campaign(
+    repo: Path, mutants: list[Mutant], max_mutants: int,
+) -> tuple[dict[str, str], str]:
+    """Execute mutants against the target's Foundry suite.
+
+    Returns ``(verdicts keyed by mutant id, note)``. For each mutant: patch the
+    single source line, run `forge test`, and read the verdict off the exit code
+    — a failing suite **killed** the mutant, a passing suite means it
+    **survived**, which is a concrete missing assertion. The source is restored
+    in a ``finally`` so an interrupt cannot leave the target modified.
+
+    This is what turns "1,254 mutants enumerated, 0 executed" into a real
+    adequacy number. The pass previously invoked the engine with no target and
+    no output path and asked the auditor to hand-author the verdicts, so it
+    reported 0 executed on every target it ever ran against. (#3348)
+    """
+    verdicts: dict[str, str] = {}
+    ok, why = _forge_suite_is_green(repo)
+    if not ok:
+        return verdicts, (
+            f"no campaign run: the unmutated suite is not green ({why}). "
+            f"Against a red suite every mutant reads as killed and the score "
+            f"would be meaningless"
+        )
+
+    selected = mutants if max_mutants <= 0 else mutants[:max_mutants]
+    deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
+    executed = 0
+    stopped_early = ""
+
+    # Group by file so each source is read and restored once per mutant rather
+    # than once per file-load.
+    for mut in selected:
+        if time.monotonic() >= deadline:
+            stopped_early = (
+                f"campaign stopped at the {_CAMPAIGN_TIMEOUT}s ceiling after "
+                f"{executed} mutant(s)"
+            )
+            break
+        path = repo / mut.file
+        try:
+            original = path.read_text()
+        except OSError:
+            continue
+        lines = original.splitlines(keepends=True)
+        idx = mut.line - 1
+        if not (0 <= idx < len(lines)) or mut.original not in lines[idx]:
+            # The plan and the file disagree (the source moved under us), so this
+            # mutant cannot be applied faithfully. Skipping it is correct;
+            # silently scoring it would not be.
+            continue
+        try:
+            lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
+            path.write_text("".join(lines))
+            proc = runner.run(
+                _forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
+            rc = getattr(proc, "returncode", 1)
+            if runner.result_skip_reason(proc):
+                verdicts[mut.id] = "timeout"
+            else:
+                verdicts[mut.id] = "killed" if rc != 0 else "survived"
+            executed += 1
+        finally:
+            # Restore unconditionally: leaving a mutated contract behind would
+            # corrupt every later phase of the audit.
+            path.write_text(original)
+
+    note = (
+        f"executed {executed} of {len(mutants)} planned mutant(s) against the "
+        f"target's Foundry suite"
+    )
+    if max_mutants > 0 and len(mutants) > max_mutants:
+        note += (
+            f"; the plan was SAMPLED at {max_mutants} (pass max_mutants=0 for "
+            f"the full census), so the score is an estimate over that sample, "
+            f"not over all {len(mutants)}"
+        )
+    if stopped_early:
+        note += f". {stopped_early}"
+    return verdicts, note
+
+
 def run_mutation_testing(
     repo: Path,
     *,
@@ -400,11 +549,25 @@ def run_mutation_testing(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     max_per_file: int = _DEFAULT_MAX_PER_FILE,
+    max_mutants: int = DEFAULT_MAX_MUTANTS,
+    run_campaign: bool = False,
 ) -> dict:
-    """Build the mutation plan and, when an engine is available, a score.
+    """Build the mutation plan and, when asked, actually score it.
 
     Returns a ``MutationResults`` payload as a dict. Degrades gracefully with no
     engine (status ``planned``) and never invokes tools when *skip_tools*.
+
+    *run_campaign* drives the mutants against the target's own Foundry suite —
+    patch a line, ``forge test``, read the verdict off the exit code, restore.
+    It defaults to **False** here because it edits the target's working tree and
+    costs one full test run per mutant; the ``mutation-test`` CLI command and the
+    ``mutation_test`` MCP tool both turn it on, which is where a real audit picks
+    it up. Without it this pass only ever *plans*, which is why it reported
+    "1,254 mutants enumerated, 0 executed" on every target it had ever run
+    against. (#3348)
+
+    *max_mutants* caps the campaign (0 = the full census). The default samples,
+    because each mutant is a full ``forge test``.
     """
     # Surface what the scope filter dropped: a silent exclusion made
     # `filesAnalyzed` under-report with no indication anything was skipped. (#2318)
@@ -442,6 +605,20 @@ def run_mutation_testing(
         except Exception as exc:  # noqa: BLE001 — engine failure must not break the plan
             engine_rc, engine_error = -1, f"{type(exc).__name__}: {exc}"[:200]
 
+    # Drive the campaign ourselves when the target is a Foundry project. This is
+    # what makes the pass *measure* adequacy instead of only planning it: every
+    # engine path above hands the auditor a plan and asks them to produce the
+    # verdicts by hand, so "0 executed" was the outcome on every target. A
+    # hand-authored mutation-verdicts.json still wins, since it may carry a
+    # fuller campaign than the sample below. (#3348)
+    campaign_note = ""
+    if (run_campaign and not skip_tools and mutants
+            and runner.which("forge") and (repo / "foundry.toml").is_file()):
+        campaign_verdicts, campaign_note = _run_foundry_campaign(
+            repo, mutants, max_mutants)
+        if campaign_verdicts and _apply_verdicts(mutants, campaign_verdicts) > 0:
+            status = "run"
+
     verdicts = _load_verdicts(output_dir)
     if verdicts and _apply_verdicts(mutants, verdicts) > 0:
         status = "run"
@@ -469,17 +646,28 @@ def run_mutation_testing(
     )
 
     if status == "run":
+        driver = "audit-core Foundry campaign" if campaign_note else engine
         notes = (
-            f"{engine} run over {len(sol_files)} file(s): "
+            f"{driver} run over {len(sol_files)} file(s): "
             f"{counts['killed']} killed, {counts['survived']} survived"
             + (f", mutation score {score:.1%}" if score is not None else "")
         )
+        if campaign_note:
+            notes += f". {campaign_note}"
         if partial:
             notes += (
-                f" — PARTIAL: only {scored} of {total} planned mutant(s) carry a "
+                f". PARTIAL: only {scored} of {total} planned mutant(s) carry a "
                 f"verdict; the {total - scored} unverdicted one(s) count as "
                 f"not-killed, so the score is a lower bound on adequacy"
             )
+    elif campaign_note:
+        # The campaign was attempted and decided nothing — say which, because
+        # "0 executed" with no reason is the failure this pass kept shipping.
+        notes = (
+            f"NO mutation score: {campaign_note}. The static plan "
+            f"({len(mutants)} candidate mutants) stands, but test-suite "
+            f"adequacy is UNMEASURED: treat every mutant as live."
+        )
     elif available:
         notes = (
             f"{engine} available but no verdicts produced; showing the static "
@@ -492,7 +680,7 @@ def run_mutation_testing(
             notes += (
                 f" `{' '.join(cmd)}` exited {engine_rc}"
                 + (f": {engine_error}" if engine_error else "")
-                + " — audit-core does not pass the engine a target or output "
+                + ". audit-core does not pass the engine a target or output "
                 "path; run it yourself and drop the verdicts in."
             )
     else:
@@ -557,7 +745,7 @@ def summarize_for_test_results(result: dict | None) -> dict | None:
         # artefact keeps; this stays a short verdict rather than duplicating it.
         "notRunReason": (
             "" if status == "run" else
-            f"{total} mutant(s) enumerated, none executed — mutation adequacy is "
+            f"{total} mutant(s) enumerated, none executed: mutation adequacy is "
             f"unmeasured, not zero; see notes for the engine's own error"
         ),
         "mutationScore": result.get("mutationScore"),

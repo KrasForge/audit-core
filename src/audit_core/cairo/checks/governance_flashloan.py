@@ -44,7 +44,7 @@ class GovernanceFlashloan:
                 confidence=0.5,
                 message=(
                     f"'{fn.name}' derives voting power from a spot balance_of; a "
-                    f"flash loan can inflate it — use a snapshot/checkpoint"
+                    f"flash loan can inflate it. Use a snapshot/checkpoint"
                 ),
                 file=fn.file,
                 line=fn.line,

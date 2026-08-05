@@ -206,7 +206,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
                    if cleared_in else
                    f" in {len(distinct_guards)} functions, the shape of one entry "
                    f"gate shared by several completing paths")
-                + " — a state machine encoded in a field and a sentinel, not an "
+                + ": a state machine encoded in a field and a sentinel, not an "
                   "enum"
             ),
         ))
@@ -230,7 +230,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             states=("committed", "settled/cleared"),
             note=(
                 f"`{name}` is written on entry and rewritten on the completing "
-                f"paths — its value IS the state. Whether the entry is single-use "
+                f"paths. Its value IS the state. Whether the entry is single-use "
                 f"depends on whether completion clears it"
             ),
         ))
@@ -259,7 +259,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             completingWrites=tuple(dict.fromkeys(set_in)),
             states=("false (open)", "true (done)"),
             note=(
-                f"`{name}` gates entry and is set true on completion — a two-state "
+                f"`{name}` gates entry and is set true on completion: a two-state "
                 f"lifecycle" + (" whose name reads as one" if ranked else "")
             ),
         ))
@@ -287,7 +287,7 @@ def lifecycle_report(shapes: list[LifecycleShape], *, enums_found: int) -> dict:
             "nonEnumMachines": len(shapes),
             "note": (
                 f"no lifecycle detected in any of the {len(searched)} shapes "
-                f"searched ({', '.join(searched)}) — 'none found', not 'only "
+                f"searched ({', '.join(searched)}): 'none found', not 'only "
                 f"enums were considered'"
                 if not shapes and not enums_found else
                 f"{enums_found} enum-encoded and {len(shapes)} non-enum "

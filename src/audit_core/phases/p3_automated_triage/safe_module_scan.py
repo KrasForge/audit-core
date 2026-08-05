@@ -244,7 +244,7 @@ def find_safe_module_issues(
                         "`execTransactionFromModule` with no owner / self / role "
                         "gate; a Safe module bypasses the owner threshold by "
                         "design, so an unguarded caller path is a universal spend "
-                        "key that drains the Safe — gate the entry point to the "
+                        "key that drains the Safe. Gate the entry point to the "
                         "module's intended principal"))
 
             # 2.12b — enableModule reachable from a non-owner / non-self path,
@@ -263,7 +263,7 @@ def find_safe_module_issues(
                         "non-owner / non-self path (no `authorized` self-gate, "
                         "owner check, or role modifier); installing a module is an "
                         "unbounded grant of Safe authority, so anyone can enable "
-                        "their own spend module — restrict it to `msg.sender == "
+                        "their own spend module. Restrict it to `msg.sender == "
                         "address(this)` (the Safe itself) or an owner"))
 
             # 2.13a — a checkTransaction guard that never inspects the operation
@@ -276,7 +276,7 @@ def find_safe_module_issues(
                     f"{f.name} inspects only the outer `execTransaction` and never "
                     "looks at the `operation` (no DelegateCall check); a MultiSend "
                     "`delegatecall` batch passes the guard on the outer call while "
-                    "the inner calls do anything — reject or recurse into "
+                    "the inner calls do anything. Reject or recurse into "
                     "`Enum.Operation.DelegateCall` inside the guard"))
 
             # 2.13b — a guard whose checkTransaction can revert unconditionally
@@ -291,8 +291,8 @@ def find_safe_module_issues(
                         f"{f.name} can revert unconditionally; because removing or "
                         "replacing a guard also routes through `execTransaction` "
                         "(which calls the guard first), an always-reverting guard "
-                        "leaves no removal path and bricks the Safe permanently — "
-                        "keep every guard revert conditional and reachable-past"))
+                        "leaves no removal path and bricks the Safe permanently. "
+                        "Keep every guard revert conditional and reachable-past"))
     return issues
 
 

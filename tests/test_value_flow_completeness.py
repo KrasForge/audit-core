@@ -424,14 +424,35 @@ class TestScopeIsHonoured:
 
 
 class TestEmptyIsNotClean:
-    def test_source_outside_src_and_contracts_degrades(self, tmp_path):
-        # `gather_sources` only looks under src/ and contracts/, so a monorepo
-        # laid out as packages/core/contracts/ read no source at all — yet the
-        # artifact still said status "run", findingCount 0 and "no negative-space
-        # gaps found", an affirmative clean verdict for code never opened. (#3194)
+    def test_source_outside_src_and_contracts_is_now_analysed(self, tmp_path):
+        # `gather_sources` used to look only under <repo>/src and <repo>/contracts,
+        # so a monorepo laid out as packages/core/contracts/ read no source at all
+        # — yet the artifact still said status "run", findingCount 0 and "no
+        # negative-space gaps found", an affirmative clean verdict for code never
+        # opened. #3194 made that empty corpus *degrade* instead of reading clean.
+        #
+        # #3341 fixes the cause rather than the symptom: a root with no src/ or
+        # contracts/ now falls back to searching for nested project roots, so this
+        # layout is genuinely covered. The degrade stamp is therefore no longer the
+        # right assertion here — being *analysed* is strictly better than being
+        # honestly skipped. The "empty is not clean" guarantee #3194 established is
+        # still enforced, by the two cases below.
         d = tmp_path / "packages" / "core" / "contracts"
         d.mkdir(parents=True)
         (d / "Vault.sol").write_text(_FEES)
+        r = run_value_flow_completeness(tmp_path)
+        assert r["status"] == "run"
+        assert "UNKNOWN" not in r["notes"]
+        assert r["findings"], "the nested monorepo source must actually be analysed"
+        assert any(
+            "packages/core/contracts/Vault.sol" in str(f.get("file", ""))
+            for f in r["findings"]
+        ), "findings must keep the sub-project path prefix"
+
+    def test_no_solidity_anywhere_still_degrades(self, tmp_path):
+        # The #3194 guarantee, for a root where the fallback also finds nothing:
+        # an empty corpus is UNKNOWN, never an affirmative clean verdict. (#3341)
+        (tmp_path / "docs").mkdir()
         r = run_value_flow_completeness(tmp_path)
         assert r["status"] == "degraded"
         assert "UNKNOWN" in r["notes"]
@@ -504,3 +525,58 @@ class TestNodesAnalyzed:
         r = run_value_flow_completeness(_write(tmp_path, "N.sol", src))
         assert r["findings"] == []
         assert r["nodesAnalyzed"] == 0
+
+
+class TestZeroNodesIsNotClean:
+    """A zero computed over zero inputs is the absence of a result. (#3311)"""
+
+    _CUSTODY = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+// A bridge-shaped contract: it custodies ERC20s but keeps no internal ledger,
+// so solvency lives in balanceOf(address(this)) and every negative-space
+// template here has no subject.
+contract Custody {
+    bytes32 public checkpointHash;
+
+    function deposit(IERC20 t, uint256 a) external {
+        t.safeTransferFrom(msg.sender, address(this), a);
+    }
+
+    function payOut(IERC20 t, address to, uint256 a) external {
+        t.safeTransfer(to, a);
+    }
+}
+"""
+
+    _NO_STATE = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Pure {
+    function double(uint256 a) external pure returns (uint256) { return a * 2; }
+}
+"""
+
+    def test_no_internal_ledger_is_undecided_not_clean(self, tmp_path):
+        r = run_value_flow_completeness(_write(tmp_path, "Custody.sol", self._CUSTODY))
+        assert r["status"] == "undecided"
+        assert r["nodesAnalyzed"] == 0
+        assert r["findingCount"] == 0
+        # It must not read as an all-clear...
+        assert "no negative-space gaps found" not in r["notes"]
+        assert "UNKNOWN, not clean" in r["notes"]
+        # ...and it must name where the value actually is.
+        assert "external custody" in r["notes"]
+        assert "address(this)" in r["notes"]
+
+    def test_undecided_without_custody_evidence_still_says_unknown(self, tmp_path):
+        r = run_value_flow_completeness(_write(tmp_path, "Pure.sol", self._NO_STATE))
+        assert r["status"] == "undecided"
+        assert "UNKNOWN, not clean" in r["notes"]
+        assert "external custody" not in r["notes"]
+
+    def test_a_real_survey_still_reports_run(self, tmp_path):
+        # The guard must not swallow a genuine clean result.
+        r = run_value_flow_completeness(_write(tmp_path, "Clean.sol", _CLEAN))
+        assert r["status"] == "run"
+        assert r["nodesAnalyzed"] > 0

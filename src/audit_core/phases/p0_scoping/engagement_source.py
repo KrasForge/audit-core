@@ -238,7 +238,7 @@ def run_engagement_source(
         raise ValueError(
             "engagement_source needs at least a competition URL or a repo URL",
         )
-    _log("recording engagement source (bounty competition → repo link)")
+    _log("recording engagement source (bounty competition link and repo link)")
     merged = record_engagement_source(scope, competition_url, repo_url)
     source = merged.get("source", {})
     _log(

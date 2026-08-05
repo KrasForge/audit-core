@@ -4,22 +4,24 @@ The repo ships a complete Claude Code configuration.
 
 ## Setup
 
-- **`.mcp.json`** wires the `audit-core` MCP server (terse by default via
-  `AUDIT_CORE_MCP_TERSE=1`, and self-bootstrapping the `mcp` dependency so it connects on
-  a fresh container) plus the external data-source servers.
-- **`.claude/settings.json`** pre-approves the audit tool surface (`mcp__audit-core__*`,
-  the external MCP servers, and the audit Bash toolchain) so a run isn't interrupted by
-  permission prompts, and a SessionStart hook ensures the dependency is installed.
+- **`.mcp.json`** wires the `audit-core` MCP server, terse by default via
+  `AUDIT_CORE_MCP_TERSE=1`, and self-bootstraps the `mcp` dependency so the
+  server connects on a fresh container. It also wires the external data-source
+  servers.
+- **`.claude/settings.json`** pre-approves the audit tool surface
+  (`mcp__audit-core__*`, the external MCP servers, and the audit Bash toolchain)
+  so a permission prompt does not interrupt a run. A SessionStart hook makes sure
+  the dependency is installed.
 - **`CLAUDE.md`** is the working guide for an agent driving an audit here.
 
 ## Slash commands (18)
 
-**Per-phase (12)** — each opens with `set_phase("pN")` and delegates to that phase's lead
+**Per-phase (12).** Each opens with `set_phase("pN")` and delegates to that phase's lead
 subagent:
 
 | Command | Phase |
 |---|---|
-| `/audit` | 0–10 — full adaptive pipeline (orchestrates all phases) |
+| `/audit` | 0 to 10: full adaptive pipeline (orchestrates all phases) |
 | `/scope` | 0 |
 | `/fingerprint` | 1 |
 | `/threat-model` | 2 |
@@ -43,28 +45,28 @@ subagent:
 | `/sarif` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI |
 | `/validate` | Check artifact schemas + cross-phase integrity |
 
-## Subagents (40) — a specialist team per phase
+## Subagents (40): a specialist team per phase
 
-Each phase has a **lead** subagent that fans out (in parallel where independent) to
-**domain specialists** and synthesizes their results. All 40 are scoped to
-least-privilege `tools:` — an analysis/review agent has no external-server, on-chain, or
-file-write access; only the code-authoring agents get `Edit`/`Write`, and only the leads
-get the subagent-spawn (`Agent`) tool to fan out to their specialists (nested subagents
-require Claude Code v2.1.172+).
+Each phase has a lead subagent that fans out to domain specialists, in
+parallel where they are independent, and synthesizes their results. All 40 are
+scoped to least-privilege `tools:`. An analysis or review agent has no
+external-server, on-chain or file-write access. Only the code-authoring agents
+get `Edit`/`Write`, and only the leads get the subagent-spawn (`Agent`) tool to
+fan out to their specialists. Nested subagents require Claude Code v2.1.172+.
 
-| Phase | Lead → specialists |
+| Phase | Lead to specialists |
 |---|---|
-| 0 | `scope-analyst` → provenance-analyst |
-| 1 | `fingerprint-analyst` → value-flow / access-model / dependency / fork-lineage |
-| 2 | `threat-modeler` → trust-boundary-mapper / invariant-deriver / attack-tree-builder |
-| 3 | `triage-analyst` → threat-xref-prioritizer |
-| 4 | `manual-reviewer` → **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
-| 5 | `dynamic-analyst` → invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
-| 6 | `exploit-dev` → poc-author / exploit-chain-composer / economic-viability-modeler |
-| 7 | `severity-analyst` → dedup-dispute-analyst |
-| 8 | `report-writer` → disclosure-redaction-reviewer |
-| 9 | `remediation-verifier` → regression-upgrade-safety-reviewer |
-| 10 | `monitoring-engineer` → ir-runbook-engineer / reaudit-trigger-analyst |
+| 0 | `scope-analyst` to provenance-analyst |
+| 1 | `fingerprint-analyst` to value-flow / access-model / dependency / fork-lineage |
+| 2 | `threat-modeler` to trust-boundary-mapper / invariant-deriver / attack-tree-builder |
+| 3 | `triage-analyst` to threat-xref-prioritizer |
+| 4 | `manual-reviewer` to **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
+| 5 | `dynamic-analyst` to invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
+| 6 | `exploit-dev` to poc-author / exploit-chain-composer / economic-viability-modeler |
+| 7 | `severity-analyst` to dedup-dispute-analyst |
+| 8 | `report-writer` to disclosure-redaction-reviewer |
+| 9 | `remediation-verifier` to regression-upgrade-safety-reviewer |
+| 10 | `monitoring-engineer` to ir-runbook-engineer / reaudit-trigger-analyst |
 
 The per-phase commands and subagents follow the consolidated playbook in
 [phases.md](phases.md). Procedural specialists run at `effort: medium`; the bug-hunting
@@ -72,8 +74,9 @@ review lanes keep full reasoning.
 
 ## Token discipline
 
-Fan out to subagents to keep the main thread lean — the specialist teams do the
-reading-heavy work in isolated contexts and return a concise synthesis. Read only the
-specific `audit://<name>` resource you need, not a whole phase's output. Terse returns and
-the skeleton are on by default. Note: restricting a subagent's `tools:` is
-capability-scoping, not a token saving — MCP schemas load on demand.
+Fan out to subagents to keep the main thread lean. The specialist teams do the
+reading-heavy work in isolated contexts and return a concise synthesis. Read only
+the specific `audit://<name>` resource you need, not a whole phase's output.
+Terse returns and the skeleton are on by default. Note that restricting a
+subagent's `tools:` is capability-scoping, not a token saving, because MCP
+schemas load on demand.

@@ -542,7 +542,7 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     if over_len:
         note += (
             f"; dropped {over_len} over-length chain(s) "
-            f"(> {_MAX_CHAIN_STEPS} steps — likely unrelated findings)"
+            f"(> {_MAX_CHAIN_STEPS} steps, likely unrelated findings)"
         )
     _log(note)
     return surfaced
@@ -619,7 +619,7 @@ def _extract_informationals(
             if title:
                 note = title
                 if reason:
-                    note += f" — {reason}"
+                    note += f": {reason}"
                 informationals.append(note)
 
     return informationals

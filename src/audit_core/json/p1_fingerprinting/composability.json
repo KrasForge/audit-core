@@ -1,0 +1,12 @@
+{
+  "returnValueAssumptions": {},
+  "tokenCompatibilityMatrix": {},
+  "readOnlyReentrancy": {},
+  "permit2Usage": {},
+  "integrationHazards": {},
+  "ercComplianceDiff": [],
+  "reentrancyLockScope": {},
+  "correlations": {},
+  "outcomes": {},
+  "summary": {}
+}

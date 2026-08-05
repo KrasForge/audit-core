@@ -435,7 +435,7 @@ def check_platform_compliance(
         if unrubriced:
             issues.append(
                 f"No {platform} compliance rubric is encoded (8B): this finding "
-                f"was NOT checked against platform requirements — absence of "
+                f"was NOT checked against platform requirements. Absence of "
                 f"issues is not a pass"
             )
 
@@ -448,7 +448,7 @@ def check_platform_compliance(
     if unrubriced:
         _log(
             f"platform '{platform}' has a report template but no 8B compliance "
-            f"rubric — findings flagged unchecked rather than compliant"
+            f"rubric, so findings are flagged unchecked rather than compliant"
         )
     elif not requirements:
         _log(f"no platform-specific requirements for '{platform or 'unknown'}'")

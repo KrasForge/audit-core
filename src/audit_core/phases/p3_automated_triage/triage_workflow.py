@@ -325,20 +325,20 @@ _FP_RULES: list[tuple[str, str, str]] = [
     # (detector pattern, file/context pattern, reason)
     # Specific Slither reentrancy sub-variants must come BEFORE the generic
     # "reentrancy" rule so the more-specific match wins.
-    ("reentrancy-benign", "", "Slither reentrancy-benign — state change after CALL with no exploitable desync"),
-    ("reentrancy-events", "", "Slither reentrancy-events — event emission after external call; not exploitable"),
-    ("reentrancy", "view", "Reentrancy on view function — no state mutation"),
+    ("reentrancy-benign", "", "Slither reentrancy-benign: state change after CALL with no exploitable desync"),
+    ("reentrancy-events", "", "Slither reentrancy-events: event emission after external call; not exploitable"),
+    ("reentrancy", "view", "Reentrancy on view function: no state mutation"),
     ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
     ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
     ("unused-return", "", "Unused return value on known-safe call"),
-    ("strict-equality", "enum", "Strict equality on enum comparison — exact by design"),
-    ("missing-zero-check", "constructor", "Missing zero-address check in constructor — deployer controls input"),
-    ("constable-states", "", "State variable could be constant — informational"),
-    ("naming-convention", "", "Naming convention violation — style only"),
-    ("solc-version", "", "Compiler version pragma — informational"),
-    ("dead-code", "", "Dead code detection — informational"),
-    ("pragma", "", "Pragma-related finding — informational"),
-    ("assembly", "", "Inline assembly usage — flagged but may be intentional"),
+    ("strict-equality", "enum", "Strict equality on enum comparison: exact by design"),
+    ("missing-zero-check", "constructor", "Missing zero-address check in constructor: deployer controls input"),
+    ("constable-states", "", "State variable could be constant: informational"),
+    ("naming-convention", "", "Naming convention violation: style only"),
+    ("solc-version", "", "Compiler version pragma: informational"),
+    ("dead-code", "", "Dead code detection: informational"),
+    ("pragma", "", "Pragma-related finding: informational"),
+    ("assembly", "", "Inline assembly usage: flagged but may be intentional"),
 ]
 
 _TEST_PATH_SEGMENTS = ("test/", "tests/", "test_", ".t.sol", "mock/", "mocks/",
@@ -641,7 +641,7 @@ def run_triage_workflow(
             # High/Medium without cluster match — suspicious
             reason = "high/medium finding"
             if in_zero_cov:
-                reason += " in zero-coverage area — can't dismiss"
+                reason += " in zero-coverage area, can't dismiss"
             item = SuspiciousItem(
                 detector=f.get("detector", ""),
                 file=file_path,
@@ -664,13 +664,13 @@ def run_triage_workflow(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
-                dismissalReason="Informational/optimization — low priority",
+                dismissalReason="Informational/optimization: low priority",
             ))
         else:
             # Low severity, no FP match — suspicious
             reason = "low severity, no clear FP match"
             if in_zero_cov:
-                reason += " — in zero-coverage area"
+                reason += ", in zero-coverage area"
             item = SuspiciousItem(
                 detector=f.get("detector", ""),
                 file=file_path,
@@ -773,11 +773,11 @@ def run_triage_workflow(
         degraded=_static_analysis_degraded(static_analysis) and not deduped,
     )
     if result.degraded:
-        _log("static-analysis input was degraded and empty — triage marked unknown")
+        _log("static-analysis input was degraded and empty, so triage is marked unknown")
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.2.1 — Triage Workflow ===",
+        "=== Phase 3.2.1: Triage Workflow ===",
         "",
         f"Raw findings: {len(raw)}",
         f"After dedup: {len(deduped)}",
@@ -789,16 +789,16 @@ def run_triage_workflow(
         "--- Confirmed Leads ---",
     ]
     for c in confirmed:
-        summary_lines.append(f"  [{c.detector}] {c.file}:{c.line} — {c.reason}")
+        summary_lines.append(f"  [{c.detector}] {c.file}:{c.line}: {c.reason}")
     summary_lines.append("")
     summary_lines.append("--- Suspicious ---")
     for s in suspicious:
-        summary_lines.append(f"  [{s.detector}] {s.file}:{s.line} — {s.reason}")
+        summary_lines.append(f"  [{s.detector}] {s.file}:{s.line}: {s.reason}")
     summary_lines.append("")
     summary_lines.append("--- Dismissed ---")
     for d in dismissed:
         summary_lines.append(
-            f"  [{d.detector}] {d.file}:{d.line} — {d.dismissalReason}"
+            f"  [{d.detector}] {d.file}:{d.line}: {d.dismissalReason}"
         )
     summary_lines.append("")
     save_raw(output_dir, "phase-3.2.1-summary", "\n".join(summary_lines))

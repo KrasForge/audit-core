@@ -691,7 +691,7 @@ _LIB_ADVISORIES: list[_LibAdvisory] = [
         ),
         fixed_in=(4, 9, 3),
         advisory=(
-            "OpenZeppelin Contracts < 4.9.3 — known security advisories "
+            "OpenZeppelin Contracts < 4.9.3 has known security advisories "
             "(e.g. Base64 dirty-memory read GHSA-9vx6-7xxf-x967; earlier "
             "MerkleProof multiproof / ECDSA / proxy issues). Upgrade to >= 4.9.3."
         ),
@@ -708,7 +708,7 @@ _LIB_ADVISORIES: list[_LibAdvisory] = [
         ),
         fixed_in=(4, 9, 3),
         advisory=(
-            "OpenZeppelin Contracts (Upgradeable) < 4.9.3 — known security "
+            "OpenZeppelin Contracts (Upgradeable) < 4.9.3 has known security "
             "advisories. Upgrade to >= 4.9.3."
         ),
         bugFamilies=[
@@ -722,7 +722,7 @@ _LIB_ADVISORIES: list[_LibAdvisory] = [
         fixed_in=None,  # version-independent design caveat
         advisory=(
             "Solmate SafeTransferLib does not verify that the token address "
-            "contains contract code — transfers/approvals to a non-contract "
+            "contains contract code, so transfers/approvals to a non-contract "
             "address silently succeed. Guard with an explicit code-existence "
             "check (or use a verified-safe wrapper such as OZ SafeERC20)."
         ),
@@ -879,7 +879,7 @@ def _run_dep_audit(repo: Path, output_dir: Path | None) -> None:
             "lib-advisories",
             "\n".join(
                 f"{h.package} {h.version or '(version unknown)'} "
-                f"[{h.path}] — {h.advisory}"
+                f"[{h.path}]: {h.advisory}"
                 for h in lib_hits
             ),
         )
@@ -980,7 +980,7 @@ def run_dependency_scan(
             output_dir,
             "vendored-deps",
             "\n".join(
-                f"{v.get('name', '?')}: {v.get('path', '?')} — {v.get('reason', '')}"
+                f"{v.get('name', '?')}: {v.get('path', '?')}, {v.get('reason', '')}"
                 for v in vendored
             ),
         )
@@ -1331,7 +1331,7 @@ def _run_cargo_audit(repo: Path, output_dir: Path | None) -> None:
     # artifact that reads as a completed CVE audit. Empty ≠ clean: record the
     # skip instead. (#3025)
     if not which("cargo-audit"):
-        _log("cargo-audit not found — skipping")
+        _log("cargo-audit not found, skipping")
         return
     _log("cargo audit")
     r = run(["cargo", "audit", "--json"], cwd=repo, timeout=120)
@@ -1340,7 +1340,7 @@ def _run_cargo_audit(repo: Path, output_dir: Path | None) -> None:
     # PATH while cargo still fails to resolve the subcommand. That error text is
     # not an audit result — drop it rather than persist it. (#3025)
     if "no such command" in raw:
-        _log("cargo audit subcommand unavailable — skipping")
+        _log("cargo audit subcommand unavailable, skipping")
         return
     if raw.strip():
         # Redact any credential-bearing private-registry URL the tool may echo

@@ -389,7 +389,7 @@ def _cmd_solana_run(args: argparse.Namespace) -> None:
         errors.append(f"doctor: {exc}")
 
     # ── summary ─────────────────────────────────────────────────────────
-    print(f"solana-run: {program.name} → {solana_out}")
+    print(f"solana-run: {program.name}, output in {solana_out}")
     print(f"  artefacts written ({len(written)}):")
     for name in written:
         print(f"    - {name}")
@@ -582,7 +582,8 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_run = sub.add_parser(
         "solana-run",
         help="Run the whole Solana pack pipeline over a program in one command "
-             "(fingerprint → threat-model → detect → exploit-gen → kani → bridge)",
+             "(in order: fingerprint, threat-model, detect, exploit-gen, kani, "
+             "bridge)",
     )
     p_run.add_argument("program", type=Path, help="Path to the Solana program / workspace")
     p_run.add_argument("--idl", type=Path, default=None, help="Explicit Anchor IDL path")

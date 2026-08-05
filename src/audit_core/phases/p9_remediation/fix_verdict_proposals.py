@@ -40,7 +40,7 @@ PHASE = "9-fix-verdict"
 
 _SCHEMA_HINT: dict[str, str] = {
     "rootCauseVerdict": "one of: fixed-root-cause | symptom-only | new-issue",
-    "rootCauseRationale": "string — why, citing the diff vs the root cause",
+    "rootCauseRationale": "string: why, citing the diff vs the root cause",
 }
 
 _INSTRUCTIONS = (
@@ -48,7 +48,7 @@ _INSTRUCTIONS = (
     "symptom (or introduces a new issue). Weigh the diff against the stated "
     "rootCause and the PoC re-run result. Return a JSON object keyed by "
     "findingId with rootCauseVerdict + rootCauseRationale. This is corroborating "
-    "evidence for the auditor's accept/reject — it does not decide it."
+    "evidence for the auditor's accept/reject. It does not decide it."
 )
 
 # Fix statuses that carry a commit worth reviewing (post-normalisation).

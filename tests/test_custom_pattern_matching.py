@@ -37,6 +37,20 @@ def _completed(stdout="", stderr="", rc=0):
     return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
 
 
+#: slither's report now goes to the file named by ``--json``, not to stdout, so
+#: a fake `run` has to write it there for the wrapper to read anything back.
+_SMOD = "audit_core.runner"
+
+
+def _fake_slither(report: str = "", stderr: str = "", rc: int = 0):
+    """A ``run`` stand-in that writes *report* to the ``--json`` target."""
+    def _run(cmd, cwd, timeout=600, **kwargs):
+        if "--json" in cmd and report:
+            Path(cmd[cmd.index("--json") + 1]).write_text(report)
+        return _completed(stderr=stderr, rc=rc)
+    return _run
+
+
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
@@ -343,8 +357,7 @@ class TestRunSemgrepCategory:
 # ── run_slither_custom_detector ───────────────────────────────────────────
 
 class TestRunSlitherCustomDetector:
-    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
-    def test_run_returns_run_entry(self, mock_run, tmp_path):
+    def test_run_returns_run_entry(self, tmp_path):
         slither_out = json.dumps({
             "results": {
                 "detectors": [
@@ -360,26 +373,24 @@ class TestRunSlitherCustomDetector:
                 ],
             },
         })
-        mock_run.return_value = _completed(stdout=slither_out)
-
-        result = run_slither_custom_detector(tmp_path, "my-det")
+        with patch(f"{_SMOD}.run", _fake_slither(report=slither_out)):
+            result = run_slither_custom_detector(tmp_path, "my-det")
         assert result.tool == "slither-custom/my-det"
         assert len(result.findings) == 1
         assert result.findings[0].detector == "my-det"
 
-    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
-    def test_empty_output(self, mock_run, tmp_path):
-        mock_run.return_value = _completed(stdout="")
-        result = run_slither_custom_detector(tmp_path, "det")
+    def test_empty_output(self, tmp_path):
+        with patch(f"{_SMOD}.run", _fake_slither()):
+            result = run_slither_custom_detector(tmp_path, "det")
         assert result.findings == []
 
-    @patch("audit_core.phases.p3_automated_triage.custom_pattern_matching.run")
-    def test_saves_raw(self, mock_run, tmp_path):
-        mock_run.return_value = _completed(stdout="{}", stderr="warn")
+    def test_saves_raw(self, tmp_path):
         out = tmp_path / "out"
-        run_slither_custom_detector(tmp_path, "my-det", output_dir=out)
+        with patch(f"{_SMOD}.run", _fake_slither(report="{}", stderr="warn")):
+            run_slither_custom_detector(tmp_path, "my-det", output_dir=out)
         raw_file = out / "raw" / "slither-custom-my-det.txt"
         assert raw_file.exists()
+        assert "warn" in raw_file.read_text()
 
 
 # ── orchestrator ───────────────────────────────────────────────────────────
@@ -1010,22 +1021,42 @@ class TestRunMetaOnCustomWrappers:
     def test_slither_custom_failure_is_recorded_as_error(self, tmp_path: Path):
         # A target that will not compile exits non-zero with no JSON; that must
         # not be filed as a clean custom-detector run. (#2580, #2599)
-        with patch(f"{_CMOD}.run",
-                   return_value=_completed(stderr="solc not found", rc=1)):
+        with patch(f"{_SMOD}.run", _fake_slither(stderr="solc not found", rc=1)):
             run_ = run_slither_custom_detector(
                 tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
         assert run_.returnCode == 1
         assert run_.status == "error"
         assert "solc not found" in run_.error
 
+    def test_silent_slither_custom_failure_still_explains_itself(self, tmp_path: Path):
+        # Under `--json -` a crash before the report exists left both streams
+        # empty and the run was filed with `error: ""`. (#3311)
+        with patch(f"{_SMOD}.run", _fake_slither(rc=1)):
+            run_ = run_slither_custom_detector(
+                tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
+        assert run_.status == "error"
+        assert run_.error.strip()
+
     def test_slither_custom_success_is_ok(self, tmp_path: Path):
-        with patch(f"{_CMOD}.run", return_value=_completed(stdout="{}", rc=0)):
+        with patch(f"{_SMOD}.run", _fake_slither(report="{}", rc=0)):
             run_ = run_slither_custom_detector(
                 tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
         assert run_.status == "ok"
         assert run_.returnCode == 0
         assert run_.error == ""
 
+    @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"python", "java"}))
+    def test_codeql_without_a_solidity_extractor_is_skipped(self, tmp_path: Path):
+        # CodeQL ships no Solidity extractor and there is no supported one to
+        # install, so `database create --language=solidity` can only ever fail.
+        # Filing that as an *error* puts a permanently inapplicable tool in the
+        # same bucket as an analyzer that broke on this target. (#3311)
+        run_ = run_codeql(tmp_path, output_dir=tmp_path)
+        assert run_.status == "skipped"
+        assert "no Solidity extractor" in run_.error
+        assert run_.findings == []
+
+    @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_codeql_create_failure_is_recorded_as_error(self, tmp_path: Path):
         # codeql *detected* the non-zero exit and then returned a run reporting
         # `status="ok", returnCode=None`, throwing the failure away. (#2580)
@@ -1036,6 +1067,7 @@ class TestRunMetaOnCustomWrappers:
         assert run_.status == "error"
         assert "db create failed" in run_.error
 
+    @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_codeql_analyze_failure_is_recorded_as_error(self, tmp_path: Path):
         # Same for the analyze step (e.g. "no queries"). (#2580)
         def fake_run(cmd, **kwargs):
@@ -1049,6 +1081,7 @@ class TestRunMetaOnCustomWrappers:
         assert run_.status == "error"
         assert "no queries found" in run_.error
 
+    @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_codeql_zero_exit_without_sarif_is_not_clean(self, tmp_path: Path):
         # Empty ≠ clean: a zero-exit analyze that wrote no SARIF examined
         # nothing, so the run must not read as a clean 0-finding pass. (#2580)
@@ -1057,6 +1090,7 @@ class TestRunMetaOnCustomWrappers:
         assert run_.findings == []
         assert run_.status == "error"
 
+    @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_codeql_success_is_ok(self, tmp_path: Path):
         sarif = json.dumps({"runs": [{
             "tool": {"driver": {"name": "codeql"}},
@@ -1078,7 +1112,7 @@ class TestRunMetaOnCustomWrappers:
         from audit_core.phases.p3_automated_triage.triage_workflow import (
             _static_analysis_degraded,
         )
-        with patch(f"{_CMOD}.run", return_value=_completed(stderr="boom", rc=1)):
+        with patch(f"{_SMOD}.run", _fake_slither(stderr="boom", rc=1)):
             run_ = run_slither_custom_detector(
                 tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
         assert _static_analysis_degraded({"runs": [asdict(run_)]}) is True

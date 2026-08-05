@@ -458,9 +458,9 @@ def run_viz_arch_extraction(
     ]
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, skipping all external tools")
     elif is_soroban:
-        _log("framework=soroban — running Rust/Soroban visualization tools")
+        _log("framework=soroban, running Rust/Soroban visualization tools")
 
         # ── Soroban call graphs ─────────────────────────────────────────
         # The Soroban helpers take the output *base* and append their own
@@ -573,7 +573,7 @@ def run_viz_arch_extraction(
     prev_cfg = len(existing_viz.get("cfgs", []))
     prev_dfg = len(existing_viz.get("dfgs", []))
     lines = [
-        "=== Phase 3.1.4 — Visualization and Architecture Extraction ===",
+        "=== Phase 3.1.4: Visualization and Architecture Extraction ===",
         "",
         f"Source root: {source_root}",
         f"Call graphs: {len(call_graphs)} total ({len(call_graphs) - prev_cg} new)",

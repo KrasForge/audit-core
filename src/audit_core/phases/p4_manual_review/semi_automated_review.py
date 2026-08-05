@@ -928,7 +928,7 @@ def detect_mev_surfaces(
     is no mempool or front-running surface on Stellar.
     """
     if _resolve_is_soroban(fingerprint, environment, scope):
-        _log("MEV surface detection skipped (Soroban — no mempool)")
+        _log("MEV surface detection skipped (Soroban has no mempool)")
         return []
 
     # Cross-reference detected functions against value-flow transfer sites so
@@ -2142,7 +2142,7 @@ def _pass2_fee_propagation(
         if len(fee_contracts) >= 2:
             risks.append(
                 f"fee-stacking: {fee_contracts} independently take fees on chain "
-                f"{' → '.join(flow.contracts)}"
+                f"{' to '.join(flow.contracts)}"
             )
             flow.feePoints = [
                 f"{c}: {', '.join(contract_fees[c])}" for c in fee_contracts
@@ -2175,7 +2175,7 @@ def _pass3_rounding_propagation(
         if len(rounding_contracts) >= 2:
             risks.append(
                 f"compounding-rounding: {rounding_contracts} both have rounding "
-                f"on chain {' → '.join(flow.contracts)}"
+                f"on chain {' to '.join(flow.contracts)}"
             )
             flow.roundingSites = [
                 f"{c}: {len(contract_rounding[c])} sites" for c in rounding_contracts
@@ -2242,7 +2242,7 @@ def _pass4_invariant_linking(
                             variableB=vb,
                             relationship=rel,
                             verified=False,
-                            note=f"auto-detected from {role_a} ↔ {role_b}",
+                            note=f"auto-detected from {role_a} and {role_b}",
                         ))
 
     # Deduplicate by (contractA, contractB, variableA, variableB, relationship).
@@ -2405,7 +2405,7 @@ def _pass6_cross_chain_message_accounting(
                 cats = bug_contracts[c]
                 risks.append(
                     f"flow-with-scanner-bug: contract {c} on accounting flow "
-                    f"{' → '.join(flow.contracts)} has scanner findings: "
+                    f"{' to '.join(flow.contracts)} has scanner findings: "
                     f"{', '.join(cats)}"
                 )
                 if flow.risk == "low":
@@ -2492,7 +2492,7 @@ def analyze_cross_contract_accounting(
     # byte-identical to one that analysed a genuinely conservative protocol.
     # Empty ≠ clean: say which input was missing. (#2442)
     if not chains and not equations:
-        _log("no cross-contract chains or accounting equations — skipping 4B.8")
+        _log("no cross-contract chains or accounting equations, skipping 4B.8")
         return CrossContractAccountingReport(
             notes="4B.8 did not run: no cross-contract chains "
                   "(graph-analysis absent or empty) and no accounting equations",
@@ -2501,12 +2501,12 @@ def analyze_cross_contract_accounting(
     report_notes: list[str] = []
     if not chains:
         report_notes.append(
-            "no cross-contract chains from graph-analysis — the conservation, "
+            "no cross-contract chains from graph-analysis, so the conservation, "
             "invariant-linking and callback passes had no chain input",
         )
     if not equations:
         report_notes.append(
-            "no accounting equations from 4B.1 — the fee and rounding "
+            "no accounting equations from 4B.1, so the fee and rounding "
             "propagation passes had nothing to correlate",
         )
 
@@ -2526,7 +2526,7 @@ def analyze_cross_contract_accounting(
             if overlap:
                 fee_risks.append(
                     "value-flow custody/fee point on cross-contract chain "
-                    f"{' → '.join(flow.contracts)}: {overlap} "
+                    f"{' to '.join(flow.contracts)}: {overlap} "
                     "(flagged by p1 value-flow)"
                 )
                 if flow.risk in ("", "low"):

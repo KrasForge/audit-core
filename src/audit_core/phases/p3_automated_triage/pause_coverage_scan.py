@@ -244,7 +244,7 @@ def find_pause_coverage_issues(
                 f"is not gated by the pause this contract uses elsewhere "
                 f"(no whenNotPaused / require(!paused())); triggering the "
                 f"emergency stop does not halt this path, so it keeps draining "
-                f"during an incident — add whenNotPaused (or exempt it "
+                f"during an incident. Add whenNotPaused (or exempt it "
                 f"deliberately if it must stay live)"))
     return issues
 

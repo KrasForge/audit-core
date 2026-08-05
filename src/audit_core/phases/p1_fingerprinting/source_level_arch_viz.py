@@ -1242,7 +1242,7 @@ def _run_soroban_arch_viz(
     result.notes = _record_skip_note(result.notes, skip_note)
 
     lines = [
-        "=== Phase 1.7.1 — Soroban Architecture Visualization ===",
+        "=== Phase 1.7.1: Soroban Architecture Visualization ===",
         "",
         f"Source root: {source_root}",
         f"Rust files scanned: {len(rs_files)}",
@@ -1276,7 +1276,7 @@ def _skipped_tool_note(binaries: tuple[str, ...], *, skip_tools: bool) -> str:
     closes a phase cannot be done from ``visualizations.json`` at all. (#3250)
     """
     skipped = [
-        f"{b} — {reason}"
+        f"{b}: {reason}"
         for b in binaries
         if (reason := tool_skip_reason(b, skip_tools=skip_tools))
     ]
@@ -1397,7 +1397,7 @@ def run_source_level_arch_viz(
 
     # Raw summary
     lines = [
-        "=== Phase 1.7.1 — Source-Level Architecture Visualization ===",
+        "=== Phase 1.7.1: Source-Level Architecture Visualization ===",
         "",
         f"Source root: {source_root}",
         skip_note or "All Phase 1.7.1 binaries available.",
@@ -1414,7 +1414,7 @@ def run_source_level_arch_viz(
     ]:
         lines.append(f"--- {label} ---")
         for e in items:
-            lines.append(f"  [{e.tool}] {e.scope} → {e.path} ({e.format})")
+            lines.append(f"  [{e.tool}] {e.scope}: {e.path} ({e.format})")
         if not items:
             lines.append("  (none)")
         lines.append("")

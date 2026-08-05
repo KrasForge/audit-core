@@ -723,9 +723,9 @@ def run_scope_recon(
     else:
         scope.target = TargetRepo(framework=detect_framework(repo))
         if has_git:
-            _log("skip_tools set — skipping git metadata")
+            _log("skip_tools set, skipping git metadata")
         else:
-            _log("no .git directory — limited metadata")
+            _log("no .git directory, limited metadata")
 
     # ── in-scope files ──────────────────────────────────────────────────
     framework = scope.target.framework

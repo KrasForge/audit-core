@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
 from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
     _apply_verdicts,
@@ -495,3 +497,106 @@ class TestEngineInvocationIsHonest2320:
         assert "exited 2" in res["notes"]
         assert "no target specified" in res["notes"]
         assert "does not pass the engine a target" in res["notes"]
+
+
+class TestFoundryCampaign:
+    """The pass must MEASURE adequacy, not only plan it. (#3348)
+
+    `mutation_testing` invoked the engine with no target and no output path,
+    then asked the auditor to hand-author `mutation-verdicts.json`. So it
+    reported "N mutants enumerated, 0 executed" on every target it ever ran
+    against, and test-suite adequacy was never measured.
+    """
+
+    def _mut(self, **kw):
+        from audit_core.models import Mutant
+        base = {"id": "M0001", "file": "src/V.sol", "line": 1,
+                "operator": "AOR", "original": "+", "mutated": "-",
+                "snippet": "a + b"}
+        base.update(kw)
+        return Mutant(**base)
+
+    def test_red_suite_blocks_the_campaign(self, tmp_path, monkeypatch):
+        """Against a red suite every mutant reads as killed — a perfect score
+        that measures nothing. That is worse output than no campaign."""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        class _Red:
+            returncode = 1
+            stdout = stderr = ""
+
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Red())
+        verdicts, note = mt._run_foundry_campaign(tmp_path, [self._mut()], 10)
+        assert verdicts == {}
+        assert "not green" in note
+
+    def test_generated_harnesses_are_excluded_from_the_baseline(self):
+        """p5 regression properties and p6 PoCs are SUPPOSED to fail, so leaving
+        them in makes the suite permanently red and the campaign never runs."""
+        from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+            _forge_test_cmd,
+        )
+        cmd = _forge_test_cmd()
+        assert "--no-match-path" in cmd
+        assert any("audit-core" in part for part in cmd)
+
+    def test_source_is_restored_even_when_the_run_raises(self, tmp_path):
+        """A mutated contract left behind would corrupt every later phase."""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+        src = tmp_path / "src"
+        src.mkdir()
+        original = "contract V { uint256 x = a + b; }\n"
+        (src / "V.sol").write_text(original)
+
+        calls = {"n": 0}
+
+        class _Green:
+            returncode = 0
+            stdout = stderr = ""
+
+        def _run(cmd, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:      # the baseline green check
+                return _Green()
+            raise RuntimeError("engine exploded")
+
+        mt_run = mt.runner.run
+        mt.runner.run = _run
+        try:
+            with pytest.raises(RuntimeError):
+                mt._run_foundry_campaign(
+                    tmp_path, [self._mut(file="src/V.sol", line=1)], 10)
+        finally:
+            mt.runner.run = mt_run
+        assert (src / "V.sol").read_text() == original, (
+            "the source must be restored even when the campaign raises"
+        )
+
+    def test_sampling_is_stated_not_silent(self, tmp_path, monkeypatch):
+        """A capped campaign is an estimate over a sample, and must say so."""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V { uint256 x = a + b; }\n")
+
+        class _Green:
+            returncode = 0
+            stdout = stderr = ""
+
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Green())
+        muts = [self._mut(id=f"M{i:04d}", file="src/V.sol", line=1)
+                for i in range(10)]
+        _, note = mt._run_foundry_campaign(tmp_path, muts, 3)
+        assert "SAMPLED" in note
+        assert "max_mutants=0" in note
+
+    def test_campaign_is_off_by_default_in_the_library(self, tmp_path):
+        """It edits the target's working tree, so the library default is off;
+        the CLI and MCP entry points turn it on."""
+        import inspect
+
+        from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+            run_mutation_testing,
+        )
+        sig = inspect.signature(run_mutation_testing)
+        assert sig.parameters["run_campaign"].default is False

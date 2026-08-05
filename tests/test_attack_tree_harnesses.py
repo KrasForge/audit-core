@@ -188,11 +188,15 @@ def test_a_truncated_tree_still_falls_back_to_path_walking(tmp_path):
 def test_pattern_label_is_not_protocol_evidence():
     """"known exploit pattern: bridge-exploit" must not detect a bridge (#3292)."""
     clusters = [{
-        "name": "Protocol ↔ EIP-712 / Permit — known exploit pattern: bridge-exploit",
+        "name": "Protocol to EIP-712 / Permit, known exploit pattern: bridge-exploit",
         "description": "matched DeFiHackLabs signature",
     }]
     assert "bridge" not in _detect_protocol_types({}, [], clusters)
 
-    # Real evidence in the boundary half of the name still counts.
-    real = [{"name": "L1 bridge ↔ L2 inbox — known exploit pattern: reentrancy"}]
+    # Real evidence in the boundary half of the name still counts, given two
+    # distinct witnesses (#3313).
+    real = [
+        {"name": "L1 bridge to L2 inbox, known exploit pattern: reentrancy"},
+        {"name": "bridge relayer to inbox, known exploit pattern: replay"},
+    ]
     assert "bridge" in _detect_protocol_types({}, [], real)

@@ -376,7 +376,7 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
                     "a signature (or its keccak hash) is used as the anti-replay "
                     "key with no low-s malleability bound; ecrecover accepts a "
                     "second valid (s, v) for the same message, so a reshaped "
-                    "signature has a different key and replays — bound s to the "
+                    "signature has a different key and replays. Bound s to the "
                     "lower half-order or verify via OpenZeppelin ECDSA",
                 ))
     return issues

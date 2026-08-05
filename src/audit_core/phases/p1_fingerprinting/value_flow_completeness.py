@@ -142,6 +142,34 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+#: Shapes that evidence custody held OUTSIDE the contract's own storage — the
+#: token balance is the ledger. Ordered most to least specific.
+_EXTERNAL_CUSTODY_RE: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)"),
+     "reads balanceOf(address(this))"),
+    (re.compile(r"safeTransferFrom\s*\(\s*[^,)]+,\s*address\s*\(\s*this\s*\)"),
+     "pulls tokens to address(this)"),
+    (re.compile(r"transferFrom\s*\(\s*[^,)]+,\s*address\s*\(\s*this\s*\)"),
+     "pulls tokens to address(this)"),
+    (re.compile(r"safeTransfer\s*\("), "pays out with SafeERC20"),
+)
+
+
+def _external_custody_evidence(sources: list[tuple[str, str]]) -> str:
+    """Describe how the contract custodies value when it keeps no ledger.
+
+    Turns "0 value nodes" from a shrug into a statement: the value surface is
+    real, it just is not in this contract's storage. Returns "" when there is no
+    such evidence either. (#3311)
+    """
+    hits: list[str] = []
+    for _, text in sources:
+        for rx, label in _EXTERNAL_CUSTODY_RE:
+            if rx.search(text) and label not in hits:
+                hits.append(label)
+    return "; ".join(hits)
+
+
 def _match_brace(text: str, brace: int) -> int:
     """Offset of the ``}`` closing the ``{`` at *brace* (last offset if unbalanced)."""
     depth, j = 0, brace
@@ -388,7 +416,7 @@ def run_value_flow_completeness(
             "no Solidity found under src/ or contracts/"
         )
         note = (
-            f"value-flow completeness did not run: {why} — the negative-space "
+            f"value-flow completeness did not run: {why}. The negative-space "
             f"result is UNKNOWN, not clean"
         )
         _log(note)
@@ -573,8 +601,8 @@ def run_value_flow_completeness(
             nsf.intentSuppressed = True
             nsf.rationale = (
                 f"'{name}' has no drain, but a documented policy marks it an "
-                f"intentional sink (burn/donation/protocol-owned) — surfaced "
-                f"as suppressed, confirm the policy is authoritative."
+                f"intentional sink (burn/donation/protocol-owned). It is "
+                f"surfaced as suppressed, so confirm the policy is authoritative."
             )
             suppressed.append(nsf)
         else:
@@ -594,7 +622,7 @@ def run_value_flow_completeness(
             confidence="low",
             rationale=(
                 f"toggle flag '{name}' is set true but never reset to "
-                f"false/deleted anywhere in scope — a path that sets it and "
+                f"false/deleted anywhere in scope. A path that sets it and "
                 f"reverts/returns before clearing leaves it stuck, a permanent "
                 f"lock/freeze. Confirm every set has a matching clear."
             ),
@@ -614,12 +642,42 @@ def run_value_flow_completeness(
             confidence="low",
             rationale=(
                 f"private mapping '{name}' is written but never read on any "
-                f"key anywhere in scope — a dead write. Often a mis-keyed "
+                f"key anywhere in scope, a dead write. Often a mis-keyed "
                 f"accounting bug (written on key X, meant to be read on X but "
                 f"read on a different key, or never consumed). Confirm the "
                 f"intended reader exists and uses the same key."
             ),
         ))
+
+    # "0 gaps across 0 nodes" is not a clean result — it is the absence of one.
+    # Every template here reasons about INTERNAL accounting state: a sink with no
+    # drain, a lock never cleared, a write-only mapping. A contract that keeps no
+    # internal ledger offers none of them a subject, so all three vacuously hold
+    # and the run emitted "no negative-space gaps found across 0 value node(s)" —
+    # an affirmative all-clear whose own sentence says nothing was examined. That
+    # shape appeared on a bridge custodying every bridged asset on Ethereum,
+    # where solvency lives in `balanceOf(address(this))` and there is no ledger
+    # by design. The reader most needs to know that here, not least. (#3311)
+    if not nodes_seen:
+        custody = _external_custody_evidence(sources)
+        why = (
+            "this contract keeps no internal accounting state in scope; its "
+            f"value surface is external custody ({custody})"
+            if custody else
+            "no value-holding state variable was found in scope"
+        )
+        note = (
+            f"value-flow completeness decided nothing: {why}. All three "
+            f"negative-space templates reason about internal accounting state, "
+            f"so each holds vacuously. This is UNKNOWN, not clean"
+        )
+        _log(note)
+        return _emit(ValueFlowCompleteness(
+            status="undecided",
+            nodesAnalyzed=0,
+            findingCount=0,
+            notes=note,
+        ), output_dir)
 
     note = (
         f"{len(findings)} negative-space gap(s) across {len(nodes_seen)} value "

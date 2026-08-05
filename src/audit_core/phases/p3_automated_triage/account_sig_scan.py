@@ -116,7 +116,7 @@ def find_account_sig_issues(
                     f"{name} validates the signature over the raw hash without "
                     "binding it to this account's domain (address(this) / EIP-712 "
                     "domain / ERC-7739 nested TypedDataSign); the same signature is "
-                    "valid on every account that shares the signer — cross-account "
+                    "valid on every account that shares the signer, which is a cross-account "
                     "replay. Rebind the hash to this account before recovery"))
 
             # 2. External contract-signature check with no ERC-6492 support: a
@@ -133,7 +133,7 @@ def find_account_sig_issues(
                     line + body.count("\n", 0, me.start()), me.group(0).strip(),
                     f"{name} validates a contract signature via ERC-1271 with no "
                     "ERC-6492 support; a signature from a counterfactual "
-                    "(not-yet-deployed) smart account cannot be validated — use the "
+                    "(not-yet-deployed) smart account cannot be validated. Use the "
                     "ERC-6492 universal validator for undeployed signers"))
     return issues
 

@@ -18,7 +18,7 @@ the counterexamples into confirmed findings. Seeded by p2 invariants and p4 find
 3. Drive **all three** technique families (each no-ops with a `skippedReason` when its
    toolchain is absent):
    - **fuzzing** → Echidna / Medusa via the workspace
-   - **symbolic / formal** → `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`,
+   - **symbolic / formal** → `halmos_check`, `certora_prep`, `scribble_arm`,
      `formal_verify`
    - **robustness** → `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim`
 4. `test_results` — aggregate violations, coverage delta, confirmed findings.

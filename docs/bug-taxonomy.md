@@ -1,13 +1,13 @@
 # Bug taxonomy
 
-The catalogue of **bug classes audit-core covers**, and *how* it covers each across
+The catalogue of bug classes audit-core covers, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)** — the 69 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)**, the 69 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
-- **[phases.md](phases.md)** — the pipeline that produces the coverage (p3 automated
+- **[phases.md](phases.md)**, the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).
-- **[the severity model](severity-model.md)** — how a class instance becomes a rated finding.
+- **[the severity model](severity-model.md)**, how a class instance becomes a rated finding.
 
 ## How coverage works
 
@@ -16,20 +16,20 @@ flagged automatically is also *hunted by hand* and *proven dynamically*:
 
 | Tier | Phase | What it contributes |
 |---|---|---|
-| **Detect** | p3 — automated triage | `*_scan` pattern/structural detectors flag candidate sites (zero-false-positive, `scan_all`) |
-| **Review** | p4 — manual review lane | a human specialist confirms/refutes and finds the logic bugs no detector catches |
-| **Prove** | p5 — dynamic analysis | invariant fuzzing / formal / mutation turns a suspicion into a reproduced violation |
-| **Model** | p6 — exploit dev | PoC + economic model: is it *actually* exploitable and profitable |
+| **Detect** | p3, automated triage | `*_scan` pattern/structural detectors flag candidate sites (zero-false-positive, `scan_all`) |
+| **Review** | p4, manual review lane | a human specialist confirms/refutes and finds the logic bugs no detector catches |
+| **Prove** | p5, dynamic analysis | invariant fuzzing / formal / mutation turns a suspicion into a reproduced violation |
+| **Model** | p6, exploit dev | PoC + economic model: is it *actually* exploitable and profitable |
 
-The **Covered by** column below names the load-bearing entry in each tier that applies
+The Covered by column below names the load-bearing entry in each tier that applies
 (p3 detector in `code`, the p4 review lane, and the p5/p6 technique). A class with no p3
-detector is **review-first** — it lives in manual review and dynamic analysis.
+detector is review-first. It lives in manual review and dynamic analysis.
 
 ## The DASP-10 baseline
 
-Every finding carries a **DASP-10** tag (the classic Decentralized Application Security
+Every finding carries a DASP-10 tag (the classic Decentralized Application Security
 Project top-10). DASP-10 is the *anchor*, but it predates modern DeFi, so audit-core
-extends it: everything DASP folds into **DASP-10 "Unknown Unknowns"** (oracle
+extends it: everything DASP folds into DASP-10 "Unknown Unknowns" (oracle
 manipulation, share-inflation, MEV, cross-chain, account abstraction, ZK, …) is broken
 out into its own families below.
 
@@ -44,7 +44,7 @@ out into its own families below.
 | 7 | Front-Running | [MEV, ordering & slippage](#6-mev-ordering--slippage) |
 | 8 | Time Manipulation | [MEV, ordering & slippage](#6-mev-ordering--slippage) |
 | 9 | Short Addresses | folded into [token integration](#10-token-standard-integration-erc-20-family) |
-| 10 | Unknown Unknowns | families 4–5, 9–21 (the modern DeFi classes) |
+| 10 | Unknown Unknowns | families 4-5, 9-21 (the modern DeFi classes) |
 
 ---
 
@@ -55,24 +55,24 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Classic / cross-function reentrancy | External call before state update lets the callee re-enter | `reentrancy` · reentrancy-composition lane · p5 invariant fuzz |
-| Read-only reentrancy | A view returns mid-update state that a consumer trusts | `reentrancy`, p1 `read_only_reentrancy` · reentrancy-composition lane |
-| Cross-contract reentrancy | Shared state re-entered via a second contract | reentrancy-composition lane · p5 |
+| Classic / cross-function reentrancy | External call before state update lets the callee re-enter | `reentrancy`, reentrancy-composition lane, p5 invariant fuzz |
+| Read-only reentrancy | A view returns mid-update state that a consumer trusts | `reentrancy`, p1 `read_only_reentrancy`, reentrancy-composition lane |
+| Cross-contract reentrancy | Shared state re-entered via a second contract | reentrancy-composition lane, p5 |
 | Unsafe callback / hook | Attacker-controlled callback runs inside a critical section | `hook_scan`, `callback_auth_scan` |
 | Safe-mint / safe-transfer reentrancy | `onERC721Received` / `onERC1155Received` re-enters | `nft_scan` |
 
 ## 2. Access control & authorization
 
-*DASP-2.* Who may do what — and the gaps.
+*DASP-2.* Who may do what, and the gaps.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Missing / incorrect auth | A privileged action lacks (or mis-checks) its guard | `access_scan` · access-control lane |
-| Unprotected initializer | `initialize()` callable by anyone | `access_scan`, `proxy_scan` · access-control lane |
+| Missing / incorrect auth | A privileged action lacks (or mis-checks) its guard | `access_scan`, access-control lane |
+| Unprotected initializer | `initialize()` callable by anyone | `access_scan`, `proxy_scan`, access-control lane |
 | `tx.origin` authentication | Auth on `tx.origin` is phishable | `access_scan` |
-| Privilege escalation / role confusion | A role reaches a capability it shouldn't | p1 `control_plane_scan` · access-control lane |
+| Privilege escalation / role confusion | A role reaches a capability it should not | p1 `control_plane_scan`, access-control lane |
 | Unprotected `selfdestruct` / `delegatecall` | Anyone can destroy or hijack the contract | `selfdestruct_scan`, `proxy_scan` |
-| Unauthenticated flash-loan / pool callback | Callback doesn't verify the lender/pool caller | `callback_auth_scan` |
+| Unauthenticated flash-loan / pool callback | Callback does not verify the lender/pool caller | `callback_auth_scan` |
 
 ## 3. Arithmetic & precision
 
@@ -80,20 +80,20 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Overflow / underflow / unsafe cast | Truncating downcast or unchecked math | `arithmetic_scan` · accounting lane |
-| Rounding direction / precision loss | Rounds in the user's favour or loses precision | `rounding_scan` · accounting lane · p5 |
+| Overflow / underflow / unsafe cast | Truncating downcast or unchecked math | `arithmetic_scan`, accounting lane |
+| Rounding direction / precision loss | Rounds in the user's favour or loses precision | `rounding_scan`, accounting lane, p5 |
 | Stale accumulator ("sync before mutate") | Rewards/debt price against a stale index | `accrual_scan` |
 
 ## 4. Accounting & value math
 
-*DASP-10.* Share/asset bookkeeping — the DeFi heart.
+*DASP-10.* Share/asset bookkeeping, the DeFi heart.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Vault share inflation (first-depositor) | Donation skews share price to steal deposits | `vault_scan`, `async_vault_scan` · accounting lane · p5 |
-| ERC-4626 rounding / share accounting | Convert/preview rounding leaks value | `vault_scan` · accounting lane |
+| Vault share inflation (first-depositor) | Donation skews share price to steal deposits | `vault_scan`, `async_vault_scan`, accounting lane, p5 |
+| ERC-4626 rounding / share accounting | Convert/preview rounding leaks value | `vault_scan`, accounting lane |
 | Async-vault (ERC-7540) request/claim pricing | Double-claim, controller auth, request-vs-claim price | `async_vault_scan` |
-| Fee / interest math | Fee split or interest accrual mis-computed | accounting lane, p4 `business_logic_review` · p5 invariant |
+| Fee / interest math | Fee split or interest accrual mis-computed | accounting lane, p4 `business_logic_review`, p5 invariant |
 | ETH value accounting | `msg.value` in a loop, forced/locked ether | `ethvalue_scan`, `balance_scan` |
 
 ## 5. Oracle & price manipulation
@@ -102,10 +102,10 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Spot-price / AMM manipulation | Pricing off a manipulable spot reserve | `oracle_scan` · oracle-pricing lane · p6 economic |
-| Stale / negative answer, missing bounds | No staleness/min-max/round check on the feed | `oracle_guard_scan`, `oracle_scan` · oracle-pricing lane |
+| Spot-price / AMM manipulation | Pricing off a manipulable spot reserve | `oracle_scan`, oracle-pricing lane, p6 economic |
+| Stale / negative answer, missing bounds | No staleness/min-max/round check on the feed | `oracle_guard_scan`, `oracle_scan`, oracle-pricing lane |
 | L2 sequencer-uptime gap | Feed read without the sequencer-up check | `oracle_guard_scan`, `l2_scan` |
-| Decimals mismatch | Feed/token decimals assumed | `oracle_scan` · oracle-pricing lane |
+| Decimals mismatch | Feed/token decimals assumed | `oracle_scan`, oracle-pricing lane |
 
 ## 6. MEV, ordering & slippage
 
@@ -113,9 +113,9 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Missing slippage / min-out | Swap with `amountOutMin = 0` | `mev_scan`, `slippage_scan` · mev-ordering lane |
-| Missing deadline | Trade executes at a stale, attacker-chosen block | `mev_scan` · mev-ordering lane |
-| Sandwich / front-running | Ordering-dependent value leak | mev-ordering lane · p6 economic |
+| Missing slippage / min-out | Swap with `amountOutMin = 0` | `mev_scan`, `slippage_scan`, mev-ordering lane |
+| Missing deadline | Trade executes at a stale, attacker-chosen block | `mev_scan`, mev-ordering lane |
+| Sandwich / front-running | Ordering-dependent value leak | mev-ordering lane, p6 economic |
 | Unprotected liquidation | Liquidation front-runnable / grief-able | mev-ordering lane |
 | `block.timestamp` / `block.number` as clock | Miner-influenceable timing | `mev_scan`, `randomness_scan` |
 
@@ -125,7 +125,7 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Unbounded loop over state array | Growth makes a critical path un-callable | `dos_scan` · p5 gas-DoS |
+| Unbounded loop over state array | Growth makes a critical path un-callable | `dos_scan`, p5 gas-DoS |
 | External call in a loop | One reverting callee blocks the batch | `dos_scan`, `gas_scan` |
 | Gas griefing / fixed-gas stipend | Fixed-gas send or unbounded returndata | `gas_scan`, `gasparam_scan` |
 | Parallel-array length mismatch | Co-indexed arrays of unequal length revert / mispair | `array_length_scan` |
@@ -148,9 +148,9 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Storage-layout collision / gap | New/reordered slots corrupt state on upgrade | `proxy_scan`, `storage_scan`, p1 `storage_layout_diff` · upgradeability lane |
-| Uninitialized implementation | Impl left initializable / not `_disableInitializers()` | `proxy_scan` · upgradeability lane |
-| Unsafe / arbitrary `delegatecall` | Caller-controlled delegatecall target | `proxy_scan` · upgradeability lane |
+| Storage-layout collision / gap | New/reordered slots corrupt state on upgrade | `proxy_scan`, `storage_scan`, p1 `storage_layout_diff`, upgradeability lane |
+| Uninitialized implementation | Impl left initializable / not `_disableInitializers()` | `proxy_scan`, upgradeability lane |
+| Unsafe / arbitrary `delegatecall` | Caller-controlled delegatecall target | `proxy_scan`, upgradeability lane |
 | Context hazard | `immutable`/constructor state in an upgradeable contract | `context_hazard_scan` |
 
 ## 10. Token-standard integration (ERC-20 family)
@@ -159,8 +159,8 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Unchecked ERC-20 transfer / approve | Missing-return or `false`-return token | `erc20_scan` · p1 `token_compatibility_matrix` |
-| Weird-token assumptions | Fee-on-transfer / rebasing / weird-decimals / no-return | `token_scan`, `token_standard_scan` · p5 adversarial-mock |
+| Unchecked ERC-20 transfer / approve | Missing-return or `false`-return token | `erc20_scan`, p1 `token_compatibility_matrix` |
+| Weird-token assumptions | Fee-on-transfer / rebasing / weird-decimals / no-return | `token_scan`, `token_standard_scan`, p5 adversarial-mock |
 | xERC20 bridge mint/burn limits | Cross-chain mint limit / rate-limit gaps | `xerc20_scan` |
 | NFT safety | 721/1155 batch length, safe-mint reentrancy, approval | `nft_scan` |
 | Token-bound accounts (ERC-6551) | TBA ownership / execution assumptions | `tba_scan` |
@@ -194,9 +194,9 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Untrusted remote / replay | Trusted-remote misconfig, message replay | `bridge_scan` · cross-chain lane |
-| Unhandled failed message | Blocking `receive`, no failure path | `bridge_scan`, p2 `message_lifecycle_analysis` · cross-chain lane |
-| L2 address aliasing | L1→L2 `msg.sender` alias not applied | `l2_scan` · cross-chain lane |
+| Untrusted remote / replay | Trusted-remote misconfig, message replay | `bridge_scan`, cross-chain lane |
+| Unhandled failed message | Blocking `receive`, no failure path | `bridge_scan`, p2 `message_lifecycle_analysis`, cross-chain lane |
+| L2 address aliasing | L1-to-L2 `msg.sender` alias not applied | `l2_scan`, cross-chain lane |
 | Cross-domain sender unvalidated | OP-Stack `xDomainMessageSender` not bound to the messenger | `l2_scan` |
 | Retryable-ticket / L2 timing | Unsafe retryable value, `block.number` as L1 clock | `l2_scan` |
 
@@ -217,7 +217,7 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Flash-loan / live-balance voting | Voting power from a same-block borrow | `governance_scan` · p6 economic |
+| Flash-loan / live-balance voting | Voting power from a same-block borrow | `governance_scan`, p6 economic |
 | Double execution | A proposal executable twice | `governance_scan` |
 | Checkpoint accounting | ERC20Votes checkpoint off-by-one / un-moved power | `checkpoint_scan` |
 
@@ -251,14 +251,14 @@ callback.
 
 ## 19. Business logic & state machines
 
-*DASP-10 "Unknown Unknowns" — the review-first core.* No generic detector catches these;
+*DASP-10 "Unknown Unknowns", the review-first core.* No generic detector catches these;
 they are found by hand and proven by fuzzing.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
 | Spec-vs-implementation gap | Code diverges from intended behaviour | business-logic lane, p4 `business_logic_review` |
 | State-machine error | Illegal transition / stuck state | p2 `state_machine_analysis`, p4 `lifecycle_review` |
-| Broken protocol invariant | An always-true property that isn't | p2 `spec_reconstruction` (invariants) · p5 invariant fuzz / formal |
+| Broken protocol invariant | An always-true property that is not | p2 `spec_reconstruction` (invariants), p5 invariant fuzz / formal |
 | Composition / integration bug | Two correct pieces unsafe together | p4 `async_composition`, p1 `composability_scan` |
 
 ## 20. Supply chain, provenance & compiler
@@ -267,9 +267,9 @@ they are found by hand and proven by fuzzing.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| Floating / outdated pragma | Unpinned or known-buggy solc | `pragma_scan` · p0 `sbom` |
+| Floating / outdated pragma | Unpinned or known-buggy solc | `pragma_scan`, p0 `sbom` |
 | Dependency CVE / unpinned dep | Vulnerable or unpinned import | p0 `sbom`, p1 `dependency_scan` |
-| Provenance / bytecode mismatch | Source doesn't match the deployed/claimed commit | p0 `provenance_check` |
+| Provenance / bytecode mismatch | Source does not match the deployed/claimed commit | p0 `provenance_check` |
 | ERC-2771 context spoofing | Trusted-forwarder `_msgSender()` spoofable | `erc2771_scan` |
 
 ## 21. Code hygiene & informational
@@ -289,12 +289,12 @@ they are found by hand and proven by fuzzing.
 
 For non-Solidity targets the **ecosystem packs** (Solana, Cairo, Move, CosmWasm, ink!,
 Soroban, Stylus, Sway, TON, Cardano) carry their own language-specific detector families
-(`<pack>-detect`), which bridge into the shared p6–p10 severity/report pipeline. See
+(`<pack>-detect`), which bridge into the shared p6-p10 severity/report pipeline. See
 [ecosystem-packs.md](ecosystem-packs.md).
 
 ## Keeping this current
 
-This taxonomy is a **curated conceptual map**, not a generated file — the authoritative,
+This taxonomy is a curated conceptual map, not a generated file. The authoritative,
 drift-guarded list of the automated detectors is [detectors.md](detectors.md) (its "58
 detectors" count is pinned by `tests/test_readme_counts.py`). When a new `*_scan` detector
 lands (see the `add-detector` skill), add its bug class to the right family here and its

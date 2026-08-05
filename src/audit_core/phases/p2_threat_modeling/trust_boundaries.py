@@ -25,35 +25,35 @@ def _log(msg: str) -> None:
 # ── boundary-extraction heuristics ─────────────────────────────────────────
 
 _ACTOR_BOUNDARY_TEMPLATES: dict[str, tuple[str, str]] = {
-    "owner": ("Privileged role ↔ configuration", "Owner can modify protocol parameters"),
-    "admin": ("Privileged role ↔ configuration", "Admin controls operational state"),
-    "governance": ("Governance ↔ protocol parameters", "Governance proposals change protocol state"),
-    "keeper": ("Keeper ↔ protocol automation", "Keeper triggers automated operations"),
-    "relayer": ("Relayer ↔ user transactions", "Relayer submits transactions on behalf of users"),
-    "oracle": ("Protocol ↔ oracle", "Oracle provides external data that drives protocol logic"),
-    "multisig": ("Multisig ↔ privileged actions", "Multisig controls critical protocol functions"),
-    "timelock": ("Timelock ↔ parameter changes", "Timelock delays privileged configuration changes"),
-    "proxy_admin": ("Proxy ↔ implementation", "Proxy admin controls implementation upgrades"),
-    "pauser": ("Emergency role ↔ protocol state", "Pauser can halt protocol operations"),
-    "minter": ("Minter ↔ token supply", "Minter controls token creation"),
-    "liquidator": ("Liquidator ↔ user positions", "Liquidator can act on undercollateralised positions"),
+    "owner": ("Privileged role to configuration", "Owner can modify protocol parameters"),
+    "admin": ("Privileged role to configuration", "Admin controls operational state"),
+    "governance": ("Governance to protocol parameters", "Governance proposals change protocol state"),
+    "keeper": ("Keeper to protocol automation", "Keeper triggers automated operations"),
+    "relayer": ("Relayer to user transactions", "Relayer submits transactions on behalf of users"),
+    "oracle": ("Protocol to oracle", "Oracle provides external data that drives protocol logic"),
+    "multisig": ("Multisig to privileged actions", "Multisig controls critical protocol functions"),
+    "timelock": ("Timelock to parameter changes", "Timelock delays privileged configuration changes"),
+    "proxy_admin": ("Proxy to implementation", "Proxy admin controls implementation upgrades"),
+    "pauser": ("Emergency role to protocol state", "Pauser can halt protocol operations"),
+    "minter": ("Minter to token supply", "Minter controls token creation"),
+    "liquidator": ("Liquidator to user positions", "Liquidator can act on undercollateralised positions"),
 }
 
 _UPGRADE_BOUNDARIES: dict[str, tuple[str, str]] = {
-    "uups": ("Proxy ↔ implementation (UUPS)", "Implementation self-upgrades via UUPS pattern"),
-    "transparent": ("Proxy ↔ implementation (Transparent)", "ProxyAdmin controls implementation slot"),
-    "beacon": ("Beacon ↔ implementations", "Beacon controls shared implementation for proxies"),
-    "diamond": ("Diamond ↔ facets", "Diamond proxy routes calls to facet implementations"),
-    "wasm": ("WASM upgrade ↔ contract code", "update_current_contract_wasm replaces entire contract bytecode"),
+    "uups": ("Proxy to implementation (UUPS)", "Implementation self-upgrades via UUPS pattern"),
+    "transparent": ("Proxy to implementation (Transparent)", "ProxyAdmin controls implementation slot"),
+    "beacon": ("Beacon to implementations", "Beacon controls shared implementation for proxies"),
+    "diamond": ("Diamond to facets", "Diamond proxy routes calls to facet implementations"),
+    "wasm": ("WASM upgrade to contract code", "update_current_contract_wasm replaces entire contract bytecode"),
 }
 
 _COMPOSITION_BOUNDARIES: dict[str, tuple[str, str]] = {
-    "vault": ("Strategy / vault ↔ external position", "Vault delegates to external strategies"),
-    "router": ("Router ↔ target protocols", "Router forwards calls to external protocols"),
-    "aggregator": ("Aggregator ↔ source protocols", "Aggregator combines data from multiple sources"),
-    "bridge": ("Protocol ↔ bridge / message endpoint", "Bridge relays messages or value cross-chain"),
-    "lending": ("Protocol ↔ external lending market", "Protocol interacts with external lending pools"),
-    "dex": ("Protocol ↔ external DEX", "Protocol performs swaps via external DEX"),
+    "vault": ("Strategy / vault to external position", "Vault delegates to external strategies"),
+    "router": ("Router to target protocols", "Router forwards calls to external protocols"),
+    "aggregator": ("Aggregator to source protocols", "Aggregator combines data from multiple sources"),
+    "bridge": ("Protocol to bridge / message endpoint", "Bridge relays messages or value cross-chain"),
+    "lending": ("Protocol to external lending market", "Protocol interacts with external lending pools"),
+    "dex": ("Protocol to external DEX", "Protocol performs swaps via external DEX"),
 }
 
 
@@ -101,7 +101,7 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
     auth_model = actors.get("authModel", "")
     if auth_model:
         results.append(TrustBoundary(
-            name="User ↔ protocol accounting",
+            name="User to protocol accounting",
             crossingData=f"Auth model: {auth_model}",
             riskLevel="high",
         ))
@@ -138,28 +138,28 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
         erc_lower = erc.lower()
         if "4626" in erc_lower:
             results.append(TrustBoundary(
-                name="Vault ↔ underlying asset",
+                name="Vault to underlying asset",
                 crossingData="ERC-4626 share/asset boundary",
                 assumptions=["Share price calculation is safe from donation attacks"],
                 riskLevel="high",
             ))
         if "777" in erc_lower or "1363" in erc_lower:
             results.append(TrustBoundary(
-                name=f"Protocol ↔ {erc} token callback",
+                name=f"Protocol to {erc} token callback",
                 crossingData=f"{erc} token callbacks cross trust boundary",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
             ))
         if "721" in erc_lower:
             results.append(TrustBoundary(
-                name=f"Protocol ↔ {erc} token callback",
+                name=f"Protocol to {erc} token callback",
                 crossingData=f"{erc} onERC721Received callback crosses trust boundary (_safeMint, safeTransferFrom)",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
             ))
         if "1155" in erc_lower:
             results.append(TrustBoundary(
-                name=f"Protocol ↔ {erc} token callback",
+                name=f"Protocol to {erc} token callback",
                 crossingData=f"{erc} onERC1155Received callback crosses trust boundary (safeTransferFrom, safeBatchTransferFrom)",
                 assumptions=["Reentrancy guards protect callback paths"],
                 riskLevel="high",
@@ -186,14 +186,14 @@ def _boundaries_from_chain_checks(
     if cc:
         if cc.get("push0Risk"):
             results.append(TrustBoundary(
-                name="Compiler ↔ chain EVM version",
+                name="Compiler to chain EVM version",
                 crossingData="PUSH0 opcode used but target chain may not support it",
                 assumptions=["Target chain supports PUSH0 (EIP-3855)"],
                 riskLevel="high",
             ))
         if cc.get("sequencerAware"):
             results.append(TrustBoundary(
-                name="Sequencer ↔ transaction ordering",
+                name="Sequencer to transaction ordering",
                 crossingData="Protocol depends on L2 sequencer for tx ordering and liveness",
                 assumptions=["Sequencer is honest and available"],
                 riskLevel="high",
@@ -203,14 +203,14 @@ def _boundaries_from_chain_checks(
         chains = cc.get("targetChains") or []
         if len(chains) > 1:
             results.append(TrustBoundary(
-                name="Protocol ↔ multi-chain EVM divergence",
+                name="Protocol to multi-chain EVM divergence",
                 crossingData=f"Deployed across {', '.join(chains[:5])} with potentially different EVM behaviour",
                 assumptions=["All target chains have identical opcode behaviour"],
                 riskLevel="medium",
             ))
         if cc.get("gasModelRisks"):
             results.append(TrustBoundary(
-                name="Protocol ↔ chain gas model",
+                name="Protocol to chain gas model",
                 crossingData="Gas-dependent logic may behave differently across chains",
                 assumptions=[f"Gas model: {r}" for r in cc["gasModelRisks"][:3]],
                 riskLevel="medium",
@@ -221,7 +221,7 @@ def _boundaries_from_chain_checks(
     if any("tload" in p.lower() or "tstore" in p.lower() or "transient" in p.lower()
            for p in unusual):
         results.append(TrustBoundary(
-            name="Transient storage ↔ persistent state",
+            name="Transient storage to persistent state",
             crossingData="EIP-1153 transient storage used alongside persistent storage",
             assumptions=[
                 "TSTORE clears at transaction end",
@@ -241,14 +241,14 @@ def _boundaries_from_chain_checks(
 
     if has_create2 or creates > 0:
         results.append(TrustBoundary(
-            name="Factory ↔ deployed child",
+            name="Factory to deployed child",
             crossingData="CREATE2 or factory pattern deploys child contracts with deterministic addresses",
             assumptions=["Deployed bytecode matches expected", "Deploy access control is enforced"],
             riskLevel="medium",
         ))
     if has_metamorphic:
         results.append(TrustBoundary(
-            name="CREATE2 ↔ code replacement (metamorphic)",
+            name="CREATE2 to code replacement (metamorphic)",
             crossingData="Metamorphic pattern: SELFDESTRUCT + CREATE2 redeployment replaces code at same address",
             assumptions=["Code at address is immutable after deployment"],
             riskLevel="high",
@@ -298,11 +298,13 @@ def _boundaries_from_soroban_patterns(
     if has_temporary or has_persistent:
         assumptions = []
         if has_temporary:
-            assumptions.append("Temporary storage entries expire — protocol handles missing data")
+            assumptions.append(
+                "Temporary storage entries expire, so the protocol handles missing data")
         if has_persistent and not has_ttl:
-            assumptions.append("Persistent storage TTL not extended — data may expire unexpectedly")
+            assumptions.append(
+                "Persistent storage TTL not extended, so data may expire unexpectedly")
         results.append(TrustBoundary(
-            name="Ledger storage ↔ TTL expiry",
+            name="Ledger storage to TTL expiry",
             crossingData="Soroban ledger entries have TTL; expired data is permanently lost",
             assumptions=assumptions or ["Storage TTL is managed correctly"],
             riskLevel="high" if (has_temporary or not has_ttl) else "medium",
@@ -314,7 +316,7 @@ def _boundaries_from_soroban_patterns(
     total_panic = panic_count + unwrap_count
     if total_panic > 0:
         results.append(TrustBoundary(
-            name="User input ↔ panic/unwrap DoS",
+            name="User input to panic/unwrap DoS",
             crossingData=f"{total_panic} panic/unwrap sites in non-test code; any reachable from external input = DoS",
             assumptions=["All panic paths are unreachable from untrusted input"],
             riskLevel="high" if total_panic > 5 else "medium",
@@ -328,7 +330,7 @@ def _boundaries_from_soroban_patterns(
         missing_auth = actors.get("missingAuthFunctions", []) or []
         if missing_auth:
             results.append(TrustBoundary(
-                name="Public function ↔ missing require_auth",
+                name="Public function without require_auth",
                 crossingData=f"{len(missing_auth)} public functions lack require_auth: {', '.join(missing_auth[:5])}",
                 assumptions=["All state-changing public functions are auth-gated"],
                 riskLevel="high",
@@ -340,14 +342,14 @@ def _boundaries_from_soroban_patterns(
         erc_lower = erc.lower()
         if "sep-41" in erc_lower or "sep41" in erc_lower:
             results.append(TrustBoundary(
-                name="Protocol ↔ SEP-41 token interface",
+                name="Protocol to SEP-41 token interface",
                 crossingData="SEP-41 token standard: transfer/approve/allowance boundary",
                 assumptions=["require_auth enforced on all token mutations"],
                 riskLevel="high",
             ))
         if "sep-10" in erc_lower or "sep10" in erc_lower:
             results.append(TrustBoundary(
-                name="Protocol ↔ Stellar authentication (SEP-10)",
+                name="Protocol to Stellar authentication (SEP-10)",
                 crossingData="SEP-10 web authentication used for off-chain identity verification",
                 assumptions=["Challenge/response is not replayable"],
                 riskLevel="medium",
@@ -356,7 +358,7 @@ def _boundaries_from_soroban_patterns(
     # Resource limits boundary (Soroban has CPU + memory instruction limits)
     if any("resource" in p.lower() or "budget" in p.lower() for p in unusual):
         results.append(TrustBoundary(
-            name="Transaction ↔ Soroban resource limits",
+            name="Transaction to Soroban resource limits",
             crossingData="Soroban enforces CPU and memory instruction budgets per transaction",
             assumptions=["Contract operations fit within resource limits"],
             riskLevel="medium",
@@ -366,15 +368,27 @@ def _boundaries_from_soroban_patterns(
 
 
 def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
-    """Extract boundaries from dependencies and async boundaries."""
+    """Extract boundaries from dependencies and async boundaries.
+
+    Only dependencies with evidence of runtime use become boundaries: see
+    :func:`_is_runtime_dependency`.
+    """
     results: list[TrustBoundary] = []
 
     for dep in attack_surface.get("dependencies", []) or []:
         dep_name = dep.get("name", "")
         dep_type = dep.get("type", "")
+        # A build-time devDependency is not a runtime trust boundary. Emitting
+        # one per npm package turned 8 real boundaries into 53, and every
+        # consumer inherited the noise: the attack-tree enumeration produced 45
+        # scenarios named "Exploit boundary: Protocol to eslint". Only a
+        # dependency whose code the contracts actually import can carry data
+        # across a trust boundary at runtime. (#3313)
+        if dep_name and not _is_runtime_dependency(dep):
+            continue
         if dep_name:
             results.append(TrustBoundary(
-                name=f"Protocol ↔ {dep_name}",
+                name=f"Protocol to {dep_name}",
                 crossingData=f"External dependency ({dep_type})",
                 assumptions=dep.get("bugFamilies", []),
                 riskLevel="medium",
@@ -396,6 +410,24 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
 # Ranking used to pick the strictest riskLevel when two boundaries collide on
 # name; an unknown/empty level ranks below every real one so it never wins.
 _RISK_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _is_runtime_dependency(dep: dict) -> bool:
+    """Whether *dep* can carry data across a trust boundary at runtime.
+
+    An ``npm`` row comes straight from ``package.json`` and is mostly build
+    tooling: eslint, prettier, husky, mocha, typescript. Emitting a boundary per
+    package turned 8 real boundaries into 53 and every consumer inherited the
+    noise, most visibly as 45 attack scenarios named "Exploit boundary: Protocol
+    to eslint". A package the contracts never import cannot be crossed at
+    runtime, so require **evidence of use** — the files that reference it, or
+    the bug families it contributes. Dependencies discovered from the source
+    itself (a signature scheme, a security mixin) carry that evidence already
+    and are unaffected. (#3313)
+    """
+    if str(dep.get("type") or "") != "npm":
+        return True
+    return bool(dep.get("files")) or bool(dep.get("bugFamilies"))
 
 
 def _merge_text(existing: str, addition: str) -> str:
@@ -475,7 +507,7 @@ def run_trust_boundaries(
     is_soroban = "soroban" in framework
 
     if is_soroban:
-        _log("Soroban target detected — using Soroban boundary heuristics")
+        _log("Soroban target detected, using Soroban boundary heuristics")
         boundaries.extend(_boundaries_from_soroban_patterns(
             fingerprint, actors, attack_surface,
         ))
@@ -510,7 +542,7 @@ def run_trust_boundaries(
 
     # Summary
     lines = [
-        "=== Phase 2.1.1 — Identify Trust Boundaries ===",
+        "=== Phase 2.1.1: Identify Trust Boundaries ===",
         "",
         f"Total boundaries: {len(boundaries)}",
         "",

@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
+from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.1"
@@ -46,6 +47,16 @@ BUCKET_SIGNALS: dict[str, list[str]] = {
         "bridgeTokens", "receiveTokens", "relayer", "dailyLimit",
         "originChain", "targetChain", "crossChain", "bridgeFrom",
         "bridgeTo", "externalId", "mapId",
+        # The list above is vendor vocabulary — LayerZero, CCIP, Axelar. A bridge
+        # that ships its own message format matches none of it: Gravity, which
+        # custodies every bridged asset on Ethereum, scored exactly one signal
+        # (``relayer``, and only out of a comment) while three comment hits put
+        # it in ``governance-timelock``. These are the vendor-neutral shapes a
+        # validator-attested bridge actually has — a mirrored signer set, a
+        # commitment to it, and a replay nonce per message class. (#3311)
+        "valset", "Valset", "checkpoint", "Checkpoint", "validatorSet",
+        "batchNonce", "BatchNonce", "eventNonce", "EventNonce",
+        "invalidationNonce", "submitBatch", "attestation", "merkleRoot",
     ],
     "governance-timelock": [
         "propose", "vote", "execute", "queue", "quorum",
@@ -406,7 +417,7 @@ def _run_cloc(source_root: Path, lang: str = "Solidity") -> dict | None:
 def _run_slither_summary(repo: Path) -> str | None:
     """Run slither --print human-summary, return stdout."""
     if not which("slither"):
-        _log("slither not found — skipping")
+        _log("slither not found, skipping")
         return None
     _log("slither --print human-summary")
     r = run(
@@ -423,10 +434,10 @@ def _run_slither_summary(repo: Path) -> str | None:
 def _run_sol2uml(source_root: Path, output_dir: Path) -> str | None:
     """Generate UML class diagram. Returns output path or None."""
     if not which("sol2uml"):
-        _log("sol2uml not found — skipping")
+        _log("sol2uml not found, skipping")
         return None
     out_file = output_dir / "fingerprint-class.svg"
-    _log(f"sol2uml class → {out_file}")
+    _log(f"sol2uml class writes {out_file}")
     r = run(
         ["sol2uml", "class", str(source_root), "-o", str(out_file)],
         cwd=source_root,
@@ -461,7 +472,7 @@ def _run_forge_doc(repo: Path, output_dir: Path) -> str | None:
 def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
     """Run ``solidity-metrics`` and return parsed JSON, or None."""
     if not which("solidity-metrics"):
-        _log("solidity-metrics not found — skipping")
+        _log("solidity-metrics not found, skipping")
         return None
     _log("solidity-metrics")
     sol_files = list(source_root.rglob("*.sol"))
@@ -513,10 +524,18 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
         except OSError:
             continue
 
+        # Protocol-class inference reads CODE, never prose. Comments describe
+        # what a contract talks about, not what it implements: all four signals
+        # that miscategorised a Cosmos bridge came out of comment text
+        # ("...once a quorum of signatures", "contracts that execute arbitrary
+        # logic", "how much voting power", "for the use of relayers"). Strings
+        # go too, for the same reason — a revert message is prose. (#3311)
+        code = strip_noncode(text)
+
         # Bucket signals
         for bucket, signals in BUCKET_SIGNALS.items():
             for sig in signals:
-                if sig in text:
+                if signal_present(sig, code):
                     bucket_signals_seen[bucket].add(sig)
 
         # ERC detection
@@ -534,9 +553,11 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
             if token not in upgrade_matches:
                 upgrade_matches.append(token)
 
-        # System-class tokens, harvested in this SAME pass (#3195)
+        # System-class tokens, harvested in this SAME pass (#3195). Same
+        # code-only rule: this answers "what does the system implement", which a
+        # comment cannot evidence. (#3311)
         for tok in _SYSTEM_CLASS_TOKENS:
-            if tok in text:
+            if tok in code:
                 system_tokens.add(tok)
 
     categories = _resolve_categories(bucket_signals_seen)
@@ -617,6 +638,88 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
     if primary and mixins:
         return f"{primary} ({', '.join(mixins)})"
     return primary or ", ".join(mixins)
+
+
+def signal_present(token: str, text: str) -> bool:
+    """Whether *token* occurs in *text* as an identifier, not inside a word.
+
+    Plain ``token in text`` reads a substring of an unrelated word as a protocol
+    signal. On a Cosmos bridge, ``vote`` matched **voting** power and, together
+    with ``quorum`` and ``execute`` — every one of them out of a *comment* — put
+    a contract that custodies every bridged asset into ``governance-timelock``.
+    That category then suppressed the bridge-replay invariant branch downstream
+    and had the attack-tree builder reasoning about proposals and a timelock the
+    protocol does not have.
+
+    The boundary is camelCase-aware rather than ``\\b``-strict, because these
+    tokens are meant to match identifier *components*: ``execute`` should still
+    match ``executeTransaction`` and ``deposit`` should still match
+    ``depositFor``, while neither may match a longer lowercase word. So a match
+    is rejected when a lowercase letter follows it, or a lowercase letter or
+    digit precedes it. (#3311)
+    """
+    start = 0
+    while (i := text.find(token, start)) != -1:
+        start = i + 1
+        before = text[i - 1] if i else ""
+        after = text[i + len(token):i + len(token) + 1]
+        if after.islower():
+            continue
+        if before.islower() or before.isdigit():
+            continue
+        return True
+    return False
+
+
+#: Phase-0 ``protocolType`` values mapped to the p1 bucket that means the same
+#: thing, so the cross-check compares like with like.
+_PROFILE_TO_BUCKET: dict[str, str] = {
+    "bridge": "bridge-messaging",
+    "vault": "vault-erc4626",
+    "lending": "lending-cdp",
+    "amm": "amm-dex",
+    "dex": "amm-dex",
+    "staking": "staking-rewards",
+    "governance": "governance-timelock",
+    "oracle": "oracle-adapter",
+}
+
+
+def _category_disagreement(
+    category: str, repo: Path, output_dir: Path | None,
+) -> str:
+    """Note when the keyword category contradicts Phase 0's ``protocolType``.
+
+    Phase 0 records the protocol type from scoping — the docs, the engagement,
+    what the target says it is. Phase 1 infers it from keyword buckets. When they
+    disagree the keyword inference is the weaker evidence, and it is the one that
+    drives routing, so the disagreement has to be visible rather than silently
+    resolved: a Cosmos bridge whose p0 profile already read ``bridge`` was routed
+    for three phases as ``governance-timelock``. Returns "" when they agree, when
+    either side is absent, or when the profile type has no p1 equivalent. (#3311)
+    """
+    base = output_dir.parent if output_dir else repo / "audit-output"
+    profile_path = base / "p0_scoping" / "target-profile.json"
+    if not profile_path.is_file():
+        return ""
+    try:
+        profile = json.loads(profile_path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return ""
+    declared = str(profile.get("protocolType") or "").strip().lower()
+    expected = _PROFILE_TO_BUCKET.get(declared)
+    if not expected:
+        return ""
+    buckets = {c.strip() for c in category.split(",") if c.strip()}
+    if expected in buckets:
+        return ""
+    got = ", ".join(sorted(buckets)) or "(unclassified)"
+    return (
+        f"Phase 0 recorded protocolType '{declared}' but the keyword scan "
+        f"derived '{got}'. The keyword inference is the weaker evidence and it "
+        f"drives downstream routing, so treat '{declared}' as authoritative "
+        f"until the disagreement is resolved."
+    )
 
 
 def _resolve_categories(
@@ -923,6 +1026,11 @@ def run_surface_scan(
         # not just the DeFi keyword buckets. Derived from the tokens the scan above
         # already harvested — no second read of the tree. (#1966, #3195)
         fp.compositionModel = _derive_system_class(sys_tokens)
+
+    _disagreement = _category_disagreement(fp.category, repo, output_dir)
+    if _disagreement:
+        fp.categoryDisagreement = _disagreement
+        _log(f"WARNING: {_disagreement}")
 
     _log(f"category: {fp.category or '(unclassified)'}")
     if not is_soroban:

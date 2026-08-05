@@ -28,5 +28,5 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
+- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `stellar` (Stellar CLI) — install: `cargo install --locked stellar-cli`

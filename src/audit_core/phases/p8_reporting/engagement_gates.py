@@ -84,7 +84,7 @@ def check_scope_conformance(
         if not agreed:
             rows.append(ScopeConformance(
                 findingId=fid, file=file, status="unknown",
-                note="no signed scope on record — conformance undetermined, "
+                note="no signed scope on record, so conformance is undetermined, "
                      "not confirmed",
             ))
         elif not file:
@@ -101,7 +101,7 @@ def check_scope_conformance(
             rows.append(ScopeConformance(
                 findingId=fid, file=file, status="outside-signed-scope",
                 note="reported against a file the client did not sign into "
-                     "scope — route to the dispute section rather than "
+                     "scope. Route to the dispute section rather than "
                      "publishing it silently",
             ))
 
@@ -122,7 +122,7 @@ def check_scope_conformance(
             "outsideSignedScope": len(outside),
             "uncoveredSignedPaths": len(uncovered),
             "note": (
-                "no signed scope on record — every finding's conformance is "
+                "no signed scope on record, so every finding's conformance is "
                 "undetermined"
                 if not agreed else
                 f"{len(outside)} finding(s) fall outside the signed scope; "
@@ -182,7 +182,7 @@ def readiness_provenance(
         "note": (
             "this report was produced under a FAILED " + " and ".join(failing)
             + " gate. That is legitimate for a contest retrospective, a dataset "
-              "replay or an internal exercise — but the verdict travels with the "
+              "replay or an internal exercise, but the verdict travels with the "
               "report rather than vetoing it, so the reader can judge."
             if failing else
             "engagement gates passed"

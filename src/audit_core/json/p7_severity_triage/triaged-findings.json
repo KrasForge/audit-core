@@ -3,6 +3,7 @@
     {
       "id": "",
       "title": "",
+      "recordKind": "finding",
       "severity": "critical | high | medium | low | informational",
       "suggestedSeverity": "",
       "confidence": "high | medium | low",

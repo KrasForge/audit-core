@@ -765,7 +765,7 @@ def _scan_return_value_assumptions(
                     externalCall=call_frag,
                     returnHandling="discarded",
                     risk="high",
-                    note=f"ERC-20 {method} return value not checked — "
+                    note=f"ERC-20 {method} return value not checked: "
                          f"silent failure with non-compliant tokens",
                 ))
                 continue
@@ -785,7 +785,7 @@ def _scan_return_value_assumptions(
                         returnHandling="arithmetic",
                         risk=risk,
                         note=f"Return value of {receiver}.{method}() used "
-                             f"in arithmetic — manipulation-sensitive within "
+                             f"in arithmetic: manipulation-sensitive within "
                              f"same transaction",
                     ))
                 elif _CONTROL_FLOW_PATTERN.search(stripped):
@@ -797,7 +797,7 @@ def _scan_return_value_assumptions(
                         returnHandling="control-flow",
                         risk="medium",
                         note=f"Return value of {receiver}.{method}() used "
-                             f"in control flow — externally influenceable",
+                             f"in control flow: externally influenceable",
                     ))
 
     return results
@@ -1323,7 +1323,7 @@ def _scan_approval_exposure(
             if is_infinite and spender_upgradeable:
                 risk = "critical"
                 note = (
-                    f"infinite approval to upgradeable {spender} — "
+                    f"infinite approval to upgradeable {spender}: "
                     f"implementation change can drain"
                 )
             elif is_infinite and not revocation_exists:
@@ -1334,7 +1334,7 @@ def _scan_approval_exposure(
             elif is_infinite:
                 risk = "medium"
                 note = (
-                    f"infinite approval to {spender} — revocation exists"
+                    f"infinite approval to {spender}: revocation exists"
                 )
             elif spender_upgradeable:
                 risk = "medium"
@@ -1463,7 +1463,7 @@ def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
                 expiration="",
                 risk="low",
                 note=(
-                    "token approved to the canonical Permit2 intermediary — "
+                    "token approved to the canonical Permit2 intermediary: "
                     "review the downstream Permit2 allowances granted to spenders"
                 ),
             ))
@@ -1523,13 +1523,13 @@ def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
             if not has_deadline or not has_nonce:
                 risk = "high"
                 note = (
-                    f"{kind_fn} without a visible deadline/nonce check — "
+                    f"{kind_fn} without a visible deadline/nonce check: "
                     "signature replay risk"
                 )
             elif witness:
                 risk = "medium"
                 note = (
-                    "permitWitnessTransferFrom — verify witnessTypeString binds "
+                    "permitWitnessTransferFrom: verify witnessTypeString binds "
                     "the intended scope (scope-confusion risk)"
                 )
             else:
@@ -1621,7 +1621,7 @@ def _scan_signature_semantics(
                         "the nonce/deadline")
             elif not has_nonce:
                 risk = "high"
-                note = "permit without nonce increment — replay risk"
+                note = "permit without nonce increment: replay risk"
             elif not has_deadline:
                 risk = "medium"
                 note = "permit without deadline enforcement"
@@ -1635,7 +1635,7 @@ def _scan_signature_semantics(
         entries.append(SignatureSemanticEntry(
             file=rel_path, line=0, category="erc1271",
             pattern="missing", risk="medium",
-            note="ecrecover without ERC-1271 fallback — no smart-wallet support",
+            note="ecrecover without ERC-1271 fallback: no smart-wallet support",
         ))
 
     # Domain separator issues
@@ -1644,13 +1644,13 @@ def _scan_signature_semantics(
             entries.append(SignatureSemanticEntry(
                 file=rel_path, line=0, category="eip712",
                 pattern="DOMAIN_SEPARATOR cached", risk="medium",
-                note="DOMAIN_SEPARATOR cached in constructor — not fork-safe",
+                note="DOMAIN_SEPARATOR cached in constructor: not fork-safe",
             ))
         elif domain_dynamic:
             entries.append(SignatureSemanticEntry(
                 file=rel_path, line=0, category="eip712",
                 pattern="DOMAIN_SEPARATOR dynamic", risk="info",
-                note="DOMAIN_SEPARATOR computed dynamically — fork-safe",
+                note="DOMAIN_SEPARATOR computed dynamically: fork-safe",
             ))
 
     # Replay risks: ecrecover / a *local* permit implementation without replay
@@ -2235,7 +2235,7 @@ def _build_value_custody(
         custodyNote=(
             (structure.get("summary") or {}).get("note", "")
             if structure else
-            "structured custody not extracted (no sources supplied) — absent, "
+            "structured custody not extracted (no sources supplied): absent, "
             "not empty"
         ),
     )
@@ -2320,7 +2320,7 @@ def _build_force_sent_eth_risks(results: list[_FileScanResult]) -> list[str]:
     out: list[str] = []
     for r in results:
         if r.force_sent_eth_risk:
-            out.append(f"{r.path}: address(this).balance in accounting — "
+            out.append(f"{r.path}: address(this).balance in accounting, "
                        f"force-feedable via selfdestruct/coinbase")
     return _unique(out)
 
@@ -2422,7 +2422,7 @@ def _build_mev_exposure(results: list[_FileScanResult]) -> MevExposure:
     if slippage_all:
         slippage_str = "present: " + ", ".join(slippage_all)
     elif sandwich:
-        slippage_str = "NOT DETECTED — review needed"
+        slippage_str = "NOT DETECTED: review needed"
 
     return MevExposure(
         sandwichTargets=sandwich,
@@ -2648,7 +2648,7 @@ def _build_value_entry_points(results: list[_FileScanResult]) -> list[str]:
 def _run_slither_call_graph(repo: Path) -> str | None:
     """Run slither --print call-graph."""
     if not which("slither"):
-        _log("slither not found — skipping call-graph")
+        _log("slither not found, skipping call-graph")
         return None
     _log("slither --print call-graph")
     r = run(

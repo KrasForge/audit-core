@@ -197,7 +197,7 @@ def apply_sherlock_loss_floor(
             f"Sherlock 7.3.3 strict-Medium floor: loss ${loss_usd:,.0f}"
             + (f" ({rel:.4%} of TVL)" if rel is not None else "")
             + f" below Medium floor (≥${th['medAbs']:,.0f} and ≥{th['medRel']:.4%})"
-            f" — invalid"
+            f", which is invalid"
         )
 
     # Clears Medium; a High that fails the High floor drops to Medium.
@@ -206,7 +206,7 @@ def apply_sherlock_loss_floor(
             f"Sherlock 7.3.3 High floor: loss ${loss_usd:,.0f}"
             + (f" ({rel:.4%} of TVL)" if rel is not None else "")
             + f" clears Medium but is below High floor (≥{th['highRel']:.2%})"
-            f" — capped at Medium"
+            f", so it is capped at Medium"
         )
 
     return sev, ""
@@ -284,6 +284,48 @@ def _impact_enum(classification: str, prose: str) -> str:
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+#: A p5 property-violation record. p5 files each violated property as its own
+#: upstream row, and p6 carries them forward as candidates.
+_PROPERTY_ID_RE = re.compile(r"^(DYN|INV|PROP)-", re.I)
+
+#: A record whose identity is a *file* — a generated harness or PoC scaffold,
+#: not a defect. ``.t.sol`` / ``.sol`` / ``.ts`` with no prose title is the shape.
+_SCAFFOLD_RE = re.compile(
+    r"(?:^|[\\/])(?:Exploit_|PocHarness|Differential|AuditCore|Invariants?|"
+    r"Handler|Consolidated)\w*\.(?:t\.sol|sol|ts)$|\.(?:t\.sol|ts)$", re.I
+)
+
+
+def _record_kind(rec: dict) -> str:
+    """What *rec* actually is: a defect, a property violation, or bookkeeping.
+
+    Everything reaching p7 is re-keyed into the positional ``CAND-NNN``
+    namespace, which erases provenance. On one run that made 148 records look
+    like 148 findings when only 105 were: 17 were p5 property rows and 26 were
+    p6 scaffold artefacts keyed to a file path. Counted naively the report
+    publishes ~1.4x the real total and grades test-harness paths as bugs.
+
+    Classified from what survives the re-keying — the ``sourceId`` back-ref and
+    the title — and defaults to ``finding``, so a record this cannot categorise
+    is still reported rather than silently dropped. Over-reporting one row is
+    recoverable; losing a real finding is not. (#3348)
+    """
+    src = str(rec.get("sourceId") or "").strip()
+    title = str(rec.get("title") or "").strip()
+
+    explicit = str(rec.get("recordKind") or "").strip()
+    if explicit:
+        return explicit
+    if _PROPERTY_ID_RE.match(src) or _PROPERTY_ID_RE.match(
+            str(rec.get("id") or "")):
+        return "property-violation"
+    # A title that is only a path/filename names an artefact, not a defect. A
+    # real finding title is prose, so require the whole title to be the path.
+    if title and " " not in title and _SCAFFOLD_RE.search(title):
+        return "scaffold-artifact"
+    return "finding"
 
 
 # ── 7C.1  Final Severity Judgment ────────────────────────────────────────
@@ -381,9 +423,12 @@ def assign_severity(
                 records.append(mf)
                 seen_ids.add(mid)
 
+    kind_counts: dict[str, int] = {}
     for vf in records:
         fid = vf.get("id", "") or vf.get("candidateId", "")
         title = vf.get("title", "")
+        kind = _record_kind(vf)
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
 
@@ -438,6 +483,7 @@ def assign_severity(
         tf = TriagedFinding(
             id=fid,
             title=title,
+            recordKind=_record_kind(vf),
             severity=severity,
             suggestedSeverity=heuristic,
             confidence=confidence,
@@ -479,7 +525,16 @@ def assign_severity(
 
         triaged.append(tf)
 
-    _log(f"assigned severity to {len(triaged)} findings")
+    # Say the breakdown out loud. "148 records" is the number a reader will
+    # otherwise quote, and only the `finding` count is a finding count. (#3348)
+    real = kind_counts.get("finding", 0)
+    non_findings = {k: v for k, v in kind_counts.items() if k != "finding"}
+    if non_findings:
+        detail = ", ".join(f"{v} {k}" for k, v in sorted(non_findings.items()))
+        _log(f"assigned severity to {len(triaged)} records: {real} FINDINGS "
+             f"plus {detail}. Quote {real}, not {len(triaged)}")
+    else:
+        _log(f"assigned severity to {len(triaged)} findings")
     return triaged
 
 
@@ -833,7 +888,7 @@ def apply_platform_overrides(
             mapped = _PLATFORM_LABEL_MAP.get(eff_platform, {}).get(cur)
             if mapped and mapped != cur:
                 notes.append(
-                    f"{eff_platform} rubric: internal grade {cur} → {mapped}"
+                    f"{eff_platform} rubric: internal grade {cur} maps to {mapped}"
                 )
                 tf.severity = mapped
                 overridden += 1

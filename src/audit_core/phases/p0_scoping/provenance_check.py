@@ -132,7 +132,7 @@ def verify_commit(
     if status.returncode != 0:
         if degraded is not None:
             degraded.append(
-                f"`git status` exited {status.returncode} — could not confirm the "
+                f"`git status` exited {status.returncode}: could not confirm the "
                 "work tree is clean at the reviewed commit",
             )
         return False, actual  # cleanliness unknown → never report verified
@@ -189,7 +189,7 @@ def verify_submodules(
     if result.returncode != 0:
         if degraded is not None:
             degraded.append(
-                f"`git submodule status` exited {result.returncode} — "
+                f"`git submodule status` exited {result.returncode}: "
                 "submodule pin verification could not complete",
             )
         return []
@@ -270,7 +270,7 @@ def check_vendored_deps(
             unverifiable = result.returncode == 0 and not (result.stdout or "").strip()
         if result.returncode != 0 and degraded is not None:
             degraded.append(
-                f"`git` exited {result.returncode} for lib/{child.name} — "
+                f"`git` exited {result.returncode} for lib/{child.name}: "
                 "local-modification check could not complete",
             )
         modified = bool(result.stdout and result.stdout.strip())
@@ -278,13 +278,13 @@ def check_vendored_deps(
         if unverifiable:
             if degraded is not None:
                 degraded.append(
-                    f"lib/{child.name} is not a git work tree — local "
+                    f"lib/{child.name} is not a git work tree: local "
                     "modifications relative to the upstream release could not "
                     "be established",
                 )
             diff_summary = (
-                "not a git work tree — no upstream reference to diff against; "
-                "local modification is UNVERIFIABLE, not clean"
+                "not a git work tree, so there is no upstream reference to diff "
+                "against. Local modification is UNVERIFIABLE, not clean"
             )
         deps.append(VendoredDep(
             path=f"lib/{child.name}",
@@ -350,10 +350,10 @@ def _build_outcome(label: str, rc: int, timeout: int) -> tuple[bool, str]:
     if rc == 0:
         return False, "build compiles; reproducibility not verified"
     if rc == 124:
-        return False, f"build not verified — `{label}` timed out after {timeout}s"
+        return False, f"build not verified: `{label}` timed out after {timeout}s"
     if rc in (126, 127):
         return False, (
-            f"build not verified — `{label}` could not be executed (exited {rc})"
+            f"build not verified: `{label}` could not be executed (exited {rc})"
         )
     return False, "build failed to compile"
 
@@ -398,8 +398,8 @@ def check_build_reproducible(
                 cwd=ws, timeout=300,
             )
             return _build_outcome("cargo build", result.returncode, 300)
-        return False, "build not verified — no soroban build toolchain found"
-    return False, "build not verified — no supported build toolchain found"
+        return False, "build not verified: no soroban build toolchain found"
+    return False, "build not verified: no supported build toolchain found"
 
 
 def _find_soroban_workspace(repo: Path) -> Path:
@@ -458,7 +458,7 @@ def verify_deployed_bytecode(
 
     if not _has_deployment_addresses(scope):
         return False, (
-            "Source-only audit — no on-chain addresses in scope.json. "
+            "Source-only audit: no on-chain addresses in scope.json. "
             "Bytecode verification will be deferred to post-deployment."
         )
 
@@ -476,7 +476,7 @@ def verify_deployed_bytecode(
         if framework == "soroban":
             # Stellar: use `stellar contract info` if available
             if not which("stellar"):
-                return False, "stellar-cli not found — cannot verify on-chain WASM"
+                return False, "stellar-cli not found: cannot verify on-chain WASM"
             fetched = True
             for label, addr in addrs.items():
                 # The address comes from untrusted scope.json; pass it as an
@@ -498,11 +498,11 @@ def verify_deployed_bytecode(
 
         # EVM: use `cast code` if available
         if not which("cast"):
-            return False, "cast not found — cannot fetch on-chain bytecode"
+            return False, "cast not found: cannot fetch on-chain bytecode"
         if not rpc:
             notes.append(
-                f"No rpcUrl for chain '{name}' — "
-                "add rpcUrl to scope.json chains[] for bytecode verification",
+                f"No rpcUrl for chain '{name}'. "
+                "Add rpcUrl to scope.json chains[] for bytecode verification",
             )
             continue
         retrieved = True
@@ -522,7 +522,7 @@ def verify_deployed_bytecode(
             # negative. (#2574)
             if result.returncode != 0:
                 notes.append(
-                    f"Could not fetch bytecode for {label} ({addr}) on '{name}' — "
+                    f"Could not fetch bytecode for {label} ({addr}) on '{name}': "
                     f"cast exited {result.returncode}",
                 )
                 retrieved = False
@@ -608,7 +608,7 @@ def run_provenance_check(
             shown = ", ".join(dirty_paths[:5])
             more = f" (+{len(dirty_paths) - 5} more)" if len(dirty_paths) > 5 else ""
             prov.notes = (prov.notes + "\n" + (
-                f"WORKING TREE DIRTY — {len(dirty_paths)} tracked file(s) modified "
+                f"WORKING TREE DIRTY. {len(dirty_paths)} tracked file(s) modified "
                 f"since HEAD: {shown}{more}. The reviewed bytes are not commit "
                 f"{actual or 'HEAD'}."
             )).strip()
@@ -616,7 +616,7 @@ def run_provenance_check(
             expected_commit, actual,
         ):
             prov.notes = (prov.notes + "\n" + (
-                f"COMMIT MISMATCH — scope.json pins {expected_commit.strip()} but "
+                f"COMMIT MISMATCH: scope.json pins {expected_commit.strip()} but "
                 f"HEAD is {actual}; the reviewed tree is not the pinned commit."
             )).strip()
         if git_binary:
@@ -627,7 +627,7 @@ def run_provenance_check(
             else:
                 git_checks_ok += 1
     else:
-        _log("no git worktree — skipping commit verification")
+        _log("no git worktree, skipping commit verification")
 
     # ── submodules ──────────────────────────────────────────────────────
     if has_git:
@@ -674,7 +674,7 @@ def run_provenance_check(
             if reason not in seen:
                 seen.append(reason)
         prov.notes = (prov.notes + "\n" + (
-            "provenance degraded — " + "; ".join(seen) + ". "
+            "provenance degraded: " + "; ".join(seen) + ". "
             "Absence of commit/submodule/vendored-dep issues here is UNKNOWN "
             "(unverified), not a clean result."
         )).strip()

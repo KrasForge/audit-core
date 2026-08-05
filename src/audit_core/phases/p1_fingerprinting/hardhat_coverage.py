@@ -25,7 +25,8 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     find_untested_critical_paths,
     find_untested_privileged_functions,
 )
-from audit_core.runner import log, save_raw, which
+from audit_core.runner import log, sandboxed_argv, save_raw, which
+from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "1.5.2"
 
@@ -269,14 +270,13 @@ def _scrubbed_env() -> dict[str, str]:
     Only :data:`_ENV_ALLOWLIST` variables are passed through; everything else in
     the inherited environment is withheld so ``hardhat.config.js`` / the test
     suite cannot read it. This *replaces* the environment rather than adding to
-    it (``runner.run`` merges over ``os.environ`` and so cannot minimize), which
-    is why the coverage run is spawned locally below. (#1830)
+    it, which is why the coverage run is spawned locally below. (#1830)
     """
     return {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
 
 
 def _run_hardhat_coverage(repo: Path, timeout: int) -> subprocess.CompletedProcess:
-    """Spawn ``npx --no-install hardhat coverage`` under a scrubbed environment.
+    """Spawn ``npx --no-install hardhat coverage``, isolated and scrubbed.
 
     ``--no-install`` refuses to fetch ``hardhat`` (or anything else) from the
     network, so only code already vendored in the repo runs; the scrubbed
@@ -284,8 +284,15 @@ def _run_hardhat_coverage(repo: Path, timeout: int) -> subprocess.CompletedProce
     ``runner.run``'s graceful-degradation contract — return code 124 on timeout
     and 127 on a missing / non-executable binary — so a hostile or broken config
     degrades to zero coverage records rather than aborting the phase. (#1830)
+
+    Spawning locally used to mean opting out of the sandbox as well as the
+    child-env merge; a secret-free environment still leaves the target's suite
+    the run of the filesystem. :func:`sandboxed_argv` restores the boundary
+    without giving up the replaced environment. (#3332)
     """
-    cmd = ["npx", "--no-install", "hardhat", "coverage"]
+    cmd, _backend = sandboxed_argv(
+        ["npx", "--no-install", "hardhat", "coverage"], repo
+    )
     try:
         return subprocess.run(
             cmd,
@@ -352,7 +359,12 @@ def run_hardhat_coverage(
     # front in the raw analysis text below. (#3065)
     degraded: str | None = None
 
-    if not skip_tools and which("npx"):
+    # `hardhat coverage` compiles and runs the target's own suite, so it takes
+    # the same untrusted-code gate as the Phase-1 build. This runner never
+    # asked, which is the other half of how the gate was bypassable. (#3332)
+    gate = untrusted_build_gate()
+
+    if not skip_tools and which("npx") and gate.allowed:
         _log("running npx --no-install hardhat coverage (scrubbed env)")
         json_path = repo / "coverage" / "coverage-final.json"
         # Snapshot the report's mtime *before* the run so a coverage-final.json
@@ -422,9 +434,15 @@ def run_hardhat_coverage(
     elif skip_tools:
         degraded = "hardhat coverage not run (--skip-tools)"
         _log("skipping npx (--skip-tools)")
-    else:
+    elif not which("npx"):
         degraded = "npx not found on PATH"
         _log("npx not found on PATH")
+    else:
+        # npx is installed and not skipped — the gate is why nothing ran, and
+        # reporting a missing binary would send the operator to install a tool
+        # they already have. (#3332)
+        degraded = gate.reason
+        _log(gate.reason)
 
     # Classify (reuse forge_coverage classifiers)
     zero_cov = classify_zero_coverage(records)
@@ -462,11 +480,11 @@ def run_hardhat_coverage(
         notes.append(f"NOTE: {degraded}.")
     if not records:
         notes.append(
-            "NOTE: no coverage data parsed — coverage is UNKNOWN here, not clean.",
+            "NOTE: no coverage data parsed. Coverage is UNKNOWN here, not clean.",
         )
 
     lines = [
-        "=== Phase 1.5.2 — Hardhat Coverage Analysis ===",
+        "=== Phase 1.5.2: Hardhat Coverage Analysis ===",
         "",
         *([*notes, ""] if notes else []),
         f"Contracts scanned: {len(records)}",
@@ -496,7 +514,7 @@ def run_hardhat_coverage(
             f"  {r['file']}: line={r['line']}% stmt={r['statement']}% "
             f"branch={r['branch']}% func={r['function']}%"
             for r in records
-        ] or ["  (none — hardhat not available or failed)"]),
+        ] or ["  (none: hardhat not available or failed)"]),
     ]
     save_raw(output_dir, "hardhat-coverage-analysis", "\n".join(lines))
 

@@ -187,7 +187,7 @@ def extract_structural_facts(
             add(
                 kind="value-ledger", file=rel, line=_line_of(text, m.start()),
                 subject=m.group(1),
-                detail="per-account value ledger — every credit and debit must "
+                detail="per-account value ledger: every credit and debit must "
                        "balance against what actually moved",
                 fragment=_fragment(m.group(0)),
             )
@@ -212,7 +212,7 @@ def extract_structural_facts(
                 if name in collections and external:
                     add(
                         kind="caller-growable-collection", file=rel,
-                        line=collections[name], subject=f"{name} ← {fname}()",
+                        line=collections[name], subject=f"{name} written by {fname}()",
                         detail=f"{fname}() is externally callable and pushes onto "
                                f"{name}; anything that iterates it inherits that "
                                f"growth",
@@ -268,7 +268,7 @@ def extract_structural_facts(
                 in_try = bool(_TRY.search(body))
                 add(
                     kind="attacker-controlled-call", file=rel, line=fline,
-                    subject=f"{fname}() → {em.group(1) or em.group(2) or em.group(3)}",
+                    subject=f"{fname}() calls {em.group(1) or em.group(2) or em.group(3)}",
                     detail=(
                         f"{fname}() calls out to a caller-chosen address"
                         + (" inside a try/catch, so there is more than one "
@@ -312,7 +312,7 @@ def extract_structural_facts(
                 ):
                     add(
                         kind="ledger-write", file=rel, line=fline,
-                        subject=f"{led} ← {fname}()",
+                        subject=f"{led} written by {fname}()",
                         detail=f"{fname}() is externally callable and mutates the "
                                f"{led} ledger",
                         fragment=_fragment(f"{led}[...] updated in {fname}()"),
@@ -356,7 +356,7 @@ ROUTES: tuple[_Route, ...] = (
     _Route(
         "asset-id-pair", "accounting",
         "For EVERY transfer in this function, check the asset id matches the "
-        "side being settled — not merely that some asset id is passed.",
+        "side being settled, not merely that some asset id is passed.",
         "More than one asset identifier is in scope at a single payout, so "
         "picking the wrong one is a silent drain rather than a revert.",
     ),
@@ -390,13 +390,13 @@ ROUTES: tuple[_Route, ...] = (
     ),
     _Route(
         "attacker-controlled-call", "business-logic",
-        "What does the code assume the callee did on return — and what happens "
+        "What does the code assume the callee did on return, and what happens "
         "if it did nothing, reverted, or consumed all the gas?",
         "A caller-chosen callee can return successfully having done nothing.",
     ),
     _Route(
         "allowance-around-call", "reentrancy-composition",
-        "What is the state of the allowance along each return path — success, "
+        "What is the state of the allowance along each return path: success, "
         "revert, and caught-revert?",
         "An allowance granted before an external call and reset only on the "
         "happy path leaves a standing approval on every other path.",
@@ -633,21 +633,21 @@ def build_briefing(
     notes: list[str] = []
     if not facts and not wired:
         notes.append(
-            "no structural fact fired and no upstream artifact contributed — the "
+            "no structural fact fired and no upstream artifact contributed, so the "
             "lanes get the protocol model only. This is 'nothing was derived', "
             "not 'the target is simple'; check that the in-scope sources were "
             "found and that the p1-p3 producers ran."
         )
     if protocol_model.get("missing"):
         notes.append(
-            "protocol model is partial — absent upstream artifact(s): "
+            "protocol model is partial. Absent upstream artifact(s): "
             + ", ".join(protocol_model["missing"])
         )
     absent = [k for k, v in sources_used.items() if v == 0]
     if absent:
         notes.append(
             "contributed no lead: " + ", ".join(sorted(absent))
-            + " — either the producer did not run, or it genuinely found nothing. "
+            + ". Either the producer did not run, or it genuinely found nothing. "
             "Read its own artifact to tell those apart; the briefing does not "
             "invent a lead to fill the gap."
         )
@@ -735,7 +735,7 @@ def run_lane_briefing(
         known_exploits=known_exploits, adversary=adversary, taint=taint,
     )
     _log(
-        f"{result['summary']['factCount']} structural fact(s) → "
+        f"{result['summary']['factCount']} structural fact(s) produced "
         f"{result['summary']['leadCount']} lead(s) across "
         f"{len(result['summary']['lanesBriefed'])} lane(s)"
     )
@@ -766,7 +766,7 @@ def briefing_for_lane(briefing: dict, lane: str) -> dict:
         "leads": entry.get("leads", []),
         "leadCount": entry.get("leadCount", 0),
         "note": (
-            "no structural lead routed to this lane — work the generic lens; "
+            "no structural lead routed to this lane. Work the generic lens; "
             "the absence is derived, not an omission"
             if not entry.get("leadCount") else ""
         ),
@@ -863,7 +863,7 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
                 "lane": lane,
                 "leadId": f"L-sweep-{fn}",
                 "question": (
-                    f"`{fn}` has {len(consequences)} distinct consequences — "
+                    f"`{fn}` has {len(consequences)} distinct consequences, so "
                     f"enumerate ALL of them, not just the first: "
                     f"{', '.join(sorted(set(kinds)))}."
                 ),
@@ -878,7 +878,7 @@ def surface_sweep_leads(sweep: dict | None) -> list[dict]:
                     {
                         "file": str(ep.get("file") or ""),
                         "line": int(c.get("line") or ep.get("line") or 0),
-                        "subject": f"{fn} → {c.get('kind', '')}",
+                        "subject": f"{fn} reaches {c.get('kind', '')}",
                         "detail": str(c.get("note") or c.get("snippet") or ""),
                         "fragment": str(c.get("snippet") or ""),
                     }
@@ -919,8 +919,8 @@ def async_boundary_leads(async_composition: dict | None) -> list[dict]:
                     + (f"; the invariant that must hold across the gap: {invariant}"
                        if invariant else "")
                     + ("" if hazard in _HAZARD_LANE else
-                       " — no lane owns this hazard by name, so it is briefed here "
-                       "rather than dropped")
+                       ", and no lane owns this hazard by name, so it is briefed "
+                       "here rather than dropped")
                 ),
                 "factKind": "async-boundary",
                 "factIds": [str(item.get("id") or "")],
@@ -1015,7 +1015,7 @@ def adversary_hypothesis_leads(hypotheses: dict | None) -> list[dict]:
             ),
             "why": (
                 f"{lens or 'adversary'} lens, plausibility "
-                f"{h.get('plausibility', '?')} — decision support, not a verdict: "
+                f"{h.get('plausibility', '?')}. Decision support, not a verdict: "
                 f"the lane decides whether the deviation is reachable"
             ),
             "factKind": "adversary-hypothesis",
@@ -1023,7 +1023,7 @@ def adversary_hypothesis_leads(hypotheses: dict | None) -> list[dict]:
             "evidence": [{
                 "file": str(h.get("reviewRef") or ""),
                 "line": 0,
-                "subject": f"{actors} — {bug_class}",
+                "subject": f"{actors}: {bug_class}",
                 "detail": str(h.get("rationale") or h.get("strategy") or ""),
                 "fragment": ", ".join(
                     str(p) for p in (h.get("preconditions") or [])[:3]
@@ -1064,9 +1064,9 @@ def taint_flow_leads(taint: dict | None) -> list[dict]:
             "factIds": [],
             "evidence": [{
                 "file": "", "line": 0,
-                "subject": f"{variable} → {sink}",
-                "detail": " → ".join(str(p) for p in (flow.get("path") or [])[:6]),
-                "fragment": " → ".join(str(p) for p in (flow.get("path") or [])[:3]),
+                "subject": f"{variable} to {sink}",
+                "detail": " to ".join(str(p) for p in (flow.get("path") or [])[:6]),
+                "fragment": " to ".join(str(p) for p in (flow.get("path") or [])[:3]),
             }],
         })
     return out

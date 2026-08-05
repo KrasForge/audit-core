@@ -49,11 +49,25 @@ def _p4_artifacts() -> set[str]:
 
 
 def _section(path: Path, start: str, end: str) -> str:
-    """The slice of *path* between the `start` and `end` headings."""
+    """The slice of *path* between the `start` and `end` headings.
+
+    The separator inside a heading is prose, not contract: these pages have
+    written "## p4 - Manual review" with an em dash and with a colon. Match on
+    either so a style pass over the docs cannot break a guard that is really
+    about the tool and artifact lists inside the section.
+    """
     text = path.read_text(encoding="utf-8")
-    head = text.index(start)
-    tail = text.index(end, head)
-    return text[head:tail]
+
+    def find(needle: str, from_: int = 0) -> int:
+        for variant in (needle, needle.replace(" \u2014 ", ": "),
+                        needle.replace(": ", " \u2014 ")):
+            at = text.find(variant, from_)
+            if at != -1:
+                return at
+        raise AssertionError(f"{path.name} has no heading like {needle!r}")
+
+    head = find(start)
+    return text[head:find(end, head)]
 
 
 def _lead_specialists() -> list[str]:
@@ -140,7 +154,7 @@ def test_mcp_reference_p4_heading_count_matches_the_gate() -> None:
     # the live registry rather than to a literal that drifts. (#2421)
     tools = _p4_gated_tools()
     heading = re.search(
-        r"^### `p4` — Manual review \((\d+)\)$",
+        r"^### `p4`[ ]?[—:] Manual review \((\d+)\)$",
         _MCP_REF.read_text(encoding="utf-8"),
         re.M,
     )

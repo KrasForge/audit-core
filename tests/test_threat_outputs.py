@@ -885,3 +885,65 @@ class TestUnenforcedAssumptionMatching:
         assert find_violated_environment_assumptions(
             {"environmentAssumptions": None}, {"confirmedLeads": None}
         ) == []
+
+
+# ── close on substance, not on output volume (#3313) ───────────────────────
+
+class TestSubstanceTally:
+    def test_counts_what_was_decided_not_what_was_emitted(self):
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            substance_tally,
+        )
+        tm = {
+            "trustBoundaries": [
+                {"name": "a", "assumptions": ["quorum is honest"]},
+                {"name": "b", "assumptions": [], "validation": ""},
+                {"name": "c", "assumptions": [], "validation": "checked at :153"},
+            ],
+            "attackTrees": [
+                {"id": "governance-takeover"},
+                {"id": "boundary-derived"},
+            ],
+            "privilegeMatrix": [],
+        }
+        inv = {"accounting": [
+            {"id": "I1", "expression": "a == b"},
+            {"id": "I2", "expression": ""},
+        ]}
+        s = substance_tally(tm, inv)
+        assert s["trustBoundaries"] == 3
+        assert s["trustBoundariesWithAssumption"] == 2   # not 3
+        assert s["attackTrees"] == 2
+        assert s["attackTreesDerivedFromTarget"] == 1    # not 2
+        assert s["invariants"] == 2
+        assert s["invariantsWithExpression"] == 1        # not 2
+        assert s["privilegeMatrixEntries"] == 0
+
+    def test_missing_invariants_do_not_crash_the_tally(self):
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            substance_tally,
+        )
+        assert substance_tally({}, None)["invariants"] == 0
+
+
+class TestPrivilegeMatrixGap:
+    def test_an_empty_matrix_with_a_control_plane_is_flagged(self):
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            privilege_matrix_gap,
+        )
+        actors = {"actors": [{"name": "relayer"}], "authModel": "signature",
+                  "trustBoundaries": [{"name": "x"}], "missingAuthFunctions": []}
+        note = privilege_matrix_gap(actors, [])
+        assert "EMPTY" in note and "UNKNOWN" in note
+
+    def test_a_populated_matrix_is_silent(self):
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            privilege_matrix_gap,
+        )
+        assert privilege_matrix_gap({"actors": [{"name": "a"}]}, [object()]) == ""
+
+    def test_a_genuinely_empty_control_plane_is_silent(self):
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            privilege_matrix_gap,
+        )
+        assert privilege_matrix_gap({}, []) == ""

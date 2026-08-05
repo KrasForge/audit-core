@@ -102,7 +102,8 @@ class TestSurfaceSweep:
     def test_the_lead_carries_the_sinks_as_evidence(self) -> None:
         lead = surface_sweep_leads(SWEEP)[0]
         subjects = {e["subject"] for e in lead["evidence"]}
-        assert subjects == {"fulfill → external-call", "fulfill → value-transfer"}
+        assert subjects == {"fulfill reaches external-call",
+                            "fulfill reaches value-transfer"}
         assert "enumerate ALL of them" in lead["question"]
 
 

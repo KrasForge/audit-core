@@ -16,7 +16,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
-from audit_core.runner import run, which
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    run,
+    which,
+)
 
 _UINT_RE = re.compile(r"^uint\d*$")
 _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
@@ -677,7 +682,6 @@ class Invariant:
     expression: str = ""   # a Solidity bool expression, e.g. "t.a() >= t.b()"
     description: str = ""
 
-
 def ghost_invariants(
     entry_points: list[EntryPoint],
     source_text: str,
@@ -741,7 +745,7 @@ def ghost_invariants(
         f"{handler}.{_GHOST_DEPOSITS}() <= {instance}.{total}() "
         f"+ {handler}.{_GHOST_WITHDRAWALS}()",
         "everything the handler deposited is still held by the protocol or was "
-        "withdrawn — a credit granted without the assets arriving breaks it "
+        "withdrawn. A credit granted without the assets arriving breaks it "
         "(a legitimate fee or donation sink that moves assets out of "
         f"{total}() will also trip it; triage the counterexample's trace)",
     )]
@@ -1068,7 +1072,7 @@ def _deploy_target(
     args = ", ".join(_ctor_default_value(t) for t in constructor_params)
     return [
         f"        // TODO: {target_contract} has a {len(constructor_params)}-arg "
-        "constructor — type-default arguments are used below; replace with "
+        "constructor. Type-default arguments are used below; replace with "
         "realistic values.",
         f"        target = new {target_contract}({args});",
     ]
@@ -1125,7 +1129,8 @@ _NAME_SAME_LINE_RE = re.compile(r"^\s*(?P<name>\w+)\s*\(")
 #: folded into ``test-results.json`` as ``violations: 0``, i.e. the one outcome
 #: the phase exists to detect was the one it could not see.
 _NAME_AFTER_SEQ_RE = re.compile(r"^[ \t]*(?P<name>\w+)\(\)\s*\(runs:", re.MULTILINE)
-_HARNESS_GLOB = "test/audit-core/*"
+#: Retired: the path is a function of foundry.toml's `test` key now.
+#: See runner.audit_core_test_rel. (#3313)
 # Foundry's canonical stateful-invariant method label (a member of the
 # test-results schema's valid methods). ``forge test`` over the generated
 # ``invariant_*`` suite IS a property-fuzzing campaign — the same engine class
@@ -1239,7 +1244,7 @@ def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
             "method": _METHOD, "tool": "forge", "target": "Invariants",
             "property": f["name"], "result": "unimplemented",
             "counterexample": "", "duration": "", "coverage": "",
-            "notes": "invariant stub not encoded — not a violation",
+            "notes": "invariant stub not encoded, not a violation",
         }
         for f in failures
         if _is_unimplemented(f)
@@ -1266,7 +1271,7 @@ def run_invariants(
         result["skippedReason"] = "forge not found on PATH"
         return result
 
-    proc = run(["forge", "test", "--match-path", _HARNESS_GLOB],
+    proc = run(["forge", "test", "--match-path", audit_core_test_rel(repo, "*")],
                cwd=repo, timeout=timeout)
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     failures = parse_invariant_failures(text)
@@ -1277,7 +1282,7 @@ def run_invariants(
     # phantom high-severity "violation" from an unbuildable scaffold. (#1308)
     if proc.returncode != 0 and not failures and not _tests_executed(text):
         result["skippedReason"] = (
-            "forge build/setup failed — invariant suite not executed")
+            "forge build/setup failed, invariant suite not executed")
         return result
     # The "tests actually ran" guard was applied only on a NON-ZERO exit, so a
     # `forge test` that exits 0 without executing anything — nothing matched
@@ -1290,9 +1295,9 @@ def run_invariants(
     # (#2261, #1279)
     if not failures and not _tests_executed(text):
         result["skippedReason"] = (
-            "forge executed no tests (nothing matched the invariant suite path) "
-            "— campaign not run; an absence of violations here is unverified, "
-            "not a clean result")
+            "forge executed no tests (nothing matched the invariant suite path). "
+            "The campaign was not run, and an absence of violations here is "
+            "unverified, not a clean result")
         return result
     result["ran"] = True
     violations = _to_violations(failures)
@@ -1311,8 +1316,6 @@ def run_invariants(
 
 # -- file manifest -----------------------------------------------------------
 
-_HANDLER_REL = "test/audit-core/Handler.sol"
-_SUITE_REL = "test/audit-core/Invariants.t.sol"
 
 
 def should_autorun_campaign(repo: Path, skip_tools: bool = False) -> bool:
@@ -1341,7 +1344,7 @@ def should_autorun_campaign(repo: Path, skip_tools: bool = False) -> bool:
         not skip_tools
         and which("forge")
         and (repo / "foundry.toml").is_file()
-        and (repo / _SUITE_REL).is_file()
+        and (audit_core_test_dir(repo) / "Invariants.t.sol").is_file()
     )
 
 
@@ -1384,18 +1387,19 @@ def write_harness(
     invariants, demoted = _demote_uncompilable(
         list(invariants), source_text, target_contract,
     )
-    (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+    harness_dir = audit_core_test_dir(repo)
+    harness_dir.mkdir(parents=True, exist_ok=True)
     # A pre-0.8 target cannot compile forge-std, and these files land inside the
     # target's own `test` tree — so without the shim the generated suite breaks
     # `forge build` for the whole repository, not just itself. (#3278)
     pragma = _compatible_pragma(source_text)
     if needs_shim(pragma):
-        (repo / "test" / "audit-core" / SHIM_FILENAME).write_text(shim_source(pragma))
-    (repo / _HANDLER_REL).write_text(
+        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+    (harness_dir / "Handler.sol").write_text(
         generate_handler(
             target_contract, import_path, entry_points, source_text=source_text,
         ))
-    (repo / _SUITE_REL).write_text(
+    (harness_dir / "Invariants.t.sol").write_text(
         generate_invariants(
             target_contract, import_path, invariants, entry_points,
             constructor_params=constructor_params, source_text=source_text))
@@ -1445,7 +1449,7 @@ def write_harness(
         "role": (
             "regression net + structural net: a property per confirmed finding, "
             "plus the structural families the target's own shape supports. NOT a "
-            "discovery tool — generic invariant generation reaches ~12% of real "
+            "discovery tool: generic invariant generation reaches ~12% of real "
             "bugs by construction."
         ),
         "coverageAgainstReachable": (
@@ -1470,8 +1474,11 @@ def write_harness(
         # derived, and the whole point of the coverage split is that the two are
         # different. (#3301)
         "demotedInvariants": demoted,
-        "generatedFiles": [_HANDLER_REL, _SUITE_REL],
-        "scaffoldPath": _SUITE_REL,
+        "generatedFiles": [
+            audit_core_test_rel(repo, "Handler.sol"),
+            audit_core_test_rel(repo, "Invariants.t.sol"),
+        ],
+        "scaffoldPath": audit_core_test_rel(repo, "Invariants.t.sol"),
         # The import path the suite was generated against. Emitted so a sibling
         # generator (the scenario seed suite, #3320) targets the same contract
         # by the same path instead of re-deriving it and risking a mismatch.
@@ -1898,6 +1905,44 @@ _TARGET_MEMBER_RE = re.compile(r"\btarget\s*\.\s*[A-Za-z_]")
 _EXPR_ONLY_RE = re.compile(r"^[A-Za-z0-9_\s.,()\[\]+\-*/%<>=!&|^~'\"]+$")
 
 
+#: Names that may appear as a bare call in a rebound expression: Solidity
+#: builtins, casts, and the receivers a generated harness already binds. Kept in
+#: step with ``invariant_suite._CALLABLE_WITHOUT_TARGET``.
+_CALLABLE_WITHOUT_TARGET = frozenset({
+    "address", "uint256", "uint128", "uint64", "uint32", "uint8", "int256",
+    "bool", "bytes32", "bytes", "string", "keccak256", "sha256", "ecrecover",
+    "abi", "require", "assert", "type", "IERC20", "IERC721", "IERC1155",
+    "payable", "new", "target", "handler", "this",
+})
+_BARE_CALL_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
+
+
+def _qualify_bare_calls(expr: str) -> str:
+    """Qualify bare member calls in *expr* as calls through ``target``.
+
+    p2 authors an invariant against the contract's own vocabulary
+    (``totalTokensCommitted() <= address(this).balance``) because the threat
+    model has to stay readable. The generated harness binds one receiver, so the
+    assertion has to read ``target.totalTokensCommitted()``. Without this
+    translation every protocol-notation expression failed ``_looks_checkable``
+    and the formal lane got nothing to verify.
+
+    Conservative: only a bare ``name(`` that is not a Solidity builtin, cast or
+    already-bound receiver is qualified, and ``address(this)`` is rewritten to
+    ``address(target)`` so the custody idiom survives. The caller re-gates the
+    result, so a bad rewrite degrades to "not checkable" rather than to a
+    ParserError that would take the whole suite down. (#3348)
+    """
+    if not expr:
+        return expr
+    out = re.sub(r"\baddress\s*\(\s*this\s*\)", "address(target)", expr)
+    return _BARE_CALL_RE.sub(
+        lambda m: (m.group(0) if m.group(1) in _CALLABLE_WITHOUT_TARGET
+                   else f"target.{m.group(0)}"),
+        out,
+    )
+
+
 def _looks_checkable(text: str) -> bool:
     """True when *text* is a Solidity boolean expression the suite can assert.
 
@@ -1973,8 +2018,18 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                 # this field and was asserted verbatim — a ParserError that kills
                 # the whole suite while coverage still counts it. p5 asserts
                 # nothing it has not itself judged compilable. (#2243)
+                # p2 writes expressions in the protocol's OWN vocabulary — bare
+                # member names, `commitmentsTotal <= address(this).balance` —
+                # because the threat model has to stay readable by a human.
+                # `_looks_checkable` demands a `target.` member access, so every
+                # such expression was blanked here and the formal lane received
+                # zero checkable properties even when p2 had authored them.
+                # `invariant_suite` solved this with `rebind_expression`; the
+                # same translation belongs on this path, which is the one the
+                # Certora/Scribble/Halmos generators read. (#3313, #3348)
                 if str(expr).strip() and not _looks_checkable(str(expr)):
-                    expr = ""
+                    rebound = _qualify_bare_calls(str(expr))
+                    expr = rebound if _looks_checkable(rebound) else ""
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
                 # p2's InvariantEntry has no expression/solidity/check field: the
@@ -2061,114 +2116,6 @@ def _augment_with_derivation(
         seen_ids.add(cid)
         merged.append(Invariant(cid, expr, str(cand.get("description") or "")))
     return merged
-
-
-def generate_from_repo(
-    repo: Path,
-    sources: list[tuple[str, str]],
-    invariants_data: dict | None = None,
-    target_name: str | None = None,
-    seed_library: bool = True,
-    derivation: dict | None = None,
-    findings: dict | None = None,
-) -> dict:
-    """Pick a target, extract its entry points and invariants, write the suite.
-
-    The target is the named contract if given, else the source with the most
-    state-changing entry points. When *seed_library* is set, protocol-type
-    invariant templates (ERC20, ERC4626, AMM, lending) detected from the target's
-    source — plus the conservation invariant over the handler's own ghost
-    accumulators (#2338) — are appended to any artefact-supplied invariants, so
-    the suite carries real assertions even without an ``invariants.json``. When *derivation* (an
-    ``invariant-derivation.json`` dict from the taxonomy derivation engine, #1986)
-    is supplied, its machine-checkable candidates for the chosen target contract
-    are folded in too, so a declaratively-derived invariant becomes a runnable
-    assertion. Returns the write manifest, or an empty manifest when no suitable
-    target is found.
-    """
-    best: tuple[str, str, str, list[EntryPoint]] | None = None
-    best_count = -1
-    for path, text in sources:
-        # Consider EVERY concrete contract the file declares, not just the first.
-        # `--target C` used to be matched against the file's single primary
-        # contract, so a non-first contract was unreachable by name (the run
-        # returned "no-target" and wrote nothing, silently ignoring the
-        # auditor's explicit target) and, without `--target`, the first-declared
-        # contract — often a mock or helper — was chosen. (#2301)
-        candidates = _concrete_contracts(text)
-        if not candidates:
-            # No instantiable contract in this file. An interface-only file must
-            # never win selection: `_primary_contract`'s concrete-over-interface
-            # preference applies only *within* a file, so an
-            # `src/interfaces/IVault.sol` whose declarations are all external
-            # non-view could outscore every concrete contract and then be
-            # emitted as `target = new IVault();` →
-            # "TypeError: Cannot instantiate an interface." (#2256)
-            continue
-        for contract in candidates:
-            if target_name and contract != target_name:
-                continue
-            eps = extract_entry_points(text, contract)
-            state_changing = sum(
-                1 for e in eps if e.mutability not in ("view", "pure"))
-            if state_changing > best_count:
-                best_count, best = state_changing, (path, contract, text, eps)
-
-    if best is None or best_count <= 0:
-        return {"contract": "", "functions": [], "invariants": [],
-                "generatedFiles": [], "scaffoldPath": "", "status": "no-target"}
-
-    path, contract, text, eps = best
-    invariants = invariants_from_artefacts(invariants_data or {})
-    if seed_library:
-        invariants = _augment_with_library(invariants, text)
-    if derivation:
-        invariants = _augment_with_derivation(invariants, derivation, contract)
-    # The regression net: a property per CONFIRMED finding, folded in ahead of the
-    # write so it is asserted and counted like any other invariant. This is the
-    # path that did not exist — there was no way to get from a finding to a
-    # property, which is the one role where property-based testing genuinely earns
-    # its keep. (#3304)
-    invariants, regression_report = _augment_with_regression(
-        invariants, findings, text,
-    )
-    ctor = _constructor_params(text, contract)
-    manifest = write_harness(
-        repo, contract, path, eps, invariants, constructor_params=ctor,
-        source_text=text, seed_ghosts=seed_library)
-    manifest["regressionNet"] = regression_report
-    return manifest
-
-
-def _augment_with_regression(
-    invariants: list[Invariant],
-    findings: dict | None,
-    source_text: str,
-) -> tuple[list[Invariant], dict]:
-    """Fold a regression property per confirmed finding into the suite. (#3304)
-
-    Returns the augmented invariant list and the regression-net report. With no
-    findings this is a no-op with an empty report — the regression net is only
-    meaningful once Phase 4 has confirmed something.
-    """
-    from audit_core.phases.p5_dynamic_analysis.regression_properties import (
-        build_report,
-        regression_properties,
-    )
-
-    rows = (findings or {}).get("findings")
-    rows = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
-    props, unmapped = regression_properties(rows, source_text)
-    report = build_report(props, unmapped)
-
-    seen = {inv.id for inv in invariants}
-    out = list(invariants)
-    for prop in props:
-        if prop.id in seen or not prop.expression:
-            continue
-        seen.add(prop.id)
-        out.append(Invariant(prop.id, prop.expression, prop.description))
-    return out, report
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

@@ -397,7 +397,7 @@ _DEX_RATIONALE = (
 _INITIATOR_RATIONALE = (
     "{name} verifies the caller but never binds initiator to address(this); a "
     "third party can start a flash loan naming this contract as receiver, so the "
-    "callback runs on attacker-chosen data — require initiator == address(this)")
+    "callback runs on attacker-chosen data. Require initiator == address(this)")
 
 
 # Shape-1 decision (negation-as-failure) over the inheritance-resolved guard

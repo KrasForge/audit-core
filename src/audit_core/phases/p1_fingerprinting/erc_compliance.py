@@ -276,7 +276,7 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
             status="pass" if has_mitigation else "warning",
             detail="Inflation mitigation detected (virtual shares/offset, "
                    "dead shares or min deposit)" if has_mitigation
-                   else "No inflation attack mitigation found — manual review needed",
+                   else "No inflation attack mitigation found, manual review needed",
             severity="" if has_mitigation else "medium",
         ))
 
@@ -324,7 +324,7 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
             function="permit",
             status="pass" if has_nonce_increment else "fail",
             detail="Nonce increment found" if has_nonce_increment
-                   else "No nonce increment detected — replay risk",
+                   else "No nonce increment detected, replay risk",
             severity="" if has_nonce_increment else "critical",
         ))
 
@@ -336,7 +336,7 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
             function="permit",
             status="pass" if has_deadline_check else "fail",
             detail="Deadline check found" if has_deadline_check
-                   else "No deadline enforcement — permits never expire",
+                   else "No deadline enforcement, so permits never expire",
             severity="" if has_deadline_check else "high",
         ))
     elif _fn_present(source, "permit"):
@@ -349,8 +349,8 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
             contract=contract,
             function="permit",
             status="not-applicable",
-            detail="permit is declared without a body in this file — "
-                   "nonce handling lives in an unresolved base/implementation",
+            detail="permit is declared without a body in this file. "
+                   "Nonce handling lives in an unresolved base/implementation",
         ))
 
     # The old `block.chainid OR DOMAIN_SEPARATOR` passed unconditionally for
@@ -376,7 +376,7 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
         function="DOMAIN_SEPARATOR",
         status="pass" if has_chain_id else "warning",
         detail="Chain ID binding found" if has_chain_id
-               else "No chain ID in domain separator — cross-chain replay possible",
+               else "No chain ID in domain separator, cross-chain replay possible",
         severity="" if has_chain_id else "medium",
     ))
 
@@ -429,7 +429,7 @@ def _check_erc4337_validation(source: str, contract: str) -> list[ErcComplianceC
         function="validateUserOp",
         status="pass" if has_magic else "warning",
         detail="Returns validation data" if has_magic
-               else "Could not confirm validationData return — manual review",
+               else "Could not confirm validationData return, manual review",
         severity="" if has_magic else "medium",
     ))
 
@@ -484,7 +484,7 @@ def _check_erc1155_batch(source: str, contract: str) -> list[ErcComplianceCheck]
         function="safeTransferFrom",
         status="pass" if has_receiver_check else "warning",
         detail="Receiver callback check found" if has_receiver_check
-               else "No receiver callback detected — may be in parent",
+               else "No receiver callback detected (may be in parent)",
         severity="" if has_receiver_check else "medium",
     ))
 
@@ -654,7 +654,7 @@ _INTERFACE_ANCHORS: dict[str, tuple[str, ...]] = {
 #: other three. The per-check ERC-4337 rules in `_check_erc4337_validation`
 #: carry that lane instead. (#3233)
 _NO_INTERFACE_SPEC_REASON: dict[str, str] = {
-    "ERC-4337": "no single canonical interface — an account, paymaster, factory "
+    "ERC-4337": "no single canonical interface. An account, paymaster, factory "
                 "and EntryPoint consumer each expose a different surface; see "
                 "the ERC4337-VALIDATE-* checks",
 }
@@ -681,8 +681,8 @@ def _check_erc20_conformance(source: str, contract: str) -> list[ErcComplianceCh
             function=fn,
             status="pass" if ok else "fail",
             detail="Returns bool" if ok
-                   else f"{fn} does not return bool (USDT-style) — "
-                        "SafeERC20 reverts, raw callers misread success",
+                   else f"{fn} does not return bool (USDT-style), so "
+                        "SafeERC20 reverts and raw callers misread success",
             severity="" if ok else "medium",
         ))
 
@@ -713,7 +713,7 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
         function="supportsInterface",
         status="pass" if has_supports else ("warning" if inherits else "fail"),
         detail="supportsInterface found" if has_supports
-               else "No ERC-165 supportsInterface — wallets/marketplaces "
+               else "No ERC-165 supportsInterface, so wallets/marketplaces "
                     "cannot detect ERC-721 support" + inherit_note,
         severity="" if has_supports else "medium",
     ))
@@ -731,7 +731,7 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
             function="safeTransferFrom",
             status="pass" if has_hook else "warning",
             detail="onERC721Received receiver-hook check found" if has_hook
-                   else "No onERC721Received receiver-hook — tokens may lock "
+                   else "No onERC721Received receiver-hook, so tokens may lock "
                         "in non-aware contracts (may be in parent)",
             severity="" if has_hook or inherits else "medium",
         ))
@@ -869,7 +869,7 @@ def build_erc_conformance(
             deviations=deviations,
             detail=(
                 "inherits base contract(s); missing selectors/events likely "
-                "provided by an unresolved base — "
+                "provided by an unresolved base. "
                 + ("behavioural deviations detected in overriding code"
                    if deviations else
                    "no behavioural deviations in overriding code")
@@ -906,7 +906,7 @@ def unchecked_conformance(
         reason = (
             "file references the standard but declares none of its "
             f"selectors ({', '.join(anchors)}) and inherits no base that could "
-            "provide them — likely a consumer, not an implementation"
+            "provide them. This is likely a consumer, not an implementation"
         )
     return ErcComplianceCheck(
         checkId="ERC-CONFORMANCE-UNCHECKED",
@@ -1125,15 +1125,15 @@ def run_erc_compliance(
     )
     if unlocalised:
         notes += (
-            "; DISAGREEMENT — fingerprint reports " + ", ".join(unlocalised)
+            "; DISAGREEMENT: fingerprint reports " + ", ".join(unlocalised)
             + " but no scanned file was identified as implementing "
             + ("them" if len(unlocalised) > 1 else "it")
             + ". Two producers disagree about whether this target implements the "
             "standard; neither has been believed. See coverage/"
             "fingerprintDisagreement"
         )
-    notes += ("; docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
-              "parsing — see #916")
+    notes += ("; docCoverage (doc-to-code drift, 1B.3) deferred pending "
+              "doc/NatSpec parsing (see #916)")
 
     # A fingerprint/scanner disagreement is a first-class verdict, not prose.
     # `detectedStandards: 0` covered three different situations — nothing was
@@ -1163,5 +1163,5 @@ def run_erc_compliance(
 
     _write_artefact(output_dir, result)
 
-    _log(f"done — {pass_count} pass, {fail_count} fail, {warn_count} warning")
+    _log(f"done: {pass_count} pass, {fail_count} fail, {warn_count} warning")
     return result

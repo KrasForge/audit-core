@@ -74,6 +74,32 @@ class Ledger:
     line: int = 0
     creditSites: tuple[str, ...] = ()
     debitSites: tuple[str, ...] = ()
+    #: Functions that assign the variable outright, rather than accumulating into
+    #: it. Without this a plain `state_lastBatchNonces[token] = nonce` counted as
+    #: neither a credit nor a debit, so the artefact called a variable written on
+    #: every batch "never written". (#3311)
+    writeSites: tuple[str, ...] = ()
+
+    @property
+    def classification(self) -> str:
+        """What this variable actually is, from how the code writes it.
+
+        Type selection alone cannot tell an accounting ledger from any other
+        uint-keyed mapping, and calling both "ledger" mislabelled a bridge's
+        replay nonces as its value surface while ``valueCustody.direct`` sat
+        empty — the reader was pointed at the two variables that hold no value
+        and away from the tokens the contract actually custodies.
+
+        Value accounting is credited *and* debited: value goes in and comes out.
+        Something only ever assigned, never accumulated, is a counter or a
+        config. Something never written at all is the pre-existing
+        unwritten-ledger finding, kept as its own class. (#3311)
+        """
+        if self.creditSites and self.debitSites:
+            return "value-ledger"
+        if not self.creditSites and not self.debitSites and not self.writeSites:
+            return "unwritten"
+        return "counter-or-config"
 
     def to_dict(self) -> dict:
         return {
@@ -84,6 +110,8 @@ class Ledger:
             "line": self.line,
             "creditSites": list(self.creditSites),
             "debitSites": list(self.debitSites),
+            "writeSites": list(self.writeSites),
+            "classification": self.classification,
         }
 
 
@@ -163,6 +191,7 @@ def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
 
     credits: dict[str, list[str]] = {}
     debits: dict[str, list[str]] = {}
+    writes: dict[str, list[str]] = {}
     for fm in _FUNC_DECL.finditer(src):
         fname = fm.group(1)
         body = _brace_block(src, fm.end() - 1)
@@ -181,6 +210,11 @@ def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
                     credits.setdefault(name, []).append(fname)
                 elif rhs.strip() in {"0", "0;"}:
                     debits.setdefault(name, []).append(fname)
+                else:
+                    # An outright assignment: neither accumulating into the
+                    # variable nor clearing it. Recording it is what separates
+                    # "written, but not accounting" from "never written at all".
+                    writes.setdefault(name, []).append(fname)
 
     out: list[Ledger] = []
     for name, declared, keys, line in decls:
@@ -188,6 +222,7 @@ def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
             name=name, type=declared, keyPath=keys, file=rel_path, line=line,
             creditSites=tuple(dict.fromkeys(credits.get(name, []))),
             debitSites=tuple(dict.fromkeys(debits.get(name, []))),
+            writeSites=tuple(dict.fromkeys(writes.get(name, []))),
         ))
     return out
 
@@ -247,20 +282,32 @@ def extract_custody(sources: list[tuple[str, str]]) -> dict:
                 acc.assets.append(asset)
 
     ledgers = list(acc.ledgers.values())
-    unwritten = [x.name for x in ledgers if not x.creditSites and not x.debitSites]
+    unwritten = [x.name for x in ledgers if x.classification == "unwritten"]
+    value_ledgers = [x for x in ledgers if x.classification == "value-ledger"]
+    counters = [x.name for x in ledgers if x.classification == "counter-or-config"]
     return {
         "ledgers": [x.to_dict() for x in ledgers],
         "custodiedAssets": [a.to_dict() for a in acc.assets],
         "summary": {
+            # Type-selected candidates. NOT the same as confirmed accounting:
+            # see valueLedgerCount.
             "ledgerCount": len(ledgers),
+            # Credited AND debited, so value demonstrably moves through them.
+            "valueLedgerCount": len(value_ledgers),
+            "valueLedgers": [x.name for x in value_ledgers],
+            # Assigned but never accumulated: a nonce, a counter, a config knob.
+            "counterOrConfig": counters,
             "assetKinds": sorted({a.kind for a in acc.assets}),
             # A ledger nothing writes is a finding, not a reason to hide the row.
             "unwrittenLedgers": unwritten,
             "note": (
-                "no value-holding state variable was found — this is 'nothing "
+                "no value-holding state variable was found. This is 'nothing "
                 "was located', not 'this contract holds no value'"
                 if not ledgers else
-                f"{len(ledgers)} ledger(s) located with their credit/debit sites"
+                f"{len(ledgers)} candidate(s) located by type, of which "
+                f"{len(value_ledgers)} are credited and debited and so hold "
+                f"value; {len(counters)} are assigned but never accumulated "
+                f"(counter or config) and {len(unwritten)} are never written"
             ),
         },
     }

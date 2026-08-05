@@ -315,7 +315,7 @@ def cluster_findings(
             "refutationRecommended": singleton_high,
             "reason": (
                 "single lane rated this Critical/High while every other lane "
-                "walked past the same code — refute before spending PoC effort"
+                "walked past the same code. Refute before spending PoC effort"
                 if singleton_high
                 else f"{len(lanes)} independent lane(s) reached this locus"
             ),
@@ -373,8 +373,8 @@ def build_convergence(
     notes: list[str] = []
     if not independent:
         notes.append(
-            f"only {len(lanes_seen)} lane(s) attributed — convergence is not a "
-            "signal here; it measures agreement between independent lanes"
+            f"only {len(lanes_seen)} lane(s) attributed, so convergence is not a "
+            "signal here. It measures agreement between independent lanes"
         )
     if unattributed:
         notes.append(
@@ -482,7 +482,7 @@ def run_lane_convergence(
         lanes_dispatched=lanes_dispatched,
     )
     _log(
-        f"{result['summary']['findings']} finding(s) → "
+        f"{result['summary']['findings']} finding(s) in "
         f"{result['summary']['clusters']} cluster(s); "
         f"max convergence {result['summary']['maxConvergence']}, "
         f"{result['summary']['singletonHighSeverity']} routed to refutation"

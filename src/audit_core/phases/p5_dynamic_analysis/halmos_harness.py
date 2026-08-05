@@ -36,7 +36,12 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     invariant_coverage,
     invariants_from_artefacts,
 )
-from audit_core.runner import run, save_raw
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    run,
+    save_raw,
+)
 
 _UINT_RE = re.compile(r"^uint(\d*)$")
 # Signed integers had no symbolic branch at all, so an `int256 delta` parameter
@@ -302,10 +307,10 @@ _HALMOS_INCONCLUSIVE_RE = re.compile(
     r"\[(?P<verdict>ERROR|TIMEOUT|UNKNOWN)\]\s*(?P<name>\w+)")
 _CEX_RE = re.compile(r"Counterexample:\s*(?P<model>.*)")
 _ANY_VERDICT_RE = re.compile(r"\[(?:PASS|FAIL|ERROR|TIMEOUT|UNKNOWN)\]\s*\w+")
-_CHECK_REL = "test/audit-core/HalmosChecks.t.sol"
+_CHECK_NAME = "HalmosChecks.t.sol"
 #: Where the harness is parked when ``halmos-cheatcodes`` is not resolvable —
 #: not a ``.sol`` path, so ``forge build`` never tries to compile it. (#2268)
-_CHECK_PARKED_REL = _CHECK_REL + ".disabled"
+_CHECK_PARKED_NAME = _CHECK_NAME + ".disabled"
 _INCONCLUSIVE = "inconclusive"
 
 
@@ -516,15 +521,38 @@ def write_halmos_harness(
     via ``status`` and ``blockedReason``. (#2268)
     """
     repo = Path(repo)
-    (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+    harness_dir = audit_core_test_dir(repo)
+    harness_dir.mkdir(parents=True, exist_ok=True)
     source = generate_halmos_tests(
         invariants, entry_points, contract, import_path,
         constructor_params=constructor_params, source_text=source_text)
     compilable = _halmos_cheatcodes_available(repo)
-    rel = _CHECK_REL if compilable else _CHECK_PARKED_REL
-    stale = repo / (_CHECK_PARKED_REL if compilable else _CHECK_REL)
+    name = _CHECK_NAME if compilable else _CHECK_PARKED_NAME
+    rel = audit_core_test_rel(repo, name)
+    stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
     stale.unlink(missing_ok=True)
-    (repo / rel).write_text(source)
+    (harness_dir / name).write_text(source)
+
+    # `_halmos_cheatcodes_available` is a proxy — it greps for the name in
+    # remappings.txt / foundry.toml — so it says "resolvable" for a repo where
+    # the import still does not compile. When it is wrong the harness lands as a
+    # live `.t.sol` and breaks `forge build` for the WHOLE repository, taking out
+    # the Foundry invariant campaign in the same phase and the target's own
+    # suite. That happened on sushi-trident: a previously parked harness was
+    # un-parked and the build went red. Ask the compiler instead of trusting the
+    # proxy, and park on failure — the same verify-then-roll-back contract the
+    # invariant suite runs under (#3313). (#3312)
+    build_error = ""
+    if compilable:
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import verify_build
+
+        ok, build_error = verify_build(repo)
+        if not ok:
+            (harness_dir / _CHECK_NAME).unlink(missing_ok=True)
+            compilable = False
+            name = _CHECK_PARKED_NAME
+            rel = audit_core_test_rel(repo, name)
+            (harness_dir / name).write_text(source)
     coverage = invariant_coverage(invariants)
     manifest = {
         "contract": contract,
@@ -540,8 +568,13 @@ def write_halmos_harness(
         "scaffoldPath": rel,
         "status": "generated" if compilable else "parked",
         "blockedReason": "" if compilable else (
+            f"the harness does not compile in this repo ({build_error}); parked "
+            f"at {audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot "
+            f"break `forge build` for the whole repository"
+            if build_error else
             "halmos-cheatcodes not resolvable in this repo; harness parked at "
-            f"{_CHECK_PARKED_REL} so it cannot break `forge build` "
+            f"{audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot break "
+            "`forge build` "
             "(fix: forge install a16z/halmos-cheatcodes)"),
     }
     return manifest
@@ -557,6 +590,7 @@ def run_halmos(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     timeout: int = 1800,
+    respect_primary: bool = True,
 ) -> dict:
     """Generate the symbolic harness and run ``halmos`` over it.
 
@@ -566,10 +600,39 @@ def run_halmos(
     ``violations`` and proved functions into ``provenProperties``. The harness is
     always written; the run degrades gracefully (``available: false``) when the
     binary is absent or *skip_tools* is set.
+
+    Halmos is the *fallback* prover: it duplicates much of Certora's coverage at
+    a far higher wall-clock cost, so ``run_formal_verify`` holds it back until
+    Certora fails to deliver a verdict. With *respect_primary* set (the default)
+    this tool applies that same policy when it is invoked directly — which it
+    routinely is, because it is a standalone MCP/CLI tool AND an expected p5
+    tool in the phase ledger, so the completeness contract asks an agent to run
+    it. The skip is recorded, which accounts for the tool and lets the phase
+    close on a decision rather than on a wasted campaign. Pass
+    ``respect_primary=False`` to run it regardless. (#3348)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     repo = Path(repo)
+    if respect_primary and not skip_tools:
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            PRIMARY,
+            primary_verdict_reason,
+        )
+        # "" means the primary DID deliver, so the fallback is not needed.
+        if not primary_verdict_reason(output_dir):
+            return {
+                "tool": "halmos", "available": False, "ran": False, "ok": False,
+                "skippedReason": (
+                    f"{PRIMARY} already delivered a usable verdict, and halmos is "
+                    f"the fallback: it duplicates much of that coverage at a much "
+                    f"higher wall-clock cost. It runs automatically when "
+                    f"{PRIMARY} degrades. Pass respect_primary=False to run it "
+                    f"anyway"
+                ),
+                "contract": "", "generatedFiles": [],
+                "violations": [], "provenProperties": [], "testRuns": [],
+            }
     result: dict = {
         "tool": "halmos", "available": False, "ran": False, "ok": False,
         "skippedReason": "", "contract": "", "generatedFiles": [],
@@ -610,6 +673,20 @@ def run_halmos(
         return result
     if shutil.which("halmos") is None:
         result["skippedReason"] = "halmos not found on PATH"
+        return result
+
+    # No machine-checked invariant AND no driven entry point means the harness
+    # holds only `todo_*` stubs the symbolic run never matches, so `--function
+    # check_` would return zero verdicts and read as a clean symbolic lane.
+    # (#3348)
+    if not manifest["machineChecked"] and not manifest["functions"]:
+        result["skippedReason"] = (
+            f"the harness carries no `check_` property: 0 of {len(invs)} "
+            f"invariant(s) were machine-checkable and no entry point was "
+            f"driveable, so halmos would return zero verdicts. This is "
+            f"UNDECIDED, not verified. Run "
+            f"`audit-core consolidate-invariants <repo>` first"
+        )
         return result
 
     result["available"] = True

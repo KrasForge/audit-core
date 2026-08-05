@@ -29,6 +29,59 @@ class ToolSpec:
     #: publishes bindings to npm/PyPI/crates but no executable at all, so a PATH
     #: probe reported "missing" on a machine where the tool was perfectly usable.
     module: str = ""
+    #: Arguments for the optional liveness probe (``deep=True``). Empty means
+    #: "do not probe" — for tools with no cheap no-op invocation.
+    liveness: tuple[str, ...] = ("--version",)
+
+
+# A tool can be on PATH and still be incapable of running: solgraph 1.0.2 dies
+# in `commander` before parsing argv, and threatspec dies importing the
+# `pkg_resources` that setuptools>=81 removed. Both answered `which`, so both
+# reported ✓ and were only discovered when a phase produced nothing.
+#
+# The probe cannot key on the exit code: plenty of healthy tools reject
+# `--version` outright (gambit answers "unexpected argument", c4udit "flag
+# provided but not defined"), and treating that as broken would be worse than
+# the bug. What separates the two cases is *where* the failure happens — a
+# startup crash unwinds through the interpreter and prints its stack, so
+# require a crash marker together with a frame marker from the same runtime.
+_PY_CRASH_MARKERS = ("ModuleNotFoundError", "ImportError", "SyntaxError")
+_NODE_CRASH_MARKERS = ("Cannot find module", "is not a function", "SyntaxError")
+_NODE_FRAME_MARKERS = ("node:internal/modules", "at Module._compile", "at require (")
+
+
+def _startup_failure(output: str) -> str:
+    """Why *output* shows the binary failing before it could do any work."""
+    if "Traceback (most recent call last):" in output:
+        for marker in _PY_CRASH_MARKERS:
+            if marker in output:
+                return f"python startup crash ({marker})"
+    if any(frame in output for frame in _NODE_FRAME_MARKERS):
+        for marker in _NODE_CRASH_MARKERS:
+            if marker in output:
+                return f"node startup crash ({marker})"
+    return ""
+
+
+def _liveness_error(spec: ToolSpec) -> str:
+    """Run *spec*'s liveness probe; return why it is unusable, else ``""``.
+
+    ``runner.run`` already swallows non-zero exits and timeouts, so only a
+    genuinely unexpected failure (an unreadable cwd, say) can raise here. That
+    is reported as no-error rather than as broken: a probe must not invent a
+    fault it did not observe.
+    """
+    if not spec.liveness:
+        return ""
+    from pathlib import Path
+
+    from audit_core.runner import run
+
+    try:
+        proc = run([spec.binary, *spec.liveness], Path.home(), timeout=20)
+    except OSError:
+        return ""
+    return _startup_failure((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
 
 def _importable(module: str) -> bool:
@@ -43,14 +96,14 @@ def _importable(module: str) -> bool:
 
 # Ordered phase labels for grouping/summary.
 PHASE_LABELS: dict[str, str] = {
-    "p0": "Phase 0 — Scoping",
-    "p1": "Phase 1 — Fingerprinting",
-    "p2": "Phase 2 — Threat modeling",
-    "p3": "Phase 3 — Automated triage",
-    "p4": "Phase 4 — Manual review",
-    "p5": "Phase 5 — Dynamic analysis",
-    "p6": "Phase 6 — Exploit development",
-    "p9": "Phase 9 — Remediation",
+    "p0": "Phase 0 scoping",
+    "p1": "Phase 1 fingerprinting",
+    "p2": "Phase 2 threat modeling",
+    "p3": "Phase 3 automated triage",
+    "p4": "Phase 4 manual review",
+    "p5": "Phase 5 dynamic analysis",
+    "p6": "Phase 6 exploit development",
+    "p9": "Phase 9 remediation",
 }
 
 
@@ -78,8 +131,15 @@ TOOLS: list[ToolSpec] = [
              install=f"pipx install mythril   (or {_INSTALLER})"),
     ToolSpec("Semgrep", "semgrep", "Static analysis", ("p3",),
              install=f"pipx install semgrep   (or {_INSTALLER})"),
+    # 4naly3er ships no `bin` entry — package.json exposes only the `yarn
+    # analyze` script — so the old `git clone && yarn` hint installed the repo
+    # and still left the PATH probe unsatisfiable. The recipe has to build the
+    # launcher too, and that launcher must write the report to stdout, because
+    # 4naly3er's `main` does `fs.writeFileSync('report.md', …)` and prints only
+    # its scope list. `npm install` is used over `yarn` since ts-node is a
+    # regular dependency, so no extra package manager is required.
     ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
-             install="git clone https://github.com/Picodes/4naly3er && yarn"),
+             install=f"{_INSTALLER}   (clone + npm install + a launcher script)"),
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
              install="go install github.com/byterocket/c4udit@latest"),
     ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
@@ -90,8 +150,6 @@ TOOLS: list[ToolSpec] = [
     # ── Bytecode ─────────────────────────────────────────────────────────
     ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})"),
-    ToolSpec("Panoramix", "panoramix", "Bytecode", ("p3",),
-             install=f"pipx install panoramix-decompiler   (or {_INSTALLER})"),
     # Ethpector pins mythril 0.22.40, which drags in pysha3 — unbuildable on
     # Python 3.12+ (it includes the removed pystrhex.h) — and py-evm 0.5.0a1,
     # which needs a pre-release of trie. Hence the explicit 3.10 + --prerelease;
@@ -106,8 +164,12 @@ TOOLS: list[ToolSpec] = [
     # probe, so audit-core consumes it as a Python library instead.
     ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
              install="pip install evmole", module="evmole"),
+    # `evm_cfg_builder.__main__` imports `pkg_resources` at module scope, which
+    # setuptools>=81 no longer ships, so a plain install lands a binary that
+    # dies on every invocation. The pin is part of the install, not an extra.
     ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
-             install=f"pipx install evm-cfg-builder   (or {_INSTALLER})"),
+             install=("pipx install evm-cfg-builder && pipx inject evm-cfg-builder "
+                      f"'setuptools<81'   (or {_INSTALLER})")),
     # No PyPI/npm package and the GitHub releases carry no assets, but the repo
     # commits a prebuilt artifact/EtherSolve.jar that runs on a modern JDK.
     # Building from source is not viable (gradle 6.3 + Java 8).
@@ -124,9 +186,15 @@ TOOLS: list[ToolSpec] = [
              install=f"npm install -g sol2uml   (or {_INSTALLER})"),
     ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
              install=f"npm install -g surya   (or {_INSTALLER})"),
-    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",),
-             install=f"npm install -g solgraph   (or {_INSTALLER})"),
+    # No install hint on purpose: solgraph is unmaintained (1.0.2, npm-published
+    # 2022-12-04) and its shipped `dist/bin.js` calls `commander.version()`,
+    # which stopped being a function in commander 7. It therefore dies at module
+    # load on any current Node, and `npm install -g solgraph` reinstalls exactly
+    # that. The deep probe reports it broken; sol2uml and surya cover the p1
+    # call graphs meanwhile.
+    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",)),
     # Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary, so
+    # `which` can never satisfy it and the liveness probe has nothing to run —
     # it could only ever report ✗ with no way to fix it.
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
              install=""),  # not on PyPI; the GitHub repo ships no pyproject.toml
@@ -187,8 +255,13 @@ TOOLS: list[ToolSpec] = [
     # completeness contract never prompted the auditor to install it. (#2325)
     ToolSpec("Scribble", "scribble", "Formal verification", ("p2", "p5"),
              install="npm install -g eth-scribble"),
+    # `solc-select use` is deliberately absent: since #3313 `smtcheck` picks the
+    # newest *cached* compiler the target's own pragmas admit and ignores which
+    # one PATH points at, so what matters is that the pinned version is
+    # installed, not that it is selected. One pinned 0.8.26 does not cover a
+    # `pragma solidity 0.8.7` target.
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
-             install="pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26"),
+             install="pipx install solc-select && solc-select install <the version the target's pragma pins>"),
     # ── Metrics ──────────────────────────────────────────────────────────
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
              install="cargo install tokei"),
@@ -218,10 +291,15 @@ TOOLS: list[ToolSpec] = [
     # gambit / universalmutator to score the suite", but none of the three had a
     # ToolSpec, so the instruction was unfollowable through /doctor or the p5
     # checklist. (#2323)
-    ToolSpec("Vertigo-rs", "vertigo-rs", "Coverage / mutation", ("p5",),
+    # One entry, probed on the `vertigo` binary, because the RareSkills fork
+    # keeps upstream's `eth-vertigo` dist name *and* its `vertigo` console
+    # script — no package anywhere produces a `vertigo-rs` executable, so the
+    # old separate "Vertigo-rs" spec probed a binary that could never exist and
+    # reported a permanent ✗. The abandoned PyPI eth-vertigo (1.3.0, last
+    # released 2021-01-31) is no longer offered: the install hint points at the
+    # maintained fork, which supersedes it in place.
+    ToolSpec("Vertigo-rs", "vertigo", "Coverage / mutation", ("p5",),
              install="pipx install git+https://github.com/RareSkills/vertigo-rs"),
-    ToolSpec("Vertigo", "vertigo", "Coverage / mutation", ("p5",),
-             install="pipx install eth-vertigo"),
     ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
              install="pipx install universalmutator"),
     # p3 too: `coverage_analysis` reads tarpaulin coverage, not only p1's
@@ -245,7 +323,7 @@ TOOLS: list[ToolSpec] = [
     # container without Node therefore reconciled those phases as complete
     # while the build/coverage lanes silently no-oped. (#3104)
     ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
-             install="install Node.js 18+ — npx ships with npm"),
+             install="install Node.js 18+, npx ships with npm"),
     # `npm` had no ToolSpec either, so the binary three lanes shell out to was
     # invisible to the same surfaces: p1 `dependency_scan` and p4
     # `check_dependency_cves` both run `npm audit`, and p3
@@ -254,7 +332,7 @@ TOOLS: list[ToolSpec] = [
     # reconciled those lanes as complete while they silently no-oped — a missing
     # dependency-CVE scan reading as "no CVEs". (#2469)
     ToolSpec("npm", "npm", "Toolchain", ("p1", "p3", "p4"),
-             install="install Node.js 18+ — npm ships with Node.js"),
+             install="install Node.js 18+, npm ships with Node.js"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
              install="cargo install bulloak"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
@@ -282,20 +360,49 @@ TOOLS: list[ToolSpec] = [
 ]
 
 
-def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
-    """Probe each tool — ``which`` on PATH, or an import for library-only tools."""
+def probe_tools(
+    tools: list[ToolSpec] | None = None,
+    *,
+    deep: bool = False,
+) -> list[dict]:
+    """Probe each tool — ``which`` on PATH, or an import for library-only tools.
+
+    With *deep*, every tool that PATH says is present is additionally run once
+    to check it can start. One that cannot is reported missing, with ``error``
+    naming the crash, because a tool that answers ``which`` and then dies is
+    indistinguishable from a working one in the ✓/✗ table this feeds.
+    """
     registry = TOOLS if tools is None else tools
-    return [
-        {
+    results = []
+    for t in registry:
+        available = _importable(t.module) if t.module else bool(which(t.binary))
+        row = {
             "name": t.name,
             "binary": t.binary,
             "category": t.category,
             "phases": list(t.phases),
-            "available": _importable(t.module) if t.module else which(t.binary),
+            "available": available,
             "install": t.install,
         }
-        for t in registry
+        results.append(row)
+
+    if not deep:
+        return results
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    probes = [
+        (row, t) for row, t in zip(results, registry, strict=True)
+        if row["available"] and not t.module
     ]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for (row, _), error in zip(
+            probes, pool.map(_liveness_error, [t for _, t in probes]), strict=True
+        ):
+            if error:
+                row["available"] = False
+                row["error"] = error
+    return results
 
 
 def _phase_summary(results: list[dict]) -> list[dict]:
@@ -333,11 +440,11 @@ def _phase_summary(results: list[dict]) -> list[dict]:
     return summary
 
 
-def report_dict(tools: list[ToolSpec] | None = None) -> dict:
+def report_dict(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> dict:
     """Structured report for ``--json`` / MCP consumption."""
     from audit_core.kernel import kernel_info
 
-    results = probe_tools(tools)
+    results = probe_tools(tools, deep=deep)
     available = sum(1 for r in results if r["available"])
     return {
         "tools": results,
@@ -350,9 +457,9 @@ def report_dict(tools: list[ToolSpec] | None = None) -> dict:
     }
 
 
-def format_report(tools: list[ToolSpec] | None = None) -> str:
+def format_report(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> str:
     """Human-readable ✓/✗ table, grouped by category *and* by phase."""
-    results = probe_tools(tools)
+    results = probe_tools(tools, deep=deep)
     lines: list[str] = []
 
     # Detailed table, grouped by category (each tool listed once).
@@ -371,7 +478,7 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
             # For a missing tool, show the one-line install hint so the report is
             # actionable — "how to install what's degraded", not just "what's degraded".
             if not r["available"] and r.get("install"):
-                lines.append(f"      → install: {r['install']}")
+                lines.append(f"      install: {r['install']}")
         lines.append("")
 
     # Per-phase ✓/✗ view. This section used to be counts only, so the report

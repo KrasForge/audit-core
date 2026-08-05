@@ -14,7 +14,10 @@ answers), ``engagement-terms`` (rules of engagement) and ``scope-signoff``
 (the client's sign-off record). (#2988)
 
 Each step is executed as a subprocess of the CLI, which reuses every handler's
-existing wiring and isolates failures.
+existing wiring and isolates failures — and, because it goes through the CLI's
+own dispatch, records itself in the phase ledger the phase-order gate reads. A
+sweep therefore leaves phases 0-3 accounted for *except* what it deliberately
+skipped, which is exactly what the operator has to decide about before phase 4.
 """
 
 from __future__ import annotations
@@ -128,8 +131,15 @@ def _run_step(
     repo: Path, output_dir: Path, cmd: str, skip_tools: bool
 ) -> tuple[bool, str]:
     argv = [
-        sys.executable, "-m", "audit_core.cli", cmd,
-        str(repo), "--output-dir", str(output_dir),
+        sys.executable, "-m", "audit_core.cli",
+        # The sweep is a *declared* partial run: it deliberately omits the four
+        # p0 producers that capture human-supplied engagement facts (above), so
+        # p0 is never closed and the phase-order gate would refuse the first p1
+        # step. Each step still records itself in the ledger, so the gate holds
+        # at the boundary that matters — the operator's own first phase-4
+        # command, which stays blocked until those omissions are run or waived.
+        "--allow-open-phases",
+        cmd, str(repo), "--output-dir", str(output_dir),
     ]
     if skip_tools and cmd in _SKIP_TOOLS_CMDS:
         argv.append("--skip-tools")
@@ -202,14 +212,14 @@ def _validation_record(output_dir: Path, after_phase: int) -> dict:
 def format_summary(summary: dict) -> str:
     """Human-readable run summary."""
     lines: list[str] = []
-    lines.append(f"Pipeline run — {summary['repo']}")
+    lines.append(f"Pipeline run: {summary['repo']}")
     lines.append(f"Output: {summary['outputDir']}")
     lines.append("")
     for s in summary["steps"]:
         mark = "✓" if s["ok"] else "✗"
         line = f"  {mark} [p{s['phase']}] {s['command']}"
         if not s["ok"]:
-            line += f"  — {s['error'].splitlines()[-1] if s['error'] else 'failed'}"
+            line += f": {s['error'].splitlines()[-1] if s['error'] else 'failed'}"
         lines.append(line)
     lines.append("")
     for v in summary["validations"]:

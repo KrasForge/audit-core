@@ -44,13 +44,13 @@ _FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
 _SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
 
 _SCHEMA_HINT: dict[str, str] = {
-    "title": "string — concise finding title",
-    "impact": "string — concrete, quantified where possible",
-    "description": "string — 1-2 paragraph narrative of the vulnerability",
-    "attackScenario": "string — the step-by-step exploit path",
-    "recommendation": "string — the concrete fix",
-    "executiveSummary": "string — (summary task) narrative of the engagement",
-    "systemOverview": "string — (summary task) what the system does + trust model",
+    "title": "string: concise finding title",
+    "impact": "string: concrete, quantified where possible",
+    "description": "string: 1-2 paragraph narrative of the vulnerability",
+    "attackScenario": "string: the step-by-step exploit path",
+    "recommendation": "string: the concrete fix",
+    "executiveSummary": "string: (summary task) narrative of the engagement",
+    "systemOverview": "string: (summary task) what the system does + trust model",
 }
 
 _INSTRUCTIONS = (
@@ -116,7 +116,7 @@ def prepare_report_writeup_tasks(
 
     note = (
         f"{len(tasks)} report-writeup task(s) prepared for the connected agent"
-        if tasks else "no report-prep findings — run 8A report-prep first"
+        if tasks else "no report-prep findings. Run 8A report-prep first"
     )
     _log(note)
     result = ReportWriteupTasks(
@@ -228,6 +228,7 @@ def apply_report_writeups(
     _log(notes)
     result = ReportWriteupApplyResult(
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+        proposals=props,
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +245,6 @@ def apply_report_writeups(
         )
         atomic_write_text(
             output_dir / "report-writeups-applied.json",
-            json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
+            json.dumps(result.to_dict(), indent=2) + "\n"
         )
     return {"report": report, "apply": result.to_dict()}

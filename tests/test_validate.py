@@ -50,11 +50,20 @@ class TestCleanTree:
         assert result["artefactsPresent"] <= result["artefactsExpected"]
         assert result["artefactsPresent"] == _templated_artefact_count()
 
-    def test_untemplated_artefacts_are_counted(self, tmp_path):
-        """Every declared artefact counts, template or not. (#2881, #2970)"""
+    def test_every_declared_artefact_is_counted(self, tmp_path):
+        """Every declared artefact counts, template or not. (#2881, #2970)
+
+        The backlog is empty now, so `expected` equals the template count
+        rather than exceeding it -- the original assertion (`>`) encoded the
+        backlog's existence, not the counting rule it was guarding. What must
+        hold is that nothing declared goes uncounted. (#3313)
+        """
         out = _init(tmp_path)
         result = validate_audit_output(out)
-        assert result["artefactsExpected"] > _templated_artefact_count()
+        from audit_core.mcp_server import _ARTIFACT_MAP
+
+        assert result["artefactsExpected"] >= _templated_artefact_count()
+        assert result["artefactsExpected"] >= len(_ARTIFACT_MAP)
 
     def test_broken_untemplated_artefact_is_not_clean(self, tmp_path):
         """A structurally broken untemplated artefact used to yield "No schema

@@ -127,7 +127,7 @@ def test_all_tools_registered() -> None:
         "assumption_liveness_analysis",
         "scenario_harness_generator",
         "standard_static_analyzers", "custom_pattern_matching",
-        "bytecode_evm_analysis", "viz_arch_extraction",
+        "bytecode_evm_analysis", "mythril_analysis", "viz_arch_extraction",
         "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
         # Registered in #3301 — sound-analysis passes that had no CLI subcommand
@@ -162,8 +162,9 @@ def test_all_tools_registered() -> None:
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
-        "test_prep", "test_workspace", "derive_invariants", "invariant_discharge",
-        "gen_invariants",
+        "test_prep", "test_workspace", "derive_invariants", "consolidate_invariants",
+        "invariant_suite", "invariant_discharge",
+
         "differential_harness",
         "metamorphic",
         "two_instance_harness",
@@ -191,6 +192,8 @@ def test_all_tools_registered() -> None:
         "apply_author_field_proposals",
         "prepare_finding_proposals",
         "apply_finding_proposals",
+        "prepare_invariant_expressions",
+        "apply_invariant_expressions",
         "prepare_severity_decisions",
         "apply_severity_decisions",
         "prepare_report_writeups",
@@ -212,6 +215,9 @@ def test_all_tools_registered() -> None:
         "tools_report",
         # phase-gating control tools (audit_core.mcp_phases)
         "list_tool_groups", "set_phase", "set_verbosity",
+        # phase-order gate (audit_core.phase_closure) — core, so a blocked
+        # phase can always be diagnosed and closed out from inside it.
+        "phase_status", "phase_waive",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
@@ -253,7 +259,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 107
+    assert len(_ARTIFACT_MAP) == 111
 
 
 def test_read_artifact_unknown() -> None:
@@ -853,7 +859,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 107
+        assert len(data["artifacts"]) == 111
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure
