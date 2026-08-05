@@ -193,11 +193,12 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics", ("p2",),
              install="npm install -g solidity-code-metrics"),
     # ── Threat modeling ──────────────────────────────────────────────────
-    ToolSpec("Threagile", "threagile", "Threat modeling", ("p2",)),  # docker image
-    ToolSpec("Threatspec", "threatspec", "Threat modeling", ("p2",),
-             install="pipx install threatspec"),
-    ToolSpec("STRIDE-GPT", "stride-gpt", "Threat modeling", ("p2",)),  # web app
-    ToolSpec("Horus", "horus", "Threat modeling", ("p2",)),  # research tool
+    # Generic enterprise threat-modeling tools (Threagile/Threatspec/STRIDE-GPT)
+    # and the Horus research tool were removed: STRIDE/DFD models map poorly to
+    # DeFi bug classes, none is an invokable PATH binary (docker image / web app
+    # / research code), and STRIDE-GPT duplicated the driving agent's own
+    # reasoning. SC-appropriate threat modeling is the p2 modules plus the
+    # comprehension aids cross-tagged from p1/p3 (Slither printers, Surya, …).
     ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
              install="pipx install slither-analyzer   (slither-check-erc)"),
     # ── Coverage / mutation / dependencies ───────────────────────────────
