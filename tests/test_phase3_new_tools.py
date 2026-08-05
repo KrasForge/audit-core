@@ -51,24 +51,90 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
 # ── 4naly3er parser ───────────────────────────────────────────────────────
 
 
+# Shaped exactly like 4naly3er's `analyze.ts` writes a report: an anchored
+# `###` heading per issue, then one fenced block per file in which `File:` is a
+# header for the `<line>: <source>` rows under it. The previous sample used a
+# `## [L-01]` heading and `- Found in <file>:<line>` bullets, which the tool has
+# never emitted — so these tests passed while every real report parsed to zero.
 ANALYSER_SAMPLE = """\
 # Report
 
-## [L-01] Unsafe ERC20 operation
 
-- Found in `src/Vault.sol`:42
+## Low Issues
+
+
+| |Issue|Instances|
+|-|:-|:-:|
+| [L-1](#L-1) | Unsafe ERC20 operation | 1 |
+### <a name="L-1"></a>[L-1] Unsafe ERC20 operation
+Return value not checked
+
+*Instances (1)*:
+```solidity
+File: src/Vault.sol
+
+42: token.transfer(to, amount);
+
+```
+
+## Medium Issues
+
+### <a name="M-1"></a>[M-1] Centralization risk
+
+*Instances (1)*:
+```solidity
+File: src/Token.sol
+
+10: function mint(address to) external onlyOwner {
+
+```
+
+## Non Critical Issues
+
+### <a name="NC-1"></a>[NC-1] Missing NatSpec
+
+*Instances (1)*:
+```solidity
+File: src/Utils.sol
+
+5: function helper() public {
+
+```
+
+## Gas Optimizations
+
+### <a name="GAS-1"></a>[GAS-1] Use calldata instead of memory
+
+*Instances (1)*:
+```solidity
+File: src/Router.sol
+
+20: function swap(uint[] memory path) external {
+
+```
+"""
+
+# The bullet form the parser also has to keep accepting.
+ANALYSER_LEGACY_SAMPLE = """\
+# Report
 
 ## [M-01] Centralization risk
 
 - Found in `src/Token.sol`:10
+"""
 
-## [NC-01] Missing NatSpec
+# 4naly3er's IssueTypes enum includes H; it must not land in the
+# `Informational` default.
+ANALYSER_HIGH_SAMPLE = """\
+### <a name="H-1"></a>[H-1] Arbitrary external call
 
-- Found in `src/Utils.sol`:5
+*Instances (1)*:
+```solidity
+File: src/Bridge.sol
 
-## [GAS-01] Use calldata instead of memory
+77: target.call(data);
 
-- Found in `src/Router.sol`:20
+```
 """
 
 
@@ -109,6 +175,42 @@ class TestParse4naly3er:
         findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
         vault = [f for f in findings if f.file == "src/Vault.sol"]
         assert vault[0].line == 42
+
+    def test_summary_table_is_not_a_finding(self):
+        """The `| [L-1](#L-1) | … |` index row precedes the issue bodies; it
+        must not be counted a second time."""
+        findings = _parse_4naly3er_md(ANALYSER_SAMPLE)
+        assert [f.detector for f in findings].count("4naly3er-L-1") == 1
+
+    def test_high_is_not_filed_as_informational(self):
+        findings = _parse_4naly3er_md(ANALYSER_HIGH_SAMPLE)
+        assert len(findings) == 1
+        assert findings[0].severity == "High"
+        assert findings[0].rawSeverity == "H"
+        assert findings[0].file == "src/Bridge.sol"
+        assert findings[0].line == 77
+
+    def test_legacy_bullet_form_still_parses(self):
+        findings = _parse_4naly3er_md(ANALYSER_LEGACY_SAMPLE)
+        assert len(findings) == 1
+        assert findings[0].file == "src/Token.sol"
+        assert findings[0].line == 10
+
+    def test_wrapped_snippet_line_is_not_an_instance(self):
+        """A multi-line snippet indents its continuations; source that starts
+        with `<digits>:` must not register as another instance."""
+        md = (
+            '### <a name="L-1"></a>[L-1] T\n\n'
+            "*Instances (1)*:\n"
+            "```solidity\n"
+            "File: src/A.sol\n"
+            "\n"
+            "10: function f() {\n"
+            "     11: not_a_real_instance();\n"
+            "```\n"
+        )
+        findings = _parse_4naly3er_md(md)
+        assert [f.line for f in findings] == [10]
 
 
 class TestRun4naly3er:

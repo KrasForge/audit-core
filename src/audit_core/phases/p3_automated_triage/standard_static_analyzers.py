@@ -1739,21 +1739,68 @@ def run_semgrep(
 
 # ── 4naly3er ───────────────────────────────────────────────────────────────
 
+# 4naly3er's `analyze.ts` emits each issue as
+#     ### <a name="NC-1"></a>[NC-1] <title>
+# and this matched only a bare ``## [NC-1] <title>``, which the tool has never
+# written — so every real report parsed to zero findings while the unit tests
+# passed against a sample invented in the same shape as the regex. Accept the
+# anchored form the generator actually produces, and stay lenient about the
+# heading depth and the anchor so an older report still parses.
 _ANALYSER_SEV_RE = re.compile(
-    r"^##\s+\[(?P<tag>[A-Z]+)-(?P<num>\d+)\]\s+(?P<title>.+)$",
+    r"^#{2,4}[ \t]+(?:<a\s+name=\"[^\"]*\"></a>[ \t]*)?"
+    r"\[(?P<tag>[A-Z]+)-(?P<num>\d+)\][ \t]+(?P<title>.+)$",
     re.MULTILINE,
 )
 
+# Instances are rendered as a fenced block per file:
+#     ```solidity
+#     File: contracts/Vault.sol
+#
+#     42: <source line>
+# so the file name is a header for the line numbers that follow it, not a
+# field repeated on each one. Both anchors must sit at column 0 — a wrapped
+# snippet line is indented, and stripping first would let source that happens
+# to start with ``<digits>:`` register as an instance.
+_ANALYSER_FILE_RE = re.compile(r"^File:[ \t]*(?P<file>\S+\.sol)[ \t]*$")
+_ANALYSER_SNIPPET_RE = re.compile(r"^(?P<line>\d+):[ \t]")
+
+# Older/hand-written reports put the location on a bullet instead.
 _ANALYSER_LOC_RE = re.compile(
     r"-\s+\*?\*?(?:Found in|File)?\*?\*?\s*`?(?P<file>[^\s`:]+\.sol)`?(?::(?P<line>\d+))?",
 )
 
+# `H` completes the set in 4naly3er's own `IssueTypes` enum. Without it a High
+# fell through the `.get(tag, "Informational")` default and was filed as
+# Informational — the one severity that must never be lost.
 _ANALYSER_SEV_MAP: dict[str, str] = {
+    "H": "High",
     "M": "Medium",
     "L": "Low",
     "NC": "Informational",
     "GAS": "Informational",
 }
+
+
+def _analyser_locations(body: str) -> list[tuple[str, int]]:
+    """The ``(file, line)`` pairs named in one 4naly3er issue body."""
+    found: list[tuple[str, int]] = []
+    current_file = ""
+    for raw in body.splitlines():
+        file_match = _ANALYSER_FILE_RE.match(raw)
+        if file_match:
+            current_file = file_match.group("file")
+            continue
+        snippet_match = _ANALYSER_SNIPPET_RE.match(raw)
+        if snippet_match and current_file:
+            found.append((current_file, int(snippet_match.group("line"))))
+            continue
+        bullet_match = _ANALYSER_LOC_RE.match(raw.strip())
+        if bullet_match:
+            found.append((
+                bullet_match.group("file"),
+                int(bullet_match.group("line") or 0),
+            ))
+    return found
 
 
 def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
@@ -1771,17 +1818,18 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
         raw_sev = tag
         canon_sev = _normalize_severity("4naly3er", _ANALYSER_SEV_MAP.get(tag, "Informational"))
         detector = f"4naly3er-{tag}-{sections[i + 1]}"
-        for m in _ANALYSER_LOC_RE.finditer(body):
+        locations = _analyser_locations(body)
+        for file_name, line_no in locations:
             findings.append(StaticAnalysisFinding(
                 detector=detector,
                 severity=canon_sev,
                 rawSeverity=raw_sev,
-                file=m.group("file"),
-                line=int(m.group("line")) if m.group("line") else 0,
+                file=file_name,
+                line=line_no,
                 description=title.strip()[:500],
                 confidence="",
             ))
-        if not _ANALYSER_LOC_RE.search(body):
+        if not locations:
             findings.append(StaticAnalysisFinding(
                 detector=detector,
                 severity=canon_sev,
