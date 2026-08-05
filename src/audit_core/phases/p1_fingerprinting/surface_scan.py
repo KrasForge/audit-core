@@ -1006,6 +1006,15 @@ def run_surface_scan(
     if not skip_tools and not scope_filtered and source_root_covers_scope:
         lang_key = "Rust" if is_soroban else "Solidity"
 
+        # ONE generic line counter per run (#3392). tokei and cloc answer the
+        # same question — lines of code per language — and this ran cloc whenever
+        # tokei's count came back 0. That count is 0 with tokei *present* and
+        # working whenever the repo's sources land under another language key, so
+        # two subprocesses ran for one fact. The fallback is now keyed on whether
+        # tokei ANSWERED, not on what it answered: a zero from a tool that ran is
+        # a measurement, and asking a second counter to disagree with it buys
+        # nothing. tokei is the primary because one invocation covers every
+        # language, where `_run_cloc` is invoked per-language.
         tokei_data = _run_tokei(source_root)
         if tokei_data:
             save_raw(output_dir, "tokei", json.dumps(tokei_data, indent=2))
@@ -1021,8 +1030,7 @@ def run_surface_scan(
             )
             if isinstance(lang_data, dict):
                 nsloc = lang_data.get("code") or 0
-
-        if nsloc == 0:
+        else:
             # Ask cloc for the language we are about to read back. (#3200)
             cloc_data = _run_cloc(source_root, lang_key)
             if cloc_data:

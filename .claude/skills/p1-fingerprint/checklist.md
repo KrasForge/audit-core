@@ -50,7 +50,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo-contract` (cargo-contract (ink!)) — install: `cargo install --force --locked cargo-contract`
 - [ ] `cargo-tarpaulin` (cargo-tarpaulin) — install: `cargo install cargo-tarpaulin`
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
-- [ ] `cloc` (cloc) — install: `npm install -g cloc`
+- [ ] `cloc` (cloc) — install: `npm install -g cloc   (fallback for tokei)`
 - [ ] `cosmwasm-check` (cosmwasm-check) — install: `cargo install cosmwasm-check`
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
 - [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`

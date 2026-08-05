@@ -258,10 +258,16 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install <the version the target's pragma pins>"),
     # ── Metrics ──────────────────────────────────────────────────────────
+    # The generic line counter. tokei is the PRIMARY: one invocation answers for
+    # every language, where cloc is invoked per-language. (#3392)
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
              install="cargo install tokei"),
+    # FALLBACK-ONLY. cloc answers the same question as tokei, so p1 runs it only
+    # when tokei is absent, never in addition — two counters for one fact is two
+    # subprocesses buying nothing. Installing neither is fine: the surface scan
+    # falls through to its native counter and still produces its artefact.
     ToolSpec("cloc", "cloc", "Metrics", ("p1",),
-             install="npm install -g cloc"),
+             install="npm install -g cloc   (fallback for tokei)"),
     # ONE tool, two phases (#3382). There used to be two entries sharing this
     # install hint but declaring different binaries, `solidity-metrics` for p1
     # and `solidity-code-metrics` for p2. The npm package's `bin` map is

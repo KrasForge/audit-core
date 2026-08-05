@@ -1186,3 +1186,37 @@ def test_a_report_without_a_totals_row_yields_nothing() -> None:
 
     assert parse_solidity_metrics("") == {}
     assert parse_solidity_metrics("no table here") == {}
+
+
+# ── one generic line counter per run (#3392) ─────────────────────────────────
+
+def test_cloc_does_not_run_when_tokei_answered(tmp_path: Path, monkeypatch) -> None:
+    # tokei and cloc answer the same question. This ran cloc whenever tokei's
+    # count came back 0 — which happens with tokei present and working, whenever
+    # the sources land under another language key — so two subprocesses ran for
+    # one fact. A zero from a tool that RAN is a measurement. (#3392)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    calls: list[str] = []
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: (calls.append("tokei"), {})[1] or {"inner": {}})
+    monkeypatch.setattr(ss, "_run_cloc", lambda root, lang="Solidity": calls.append("cloc"))
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A { uint256 x; }\n")
+    ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert "tokei" in calls
+    assert "cloc" not in calls, "cloc ran alongside tokei for the same fact"
+
+
+def test_cloc_runs_when_tokei_did_not_answer(tmp_path: Path, monkeypatch) -> None:
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    calls: list[str] = []
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: calls.append("tokei"))
+    monkeypatch.setattr(ss, "_run_cloc",
+                        lambda root, lang="Solidity": calls.append("cloc"))
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A { uint256 x; }\n")
+    ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert calls == ["tokei", "cloc"]
