@@ -1137,3 +1137,52 @@ def test_non_empty_result_clears_a_stale_coverage_note() -> None:
     fp = {"fingerprintCoverage": {"abiFingerprints": "no deployed bytecode"}}
     record_fingerprint_coverage(fp, "abiFingerprints", [object()], {"chains": []})
     assert fp["fingerprintCoverage"] == {}
+
+
+# ── solidity-code-metrics (#3382) ────────────────────────────────────────────
+
+_METRICS_REPORT = """
+| Type | File   | Logic Contracts | Interfaces | Lines | nLines | nSLOC | Comment Lines | Complex. Score | Capabilities |
+| ---- | ------ | --------------- | ---------- | ----- | ------ | ----- | ------------- | -------------- | ------------ |
+| 📝 | A.sol | 1 | **** | 2 | 2 | 2 | **** | 4 | **** |
+| 📝 | **Totals** | **3** | **1** | **210**  | **200** | **150** | **40** | **97** | **** |
+"""
+
+
+def test_metrics_totals_row_is_parsed() -> None:
+    # The tool emits MARKDOWN, not JSON: its whole option set is --help,
+    # --verbose, --html, --scope-file. The p1 path passed `--json` (an unknown
+    # option the tool warns about and ignores) and then json.loads'd the report,
+    # so the complexity metrics were empty on every run. (#3382)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    got = parse_solidity_metrics(_METRICS_REPORT)
+    assert got == {
+        "logicContracts": 3, "interfaces": 1, "lines": 210, "nLines": 200,
+        "nSLOC": 150, "commentLines": 40, "complexityScore": 97,
+    }
+
+
+def test_an_unmeasured_cell_is_omitted_not_zeroed() -> None:
+    # The tool renders a blank cell as `****`. "the tool reported no interfaces"
+    # and "this contract has zero interfaces" are different facts, and only the
+    # second is a measurement.
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    report = _METRICS_REPORT.replace("| **1** | **210**", "| **** | **210**")
+    got = parse_solidity_metrics(report)
+    assert "interfaces" not in got
+    assert got["logicContracts"] == 3
+
+
+def test_a_report_without_a_totals_row_yields_nothing() -> None:
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    assert parse_solidity_metrics("") == {}
+    assert parse_solidity_metrics("no table here") == {}

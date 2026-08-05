@@ -119,11 +119,15 @@ _INSTALLER = "bash scripts/install-audit-toolchains.sh"
 
 TOOLS: list[ToolSpec] = [
     # ── Static analysis ──────────────────────────────────────────────────
-    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p3", "p4"),
+    # p2 is a CROSS-TAG, not a move (#3379): Slither's *printers*
+    # (inheritance-graph, call-graph, data-dependency, function-summary) are the
+    # classic model-comprehension aids, and `set_phase("p2")` surfaced none of
+    # the tools that most help build a threat model. The detectors stay p1/p3/p4.
+    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p2", "p3", "p4"),
              install=f"pipx install slither-analyzer   (or {_INSTALLER})"),
     ToolSpec("Aderyn", "aderyn", "Static analysis", ("p3",),
              install=f"cargo install aderyn   (or {_INSTALLER})"),
-    ToolSpec("Wake", "wake", "Static analysis", ("p3",),
+    ToolSpec("Wake", "wake", "Static analysis", ("p2", "p3"),
              install=f"pipx install eth-wake   (or {_INSTALLER})"),
     ToolSpec("Solhint", "solhint", "Static analysis", ("p3",),
              install=f"npm install -g solhint   (or {_INSTALLER})"),
@@ -172,9 +176,9 @@ TOOLS: list[ToolSpec] = [
                       "ethersolve/EtherSolve.jar \"$@\"\\n' > ~/.local/bin/ethersolve "
                       "&& chmod +x ~/.local/bin/ethersolve")),
     # ── Visualization ────────────────────────────────────────────────────
-    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1",),
+    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1", "p2"),
              install=f"npm install -g sol2uml   (or {_INSTALLER})"),
-    ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
+    ToolSpec("Surya", "surya", "Visualization", ("p1", "p2", "p3"),
              install=f"npm install -g surya   (or {_INSTALLER})"),
     # Solgraph was removed with the rest of the dead engines: unmaintained since
     # 1.0.2 (npm, 2022-12-04) and its shipped `dist/bin.js` calls a
@@ -230,7 +234,10 @@ TOOLS: list[ToolSpec] = [
     # ── Formal verification ──────────────────────────────────────────────
     ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5"),
              install=f"pipx install halmos   (or {_INSTALLER})"),
-    ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",),
+    # p2 as well as p5 (#3380): a CVL spec is *authored* against the trust
+    # boundaries and invariants p2 derives, and surfacing the prover only at p5
+    # put spec authoring after the phase that produces what the spec says.
+    ToolSpec("Certora", "certoraRun", "Formal verification", ("p2", "p5"),
              install="pipx install certora-cli   (needs CERTORAKEY)"),
     # p5 too: `manual_dynamic_analysis` drives kontrol alongside the other
     # formal backends, not only p2's `threat_tooling`.
@@ -255,9 +262,16 @@ TOOLS: list[ToolSpec] = [
              install="cargo install tokei"),
     ToolSpec("cloc", "cloc", "Metrics", ("p1",),
              install="npm install -g cloc"),
-    ToolSpec("solidity-metrics", "solidity-metrics", "Metrics", ("p1",),
-             install="npm install -g solidity-code-metrics"),
-    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics", ("p2",),
+    # ONE tool, two phases (#3382). There used to be two entries sharing this
+    # install hint but declaring different binaries, `solidity-metrics` for p1
+    # and `solidity-code-metrics` for p2. The npm package's `bin` map is
+    # `{"solidity-code-metrics": "src/cli.js"}` — it ships that name only — so
+    # p1's `which("solidity-metrics")` could never succeed and its complexity /
+    # nSLOC path was permanently degraded. Silently: graceful degradation turns a
+    # wrong binary NAME into an ordinary "tool not installed" skip, so the
+    # artefact was empty and nothing said why.
+    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics",
+             ("p1", "p2"),
              install="npm install -g solidity-code-metrics"),
     # ── Threat modeling ──────────────────────────────────────────────────
     # Generic enterprise threat-modeling tools (Threagile/Threatspec/STRIDE-GPT)

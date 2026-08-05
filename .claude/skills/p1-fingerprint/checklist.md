@@ -66,7 +66,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2seq` (sol2seq)
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `solidity-metrics` (solidity-metrics) — install: `npm install -g solidity-code-metrics`
+- [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `stellar` (Stellar CLI) — install: `cargo install --locked stellar-cli`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`

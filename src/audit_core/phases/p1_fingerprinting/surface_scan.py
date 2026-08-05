@@ -466,32 +466,76 @@ def _run_forge_doc(repo: Path, output_dir: Path) -> str | None:
     return None
 
 
-# ── solidity-metrics ──────────────────────────────────────────────────────
+# ── solidity-code-metrics ─────────────────────────────────────────────────
+
+
+#: The `Totals` row of solidity-code-metrics' scope table, in column order. The
+#: tool emits **Markdown**, not JSON — its whole option set is `--help`,
+#: `--verbose`, `--html`, `--scope-file`.
+_METRICS_COLUMNS = (
+    "logicContracts", "interfaces", "lines", "nLines", "nSLOC",
+    "commentLines", "complexityScore",
+)
+_METRICS_TOTALS_RE = re.compile(r"^\|[^|]*\|\s*\*\*Totals\*\*\s*\|(.+)\|\s*$",
+                                re.MULTILINE)
+
+
+def parse_solidity_metrics(text: str) -> dict:
+    """The `Totals` row of a solidity-code-metrics report, as numbers. Pure.
+
+    The tool has no JSON output, so the report is parsed. A cell the tool leaves
+    blank is rendered `****` and is *omitted* rather than read as zero: "the
+    tool reported no interfaces" and "this contract has zero interfaces" are
+    different facts, and only the second one is a measurement.
+    """
+    match = _METRICS_TOTALS_RE.search(text or "")
+    if match is None:
+        return {}
+    cells = [c.strip().strip("*").strip() for c in match.group(1).split("|")]
+    out: dict[str, int] = {}
+    for name, cell in zip(_METRICS_COLUMNS, cells, strict=False):
+        try:
+            out[name] = int(cell)
+        except ValueError:
+            continue  # `****` — not measured, so not recorded
+    return out
 
 
 def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
-    """Run ``solidity-metrics`` and return parsed JSON, or None."""
-    if not which("solidity-metrics"):
-        _log("solidity-metrics not found, skipping")
+    """Run ``solidity-code-metrics`` and return its totals, or None.
+
+    Two bugs sat on top of each other here, and graceful degradation hid both as
+    an ordinary "tool not installed" skip, so p1's complexity / nSLOC path was
+    permanently empty and nothing said why. (#3382)
+
+    First the binary name: this probed `solidity-metrics`, which nothing
+    installs. The npm package's `bin` map is
+    `{"solidity-code-metrics": "src/cli.js"}` — that name and no other, so
+    `which` could never succeed.
+
+    Then the interface: the invocation passed `--json`, which the tool does not
+    have (it warns `Unknown option '--json'` and carries on). It emits Markdown.
+    So even with the name fixed, `json.loads` failed on every run and the result
+    was still None. Fixing only the name would have moved the silence one layer
+    down, which is why the acceptance for #3382 is *non-empty metrics*, not a
+    passing probe.
+    """
+    if not which("solidity-code-metrics"):
+        _log("solidity-code-metrics not found, skipping")
         return None
-    _log("solidity-metrics")
+    _log("solidity-code-metrics")
     sol_files = list(source_root.rglob("*.sol"))
     if not sol_files:
         return None
     r = run(
-        ["solidity-metrics"] + [str(f) for f in sol_files] + ["--json"],
+        ["solidity-code-metrics"] + [str(f) for f in sol_files],
         cwd=source_root,
         timeout=120,
     )
     if r.returncode != 0 or not r.stdout:
         return None
-    try:
-        data = json.loads(r.stdout)
-        save_raw(output_dir, "solidity-metrics", json.dumps(data, indent=2))
-        return data
-    except json.JSONDecodeError:
-        save_raw(output_dir, "solidity-metrics", r.stdout)
-        return None
+    save_raw(output_dir, "solidity-metrics", r.stdout)
+    return parse_solidity_metrics(r.stdout) or None
 
 
 # ── content scanning ────────────────────────────────────────────────────────
