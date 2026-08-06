@@ -32,7 +32,7 @@ Coordinate the Phase 5 specialists — the harness engineer runs first, then fan
 - `invariant-harness-engineer` — the compiling, runnable invariant + handler suite
 - `fuzzing-engineer` — Foundry invariant-fuzz baseline (+ Echidna/Medusa when present) + counterexample triage
 - `formal-verifier` — Halmos/SMTChecker/Certora/Scribble on critical properties
-- `mutation-coverage-analyst` — surviving mutants, coverage gaps, gas-DoS, fork tests
+- `mutation-coverage-analyst` — surviving mutants, coverage gaps, gas-DoS, fork tests. After `mutation_test` builds the plan, run `invariant_kill_rate` over the **same** plan: it scores audit-core's *generated* invariants rather than the target's suite, and a mutant no invariant kills is a derivation gap to report, not a test gap (#3372)
 
 **Completeness:** drive **all three** technique families — fuzzing (Echidna/Medusa), symbolic/formal (Halmos/SMTChecker/Certora/Scribble), and robustness (mutation/gas-DoS/fork) — not just whichever is easiest. A family is skipped only when its whole toolchain is missing (which the Phase-0 pre-flight should have installed); record which ran vs. skipped before you synthesize.
 

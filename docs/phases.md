@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 236 MCP tools
-and 235 core CLI subcommands, or 386 with the 11 non-EVM packs, including 70
+sequences the tools and interprets the artifacts. The surface is large: 238 MCP tools
+and 237 core CLI subcommands, or 390 with the 11 non-EVM packs, including 70
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -326,6 +326,7 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose-then-apply bridge for finding write-ups |
 | `lane_briefing` | Each lane's slice of the target, derived from its own source with the `file:line` that produced every lead, so a lane starts from evidence rather than a generic lens |
 | `lane_convergence` | Clusters findings that several lanes reached independently, so agreement between lanes is visible instead of arriving as duplicates |
+| `merge_lane_shards` | Folds every per-lane shard into the shared p4 artefacts as the **single writer**, allocating every id once. Needed only when the lanes run in separate containers: the recorders' `artifact_lock` is a per-host primitive, so it does not serialise them (#3330) |
 
 **Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
 `review_planning`), the triaged queue from `p3_automated_triage/triage.json`,
@@ -371,7 +372,7 @@ drive the fuzzers/provers, and triage counterexamples into confirmed findings.
 | Prep / workspace | `test_prep`, `test_workspace`, `test_results` |
 | Invariant suite | `gen_invariants` (emits a runnable Foundry invariant suite under `<repo>/test/audit-core/`, seeded from the protocol's real actors/functions/invariants) |
 | Symbolic / formal | `halmos_check`, `certora_prep`, `scribble_arm`, `formal_verify` (`smtcheck` moved to p3: what it emits is per-line triage, not a property discharge) |
-| Robustness | `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim` |
+| Robustness | `mutation_test`, `invariant_kill_rate`, `gas_dos_test`, `fork_test`, `incentive_sim` |
 | Fuzzing | **baseline: Foundry's built-in invariant fuzzer** (`test_results` runs `forge test` over the generated suite, needs only `forge`, no echidna/medusa/halmos). Echidna / medusa layer on deeper campaigns via `test_workspace` when present |
 
 **Consumes:** invariants/untested properties from `p2_threat_modeling/invariants.json` and

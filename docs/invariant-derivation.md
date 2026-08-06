@@ -213,6 +213,37 @@ only — informational artifacts stay resource-pull):
 - **#3370** — route finding-bearing artifacts (`two-instance-harness` violations,
   `value-flow-completeness` missing-mechanism entries) into the finding stream.
 
+## How a derivation method is evaluated
+
+Two numbers, and **neither depends on the corpus**:
+
+| Axis | Question | Tool |
+|---|---|---|
+| False-positive rate (#3304) | does the method fire on correct code? | `detector_benchmark` / the family's own FP measurement |
+| Mutant kill-rate (#3372) | does the method catch an injected bug? | `invariant_kill_rate` |
+
+Corpus recall (#3305) is the third number and the weakest of the three here: it
+is bounded by corpus coverage (92 of 102 Web3Bugs targets are unrun) and is
+undefined for a target nobody labelled. Kill-rate seeds the fault itself, so it
+is measurable on **any** target: run `mutation_test` to build the plan, then
+`invariant_kill_rate` to drive it against the *generated* harness and report
+which invariants kill each mutant.
+
+- A mutant no invariant kills is a coverage gap **in the derivation**, not in the
+  target's tests, and is the concrete lead for a new family or a manual
+  invariant.
+- The score is attributed **per method** (`perMethod`), which is what makes it a
+  gate rather than a vanity number: `gate.methodsUnmeasured` names every method
+  shipping without one.
+- It cross-checks `invariant_discharge` (#3369): a candidate discharge calls a
+  **tautology** must kill zero mutants. A tautology that kills, or a contingent
+  that kills nothing, is a bug in one of the two passes, and the artefact flags
+  it rather than deciding which.
+
+**The rule:** no new derivation method from the #3351-#3366 set ships without
+both numbers. An unmeasured method reports `killRate: null` — unmeasured, never
+zero.
+
 ## Open work
 
 Grouped by thread. Reframed issues (⟳) build on an existing unwired module rather

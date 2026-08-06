@@ -3269,6 +3269,102 @@ class MutationResults(_Artefact):
     notes: str = ""
 
 
+# ── Phase 5.10b — invariant-kill-rate.json (#3372) ───────────────────────
+# `mutation_testing` measures the TARGET's test-suite adequacy. This measures
+# audit-core's own *generated invariants*: seed a fault, ask whether a derived
+# invariant catches it. Unlike corpus recall (#3305) it needs no labelled ground
+# truth, so it scores the derivation layer on any target at all.
+
+
+# mutable builder: one row per planned mutant, created up front so the plan is
+# emitted even when nothing runs, then stamped with its verdict as the campaign
+# reaches it. Building the plan twice (once to report, once to score) is how the
+# offline output and the measured output drift apart.
+@dataclass
+class MutantKill:
+    """One mutant, and which generated invariants killed it."""
+
+    mutantId: str = ""
+    file: str = ""
+    line: int = 0
+    operator: str = ""
+    snippet: str = ""
+    #: killed | survived | not-run | unapplied. ``survived`` is a coverage gap
+    #: in the DERIVATION, not in the target's tests.
+    status: str = "not-run"
+    killedBy: list[str] = field(default_factory=list)   # invariant ids
+
+
+@dataclass
+class InvariantKillScore:
+    invariantId: str = ""
+    function: str = ""
+    #: The derivation method(s) that produced this invariant, so the score can
+    #: be attributed to a method rather than only to the whole layer.
+    methods: list[str] = field(default_factory=list)
+    mutantsKilled: int = 0
+    killRate: float | None = None
+
+
+@dataclass
+class MethodKillScore:
+    """The gate number: a derivation method's measured mutant kill-rate."""
+
+    method: str = ""
+    invariants: int = 0
+    mutantsKilled: int = 0
+    killRate: float | None = None
+
+
+@dataclass
+class DischargeCrossCheck:
+    """Discharge verdict vs. measured kills, for one invariant.
+
+    An independent confirmation in both directions: a candidate discharge calls
+    a **tautology** checks nothing, so it must kill zero mutants, and a
+    **contingent** one that kills nothing is suspicious. A divergence is a bug in
+    one of the two passes, and which one is not decidable from here. (#3369)
+    """
+
+    invariantId: str = ""
+    verdict: str = ""
+    mutantsKilled: int = 0
+    divergence: bool = False
+    note: str = ""
+
+
+@dataclass
+class InvariantKillRate(_Artefact):
+    #: run | planned | no-mutants | no-invariants. ``planned`` means the plan
+    #: below stands and the score is UNMEASURED, never zero.
+    status: str = "planned"
+    skippedReason: str = ""
+    degraded: bool = True
+    driver: str = ""                 # what executed the mutants
+    invariantsPlanned: int = 0
+    invariantsScored: int = 0
+    mutantsPlanned: int = 0
+    mutantsScored: int = 0
+    mutantsKilled: int = 0
+    #: killed / scored. ``None`` when nothing was executed — the difference
+    #: between "our invariants kill 0%" and "we never measured".
+    invariantKillRate: float | None = None
+    perMutant: list[MutantKill] = field(default_factory=list)
+    perInvariant: list[InvariantKillScore] = field(default_factory=list)
+    perMethod: list[MethodKillScore] = field(default_factory=list)
+    #: Mutants no invariant killed. Each is a lead: add a family, or a manual
+    #: invariant. Not a test-suite gap.
+    unkilled: list[MutantKill] = field(default_factory=list)
+    dischargeCrossCheck: list[DischargeCrossCheck] = field(default_factory=list)
+    #: Properties that do not HOLD on the unmutated tree, so they cannot
+    #: distinguish a mutant from the original and are excluded from scoring.
+    excludedInvariants: list[dict] = field(default_factory=list)
+    #: The #3304-parallel gate: which derivation methods carry a measured
+    #: kill-rate and which do not.
+    gate: dict = field(default_factory=dict)
+    notes: str = ""
+
+
 # ── Phase 5.11 — Dynamic Gas & DoS Testing ───────────────────────────────
 
 
@@ -5089,6 +5185,49 @@ class ProvenInvariant:
 class UntestedInvariants(_Artefact):
     invariants: list[UntestedInvariant] = field(default_factory=list)
     provenProperties: list[ProvenInvariant] = field(default_factory=list)
+
+
+# ── Phase 4C — lane-shard-merge.json (#3330) ─────────────────────────────
+# `flock` serialises the p4 recorders on ONE host (#3300) and does nothing for
+# lanes in separate containers against a network-backed store. Each lane writes
+# its own shard, which no other writer can touch, and this records what the
+# single-writer merge folded back in.
+
+
+@dataclass
+class LaneShardSummary:
+    """What one lane's shard contributed to the merge."""
+
+    lane: str = ""
+    writer: str = ""       # host+pid that produced the shard
+    path: str = ""
+    findings: int = 0
+    sites: int = 0
+    candidates: int = 0
+    invariants: int = 0
+
+
+@dataclass
+class LaneShardMerge(_Artefact):
+    #: ``run`` when there were shards (readable or not); ``no-shards`` when
+    #: there were none, which is the normal single-host case rather than a
+    #: failure.
+    status: str = "no-shards"
+    shards: list[LaneShardSummary] = field(default_factory=list)
+    merged: int = 0
+    findings: int = 0
+    sites: int = 0
+    candidates: int = 0
+    invariants: int = 0
+    #: Shards that could not be parsed. Their lanes' records are **missing** from
+    #: this run, so this list is the loudest field here.
+    unreadableShards: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    #: "empty != clean": a merge that folded nothing because every shard was
+    #: unreadable must not read like one that folded nothing because there was
+    #: nothing to fold.
+    degraded: bool = False
+    notes: str = ""
 
 
 # ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────

@@ -1,11 +1,14 @@
 # External tools
 
-`audit-core` orchestrates 60+ industry analysis tools but bundles none of
-them. Every wrapped binary is optional: the framework is offline-first and
-its own phases never require an external tool to be present. When a tool is
-missing the wrapping subcommand no-ops with a `skippedReason` and the run keeps
-going, so audit-core works on a bare machine and gets richer as you install
-tools.
+<!-- BEGIN GENERATED: external-tools-intro (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
+
+`audit-core` orchestrates 59 industry analysis tools but bundles none of them.
+Every wrapped binary is optional: the framework is offline-first and its own
+phases never require an external tool to be present. When a tool is missing
+the wrapping subcommand no-ops with a `skippedReason` and the run keeps going,
+so audit-core works on a bare machine and gets richer as you install tools.
+
+<!-- END GENERATED: external-tools-intro -->
 
 This page is the authoritative inventory (the source of truth is
 `src/audit_core/tools_report.py`), the graceful-degradation contract, how to
@@ -29,16 +32,28 @@ audit-core tools          # ✓/✗ table grouped by category, then by phase
 audit-core tools --json   # structured: {tools[], phaseSummary[], available, total}
 ```
 
-The report groups every tool by category, shows the binary probed on `PATH`,
-the phases that invoke it, and (for every *missing* tool) a one-line
-`→ install:` hint (empty only for proprietary / license-gated / manual-download
-tools). It then repeats the ✓/✗ marks **grouped by the phase that invokes
-each** — the view the Phase-0 pre-flight reconciles against — and closes with a
-grand total (`Total: X/62 external tools installed`). The install hint is what
-makes the
+The report opens with the **platform** it measured on (`linux-aarch64`, …),
+groups every tool by category, shows the binary probed on `PATH`, the phases
+that invoke it, and (for every *missing* tool) a one-line `install:` hint (empty
+only for proprietary / license-gated / manual-download tools). It then repeats
+the ✓/✗ marks **grouped by the phase that invokes each** — the view the Phase-0
+pre-flight reconciles against — and closes with a grand total
+(`Total: X/N external tools installed`). The install hint is what makes the
 Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
 just that it exists. In the `--json` / MCP payload the same hint rides each
 tool record as an `install` field.
+
+**A gap this architecture cannot close is marked as such.** Release-binary
+tools are published per `(os, machine)` pair, so on a non-x86_64 host a bare ✗
+conflates "never requested", "install failed" and "no build exists for this
+machine" — and only the last cannot be fixed by re-running the installer. The
+installer probes the arch-specific asset URLs, records what it observed
+(`$XDG_STATE_HOME/audit-core/toolchain-install.json`, overridable with
+`AUDIT_CORE_TOOLCHAIN_REPORT`), and `audit-core tools` reads it back: such a
+tool prints an `unavailable:` line **instead of** an install hint, and the
+report closes with a `No build for <platform>:` roll-up. Nothing is asserted
+about anyone's release pipeline — a tool the installer never attempted stays a
+plain ✗. See [#3328](https://github.com/KrasForge/audit-core/issues/3328).
 
 > **Naming gotcha: `tools` vs `doctor`.** The external-tool availability report
 > is `audit-core **tools**` (CLI) / `tools_report` (MCP) / `/doctor` (slash
@@ -75,11 +90,15 @@ external binaries. They are pure reasoning/reporting phases and never degrade.
 
 ---
 
+<!-- BEGIN GENERATED: external-tools-registry (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
+
 ## The registry, by category
 
 The categories and phase wiring below are exactly those in
-`tools_report.py::TOOLS`. Phase numbers map to the pipeline (`0`=scoping …
-`9`=remediation); a tool listed for several phases is reused across them.
+`tools_report.py::TOOLS` — this section is generated from that registry, so a
+tool added or removed there updates this page by regeneration rather than by
+hand. Phase numbers map to the pipeline (`0`=scoping … `9`=remediation); a
+tool listed for several phases is reused across them.
 
 ### Static analysis (11)
 
@@ -97,7 +116,7 @@ The categories and phase wiring below are exactly those in
 | Olympix | `olympix` | 3 | AI-assisted vulnerability detection |
 | CodeQL | `codeql` | 3 | Semantic code-query engine (data-flow queries) |
 
-### Bytecode (7)
+### Bytecode (4)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -106,7 +125,7 @@ The categories and phase wiring below are exactly those in
 | evm-cfg-builder | `evm-cfg-builder` | 1, 3 | Control-flow-graph recovery from bytecode |
 | Ethersolve | `ethersolve` | 1, 3 | CFG + opcode-level bytecode analysis |
 
-### Visualization (4)
+### Visualization (3)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -115,15 +134,16 @@ The categories and phase wiring below are exactly those in
 | sol2seq | `sol2seq` | 1 | Sequence diagrams from Solidity call flows |
 
 > Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary.
-> Solgraph was removed: unmaintained since 2022 and it crashes at module load on
-> any current Node, so no install could make it run.
+> Solgraph was removed: unmaintained since 2022 and it crashes at module load
+> on any current Node, so no install could make it run.
 
-### Dynamic / fuzzing (7)
+### Dynamic / fuzzing (8)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Foundry (forge) | `forge` | 0, 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness, the runtime backbone |
+| Foundry (forge) | `forge` | 0, 1, 3, 4, 5, 6 | Compile / test / invariant-fuzz / fork harness, the runtime backbone |
 | Echidna | `echidna` | 2, 5 | Property-based fuzzer |
+| Anvil | `anvil` | 5, 6 | Local EVM / mainnet-fork node behind the posture-B fork harness |
 | Medusa | `medusa` | 2, 5 | Parallelized, coverage-guided fuzzer |
 | fuzz-utils | `fuzz-utils` | 5 | Generate Foundry unit tests from fuzzer corpora |
 | ityfuzz | `ityfuzz` | 2 | Snapshot-based hybrid (concolic) fuzzer |
@@ -131,9 +151,10 @@ The categories and phase wiring below are exactly those in
 | Ape | `ape` | 5 | Python smart-contract testing / dev framework |
 
 > InvCon+, InvSol and Trace2Inv were removed: academic research code with no
-> install path. Their technique — Daikon-style dynamic invariant mining over real
-> transaction histories — is implemented in-tree instead
-> (`logic/absint/invariant_synth`), so the capability is owned, not shelled out.
+> install path. Their technique, Daikon-style dynamic invariant mining over
+> real transaction histories, is implemented in-tree instead
+> (`logic/absint/invariant_synth`), so the capability is owned, not shelled
+> out.
 
 ### Formal verification (6)
 
@@ -143,7 +164,7 @@ The categories and phase wiring below are exactly those in
 | Certora | `certoraRun` | 5 | Commercial formal verification (CVL specs) |
 | Kontrol | `kontrol` | 2, 5 | K/KEVM symbolic testing of Foundry tests |
 | Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
-| Scribble | `scribble` | 2 | Spec-annotation to runtime-assertion instrumentation |
+| Scribble | `scribble` | 2, 5 | Spec-annotation to runtime-assertion instrumentation |
 | solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
 
 ### Metrics (4)
@@ -161,17 +182,19 @@ The categories and phase wiring below are exactly those in
 |---|---|---|---|
 | erc20-verifier | `erc20-verifier` | 2 | Formal ERC-20 compliance verifier (Slither-based) |
 
-> Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the Horus
-> research tool were removed: STRIDE/DFD models map poorly to DeFi bug classes,
-> none is an invokable PATH binary, and STRIDE-GPT duplicated the driving agent's
-> own reasoning. SC-appropriate threat modeling is the in-tree p2 modules plus the
-> comprehension aids (Slither printers, Surya, sol2uml).
+> Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the
+> Horus research tool were removed: STRIDE/DFD models map poorly to DeFi bug
+> classes, none is an invokable PATH binary, and STRIDE-GPT duplicated the
+> driving agent's own reasoning. SC-appropriate threat modeling is the in-tree
+> p2 modules plus the comprehension aids (Slither printers, Surya, sol2uml).
 
-### Coverage / mutation (2)
+### Coverage / mutation (4)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Gambit | `gambit` | 3 | Solidity mutation generator (Certora) |
+| Gambit | `gambit` | 3, 5 | Solidity mutation generator (Certora) |
+| Vertigo-rs | `vertigo` | 5 | Solidity mutation-testing engine (mutate + re-run the suite) |
+| universalmutator | `mutate` | 5 | Language-agnostic regexp-driven mutant generator |
 | cargo-tarpaulin | `cargo-tarpaulin` | 1, 3 | Rust code-coverage (pack targets) |
 
 ### Dependencies (3)
@@ -182,12 +205,13 @@ The categories and phase wiring below are exactly those in
 | osv-scanner | `osv-scanner` | 4 | OSV vulnerability scan of dependencies |
 | Diffyscan | `diffyscan` | 1 | Compare deployed bytecode against source / verified code |
 
-### Toolchain: EVM + non-EVM packs (14)
+### Toolchain: EVM + non-EVM packs (15)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | cast | `cast` | 0, 1, 9 | Foundry's EVM RPC / ABI / encoding swiss-army CLI |
 | Hardhat (npx) | `npx` | 0, 1, 3, 5 | Hardhat compile / test / coverage driver (Node) |
+| npm | `npm` | 1, 3, 4 | Node package manager behind `npm audit` and the WhatsABI runner |
 | Bulloak | `bulloak` | 1, 2 | Branching-Tree-Technique test scaffolder |
 | git-cliff | `git-cliff` | 1 | Changelog / commit-history generation |
 | cargo | `cargo` | 0, 1, 3, 5 | Rust build / test driver (pack targets) |
@@ -200,6 +224,12 @@ The categories and phase wiring below are exactly those in
 | Aptos CLI (Move) | `aptos` | 1 | Move build / test (Aptos) |
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
+
+**59 tools in all.** `audit-core tools` probes every one of them and reports
+the same categories, phases and counts; the two cannot disagree because both
+read `tools_report.py::TOOLS`.
+
+<!-- END GENERATED: external-tools-registry -->
 
 **Source-level detectors are not in this table.** The 70 `*_scan` passes that
 fold into `p3_automated_triage/static-analysis.json` are pure-Python and always
@@ -220,8 +250,15 @@ bash scripts/install-audit-toolchains.sh --analysis # static + fuzzing + formal 
 bash scripts/install-audit-toolchains.sh --pip-only # just the Python (pip) static/formal/sim tools
 ```
 
-It is idempotent (skips anything already on `PATH`) and best-effort (a
-blocked download is reported, not fatal). What each toolchain un-degrades:
+It is idempotent (skips anything already on `PATH`), best-effort (a blocked
+download is reported, not fatal) and **architecture-aware**: it reads
+`uname -s` / `uname -m` up front, prints the platform it resolved, and every
+prebuilt release asset it fetches names *that* architecture. It also writes a
+per-tool verdict (`present` / `installed` / `failed` / `skipped` /
+`no-build-for-arch`) that `audit-core tools` reads back, so a gap this machine
+cannot close is not shown as a plain ✗.
+
+What each toolchain un-degrades:
 
 | Toolchain | Phase | Acquired via | Un-degrades |
 |---|---|---|---|
@@ -232,8 +269,8 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | `solhint` | 3 | npm (`solhint`) | Solidity security/style lint |
 | `aderyn` | 3 | cargo (`aderyn`) | Rust-based AST static analysis |
 | `halmos` | 2/5 | pipx/pip (`halmos`) | Symbolic formal-verification harnesses |
-| Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness, the runtime backbone (+ posture-B fork-validation) |
-| `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
+| Foundry (`forge`/`anvil`/`cast`) | 0/1/3/4/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness, the runtime backbone (+ posture-B fork-validation) |
+| `echidna` | 2/5 | GitHub release binary (per-arch) | Property / economic harness fuzzing |
 | `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
 | `evm-cfg-builder` | 1/3 | pipx/pip | CFG recovery for verified-source-less targets |
 | `evmole` | 1/3 | npm | Function-selector & ABI extraction from bytecode |
@@ -244,7 +281,16 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |
 
 Anything the installer does not cover (proprietary, licensed, or a niche tool)
-carries its own `→ install:` hint in the `tools_report` / `/doctor` output.
+carries its own `install:` hint in the `tools_report` / `/doctor` output.
+
+**Non-x86_64 hosts.** `echidna` is the only prebuilt release binary this script
+downloads itself; `foundryup` and `bifrost` (heimdall) select their own asset
+from `uname`, `go install` and every `cargo install` compile for the host, and
+the pip/npm tools are architecture-neutral. On aarch64 the script therefore runs
+to completion and installs everything with a build for that platform. Whatever
+it could not get is recorded with the reason it could not, so
+`audit-core tools` can say `no linux-aarch64 release asset published` instead of
+sending you round the install loop again.
 
 The Python enrichment is also installable directly as the optional extra:
 
@@ -272,7 +318,7 @@ phases stay fully offline-first and never depend on them.
 
 | Server | Package | Env vars | Role |
 |---|---|---|---|
-| `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (205 tools) |
+| `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (see [mcp-reference.md](mcp-reference.md) for the tool count) |
 | `etherscan` | `mcp-etherscan-server` | `ETHERSCAN_API_KEY` | Verified source, ABI, deployment tx, compiler settings |
 | `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` mapped to `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
 | `evm` | `@mcpdotdirect/evm-mcp-server` | none (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |

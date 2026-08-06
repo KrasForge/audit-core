@@ -124,6 +124,10 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # p4 single-writer shard merge (#3330) and the p5 kill-rate of the
+            # generated invariants (#3372).
+            "lane-shard-merge.json",
+            "invariant-kill-rate.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

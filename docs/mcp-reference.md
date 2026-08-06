@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **236 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **238 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 70 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 236-tool surface |
+| `set_phase("all")` | Restore the full 238-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -274,7 +274,7 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4`: Manual review (14)
+### `p4`: Manual review (15)
 
 `p4_manual_review/`: the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -297,8 +297,9 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
+| `merge_lane_shards` | 4.18: Fold every per-lane shard into the shared p4 artefacts as the single writer |
 
-### `p5`: Dynamic analysis (18)
+### `p5`: Dynamic analysis (19)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -320,6 +321,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `incentive_sim` | 5D: Incentive / agent-strategy simulation (bug class 22) |
 | `fork_test` | 5.2: Fork testing |
 | `mutation_test` | 5.10: Mutation testing: measure test-suite adequacy |
+| `invariant_kill_rate` | 5.10b: Mutation kill-rate of the generated invariants (the derivation layer's score) |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
@@ -415,7 +417,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`236 MCP tools` / `235 CLI subcommands` headline numbers. See the
+`238 MCP tools` / `237 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

@@ -312,6 +312,44 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         scalar_args=("skip_tools",),
         gate=GATE_DEGRADE,
     ),
+    # Phase 5.10b — the mutation kill-rate of the *generated* invariants (#3372).
+    # GATE_DEGRADE: a run missing an input still emits the plan and the score
+    # stays UNMEASURED, which is a useful artifact. The stamp matters here more
+    # than usual, though: this artifact is a *quality claim about audit-core's
+    # own derivation layer*, so one computed over a partial input set must never
+    # read as the measured number. It is the difference between "our invariants
+    # kill 78%" and "78% of the mutants we happened to have".
+    "invariant_kill_rate": PhaseInputSpec(
+        key="invariant_kill_rate",
+        output_phase="p5_dynamic_analysis",
+        output_file="invariant-kill-rate.json",
+        cli_handler="_cmd_invariant_kill_rate",
+        mcp_tool="invariant_kill_rate",
+        artifacts=(
+            # The two the score cannot exist without: no mutants, no seeded
+            # fault to catch; no compiled suite, nothing to catch it with.
+            Artifact("mutation", "p5_dynamic_analysis", "mutation-results.json",
+                     required=True, produced_by="mutation-test"),
+            Artifact("suite", "p5_dynamic_analysis", "invariant-suite.json",
+                     required=True, produced_by="invariant-suite"),
+            # Required for a different reason: without it every invariant is
+            # attributed to "unattributed", so the per-method gate the #3304
+            # discipline needs degrades to a single undifferentiated number.
+            Artifact("consolidated", "p5_dynamic_analysis",
+                     "invariants-consolidated.json",
+                     required=True, produced_by="consolidate-invariants"),
+            # Enrichment, deliberately optional. The derivation artefact only
+            # sharpens a method label from the file to its family, and discharge
+            # only adds the tautology cross-check; a run without either reports a
+            # narrower but still correct kill-rate.
+            Artifact("derivation", "p5_dynamic_analysis",
+                     "invariant-derivation.json"),
+            Artifact("discharge", "p5_dynamic_analysis",
+                     "invariant-discharge.json"),
+        ),
+        scalar_args=("max_mutants", "skip_tools"),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 7C — Severity triage. GATE_REFUSE: this is where findings become the
     # numbers a client acts on, so running it on a partial phase 6 produces a
     # severity table that looks authoritative and is not. validated-findings.json

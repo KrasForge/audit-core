@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 237 subcommands (237 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -222,6 +222,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `business-logic-review` | `blr` | Business-logic / spec-conformance review lane, writes `business-logic-review.json` |
 | `lane-briefing` | `lbrief` | Derive the protocol model + per-lane structural leads every review lane receives, writes `lane-briefing.json` |
 | `lane-convergence` | `lconv` | Rank findings by independent-lane convergence and flag singleton highs for refutation, writes `lane-convergence.json` |
+| `merge-lane-shards` | `mshards` | Fold every per-lane shard into the shared p4 artefacts as the single writer (distributed fan-out), writes `lane-shard-merge.json` (`--keep-shards`) |
 | `lifecycle-review` | `lcr` | Lifecycle-state review lane, writes `lifecycle-review.json` |
 | `async-composition` | `ac` | Async-composition review lane, writes `async-composition.json` |
 | `add-finding` | `adf` | Record a manual finding, writes `findings.json` (`--title`/`--severity`/`--description` required) |
@@ -258,6 +259,7 @@ counterexamples. See [phases › p5](phases.md).
 | `scribble-arm` | none | Derive Scribble annotations + run `scribble --arm` |
 | `formal-verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
 | `mutation-test` | `mt` | Mutation testing (test-suite adequacy), writes `mutation-results.json` (`--max-per-file`) |
+| `invariant-kill-rate` | `ikr` | How many seeded mutants the **generated invariants** kill (the derivation layer's score), writes `invariant-kill-rate.json` (`--max-mutants`, `--skip-tools`) |
 | `gas-dos-test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |

@@ -113,6 +113,7 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 | `surface_sweep` | 4: every downstream consequence per attacker-controlled/privileged entrypoint, `multiConsequence`-flagged, writes `surface-sweep.json` |
 | `lane_briefing` | 4: each lane's slice of the target, every lead carrying the `file:line` that produced it, writes `lane-briefing.json`. A lane with no lead means no matching structure was found, not a skipped briefing |
 | `lane_convergence` | 4: clusters findings several lanes reached independently, writes `lane-convergence.json`, so agreement is visible instead of arriving as duplicates |
+| `merge_lane_shards` | 4.18: folds every per-lane shard into the shared p4 artefacts as the single writer, writes `lane-shard-merge.json`. Run it once after a **distributed** fan-out (lanes in separate containers), where the per-host `artifact_lock` serialises nothing (#3330) |
 | `business_logic_review` | 4.15: per-flow spec-conformance (`enforced`/`unenforced`) review lane, writes `business-logic-review.json` |
 | `lifecycle_review` | 4.6: ranked lifecycle-state review lane, writes `lifecycle-review.json` |
 | `async_composition` | 4.8: ranked async-composition review lane, writes `async-composition.json` |

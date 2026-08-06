@@ -1,6 +1,6 @@
 ---
 name: sync-references
-description: Use after adding or removing a CLI subcommand, an MCP tool, or an `_Artefact` model to regenerate the CLI/MCP/artifact reference docs and re-check the headline counts guarded by test_readme_counts.py. Triggers whenever the generated reference docs (`docs/cli-reference.md`, `docs/mcp-reference.md`, `docs/artifacts.md`) or the stated tool/subcommand/artifact counts in `README.md` / `AGENTS.md` / `docs/` risk drifting from the live registered surface.
+description: Use after adding or removing a CLI subcommand, an MCP tool, an `_Artefact` model, or an external-tool `ToolSpec` to regenerate the CLI/MCP/artifact/external-tool reference docs and re-check the headline counts guarded by test_readme_counts.py. Triggers whenever the generated reference docs (`docs/cli-reference.md`, `docs/mcp-reference.md`, `docs/artifacts.md`, `docs/external-tools.md`) or the stated tool/subcommand/artifact counts in `README.md` / `AGENTS.md` / `docs/` risk drifting from the live registered surface.
 ---
 
 # Sync the generated reference docs
@@ -21,7 +21,9 @@ Run this whenever you (or a diff you're reviewing) **add or remove**:
   `audit_core.cli.build_parser` (or a pack's `cli.register`),
 - an **MCP tool** — a new `@mcp.tool()` in `audit_core.mcp_server`,
 - an **`_Artefact` model** — a new top-level dataclass subclassing `_Artefact`
-  in `audit_core.models`.
+  in `audit_core.models`,
+- an **external tool** — a `ToolSpec` added to, removed from, or re-tagged in
+  `audit_core.tools_report.TOOLS`.
 
 Any of these shifts a count and/or leaves a reference doc stale.
 
@@ -41,6 +43,22 @@ Any of these shifts a count and/or leaves a reference doc stale.
      with each command's args,
    - `mcp_extract.md` — every MCP tool grouped by its `_GROUP_MAP` phase gate,
    - `artifacts_extract.md` — every `_Artefact` class with its fields.
+
+   **The external-tool registry is different: it is *written*, not extracted.**
+   `docs/external-tools.md`'s "registry, by category" tables and every count on
+   that page are generated in place from `tools_report.py::TOOLS`, the way each
+   phase skill's `checklist.md` is:
+
+   ```bash
+   PYTHONPATH=src python .claude/skills/sync-references/generate_external_tools.py
+   PYTHONPATH=src python .claude/skills/sync-references/generate_external_tools.py --check
+   ```
+
+   Only the marker-delimited regions are touched; the hand-written prose
+   (degradation contract, `tools` vs `doctor`, installer walkthrough, MCP data
+   sources) is left alone. `tests/test_external_tools_doc.py` fails when the
+   committed doc is stale. A new tool needs a `role=` on its `ToolSpec` — the
+   one-line "what it does" the table renders. (#3383)
 
 2. **Read the COUNT SUMMARY it prints** — the authoritative numbers:
    - core CLI subcommands = `build_parser(include_packs=False)` distinct
