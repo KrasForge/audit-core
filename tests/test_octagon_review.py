@@ -14,7 +14,10 @@ from audit_core.logic.absint.houdini import (
     UNDECIDED,
     UNKNOWN,
     VIOLATED,
+    IntervalLane,
     Transition,
+    filter_candidates,
+    havoc_transition,
     parse_candidate,
 )
 from audit_core.logic.absint.interval import Interval
@@ -477,21 +480,38 @@ class TestSumBoundsReachHoudini:
         # An octagon read off observed states is inductive relative to THOSE
         # states, not established from deployment, and the verdict has to say so
         # or a sampled envelope travels as a proof. (#3098)
+        #
+        # The preservation lane is where that wording lives. Since #3356 Houdini
+        # runs an octagon lane of its own and proves the same bound from ⊤ — a
+        # STRONGER statement, since it assumes no envelope at all — so the merged
+        # verdict is Houdini's and the envelope wording is asserted where it is
+        # actually made. Either way no seed leaves marked verified.
         run = mine_sum_bounds(_SOLVENT, _PACK, {"skim": ["totalShares"]})
+        [preserved] = [v for v in run.preservation if v.verdict == PROVEN
+                       and v.expression == "userShares + fees <= 85"]
+        assert "relative to that envelope" in preserved.reason
         [proven] = [v for v in run.verdicts if v.verdict == PROVEN
                     and v.expression == "userShares + fees <= 85"]
-        assert "relative to that envelope" in proven.reason
+        assert "inductive relative to" in proven.reason
         assert all(seed["verified"] is False for seed in run.seeds)
 
-    def test_the_interval_filter_alone_cannot_prove_a_tight_sum_bound(self):
-        # Houdini's domain is non-relational, and a bound survives derivation
-        # exactly when it is tighter than upper(a) + upper(b) — precisely the
-        # information a store of independent ranges does not hold. So the
-        # octagon has to discharge its own, and Houdini's own report must not be
-        # rewritten to claim otherwise. (#3351)
-        run = mine_sum_bounds(_SOLVENT, _PACK, {"skim": ["totalShares"]})
-        assert not run.result.proven
-        assert "userShares + fees <= 85" in run.result.fuzz_queue
+    def test_the_interval_lane_alone_cannot_prove_a_tight_sum_bound(self):
+        # Houdini's interval domain is non-relational, and a bound survives
+        # derivation exactly when it is tighter than upper(a) + upper(b) —
+        # precisely the information a store of independent ranges does not hold.
+        # Pinned to that lane the filter still cannot decide it, which is why the
+        # octagon had to discharge its own (#3351)…
+        seeds = [{"invariant": "userShares + fees <= 85"}]
+        transitions = [havoc_transition("skim", ["totalShares"])]
+        interval_only = filter_candidates(
+            seeds, transitions, lanes=[IntervalLane()])
+        assert interval_only.fuzz_queue == ("userShares + fees <= 85",)
+        # …and why running the check in the octagon instead is the whole of
+        # #3356: the same candidate, the same transition model, decided.
+        relational = filter_candidates(seeds, transitions)
+        assert [v.verdict for v in relational.verdicts] == [PROVEN]
+        assert relational.verdicts[0].domain == "octagon"
+        assert relational.domains == ("interval", "octagon")
 
     def test_a_sum_bound_a_transition_breaks_is_refuted(self):
         # A refutation can only come from Houdini: forgetting a cell is an

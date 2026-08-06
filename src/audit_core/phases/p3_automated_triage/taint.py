@@ -36,6 +36,7 @@ Engine and helpers:
 
 * :class:`TaintEngine`     - build once from ``sources``, query many times.
 * :func:`parse_functions`  - the raw source model.
+* :func:`external_calls`   - the call sites that hand control to another contract.
 * :func:`reaches`          - one-shot ``reaches(sources, src, sink) -> list[TaintPath]``.
 
 Detectors that want a boolean can use ``bool(reaches(...))``; detectors that
@@ -110,6 +111,25 @@ _MEMBER_CALL_ALT_RE = re.compile(
     r"[a-z_]\w*\s*\.\s*([a-z_]\w*)\s*(?:\{[^}]*\})?\s*\(")
 
 
+def external_calls(text: str) -> tuple[str, ...]:
+    """The external-call sites in *text*, deduplicated and in source order.
+
+    The list form of :func:`_is_external_call`, for a caller that has to *name*
+    the calls rather than only know they exist — the ICE loop reports a function
+    out of its closed fragment and has to say which call opened it (#3357).
+    Sharing the filter is the point: a caller that re-ran the raw regex would
+    count ``amount.toUint128()`` as an external call and quietly shrink the
+    fragment on a contract that never calls out.
+    """
+    out: dict[str, None] = {}
+    for m in _EXTERNAL_CALL_RE.finditer(text):
+        mc = _MEMBER_CALL_ALT_RE.fullmatch(m.group(0))
+        if mc is not None and mc.group(1) in _LIB_MEMBER_METHODS:
+            continue  # internal library call, not a sink
+        out.setdefault(" ".join(m.group(0).split()).rstrip("({").strip(), None)
+    return tuple(out)
+
+
 def _is_external_call(stmt: str) -> bool:
     """Whether *stmt* makes an external call.
 
@@ -118,12 +138,7 @@ def _is_external_call(stmt: str) -> bool:
     member call is external *unless* its method is a known internal ``using for``
     library helper (``x.add(y)`` / ``amount.toUint128()``). (#1856)
     """
-    for m in _EXTERNAL_CALL_RE.finditer(stmt):
-        mc = _MEMBER_CALL_ALT_RE.fullmatch(m.group(0))
-        if mc is not None and mc.group(1) in _LIB_MEMBER_METHODS:
-            continue  # internal library call, not a sink
-        return True
-    return False
+    return bool(external_calls(stmt))
 
 
 @dataclass(frozen=True)

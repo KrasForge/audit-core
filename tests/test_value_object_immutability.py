@@ -22,6 +22,8 @@ from audit_core.logic.absint.invariant_synth import (
     MinedInvariants,
     ScopeMining,
 )
+from audit_core.logic.absint.houdini import Effect
+from audit_core.logic.absint.ice import Example, IceResult, IceRun
 from audit_core.logic.absint.octagon import (
     Octagon,
     SumBound,
@@ -29,6 +31,10 @@ from audit_core.logic.absint.octagon import (
     VariablePack,
 )
 from audit_core.outcome import Failed, Produced, Skipped
+from audit_core.phases.p3_automated_triage.backward_slice import (
+    BackwardSlice,
+    ConeVariable,
+)
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
     CorrelationResult,
@@ -72,6 +78,16 @@ VALUE_OBJECTS = [
     DerivationSpec,
     CallTransition,
     MinedInvariants,
+    # The relational-Houdini / ICE / backward-slice value objects (#3356, #3357,
+    # #3360). An Effect is read by four domains in the same run and an Example is
+    # deduplicated by hashing, so both have to be immutable for the reasons this
+    # guard exists rather than incidentally.
+    Effect,
+    Example,
+    IceResult,
+    IceRun,
+    ConeVariable,
+    BackwardSlice,
 ]
 
 

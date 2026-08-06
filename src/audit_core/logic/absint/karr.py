@@ -594,6 +594,32 @@ class KarrDomain(Lattice[Affine]):
             return False  # not expressible — the domain's silence is not a proof
         return all(v == 0 for v in _residual(rows, row, self.n))
 
+    def evaluate(self, state: Affine, terms: Mapping[str, object]) -> Fraction | None:
+        """The value *state* pins ``Σ terms·v`` to, or None when it does not (#3356).
+
+        :meth:`entails` answers "is this exact equality proven?", which is enough
+        to *confirm* a candidate and useless for *refuting* one: a state that pins
+        ``a + b`` to 90 says nothing there about the candidate ``a + b == 100``
+        beyond "not proven", and Houdini would leave it unknown. Reading the
+        pinned value out instead turns that into a refutation with the value that
+        contradicts it, which is what a relational lane owes the p6 lead.
+
+        The residual of the query against the echelon form is the query's own
+        functional on the subspace, so all-zero coefficients mean the subspace
+        fixes the value and the remaining right-hand side *is* it. Anything else
+        leaves at least one degree of freedom, i.e. the state does not decide it.
+        """
+        rows = self._rows(state)
+        if rows is None:
+            return None
+        row = self._row(terms, 0)
+        if row is None:
+            return None  # not expressible — silence is not a value
+        residual = _residual(rows, row, self.n)
+        if any(value != 0 for value in residual[: self.n]):
+            return None
+        return -residual[self.n]
+
     def conserves(self, state: Affine, total: str, parts: Sequence[str]) -> bool:
         """Whether ``total == Σ parts`` is proven — the conservation law itself.
 
