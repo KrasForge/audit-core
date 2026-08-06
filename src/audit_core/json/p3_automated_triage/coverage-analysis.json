@@ -1,5 +1,7 @@
 {
   "tool": "",
+  "measured": false,
+  "coverageLimitation": "",
   "contractsScanned": 0,
   "zeroCoverage": [],
   "lowBranchCoverage": [],

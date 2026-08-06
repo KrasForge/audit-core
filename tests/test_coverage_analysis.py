@@ -371,6 +371,10 @@ class TestRunCoverageAnalysis:
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_forge_success(self, mock_which, mock_run, tmp_path):
+        # `forge coverage` only applies to a Foundry project: running it on a
+        # Hardhat repo finds 0 tests and its 0% table used to be written down
+        # as a measurement. (#3417)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         mock_which.return_value = True
         mock_run.return_value = _completed(stdout=FORGE_SAMPLE)
 
@@ -399,6 +403,10 @@ class TestRunCoverageAnalysis:
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_review_targets_in_output(self, mock_which, mock_run, tmp_path):
+        # `forge coverage` only applies to a Foundry project: running it on a
+        # Hardhat repo finds 0 tests and its 0% table used to be written down
+        # as a measurement. (#3417)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         mock_which.return_value = True
         mock_run.return_value = _completed(stdout=FORGE_SAMPLE)
 
@@ -412,6 +420,10 @@ class TestRunCoverageAnalysis:
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_summary_in_output(self, mock_which, mock_run, tmp_path):
+        # `forge coverage` only applies to a Foundry project: running it on a
+        # Hardhat repo finds 0 tests and its 0% table used to be written down
+        # as a measurement. (#3417)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         mock_which.return_value = True
         mock_run.return_value = _completed(stdout=FORGE_SAMPLE)
 
@@ -422,6 +434,10 @@ class TestRunCoverageAnalysis:
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_happy_path_detection(self, mock_which, mock_run, tmp_path):
+        # `forge coverage` only applies to a Foundry project: running it on a
+        # Hardhat repo finds 0 tests and its 0% table used to be written down
+        # as a measurement. (#3417)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         mock_which.return_value = True
         sample = "| src/A.sol | 90.00% (9/10) | 90.00% (9/10) | 20.00% (1/5) | 90.00% (9/10) |"
         mock_run.return_value = _completed(stdout=sample)
@@ -503,6 +519,7 @@ class TestHappyPathReviewTargets:
     @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
     def test_happy_path_in_orchestrator_review_targets(self, mock_which, mock_run, tmp_path):
         mock_which.return_value = True
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         # Pool.sol: stmt=90% branch=20% → happy-path-only candidate
         sample = "| src/Pool.sol | 90.00% (9/10) | 90.00% (9/10) | 20.00% (1/5) | 90.00% (9/10) |"
         mock_run.return_value = _completed(stdout=sample)
@@ -1145,8 +1162,13 @@ class TestExcludeTestMockPaths:
     @patch(f"{MOD}.run")
     @patch(f"{MOD}.which", return_value=True)
     def test_orchestrator_counts_not_inflated(self, mock_which, mock_run, tmp_path):
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        # src/Token.sol is covered, so this is a real measurement: an all-zero
+        # table is the signature of a runner that executed no tests, and is now
+        # reported as unmeasured rather than as zero coverage. (#3417)
         sample = (
             "| src/Vault.sol   | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
+            "| src/Token.sol   | 80.00% (4/5) | 80.00% (4/5) | 50.00% (1/2) | 50.00% (1/2) |\n"
             "| test/VaultT.sol | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
         )
         mock_run.return_value = _completed(stdout=sample)
@@ -1164,6 +1186,7 @@ class TestLowBranchHappyPathDisjoint:
     def test_no_double_count(self, mock_which, mock_run, tmp_path):
         # src/Pool.sol: stmt 95%, branch 20% → both low-branch (<50) and
         # happy-path-only (stmt>80, branch<40).
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         sample = ("| src/Pool.sol | 95.00% (19/20) | 95.00% (19/20) "
                   "| 20.00% (1/5) | 100.00% (2/2) |")
         mock_run.return_value = _completed(stdout=sample)
@@ -1424,13 +1447,21 @@ class TestZeroCoverageFunctionsProductionOnly:
     def test_orchestrator_count_not_inflated(self, mock_which, mock_run, tmp_path):
         # summary.zeroCoverageFunctionCount must count production functions
         # only, like every other blind-spot count. (#2774)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         (tmp_path / "lcov.info").write_text(
             "SF:src/Vault.sol\nFN:20,withdraw\nFNDA:0,withdraw\nLF:12\nLH:0\n"
+            "end_of_record\n"
+            "SF:test/Covered.sol\nFN:9,t\nFNDA:3,t\nLF:4\nLH:4\n"
             "end_of_record\n"
             "SF:test/VaultTest.sol\nFN:5,setUp\nFNDA:0,setUp\nLF:4\nLH:0\n"
             "end_of_record\n"
         )
-        mock_run.return_value = _completed(stdout="", rc=0)
+        # A real measurement, so the function-level classification is reported:
+        # an unmeasured run contributes no zero-coverage functions. (#3417)
+        mock_run.return_value = _completed(
+            stdout="| src/Vault.sol | 40.00% (2/5) | 40.00% (2/5) "
+                   "| 25.00% (1/4) | 50.00% (1/2) |",
+            rc=0)
         result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
         assert result["summary"]["zeroCoverageFunctionCount"] == 1
         assert result["zeroCoverageFunctions"][0]["file"] == "src/Vault.sol"
@@ -1473,3 +1504,114 @@ class TestTarpaulinZeroCoverableSentinel:
         ]
         assert classify_zero_coverage(records) == ["src/Vault.sol"]
 
+
+
+# ── #3417: unmeasured is not zero ───────────────────────────────────────────
+
+
+class TestUnmeasuredCoverageIsNotZeroCoverage:
+    """`forge coverage` on a Hardhat project with no Foundry setup.
+
+    The reported artifact recorded `tool: "forge"`, 3 contracts flagged
+    zeroCoverage, 38 functions listed individually by name and line, and 2 loci
+    promoted to `priority: "critical"` *because of* the zero — for a target whose
+    16 passing Hardhat tests exercise all three contracts. It did not merely fail
+    to inform, it actively misinformed, and then acted on the misinformation.
+    """
+
+    ALL_ZERO = (
+        "| contracts/Auction.sol | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
+        "| contracts/Basket.sol  | 0.00% (0/9) | 0.00% (0/9) | 0.00% (0/4) | 0.00% (0/4) |\n"
+    )
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_forge_does_not_run_without_a_foundry_project(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        (tmp_path / "hardhat.config.ts").write_text("export default {}")
+        mock_run.return_value = _completed(stdout=self.ALL_ZERO)
+        run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+        assert not any(
+            call.args and call.args[0] and call.args[0][0] == "forge"
+            and "coverage" in call.args[0]
+            for call in mock_run.call_args_list
+        ), "forge coverage ran on a project with no foundry.toml"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_an_all_zero_table_is_unmeasured(self, mock_which, mock_run, tmp_path):
+        # A test suite that runs covers something. All-zero across every
+        # contract is a runner that found no tests, i.e. 0 of 0, not 0 of N.
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        mock_run.return_value = _completed(stdout=self.ALL_ZERO)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+
+        assert result["measured"] is False
+        assert result["zeroCoverage"] == []
+        assert result["summary"]["zeroCoverageCount"] == 0
+        assert "UNKNOWN, not zero" in result["coverageLimitation"]
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_no_critical_review_target_is_manufactured(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # A critical-priority review target invented from a measurement that
+        # never happened competes for p4 hours against loci ranked on real
+        # evidence.
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        mock_run.return_value = _completed(stdout=self.ALL_ZERO)
+        attack_surface = {"attackSurface": [
+            {"target": "contracts/Auction.sol", "entryFunctions": ["settleAuction"]}]}
+        result = run_coverage_analysis(
+            tmp_path, {}, attack_surface, output_dir=tmp_path)
+
+        assert result["reviewTargets"] == []
+        assert result["summary"]["criticalTargets"] == 0
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_the_zero_coverage_functions_are_withheld_too(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # The 38 individually-named functions were the most convincing part of
+        # a measurement that never happened.
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        (tmp_path / "lcov.info").write_text(
+            "SF:contracts/Auction.sol\nFN:20,settleAuction\n"
+            "FNDA:0,settleAuction\nLF:12\nLH:0\nend_of_record\n")
+        mock_run.return_value = _completed(stdout=self.ALL_ZERO)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+
+        assert result["zeroCoverageFunctions"] == []
+        assert result["summary"]["zeroCoverageFunctionCount"] == 0
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_a_real_measurement_still_reports_its_zeroes(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # The distinction must not swallow a genuine zero-coverage finding.
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        mixed = (
+            "| src/Vault.sol  | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
+            "| src/Token.sol  | 90.00% (9/10) | 90.00% (9/10) | 80.00% (4/5) | 90.00% (9/10) |\n"
+        )
+        mock_run.return_value = _completed(stdout=mixed)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+
+        assert result["measured"] is True
+        assert result["coverageLimitation"] == ""
+        assert result["zeroCoverage"] == ["src/Vault.sol"]
+
+    def test_skip_tools_is_unmeasured_not_zero(self, tmp_path):
+        result = run_coverage_analysis(tmp_path, {}, {}, skip_tools=True)
+        assert result["measured"] is False
+        assert "--skip-tools" in result["coverageLimitation"]
+
+    @patch(f"{MOD}.which", return_value=False)
+    def test_no_runner_at_all_says_unknown(self, mock_which, tmp_path):
+        result = run_coverage_analysis(tmp_path, {}, {})
+        assert result["measured"] is False
+        assert "UNKNOWN" in result["coverageLimitation"]

@@ -3078,9 +3078,22 @@ class StaticAnalysisRun:
         no Solidity extractor exists, and that reason was invisible under the
         name anyone would grep for. Mirroring it here makes the invariant hold
         for future producers too. (#3348)
+
+        Extended to ``status="error"`` for the same reason: four of ten wrapped
+        analyzers finished with ``status: "error"``, 0 findings and
+        ``skippedReason: ""`` on a cleanly-building target, so the one field the
+        phase reconciliation, the coverage dashboard and the report's degradation
+        section read said nothing at all. The diagnostic existed — in ``error``,
+        which none of them read. One field now answers "did this tool decide
+        anything?" for every non-``ok`` status, and ``error`` keeps the raw text.
+        (#3414)
         """
-        if self.status == "skipped" and not self.skippedReason:
-            self.skippedReason = self.error
+        if self.status != "ok" and not self.skippedReason:
+            self.skippedReason = self.error or (
+                f"the run ended with status {self.status!r} and produced no "
+                f"findings, with no diagnostic on either stream. This is "
+                f"UNKNOWN, not clean"
+            )
 
 
 @dataclass
@@ -3139,6 +3152,17 @@ class SorobanAuthScope:
 
 
 @dataclass
+class DegradedTool:
+    """One analyzer that decided nothing, and why. (#3414)"""
+
+    tool: str = ""
+    status: str = ""        # error | skipped
+    returnCode: int | None = None
+    findings: int = 0
+    reason: str = ""
+
+
+@dataclass
 class StaticAnalysis(_Artefact):
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
@@ -3155,6 +3179,11 @@ class StaticAnalysis(_Artefact):
     # target, instead of reading "no runs" as "no leads". Default False =
     # backward-compatible. (#1279)
     degraded: bool = False
+    #: Every tool that errored or skipped, with its one-line reason. ``degraded:
+    #: true`` named nobody, so a reader had to walk 87 runs to find out what
+    #: broke — and the phase summary showed "87 runs" with healthy-looking counts
+    #: while 4 of the 10 heavyweight analyzers had decided nothing. (#3414)
+    degradedTools: list[DegradedTool] = field(default_factory=list)
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────

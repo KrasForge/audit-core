@@ -237,3 +237,77 @@ class TestDegradedAnalyzersHoldThePhaseOpen:
         d.mkdir(parents=True)
         (d / "static-analysis.json").write_text("{not json")
         assert status_after_run("scan_all", tmp_path) == "ran"
+
+
+# ── #3414: a run that decided nothing says so where consumers look ─────────
+
+
+class TestNonOkRunsAreNeverMute:
+    def test_an_errored_run_gets_a_skipped_reason(self):
+        # Four of ten wrapped analyzers finished with status "error", 0 findings
+        # and skippedReason "" on a cleanly-building target. The diagnostic
+        # existed — in `error`, which the phase reconciliation, the coverage
+        # dashboard and the report's degradation section do not read.
+        from audit_core.models import StaticAnalysisRun
+
+        run = StaticAnalysisRun(
+            tool="pyrometer", status="error", returnCode=101,
+            error="thread 'main' panicked at analyzer_backend.rs:377")
+        assert "panicked" in run.skippedReason
+
+    def test_a_mute_failure_still_says_it_decided_nothing(self):
+        from audit_core.models import StaticAnalysisRun
+
+        run = StaticAnalysisRun(tool="wake", status="error", returnCode=2)
+        assert "UNKNOWN, not clean" in run.skippedReason
+
+    def test_an_ok_run_is_left_alone(self):
+        from audit_core.models import StaticAnalysisRun
+
+        assert StaticAnalysisRun(tool="slither", status="ok").skippedReason == ""
+
+    def test_the_artefact_names_the_tools_that_broke(self):
+        # `degraded: true` named nobody, so an operator had to walk 87 run
+        # records to find out what broke.
+        from audit_core.models import StaticAnalysisFinding, StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _degraded_tools,
+        )
+
+        runs = [
+            StaticAnalysisRun(tool="slither", status="ok",
+                              findings=[StaticAnalysisFinding(detector="x")]),
+            StaticAnalysisRun(tool="wake", status="error", returnCode=2,
+                              error="No such option: --ignore-errors"),
+            StaticAnalysisRun(tool="codeql", status="skipped",
+                              error="CodeQL has no Solidity extractor"),
+        ]
+        degraded = _degraded_tools(runs)
+        assert [d.tool for d in degraded] == ["wake", "codeql"]
+        assert "No such option" in degraded[0].reason
+        assert degraded[0].returnCode == 2
+        assert degraded[0].findings == 0
+
+
+class TestTheDiagnosticIsTheDiagnosticNotTheProgressLog:
+    def test_the_tail_of_a_stream_wins_over_its_head(self):
+        # wake's recorded `error` was "Found 6 *.sol files in 0.00 s / Failed to
+        # load previous build artifacts / Compiled 18 files" — progress logging.
+        # A tool logs progress first and fails last, and the parameter has
+        # always been called `tail`.
+        noisy = (
+            "[21:55:55] Found 6 *.sol files in 0.00 s    detect.py:729\n"
+            "           Compiled 18 files using 3 s\n"
+            "Error: no such detector 'all'\n"
+        )
+        text = describe_process_failure(_proc(2, stderr=noisy))
+        assert "no such detector" in text
+        assert "Found 6 *.sol files" not in text
+
+    def test_a_stream_with_no_diagnostic_line_keeps_its_tail(self):
+        text = describe_process_failure(
+            _proc(1, stderr="line one\nline two\nline three"))
+        assert "line three" in text
+
+    def test_a_single_line_diagnostic_is_unchanged(self):
+        assert describe_process_failure(_proc(1, stderr="boom")) == "boom"

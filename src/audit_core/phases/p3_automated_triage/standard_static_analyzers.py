@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from audit_core.models import (
     CrossContractGap,
+    DegradedTool,
     LockVulnerability,
     ReentrancyLockScope,
     SharedStateConflict,
@@ -189,6 +190,29 @@ def _filter_paths_arg(filters: list[str]) -> list[str]:
     if not filters:
         return []
     return ["--filter-paths", "|".join(filters)]
+
+
+def _degraded_tools(runs: list[StaticAnalysisRun]) -> list[DegradedTool]:
+    """Every run that decided nothing, named, with its one-line reason.
+
+    ``degraded: true`` named nobody: `static-analysis.json`'s top-level keys
+    were runs / customRuleSets / reentrancyLockScope / sorobanAuthScope / notes
+    / degraded, and `notes` carries risk-cluster prose. So an operator reading
+    the phase summary saw "87 runs" with healthy-looking counts and no prominent
+    signal that 4 of the 10 heavyweight analyzers had contributed nothing. The
+    only way to find out was to walk 87 run records by hand. (#3414)
+    """
+    return [
+        DegradedTool(
+            tool=r.tool,
+            status=r.status,
+            returnCode=r.returnCode,
+            findings=len(r.findings),
+            reason=(r.skippedReason or r.error or "").strip(),
+        )
+        for r in runs
+        if r.status != "ok"
+    ]
 
 
 def _coverage_verdict(
@@ -1539,11 +1563,73 @@ def run_mythril(
             repo, targets, settings,
             output_dir=output_dir, timeout_per_target=timeout_per_target,
         )
+        # A compile failure on every target is the signature of sources that
+        # only resolve as a whole project, and mutually referencing interface
+        # files are normal rather than exotic: on the reported target
+        # `IBasket.sol` uses `IFactory.Proposal` and reaches `IFactory` only
+        # transitively, through a *circular* import pair. Hardhat compiles every
+        # source as one standard-JSON input so it resolves and the build is
+        # clean; compiling `IBasket.sol` alone does not, and all six targets
+        # failed that way with correct remappings. Retry the whole unit, which
+        # mythril accepts positionally and compiles together.
+        #
+        # Only on that failure, never speculatively: mythril is minutes per
+        # contract, and a second pass on a run that already worked would double
+        # the slowest analyzer in the phase for nothing. (#3416)
+        if fatal and not all_findings and len(targets) > 1:
+            retry = _run_mythril_project(
+                repo, targets, settings,
+                output_dir=output_dir, timeout_per_target=timeout_per_target,
+            )
+            if retry[1] or not retry[2]:
+                worst, all_findings, fatal, solc_notes, empty = retry
 
     return _mythril_result(
         worst, all_findings, fatal, solc_notes,
         targets=targets, ordered=ordered, limitation=limitation, empty=empty,
     )
+
+
+def _run_mythril_project(
+    repo: Path,
+    targets: list[str],
+    settings: Path | None,
+    *,
+    output_dir: Path | None,
+    timeout_per_target: int,
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str]]:
+    """One ``myth analyze`` over every target at once. (#3416)
+
+    Mythril takes several sources positionally and compiles them as one unit,
+    which is what makes a transitively-reached or circularly-imported identifier
+    resolve. Returns the same tuple shape as :func:`_run_mythril_targets` so the
+    caller can choose between them.
+    """
+    cmd = ["myth", "analyze", *targets, "--execution-timeout", "300",
+           "--solver-timeout", "60", "-o", "json"]
+    if settings is not None:
+        cmd += ["--solc-json", str(settings)]
+    solc_notes: list[str] = []
+    env = None
+    solv = _project_solc_pin(repo)
+    if solv:
+        solcx_dir, why = ensure_solcx_version(solv)
+        if solcx_dir is not None:
+            cmd += ["--solv", solv]
+            env = {SOLCX_BINARY_PATH_VAR: str(solcx_dir)}
+        else:
+            solc_notes.append(why)
+    _log(f"myth analyze (whole project, {len(targets)} source(s))")
+    result = run(cmd, cwd=repo, timeout=timeout_per_target * 2)
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    save_raw(output_dir, "mythril-project", combined)
+
+    findings = _parse_mythril_json(result.stdout)
+    err = _mythril_fatal_error(result.stdout)
+    fatal = [f"whole-project compile: {err}"] if err and not findings else []
+    _log(f"mythril (whole project): {len(findings)} findings"
+         + (f", failed: {err[:80]}" if err else ""))
+    return result, findings, fatal, solc_notes, []
 
 
 def _run_mythril_targets(
@@ -1627,7 +1713,15 @@ def _mythril_result(
 ) -> StaticAnalysisRun:
     """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
     empty = empty or []
-    analysed = [t for t in targets if t not in set(empty)]
+    # Successes, not attempts. `analysedTargets: 6` / `totalTargets: 6` was
+    # reported while 5 of the 6 failed to compile, so any consumer computing
+    # coverage from the ratio read 100% for a pass that decided nothing. A
+    # target that never compiled was not analysed. (#3416)
+    failed_names = {f.split(":", 1)[0].strip() for f in fatal}
+    analysed = [
+        t for t in targets if t not in set(empty) and t not in failed_names
+    ]
+    analysable = [t for t in targets if t not in set(empty)]
     _log(f"mythril: {len(all_findings)} findings across {len(analysed)} files")
 
     meta = _run_meta(worst, parsed_ok=bool(all_findings), raw_name="mythril-*")
@@ -1651,13 +1745,13 @@ def _mythril_result(
     if fatal and not all_findings:
         meta["status"] = "error"
         meta["error"] = (
-            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"mythril failed on {len(fatal)} of {len(analysable)} analysable "
             f"target(s) and produced no findings. This is UNKNOWN, not clean: "
             + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
         )
     elif fatal:
         limitation = (limitation + " | " if limitation else "") + (
-            f"mythril failed on {len(fatal)} of {len(analysed)} analysable "
+            f"mythril failed on {len(fatal)} of {len(analysable)} analysable "
             f"target(s); "
             f"absence of findings in those files is UNKNOWN, not clean: "
             + "; ".join(f.split(":")[0] for f in fatal[:8])
@@ -1843,13 +1937,73 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+def _write_scope_file(
+    sol_files: list[str], output_dir: Path | None, name: str,
+) -> Path | None:
+    """A newline-separated scope file for a tool that accepts one. (#3415)
+
+    4naly3er discovers its own sources when handed a bare directory, and on a
+    Hardhat repo that discovery is `node_modules` — its reported `Scope:` list
+    was entirely `node_modules/hardhat-deploy/**` and the target's own
+    `contracts/*.sol` appeared nowhere. Had the run succeeded it would have
+    reported on vendored dependency code as if it were the audit target: a prior
+    engagement had 1213 of 3762 p3 findings originate in a vendored tree.
+    `select_solidity_files` already produces the correct set, and
+    `_detect_upgrade_model` already consumes it — the same source of truth should
+    reach the external tools.
+    """
+    if not sol_files or output_dir is None:
+        return None
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / name
+        path.write_text("\n".join(sol_files) + "\n")
+    except OSError:
+        return None
+    return path
+
+
+def _scope_was_reached(raw: str, sol_files: list[str]) -> str:
+    """``""`` when the run's own output names an in-scope file, else why not.
+
+    An invariant asserted after the fact: a run whose reported scope contains
+    zero in-scope files is a failed run regardless of its exit code. Cheap to
+    check, and it would have caught the `node_modules`-only scan without anyone
+    reading a raw log. Withholds when the output names no path at all — that is
+    a tool that does not report its scope, not a tool that scanned the wrong
+    thing. (#3415)
+    """
+    if not sol_files or not raw:
+        return ""
+    mentioned = set(re.findall(r"[\w./-]+\.sol", raw))
+    if not mentioned:
+        return ""
+    wanted = {Path(f).name for f in sol_files}
+    if any(Path(m).name in wanted for m in mentioned):
+        return ""
+    vendored = sorted({m for m in mentioned if "node_modules" in m or "/lib/" in m})
+    return (
+        f"the run reported {len(mentioned)} source file(s) and none is in scope"
+        + (f" (it scanned vendored code: {vendored[0]} …)" if vendored else "")
+        + ". Its findings, had it produced any, would describe dependency code "
+          "rather than the audit target"
+    )
+
+
 def run_4naly3er(
     repo: Path,
+    sol_files: list[str] | None = None,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``4naly3er`` and parse the markdown report."""
+    """Run ``4naly3er`` over the in-scope contracts and parse the markdown report."""
+    in_scope = list(sol_files or [])
+    scope_file = _write_scope_file(in_scope, output_dir, "4naly3er-scope.txt")
     cmd = ["4naly3er", str(repo)]
+    if scope_file is not None:
+        # 4naly3er takes an optional scope file as its second positional
+        # argument, one path per line.
+        cmd.append(str(scope_file))
 
     _log("4naly3er")
     result = run(cmd, cwd=repo)
@@ -1882,11 +2036,18 @@ def run_4naly3er(
     findings = _parse_4naly3er_md(combined)
     _log(f"4naly3er: {len(findings)} findings")
 
+    meta = _run_meta(result, parsed_ok=bool(findings))
+    off_scope = _scope_was_reached(combined, in_scope)
+    if off_scope:
+        _log(f"4naly3er: {off_scope}")
+        meta["status"] = "error"
+        meta["error"] = (meta["error"] + "; " if meta["error"] else "") + off_scope
+        meta["skippedReason"] = off_scope
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **meta,
         tool="4naly3er",
         command=" ".join(cmd),
-        pathFilters=[],
+        pathFilters=in_scope,
         findings=findings,
     )
 
@@ -3857,7 +4018,8 @@ def run_standard_static_analyzers(
 
         # Layer 2: competition / specialised
         if which("4naly3er"):
-            runs.append(run_4naly3er(sol_root, output_dir=output_dir))
+            runs.append(run_4naly3er(
+                sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("4naly3er not found, skipping")
 
@@ -3913,6 +4075,7 @@ def run_standard_static_analyzers(
     _log(f"total: {len(runs)} tools, {total} findings")
 
     notes, degraded = _coverage_verdict(runs, notes)
+    degraded_tools = _degraded_tools(runs)
 
     result = StaticAnalysis(
         runs=runs,
@@ -3921,6 +4084,7 @@ def run_standard_static_analyzers(
         sorobanAuthScope=soroban_auth_scope,
         notes=notes,
         degraded=degraded,
+        degradedTools=degraded_tools,
     )
 
     # ── save summary ────────────────────────────────────────────────────

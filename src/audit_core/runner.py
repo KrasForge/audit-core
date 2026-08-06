@@ -1010,6 +1010,16 @@ _SYNTHETIC_RC = {
 }
 
 
+#: A line that reads like a failure rather than progress. Deliberately broad —
+#: the alternative is capturing a build log and calling it a diagnostic — and
+#: only ever used to *rank* lines within a stream that already exists. (#3414)
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"(?i)\b(error|errors|exception|traceback|panicked|panic|fatal|abort"
+    r"|assertion|no such option|usage:|not found|denied|refused|invalid"
+    r"|cannot|could not|unable to|failed)\b"
+)
+
+
 def describe_process_failure(
     result: object, *, raw_name: str = "", tail: int = 200
 ) -> str:
@@ -1029,11 +1039,27 @@ def describe_process_failure(
     say so explicitly and name what *is* known: the return code, its meaning
     when :func:`run` synthesised it, any kill or skip reason the runner stamped
     on, and where the raw capture landed. (#3311)
+
+    Within a stream, prefer the lines that look like a diagnostic, then the
+    **end** of the output. A tool that logs progress writes it first and its
+    error last, so taking the head of the stream captured the log and threw the
+    reason away: wake exited 2 and the recorded ``error`` was
+    ``"Found 6 *.sol files in 0.00 s / Failed to load previous build artifacts /
+    Compiled 18 files"`` — progress logging, with the actual failure never
+    captured, so the run was undiagnosable from the artefact. The parameter has
+    always been called ``tail``. (#3414)
     """
     for stream in ("stderr", "stdout"):
         text = (getattr(result, stream, "") or "").strip()
-        if text:
-            return text[:tail]
+        if not text:
+            continue
+        diagnostic = [
+            line.strip() for line in text.splitlines()
+            if _DIAGNOSTIC_LINE_RE.search(line)
+        ]
+        if diagnostic:
+            return "\n".join(diagnostic[-5:])[-tail:]
+        return text[-tail:]
 
     rc = getattr(result, "returncode", None)
     parts: list[str] = []

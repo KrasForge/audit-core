@@ -3951,7 +3951,12 @@ class TestMythrilEmptyTargets:
 
         assert r.status == "error"
         assert "1 of 1 analysable target(s)" in (r.error or "")
-        assert r.analysedTargets == 1
+        # …and the one analysable target FAILED, so nothing was analysed. This
+        # assertion read `== 1` before #3416: `analysedTargets` counted attempts,
+        # so a run where every target failed to compile still reported
+        # `analysedTargets == totalTargets` and any consumer computing coverage
+        # from the ratio read 100%. Count successes.
+        assert r.analysedTargets == 0
 
 
 class TestResolveSolcPin:
@@ -4286,3 +4291,142 @@ class TestSignalDeathIsNotACleanRun:
         )
         assert meta["status"] == "ok"
         assert meta["skippedReason"] == ""
+
+
+# ── #3415 / #3416: the wrapped analyzers get the in-scope set, and mythril
+#    gets the whole project ─────────────────────────────────────────────────
+
+
+class TestWrappedAnalyzersSeeTheInScopeSet:
+    def test_4naly3er_is_handed_a_scope_file(self, tmp_path: Path):
+        # It ran with a scope consisting entirely of node_modules and never
+        # looked at a single in-scope contract; `pathFilters` was [] on every one
+        # of the 87 runs, so the exclusions the orchestrator computes were never
+        # propagated into the wrapped tools.
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        seen: dict = {}
+
+        def _capture(cmd, *a, **kw):
+            seen["cmd"] = cmd
+            return _FakeResult(stdout="")
+
+        with patch(f"{MOD}.run", side_effect=_capture):
+            r = run_4naly3er(tmp_path, ["contracts/Basket.sol"],
+                             output_dir=tmp_path)
+
+        scope_file = tmp_path / "4naly3er-scope.txt"
+        assert scope_file.is_file()
+        assert scope_file.read_text().strip() == "contracts/Basket.sol"
+        assert str(scope_file) in seen["cmd"]
+        assert r.pathFilters == ["contracts/Basket.sol"]
+
+    def test_a_run_that_saw_only_vendored_code_is_a_failed_run(self, tmp_path: Path):
+        # The invariant asserted after the fact: a run whose reported scope
+        # contains zero in-scope files is a failed run regardless of its exit
+        # code. Cheap, and it would have caught this without reading a raw log.
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        vendored = (
+            "Scope: [ 'node_modules/hardhat-deploy/solc_0.8/proxy/Proxied.sol',\n"
+            "  'node_modules/hardhat-deploy/solc_0.7/diamond/Diamond.sol' ]\n"
+        )
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=vendored)):
+            r = run_4naly3er(tmp_path, ["contracts/Basket.sol"],
+                             output_dir=tmp_path)
+
+        assert r.status == "error"
+        assert "none is in scope" in r.skippedReason
+        assert "node_modules" in r.skippedReason
+
+    def test_a_run_that_reached_the_target_is_left_alone(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout="Scope: [ 'contracts/Basket.sol' ]")):
+            r = run_4naly3er(tmp_path, ["contracts/Basket.sol"],
+                             output_dir=tmp_path)
+        assert r.status == "ok"
+        assert r.skippedReason == ""
+
+    def test_a_tool_that_reports_no_paths_is_not_punished(self, tmp_path: Path):
+        # Withhold rather than guess: a tool that does not report its scope is
+        # not a tool that scanned the wrong thing.
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _scope_was_reached,
+        )
+
+        assert _scope_was_reached("no paths here", ["contracts/B.sol"]) == ""
+        assert _scope_was_reached("", ["contracts/B.sol"]) == ""
+        assert _scope_was_reached("node_modules/x.sol", []) == ""
+
+
+class TestMythrilGetsTheWholeProject:
+    NO_VALID = json.dumps(
+        {"success": False, "error": "Solc experienced a fatal error"})
+    ONE_ISSUE = json.dumps({"success": True, "issues": [
+        {"title": "Integer Overflow", "severity": "High",
+         "filename": "contracts/Basket.sol", "lineno": 12,
+         "description": "boom", "swc-id": "101"}]})
+
+    def test_a_whole_project_retry_follows_a_total_compile_failure(
+        self, tmp_path: Path,
+    ):
+        # `IBasket.sol` reaches `IFactory` only transitively, through a circular
+        # import pair: Hardhat compiles every source as one standard-JSON input
+        # so it resolves, and compiling the file alone does not. Every target
+        # failed that way with correct remappings.
+        for name in ("A.sol", "B.sol"):
+            (tmp_path / name).write_text("pragma solidity 0.8.7;\ncontract X {}\n")
+        calls: list[list[str]] = []
+
+        def _by_call(cmd, *a, **kw):
+            calls.append(list(cmd))
+            # The per-file passes fail; the whole-unit pass resolves.
+            single = len([c for c in cmd if str(c).endswith(".sol")]) == 1
+            return _FakeResult(stdout=self.NO_VALID if single else self.ONE_ISSUE)
+
+        with patch(f"{MOD}.run", side_effect=_by_call):
+            r = run_mythril(tmp_path, ["A.sol", "B.sol"], output_dir=tmp_path)
+
+        whole = [c for c in calls if len([x for x in c if str(x).endswith(".sol")]) > 1]
+        assert whole, "the whole-project retry never ran"
+        assert r.findings
+        assert r.status == "ok"
+
+    def test_a_working_per_file_run_never_pays_for_the_retry(self, tmp_path: Path):
+        # mythril is minutes per contract; a speculative second pass would double
+        # the slowest analyzer in the phase for nothing.
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.7;\ncontract A {}\n")
+        calls: list[list[str]] = []
+
+        def _count(cmd, *a, **kw):
+            calls.append(list(cmd))
+            return _FakeResult(stdout=self.ONE_ISSUE)
+
+        with patch(f"{MOD}.run", side_effect=_count):
+            run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        assert len(calls) == 1
+
+    def test_analysed_targets_counts_successes_not_attempts(self, tmp_path: Path):
+        for name in ("A.sol", "B.sol"):
+            (tmp_path / name).write_text("pragma solidity 0.8.7;\ncontract X {}\n")
+
+        def _one_fails(cmd, *a, **kw):
+            sols = [c for c in cmd if str(c).endswith(".sol")]
+            if len(sols) > 1:
+                return _FakeResult(stdout=self.NO_VALID)
+            return _FakeResult(
+                stdout=self.NO_VALID if sols[0] == "A.sol" else self.ONE_ISSUE)
+
+        with patch(f"{MOD}.run", side_effect=_one_fails):
+            r = run_mythril(tmp_path, ["A.sol", "B.sol"], output_dir=tmp_path)
+
+        assert r.totalTargets == 2
+        assert r.analysedTargets == 1, "A.sol never compiled, so it was not analysed"
