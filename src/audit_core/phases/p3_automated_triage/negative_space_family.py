@@ -28,6 +28,16 @@ Datalog one. What degrades is an empty corpus, which for a
 negation-as-failure family derives an empty model that looks exactly like a
 target with no missing checks. That case is recorded as ``status="skipped"``
 with the reason.
+
+**Not part of the curated ``scan_all`` sweep.** Absence is *advisory* by
+construction: an un-paused permissionless withdrawal, a fee accumulator swept by an
+off-chain keeper, and an oracle whose staleness is checked in the caller are all
+missing-mechanism shapes that are also deliberate designs, and the source level cannot
+tell them from a forgotten guard. Every defect therefore ships at ``confidence="low"``,
+and the family is an opt-in standalone pass folded in through
+``fold_into_static_analysis`` rather than through ``_PASSES``, which keeps ``scan_all``
+zero-false-positive -- the same boundary ``pause_coverage_scan``, ``conservation_scan``
+and ``effect_scan`` sit on (see the NOTE in ``scan_all.py``).
 """
 
 from __future__ import annotations

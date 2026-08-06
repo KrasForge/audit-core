@@ -18,6 +18,15 @@ pure-Python Datalog one, so the query always runs. What this *does* degrade on i
 an empty corpus: a query over zero facts derives zero rows, which is
 byte-identical to a clean target, so an empty enumeration is recorded as
 ``status="skipped"`` with the reason rather than reported as no findings.
+
+**Not part of the curated ``scan_all`` sweep.** ``scan_all`` is a zero-false-positive
+aggregate, and two of the three std-library detectors are not: ``missing_access_control``
+fires on any unguarded external mutator, a shape a permissionless-by-design entry point
+shares, and ``reentrancy`` fires on write-after-call without modelling a reentrancy lock
+held elsewhere. They are review leads with provenance, not confirmed vulns, so this is an
+opt-in standalone pass folded in through ``fold_into_static_analysis`` rather than through
+``_PASSES`` -- the same boundary ``conservation_scan`` and ``effect_scan`` sit on (see the
+NOTE in ``scan_all.py``).
 """
 
 from __future__ import annotations
