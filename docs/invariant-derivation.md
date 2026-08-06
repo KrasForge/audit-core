@@ -85,12 +85,20 @@ Two filters/miners share the same module:
   over-approximating domain cannot witness a concrete violation) and **unknown**
   (the fuzz queue). Runs its check in the **interval** domain today; certifying
   relational candidates needs zone/karr as the transition abstraction (#3356).
-- **Dynamic mining** (`invariant_synth.py`, #3083) — Daikon-style mining of
-  conservation/ordering/bounds/monotonicity over *observed* states. Every seed is
-  `verified: False`; the `_MIN_DISTINCT_STATES` guard refuses to mine a
-  degenerate sample set. Sample source today is the Foundry fuzz lane only
-  (`samples_from_forge_json` / `samples_from_decoded_logs`) — mainnet/fork traces
-  are the gap (#3353/#3354).
+- **Dynamic mining** (`invariant_synth.py`, #3083) — Daikon-style mining over
+  *observed* states. Mines conservation, ordering, bounds and monotonicity, plus
+  n-ary affine equalities read off Karr (#3385), bool/address equality and
+  disequality (#3386), conditional `p ==> q` invariants from partitioning on a
+  low-cardinality state column (#3386), and per-function pre/post/delta relations
+  from call-labelled transitions (#3389). Mines *derived* terms as well as raw
+  cells: `sum(ledger)`, `count(ledger)`, `length(arr)` and clock differences,
+  targeted by `custody_structure`'s ledgers (#3384). Every seed is
+  `verified: False` and carries a confidence graded by the distinct-state count
+  behind it (#3387); candidates the retained ones entail are suppressed at emit
+  time, with the count reported (#3388). The `_MIN_DISTINCT_STATES` guard refuses
+  to mine a degenerate sample set, per scope. Sample source today is the Foundry
+  fuzz lane only (`samples_from_forge_json` / `samples_from_decoded_logs`) —
+  mainnet/fork traces are the gap (#3353/#3354).
 
 Two SMT-backed reasoners in `logic/` are **built but unwired** (#3367) and
 directly relevant here: `reachability.py` (#2096, CHC unreachability via z3
@@ -106,7 +114,7 @@ than a first pass suggested.
 
 | Paradigm | Status | Where | Open |
 |---|---|---|---|
-| **A1 Dynamic mining** (Daikon / Trace2Inv / statistical delta) | **Partial** — miner + Houdini + guard built; only fuzz-lane samples | `invariant_synth` (#3083) | #3353, #3354 |
+| **A1 Dynamic mining** (Daikon / Trace2Inv / statistical delta) | **Partial** — miner (derived terms, n-ary affine, non-numeric, implications, per-function pre/post, graded confidence, redundancy suppression) + Houdini + guard built; only fuzz-lane samples | `invariant_synth` (#3083, #3384-#3389) | #3353, #3354 |
 | **A2 Abstract interpretation** | **Exists** — sign/interval/zone/karr; monotonicity built-unwired | `logic/absint/` | #3351 (octagon) |
 | **A3 SMT / inductive** (Houdini, CEGAR, Craig, ICE) | **Partial** — Houdini + z3 discharge + halmos/smtcheck/certora built; filter under-powered by interval domain; no generator | `houdini`, `invariant_discharge`, `halmos_harness`, `certora_spec` | #3356 (filter), #3357 (ICE) |
 | **A4 Neuro-symbolic** (neural generate + symbolic prune) | **Is the architecture** — agent generates, discharge/halmos/certora prune; PoC contract = co-generation | whole pipeline | — |

@@ -93,6 +93,20 @@ def _fraction(value: object) -> Fraction | None:
     return None
 
 
+def exact(value: object) -> Fraction | None:
+    """The public reading of :func:`_fraction`, for callers that build rows here.
+
+    ``invariant_synth`` computes the constant of a candidate relation from a
+    sample and then asks :meth:`KarrDomain.entails` whether the hull pins it
+    there (#3385). That question is only meaningful if both sides coerce a cell
+    the same way: a float turned into its exact binary expansion on one side and
+    ``limit_denominator``-ed on the other compares unequal, and the query would
+    answer "not entailed" for a relation that does hold. Re-implementing the
+    coercion in the caller is exactly the drift this alias removes.
+    """
+    return _fraction(value)
+
+
 # ── Exact linear algebra over ℚ ─────────────────────────────────────────────
 
 
@@ -634,10 +648,20 @@ class KarrDomain(Lattice[Affine]):
         the dynamic miner: an equality read off this hull held on every observed
         state, and nothing is claimed about a state outside the sample set. No
         samples is ⊥, not ⊤ — "empty ≠ clean" holds here too.
+
+        Stops as soon as the hull reaches ⊤. ``join`` is a null-space
+        computation per sample, and ⊤ absorbs it (the hull of everything and
+        anything is everything), so the remaining samples cannot change the
+        answer and only cost time. That is the common case — most sample sets
+        entail no equality at all — and it is what keeps #3385's hull reading
+        affordable once a fork-history replay supplies tens of thousands of
+        states instead of a fuzz lane's few hundred.
         """
         out = self.bottom()
         for sample in samples:
             out = self.join(out, self.of_sample(sample))
+            if out.rows == ():
+                return out
         return out
 
 
