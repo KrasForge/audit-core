@@ -346,7 +346,17 @@ def actions_from_abi(functions: list[dict]) -> list[Action]:
         for i, inp in enumerate(fn.get("inputs") or []):
             pname = str(inp.get("name") or f"arg{i}") if isinstance(inp, dict) else str(inp)
             params.append(pname or f"arg{i}")
-        out.append(Action(name=name, params=tuple(params)))
+        # A caller that knows what the function *does* may say so. Dropping the
+        # guard and effect here is what made every extracted action a labelled
+        # no-op — `guard: "TRUE"`, `effect: []` — so no action could be disabled
+        # and none could move a state variable, and every property held
+        # vacuously. (#3408)
+        effect = tuple(str(e) for e in (fn.get("effect") or []) if str(e))
+        out.append(Action(
+            name=name, params=tuple(params),
+            guard=str(fn.get("guard") or "TRUE"),
+            effect=effect,
+        ))
     return out
 
 

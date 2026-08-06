@@ -2949,7 +2949,11 @@ class ExpectedPolicies(_Artefact):
 class DesignModelCheck(_Artefact):
     """Output of the p2 design-level model-checking pass."""
 
-    status: str = "run"              # run | skipped
+    #: ``degraded`` is the third state, for a model that ran but decides
+    #: nothing: every action guard TRUE and every effect empty means no action
+    #: can be disabled and none writes a state variable, so "violated: 0" is
+    #: guaranteed a priori. An honest refusal beats a vacuous pass. (#3408)
+    status: str = "run"              # run | skipped | degraded
     skippedReason: str = ""
     checker: str = ""                # quint | apalache-mc | tlc | "" when absent
     model: dict = field(default_factory=dict)

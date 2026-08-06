@@ -21,6 +21,17 @@ from audit_core.models import (
     ThreatModel,
 )
 
+# Shared with `design_model_check`, which harvests state variables out of the
+# very expressions this module writes: both used to ship names the target does
+# not have, and the rule for when the member set is trustworthy belongs in one
+# place. (#3408, #3410)
+from audit_core.phases.p2_threat_modeling.target_surface import (
+    target_members as _target_members,
+)
+from audit_core.phases.p2_threat_modeling.target_surface import (
+    unknown_members,
+)
+
 # p5 is the *consumer* of the ``expression`` field this phase promotes — it
 # asserts the string verbatim in the generated Invariants suite — so p5's gate is
 # the only correct definition of "checkable" here. This file used to carry its
@@ -904,30 +915,6 @@ def _template(entries: list[InvariantEntry]) -> list[InvariantEntry]:
     return entries
 
 
-def _target_members(fingerprint: dict, attack_surface: dict) -> set[str]:
-    """Every function name the target is known to expose.
-
-    Empty when the fingerprint carried no ABI and the attack surface no entry
-    points, which is the "we do not know" case — a caller must not read an empty
-    set as "the target has no members".
-    """
-    members: set[str] = set()
-    for af in fingerprint.get("abiFingerprints", []) or []:
-        if not isinstance(af, dict):
-            continue
-        for entry in af.get("recoveredABI", []) or []:
-            if isinstance(entry, dict) and (name := entry.get("name")):
-                members.add(str(name))
-    for item in attack_surface.get("attackSurface", []) or []:
-        if isinstance(item, dict) and (target := item.get("target")):
-            # Entries read "Contract.function" or a bare function name.
-            members.add(str(target).rsplit(".", 1)[-1])
-    for fn in fingerprint.get("publicFunctions", []) or []:
-        if isinstance(fn, str):
-            members.add(fn.split("(")[0])
-    return members
-
-
 _MEMBER_CALL_RE = re.compile(r"target\.(\w+)\s*\(")
 
 
@@ -947,10 +934,7 @@ def _verified_expression(expression: str, members: set[str]) -> tuple[str, str]:
     real one. Verification is skipped when *members* is empty, which means the
     member set is unknown rather than empty. (#3410)
     """
-    named = set(_MEMBER_CALL_RE.findall(expression))
-    if not expression.strip() or not members or not named:
-        return expression, ""
-    missing = sorted(named - members)
+    missing = unknown_members(expression, members, _MEMBER_CALL_RE)
     if not missing:
         return expression, ""
     return "", (

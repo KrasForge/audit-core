@@ -391,3 +391,129 @@ class TestPropertyDedup:
         first = TemporalProperty("p", "safety", "A")
         second = TemporalProperty("p", "safety", "B")
         assert dmc.dedup_properties([first, second]) == [first]
+
+
+# ── #3408: a model that decides nothing must say so ─────────────────────────
+
+
+# The reported artifact: 32 actions, every guard TRUE, every effect empty, and
+# zero transitions — because the only action source was attack-surface function
+# names, which carry neither.
+_NAMES_ONLY_SURFACE = {
+    "attackSurface": [
+        {"target": "contracts/Auction.sol",
+         "entryFunctions": ["startAuction", "bondForRebalance", "settleAuction"]},
+    ],
+}
+
+
+class TestAVacuousModelIsNotAPass:
+    def test_a_names_only_model_is_reported_degraded(self, repo, tmp_path):
+        # `no_deadlock` holds trivially when every action is always enabled, and
+        # every safety property holds trivially when no action writes a state
+        # var, so "violated: 0" is guaranteed a priori and is evidence of
+        # nothing. An honest refusal beats a vacuous pass.
+        result = _run(repo, tmp_path, state_machine={},
+                      attack_surface=_NAMES_ONLY_SURFACE, invariants={})
+        assert result.model["actions"]
+        assert result.status == "degraded"
+        assert "not decisive" in result.skippedReason
+        assert result.summary["decisiveActions"] == 0
+
+    def test_a_state_machine_supplies_guards_and_effects(self, repo, tmp_path):
+        # The state machine is the one upstream artifact that knows what a
+        # function does, and it was read for names only.
+        result = _run(repo, tmp_path, attack_surface=_NAMES_ONLY_SURFACE)
+        by_name = {a["name"]: a for a in result.model["actions"]}
+        assert by_name["lock"]["effect"], "the transition's effect must survive"
+        assert by_name["lock"]["guard"] != "TRUE"
+        assert result.summary["decisiveActions"] > 0
+        assert result.status != "degraded"
+
+    def test_the_state_machine_wins_the_merge(self):
+        # A function named in both sources must keep its semantics: the attack
+        # surface knows names only, and it used to win.
+        overlapping = {"attackSurface": [
+            {"target": "src/Vault.sol", "entryFunctions": ["lock", "deposit"]}]}
+        model, sources = dmc.build_model(
+            "Vault", state_machine=STATE_MACHINE, attack_surface=overlapping)
+        lock = next(a for a in model.actions if a.name == "lock")
+        assert lock.effect
+        assert sources.decisive_actions >= 1
+
+
+class TestTheSkippedReasonDescribesWhatRan:
+    def test_it_does_not_claim_reachability_verdicts_it_never_produced(
+        self, repo, tmp_path,
+    ):
+        # The old string promised "the keyless reachability verdicts were
+        # produced" whenever the binary was absent, while the same artifact
+        # carried `reachability: []` and `reachabilityQueries: 0`. A reader who
+        # trusts it concludes the AG(EF exit) question was asked and came back
+        # clean; it was never asked.
+        result = _run(repo, tmp_path, state_machine={},
+                      attack_surface=_NAMES_ONLY_SURFACE)
+        assert result.summary["reachabilityQueries"] == 0
+        assert "no keyless reachability query ran" in result.skippedReason
+        assert "unasked, not answered" in result.skippedReason
+
+    def test_it_counts_the_queries_that_did_run(self, repo, tmp_path):
+        result = _run(repo, tmp_path)
+        assert result.summary["reachabilityQueries"] > 0
+        assert "reachability quer" in result.skippedReason or result.status == "run"
+
+    def test_a_fully_healthy_run_carries_no_over_claim(self, repo, tmp_path):
+        result = _run(repo, tmp_path)
+        # Whatever it says, it never says a query ran that did not.
+        ran = result.summary["reachabilityRun"]
+        total = result.summary["reachabilityQueries"]
+        assert ran <= total
+
+
+class TestStateVarsAreCheckedAgainstRealMembers:
+    def test_a_member_the_target_lacks_is_dropped(self):
+        # `convertToAssets` / `totalAssets` came from 4626 boilerplate on a
+        # target that has neither, and the emitted safety property was a formula
+        # over symbols with no referent.
+        fingerprint = {"abiFingerprints": [{"recoveredABI": [
+            {"name": "mintTo"}, {"name": "burn"}, {"name": "totalSupply"}]}]}
+        invariants = {"accounting": [{
+            "id": "acc-3",
+            "expression": ("target.convertToAssets(target.totalSupply()) "
+                           "<= target.totalAssets()"),
+        }]}
+        model, sources = dmc.build_model(
+            "Basket", invariants=invariants, fingerprint=fingerprint)
+        names = {v.name for v in model.state_vars}
+        assert "convertToAssets" not in names
+        assert "totalAssets" not in names
+        assert "totalSupply" in names
+        assert set(sources.rejected_state_vars) == {"convertToAssets", "totalAssets"}
+
+    def test_an_unknown_member_set_drops_nothing(self):
+        # An attack surface lists *entry* functions, so a view accessor is
+        # legitimately absent from it — using it to establish the member set
+        # would reject every real accessor. No fingerprint means unknown, and
+        # unknown means withhold.
+        model, sources = dmc.build_model(
+            "Vault", invariants=INVARIANTS, attack_surface=ATTACK_SURFACE)
+        names = {v.name for v in model.state_vars}
+        assert {"totalAssets", "totalDebt"} <= names
+        assert sources.rejected_state_vars == ()
+
+    def test_the_attack_surface_widens_a_known_set(self):
+        from audit_core.phases.p2_threat_modeling.target_surface import (
+            target_members,
+        )
+
+        fingerprint = {"abiFingerprints": [{"recoveredABI": [{"name": "totalAssets"}]}]}
+        assert target_members(fingerprint, ATTACK_SURFACE) == {
+            "totalAssets", "deposit", "withdraw"}
+        # …but never establishes one on its own.
+        assert target_members({}, ATTACK_SURFACE) == set()
+
+    def test_the_drop_is_recorded_where_an_operator_reads_it(self, repo, tmp_path):
+        fingerprint = {"abiFingerprints": [{"recoveredABI": [{"name": "lock"}]}]}
+        result = _run(repo, tmp_path, fingerprint=fingerprint)
+        assert result.modelSources["rejectedStateVars"]
+        assert "does not have" in result.skippedReason
