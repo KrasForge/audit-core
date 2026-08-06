@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **257 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **260 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 257-tool surface |
+| `set_phase("all")` | Restore the full 260-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -239,6 +239,7 @@ the four `p3-scan:*` sub-groups below.
 | `cross_referencing` | 3.2.2: Cross-reference findings against the threat model, writes enriched `triage.json` |
 | `fp_classification` | 3.2.3: False-positive classification, writes enriched `triage.json` |
 | `triage_output` | 3.2.4: Final risk-ordered manual-review queue, writes `triage.json` |
+| `monotonicity` | 3.2.7: Per-variable monotonicity over the transition relation; Houdini candidates, p4 name/behaviour leads, p10 monitor seeds. A wrapping pragma skips the contract rather than reporting a direction an overflow breaks |
 | `correlate` | 3: Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known_exploit_matching` | 3.2 ext: Match pipeline artifacts against known historical DeFi exploits |
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
@@ -308,7 +309,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 | `merge_lane_shards` | 4.18: Fold every per-lane shard into the shared p4 artefacts as the single writer |
 
-### `p5`: Dynamic analysis (24)
+### `p5`: Dynamic analysis (25)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -325,6 +326,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `interface_contracts` | 5: Pair every recorded assumption with the callee guarantee it needs; discharge internal callees, surface external ones as residual trust assumptions (`interface-contracts.json`) |
 | `bridge_contracts` | 5: Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees (`bridge-interface-contracts.json`) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
+| `concolic_seeds` | 5B.9: Solve for inputs crossing the branches a fuzz campaign never reached; a plateau needs a supplied coverage series, and no-history is reported as its own state |
 | `halmos_check` | 5B: Generate and run Halmos symbolic property tests |
 | `certora_prep` | 5B: Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | 5B: Derive Scribble annotations and run `scribble --arm` |
@@ -400,7 +402,7 @@ first (see [reporting](reporting.md)).
 | `coverage_dashboard` | 8: Merge static / coverage / manual / fuzz / mutation / monitor / invariant signals into one per-contract matrix, writes `coverage.json` |
 | `disclosure` | 8.6: Disclosure & embargo plan |
 
-### `p9`: Remediation (5)
+### `p9`: Remediation (6)
 
 `p9_remediation/`: verify that fixes on a fix-branch resolve each finding's
 root cause without regressions. `prepare_rootcause_verdicts` /
@@ -410,6 +412,7 @@ verdicts.
 | Tool | What it does |
 |---|---|
 | `remediation_check` | 9A: Fix verification, deployment, operational readiness |
+| `autofix_patch` | 9.6: Mechanical remediations as unified diffs, emitted for review and NOT applied; a rule fires only where a finding names its class |
 | `remediation_review` | 9B: Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes |
 | `prepare_rootcause_verdicts` | 9: Prepare fix-review tasks (prepare step) |
 | `apply_rootcause_verdicts` | 9: Apply your fix-review verdicts (apply step) |
@@ -439,7 +442,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`257 MCP tools` / `256 CLI subcommands` headline numbers. See the
+`260 MCP tools` / `259 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

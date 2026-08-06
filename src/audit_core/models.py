@@ -4661,6 +4661,172 @@ class ProfitabilityLedger(_Artefact):
     notes: str = ""
 
 
+# ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
+#
+# Monotonicity is a property of a TRANSITION, not of a state, so the domain
+# abstracts the transition relation itself. It was written and imported by
+# nothing, leaving the whole family reachable only through a dynamic miner that
+# needs the fuzzer to have produced the decreasing sequence. (#3367)
+
+
+@dataclass
+class ContractMonotonicity:
+    """One contract's per-variable verdicts and the three things they feed.
+
+    ``checkedArithmetic`` is read from the pragma and gates the whole contract:
+    under a wrapping pragma no direction survives an overflow, so the domain
+    skips rather than reporting one that holds only until it wraps.
+
+    ``withheld`` is the honest half. A variable the domain cannot speak about
+    (assembly writes it, a delegatecall may, its type is outside the fragment)
+    is listed with the reason rather than joined to a direction it cannot
+    support.
+    """
+
+    contract: str = ""
+    file: str = ""
+    checkedArithmetic: bool = False
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    entryPoints: list[str] = field(default_factory=list)
+    variables: list[dict] = field(default_factory=list)
+    candidates: list[dict] = field(default_factory=list)
+    reviewLeads: list[dict] = field(default_factory=list)
+    monitorSeeds: list[dict] = field(default_factory=list)
+    withheld: list[dict] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class Monotonicity(_Artefact):
+    """Monotonicity verdicts across the target, split by who consumes them.
+
+    ``candidates`` join the Houdini pool, ``reviewLeads`` are p4 questions about
+    a name that promises a direction the code does not hold, and
+    ``monitorSeeds`` lower to p10 per-block monitors. One producer, because they
+    are three readings of one analysis.
+    """
+
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    contractsAnalyzed: int = 0
+    contracts: list[ContractMonotonicity] = field(default_factory=list)
+    candidates: list[dict] = field(default_factory=list)
+    reviewLeads: list[dict] = field(default_factory=list)
+    monitorSeeds: list[dict] = field(default_factory=list)
+    #: Contracts skipped for a wrapping pragma. Named rather than counted, so a
+    #: reader can see WHICH contracts have no monotonicity verdict at all.
+    wrappingArithmetic: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 9.6 — mechanical remediations as patches (#2098) ───────────────
+#
+# The mechanical subset of a recommendation is a structural rewrite a machine
+# can apply exactly. `autofix.py` implemented the applier and was imported by
+# nothing, so every fix stayed prose a human retypes. (#3367)
+
+
+@dataclass
+class FilePatch:
+    """A unified diff for one file, and which rules produced it."""
+
+    file: str = ""
+    rulesApplied: list[str] = field(default_factory=list)
+    diff: str = ""
+    hunks: int = 0
+
+
+@dataclass
+class UnmatchedRule:
+    """A rule that produced no patch, and which of the two reasons it was.
+
+    "A finding justified this rule and the code did not have the shape" and "no
+    finding named this class" are different facts: the first says the mechanical
+    fix does not fit, the second says the gate held. Merging them would make a
+    rule that never fires indistinguishable from one that never applied.
+    """
+
+    id: str = ""
+    description: str = ""
+    reason: str = ""
+
+
+@dataclass
+class AutofixPatch(_Artefact):
+    """Mechanical remediation patches, emitted and deliberately not applied.
+
+    ``engineAvailable`` is False when neither Comby nor ast-grep is installed
+    and the pure-Python applier produced the diff: still a real patch, but
+    textual rather than AST-precise, which a reader must know before applying.
+    """
+
+    status: str = "skipped"     # run | skipped
+    skippedReason: str = ""
+    engine: str = ""            # comby | ast-grep | pure-python
+    engineAvailable: bool = False
+    patches: list[FilePatch] = field(default_factory=list)
+    filesPatched: int = 0
+    rulesFired: list[str] = field(default_factory=list)
+    unmatchedRules: list[UnmatchedRule] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 5B.9 — concolic seeds past the coverage wall (#2112) ───────────
+#
+# The fuzzer stalls at a guard it will not stumble onto, and the campaign still
+# reports "no violations" from in front of it. `concolic.py` modelled the
+# fuzz-then-solve loop and was imported by nothing. (#3367)
+
+
+@dataclass
+class SolvedSeed:
+    """A concrete input that crosses a guard the fuzzer kept missing."""
+
+    var: str = ""
+    value: str = ""
+    branch: str = ""
+    solvedBy: str = "interval"    # interval | halmos | hevm
+
+
+@dataclass
+class UnsolvedBranch:
+    """A guard that produced no seed, and which of the two reasons it was.
+
+    An empty interval means no input satisfies the guard, which is unreachable
+    code and a finding about the contract. Outside-the-fragment means the
+    solver could not decide it and a symbolic engine must. Neither is a seed,
+    and neither is silence.
+    """
+
+    branch: str = ""
+    guard: str = ""
+    reason: str = ""
+
+
+@dataclass
+class ConcolicSeeds(_Artefact):
+    """Inputs solved for the branches a fuzz campaign never reached.
+
+    ``status`` separates three states that a boolean would collapse: ``run``
+    (a plateau was detected and the guards were solved), ``still-growing`` (the
+    supplied history shows the fuzzer is still finding coverage, so solving is
+    premature), and ``no-history`` (nobody said either way, because nothing in
+    the pipeline records a per-round coverage series).
+    """
+
+    status: str = "skipped"   # run | still-growing | no-history | skipped
+    skippedReason: str = ""
+    plateaued: bool = False
+    coverageHistory: list[int] = field(default_factory=list)
+    uncoveredFunctions: list[str] = field(default_factory=list)
+    candidateBranches: list[str] = field(default_factory=list)
+    seeds: list[SolvedSeed] = field(default_factory=list)
+    deadBranches: list[UnsolvedBranch] = field(default_factory=list)
+    needsSymbolic: list[UnsolvedBranch] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── Phase 10.9 — budgeted monitor placement (#2092) ──────────────────────
 #
 # Which monitors to run under a finite budget is a maximum-coverage problem.

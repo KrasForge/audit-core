@@ -1,0 +1,215 @@
+"""Phase 9.6 — mechanical remediations as runnable patches, not prose.
+
+p9 verifies fixes and p8 recommends them, and every recommendation is text a
+human retypes. For the mechanical subset (swap `tx.origin` for `msg.sender`,
+check a low-level `send`, route a transfer through SafeERC20) the fix is a
+structural rewrite that a machine can apply exactly. `autofix.py` (#2098)
+implemented the applier and was imported by nothing, so the rules existed and no
+patch was ever produced. (#3367)
+
+What this does NOT do is apply anything. It emits a **unified diff** per file and
+stops. Two reasons, and they are the whole design:
+
+* A structural rewrite is only sound where the match is genuinely the bug. The
+  rules are text patterns; `tx.origin` inside a comment, a `.transfer` on a
+  payable address rather than a token, a `send` whose return is already checked
+  one line down all match and must not be silently rewritten. The auditor is the
+  one who can tell, so the patch goes to them.
+* A fix the audit applied is a fix the audit cannot then verify independently.
+  p9's job is to check that a fix resolves the finding; writing the fix and
+  grading it in the same pass is not verification.
+
+Rules are matched against the findings, not fired blindly: a rule contributes a
+patch only where its tag appears in a reported finding for that file, so a clean
+file is not rewritten because it happens to contain a matching string. A rule
+that matched nothing is reported with that fact, because "we had a mechanical
+fix for this class and the code did not have the shape" is a real answer.
+
+Functional core / imperative shell: :func:`build_autofix_patch` is pure and
+:func:`run_autofix_patch` does the I/O. Comby / ast-grep would do a precise
+structural rewrite where installed; this ships the pure-Python applier so the
+patch exists either way, and says which engine produced it.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+from pathlib import Path
+
+from audit_core.artifact_io import atomic_write_text
+from audit_core.autofix import STDLIB, apply_rule
+from audit_core.models import AutofixPatch, FilePatch, UnmatchedRule
+from audit_core.runner import log, which
+
+PHASE = "9.6"
+
+#: Rule id to the finding text that justifies applying it. A rule fires only
+#: where a finding for that file says the class is actually present, so a
+#: mechanical rewrite never lands on a file nobody reported.
+RULE_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "tx-origin-to-msg-sender": ("tx.origin", "txorigin", "phishable"),
+    "wrap-unchecked-send": ("unchecked send", "unchecked return", "return value",
+                            "low-level call", "send("),
+    "unsafe-to-safe-transfer": ("safeerc20", "safetransfer", "non-standard erc20",
+                                "return value", "silent failure"),
+}
+
+#: The structural engines that would do this precisely. Absent, the pure-Python
+#: applier still produces the patch; which one ran is recorded either way.
+ENGINES = ("comby", "ast-grep")
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+def _rows(payload: object, key: str) -> list[dict]:
+    if not isinstance(payload, dict):
+        return []
+    return [r for r in (payload.get(key) or []) if isinstance(r, dict)]
+
+
+def findings_by_file(report: dict | None) -> dict[str, list[str]]:
+    """``{file: [finding text]}`` from a report or a findings artefact. Pure."""
+    out: dict[str, list[str]] = {}
+    for key in ("findings", "fixes"):
+        for row in _rows(report, key):
+            location = str(
+                row.get("file") or row.get("location") or row.get("locus") or "")
+            name = Path(re.split(r"[:#]", location)[0]).name if location else ""
+            if not name:
+                continue
+            blob = " ".join(
+                str(row.get(k) or "")
+                for k in ("title", "description", "rootCause", "recommendation",
+                          "detector", "bugClass")
+            ).lower()
+            out.setdefault(name, []).append(blob)
+    return out
+
+
+def rules_for(file_name: str, findings: dict[str, list[str]]) -> list:
+    """The rules a finding on *file_name* justifies. Pure."""
+    blobs = findings.get(file_name) or []
+    if not blobs:
+        return []
+    joined = " ".join(blobs)
+    return [
+        rule for rule in STDLIB
+        if any(t in joined for t in RULE_TRIGGERS.get(rule.id, ()))
+    ]
+
+
+def build_autofix_patch(
+    report: dict | None,
+    sources: list[tuple[str, str]] | None = None,
+    *,
+    skip_tools: bool = False,
+) -> AutofixPatch:
+    """The whole ``autofix-patch.json`` payload. Pure."""
+    findings = findings_by_file(report)
+    if not findings:
+        return AutofixPatch(
+            status="skipped",
+            skippedReason=(
+                "no report or remediation artefact was supplied. Run "
+                "report-write or remediation-check first; a rewrite is only "
+                "applied where a finding says the class is present"
+                if not report else
+                "the report carries no finding with a file location, so there "
+                "is nothing to patch. This is UNKNOWN about what needs fixing, "
+                "not a clean target"
+            ),
+        )
+
+    engine = "" if skip_tools else next((e for e in ENGINES if which(e)), "")
+    patches: list[FilePatch] = []
+    fired: set[str] = set()
+    for path, text in (sources or []):
+        if not isinstance(text, str):
+            continue
+        name = Path(path).name
+        rules = rules_for(name, findings)
+        if not rules:
+            continue
+        current = text
+        applied: list[str] = []
+        for rule in rules:
+            current, made = apply_rule(rule, current)
+            if made:
+                applied.append(rule.id)
+                fired.add(rule.id)
+        if current == text:
+            continue
+        diff = "".join(difflib.unified_diff(
+            text.splitlines(keepends=True), current.splitlines(keepends=True),
+            fromfile=f"a/{path}", tofile=f"b/{path}",
+        ))
+        patches.append(FilePatch(
+            file=path, rulesApplied=applied, diff=diff,
+            hunks=diff.count("\n@@ "),
+        ))
+
+    unmatched = [
+        UnmatchedRule(
+            id=rule.id,
+            description=rule.description,
+            reason=(
+                "a finding justified this rule but the source did not have the "
+                "shape it rewrites"
+                if any(rule in rules_for(n, findings) for n in findings) else
+                "no reported finding names this class, so the rule was not "
+                "applied. That is the gate working, not a miss"
+            ),
+        )
+        for rule in STDLIB if rule.id not in fired
+    ]
+    return AutofixPatch(
+        status="run",
+        engine=engine or "pure-python",
+        engineAvailable=bool(engine),
+        patches=patches,
+        filesPatched=len(patches),
+        rulesFired=sorted(fired),
+        unmatchedRules=unmatched,
+        skippedReason=(
+            "" if engine else
+            f"neither {' nor '.join(ENGINES)} is installed, so the patch comes "
+            f"from the pure-Python applier. It is textual rather than "
+            f"AST-precise; read the diff before applying"
+        ),
+        notes=(
+            "these patches are NOT applied. A structural rewrite is only sound "
+            "where the match is genuinely the bug, and a fix the audit applied "
+            "is a fix the audit cannot then verify independently. Review each "
+            "diff, apply it yourself, then re-run remediation-check"
+        ),
+    )
+
+
+def run_autofix_patch(
+    report: dict | None = None,
+    sources: list[tuple[str, str]] | None = None,
+    *,
+    skip_tools: bool = False,
+    output_dir: Path | None = None,
+) -> AutofixPatch:
+    """Emit the mechanical patches and write the artefact. The shell."""
+    _log("deriving mechanical remediation patches from the reported findings")
+    result = build_autofix_patch(report, sources, skip_tools=skip_tools)
+    if result.status == "skipped":
+        _log(f"skipped: {result.skippedReason}")
+    else:
+        _log(
+            f"{result.filesPatched} file(s) patched by "
+            f"{len(result.rulesFired)} rule(s) via {result.engine}"
+        )
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            output_dir / "autofix-patch.json",
+            json.dumps(result.to_dict(), indent=2) + "\n",
+        )
+    return result

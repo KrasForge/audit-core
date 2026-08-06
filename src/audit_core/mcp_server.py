@@ -4463,6 +4463,105 @@ async def scenario_seeds(
     )
 
 
+def _int_series(value: str | list | None) -> list[int] | None:
+    """A coverage series from a CSV string or a list, or None when unsupplied.
+
+    None and [] are different answers here: None is "nobody said", [] is "an
+    empty series", and the concolic producer reports them differently because a
+    plateau nobody measured is not a plateau that did not happen. (#3367, #2112)
+    """
+    if value is None:
+        return None
+    items = value.split(",") if isinstance(value, str) else list(value)
+    out: list[int] = []
+    for item in items:
+        try:
+            out.append(int(str(item).strip()))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+@mcp.tool()
+async def monotonicity(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.7 — Decide per-variable monotonicity over the transition relation.
+
+    A reward index that only grows, a lastUpdateTime that never rewinds, a nonce
+    that only increments: the expected direction is frequently exactly what a
+    bug breaks. The dynamic miner catches a rewindable index only if the fuzzer
+    happened to produce the decreasing sequence; this decides it statically, by
+    abstracting the transition relation per storage variable and joining across
+    every entry point.
+
+    Three outputs, three consumers: `candidates` join the Houdini pool,
+    `reviewLeads` are p4 questions about a variable whose NAME promises a
+    direction the code does not hold, and `monitorSeeds` lower to p10 per-block
+    monitors. A variable the domain cannot speak about (assembly, delegatecall,
+    an unchecked block) is withheld with its reason rather than approximated,
+    and a pre-0.8 pragma skips the contract because a direction that holds only
+    until an overflow is not a direction. Writes
+    p3_automated_triage/monotonicity.json. (#3367, #3101)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        run_monotonicity,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_monotonicity(gather_sources(r))
+    return await _write_and_return(
+        p3 / "monotonicity.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def concolic_seeds(
+    repo: str,
+    output_dir: str | None = None,
+    coverage_history: str | list | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.9 — Solve for inputs that cross the branches the fuzzer never reached.
+
+    The invariant fuzzer stalls at a guard it will not stumble onto (a magic
+    value, a tight bound), the code behind it stays unexercised, and the
+    campaign still reports "no violations" from in front of the wall. This reads
+    the functions the coverage dashboard marks unreached, extracts each guard
+    that compares one parameter against a literal, and solves it, so the next
+    round starts from an input that crosses.
+
+    A plateau is a fact about a SERIES and nothing in the pipeline records a
+    per-round coverage series, so pass coverage_history after two or more fuzz
+    rounds. Without it the run reports `no-history`, which is deliberately not
+    the same as "coverage is still growing". An empty interval is reported as a
+    dead branch (unreachable code, a finding about the contract) and a guard
+    outside the interval fragment is reported for halmos / hevm rather than
+    dropped. Writes p5_dynamic_analysis/concolic-seeds.json. (#3367, #2112)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        run_concolic_seeds,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    history = _int_series(coverage_history)
+    result = run_concolic_seeds(
+        _upstream(o, "p8_reporting", "coverage.json") or None,
+        gather_sources(r),
+        coverage_history=history,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "concolic-seeds.json",
+        _stamped("concolic_seeds", o, result.to_dict()), ctx)
+
+
 @mcp.tool()
 async def derive_invariants(
     repo: str,
@@ -6457,6 +6556,43 @@ async def disclosure(
 
 
 @mcp.tool()
+async def autofix_patch(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9.6 — Mechanical remediations as unified diffs, emitted not applied.
+
+    For the mechanical subset of a recommendation (swap tx.origin for
+    msg.sender, check a low-level send, route a transfer through SafeERC20) the
+    fix is a structural rewrite a machine can apply exactly, and it has always
+    shipped as prose a human retypes.
+
+    A rule fires ONLY where a reported finding for that file names the class, so
+    a clean file is never rewritten for containing a matching string. Nothing is
+    applied: a text pattern cannot tell a real tx.origin check from one in a
+    comment, and a fix the audit applied is a fix the audit cannot then verify
+    independently. Review each diff, apply it yourself, re-run
+    remediation-check. Comby / ast-grep make the rewrite AST-precise where
+    installed; absent, the pure-Python applier still produces the patch and the
+    artefact says which ran. Writes p9_remediation/autofix-patch.json.
+    (#3367, #2098)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = run_autofix_patch(
+        report or None, gather_sources(r), skip_tools=skip_tools)
+    return await _write_and_return(
+        p9 / "autofix-patch.json",
+        _stamped("autofix_patch", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def remediation_check(
     repo: str,
     output_dir: str | None = None,
@@ -7100,6 +7236,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
     "temporal-invariants.json": ("p5_dynamic_analysis", "The design-level temporal properties lowered onto the code: ground assertions, handler-maintained aggregates, and what stays a review item"),
     "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
+    "concolic-seeds.json": (
+        "p5_dynamic_analysis",
+        "Concolic seeds: inputs solved for the branches a fuzz campaign never reached",
+    ),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "reference-differential.json": ("p5_dynamic_analysis", "Reference-implementation differential: the target's math re-implemented independently in exact arithmetic and diffed, so the oracle is the other implementation and no invariant is needed"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
@@ -7130,6 +7270,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "state-machine-analysis.json": ("p2_threat_modeling", "State machine analysis: enum-based FSMs, transitions, risks"),
     "design-model-check.json": ("p2_threat_modeling", "Design-level model check: extracted transition system, temporal properties + checker verdicts, AG(EF exit) reachability and permanent-lock leads, PoC seeds for p6, model-verified seeds for p5"),
     "static-analysis.json": ("p3_automated_triage", "Static analysis: tool runs and findings"),
+    "monotonicity.json": (
+        "p3_automated_triage",
+        "Monotonicity domain: per-variable direction verdicts, Houdini candidates, p4 leads and p10 monitor seeds",
+    ),
     "triage.json": ("p3_automated_triage", "Triage: confirmed, suspicious, dismissed"),
     "coverage-analysis.json": ("p3_automated_triage", "Coverage: line/branch/function gaps"),
     "visualizations.json": ("p1_fingerprinting", "Visualizations: call graphs, inheritance, control flow, decompilations"),
@@ -7191,6 +7335,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "coverage.json": ("p8_reporting", "Coverage dashboard: per-contract matrix over static/manual/fuzz/invariant/mutation/monitor tiers with gaps"),
     "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
+    "autofix-patch.json": (
+        "p9_remediation",
+        "Mechanical remediation patches as unified diffs, emitted for review not applied",
+    ),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
     "monitor-placement.json": (

@@ -6236,6 +6236,166 @@ def _render_monitor_placement(d: dict) -> str:
     return "\n".join(x for x in parts if x)
 
 
+def _render_concolic_seeds(d: dict) -> str:
+    """Render concolic-seeds.json, the inputs solved past the coverage wall.
+
+    The status line carries the meaning. `no-history` means nobody measured
+    whether the fuzzer plateaued, which is not the same as measuring that it had
+    not, and a reader who takes the two as the same will read an unmeasured
+    campaign as a finished one. (#3367, #2112)
+    """
+    parts: list[str] = [_h1("Concolic Seeds")]
+    status = d.get("status") or "skipped"
+    parts.append(
+        f"**Status:** {status} | "
+        f"**Plateaued:** {'yes' if d.get('plateaued') else 'no'} | "
+        f"**Seeds:** {len(_as_list(d.get('seeds')))} | "
+        f"**Unreached functions:** {len(_as_list(d.get('uncoveredFunctions')))}"
+    )
+    history = _as_list(d.get("coverageHistory"))
+    if history:
+        parts.append(
+            "**Coverage per round:** " + " -> ".join(str(x) for x in history))
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    seeds = _as_list(d.get("seeds"))
+    if seeds:
+        parts.append(_h2(f"Solved seeds ({len(seeds)})"))
+        parts.append(_table(
+            ["Variable", "Value", "Branch", "Solved by"],
+            [[s.get("var", ""), s.get("value", ""), s.get("branch", ""),
+              s.get("solvedBy", "")] for s in seeds],
+        ))
+    dead = _as_list(d.get("deadBranches"))
+    if dead:
+        parts.append(_h2(f"Dead branches ({len(dead)})"))
+        parts.append(
+            "_No input satisfies these guards, so the code behind them is "
+            "unreachable. That is a finding about the contract, not a gap in "
+            "the campaign._"
+        )
+        parts.append(_table(
+            ["Branch", "Guard"],
+            [[b.get("branch", ""), b.get("guard", "")] for b in dead],
+        ))
+    symbolic = _as_list(d.get("needsSymbolic"))
+    if symbolic:
+        parts.append(_h2(f"Need a symbolic engine ({len(symbolic)})"))
+        parts.append(_table(
+            ["Branch", "Guard", "Why"],
+            [[b.get("branch", ""), b.get("guard", ""), b.get("reason", "")]
+             for b in symbolic],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_autofix_patch(d: dict) -> str:
+    """Render autofix-patch.json, the mechanical fixes as diffs.
+
+    The banner says NOT APPLIED, because a reader who takes these as landed
+    changes would re-run remediation-check against a tree that never changed and
+    read the still-open finding as a failed fix. (#3367, #2098)
+    """
+    parts: list[str] = [_h1("Mechanical Remediation Patches")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Engine:** {d.get('engine') or 'none'} | "
+        f"**Files patched:** {d.get('filesPatched', 0)} | "
+        f"**Rules fired:** {len(_as_list(d.get('rulesFired')))}"
+    )
+    parts.append(
+        "> **These patches are NOT applied.** Review each diff, apply it "
+        "yourself, then re-run `remediation-check`."
+    )
+    if not d.get("engineAvailable") and d.get("status") == "run":
+        parts.append(
+            "_No structural engine was installed, so these diffs come from the "
+            "textual applier. They are not AST-precise._"
+        )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    for patch in _as_list(d.get("patches")):
+        parts.append(_h2(patch.get("file", "")))
+        rules = ", ".join(str(r) for r in _as_list(patch.get("rulesApplied")))
+        parts.append(f"_Rules: {rules or 'none'}_")
+        diff = str(patch.get("diff") or "")
+        if diff:
+            parts.append("```diff\n" + diff.rstrip("\n") + "\n```")
+    unmatched = _as_list(d.get("unmatchedRules"))
+    if unmatched:
+        parts.append(_h2(f"Rules that produced no patch ({len(unmatched)})"))
+        parts.append(_table(
+            ["Rule", "What it fixes", "Why it did not fire"],
+            [[u.get("id", ""), u.get("description", ""), u.get("reason", "")]
+             for u in unmatched],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_monotonicity(d: dict) -> str:
+    """Render monotonicity.json, the per-variable transition verdicts.
+
+    The withheld table and the wrapping-arithmetic list are the load-bearing
+    halves: a variable with no verdict because the domain cannot speak about it,
+    and a contract with no verdicts at all because its pragma wraps, both read
+    as "clean" if they are only ever counted. (#3367, #3101)
+    """
+    parts: list[str] = [_h1("Monotonicity")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Contracts:** {d.get('contractsAnalyzed', 0)} | "
+        f"**Candidates:** {len(_as_list(d.get('candidates')))} | "
+        f"**Review leads:** {len(_as_list(d.get('reviewLeads')))} | "
+        f"**Monitor seeds:** {len(_as_list(d.get('monitorSeeds')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    wrapping = _as_list(d.get("wrappingArithmetic"))
+    if wrapping:
+        parts.append(
+            "> **No verdict at all for:** " + ", ".join(str(c) for c in wrapping)
+            + ". Their pragma predates checked arithmetic, so an addition wraps "
+            "and no direction survives an overflow."
+        )
+    parts.append(_notes(d))
+
+    leads = _as_list(d.get("reviewLeads"))
+    if leads:
+        parts.append(_h2(f"Name promises a direction the code does not hold ({len(leads)})"))
+        parts.append(_table(
+            ["Variable", "Expected", "Verdict", "Why"],
+            [[x.get("variable", ""), x.get("expected", ""), x.get("verdict", ""),
+              x.get("reason", "")] for x in leads],
+        ))
+    candidates = _as_list(d.get("candidates"))
+    if candidates:
+        parts.append(_h2(f"Candidate invariants ({len(candidates)})"))
+        parts.append(_table(
+            ["Invariant", "Read off"],
+            [[x.get("invariant", ""),
+              ", ".join(str(e) for e in _as_list(x.get("entryPoints")))]
+             for x in candidates],
+        ))
+    for row in _as_list(d.get("contracts")):
+        withheld = _as_list(row.get("withheld"))
+        if not withheld:
+            continue
+        parts.append(_h2(f"Withheld in {row.get('contract', '')}"))
+        parts.append(
+            "_The domain cannot speak about these, so they carry no verdict "
+            "rather than an approximated one._"
+        )
+        parts.append(_table(
+            ["Variable", "Why"],
+            [[w.get("variable", ""), w.get("reason", "")] for w in withheld],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -6365,6 +6525,12 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "compiled-monitors.json": _render_compiled_monitors,
     # Phase 10.9 — budgeted monitor placement (#3367, #2092)
     "monitor-placement.json": _render_monitor_placement,
+    # Phase 5B.9 — concolic seeds past the coverage wall (#3367, #2112)
+    "concolic-seeds.json": _render_concolic_seeds,
+    # Phase 9.6 — mechanical remediation patches (#3367, #2098)
+    "autofix-patch.json": _render_autofix_patch,
+    # Phase 3.2.7 — the monotonicity domain (#3367, #3101)
+    "monotonicity.json": _render_monotonicity,
 }
 
 

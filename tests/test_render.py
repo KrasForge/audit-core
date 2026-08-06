@@ -164,6 +164,12 @@ class TestRegistry:
             "exploit-frontier.json",
             # Budgeted monitor placement (#3367, #2092).
             "monitor-placement.json",
+            # Concolic seeds past the coverage wall (#3367, #2112).
+            "concolic-seeds.json",
+            # Mechanical remediation patches (#3367, #2098).
+            "autofix-patch.json",
+            # The monotonicity domain (#3367, #3101).
+            "monotonicity.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

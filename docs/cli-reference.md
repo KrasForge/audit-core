@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 256 subcommands (256 core +
+The complete `audit-core` command surface: 259 subcommands (259 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -214,6 +214,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules, writes an enriched `triage.json` |
 | `fp-classification` | `fpc` | False-positive classification, writes an enriched `triage.json` |
 | `triage-output` | `tout` | Finalize, writes `triage.json` + summary |
+| `monotonicity` | `mono` | Per-variable monotonicity over the transition relation; candidates, p4 leads and monitor seeds, writes `monotonicity.json` |
 
 ---
 
@@ -264,6 +265,7 @@ counterexamples. See [phases › p5](phases.md).
 | `interface-contracts` | `ifc` | Pair every recorded assumption with the callee guarantee that would make it hold, discharge the internal ones and surface the rest as residual trust assumptions, writes `interface-contracts.json` |
 | `bridge-contracts` | `brc` | Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees, writes `bridge-interface-contracts.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
+| `concolic-seeds` | `concolic` | Solve for inputs crossing the branches the fuzzer never reached (`--coverage-history`), writes `concolic-seeds.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
 | `scribble-arm` | none | Derive Scribble annotations + run `scribble --arm` |
@@ -353,6 +355,7 @@ nothing, and stay upgrade-safe. See [phases › p9](phases.md).
 | Command | Aliases | What it does |
 |---|---|---|
 | `remediation-check` | `rc` | Diff the fix-branch vs the audited baseline, verify each root cause, check upgrade safety, detect regressions, writes `remediation.json` (`--fix-branch`, `--base-branch`) |
+| `autofix-patch` | `autofix` | Mechanical remediations as unified diffs, emitted for review and NOT applied, writes `autofix-patch.json` |
 | `remediation-review` | `rr` | Per-finding review of fix adequacy/completeness, writes `remediation-review.json` |
 | `remediation-finalize` | `rfin` | Per-finding status, residual risk, sign-off, writes the terminal `remediation.json` (`--status-overrides`) |
 | `rootcause-verdicts-prepare` | `rvp` | Prepare fix-review tasks (diff + root cause + PoC result), writes `rootcause-verdict-tasks.json` (no LLM call) |

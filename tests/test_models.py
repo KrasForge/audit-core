@@ -50,7 +50,7 @@ def test_every_artefact_to_dict_matches_asdict() -> None:
     # +3: SolqlReport/NegativeSpaceReport/RuleEquivalence, the declarative
     # detector layer, both wired in #3367).
     # +1: LaneShardMerge, #3330; +1: InvariantKillRate, #3372).
-    assert len(subclasses) == 135
+    assert len(subclasses) == 138
     for cls in subclasses:
         inst = cls()
         assert inst.to_dict() == dataclasses.asdict(inst)

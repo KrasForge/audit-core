@@ -221,6 +221,12 @@ def test_all_tools_registered() -> None:
         "exploit_frontier",
         # Budgeted monitor placement (#3367, #2092).
         "monitor_placement",
+        # Concolic seeds past the coverage wall (#3367, #2112).
+        "concolic_seeds",
+        # Mechanical remediation patches (#3367, #2098).
+        "autofix_patch",
+        # The monotonicity domain (#3367, #3101).
+        "monotonicity",
         "economic_attack_paths",
         "prepare_author_fields",
         "apply_author_field_proposals",
@@ -324,7 +330,7 @@ def test_artifact_map_completeness() -> None:
     # from the map is one whose finding-level detail is unreachable over MCP.
     assert "lane-shard-merge.json" in _ARTIFACT_MAP
     assert "invariant-kill-rate.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 128
+    assert len(_ARTIFACT_MAP) == 131
 
 
 def test_read_artifact_unknown() -> None:

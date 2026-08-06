@@ -4575,6 +4575,58 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_monotonicity(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        run_monotonicity,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_monotonicity(gather_sources(repo))
+    _emit(output_dir / "p3_automated_triage" / "monotonicity.json",
+          result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        run_concolic_seeds,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    coverage = _load_json(
+        args.coverage, output_dir / "p8_reporting" / "coverage.json",
+        None, "coverage.json",
+    )
+    # None and [] are different: None is "no history was supplied", which the
+    # producer reports as `no-history` rather than as a plateau that did not
+    # happen. Only an explicit flag produces a list. (#3367, #2112)
+    history = None
+    if args.coverage_history is not None:
+        history = [
+            int(x) for x in str(args.coverage_history).split(",")
+            if x.strip().lstrip("-").isdigit()
+        ]
+    result = run_concolic_seeds(
+        coverage or None, gather_sources(repo),
+        coverage_history=history, skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "concolic-seeds.json",
+          _stamped("concolic_seeds", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
@@ -7243,6 +7295,26 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
     )
     _emit_recorded(p4 / "untested-invariants.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
+
+
+def _cmd_autofix_patch(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    report = _load_json(
+        args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
+    )
+    result = run_autofix_patch(
+        report or None, gather_sources(repo), skip_tools=args.skip_tools)
+    _emit(output_dir / "p9_remediation" / "autofix-patch.json",
+          _stamped("autofix_patch", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -10803,6 +10875,53 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
+
+
+    # ── 3.2.7 monotonicity (the transition domain, #3367 / #3101) ────────
+    p_mono = sub.add_parser(
+        "monotonicity",
+        aliases=["mono"],
+        help="Phase 3.2.7: per-variable monotonicity over the transition "
+             "relation; Houdini candidates, p4 leads, p10 monitor seeds. "
+             "Writes monotonicity.json",
+    )
+    p_mono.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mono.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mono.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mono.set_defaults(func=_cmd_monotonicity)
+    # ── 5B.9 concolic-seeds (past the coverage wall, #3367 / #2112) ──────
+    p_cs = sub.add_parser(
+        "concolic-seeds",
+        aliases=["concolic"],
+        help="Phase 5B.9: solve for inputs crossing the branches the fuzzer "
+             "never reached. Writes concolic-seeds.json",
+    )
+    p_cs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cs.add_argument(
+        "--coverage", type=Path, default=None,
+        help="Path to coverage.json (default: <output>/p8_reporting)")
+    p_cs.add_argument(
+        "--coverage-history", type=str, default=None, dest="coverage_history",
+        help="Comma-separated coverage counts, oldest first, from two or more "
+             "fuzz rounds. A plateau is a fact about a series and nothing "
+             "records one; without this the run reports no-history rather than "
+             "guessing")
+    p_cs.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip halmos and report out-of-fragment branches unsolved")
+    p_cs.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_cs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cs.set_defaults(func=_cmd_concolic_seeds)
     # ── 6.9 exploit-frontier (the trade-off surface, #3367 / #2095) ──────
     p_ef = sub.add_parser(
         "exploit-frontier",
@@ -11839,6 +11958,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ui.set_defaults(func=_cmd_add_untested_invariant)
 
     # ── 9A remediation-check ─────────────────────────────────────────
+
+    # ── 9.6 autofix-patch (mechanical fixes as diffs, #3367 / #2098) ─────
+    p_af = sub.add_parser(
+        "autofix-patch",
+        aliases=["autofix"],
+        help="Phase 9.6: mechanical remediations as unified diffs, emitted for "
+             "review and NOT applied. Writes autofix-patch.json",
+    )
+    p_af.add_argument("repo", type=Path, help="Path to the target repository")
+    p_af.add_argument(
+        "--report", type=Path, default=None,
+        help="Path to report.json (default: <output>/p8_reporting). A rule "
+             "fires only where a finding for that file names its class")
+    p_af.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip comby / ast-grep and use the pure-Python applier")
+    p_af.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_af.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_af.set_defaults(func=_cmd_autofix_patch)
     p_rc = sub.add_parser(
         "remediation-check",
         aliases=["rc"],

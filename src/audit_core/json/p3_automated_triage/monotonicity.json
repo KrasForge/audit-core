@@ -1,0 +1,26 @@
+{
+  "status": "skipped",
+  "skippedReason": "",
+  "contractsAnalyzed": 0,
+  "contracts": [
+    {
+      "contract": "",
+      "file": "",
+      "checkedArithmetic": false,
+      "status": "skipped",
+      "skippedReason": "",
+      "entryPoints": [],
+      "variables": [],
+      "candidates": [],
+      "reviewLeads": [],
+      "monitorSeeds": [],
+      "withheld": [],
+      "notes": ""
+    }
+  ],
+  "candidates": [],
+  "reviewLeads": [],
+  "monitorSeeds": [],
+  "wrappingArithmetic": [],
+  "notes": ""
+}

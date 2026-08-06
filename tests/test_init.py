@@ -19,9 +19,11 @@ from audit_core.models import (
     AttackSurface,
     AuthorFieldApplyResult,
     AuthorFieldTasks,
+    AutofixPatch,
     BridgeInterfaceContracts,
     BusinessLogicReview,
     CompiledMonitors,
+    ConcolicSeeds,
     ConfigInteractionReport,
     ConsolidatedInvariants,
     Correlation,
@@ -67,6 +69,7 @@ from audit_core.models import (
     Monitoring,
     MonitorPatterns,
     MonitorPlacement,
+    Monotonicity,
     MutationResults,
     NegativeSpaceReport,
     OAppIntegrationReport,
@@ -143,6 +146,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p2_threat_modeling", "adversary-hypotheses.json"): AdversaryHypotheses,
     ("p3_automated_triage", "static-analysis.json"): StaticAnalysis,
     ("p3_automated_triage", "triage.json"): Triage,
+    ("p3_automated_triage", "monotonicity.json"): Monotonicity,
     ("p3_automated_triage", "visualizations.json"): Visualizations,
     ("p4_manual_review", "review-prep.json"): ReviewPrep,
     ("p4_manual_review", "review-workspace.json"): ReviewWorkspace,
@@ -171,6 +175,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p8_reporting", "coverage.json"): CoverageDashboard,
     ("p8_reporting", "disclosure.json"): DisclosurePlan,
     ("p9_remediation", "remediation.json"): Remediation,
+    ("p9_remediation", "autofix-patch.json"): AutofixPatch,
     ("p9_remediation", "remediation-review.json"): RemediationReview,
     # Posture-B artefacts. They shipped no golden template, so neither
     # `validate._check_template_shapes` nor `doctor._check_contracts` — both of
@@ -243,6 +248,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p5_dynamic_analysis", "invariants-consolidated.json"): ConsolidatedInvariants,
     ("p5_dynamic_analysis", "temporal-invariants.json"): TemporalInvariants,
     ("p5_dynamic_analysis", "invariant-suite.json"): InvariantSuite,
+    ("p5_dynamic_analysis", "concolic-seeds.json"): ConcolicSeeds,
     ("p5_dynamic_analysis", "invariant-discharge.json"): InvariantDischarge,
     # The kill-rate of the *generated* invariants (#3372) and the single-writer
     # shard merge (#3330). Both ship a template so `validate._check_template_shapes`

@@ -457,6 +457,41 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 5B.9 — concolic seeds. GATE_DEGRADE with the coverage dashboard
+    # required: without it there is no list of unreached functions, and a run
+    # that solved nothing would be indistinguishable from a campaign with no
+    # walls left. (#3367, #2112)
+    "concolic_seeds": PhaseInputSpec(
+        key="concolic_seeds",
+        output_phase="p5_dynamic_analysis",
+        output_file="concolic-seeds.json",
+        cli_handler="_cmd_concolic_seeds",
+        mcp_tool="concolic_seeds",
+        artifacts=(
+            Artifact("coverage", "p8_reporting", "coverage.json",
+                     required=True, produced_by="coverage-dashboard"),
+        ),
+        scalar_args=("coverage_history", "skip_tools"),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 9.6 — mechanical remediation patches. GATE_DEGRADE with the
+    # report required: the report is what gates which rules may fire, and a
+    # run without it would either patch nothing (indistinguishable from a
+    # target with no mechanical fixes) or, worse, rewrite every file that
+    # happens to match a pattern. (#3367, #2098)
+    "autofix_patch": PhaseInputSpec(
+        key="autofix_patch",
+        output_phase="p9_remediation",
+        output_file="autofix-patch.json",
+        cli_handler="_cmd_autofix_patch",
+        mcp_tool="autofix_patch",
+        artifacts=(
+            Artifact("report", "p8_reporting", "report.json",
+                     required=True, produced_by="report-write"),
+        ),
+        scalar_args=("skip_tools",),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
     # queue (#3315); without them the imperative path runs alone, which is the
     # prior behaviour, so DEGRADE rather than REFUSE.
