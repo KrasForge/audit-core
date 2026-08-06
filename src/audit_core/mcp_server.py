@@ -3744,6 +3744,18 @@ async def lane_briefing(
         value_flow_completeness=_upstream(
             o, "p1_fingerprinting", "value-flow-completeness.json",
         ) or None,
+        # Three more that were surfaced as resources and routed nowhere: the
+        # cross-chain VM diff, the ZK verifier provenance, and the monotonicity
+        # expectation-mismatches (whose reviewLeads were built for p4). (#3307)
+        vm_semantic_diff=_upstream(
+            o, "p2_threat_modeling", "vm-semantic-diff.json",
+        ) or None,
+        zk_provenance=_upstream(
+            o, "p1_fingerprinting", "zk-provenance.json",
+        ) or None,
+        monotonicity=_upstream(
+            o, "p3_automated_triage", "monotonicity.json",
+        ) or None,
         output_dir=p4,
     )
     return await _write_and_return(
@@ -5414,12 +5426,17 @@ async def exploit_prep(
     # attributed to the Sigma-invariant it broke, not as an anonymous property
     # failure. (#3370)
     tih = _upstream(o, "p5_dynamic_analysis", "two-instance-harness.json")
+    # p5→p6: a reference-implementation differential divergence is a proven
+    # arithmetic bug carrying a runnable pocSeed. Empty when scaffolded/absent.
+    # (#3371, #3307)
+    refd = _upstream(o, "p5_dynamic_analysis", "reference-differential.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
         review_candidates=rc or None, suspicious_sites=ss or None,
         design_model_check=dmc or None,
         two_instance_harness=tih or None,
+        reference_differential=refd or None,
     )
     # GATE_DEGRADE anchored on p4 findings.json (#3402): stamped only when p4
     # never ran, never for a single-chain audit that skipped the harness.

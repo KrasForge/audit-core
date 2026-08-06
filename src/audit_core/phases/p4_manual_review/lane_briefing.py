@@ -780,14 +780,18 @@ def build_briefing(
     config_interactions: dict | None = None,
     lifecycle_review: dict | None = None,
     value_flow_completeness: dict | None = None,
+    vm_semantic_diff: dict | None = None,
+    zk_provenance: dict | None = None,
+    monotonicity: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
     The briefing is the hub for the upstream producers that were each computing
     the right thing and being read by nothing (#3316–#3319, #3324, the two p2
     optimizers #3377/#3378, the read-only-reentrancy map #3391, then the
-    lifecycle/composition set #3368, the negative-space one #3370 and the
-    reconstructed intent #3396). Their leads are merged into the same per-lane
+    lifecycle/composition set #3368, the negative-space one #3370, the
+    reconstructed intent #3396, and the cross-chain VM diff / ZK provenance /
+    monotonicity trio #3307). Their leads are merged into the same per-lane
     structure as the structural ones and carry the same evidence contract, so a
     lane cannot tell — and should not need to — whether a lead came from the
     source walk or from an upstream artifact.
@@ -808,6 +812,12 @@ def build_briefing(
     config_leads = config_interaction_leads(config_interactions)
     state_leads = lifecycle_review_leads(lifecycle_review)
     negative_space = value_flow_completeness_leads(value_flow_completeness)
+    # Three more producers that computed the right thing and were read by nothing
+    # (#3307): the cross-chain VM diff, the ZK verifier provenance, and the
+    # monotonicity expectation-mismatches (whose reviewLeads were built FOR p4).
+    vmdiff_leads = vm_semantic_diff_leads(vm_semantic_diff)
+    zk_leads = zk_provenance_leads(zk_provenance)
+    mono_leads = monotonicity_leads(monotonicity)
     prior_leads, prior_appendix = known_exploit_leads(known_exploits)
 
     wired = [
@@ -824,6 +834,9 @@ def build_briefing(
         *config_leads,
         *state_leads,
         *negative_space,
+        *vmdiff_leads,
+        *zk_leads,
+        *mono_leads,
         *prior_leads,
     ]
 
@@ -856,6 +869,9 @@ def build_briefing(
         "config-interactions": len(config_leads),
         "lifecycle-review": len(state_leads),
         "value-flow-completeness": len(negative_space),
+        "vm-semantic-diff": len(vmdiff_leads),
+        "zk-provenance": len(zk_leads),
+        "monotonicity": len(mono_leads),
     }
 
     notes: list[str] = []
@@ -1018,6 +1034,9 @@ def run_lane_briefing(
     config_interactions: dict | None = None,
     lifecycle_review: dict | None = None,
     value_flow_completeness: dict | None = None,
+    vm_semantic_diff: dict | None = None,
+    zk_provenance: dict | None = None,
+    monotonicity: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
@@ -1038,6 +1057,9 @@ def run_lane_briefing(
         config_interactions=config_interactions,
         lifecycle_review=lifecycle_review,
         value_flow_completeness=value_flow_completeness,
+        vm_semantic_diff=vm_semantic_diff,
+        zk_provenance=zk_provenance,
+        monotonicity=monotonicity,
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
@@ -1117,17 +1139,18 @@ def briefing_for_lane(briefing: dict, lane: str) -> dict:
 
 # ── upstream artifacts routed into the briefing ─────────────────────────
 #
-# Fourteen producers computed exactly the right thing and nothing read it. Each
+# Seventeen producers computed exactly the right thing and nothing read it. Each
 # is routed to the lane that owns its hazard, carrying its own evidence — the
 # same fact-not-prose rule the structural leads follow, so a feed that produced
-# nothing contributes nothing rather than a hedged lead. The fourteen are
+# nothing contributes nothing rather than a hedged lead. The seventeen are
 # `surface_sweep_leads`, `async_boundary_leads`, `known_exploit_leads`,
 # `adversary_hypothesis_leads` and `taint_flow_leads` (#3316–#3319, #3324);
 # `privilege_leads`, `allocation_leads` and `ro_reentrancy_leads` (#3377, #3378,
 # #3391); `message_lifecycle_leads`, `oapp_misuse_leads`,
 # `config_interaction_leads` and `lifecycle_review_leads` (#3368);
-# `value_flow_completeness_leads` (#3370); and `expected_policy_leads` (#3396).
-# They are the same fourteen rows `build_briefing` reports in
+# `value_flow_completeness_leads` (#3370); `expected_policy_leads` (#3396); and
+# `vm_semantic_diff_leads`, `zk_provenance_leads` and `monotonicity_leads`
+# (#3307). They are the same seventeen rows `build_briefing` reports in
 # `summary.leadsBySource`, so a feed added here without a row there (or the
 # reverse) is the drift this comment exists to catch.
 #
@@ -1197,6 +1220,210 @@ def _lane_for(text: str, table: tuple[tuple[str, str], ...], default: str) -> st
 def _as_rows(artifact: dict | None, key: str) -> list[dict]:
     rows = (artifact or {}).get(key)
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def vm_semantic_diff_leads(vm: dict | None) -> list[dict]:
+    """Cross-chain VM semantic mismatches as cross-chain leads. (#3307)
+
+    ``vm-semantic-diff.json`` re-implements taxonomy row-by-row: it names every
+    place the source and destination VMs behave differently (integer model,
+    address format, replay protection, ...). It was surfaced as a resource and
+    read by nothing, so whether the cross-chain lane saw a known VM difference
+    depended on the agent pulling it. Each mismatch becomes a cross-chain lead
+    carrying the difference, its impact, and the invariants it threatens; a
+    report with no mismatch contributes nothing.
+    """
+    out: list[dict] = []
+    for m in _as_rows(vm, "mismatches"):
+        difference = str(m.get("difference") or "").strip()
+        impact = str(m.get("impact") or "").strip()
+        if not difference and not impact:
+            continue
+        mid = str(m.get("id") or "").strip()
+        category = str(m.get("category") or "").strip()
+        src = str(m.get("sourceEnv") or "").strip()
+        dst = str(m.get("destEnv") or "").strip()
+        invariants = [str(i) for i in (m.get("invariants") or []) if isinstance(i, str)]
+        out.append({
+            "lane": "cross-chain",
+            "leadId": f"L-vmdiff-{mid or category or len(out) + 1}",
+            "question": (
+                f"{src or 'the source chain'} and {dst or 'the destination chain'} "
+                f"differ: {difference or impact}. Find every place this code "
+                f"assumes the two environments behave identically"
+                + (f", especially where it relies on {', '.join(invariants[:3])}"
+                   if invariants else "")
+                + "."
+            ),
+            "why": impact or (
+                f"a {category or 'semantic'} mismatch between the source and "
+                f"destination VMs breaks any logic that assumed one behaviour on "
+                f"both"
+            ),
+            "factKind": "vm-semantic-diff",
+            "factIds": [mid] if mid else [],
+            "evidence": [{
+                "file": "",
+                "line": 0,
+                "subject": f"{category or 'mismatch'}: {src} vs {dst}".strip(),
+                "detail": (difference + (f" -> {impact}" if impact else "")).strip(),
+                "fragment": difference[:_FRAGMENT_CHARS] or impact[:_FRAGMENT_CHARS],
+            }],
+        })
+    return out
+
+
+def zk_provenance_leads(zk: dict | None) -> list[dict]:
+    """ZK verifier-key / ceremony provenance as business-logic leads. (#3307)
+
+    ``zk-provenance.json`` recompiles the circuit, regenerates the verifying key
+    and diffs it against the constants in the deployed verifier. A mismatch means
+    the deployed verifier proves a *different* circuit than the one audited, so
+    every proof it accepts is outside the reviewed system -- and the artifact was
+    read by nothing. There is no dedicated crypto lane, so this routes to
+    business-logic, the lane for protocol-specific correctness no detector reaches.
+
+    A definite mismatch fires a lead; an *unknown* fires one only when a deployed
+    VK actually exists (the toolchain could not verify a real verifier, which is a
+    manual-review item), never on a bare degraded artifact -- an unknown is not a
+    fabricated finding, but a deployed-yet-unverified verifier is a real gap.
+    """
+    z = zk if isinstance(zk, dict) else {}
+    if not z:
+        return []
+    out: list[dict] = []
+    vk_match = z.get("vkMatch")
+    ceremony = z.get("ceremonyVerified")
+    deployed = str(z.get("deployedVkHash") or "").strip()
+    regenerated = str(z.get("regeneratedVkHash") or "").strip()
+    has_deployed = bool(deployed) and deployed != "unknown"
+
+    def _evidence(subject: str, detail: str) -> list[dict]:
+        return [{"file": "", "line": 0, "subject": subject, "detail": detail,
+                 "fragment": (deployed or regenerated)[:_FRAGMENT_CHARS]}]
+
+    if vk_match is False:
+        out.append({
+            "lane": "business-logic",
+            "leadId": "L-zk-vk-mismatch",
+            "question": (
+                "The verifying key in the deployed verifier does NOT match the key "
+                "regenerated from the circuit source. Establish which circuit the "
+                "deployed verifier actually proves, and whether a proof for a "
+                "different statement would be accepted."
+            ),
+            "why": (
+                "a verifier whose VK is not the audited circuit's key checks a "
+                "different statement than the one reviewed, so every proof it "
+                "accepts is outside the audited system"
+            ),
+            "factKind": "zk-provenance",
+            "factIds": ["vkMatch"],
+            "evidence": _evidence(
+                "deployed VK != regenerated VK",
+                f"deployed={deployed[:16]} regenerated={regenerated[:16]}"),
+        })
+    elif str(vk_match).strip().lower() == "unknown" and has_deployed:
+        out.append({
+            "lane": "business-logic",
+            "leadId": "L-zk-vk-unverified",
+            "question": (
+                "The deployed verifier carries a VK the automated check could not "
+                "regenerate (circom/snarkjs toolchain or circuit sources absent). "
+                "Regenerate the key by hand and diff it against the deployed "
+                "constants before trusting the verifier."
+            ),
+            "why": (
+                "an unverified VK is UNKNOWN, not clean: the deployed verifier may "
+                "prove a different circuit than the one audited and nothing in the "
+                "pipeline has ruled that out"
+            ),
+            "factKind": "zk-provenance",
+            "factIds": ["vkMatch"],
+            "evidence": _evidence(
+                "deployed VK not auto-verified",
+                f"deployed={deployed[:16]} vkMatch=unknown"),
+        })
+
+    if ceremony is False:
+        out.append({
+            "lane": "business-logic",
+            "leadId": "L-zk-ceremony",
+            "question": (
+                "The trusted-setup ceremony behind this verifier could not be "
+                "verified. Check who contributed, whether toxic waste could remain, "
+                "and what a forged proof would let an attacker do."
+            ),
+            "why": (
+                "an unverified ceremony leaves open that a participant retained the "
+                "toxic waste, which lets them forge proofs the verifier accepts"
+            ),
+            "factKind": "zk-provenance",
+            "factIds": ["ceremonyVerified"],
+            "evidence": _evidence("ceremony not verified", "ceremonyVerified=false"),
+        })
+    return out
+
+
+def monotonicity_leads(monotonicity: dict | None) -> list[dict]:
+    """Monotonicity expectation-mismatches as accounting leads. (#3307)
+
+    ``monotonicity.json``'s ``reviewLeads`` were *designed* as p4 questions -- a
+    variable whose name promises a non-decreasing quantity with a path that
+    lowers it -- but nothing routed them to a lane. A monotone quantity that can
+    decrease is an accounting invariant, so each lead routes to the accounting
+    lane, carrying the variable, the contract, and the entry points the domain
+    saw move it the wrong way. Read per contract so the file survives (the
+    flattened top-level ``reviewLeads`` drops it). A run that decided nothing
+    contributes nothing.
+    """
+    if str((monotonicity or {}).get("status") or "").strip().lower() != "run":
+        return []
+    out: list[dict] = []
+    for contract in _as_rows(monotonicity, "contracts"):
+        cfile = str(contract.get("file") or "")
+        cname = str(contract.get("contract") or "")
+        for lead in _as_rows(contract, "reviewLeads"):
+            var = str(lead.get("variable") or "").strip()
+            if not var:
+                continue
+            reason = str(lead.get("reason") or "").strip()
+            evidence_rows = [e for e in (lead.get("evidence") or [])
+                             if isinstance(e, dict)]
+            fns = [str(e.get("function") or "") for e in evidence_rows
+                   if e.get("function")]
+            evidence = [
+                {
+                    "file": cfile,
+                    "line": 0,
+                    "subject": f"{var} in {cname}",
+                    "detail": f"{e.get('function', '')}: {e.get('effect', '')}".strip(
+                        ": "),
+                    "fragment": str(e.get("function") or var),
+                }
+                for e in evidence_rows[:8]
+            ] or [{"file": cfile, "line": 0, "subject": f"{var} in {cname}",
+                   "detail": reason, "fragment": var}]
+            out.append({
+                "lane": "accounting",
+                "leadId": f"L-monotonicity-{cname}-{var}",
+                "question": (
+                    f"`{var}` is named as a non-decreasing quantity, but the "
+                    f"monotonicity domain found a path that lowers it"
+                    + (f" ({', '.join(fns[:4])})" if fns else "")
+                    + ". Decide whether that decrease is intended accounting or a "
+                    "value leak, and which caller can reach it."
+                ),
+                "why": reason or (
+                    f"a name that promises growth with a verdict of "
+                    f"{lead.get('verdict', '')} is where an accounting invariant "
+                    f"silently fails"
+                ),
+                "factKind": "monotonicity",
+                "factIds": [var],
+                "evidence": evidence,
+            })
+    return out
 
 
 def surface_sweep_leads(sweep: dict | None) -> list[dict]:

@@ -310,6 +310,20 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("value_flow_completeness", "p1_fingerprinting",
                      "value-flow-completeness.json", required=True,
                      produced_by="value-flow-completeness"),
+            # #3307: three more producers that were surfaced as `audit://`
+            # resources and routed to no lane. Optional, and for the same reason
+            # the cross-chain lifecycle set above is: each is conditional on a
+            # surface the target may not have (a cross-chain VM pair, a ZK
+            # verifier) or is a newer producer (monotonicity), so an absent one
+            # legitimately means "no such surface / this tool post-dates the run",
+            # not "the producer never ran". They route to cross-chain,
+            # business-logic and accounting respectively.
+            Artifact("vm_semantic_diff", "p2_threat_modeling",
+                     "vm-semantic-diff.json", produced_by="vm-semantic-diff"),
+            Artifact("zk_provenance", "p1_fingerprinting",
+                     "zk-provenance.json", produced_by="zk-provenance"),
+            Artifact("monotonicity", "p3_automated_triage",
+                     "monotonicity.json", produced_by="monotonicity"),
         ),
         gate=GATE_DEGRADE,
     ),
@@ -397,6 +411,13 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      "design-model-check.json", produced_by="design-model-check"),
             Artifact("two_instance_harness", "p5_dynamic_analysis",
                      "two-instance-harness.json", produced_by="two-instance-harness"),
+            # #3307: a reference-differential divergence is a proven arithmetic
+            # bug that carries its own PoC seed, and it reached p6 only by
+            # resource pull. Optional: a run with no divergence, or one where the
+            # reference was never authored, legitimately contributes nothing.
+            Artifact("reference_differential", "p5_dynamic_analysis",
+                     "reference-differential.json",
+                     produced_by="reference-differential"),
         ),
         gate=GATE_DEGRADE,
     ),

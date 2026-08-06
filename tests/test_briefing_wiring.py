@@ -22,10 +22,13 @@ from audit_core.phases.p4_manual_review.lane_briefing import (
     build_briefing,
     build_protocol_model,
     known_exploit_leads,
+    monotonicity_leads,
     profitability_seeds,
     ro_reentrancy_leads,
     surface_sweep_leads,
     taint_flow_leads,
+    vm_semantic_diff_leads,
+    zk_provenance_leads,
 )
 
 TM = "contracts/TransactionManager.sol"
@@ -279,9 +282,9 @@ class TestHonestAbsence:
         # ledger. An unquantified deviation is still worth a lane's attention —
         # it just has no number for p6 to work with.
         #
-        # The nine feeds this fixture hands nothing still get a zero row: a
+        # The twelve feeds this fixture hands nothing still get a zero row: a
         # source missing from the map and a source that produced no lead must
-        # not look the same. (#3368, #3370, #3377, #3378, #3391, #3396)
+        # not look the same. (#3368, #3370, #3377, #3378, #3391, #3396, #3307)
         assert briefing["summary"]["leadsBySource"] == {
             "surface-sweep": 2, "async-composition": 2,
             "adversary-hypotheses": 2, "taint-flows": 2, "known-exploits": 1,
@@ -290,6 +293,7 @@ class TestHonestAbsence:
             "expected-policies": 0, "message-lifecycle": 0,
             "oapp-integration-misuse": 0, "config-interactions": 0,
             "lifecycle-review": 0, "value-flow-completeness": 0,
+            "vm-semantic-diff": 0, "zk-provenance": 0, "monotonicity": 0,
         }
         assert briefing["summary"]["wiredLeadCount"] == 9
         assert len(briefing["profitabilitySeeds"]) == 1
@@ -302,6 +306,120 @@ class TestHonestAbsence:
         )
         for entry in briefing["laneBriefings"]:
             for lead in entry["leads"]:
+                assert {"leadId", "question", "why", "factKind", "evidence"} <= set(
+                    lead,
+                )
+
+
+# ── #3307: three more computed-and-discarded feeds ──────────────────────────
+
+VM_DIFF = {"mismatches": [
+    {"id": "VM-01", "category": "integer-model", "sourceEnv": "EVM",
+     "destEnv": "zkEVM", "difference": "mulmod is not native on the destination",
+     "impact": "an intermediate that never overflows on L1 can wrap on L2",
+     "invariants": ["fee <= principal"]},
+]}
+
+ZK_MISMATCH = {"circuitHash": "0xc0", "regeneratedVkHash": "0xreg",
+               "deployedVkHash": "0xdep", "vkMatch": False,
+               "ceremonyVerified": True, "degraded": False}
+
+MONO_RUN = {"status": "run", "contracts": [
+    {"contract": "Vault", "file": "src/Vault.sol", "reviewLeads": [
+        {"variable": "totalDeposited", "expected": "nondec", "verdict": "top",
+         "reason": "the name promises growth but withdraw() lowers it",
+         "evidence": [{"function": "withdraw", "effect": "noninc"}]},
+    ]},
+]}
+
+
+class TestVmSemanticDiffFeed:
+    def test_a_mismatch_becomes_a_cross_chain_lead(self) -> None:
+        leads = vm_semantic_diff_leads(VM_DIFF)
+        assert len(leads) == 1
+        assert leads[0]["lane"] == "cross-chain"
+        assert leads[0]["factKind"] == "vm-semantic-diff"
+        assert "mulmod" in leads[0]["question"]
+        assert leads[0]["factIds"] == ["VM-01"]
+
+    def test_no_mismatch_manufactures_nothing(self) -> None:
+        assert vm_semantic_diff_leads({"mismatches": []}) == []
+        assert vm_semantic_diff_leads(None) == []
+        # A row with neither a difference nor an impact carries no lead.
+        assert vm_semantic_diff_leads({"mismatches": [{"id": "x"}]}) == []
+
+
+class TestZkProvenanceFeed:
+    def test_a_vk_mismatch_is_a_business_logic_lead(self) -> None:
+        leads = zk_provenance_leads(ZK_MISMATCH)
+        assert [lead["lane"] for lead in leads] == ["business-logic"]
+        assert leads[0]["factKind"] == "zk-provenance"
+        assert "does NOT match" in leads[0]["question"]
+
+    def test_an_unverified_but_deployed_vk_still_leads(self) -> None:
+        leads = zk_provenance_leads(
+            {"vkMatch": "unknown", "deployedVkHash": "0xdep", "degraded": True},
+        )
+        assert len(leads) == 1
+        assert "by hand" in leads[0]["question"]
+
+    def test_an_unverified_ceremony_adds_its_own_lead(self) -> None:
+        leads = zk_provenance_leads(dict(ZK_MISMATCH, ceremonyVerified=False))
+        ids = {lead["leadId"] for lead in leads}
+        assert "L-zk-vk-mismatch" in ids
+        assert "L-zk-ceremony" in ids
+
+    def test_a_bare_degraded_artifact_manufactures_nothing(self) -> None:
+        # vkMatch unknown with NO deployed verifier is UNKNOWN, not a lead: an
+        # absent toolchain must not fabricate a finding. (empty != clean, but a
+        # non-fact is still not a fact)
+        assert zk_provenance_leads(
+            {"vkMatch": "unknown", "deployedVkHash": "unknown",
+             "ceremonyVerified": "unknown", "degraded": True},
+        ) == []
+        assert zk_provenance_leads({}) == []
+        assert zk_provenance_leads(None) == []
+
+
+class TestMonotonicityFeed:
+    def test_a_review_lead_becomes_an_accounting_lead(self) -> None:
+        leads = monotonicity_leads(MONO_RUN)
+        assert len(leads) == 1
+        assert leads[0]["lane"] == "accounting"
+        assert leads[0]["factKind"] == "monotonicity"
+        assert "totalDeposited" in leads[0]["question"]
+        # The per-contract read keeps the file the flattened top-level list drops.
+        assert leads[0]["evidence"][0]["file"] == "src/Vault.sol"
+
+    def test_a_skipped_run_manufactures_nothing(self) -> None:
+        assert monotonicity_leads({"status": "skipped"}) == []
+        assert monotonicity_leads(None) == []
+        # A run whose contracts decided no review lead contributes nothing.
+        assert monotonicity_leads(
+            {"status": "run", "contracts": [
+                {"contract": "C", "file": "C.sol", "reviewLeads": []},
+            ]},
+        ) == []
+
+
+class TestAllThreeIntegrateIntoTheBriefing:
+    def test_the_three_feeds_route_and_are_counted(self) -> None:
+        briefing = build_briefing(
+            [], build_protocol_model(),
+            vm_semantic_diff=VM_DIFF, zk_provenance=ZK_MISMATCH,
+            monotonicity=MONO_RUN,
+        )
+        by_lane = {e["lane"]: e for e in briefing["laneBriefings"]}
+        assert by_lane["cross-chain"]["leadCount"] >= 1
+        assert by_lane["business-logic"]["leadCount"] >= 1
+        assert by_lane["accounting"]["leadCount"] >= 1
+        src = briefing["summary"]["leadsBySource"]
+        assert src["vm-semantic-diff"] == 1
+        assert src["zk-provenance"] == 1
+        assert src["monotonicity"] == 1
+        # Same evidence contract as every other feed.
+        for lane in ("cross-chain", "business-logic", "accounting"):
+            for lead in by_lane[lane]["leads"]:
                 assert {"leadId", "question", "why", "factKind", "evidence"} <= set(
                     lead,
                 )
