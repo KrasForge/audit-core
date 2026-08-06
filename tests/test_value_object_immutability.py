@@ -20,6 +20,14 @@ from audit_core.logic.absint.octagon import (
     SumBoundRun,
     VariablePack,
 )
+from audit_core.logic.assume_guarantee import (
+    BridgeAGPair,
+    CalleeGuarantee,
+    Discharge,
+    Guarantee,
+    InterfaceContract,
+    ResidualTrustAssumption,
+)
 from audit_core.outcome import Failed, Produced, Skipped
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
@@ -54,6 +62,16 @@ VALUE_OBJECTS = [
     VariablePack,
     SumBound,
     SumBoundRun,
+    # The assume-guarantee representation (#3364/#3365/#3366). A contract that
+    # could be mutated after a checker decided it would let a `residual`
+    # discharge be rewritten to `discharged` in place, which is the exact
+    # confusion the representation exists to prevent.
+    Guarantee,
+    InterfaceContract,
+    Discharge,
+    ResidualTrustAssumption,
+    CalleeGuarantee,
+    BridgeAGPair,
 ]
 
 

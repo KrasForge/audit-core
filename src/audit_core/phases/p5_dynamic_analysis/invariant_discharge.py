@@ -84,7 +84,15 @@ def _tokenize_terms(side: str) -> list[tuple[str, str]] | None:
 
 
 def _atom(term: str, env: dict[str, Any]) -> Any:
-    """A single multiplicative factor → a z3 expr (fresh non-negative real per term)."""
+    """A single multiplicative factor → a z3 expr (fresh non-negative real per term).
+
+    When an interface contract (#3364) supplies a bound for this exact call
+    text, the bound is added as a hypothesis beside non-negativity. That is the
+    #3365 substitution: the call stops being an unconstrained fresh real and
+    becomes the callee's guarantee, so a candidate whose truth depends on the
+    call becomes decidable. The used terms are recorded so the verdict can name
+    the trust assumptions it rested on rather than reading as unconditional.
+    """
     term = term.strip()
     while term.startswith("(") and term.endswith(")") and _balanced(term[1:-1]):
         term = term[1:-1].strip()
@@ -93,9 +101,17 @@ def _atom(term: str, env: dict[str, Any]) -> Any:
     # An opaque call / getter term: one fresh non-negative real, shared across
     # occurrences of the identical text so ``x <= x`` is a genuine tautology.
     if term not in env:
-        v = z3.Real(f"t{len(env)}")
+        v = z3.Real(f"t{len([k for k in env if not k.startswith('_')])}")
         env[term] = v
-        env.setdefault("_nonneg", []).append(v >= 0)
+        env.setdefault("_hyp", []).append(v >= 0)
+        bound = (env.get("_guarantees") or {}).get(term)
+        if bound is not None:
+            lo, hi = bound
+            if lo is not None:
+                env["_hyp"].append(v >= lo)
+            if hi is not None:
+                env["_hyp"].append(v <= hi)
+            env.setdefault("_used", []).append(term)
     return env[term]
 
 
@@ -182,34 +198,65 @@ def _to_formula(expr: str, env: dict[str, Any]) -> Any | None:
 #: degradation. (#2341)
 UNAVAILABLE = "unavailable"
 
+#: The candidate is not decidable against the bare fresh-real abstraction, but
+#: IS entailed once the callee guarantees are assumed (#3365). A different claim
+#: from ``tautology``, and it must never be flattened into one: a tautology
+#: checks nothing, while this is a genuine property established by a trust
+#: assumption the audit has not discharged.
+ASSUMPTION_ENTAILED = "assumption-entailed"
+#: The candidate is unsatisfiable once the callee guarantees are assumed: the
+#: property and the guarantee cannot both hold. A lead, not a tautology.
+ASSUMPTION_REFUTED = "assumption-refuted"
 
-def classify(expression: str) -> str:
+
+def _classify(
+    expression: str, guarantees: dict[str, tuple[int | None, int | None]] | None,
+) -> tuple[str, tuple[str, ...]]:
+    """``(verdict, guaranteed terms used)`` for one expression."""
+    env: dict[str, Any] = {}
+    if guarantees:
+        env["_guarantees"] = guarantees
+    try:
+        formula = _to_formula(expression, env)
+    except Exception:
+        return "unparsed", ()
+    if formula is None:
+        return "unparsed", ()
+    hyp = env.get("_hyp", [])
+    used = tuple(env.get("_used", []))
+    # contradiction: inv is unsatisfiable under the hypotheses.
+    s = z3.Solver()
+    s.add(*hyp, formula)
+    if s.check() == z3.unsat:
+        return "contradiction", used
+    # tautology: no admissible valuation falsifies inv.
+    s2 = z3.Solver()
+    s2.add(*hyp, z3.Not(formula))
+    if s2.check() == z3.unsat:
+        return "tautology", used
+    return "contingent", used
+
+
+def classify(
+    expression: str,
+    *,
+    guarantees: dict[str, tuple[int | None, int | None]] | None = None,
+) -> str:
     """z3-classify an invariant expression.
 
     Returns ``tautology | contradiction | contingent | unparsed``, or
     :data:`UNAVAILABLE` when z3 is not installed. (#2341)
+
+    *guarantees* maps a call term exactly as it appears in the expression
+    (``oracle.latestAnswer()``) to the ``(lo, hi)`` an interface contract says
+    the callee guarantees. Supplied, the verdict is the one that holds **under
+    those guarantees**, which is a different claim from the unconditional one;
+    :func:`run_invariant_discharge` runs both and labels the difference rather
+    than silently returning the stronger answer. (#3365)
     """
     if not HAS_Z3:
         return UNAVAILABLE
-    env: dict[str, Any] = {}
-    try:
-        formula = _to_formula(expression, env)
-    except Exception:
-        return "unparsed"
-    if formula is None:
-        return "unparsed"
-    nonneg = env.get("_nonneg", [])
-    # contradiction: inv is unsatisfiable under the non-negativity assumptions.
-    s = z3.Solver()
-    s.add(*nonneg, formula)
-    if s.check() == z3.unsat:
-        return "contradiction"
-    # tautology: no non-negative valuation falsifies inv.
-    s2 = z3.Solver()
-    s2.add(*nonneg, z3.Not(formula))
-    if s2.check() == z3.unsat:
-        return "tautology"
-    return "contingent"
+    return _classify(expression, guarantees)[0]
 
 
 def _monotone_preservation_proven() -> bool:
@@ -253,9 +300,47 @@ def _has_subtraction(expression: str) -> bool:
     return False
 
 
+def guarantees_from_contracts(
+    interface_contracts: dict | None,
+) -> tuple[dict[str, tuple[int | None, int | None]], dict[str, str]]:
+    """``(bounds by call term, assumption label by call term)`` (#3365).
+
+    Only a guarantee that actually bounds a value is admitted. A ``preserves``
+    guarantee constrains the callee's effect on storage, which the Houdini lane
+    reads; it says nothing about the value of a term in an expression, so
+    letting it through here would attach an assumption to a verdict it had no
+    part in.
+
+    The labels exist so a verdict names the *contract* it rests on
+    (``AG-007``) rather than the raw call text. A reader chasing a caveat needs
+    the contract's row, which carries the callee, the assume side and why it
+    could not be discharged.
+    """
+    bounds: dict[str, tuple[int | None, int | None]] = {}
+    labels: dict[str, str] = {}
+    for entry in (interface_contracts or {}).get("calleeGuarantees") or []:
+        if not isinstance(entry, dict):
+            continue
+        term = str(entry.get("term") or "").strip()
+        lo, hi = entry.get("lo"), entry.get("hi")
+        lo = lo if isinstance(lo, int) and not isinstance(lo, bool) else None
+        hi = hi if isinstance(hi, int) and not isinstance(hi, bool) else None
+        if not term or (lo is None and hi is None):
+            continue
+        bounds[term] = (lo, hi)
+        assumption = str(entry.get("assumption") or "").strip()
+        component = str(entry.get("component") or "").strip()
+        labels[term] = (
+            f"{assumption} ({component})" if assumption and component
+            else assumption or component or term)
+    return bounds, labels
+
+
 def run_invariant_discharge(
     invariant_derivation: dict | None,
     source_text: str = "",
+    *,
+    interface_contracts: dict | None = None,
 ) -> InvariantDischarge:
     """Statically discharge the machine-checkable derived invariants (#2014).
 
@@ -277,25 +362,49 @@ def run_invariant_discharge(
     rather than hand-vetted, so "is this property vacuous?" is exactly the
     question worth asking before it ships. The shape-keyed derivation stays a
     supported input; this adds a source rather than replacing one.
+
+    **Lifting the opaque-call ceiling.** (#3365) ``interface_contracts`` is
+    ``interface-contracts.json``: where it carries a bound for a call term, that
+    bound replaces the fresh unconstrained real, and a candidate that was
+    ``contingent`` purely because the call could return anything is decided. The
+    two runs are kept apart on purpose — the bare verdict says what holds
+    unconditionally, the guaranteed one what holds under the callee's contract,
+    and only the second carries the trust assumptions in ``assumptions``. A
+    result that leaned on an undischarged external guarantee therefore reads
+    "assumption-entailed", never "tautology".
     """
     cands = [c for c in (invariant_derivation or {}).get("candidateInvariants") or []
              if isinstance(c, dict)]
     cands.extend(_family_candidates(source_text))
     checkable = [c for c in cands if c.get("machineCheckable") and c.get("expression")]
+    guarantees, labels = guarantees_from_contracts(interface_contracts)
     if not HAS_Z3:
         return InvariantDischarge(
             status="skipped",
             skippedReason="z3 not installed (pip install 'audit-core[solvers]')",
             candidatesConsidered=len(cands),
             machineCheckable=len(checkable),
+            interfaceContracts=len(guarantees),
             notes="static invariant discharge requires the z3 solver")
 
     monotone_ok = _monotone_preservation_proven()
     verdicts: list[InvariantVerdict] = []
-    counts = {"tautology": 0, "contradiction": 0, "contingent": 0, "unparsed": 0}
+    counts = {"tautology": 0, "contradiction": 0, "contingent": 0, "unparsed": 0,
+              ASSUMPTION_ENTAILED: 0, ASSUMPTION_REFUTED: 0}
     for c in checkable:
         expr = str(c["expression"])
         kind = classify(expr)
+        assumptions: list[str] = []
+        if guarantees and kind == "contingent":
+            # Only a candidate the bare abstraction could not decide is worth
+            # re-running: a tautology or contradiction is already settled, and
+            # re-deciding it under a guarantee would attach a trust assumption
+            # to a verdict that never needed one.
+            guarded, used = _classify(expr, guarantees)
+            if used and guarded in ("tautology", "contradiction"):
+                kind = (ASSUMPTION_ENTAILED if guarded == "tautology"
+                        else ASSUMPTION_REFUTED)
+                assumptions = [labels.get(t, t) for t in used]
         counts[kind] += 1
         # `_monotone_preservation_proven()` discharges a FIXED lemma that
         # mentions nothing about the target — it takes no arguments and its
@@ -319,6 +428,27 @@ def run_invariant_discharge(
         # property, so a subtraction makes the tautology verdict non-degenerate.
         # (#2314)
         subtractive = kind == "tautology" and _has_subtraction(expr)
+        # An assumption-entailed verdict is emphatically NOT degenerate. It is a
+        # real property that the callee's guarantee establishes, so marking it
+        # degenerate would tell the fuzz lane to drop the one candidate whose
+        # truth now depends on an external party keeping its word. (#3365)
+        note = ""
+        if subtractive:
+            note = (
+                "tautology only over unbounded reals: the abstraction has no "
+                "uint256 wraparound, so this is a real underflow property. "
+                "Keep it for the fuzz lane")
+        elif kind == ASSUMPTION_ENTAILED:
+            note = (
+                "undecidable against an unconstrained external call, and "
+                "entailed once the callee guarantee is assumed. Holds under "
+                f"the trust assumption on {', '.join(assumptions)}, not "
+                "unconditionally")
+        elif kind == ASSUMPTION_REFUTED:
+            note = (
+                "the candidate and the callee guarantee cannot both hold. A "
+                f"lead against {', '.join(assumptions)}: either the guarantee "
+                "is wrong or the candidate is")
         verdicts.append(InvariantVerdict(
             id=str(c.get("id", "")),
             contract=str(c.get("contract", "")),
@@ -327,20 +457,20 @@ def run_invariant_discharge(
             verdict=kind,
             degenerate=kind in ("tautology", "contradiction") and not subtractive,
             preservation=preservation,
-            note=(
-                "tautology only over unbounded reals: the abstraction has no "
-                "uint256 wraparound, so this is a real underflow property. "
-                "Keep it for the fuzz lane"
-                if subtractive else ""
-            ),
+            note=note,
+            assumptions=assumptions,
         ))
 
     degen = counts["tautology"] + counts["contradiction"]
+    conditional = counts[ASSUMPTION_ENTAILED] + counts[ASSUMPTION_REFUTED]
     notes = (
         f"discharged {len(checkable)} machine-checkable invariant(s): "
         f"{counts['tautology']} tautology, {counts['contradiction']} contradiction, "
         f"{counts['contingent']} contingent, {counts['unparsed']} unparsed"
         + (f"; {degen} degenerate (trivially true / vacuous) flagged" if degen else "")
+        + (f"; {conditional} decided only under {len(guarantees)} callee "
+           f"guarantee(s) and labelled with the trust assumption they rest on"
+           if conditional else "")
         if checkable else "no machine-checkable derived invariants to discharge")
     return InvariantDischarge(
         status="run",
@@ -352,6 +482,9 @@ def run_invariant_discharge(
         contradictions=counts["contradiction"],
         contingent=counts["contingent"],
         unparsed=counts["unparsed"],
+        assumptionEntailed=counts[ASSUMPTION_ENTAILED],
+        assumptionRefuted=counts[ASSUMPTION_REFUTED],
+        interfaceContracts=len(guarantees),
         notes=notes,
     )
 

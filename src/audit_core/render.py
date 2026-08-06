@@ -3598,6 +3598,24 @@ def _render_report(d: dict) -> str:
             parts.append(_h3(title))
             parts.append(_table(headers, rows))
 
+    # 8C.10 — the assume-guarantee residue (#3364/#3366). These are the results
+    # that hold only if an integrated protocol or a counterparty chain behaves,
+    # and the report is the only place saying so does any good.
+    residual_trust = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual_trust:
+        parts.append(_h2(f"Residual Trust Assumptions ({len(residual_trust)})"))
+        parts.append(
+            "_Each result that depends on one of these holds only while the "
+            "named party behaves as stated. None was discharged by this audit._")
+        parts.append(_table(
+            ["Id", "Component", "Assumption", "Guarantee required", "Why it stands"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("guarantee", ""), r.get("reason", "")]
+             for r in residual_trust],
+        ))
+
     trace = d.get("traceability", [])
     if trace:
         parts.append(_h2("Traceability"))
@@ -5039,12 +5057,139 @@ def _render_invariant_discharge(d: dict) -> str:
         f"**Contradiction:** {d.get('contradictions', 0)}  |  "
         f"**Contingent:** {d.get('contingent', 0)}  |  "
         f"**Unparsed:** {d.get('unparsed', 0)}")
+    if d.get("interfaceContracts"):
+        parts.append(
+            f"**Callee guarantees used:** {d.get('interfaceContracts', 0)}  |  "
+            f"**Assumption-entailed:** {d.get('assumptionEntailed', 0)}  |  "
+            f"**Assumption-refuted:** {d.get('assumptionRefuted', 0)}")
     parts.append(_table(
-        ["Id", "Family", "Verdict", "Degenerate", "Expression", "CHC"],
+        ["Id", "Family", "Verdict", "Degenerate", "Expression", "CHC",
+         "Rests on"],
         [[v.get("id", ""), v.get("family", ""), v.get("verdict", ""),
           "⚠️ yes" if v.get("degenerate") else "no", v.get("expression", ""),
-          v.get("preservation", "")] for v in d.get("verdicts", []) or []],
+          v.get("preservation", ""), ", ".join(v.get("assumptions") or [])]
+         for v in d.get("verdicts", []) or []],
     ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_interface_contracts(d: dict) -> str:
+    """Render interface-contracts.json (#3364)."""
+    parts: list[str] = [_h1("Interface Contracts (assume-guarantee)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Internal callees:** {d.get('internalCallees', 0)}  |  "
+        f"**External:** {d.get('externalCallees', 0)}  |  "
+        f"**Unresolved:** {d.get('unresolvedCallees', 0)}  |  "
+        f"**Discharged:** {d.get('discharged', 0)}  |  "
+        f"**Violated:** {d.get('violated', 0)}  |  "
+        f"**Residual:** {d.get('residual', 0)}")
+
+    status_by_id = {
+        str(v.get("contractId", "")): v
+        for v in _as_list(d.get("discharges")) if isinstance(v, dict)
+    }
+    contracts = [c for c in _as_list(d.get("contracts")) if isinstance(c, dict)]
+    parts.append(_h2("Contracts"))
+    parts.append(_table(
+        ["Id", "Component", "Callee", "Assume", "Guarantee", "Verdict"],
+        [[c.get("id", ""), c.get("component", ""), c.get("calleeKind", ""),
+          c.get("assume", ""),
+          (c.get("guarantee") or {}).get("predicate", ""),
+          status_by_id.get(str(c.get("id", "")), {}).get("status", "")]
+         for c in contracts],
+    ))
+
+    violated = [f for f in _as_list(d.get("findings")) if isinstance(f, dict)]
+    if violated:
+        parts.append(_h2(f"Findings ({len(violated)})"))
+        parts.append(_table(
+            ["Id", "Component", "Location", "Description"],
+            [[f.get("id", ""), f.get("component", ""), f.get("location", ""),
+              f.get("description", "")] for f in violated],
+        ))
+
+    residual = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual:
+        parts.append(_h2(f"Residual Trust Assumptions ({len(residual)})"))
+        parts.append(_table(
+            ["Id", "Component", "Assume", "Why it is undischargeable"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("reason", "")] for r in residual],
+        ))
+
+    guarantees = [
+        g for g in _as_list(d.get("calleeGuarantees")) if isinstance(g, dict)
+    ]
+    if guarantees:
+        parts.append(_h2(f"Callee Guarantees (cross-call transition model, {len(guarantees)})"))
+        parts.append(_table(
+            ["Term", "Kind", "Bound", "Preserves", "Origin"],
+            [[g.get("term", ""), g.get("kind", ""),
+              (f"[{g.get('lo')}, {g.get('hi')}]"
+               if g.get("lo") is not None or g.get("hi") is not None else ""),
+              ", ".join(g.get("preserves") or []), g.get("origin", "")]
+             for g in guarantees],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_bridge_contracts(d: dict) -> str:
+    """Render bridge-interface-contracts.json (#3366)."""
+    parts: list[str] = [_h1("Bridge Interface (assume-guarantee pair)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(_kv(
+        "Emitting handler in the audited tree",
+        "yes" if d.get("sourceSideAudited") else
+        "no, so every source guarantee is claimed rather than confirmed"))
+    parts.append(
+        f"**Covered:** {d.get('covered', 0)}  |  **Gaps:** {d.get('gaps', 0)}")
+
+    pairs = [p for p in _as_list(d.get("pairs")) if isinstance(p, dict)]
+    parts.append(_h2("Pairs"))
+    parts.append(_table(
+        ["Id", "Field", "Destination assumes", "Source guarantees", "Covered",
+         "Disposition"],
+        [[p.get("id", ""), p.get("field", ""), p.get("destinationAssume", ""),
+          p.get("sourceGuarantee", "") or p.get("evidence", ""),
+          "yes" if p.get("covered") else "no", p.get("disposition", "")]
+         for p in pairs],
+    ))
+
+    findings = [f for f in _as_list(d.get("findings")) if isinstance(f, dict)]
+    if findings:
+        parts.append(_h2(f"Findings ({len(findings)})"))
+        parts.append(_table(
+            ["Id", "Field", "Description"],
+            [[f.get("id", ""), f.get("component", ""), f.get("description", "")]
+             for f in findings],
+        ))
+
+    residual = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual:
+        parts.append(_h2(f"Residual Cross-Chain Trust Assumptions ({len(residual)})"))
+        parts.append(_table(
+            ["Id", "Component", "Assume", "Why it is undischargeable"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("reason", "")] for r in residual],
+        ))
+
+    witnesses = [str(w) for w in _as_list(d.get("witnessScenarios"))]
+    if witnesses:
+        parts.append(_h2("Witness scenarios handed to the two-instance harness"))
+        for w in witnesses:
+            parts.append(f"- {w}")
+        parts.append("")
     parts.append(_notes(d))
     return "\n".join(x for x in parts if x)
 
@@ -5211,6 +5356,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-prep.json": _render_test_prep,
     "invariant-derivation.json": _render_invariant_derivation,
     "invariant-discharge.json": _render_invariant_discharge,
+    "interface-contracts.json": _render_interface_contracts,
+    "bridge-interface-contracts.json": _render_bridge_contracts,
     "correlation.json": _render_correlation,
     "taint.json": _render_taint_scan,
     "test-workspace.json": _render_test_workspace,

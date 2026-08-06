@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 118 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 120 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -601,10 +601,37 @@ Static discharge of the #1986-derived invariants with z3 (#2014): abstracts each
 
 | Field | Type | Notes |
 |---|---|---|
-| `verdicts` | `list[InvariantVerdict]` | Per-invariant `tautology` / `contradiction` / `contingent` / `unparsed` (+ CHC `preservation`) |
+| `verdicts` | `list[InvariantVerdict]` | Per-invariant `tautology` / `contradiction` / `contingent` / `unparsed` / `assumption-entailed` / `assumption-refuted` (+ CHC `preservation`, + the `assumptions` a conditional verdict rests on) |
 | `tautologies` / `contradictions` | `int` | Degenerate candidates (false-green / vacuous) caught |
 | `contingent` | `int` | Genuine properties handed to the fuzz/formal lane |
 | `machineCheckable` | `int` | Candidates the solver saw |
+| `assumptionEntailed` / `assumptionRefuted` | `int` | Decided only once a callee guarantee replaced the opaque-call fresh real: holds under a trust assumption, not unconditionally |
+| `interfaceContracts` | `int` | Callee guarantees available. Zero means the pre-#3365 opaque-call abstraction throughout |
+
+### `interface-contracts.json`: `InterfaceContracts`
+The assumption inventory as `(component, assume, guarantee)` triples, discharged where a callee is internal and surfaced as residual trust assumptions where it is not (#3364). Built from `composability-assumptions.json`, `token-compatibility.json`, `assumption-liveness.json` and `threat-model.json` without re-detecting anything.
+
+| Field | Type | Notes |
+|---|---|---|
+| `contracts` | `list[dict]` | One `(component, assume, guarantee)` triple per recorded assumption, with the producer it came from in `source` |
+| `discharges` | `list[dict]` | `discharged` / `violated` / `residual` per contract. `verified` is set only where a checker established the guarantee |
+| `findings` | `list[dict]` | The `violated` set: an internal callee that does not establish a caller's assumption |
+| `residualTrustAssumptions` | `list[dict]` | The undischargeable residue, bound for the p8 report |
+| `calleeGuarantees` | `list[dict]` | The machine-readable half, consumed as the cross-call transition model by `invariant_discharge` and Houdini (#3365) |
+| `internalCallees` / `externalCallees` / `unresolvedCallees` | `int` | How each callee resolved against the audited tree |
+
+Optional auditor input: `p5_dynamic_analysis/interface-contract-overrides.json`, a `calleeGuarantees` list declaring a bound or a preserved-cell set the artifacts cannot derive (an oracle's price band). A declared guarantee is labelled `origin: declared` and never sets `verified`.
+
+### `bridge-interface-contracts.json`: `BridgeInterfaceContracts`
+The cross-chain bridge interface as an assume-guarantee pair (#3366): what the destination relies on without re-checking, against what the emitting handler validates.
+
+| Field | Type | Notes |
+|---|---|---|
+| `pairs` | `list[dict]` | One row per packet field, with `covered` and the evidence that settled it |
+| `findings` | `list[dict]` | Uncovered fields where the emitting handler IS in the audited tree |
+| `residualTrustAssumptions` | `list[dict]` | Uncovered fields on an out-of-scope counterparty chain, plus the OApp protocol assumptions |
+| `witnessScenarios` | `list[str]` | The adversary sequences handed to `two_instance_harness` |
+| `sourceSideAudited` | `bool` | False when no `send`/`encode` pattern was found, i.e. every source guarantee is claimed rather than confirmed |
 
 ### `test-workspace.json`: `SuiteWorkspace`
 Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.

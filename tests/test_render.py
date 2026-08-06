@@ -124,6 +124,10 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # p5 assume-guarantee: interface contracts + discharge (#3364) and
+            # the cross-chain A-G pair (#3366).
+            "interface-contracts.json",
+            "bridge-interface-contracts.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

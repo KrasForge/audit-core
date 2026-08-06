@@ -116,7 +116,7 @@ than a first pass suggested.
 | **B3 Algebraic / group-theoretic** | **Partial** — ≈ B1 metamorphic; **1 of 3 relations built** (split-equivalence) | `metamorphic` (#3303), `invariant_library` | #3358 (commutativity), #3359 (idempotence) |
 | **B4 Slicing / dependency cone** | **Partial** — forward taint only; no backward slice | `taint`, `taint_datalog` | #3360 (backward slice), #3361 (taint-guided) |
 | **B5 Temporal / LTL-CTL** | **Partial** — a full design-level model checker is built (#2081–#2108) but **unwired**; code-level lowering separate | `modelcheck/` (Quint/TLA⁺/Apalache) | #3362 (wire), #3363 (CTL reach), #3355 (design↔code) |
-| **B6 Compositional / assume-guarantee** | **Partial** — assumption ledger richly built; no `(assume, guarantee)` pairing or discharge | `assumption_liveness`, `boundary_analysis`, `return_value_assumptions`, `two_instance_harness` | #3364 (contracts), #3365 (cross-call), #3366 (cross-chain) |
+| **B6 Compositional / assume-guarantee** | **Exists** — the ledger is paired into `(component, assume, guarantee)` triples (#3364), discharged on internal callees and surfaced as residual trust assumptions on external ones; a callee guarantee is the cross-call transition model for `invariant_discharge` and Houdini (#3365); the bridge interface is an A-G pair (#3366). Non-circular by design | `logic/assume_guarantee`, `interface_contracts`, `bridge_contracts`, `houdini`, `invariant_discharge` | circular rely-guarantee (out of scope, see below) |
 
 ### A4 is already the operating model, not a gap
 
@@ -148,11 +148,45 @@ Every sound method above hits the same wall at the **opaque external call**:
 `invariant_discharge` abstracts it as a fresh real, Houdini has no transition for
 it, ICE (#3357) is restricted to the closed fragment, the model checker uses a
 generic adversary. Assume-guarantee is the shared fix — reason about a call
-through the callee's **guarantee** (#3365), discharged on an internal callee or
-surfaced as a residual trust assumption for an external one. audit-core already
-has the guarantees (return-value assumptions, oracle bounds, token compatibility,
-the assumption ledger); it lacks the pairing and the wiring-in as a transition
-model. That is the highest-leverage cross-cutting item in the review.
+through the callee's **guarantee**, discharged on an internal callee or surfaced
+as a residual trust assumption for an external one. That is the
+highest-leverage cross-cutting item in the review, and it is built:
+
+- **The representation** (#3364) is `logic/assume_guarantee.py`:
+  `(component, assume, guarantee)` triples populated from
+  `return_value_assumptions`, the `assumption_liveness` ledger,
+  `boundary_analysis` and `token_compatibility_matrix` — the assume side is
+  verbatim what each producer already recorded, so nothing is re-detected. The
+  `interface_contracts` tool resolves each callee against the audited tree,
+  discharges the checkable fragment on an internal one (a callee that can
+  return `false` under an unchecked-return caller is a finding), and routes
+  everything else to a **residual trust assumption** that reaches the p8
+  report. There is no path from "could not decide" to "discharged".
+- **The transition model** (#3365) is the machine-readable half.
+  `houdini.guarantee_transition` replaces the sound-but-useless
+  `opaque_call_transition` (forget the whole store, since a callee may reenter
+  and write anything): cells the callee guarantees not to move survive the
+  call, and a guaranteed bound lands as a real interval. A candidate that
+  survives only through a guarantee is `proven-under-assumption`, never
+  `proven`, and carries the assumptions it depended on — attributed by
+  measurement, re-checking each survivor with the guarantee stripped. Remove
+  the contract and the result degrades back to `unknown`. The same substitution
+  runs inside `invariant_discharge`'s z3 abstraction, where a bound replaces
+  the fresh real and a `contingent` candidate becomes `assumption-entailed`
+  (explicitly *not* `tautology`: it is a real property established by an
+  undischarged trust assumption, so it stays out of the degenerate bucket).
+- **The cross-chain case** (#3366) is `bridge_contracts`: the destination
+  assumes a packet field exactly when it does not re-check it, the source
+  guarantees it exactly when it validates it, and a field that is neither is
+  the mismatch. Confirmed mismatches go to the two-instance harness (#3321) as
+  named adversary sequences; a gap on an out-of-scope counterparty chain is a
+  residual cross-chain trust assumption rather than a finding nobody can act
+  on.
+
+**Circular rely-guarantee stays out of scope.** The EVM external-call boundary
+is directional, so the non-circular "caller under callee-guarantee" contract is
+the whole valuable form. Mutual assumption discharge is the heavyweight half and
+buys nothing the directional form does not.
 
 ## The generic-derivation ceiling
 
@@ -233,9 +267,6 @@ than starting fresh.
 | [#3361](https://github.com/KrasForge/audit-core/issues/3361) | Taint-guided constraint mining | B4 |
 | [#3362](https://github.com/KrasForge/audit-core/issues/3362) | Wire the model-checking track | B5 |
 | [#3363](https://github.com/KrasForge/audit-core/issues/3363) ⟳ | CTL `AG(EF exit)` — reuse `reachability` (#2096) | B5 |
-| [#3364](https://github.com/KrasForge/audit-core/issues/3364) | Interface contracts + assumption discharge | B6 |
-| [#3365](https://github.com/KrasForge/audit-core/issues/3365) | Callee guarantees as cross-call transition model (the unlock) | B6 |
-| [#3366](https://github.com/KrasForge/audit-core/issues/3366) | Cross-chain bridge as an A-G pair | B6 |
 | [#3367](https://github.com/KrasForge/audit-core/issues/3367) | Epic: wire the #2067–#2116 generation + regression guard | unwired |
 | [#3368](https://github.com/KrasForge/audit-core/issues/3368) | Route lifecycle/composition artifacts into the lane briefing | wiring |
 | [#3369](https://github.com/KrasForge/audit-core/issues/3369) | Gate the invariant harness on the discharge verdict | wiring |
@@ -243,7 +274,9 @@ than starting fresh.
 
 **Highest net-new coverage, in order:** **B5** (#3362 — a whole model checker one
 wiring away, above the generic ceiling), **A1 fork-history** (#3353 —
-execution-grounded, infra present, and ICE's positive-trace supplier), the **A-G
-cross-call unlock** (#3365 — lifts the opaque-call ceiling shared by A3/ICE/B5),
-and the **relational Houdini** cheap win (#3356 — no new algorithm, strengthens
-the filter for the whole accounting class).
+execution-grounded, infra present, and ICE's positive-trace supplier), and the
+**relational Houdini** cheap win (#3356 — no new algorithm, strengthens the
+filter for the whole accounting class). The **A-G cross-call unlock** that used
+to head this list has landed (#3364/#3365/#3366); what it leaves open is
+*supply*, not machinery — a call only leaves the opaque-call ceiling when its
+callee has a contract, so the guarantee inventory is now the limiting factor.
