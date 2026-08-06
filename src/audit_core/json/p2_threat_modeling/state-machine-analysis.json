@@ -20,7 +20,8 @@
       ],
       "entryState": "",
       "terminalStates": [],
-      "unreachableStates": []
+      "unreachableStates": [],
+      "shape": ""
     }
   ],
   "risks": [

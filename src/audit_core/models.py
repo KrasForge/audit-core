@@ -7192,6 +7192,15 @@ class StateMachine:
     entryState: str = ""
     terminalStates: list[str] = field(default_factory=list)
     unreachableStates: list[str] = field(default_factory=list)
+    #: How the lifecycle is encoded: ``""``/``enum`` for the enum extraction,
+    #: else the non-enum shape it was promoted from (``boolean-flag``,
+    #: ``sentinel-field``, ``mapping-commitment``, ``boolean-set``). A detected
+    #: lifecycle that stayed in the ``nonEnumLifecycles`` side field reached no
+    #: consumer, so `design_model_check` fell back to bare function names and
+    #: built a model whose every action had `guard: "TRUE"` and no effect.
+    #: Detecting a lifecycle and not emitting it as a machine is equivalent to
+    #: not detecting it. (#3411)
+    shape: str = ""
 
 
 @dataclass
