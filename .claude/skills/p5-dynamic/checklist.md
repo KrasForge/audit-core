@@ -4,8 +4,9 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (21)
+## MCP tools (23)
 
+- [ ] `bridge_contracts` — Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
 - [ ] `derive_invariants` — Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
@@ -15,6 +16,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.
 - [ ] `halmos_check` — Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
 - [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
+- [ ] `interface_contracts` — Phase 5 — Pair every recorded assumption with the callee guarantee it needs.
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay).

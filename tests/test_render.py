@@ -139,6 +139,10 @@ class TestRegistry:
             # the design-to-code lowering it feeds in p5 (#3355).
             "design-model-check.json",
             "temporal-invariants.json",
+            # p5 assume-guarantee: interface contracts + discharge (#3364) and
+            # the cross-chain A-G pair (#3366).
+            "interface-contracts.json",
+            "bridge-interface-contracts.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

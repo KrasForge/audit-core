@@ -1,0 +1,13 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "channel": {},
+  "pairs": [],
+  "findings": [],
+  "residualTrustAssumptions": [],
+  "witnessScenarios": [],
+  "sourceSideAudited": false,
+  "covered": 0,
+  "gaps": 0,
+  "notes": ""
+}

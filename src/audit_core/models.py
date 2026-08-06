@@ -3580,6 +3580,9 @@ class InvariantVerdict:
     family: str = ""
     expression: str = ""
     # tautology | contradiction | contingent | unparsed
+    # | assumption-entailed | assumption-refuted  (the last two: decided only
+    # once an interface contract's callee guarantee replaced the opaque-call
+    # fresh real, #3365)
     verdict: str = ""
     # True for tautology / contradiction — a degenerate candidate (trivially true
     # or vacuous) that would give a false-green if only fuzzed. NOT set for a
@@ -3594,6 +3597,11 @@ class InvariantVerdict:
     # Why a verdict should be read with a caveat (e.g. a reals-only tautology
     # that is a genuine uint256 underflow property). (#2314)
     note: str = ""
+    # The call terms whose interface-contract guarantee the verdict rested on.
+    # Non-empty only for assumption-entailed / assumption-refuted, so "proven"
+    # and "proven under assumption X" can never be read as the same claim.
+    # (#3365)
+    assumptions: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3604,6 +3612,12 @@ class InvariantDischarge(_Artefact):
     refutes the decidable fragment (tautology / contradiction), handing the
     contingent ones — whose truth depends on the transition semantics — to the
     p5 fuzz/formal lane. No-ops (status ``skipped``) when z3 is absent.
+
+    Where ``interface-contracts.json`` supplies a callee guarantee for a call
+    term, that guarantee replaces the fresh real and a candidate the bare
+    abstraction could not decide becomes decidable (#3365). Those verdicts are
+    counted separately, because they hold under a trust assumption the audit has
+    not discharged rather than unconditionally.
     """
 
     status: str = "run"                            # run | skipped
@@ -3616,6 +3630,97 @@ class InvariantDischarge(_Artefact):
     contradictions: int = 0
     contingent: int = 0
     unparsed: int = 0
+    assumptionEntailed: int = 0
+    assumptionRefuted: int = 0
+    #: How many callee guarantees were available. Zero means the run used the
+    #: pre-#3365 opaque-call abstraction throughout, which is the honest reading
+    #: of a result with no assumption-entailed verdicts.
+    interfaceContracts: int = 0
+    notes: str = ""
+
+
+# ── interface-contracts.json (assume-guarantee, #3364) ───────────────────
+#
+# The rows are the frozen value objects `logic/assume_guarantee.py` returns,
+# carried as plain dicts rather than re-declared here. Re-declaring them would
+# put the same schema in two places, and the pure core's definitions are the
+# ones a checker actually constructs, so they are the ones that must not drift.
+
+
+@dataclass
+class InterfaceContracts(_Artefact):
+    """The assumption inventory as ``(component, assume, guarantee)`` triples.
+
+    audit-core collected assumptions from four producers and never paired one
+    with a guarantee, checked it, or discharged it. This is that pairing plus
+    the discharge step (#3364).
+
+    * ``contracts`` — one triple per caller-side assumption, each tracing back
+      to the producer that recorded it via ``source``. Nothing is re-detected.
+    * ``discharges`` — ``discharged`` where a checker established the callee's
+      guarantee, ``violated`` where the callee demonstrably does not provide it,
+      ``residual`` everywhere else. There is no path from "could not decide" to
+      "discharged".
+    * ``residualTrustAssumptions`` — every ``residual``, as the caveat the
+      report has to carry: the result holds *if* the integrated protocol
+      behaves. An external callee's guarantee is undischargeable by definition,
+      so this is the normal destination for one, not a failure.
+    * ``findings`` — the ``violated`` set. An internal callee that does not
+      establish a caller's assumption is a bug in this codebase.
+    * ``calleeGuarantees`` — the machine-readable half, consumed as the
+      cross-call transition model by ``invariant_discharge`` and Houdini in
+      place of the opaque-call abstraction (#3365).
+    """
+
+    status: str = "run"                    # run | skipped
+    skippedReason: str = ""
+    contracts: list[dict] = field(default_factory=list)
+    discharges: list[dict] = field(default_factory=list)
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    calleeGuarantees: list[dict] = field(default_factory=list)
+    internalCallees: int = 0
+    externalCallees: int = 0
+    unresolvedCallees: int = 0
+    discharged: int = 0
+    violated: int = 0
+    residual: int = 0
+    notes: str = ""
+
+
+# ── bridge-interface-contracts.json (cross-chain A-G, #3366) ─────────────
+
+
+@dataclass
+class BridgeInterfaceContracts(_Artefact):
+    """The cross-chain bridge interface as an assume-guarantee pair (#3366).
+
+    The replay and ordering harnesses check two instances against each other
+    and never state the interface itself as a contract. The high-value
+    cross-chain bug lives exactly there: the destination assumes more than the
+    source guarantees.
+
+    ``pairs`` is one row per packet field. A field the destination re-checks is
+    covered, because re-checking is the opposite of assuming. A field the
+    emitter validates is covered, because validating is what guaranteeing
+    means. A field that is neither is the mismatch. ``witnessScenarios`` are the
+    mismatches handed to the two-instance harness as the replay/ordering
+    scenario that would exhibit them.
+    """
+
+    status: str = "run"                    # run | skipped | not-applicable
+    skippedReason: str = ""
+    channel: dict = field(default_factory=dict)
+    pairs: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
+    witnessScenarios: list[str] = field(default_factory=list)
+    #: False when no ``send``/``encode`` pattern was found, i.e. the emitting
+    #: handler lives on a counterparty chain this audit never saw. Every gap is
+    #: then a residual trust assumption rather than a finding.
+    sourceSideAudited: bool = False
+    covered: int = 0
+    gaps: int = 0
     notes: str = ""
 
 
@@ -5083,6 +5188,12 @@ class Report(_Artefact):
     # paths". Empty when p2.12 produced no cut set, so the section renders only on
     # real signal, exactly like the two folds above it. (#3376)
     mitigationCutSet: dict = field(default_factory=dict)
+    # 8C.10 — the assume-guarantee residue (#3364/#3366). An external callee's
+    # guarantee is undischargeable by definition, and a counterparty chain's
+    # emitting handler is outside the audit, so those assumptions can only ever
+    # be *reported*. Dropping them silently is what turns "this holds if the
+    # integrated protocol behaves" into an unqualified clean bill of health.
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
     # 8C.9 — degradation provenance for the report artefact: what actually ran
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
@@ -6254,6 +6365,12 @@ class TwoInstanceHarness(_Artefact):
     scaffoldPath: str = ""           # generated .t.sol relative path
     generatedFiles: list[str] = field(default_factory=list)
     wiringTodos: list[str] = field(default_factory=list)
+    #: Bridge assume-guarantee mismatches handed over by
+    #: ``bridge-interface-contracts.json`` (#3366), each as the concrete
+    #: adversary sequence that would exhibit it. A mismatch is a claim about the
+    #: *interface*; this harness is the only thing that can witness it, which is
+    #: why the two are wired together rather than reported side by side.
+    witnessScenarios: list[str] = field(default_factory=list)
     #: Why nothing was scaffolded, when ``status`` is not "scaffolded". (#2326)
     skippedReason: str = ""
     notes: str = ""

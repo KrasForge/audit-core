@@ -104,6 +104,8 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 | `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
 | `temporal_invariants` | `tinv` | Lower the p2 design-level temporal properties onto the code: a safety predicate that binds to public accessors becomes a ground assertion, a liveness/reachability property becomes a handler-maintained aggregate over a bounded horizon, prose is carried for review. Feeds `consolidate_invariants`. Writes `temporal-invariants.json` |
 | `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
+| `interface_contracts` | `ifc` | The assumption inventory as `(component, assume, guarantee)` triples: discharge the internal callees, surface the rest as residual trust assumptions, writes `interface-contracts.json` |
+| `bridge_contracts` | `brc` | The cross-chain bridge interface as an assume-guarantee pair; each destination assumption the source never guarantees is reported and handed to the two-instance harness, writes `bridge-interface-contracts.json` |
 | `halmos_check` | none | Generate + run Halmos symbolic property tests |
 | `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | none | Derive Scribble annotations + run `scribble --arm` |

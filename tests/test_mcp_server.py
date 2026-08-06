@@ -174,6 +174,7 @@ def test_all_tools_registered() -> None:
         # The design-to-code temporal lowering (#3355).
         "temporal_invariants",
         "invariant_suite", "invariant_discharge",
+        "interface_contracts", "bridge_contracts",
 
         "differential_harness",
         "metamorphic",
@@ -277,6 +278,8 @@ def test_artifact_map_completeness() -> None:
     assert len(_ARTIFACT_MAP) == 114
     assert "design-model-check.json" in _ARTIFACT_MAP
     assert "temporal-invariants.json" in _ARTIFACT_MAP
+    assert "interface-contracts.json" in _ARTIFACT_MAP
+    assert "bridge-interface-contracts.json" in _ARTIFACT_MAP
     assert len(_ARTIFACT_MAP) == 113
 
 

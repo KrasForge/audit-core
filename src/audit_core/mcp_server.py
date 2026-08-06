@@ -4406,9 +4406,107 @@ async def invariant_discharge(
     _primary = max(
         (t for _p, t in _srcs), key=len, default="",
     ) if _srcs else ""
-    result = run_invariant_discharge(derivation or None, _primary)
+    # The callee guarantees (#3364) that replace the opaque-call fresh real, so
+    # a candidate whose truth depends on an external call is decided under a
+    # named trust assumption instead of landing contingent. Absent, the
+    # abstraction is exactly the pre-#3365 one. (#3365)
+    contracts = _upstream(o, "p5_dynamic_analysis", "interface-contracts.json")
+    result = run_invariant_discharge(
+        derivation or None, _primary, interface_contracts=contracts or None)
     return await _write_and_return(
         p5 / "invariant-discharge.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def interface_contracts(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Pair every recorded assumption with the callee guarantee it needs.
+
+    audit-core collected assumptions from four producers (return-value
+    assumptions, the assumption-liveness ledger, per-boundary assumptions, the
+    token-compatibility matrix) and never paired one with a guarantee or
+    discharged it. This turns them into (component, assume, guarantee) triples
+    without re-detecting anything, then splits them two ways: an internal callee
+    is checked against its own body, so one that does not establish a caller's
+    assumption becomes a finding; an external callee's guarantee is
+    undischargeable by definition and becomes a residual trust assumption bound
+    for the p8 report. Anything undecided is surfaced, never silently
+    discharged. The machine-readable guarantees double as the cross-call
+    transition model invariant_discharge and Houdini consume in place of the
+    opaque-call abstraction. Writes
+    p5_dynamic_analysis/interface-contracts.json. (#3364)
+    """
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        run_interface_contracts,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    composability = _upstream(
+        o, "p1_fingerprinting", "composability-assumptions.json")
+    value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    token_compatibility = _upstream(
+        o, "p1_fingerprinting", "token-compatibility.json")
+    assumption_liveness = _upstream(
+        o, "p2_threat_modeling", "assumption-liveness.json")
+    threat_model = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    # Auditor-authored, not phase output: absent is the normal state on a run
+    # where nobody declared a callee guarantee.
+    overrides = _upstream(
+        o, "p5_dynamic_analysis", "interface-contract-overrides.json")
+    result = run_interface_contracts(
+        r,
+        composability=composability or None, value_flow=value_flow or None,
+        token_compatibility=token_compatibility or None,
+        assumption_liveness=assumption_liveness or None,
+        threat_model=threat_model or None, overrides=overrides or None,
+    )
+    return await _write_and_return(
+        p5 / "interface-contracts.json",
+        _stamped("interface_contracts", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def bridge_contracts(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
+
+    The replay and ordering harnesses check two instances against each other and
+    never state the interface itself as a contract, yet that is where the
+    expensive cross-chain bug lives: the destination assumes more than the
+    source guarantees. This pairs each packet field's destination assumption
+    (what the relayer relies on without re-checking) against its source
+    guarantee (what the emitting handler validates), from message-lifecycle.json
+    and cross-chain-code-scan.json. A field that is neither re-checked nor
+    validated is reported, and handed to the two-instance harness as the
+    adversary sequence that would witness it. When the emitting handler is not
+    in the audited tree the same gap becomes a residual cross-chain trust
+    assumption instead of a finding. Writes
+    p5_dynamic_analysis/bridge-interface-contracts.json. (#3366)
+    """
+    from audit_core.phases.p5_dynamic_analysis.bridge_contracts import (
+        run_bridge_contracts,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    lifecycle = _upstream(o, "p2_threat_modeling", "message-lifecycle.json")
+    code_scan = _upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json")
+    oapp = _upstream(o, "p2_threat_modeling", "oapp-integration-misuse.json")
+    result = run_bridge_contracts(
+        message_lifecycle=lifecycle or None,
+        cross_chain_code_scan=code_scan or None,
+        oapp_integration=oapp or None,
+    )
+    return await _write_and_return(
+        p5 / "bridge-interface-contracts.json",
+        _stamped("bridge_contracts", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -4443,6 +4541,11 @@ async def two_instance_harness(
         message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
         deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
         fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        # The bridge A-G mismatches (#3366): this harness is the only thing that
+        # can drive the adversary sequence that would witness one, so it takes
+        # them as input rather than leaving them in a sibling artifact.
+        bridge_contracts=_upstream(
+            o, "p5_dynamic_analysis", "bridge-interface-contracts.json") or None,
         output_dir=p5,
         skip_tools=skip_tools,
     )
@@ -5927,10 +6030,17 @@ async def report_write(
     # p2.12 mitigation cut-set — the "these N guards break M paths" section;
     # absent → clean no-op (#3376)
     cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
+    # The assume-guarantee residue (#3364/#3366). An external callee's guarantee
+    # and a counterparty chain's emitting handler are undischargeable by
+    # definition, so the client report is the only place those assumptions can
+    # do any good. Absent → clean no-op. (#3307)
+    ifc = _upstream(o, "p5_dynamic_analysis", "interface-contracts.json")
+    brc = _upstream(o, "p5_dynamic_analysis", "bridge-interface-contracts.json")
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm,
         exploit_chains=ec, value_flow=value_flow,
-        mitigation_cutset=cutset, output_dir=p8,
+        mitigation_cutset=cutset,
+        interface_contracts=ifc, bridge_contracts=brc, output_dir=p8,
     )
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _upstream(o, "p8_reporting", "report.json")
@@ -6541,6 +6651,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "two-instance-harness.json": ("p5_dynamic_analysis", "Two-instance adversarial cross-chain harness scaffold: 2 instances + a controllable relayer asserting the Σ cross-instance invariants (#1977)"),
+    "interface-contracts.json": ("p5_dynamic_analysis", "Interface contracts: the assumption inventory as (component, assume, guarantee) triples, discharged on internal callees and surfaced as residual trust assumptions on external ones (#3364)"),
+    "bridge-interface-contracts.json": ("p5_dynamic_analysis", "Bridge interface as an assume-guarantee pair: each destination assumption paired with the source guarantee that should cover it, and the mismatches handed to the two-instance harness (#3366)"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),

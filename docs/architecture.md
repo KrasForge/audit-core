@@ -66,7 +66,7 @@ Two mechanisms keep them from drifting:
 - **`_SCAN_SPECS` (cli) and `_SCAN_TOOL_SPECS` (mcp)** are twin tables registering
   the `*-scan` and `*_scan` detectors, guarded by
   `tests/test_cli_mcp_scan_parity.py`. `tests/test_readme_counts.py` holds the
-  `244 CLI subcommands` / `245 MCP tools` headline counts to the live surface.
+  `246 CLI subcommands` / `247 MCP tools` headline counts to the live surface.
 
 ```
         CLI  (cli.py, 238 core subcmds)        MCP  (mcp_server.py, 239 tools)
@@ -87,7 +87,7 @@ Engine core (`src/audit_core/`):
 
 | Module | Responsibility |
 |---|---|
-| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 244 core subcommands |
+| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 246 core subcommands |
 | `mcp_server.py` | The FastMCP front-end; 239 tools, `audit://` resources, phase gating, terse returns, `_SCAN_TOOL_SPECS` |
 | `mcp_phases.py` | Tags each tool into a group (`p0`..`p10`, `core`, `p3-scan:*`) and computes the visible set for `set_phase` |
 | `phase_inputs.py` | Declarative producer-to-consumer contract per phase; the single input resolver both front-ends use |

@@ -53,6 +53,7 @@
   "chainedExploits": [],
   "tokenCompatibility": {},
   "mitigationCutSet": {},
+  "residualTrustAssumptions": [],
   "provenance": {
     "toolsRun": [
       {

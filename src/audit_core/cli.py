@@ -3164,9 +3164,17 @@ def _cmd_two_instance_harness(args: argparse.Namespace) -> None:
         None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
         "fingerprint.json",
     )
+    # The bridge A-G mismatches (#3366): the harness is the only thing that can
+    # drive the adversary sequence that would witness one, so it takes them as
+    # input rather than leaving them in a sibling artifact nobody acts on.
+    bridge = _load_json(
+        None, p5_dir / "bridge-interface-contracts.json", None,
+        "bridge-interface-contracts.json",
+    )
     result = run_two_instance_harness(
         repo, cross_instance_invariants=xi or None, message_catalog=mc or None,
         deployment_set=dset or None, fingerprint=fingerprint or None,
+        bridge_contracts=bridge or None,
         output_dir=p5_dir, skip_tools=getattr(args, "skip_tools", False),
     )
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -4623,8 +4631,91 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     _primary = max(
         (t for _p, t in _srcs), key=len, default="",
     ) if _srcs else ""
-    result = run_invariant_discharge(derivation or None, _primary)
+    # The callee guarantees (#3364) that replace the opaque-call fresh real, so
+    # a candidate whose truth depends on an external call can be decided under a
+    # named trust assumption instead of landing contingent. Absent, the
+    # abstraction is exactly the pre-#3365 one. (#3365)
+    contracts = _load_json(
+        None, p5_dir / "interface-contracts.json", None,
+        "interface-contracts.json")
+    result = run_invariant_discharge(
+        derivation or None, _primary, interface_contracts=contracts or None)
     _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_interface_contracts(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        run_interface_contracts,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1_dir = output_dir / "p1_fingerprinting"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    composability = _load_json(
+        args.composability, p1_dir / "composability-assumptions.json", None,
+        "composability-assumptions.json")
+    value_flow = _load_json(
+        None, p1_dir / "value-flow.json", None, "value-flow.json")
+    token_compatibility = _load_json(
+        None, p1_dir / "token-compatibility.json", None,
+        "token-compatibility.json")
+    assumption_liveness = _load_json(
+        None, p2_dir / "assumption-liveness.json", None,
+        "assumption-liveness.json")
+    threat_model = _load_json(
+        None, p2_dir / "threat-model.json", None, "threat-model.json")
+    # Auditor-authored, not phase output: absent is the normal state on a run
+    # where nobody declared a callee guarantee.
+    overrides = _load_json(
+        None, p5_dir / "interface-contract-overrides.json", None,
+        "interface-contract-overrides.json")
+    result = run_interface_contracts(
+        repo,
+        composability=composability or None, value_flow=value_flow or None,
+        token_compatibility=token_compatibility or None,
+        assumption_liveness=assumption_liveness or None,
+        threat_model=threat_model or None, overrides=overrides or None,
+    )
+    _emit(p5_dir / "interface-contracts.json",
+          _stamped("interface_contracts", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_bridge_contracts(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.bridge_contracts import (
+        run_bridge_contracts,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    lifecycle = _load_json(
+        None, p2_dir / "message-lifecycle.json", None, "message-lifecycle.json")
+    code_scan = _load_json(
+        None, p2_dir / "cross-chain-code-scan.json", None,
+        "cross-chain-code-scan.json")
+    oapp = _load_json(
+        None, p2_dir / "oapp-integration-misuse.json", None,
+        "oapp-integration-misuse.json")
+    result = run_bridge_contracts(
+        message_lifecycle=lifecycle or None,
+        cross_chain_code_scan=code_scan or None,
+        oapp_integration=oapp or None,
+    )
+    _emit(p5_dir / "bridge-interface-contracts.json",
+          _stamped("bridge_contracts", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
 
 
@@ -6444,6 +6535,19 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         getattr(args, "mitigation_cutset", None),
         p2_dir / "mitigation-cutset.json", None, "mitigation-cutset.json",
     )
+    # The assume-guarantee residue (#3364/#3366). An external callee's guarantee
+    # and a counterparty chain's emitting handler are undischargeable by
+    # definition, so the client report is the only place those assumptions can
+    # do any good. Absent → clean no-op. (#3307)
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    interface_contracts = _load_json(
+        None, p5_dir / "interface-contracts.json", None,
+        "interface-contracts.json",
+    )
+    bridge_contracts = _load_json(
+        None, p5_dir / "bridge-interface-contracts.json", None,
+        "bridge-interface-contracts.json",
+    )
 
     result = run_manual_report_writing(
         repo, report_prep, report_validation, triaged_findings,
@@ -6451,6 +6555,8 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         exploit_chains=exploit_chains,
         value_flow=value_flow,
         mitigation_cutset=mitigation_cutset,
+        interface_contracts=interface_contracts,
+        bridge_contracts=bridge_contracts,
         output_dir=p8_dir,
     )
 
@@ -9641,6 +9747,47 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_id.set_defaults(func=_cmd_invariant_discharge)
+
+    # ── 5 interface-contracts (assume-guarantee pairing + discharge, #3364) ──
+    p_ic = sub.add_parser(
+        "interface-contracts",
+        aliases=["ifc"],
+        help="Phase 5: pair every recorded assumption with the callee "
+             "guarantee that would make it hold, discharge the internal ones "
+             "and surface the rest as residual trust assumptions. Writes "
+             "interface-contracts.json",
+    )
+    p_ic.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ic.add_argument(
+        "--composability", type=Path, default=None,
+        help="Path to composability-assumptions.json "
+             "(default: <output>/p1_fingerprinting)")
+    p_ic.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ic.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ic.set_defaults(func=_cmd_interface_contracts)
+
+    # ── 5 bridge-contracts (cross-chain assume-guarantee pair, #3366) ────
+    p_bc = sub.add_parser(
+        "bridge-contracts",
+        aliases=["brc"],
+        help="Phase 5: frame the cross-chain bridge interface as an "
+             "assume-guarantee pair and report each destination assumption the "
+             "source never guarantees. Writes bridge-interface-contracts.json",
+    )
+    p_bc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_bc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_bc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_bc.set_defaults(func=_cmd_bridge_contracts)
 
     # ── 5B invariant-suite (consolidated invariants → fuzz + FV, #3313) ──
     p_is = sub.add_parser(

@@ -59,6 +59,35 @@ comparison fragment because a sum of two ranges is a range; the affine equality
 (``a + 2*b == c``) is not, and :func:`parse_affine_candidate` gives it its own
 reading so Karr can decide it exactly instead of the pool losing it to the
 parser.
+not run must never read as a discharged pool. The only domain contact points are
+:meth:`Candidate.check` / :meth:`Candidate.assume`, so the affine (#3098), zone
+(#3099) and octagon (#3351) domains slot in without touching the loop — the
+octagon's unit-coefficient sum shape (``a + b <= c``) is the one addition the
+representable fragment has needed, since a sum of two ranges is a range and the
+interval domain decides it outright.
+
+The opaque external call, and how a callee guarantee lifts it (#3365)
+---------------------------------------------------------------------
+A function that makes an external call has no sound *narrow* transition: the
+callee can reenter and write any cell, so the honest abstraction forgets the
+whole store (:func:`opaque_call_transition`) and every candidate over any cell
+lands ``unknown``. That is the ceiling ``invariant_discharge`` hits by modelling
+each opaque term as a fresh real, and it is why a filter run over such a
+function decided nothing at all.
+
+Assume-guarantee is the principled lift. Where the interface-contract
+representation (#3364) has a ``(callee, assume, guarantee)`` triple for the
+call, :func:`guarantee_transition` uses the *guarantee* as the call's transition
+abstraction: cells the callee guarantees not to move survive the call, and a
+guaranteed bound lands as a real interval instead of ⊤. Soundness then rests on
+the guarantee, so the result has to say so — a candidate that survives only
+because of a guarantee is :data:`PROVEN_UNDER`, never :data:`PROVEN`, and
+carries the assumptions it depended on. Attribution is measured rather than
+assumed: each proven candidate is re-checked against the same transition with
+its guarantee stripped, so an assumption is named only where removing it
+actually breaks the proof. Removing the contract entirely puts the call back to
+:func:`opaque_call_transition` and the candidate back to ``unknown``, which is
+the one degradation direction that can never manufacture a false proven.
 """
 
 from __future__ import annotations
@@ -81,6 +110,13 @@ Store = Mapping[str, Interval]
 PROVEN = "proven"
 REFUTED = "refuted"
 UNKNOWN = "unknown"
+#: The fourth landing site, and the only one #3365 adds: inductive, but only
+#: because a callee guarantee stood in for an opaque call. It is kept apart from
+#: PROVEN because the two are different claims — one is a proof, the other is a
+#: proof conditional on a trust assumption the audit has not discharged — and
+#: collapsing them is exactly how "proven under assumption X" would silently
+#: become "proven".
+PROVEN_UNDER = "proven-under-assumption"
 
 # Outcome of checking one candidate against one abstract state.
 HOLDS = "holds"
@@ -561,12 +597,37 @@ class Transition:
     abstraction and calling it an invariant of the contract. Houdini itself does
     not read it: a havoc over the written cells is sound whether or not the call
     is opaque.
+
+    ``assumptions`` names the trust assumptions ``post`` rests on — empty for
+    every abstraction built from the target's own code, non-empty only where a
+    callee guarantee stood in for an opaque call (#3365). ``unguaranteed`` is
+    the same transition with those guarantees stripped; it exists so a proof can
+    be *attributed* by measurement (re-check without the guarantee) rather than
+    by assuming every candidate leaned on every assumption in the run.
     """
 
     name: str
     post: Callable[[Store], Store]
     effects: tuple[Effect, ...] | None = None
     external_calls: tuple[str, ...] = ()
+    assumptions: tuple[str, ...] = ()
+    unguaranteed: Callable[[Store], Store] | None = None
+
+    def without_guarantees(self) -> Transition:
+        """This transition with every callee guarantee dropped.
+
+        Returns ``self`` when there is nothing to drop, so a caller can apply it
+        unconditionally. ``effects`` and ``external_calls`` travel with it: the
+        relational lanes read them, and a re-check without the guarantee is only
+        an attribution measurement if everything else about the transition is
+        held fixed.
+        """
+        if self.unguaranteed is None:
+            return self
+        return Transition(
+            name=self.name, post=self.unguaranteed, effects=self.effects,
+            external_calls=self.external_calls,
+        )
 
 
 def forget(target: str) -> Effect:
@@ -634,6 +695,10 @@ def havoc_transition(name: str, writes: Iterable[str]) -> Transition:
     that the havoc reached the relational lanes as "no model at all", and every
     ordering candidate over an unwritten cell stayed ``unknown`` even though a
     zone could see straight through the havoc.
+    Sound only where the function's effect is confined to *writes*. A function
+    that makes an external call is not: the callee can reenter and write cells
+    this function never names, which is what :func:`opaque_call_transition`
+    models.
     """
     cells = tuple(dict.fromkeys(_normalize(w) for w in writes))
     written = frozenset(cells)
@@ -657,6 +722,67 @@ def update_transition(name: str, effects: Sequence[Effect]) -> Transition:
         effects=model)
 
 
+def _havoc_all(_store: Store) -> dict[str, Interval]:
+    """Forget everything. The sound post-image of an unconstrained callee."""
+    return {}
+
+
+def opaque_call_transition(name: str) -> Transition:
+    """A function with an unconstrained external call: the whole store is ⊤ (#3365).
+
+    The narrow write-set abstraction is unsound here. An opaque callee may
+    reenter and write any cell, so anything short of forgetting the whole store
+    would let the filter prove a candidate the callee can break. Nothing is
+    decidable under this abstraction, which is the ceiling assume-guarantee
+    exists to lift, and it is the state a call degrades back to the moment its
+    interface contract is removed.
+    """
+    return Transition(name=name, post=_havoc_all)
+
+
+def guarantee_transition(
+    name: str,
+    *,
+    writes: Iterable[str] = (),
+    preserves: Iterable[str] = (),
+    bounds: Mapping[str, tuple[int, int]] | None = None,
+    assumptions: Iterable[str] = (),
+) -> Transition:
+    """An external call modelled through its callee guarantee (#3365).
+
+    Starts from :func:`opaque_call_transition`'s sound-but-useless all-⊤ store
+    and adds back exactly what the guarantee buys:
+
+    * ``preserves`` — cells the callee guarantees not to move, minus anything
+      the calling function writes itself. A preserved cell keeps its pre-value,
+      which is what makes a relation over it decidable across the call.
+    * ``bounds`` — a cell the callee guarantees to answer within ``[lo, hi]``,
+      the oracle-price and exchange-rate shape. It lands as a real interval
+      rather than ⊤.
+
+    ``assumptions`` is what the resulting post-image rests on, and is carried
+    onto every verdict the transition contributes to. A guarantee-backed
+    transition with an empty ``assumptions`` would be indistinguishable from a
+    proof about the target's own code, so callers state it.
+    """
+    kept = frozenset(_normalize(c) for c in preserves) - frozenset(
+        _normalize(w) for w in writes)
+    ranges = {
+        _normalize(cell): Interval(lo, hi)
+        for cell, (lo, hi) in (bounds or {}).items() if lo <= hi
+    }
+
+    def _post(store: Store) -> dict[str, Interval]:
+        out = {k: v for k, v in store.items() if k in kept}
+        out.update(ranges)
+        return out
+
+    return Transition(
+        name=name, post=_post,
+        assumptions=tuple(str(a) for a in assumptions),
+        unguaranteed=_havoc_all)
+
+
 @dataclass(frozen=True, slots=True)
 class Verdict:
     """Where one candidate landed, and why.
@@ -675,6 +801,11 @@ class Verdict:
     transition: str = ""
     counterexample: dict[str, str] = field(default_factory=dict)
     domain: str = ""
+    #: The trust assumptions this verdict rests on, measured rather than
+    #: assumed: an assumption is listed only where dropping the guarantee it
+    #: names actually breaks the check. Non-empty exactly on
+    #: :data:`PROVEN_UNDER`.
+    assumptions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -685,6 +816,7 @@ class Verdict:
             "transition": self.transition,
             "counterexample": dict(self.counterexample),
             "domain": self.domain,
+            "assumptions": list(self.assumptions),
         }
 
 
@@ -709,7 +841,13 @@ class HoudiniResult:
 
     @property
     def proven(self) -> tuple[Verdict, ...]:
+        """Proven outright. A guarantee-backed proof is NOT in here (#3365)."""
         return self._of(PROVEN)
+
+    @property
+    def proven_under(self) -> tuple[Verdict, ...]:
+        """Inductive only through a callee guarantee the audit has not discharged."""
+        return self._of(PROVEN_UNDER)
 
     @property
     def refuted(self) -> tuple[Verdict, ...]:
@@ -718,6 +856,11 @@ class HoudiniResult:
     @property
     def unknown(self) -> tuple[Verdict, ...]:
         return self._of(UNKNOWN)
+
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        """Every trust assumption any verdict in this run depended on."""
+        return tuple(sorted({a for v in self.verdicts for a in v.assumptions}))
 
     @property
     def fuzz_queue(self) -> tuple[str, ...]:
@@ -735,6 +878,12 @@ class HoudiniResult:
             f"{len(self.unknown)} unknown (the fuzz queue)")
         if self.domains:
             note += f"; domains: {', '.join(self.domains)}"
+        conditional = self.proven_under
+        if conditional:
+            note += (
+                f"; {len(conditional)} inductive only under callee guarantee(s) "
+                f"{', '.join(self.assumptions)}, so each is proven under those "
+                f"trust assumptions and not proven")
         if not self.initiation_checked:
             note += ("; initiation not checked (no initial state supplied), so "
                      "'proven' means inductive, not established from deployment")
@@ -749,6 +898,7 @@ class HoudiniResult:
             "status": self.status,
             "candidatesConsidered": len(self.verdicts),
             "proven": len(self.proven),
+            "provenUnderAssumption": len(self.proven_under),
             "refuted": len(self.refuted),
             "unknown": len(self.unknown),
             "rounds": self.rounds,
@@ -756,6 +906,7 @@ class HoudiniResult:
             "initiationChecked": self.initiation_checked,
             "domains": list(self.domains),
             "fuzzQueue": list(self.fuzz_queue),
+            "assumptions": list(self.assumptions),
             "verdicts": [v.to_dict() for v in self.verdicts],
             "notes": self.notes,
         }
@@ -995,6 +1146,73 @@ def _also_tried(lanes: Sequence[Lane]) -> str:
     """
     others = [lane.name for lane in lanes if lane.name != IntervalLane.name]
     return f", and neither can {', '.join(others)}" if others else ""
+def _needed_assumptions(
+    c: Candidate,
+    trans: Sequence[Transition],
+    lanes: Sequence[Lane],
+    finals: Sequence[object],
+) -> tuple[str, ...]:
+    """The trust assumptions this survivor actually leaned on (#3365).
+
+    Measured, not assumed: for every guarantee-backed transition the candidate
+    is re-checked against the same transition with the guarantee stripped. Only
+    where that breaks the check does the assumption get named. Attributing every
+    assumption in the run to every survivor would relabel proofs about the
+    target's own code as conditional, which is as misleading in its own
+    direction as dropping the caveat.
+
+    In practice a candidate that survived a guaranteed call is nearly always
+    attributed to it, because the stripped fallback forgets the whole store.
+    That is not the check being coarse — a survivor had to be preserved by
+    *every* transition, so it genuinely rests on every guarantee it crossed. The
+    measurement earns its keep on the mixed model, where the write-set
+    transitions carry no assumption and a proof that never met a guaranteed call
+    comes back unconditional.
+    """
+    needed: list[str] = []
+    for t in trans:
+        if not t.assumptions:
+            continue
+        # Re-checked in the SAME lane set that made the proof (#3356 + #3365).
+        # Attributing against the interval lane alone would name an assumption
+        # for every survivor a relational lane had already proved without it.
+        posts, _evaluated = _lane_posts(lanes, finals, t.without_guarantees())
+        outcome, _who = _decide(lanes, posts, c)
+        if outcome != HOLDS:
+            needed.extend(a for a in t.assumptions if a not in needed)
+    return tuple(needed)
+
+
+def _survivor_verdict(
+    c: Candidate,
+    trans: Sequence[Transition],
+    lanes: Sequence[Lane],
+    finals: Sequence[object],
+    live_count: int,
+    domain: str,
+) -> Verdict:
+    """PROVEN, or PROVEN_UNDER when a callee guarantee carried the proof.
+
+    *domain* names the lane(s) that reached ``holds`` (#3356) and rides on both
+    outcomes: which domain proved it and what it rests on are separate facts,
+    and a conditional proof still came from a specific abstraction.
+    """
+    needed = _needed_assumptions(c, trans, lanes, finals)
+    if not needed:
+        return Verdict(
+            id=c.id, expression=c.expression, verdict=PROVEN,
+            reason=(f"inductive relative to the {live_count} mutually inductive "
+                    "survivor(s), so no harness needed"),
+            domain=domain)
+    return Verdict(
+        id=c.id, expression=c.expression, verdict=PROVEN_UNDER,
+        reason=(
+            f"inductive relative to the {live_count} mutually inductive "
+            f"survivor(s), but only through the callee guarantee(s) "
+            f"{', '.join(needed)}. Dropping the guarantee sends it back to "
+            f"unknown, so this is proven under those trust assumptions and not "
+            f"proven"),
+        assumptions=needed, domain=domain)
 
 
 def houdini(
@@ -1089,11 +1307,9 @@ def houdini(
         if k in fixed:
             verdicts.append(fixed[k])
         elif k in live:
-            verdicts.append(Verdict(
-                id=c.id, expression=c.expression, verdict=PROVEN,
-                reason=(f"inductive relative to the {len(live)} mutually inductive "
-                        "survivor(s), so no harness needed"),
-                domain=", ".join(sorted(proving.get(k, ())))))
+            verdicts.append(_survivor_verdict(
+                c, trans, active, finals, len(live),
+                ", ".join(sorted(proving.get(k, ())))))
         else:
             verdicts.append(_diagnose(c, trans, active, finals))
     return HoudiniResult(

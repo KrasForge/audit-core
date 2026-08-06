@@ -281,6 +281,10 @@ class TestHonestAbsence:
         assert briefing["summary"]["leadsBySource"] == {
             "surface-sweep": 2, "async-composition": 2,
             "adversary-hypotheses": 2, "taint-flows": 2, "known-exploits": 1,
+            # The three feeds this fixture hands nothing still get a zero row:
+            # a source missing from the map and a source that produced no lead
+            # must not look the same. (#3377, #3378, #3391)
+            "excessive-privilege": 0, "review-allocation": 0,
             "read-only-reentrancy": 0,
         }
         assert briefing["summary"]["wiredLeadCount"] == 9

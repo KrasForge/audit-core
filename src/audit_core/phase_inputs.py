@@ -256,6 +256,113 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 8C — report writing. Declared for the reason #3307 exists: an
+    # artifact with no declared consumer can go vacuous for months with nothing
+    # noticing. The load-bearing one here is the assume-guarantee residue
+    # (#3364/#3366) — an external callee's guarantee and a counterparty chain's
+    # emitting handler are undischargeable by definition, so the report is the
+    # ONLY place a residual trust assumption does any good, and a report that
+    # silently drops it states an unqualified result where a conditional one is
+    # true.
+    #
+    # Both A-G inputs are optional on purpose: a target with no external call
+    # and no bridge legitimately produces neither, and requiring them would
+    # stamp every such run incomplete. The p6/p7/p8 inputs the report is
+    # assembled FROM stay required.
+    "report_write": PhaseInputSpec(
+        key="report_write",
+        output_phase="p8_reporting",
+        output_file="report.json",
+        cli_handler="_cmd_report_write",
+        mcp_tool="report_write",
+        artifacts=(
+            Artifact("report_prep", "p8_reporting", "report-prep.json",
+                     required=True, produced_by="report-prep"),
+            Artifact("report_validation", "p8_reporting", "report-validation.json",
+                     required=True, produced_by="report-validation"),
+            Artifact("triaged_findings", "p7_severity_triage",
+                     "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     required=True, produced_by="validated-findings"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            Artifact("exploit_chains", "p6_exploit_development",
+                     "exploit-chains.json"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json"),
+            Artifact("disclosure", "p8_reporting", "disclosure.json"),
+            Artifact("interface_contracts", "p5_dynamic_analysis",
+                     "interface-contracts.json",
+                     produced_by="interface-contracts"),
+            Artifact("bridge_contracts", "p5_dynamic_analysis",
+                     "bridge-interface-contracts.json",
+                     produced_by="bridge-contracts"),
+            # Its own prior output, merged into on a re-run so auditor prose
+            # survives — absence is the normal first-run state.
+            Artifact("existing_report", "p8_reporting", "report.json"),
+        ),
+        gate=GATE_REFUSE,
+    ),
+    # Phase 5 — interface contracts (#3364). GATE_DEGRADE: the contract set is a
+    # map of what the protocol relies on, and a partial map is still worth
+    # having. Every input is required because each producer writes its artifact
+    # unconditionally, so an absent one means that producer never ran, which is
+    # a real gap and not a target with nothing to say.
+    "interface_contracts": PhaseInputSpec(
+        key="interface_contracts",
+        output_phase="p5_dynamic_analysis",
+        output_file="interface-contracts.json",
+        cli_handler="_cmd_interface_contracts",
+        mcp_tool="interface_contracts",
+        artifacts=(
+            Artifact("composability", "p1_fingerprinting",
+                     "composability-assumptions.json",
+                     required=True, produced_by="return-value-assumptions"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("token_compatibility", "p1_fingerprinting",
+                     "token-compatibility.json",
+                     required=True, produced_by="token-compatibility"),
+            Artifact("assumption_liveness", "p2_threat_modeling",
+                     "assumption-liveness.json",
+                     required=True, produced_by="assumption-liveness"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            # Auditor-authored, not phase output: a run where nobody declared a
+            # callee guarantee is the normal case, so never required.
+            Artifact("overrides", "p5_dynamic_analysis",
+                     "interface-contract-overrides.json"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5 — the cross-chain A-G pair (#3366). GATE_DEGRADE for the same
+    # reason, plus one specific to this tool: `message-lifecycle.json` is the
+    # only source of packet fields, so without it the tool reports
+    # not-applicable rather than silently finding nothing.
+    "bridge_contracts": PhaseInputSpec(
+        key="bridge_contracts",
+        output_phase="p5_dynamic_analysis",
+        output_file="bridge-interface-contracts.json",
+        cli_handler="_cmd_bridge_contracts",
+        mcp_tool="bridge_contracts",
+        artifacts=(
+            Artifact("message_lifecycle", "p2_threat_modeling",
+                     "message-lifecycle.json",
+                     required=True, produced_by="message-lifecycle"),
+            Artifact("cross_chain_code_scan", "p2_threat_modeling",
+                     "cross-chain-code-scan.json",
+                     required=True, produced_by="cross-chain-code-scan"),
+            Artifact("oapp_integration", "p2_threat_modeling",
+                     "oapp-integration-misuse.json",
+                     produced_by="oapp-integration-misuse"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
     # queue (#3315); without them the imperative path runs alone, which is the
     # prior behaviour, so DEGRADE rather than REFUSE.

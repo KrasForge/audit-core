@@ -49,8 +49,10 @@ from fractions import Fraction
 
 from audit_core.logic.absint.houdini import (
     PROVEN,
+    PROVEN_UNDER,
     Store,
     Transition,
+    guarantee_transition,
     havoc_transition,
     houdini,
     parse_candidate,
@@ -115,8 +117,10 @@ def render_predicate(
 
 def transitions_from_writes(
     writes_by_function: Mapping[str, Iterable[str]],
+    *,
+    call_guarantees: Sequence[Mapping] | None = None,
 ) -> list[Transition]:
-    """One havoc transition per state-changing function.
+    """One transition per state-changing function.
 
     *writes_by_function* maps a function name to the state cells it writes —
     the storage-write facts p1/p3 already extract. The abstraction is coarse but
@@ -127,9 +131,48 @@ def transitions_from_writes(
     nothing: Houdini refuses to run without transitions (every candidate would
     be vacuously inductive — "the loudest possible false green"), so an empty
     model yields no promotions rather than promoting everything.
+
+    *call_guarantees* is ``interface-contracts.json``'s ``calleeGuarantees``
+    block (#3364/#3365). Each entry adds one guarantee-backed cross-call
+    transition beside the per-function ones, so a candidate whose truth depends
+    on an external call can be decided *under the named assumption* instead of
+    landing ``unknown`` against an all-⊤ opaque call. Absent, nothing changes:
+    no extra transition, no assumption, and the same verdicts as before.
     """
-    return [havoc_transition(fn, writes)
-            for fn, writes in sorted(writes_by_function.items())]
+    out = [havoc_transition(fn, writes)
+           for fn, writes in sorted(writes_by_function.items())]
+    for entry in call_guarantees or []:
+        if not isinstance(entry, Mapping):
+            continue
+        transition = _guarantee_transition_from(entry)
+        if transition is not None:
+            out.append(transition)
+    return out
+
+
+def _guarantee_transition_from(entry: Mapping) -> Transition | None:
+    """One ``calleeGuarantees`` entry as a cross-call transition, or None.
+
+    An entry with neither a preserved cell nor a bound carries no abstraction —
+    admitting it would add a transition that forgets everything and decides
+    nothing, which is the opaque call it was supposed to replace.
+    """
+    component = str(entry.get("component") or entry.get("term") or "").strip()
+    if not component:
+        return None
+    preserves = [str(p) for p in entry.get("preserves") or [] if str(p).strip()]
+    cell = str(entry.get("cell") or "").strip()
+    lo, hi = entry.get("lo"), entry.get("hi")
+    bounds: dict[str, tuple[int, int]] = {}
+    if cell and isinstance(lo, int) and isinstance(hi, int) and not isinstance(
+            lo, bool) and not isinstance(hi, bool):
+        bounds[cell] = (lo, hi)
+    if not preserves and not bounds:
+        return None
+    assumption = str(entry.get("assumption") or "").strip() or component
+    return guarantee_transition(
+        f"call:{component}", preserves=preserves, bounds=bounds,
+        assumptions=(assumption,))
 
 
 def _side_terms(text: str):
@@ -329,6 +372,7 @@ def discharge_and_render(
     writes_by_function: Mapping[str, Iterable[str]],
     state_samples: Sequence[Mapping] | None = None,
     instance: str = "target",
+    call_guarantees: Sequence[Mapping] | None = None,
 ) -> dict:
     """Promote the seeds that are inductive AND compilable.
 
@@ -340,6 +384,14 @@ def discharge_and_render(
     A seed is dropped from the pool — never silently promoted — when it is
     outside the interval fragment, when a variable does not bind to a getter, or
     when Houdini does not return ``proven`` for it.
+
+    ``proven-under-assumption`` (#3365) is deliberately **not** promoted. It is
+    inductive only because a callee guarantee stood in for an opaque call, so
+    emitting it as a harness assertion would produce a test that fails whenever
+    the integrated protocol misbehaves — an alarm about someone else's code,
+    dressed as a property of this one. It stays in ``verdicts`` with the
+    assumptions it rests on, which is what the residual-trust-assumption stream
+    reports.
     """
     by_expr: dict[str, dict] = {}
     candidates = []
@@ -391,7 +443,8 @@ def discharge_and_render(
             "source": str(seed.get("source") or "sound-analysis"),
         }
 
-    transitions = transitions_from_writes(writes_by_function)
+    transitions = transitions_from_writes(
+        writes_by_function, call_guarantees=call_guarantees)
     if not candidates:
         # The Karr lane may still have promoted; only report "nothing to do"
         # when BOTH domains came up empty.
@@ -412,7 +465,24 @@ def discharge_and_render(
     for v in result.verdicts:
         if v.verdict == PROVEN and v.id in by_expr:
             promoted.append(by_expr[v.id])
+    conditional = [
+        {"predicate": by_expr[v.id]["predicate"], "assumptions": list(v.assumptions)}
+        for v in result.verdicts
+        if v.verdict == PROVEN_UNDER and v.id in by_expr
+    ]
 
+    notes = (
+        f"{len(candidates)} seed(s) offered to the interval inductiveness "
+        f"filter and {len(affine_verdicts)} to the Karr affine domain, "
+        f"{unrenderable} withheld as unrenderable; {len(promoted)} "
+        f"proven and promoted to harness assertions. A non-promoted seed "
+        f"remains a review/fuzz target. It is not a refuted property unless "
+        f"its verdict says so.")
+    if conditional:
+        notes += (
+            f" {len(conditional)} further seed(s) are inductive only under a "
+            f"callee guarantee ({', '.join(result.assumptions)}) and are held "
+            f"back from the harness as residual trust assumptions.")
     return {
         "promoted": promoted,
         # The domain is the verdict's own since #3356 — Houdini now runs a zone /
@@ -420,15 +490,11 @@ def discharge_and_render(
         # over the top would credit the fallback with a proof only a relational
         # domain could make. "interval" stays the default for a verdict that
         # predates the field.
+        "provenUnderAssumption": conditional,
+        "assumptions": list(result.assumptions),
         "verdicts": ([{**v.to_dict(), "domain": v.domain or "interval"}
                       for v in result.verdicts] + affine_verdicts),
         "status": result.status,
         "skippedReason": result.skipped_reason,
-        "notes": (
-            f"{len(candidates)} seed(s) offered to the interval inductiveness "
-            f"filter and {len(affine_verdicts)} to the Karr affine domain, "
-            f"{unrenderable} withheld as unrenderable; {len(promoted)} "
-            f"proven and promoted to harness assertions. A non-promoted seed "
-            f"remains a review/fuzz target. It is not a refuted property unless "
-            f"its verdict says so."),
+        "notes": notes,
     }

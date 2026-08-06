@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **245 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **247 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 245-tool surface |
+| `set_phase("all")` | Restore the full 247-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -182,7 +182,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 | `value_flow_completeness` | 1.2.4: Negative-space value-flow analysis: what should move but cannot |
 
-### `p2`: Threat modeling (26)
+### `p2`: Threat modeling (27)
 
 `p2_threat_modeling/`: trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -304,7 +304,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (19)
+### `p5`: Dynamic analysis (23)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -317,7 +317,9 @@ no-ops with a `skippedReason` when its binary is absent.
 | `derive_invariants` | 5: Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
 | `temporal_invariants` | 5: Lower the design-level temporal properties onto the code, reusing the modelcheck property vocabulary (`temporal-invariants.json`) |
 | `consolidate_invariants` | 5: Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set (`invariants-consolidated.json`) |
-| `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
+| `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation). A call term with a callee guarantee from `interface-contracts.json` is modelled by that guarantee instead of an unconstrained fresh real, and the verdict says which trust assumption it rests on |
+| `interface_contracts` | 5: Pair every recorded assumption with the callee guarantee it needs; discharge internal callees, surface external ones as residual trust assumptions (`interface-contracts.json`) |
+| `bridge_contracts` | 5: Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees (`bridge-interface-contracts.json`) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
 | `halmos_check` | 5B: Generate and run Halmos symbolic property tests |
 | `certora_prep` | 5B: Scaffold a Certora CVL spec + conf and run the prover |
@@ -333,6 +335,9 @@ no-ops with a `skippedReason` when its binary is absent.
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks, replaying the `scenario_seeds` sequences when they exist |
 | `metamorphic` | 5B.6: Metamorphic relations: split-equivalence (f(a+b) vs f(a);f(b)), order-independence (independent ops commute), replay-idempotence (a consumed op replayed is a no-op) |
 | `scenario_seeds` | 5B.8: Compile the p2 attack scenarios into ordered fuzz seed sequences; a scenario that cannot be lowered is reported, not dropped |
+| `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness, carrying `bridge-interface-contracts.json`'s mismatches as named witness scenarios |
+| `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
+| `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
 ### `p6`: Exploit development (13)
 
@@ -424,7 +429,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`245 MCP tools` / `244 CLI subcommands` headline numbers. See the
+`247 MCP tools` / `246 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
