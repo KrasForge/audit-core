@@ -51,7 +51,24 @@ _ROOT_ONLY_EXCLUDED = frozenset({"lib", "libs"})
 _GENERATED_SEGMENTS = frozenset({
     "audit-output", "scribble", "forge-doc", "artifacts", "typechain",
     "typechain-types", "coverage", "broadcast",
+    # Tool scratch trees. `certora_prep` runs earlier in the same phase and
+    # leaves `.certora_internal/<run>/.certora_sources/{.pre,.post}_autofinders.N/
+    # contracts/*.sol` — full copies of the target's source that nothing
+    # compiles. `mutation_test` then planned 213 of 264 mutants (81%) inside
+    # them, and every one of the 60 it executed was in that scratch: the
+    # path-ordered sampler never reached a real `contracts/*.sol`. No mutant in
+    # an uncompiled copy can ever be killed, so the run reported
+    # `mutationScore: 0.0` — the single most alarming thing a mutation report
+    # can say — as an artefact. The real score over the in-scope mutants was
+    # 49%. (#3424)
+    "crytic-export", "corpus", "echidna-corpus", "medusa-corpus", "forge-out",
 })
+
+#: Any dot-prefixed directory is tool scratch or VCS metadata, never protocol
+#: source. Stated as a rule rather than a list so the next tool that writes a
+#: `.something/` copy of the target cannot reintroduce this. (#3424)
+def _is_dot_dir(segment: str) -> bool:
+    return segment.startswith(".") and segment not in (".", "..")
 
 
 def _is_excluded_dir(rel: Path) -> str:
@@ -109,7 +126,8 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         # inScope override, which otherwise resurrects the generated copies of
         # the very files it names. (#3306)
         gen = next(
-            (s for s in rel_path.parts[:-1] if s.lower() in _GENERATED_SEGMENTS),
+            (s for s in rel_path.parts[:-1]
+             if s.lower() in _GENERATED_SEGMENTS or _is_dot_dir(s)),
             "",
         )
         if gen:

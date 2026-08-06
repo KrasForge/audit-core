@@ -5391,12 +5391,14 @@ async def test_results(
     pre-existing result files without running that campaign.
     """
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        preserve_sibling_summaries,
         run_manual_dynamic_analysis,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
+    prior_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     findings = _upstream(o, "p4_manual_review", "findings.json")
     untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
@@ -5413,7 +5415,9 @@ async def test_results(
         scope=scope or None,
         skip_tools=skip_tools,
     )
-    return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p5 / "test-results.json",
+        preserve_sibling_summaries(prior_results, result.to_dict()), ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────

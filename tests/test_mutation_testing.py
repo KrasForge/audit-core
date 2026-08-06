@@ -600,3 +600,66 @@ class TestFoundryCampaign:
         )
         sig = inspect.signature(run_mutation_testing)
         assert sig.parameters["run_campaign"].default is False
+
+
+# ── #3424: tool scratch is not the target ───────────────────────────────────
+
+
+class TestToolScratchIsNotMutated:
+    """`certora_prep` runs earlier in the same phase and leaves full copies.
+
+    213 of 264 planned mutants (81%) landed in `.certora_internal/…/
+    .certora_sources/.post_autofinders.0/contracts/*.sol`, and all 60 executed
+    mutants were in that scratch — nothing compiles those files, so no mutant in
+    them can ever be killed. The run reported `mutationScore: 0.0`, the single
+    most alarming thing a mutation report can say, as an artefact. (#3424)
+    """
+
+    def _select(self, repo, scope=None):
+        from audit_core.sol_scope import select_sol_sources
+
+        return select_sol_sources(repo, scope)
+
+    def test_certora_scratch_is_excluded(self, tmp_path):
+        real = tmp_path / "contracts" / "Auction.sol"
+        real.parent.mkdir(parents=True)
+        real.write_text("contract Auction {}")
+        scratch = (tmp_path / ".certora_internal" / "26_08_06_run"
+                   / ".certora_sources" / ".post_autofinders.0" / "contracts")
+        scratch.mkdir(parents=True)
+        (scratch / "Auction.sol").write_text("contract Auction {}")
+
+        sel = self._select(tmp_path)
+        assert sel.files == ["contracts/Auction.sol"]
+        assert any(".certora_internal" in p for p in sel.excluded)
+
+    def test_any_dot_directory_is_scratch(self, tmp_path):
+        # Stated as a rule, so the next tool that writes a `.something/` copy of
+        # the target cannot reintroduce this.
+        for name in (".certora_internal", ".hardhat", ".deps", ".forge-cache"):
+            d = tmp_path / name / "contracts"
+            d.mkdir(parents=True)
+            (d / "C.sol").write_text("contract C {}")
+        real = tmp_path / "contracts"
+        real.mkdir()
+        (real / "C.sol").write_text("contract C {}")
+        assert self._select(tmp_path).files == ["contracts/C.sol"]
+
+    def test_an_inscope_entry_cannot_resurrect_the_scratch(self, tmp_path):
+        # The scratch copy matches an inScope entry by substring; the generated
+        # tree is excluded unconditionally, before the override.
+        scratch = tmp_path / ".certora_internal" / "contracts"
+        scratch.mkdir(parents=True)
+        (scratch / "Basket.sol").write_text("contract Basket {}")
+        real = tmp_path / "contracts"
+        real.mkdir()
+        (real / "Basket.sol").write_text("contract Basket {}")
+
+        sel = self._select(tmp_path, {"inScope": ["contracts/Basket.sol"]})
+        assert sel.files == ["contracts/Basket.sol"]
+
+    def test_the_scribble_instrumented_copy_stays_excluded(self, tmp_path):
+        d = tmp_path / "scribble" / "contracts"
+        d.mkdir(parents=True)
+        (d / "Basket.sol").write_text("contract Basket {}")
+        assert self._select(tmp_path).files == []

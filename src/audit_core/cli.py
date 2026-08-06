@@ -5494,7 +5494,17 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
 
     tr_path = p5_dir / "test-results.json"
     tr_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(tr_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # A merge, not a reset: gas_dos_test / fork_test / mutation_test fold their
+    # own summaries onto this same file, and this tool is the natural last call
+    # in the phase, so writing its dict wholesale dropped whatever they had
+    # already computed. (#3425)
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        preserve_sibling_summaries,
+    )
+
+    _emit(tr_path,
+          preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_prep(args: argparse.Namespace) -> None:

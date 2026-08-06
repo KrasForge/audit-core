@@ -36,10 +36,17 @@ def test_unwired_harness_is_skipped_not_asserted(tmp_path):
         repo, repo / "audit-output", "Auction")
     code = (repo / rel).read_text()
     assert "bool internal constant WIRED_TO_TARGET = false;" in code
-    assert "vm.skip(!WIRED_TO_TARGET);" in code
+    # An early `return`, not `vm.skip`: that landed in forge-std ~v1.7, and
+    # v1.4.0 is the newest release compatible with a `pragma solidity =0.8.7`
+    # target — so the emitted harness could not compile, and because it lands
+    # inside the target's `test` tree it took the whole workspace down with it.
+    # (#3423)
+    assert "vm.skip" not in code
+    assert "if (!WIRED_TO_TARGET) {" in code
     # the guard sits inside the test function, before the assertion
     body = code.split("function test_")[1]
-    assert body.index("vm.skip") < body.index("assertLe")
+    assert body.index("WIRED_TO_TARGET") < body.index("assertLe")
+    assert body.index("return;") < body.index("assertLe")
 
 
 def test_unwired_sentinel_is_not_read_as_reproduction():
@@ -50,3 +57,33 @@ def test_unwired_sentinel_is_not_read_as_reproduction():
     ) == "unknown"
     assert sh.parse_validation_output(
         "[FAIL. Reason: 22.9 auction-gaming reproduces]") == "reproduced"
+
+
+def test_the_harness_compiles_on_a_forge_std_without_vm_skip(tmp_path):
+    """`grep -c "function skip" lib/forge-std/src/Vm.sol` was 0 on the target.
+
+    The generated file used `vm.skip`, so every subsequent `forge build` in the
+    workspace failed with `Error (9582): Member "skip" not found` — including
+    the invariant suite this phase depends on. (#3423)
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rel = sh._write_sim_harness(
+        {"id": "first-mover-exit", "bugClass": "22.4",
+         "honestPayoff": 0.2, "adversarialPayoff": 0.8, "title": "run"},
+        repo, repo / "audit-output", "Vault")
+    code = (repo / rel).read_text()
+    # Nothing from the post-1.4 forge-std surface.
+    for cheat in ("vm.skip", "vm.assume(", "vm.pauseGasMetering"):
+        assert cheat not in code
+    # …and the fabricated source layout is gone: a path that was never checked
+    # reads as one that was.
+    assert '"../../../src/' not in code
+
+
+def test_the_unwired_log_line_matches_what_the_parser_looks_for():
+    # The guard emits the sentinel and the ingestion reads it, so a harness that
+    # runs unwired resolves to `unknown` rather than to a verdict.
+    assert sh._UNWIRED_SENTINEL in sh._UNWIRED_GUARD
+    assert sh.parse_validation_output(
+        f"[PASS] test_x() ... {sh._UNWIRED_SENTINEL}") == "unknown"

@@ -1697,3 +1697,42 @@ class TestUnimplementedStubClassification:
             _UNDECIDED_RESULTS,
         )
         assert "unimplemented" in _UNDECIDED_RESULTS
+
+
+# ── #3425: the shared artefact is merged, not reset ─────────────────────────
+
+
+class TestSiblingSummariesSurvive:
+    """`gas_dos_test`, `fork_test`, `mutation_test` and `test_results` all write
+    the same test-results.json, and `test_results` is the natural LAST call in
+    the phase — so the default ordering guaranteed the loss. A reader of the
+    final artefact saw `gasDosSummary: null` and concluded gas/DoS never ran.
+    """
+
+    def _merge(self, existing, result):
+        from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+            preserve_sibling_summaries,
+        )
+
+        return preserve_sibling_summaries(existing, result)
+
+    def test_a_computed_summary_is_kept(self):
+        existing = {"gasDosSummary": {"hotspots": 3}, "forkSummary": {"n": 1}}
+        merged = self._merge(existing, {"gasDosSummary": None, "testRuns": []})
+        assert merged["gasDosSummary"] == {"hotspots": 3}
+        assert merged["forkSummary"] == {"n": 1}
+        assert merged["testRuns"] == []
+
+    def test_a_fresh_value_wins_over_the_stale_one(self):
+        merged = self._merge(
+            {"mutationSummary": {"score": 0.0}},
+            {"mutationSummary": {"score": 0.49}})
+        assert merged["mutationSummary"] == {"score": 0.49}
+
+    def test_no_prior_artefact_is_a_no_op(self):
+        assert self._merge(None, {"testRuns": []}) == {"testRuns": []}
+        assert self._merge("not a dict", {"a": 1}) == {"a": 1}
+
+    def test_an_empty_prior_value_does_not_overwrite(self):
+        merged = self._merge({"forkSummary": {}}, {"forkSummary": None})
+        assert merged["forkSummary"] is None
