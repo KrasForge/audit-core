@@ -327,6 +327,19 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     return await _return_persisted(path, data, ctx)
 
 
+def _csv(value: str | None) -> list[str] | None:
+    """A comma-separated MCP string argument as a list, or ``None`` when unset.
+
+    MCP tool arguments are scalars, so a "pick a subset" flag has to arrive as
+    text. ``None`` and ``""`` both mean "the callee's default", which is not the
+    same as an explicitly empty selection.
+    """
+    if value is None:
+        return None
+    items = [part.strip() for part in value.split(",") if part.strip()]
+    return items or None
+
+
 def _stamped(key: str, output_dir: Path, data: dict) -> dict:
     """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
 
@@ -3804,28 +3817,40 @@ async def metamorphic(
     repo: str,
     output_dir: str | None = None,
     target: str | None = None,
+    relations: str | None = None,
     enable: bool = False,
     run_forge: bool = False,
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B.6 — Metamorphic relations (split-equivalence).
+    """Phase 5B.6 — Metamorphic relations (split / order / replay).
 
     A second oracle that needs no property stated in advance: transform the input
     sequence in a way that should not change the outcome, and assert it doesn't.
-    Shipped first is **split-equivalence** — one op of size N must credit the same
-    as N ops of size 1 — which catches rounding that favours one path, per-call
-    fee math, and precision loss.
+    Three relations, each with its own enforced structural precondition:
 
-    The precondition is enforced, not assumed: a numeric amount parameter that
-    flows to a ledger write, with the two legitimate exceptions (a minimum on the
-    amount, a tiered fee/rate) detected and the relation refused on those
-    functions with the reason recorded.
+    * **split-equivalence** — one op of size N must credit the same as N ops of
+      size 1. Catches rounding that favours one path, per-call fee math, and
+      precision loss. Refused where a minimum or a tiered fee makes splitting
+      legitimately non-equivalent.
+    * **order-independence** — two calls by two distinct actors into a
+      msg.sender-keyed ledger must commute. Catches ordering-dependent
+      accounting. Refused on price-moving swaps, rate/index updates, first-caller
+      bootstrap branches and capacity caps, which are order-dependent by design.
+      Directional (a one-unit value-extraction bound) where the credit path
+      divides, because bitwise equality would fire on correct truncating code.
+    * **replay-idempotence** — replaying an op the source marks consume-once
+      (a used/claimed flag, a nonce bump, a terminal lifecycle state from
+      state-machine-analysis.json) must leave the ledger where one call left it.
+      Catches double-claim / double-spend / a message id processed twice.
+      Refused on toggles, admin-gated ops, and sites with no readable ledger.
 
-    **`enable` defaults to False.** The relation's false-positive rate has not
-    been measured by execution across the corpus, and a relation that fires on
-    correct code is worse than no relation. With it off the relations are still
-    derived and reported so you can read what would be asserted. Writes
+    `relations` is an optional comma-separated subset (default: all three).
+
+    **`enable` defaults to False.** No relation's false-positive rate has been
+    measured by execution across the corpus, and a relation that fires on correct
+    code is worse than no relation. With it off the relations are still derived
+    and reported so you can read what would be asserted. Writes
     p5_dynamic_analysis/metamorphic.json.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -3851,6 +3876,13 @@ async def metamorphic(
     path, contract, text = best
     result = run_metamorphic_harness(
         r, target_contract=contract, import_path=path, source_text=text,
+        # replay-idempotence reuses p2's terminal-state transitions as
+        # consume-once markers rather than re-deriving lifecycle state. Absent,
+        # its own source scan is the fallback. (#3359)
+        state_machine=_upstream(
+            o, "p2_threat_modeling", "state-machine-analysis.json",
+        ),
+        families=_csv(relations),
         enabled=enable, execute=run_forge, skip_tools=skip_tools,
     )
     return await _write_and_return(
@@ -3881,7 +3913,13 @@ async def differential_harness(
     sound generic oracle (blocklist / pausable / rebasing, whose divergence IS the
     token's designed behaviour) gets a mock for hand-written tests but is not
     auto-asserted, and says so. A suite that did not execute is reported as
-    "not run", never as "no divergence". Writes
+    "not run", never as "no divergence".
+
+    When `scenario_seeds` has run, the p2 attack sequences are replayed against
+    each token pair before the injected call, so the differential reaches the
+    state a scenario describes rather than only the first call. Those tests are
+    named testDifferentialSeeded_*, so a seeded run is distinguishable from an
+    unseeded one in the results. Writes
     p5_dynamic_analysis/differential-harness.json.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -3896,9 +3934,53 @@ async def differential_harness(
     result = differential_from_repo(
         r, gather_sources(r),
         token_compat=token_compat if isinstance(token_compat, dict) else None,
+        # The point of a differential is running IDENTICAL sequences against
+        # different tokens, so the sequences p2 enumerated belong here. (#3320)
+        seeds=_upstream(o, "p5_dynamic_analysis", "scenario-seeds.json"),
         target_name=target, execute=run_forge, skip_tools=skip_tools,
     )
     return await _write_and_return(p5 / "differential-harness.json", result, ctx)
+
+
+@mcp.tool()
+async def scenario_seeds(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.8 — Compile p2 attack scenarios into fuzz SEED SEQUENCES.
+
+    `scenario_harness_generator` distils the threat-modelling artifacts into test
+    scenarios (44 from 15 artifacts on the reference run) and nothing compiled
+    them, while the p5 fuzzer explored blind. This lowers each scenario to an
+    ordered call sequence against the generated handler, so the campaign starts
+    from the attack shapes phase 2 enumerated instead of from a random walk. The
+    hand-authored solvency invariant found that run's Critical in a three-call
+    sequence; a seeded run reaches that deterministically.
+
+    A scenario that cannot be lowered is REPORTED with its reason, never silently
+    dropped — that is the failure mode that made the generated invariant suite
+    vacuous. Each step carries the driven function's ABI signature so
+    `differential_harness` can replay the identical sequences against its token
+    mocks. Writes p5_dynamic_analysis/scenario-seeds.json and, when a target is
+    resolvable, the deterministic replay suite into the Foundry test tree.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        seeds_from_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = seeds_from_repo(
+        r, gather_sources(r),
+        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
+        target_name=target,
+    )
+    return await _write_and_return(
+        p5 / "scenario-seeds.json", _stamped("scenario_seeds", o, result), ctx,
+    )
 
 
 @mcp.tool()

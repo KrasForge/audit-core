@@ -16,8 +16,8 @@ The framework makes **no LLM calls itself**. It is the tooling and data layer. A
 agent (Claude Code, Copilot, a custom agent) is the reasoning layer that sequences the
 tools and interprets the artifacts. audit-core exposes the whole pipeline three ways:
 
-- a **CLI** (`audit-core`) with 235 CLI subcommands, plus per-ecosystem pack subcommands;
-- an **MCP server** (`audit-core-mcp`) with 236 MCP tools, designed to be driven by an agent;
+- a **CLI** (`audit-core`) with 236 CLI subcommands, plus per-ecosystem pack subcommands;
+- an **MCP server** (`audit-core-mcp`) with 237 MCP tools, designed to be driven by an agent;
 - a **Claude Code integration** with 18 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its

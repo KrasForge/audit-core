@@ -33,6 +33,18 @@ route: a dimension it scored ``safe`` everywhere is not worth a run, and one it
 scored ``unsafe`` or ``unknown`` is. Running every mock blindly is the fallback,
 not the plan.
 
+**Seeded by the p2 scenarios.** A single injected call only reaches the shallow
+state. ``scenario_seeds`` (#3320) lowers the p2 attack scenarios into ordered
+call sequences, and this harness replays *the same* sequences against each token
+pair before the injected call — which is the whole point of a differential: an
+identical sequence run against two tokens, where any divergence is the token's.
+Every prelude step carries revert parity too, because the two runs differ in
+nothing but the token address, so a step that succeeds against the compliant
+token and fails against the weird one is the USDT class showing up earlier in the
+sequence. A step with no ABI signature is not replayed and is reported as such,
+never guessed: a low-level call to a fabricated selector fails silently and looks
+exactly like a step that ran.
+
 **What this does not claim.** A generated suite that does not compile is not a
 clean result. ``run_differential`` reports ``ran``/``skippedReason`` honestly and
 never reports "no divergence" for a campaign that never executed — the same
@@ -46,6 +58,7 @@ import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.phases.p5_dynamic_analysis.codegen import splice as _splice
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
     needs_shim,
@@ -585,6 +598,119 @@ def _pragma_for(source_text: str) -> str:
     return (m.group(1).strip() if m else "^0.8.0")
 
 
+#: How many seed sequences the differential replays. Every driven dimension gets
+#: its own copy of each, so the suite grows as dimensions x sequences; the longest
+#: sequences reach the deepest state, so they are the ones worth the build time.
+MAX_SEED_SEQUENCES = 3
+
+
+#: A well-formed ABI signature, `name(type,type)`. Checked rather than assumed:
+#: scenario-seeds.json is on disk and hand-editable, and a malformed signature
+#: would be spliced straight into the generated Solidity.
+_ABI_SIG_RE = re.compile(r"^\w+\((?:[\w\[\]]+(?:,[\w\[\]]+)*)?\)$")
+
+
+def _sig_param_types(signature: str) -> tuple[str, ...]:
+    """The parameter types out of an ABI signature, or ``()``."""
+    inner = signature[signature.find("(") + 1: signature.rfind(")")]
+    return tuple(t.strip() for t in inner.split(",") if t.strip())
+
+
+def select_seed_sequences(
+    seeds: list[dict] | None, limit: int = MAX_SEED_SEQUENCES,
+) -> tuple[list[dict], list[dict]]:
+    """``(replayable, skipped)`` seed sequences. Pure.
+
+    A sequence is replayable here only when *every* step carries a well-formed
+    ABI signature: this harness calls the target directly rather than through
+    ``Handler.sol``, and a step it cannot encode would have to be dropped
+    mid-sequence, which silently changes the sequence into a different one.
+    Skipped sequences are returned with a reason rather than filtered away.
+    """
+    usable: list[dict] = []
+    skipped: list[dict] = []
+    for seed in seeds or []:
+        if not isinstance(seed, dict):
+            continue
+        steps = [s for s in (seed.get("steps") or []) if isinstance(s, dict)]
+        if not steps:
+            skipped.append({
+                "id": str(seed.get("id") or ""),
+                "reason": "the sequence lowered to no calls",
+            })
+        elif all(_ABI_SIG_RE.match(str(s.get("signature") or "")) for s in steps):
+            usable.append(seed)
+        else:
+            skipped.append({
+                "id": str(seed.get("id") or ""),
+                "reason": (
+                    "at least one step carries no usable ABI signature, so this "
+                    "harness cannot encode the call; replaying a partial "
+                    "sequence would silently be a different sequence"
+                ),
+            })
+    usable.sort(key=lambda s: (-len(s.get("steps") or []), str(s.get("id") or "")))
+    for seed in usable[limit:]:
+        skipped.append({
+            "id": str(seed.get("id") or ""),
+            "reason": (
+                f"beyond the {limit} sequence budget; the longest sequences "
+                f"reach the deepest state and are replayed first"
+            ),
+        })
+    return usable[:limit], skipped
+
+
+def _seed_prelude(seed: dict) -> str:
+    """The seed sequence as paired calls against both token pairs. Pure."""
+    lines: list[str] = [
+        f'// Seed sequence {seed.get("id", "")}: '
+        f'{str(seed.get("title") or "")[:80]}',
+        f'// Lowered from {seed.get("sourceArtifact") or "a p2 scenario"}. The '
+        f'SAME sequence runs against both tokens.',
+    ]
+    for i, step in enumerate(seed.get("steps") or []):
+        sig = str(step.get("signature") or "")
+        types = _sig_param_types(sig)
+        args_a = ", ".join(
+            _arg_for(t, token_expr="address(a)", amount_expr="amount")
+            for t in types
+        )
+        args_b = ", ".join(
+            _arg_for(t, token_expr="address(b)", amount_expr="amount")
+            for t in types
+        )
+        lines += [
+            f'// {str(step.get("fromStep") or "")[:80]}',
+            f'(bool okSeedA{i}, ) = address(ta).call(',
+            f'    abi.encodeWithSignature("{sig}"'
+            + (f", {args_a}" if args_a else "") + ")",
+            ");",
+            f'(bool okSeedB{i}, ) = address(tb).call(',
+            f'    abi.encodeWithSignature("{sig}"'
+            + (f", {args_b}" if args_b else "") + ")",
+            ");",
+        ]
+    return "\n".join(lines)
+
+
+def _seed_parity_checks(seed: dict, dim: str) -> str:
+    """Revert parity on every prelude step. Pure.
+
+    Sound for the same reason the injected call's is: the two runs differ in
+    nothing but the token address, so a step that succeeds against the compliant
+    token and reverts against the weird one is attributable to the token.
+    """
+    return "\n".join(
+        f'assertEq(\n'
+        f'    okSeedA{i}, okSeedB{i},\n'
+        f'    "{DIVERGENCE_TAG} {dim} revert-parity in '
+        f'{str(step.get("function") or "step")}"\n'
+        f');'
+        for i, step in enumerate(seed.get("steps") or [])
+    )
+
+
 def generate_suite(
     *,
     target_contract: str,
@@ -593,6 +719,7 @@ def generate_suite(
     dimensions: list[str],
     source_text: str = "",
     ledger: str = "",
+    seeds: list[dict] | None = None,
 ) -> str:
     """Render ``Differential.t.sol``. Pure.
 
@@ -637,6 +764,8 @@ def generate_suite(
         call_a = _call_args(injection, "address(a)", "amount")
         call_b = _call_args(injection, "address(b)", "amount")
 
+    sequences, _ = select_seed_sequences(seeds)
+
     tests: list[str] = []
     for dim in dimensions:
         mock = TOKEN_MOCKS[dim]
@@ -646,19 +775,19 @@ def generate_suite(
         # compliant token succeeded, so the weird one must too. It is what
         # catches the USDT class, which is the class the ground truth names.
         checks = [
-            f'        assertEq(\n'
-            f'            okA, okB,\n'
-            f'            "{DIVERGENCE_TAG} {dim} revert-parity in {fn}"\n'
-            f'        );'
+            f'assertEq(\n'
+            f'    okA, okB,\n'
+            f'    "{DIVERGENCE_TAG} {dim} revert-parity in {fn}"\n'
+            f');'
         ]
         if mock.oracle == "revert-and-balance-parity":
             checks.append(
-                f'        if (okA) {{\n'
-                f'            assertEq(\n'
-                f'                a.balanceOf(address(ta)), b.balanceOf(address(tb)),\n'
-                f'                "{DIVERGENCE_TAG} {dim} balance-parity in {fn}"\n'
-                f'            );\n'
-                f'        }}'
+                f'if (okA) {{\n'
+                f'    assertEq(\n'
+                f'        a.balanceOf(address(ta)), b.balanceOf(address(tb)),\n'
+                f'        "{DIVERGENCE_TAG} {dim} balance-parity in {fn}"\n'
+                f'    );\n'
+                f'}}'
             )
         elif mock.oracle == "ledger-vs-delta" and ledger:
             # NOT raw balance parity: the fee token genuinely delivers less, so
@@ -666,49 +795,76 @@ def generate_suite(
             # property is per-run — the protocol must credit what ARRIVED, and it
             # holds against the compliant token by construction.
             checks.append(
-                f'        if (okA && okB) {{\n'
-                f'            assertEq(\n'
-                f'                tb.{ledger}(actor), b.balanceOf(address(tb)),\n'
-                f'                "{DIVERGENCE_TAG} {dim} credited-vs-arrived in {fn}"\n'
-                f'            );\n'
-                f'        }}'
+                f'if (okA && okB) {{\n'
+                f'    assertEq(\n'
+                f'        tb.{ledger}(actor), b.balanceOf(address(tb)),\n'
+                f'        "{DIVERGENCE_TAG} {dim} credited-vs-arrived in {fn}"\n'
+                f'    );\n'
+                f'}}'
             )
-        tests.append(textwrap.dedent(f"""\
-            /// @notice {mock.exposes}
-            /// @dev oracle: {mock.oracle}
-            function testDifferential_{ident}(uint256 amount) public {{
-                amount = _bounded(amount);
-                StandardToken a = new StandardToken();
-                {mock.contract} b = new {mock.contract}();
-                {target_contract} ta = {deploy_a};
-                {target_contract} tb = {deploy_b};
 
-                a.mint(actor, amount * 4);
-                b.mint(actor, amount * 4);
-                vm.startPrank(actor);
-                a.approve(address(ta), type(uint256).max);
-                b.approve(address(tb), type(uint256).max);
-                (bool okA, ) = address(ta).call(
-                    abi.encodeWithSignature("{injection.signature}", {call_a})
-                );
-                (bool okB, ) = address(tb).call(
-                    abi.encodeWithSignature("{injection.signature}", {call_b})
-                );
-                vm.stopPrank();
+        def _test(
+            name: str, prelude: str, extra: str, notice: str,
+            *, _mock: TokenMock = mock, _checks: list[str] = checks,
+        ) -> str:
+            template = textwrap.dedent(f"""\
+                /// @notice {notice}
+                /// @dev oracle: {_mock.oracle}
+                function {name}(uint256 amount) public {{
+                    amount = _bounded(amount);
+                    StandardToken a = new StandardToken();
+                    {_mock.contract} b = new {_mock.contract}();
+                    {target_contract} ta = {deploy_a};
+                    {target_contract} tb = {deploy_b};
 
-            {chr(10).join(checks)}
-            }}
-            """))
+                    a.mint(actor, amount * 8);
+                    b.mint(actor, amount * 8);
+                    vm.startPrank(actor);
+                    a.approve(address(ta), type(uint256).max);
+                    b.approve(address(tb), type(uint256).max);
+                    __PRELUDE__
+                    (bool okA, ) = address(ta).call(
+                        abi.encodeWithSignature("{injection.signature}", {call_a})
+                    );
+                    (bool okB, ) = address(tb).call(
+                        abi.encodeWithSignature("{injection.signature}", {call_b})
+                    );
+                    vm.stopPrank();
 
-    body = textwrap.indent("\n".join(tests), "    ")
-    return textwrap.dedent(f"""\
+                    __SEEDCHECKS__
+                    __CHECKS__
+                }}
+                """)
+            template = _splice(template, "__PRELUDE__", prelude)
+            template = _splice(template, "__SEEDCHECKS__", extra)
+            return _splice(template, "__CHECKS__", "\n".join(_checks))
+
+        tests.append(_test(
+            f"testDifferential_{ident}", "", "", mock.exposes,
+        ))
+        for seed in sequences:
+            seed_ident = re.sub(r"[^A-Za-z0-9]", "_", str(seed.get("id") or "seed"))
+            tests.append(_test(
+                f"testDifferentialSeeded_{ident}_{seed_ident}",
+                _seed_prelude(seed),
+                _seed_parity_checks(seed, dim),
+                f"{mock.exposes}, reached through the p2 scenario sequence "
+                f"{seed.get('id', '')}",
+            ))
+
+    template = textwrap.dedent(f"""\
         // SPDX-License-Identifier: MIT
-        // Auto-generated by audit-core (#3301): weird-token differential harness.
+        // Auto-generated by audit-core (#3301, #3320): weird-token differential
+        // harness.
         //
         // The oracle here is COMPARISON, not assertion: the same call sequence is
         // run against a compliant token and a non-compliant one, and the outcomes
         // must be equivalent. A divergence is the finding, and needs no property
         // to have been stated in advance.
+        //
+        // testDifferential_* is the single injected call. testDifferentialSeeded_*
+        // replays a p2 attack scenario first, so a seeded run is distinguishable
+        // from an unseeded one by test name rather than folded into one number.
         pragma solidity {pragma};
 
         {test_import}
@@ -717,7 +873,7 @@ def generate_suite(
         // driven function must be in scope for the synthesised arguments to
         // resolve, and a named-only import leaves them undeclared. (#2257)
         import "{import_path}";
-        {mock_imports}
+        __MOCKIMPORTS__
 
         contract DifferentialTest is Test {{
             address internal actor = address(0xA11CE);
@@ -726,9 +882,11 @@ def generate_suite(
                 return (amount % 1e21) + 1e3;
             }}
 
-        {body}
+            __TESTS__
         }}
         """)
+    template = _splice(template, "__MOCKIMPORTS__", mock_imports)
+    return _splice(template, "__TESTS__", "\n".join(tests))
 
 
 # ── shell ───────────────────────────────────────────────────────────────
@@ -762,6 +920,8 @@ class _Manifest:
     mockOnly: list[dict] = field(default_factory=list)
     routing: str = ""
     skippedReason: str = ""
+    seedSequences: list[str] = field(default_factory=list)
+    seedsSkipped: list[dict] = field(default_factory=list)
 
 
 def parse_divergences(text: str) -> list[dict]:
@@ -844,6 +1004,7 @@ def differential_from_repo(
     sources: list[tuple[str, str]],
     *,
     token_compat: dict | None = None,
+    seeds: dict | None = None,
     target_name: str | None = None,
     execute: bool = True,
     skip_tools: bool = False,
@@ -873,14 +1034,14 @@ def differential_from_repo(
 
     if best is None or best_count <= 0:
         return run_differential_harness(
-            repo, token_compat=token_compat, execute=False,
+            repo, token_compat=token_compat, seeds=seeds, execute=False,
             skip_tools=skip_tools, output_dir=output_dir,
         )
     path, contract, text = best
     return run_differential_harness(
         repo, target_contract=contract, import_path=path, source_text=text,
-        token_compat=token_compat, execute=execute, skip_tools=skip_tools,
-        output_dir=output_dir,
+        token_compat=token_compat, seeds=seeds, execute=execute,
+        skip_tools=skip_tools, output_dir=output_dir,
     )
 
 
@@ -891,15 +1052,29 @@ def run_differential_harness(
     import_path: str = "",
     source_text: str = "",
     token_compat: dict | None = None,
+    seeds: dict | None = None,
     execute: bool = True,
     skip_tools: bool = False,
     output_dir: Path | None = None,
 ) -> dict:
-    """Generate the weird-token differential harness and (optionally) run it."""
+    """Generate the weird-token differential harness and (optionally) run it.
+
+    *seeds* is ``scenario-seeds.json``: the p2 attack scenarios lowered to call
+    sequences (#3320). The replayable ones are run against each token pair before
+    the injected call, so the differential reaches the state a scenario describes
+    instead of only the first call. Absent, the harness behaves exactly as it did
+    and the artifact says the run was unseeded.
+    """
     repo = Path(repo)
     dimensions, routing = select_dimensions(token_compat)
     manifest = _Manifest(dimensions=list(dimensions), routing=routing)
     ledger = find_ledger(source_text) if source_text else ""
+    seed_rows = (seeds or {}).get("seeds")
+    sequences, seeds_skipped = select_seed_sequences(
+        seed_rows if isinstance(seed_rows, list) else None,
+    )
+    manifest.seedSequences = [str(s.get("id") or "") for s in sequences]
+    manifest.seedsSkipped = seeds_skipped
 
     # Split the selected dimensions by whether a *sound* oracle exists for them.
     # Everything selected gets a mock written (the set was incomplete, and a
@@ -961,7 +1136,7 @@ def run_differential_harness(
             (harness_dir / _SUITE_NAME).write_text(generate_suite(
                 target_contract=target_contract, import_path=import_path,
                 injection=injection, dimensions=driven,
-                source_text=source_text, ledger=ledger,
+                source_text=source_text, ledger=ledger, seeds=sequences,
             ))
             manifest.suite = audit_core_test_rel(repo, _SUITE_NAME)
             manifest.generated = True
@@ -969,7 +1144,8 @@ def run_differential_harness(
                 f"generated differential suite over {len(driven)} driven "
                 f"dimension(s) via {injection.kind} injection "
                 f"({injection.function or 'constructor'}); "
-                f"{len(manifest.mockOnly)} mock(s) written but not auto-driven"
+                f"{len(manifest.mockOnly)} mock(s) written but not auto-driven; "
+                f"{len(sequences)} p2 scenario sequence(s) replayed"
             )
 
     campaign = (
@@ -998,11 +1174,24 @@ def run_differential_harness(
         "skippedReason": manifest.skippedReason,
         "campaign": campaign,
         "divergences": divergences,
+        # Which p2 scenarios this run replayed, and which it could not. A run
+        # that reached only the first call and one that walked a 3-call attack
+        # shape are different results, and the artifact has to say which. (#3320)
+        "seedSequences": manifest.seedSequences,
+        "seedsSkipped": manifest.seedsSkipped,
+        "seeding": (
+            f"replayed {len(manifest.seedSequences)} p2 scenario sequence(s)"
+            if manifest.seedSequences else
+            "unseeded: no replayable scenario sequence was supplied, so each "
+            "dimension is probed with a single injected call. Run "
+            "scenario-seeds first to reach the state a p2 scenario describes"
+        ),
         "summary": {
             "dimensionCount": len(manifest.dimensions),
             "drivenCount": len(manifest.driven),
             "mockOnlyCount": len(manifest.mockOnly),
             "divergenceCount": len(divergences),
+            "seedSequenceCount": len(manifest.seedSequences),
             "executed": bool(campaign.get("ran")),
             # The whole point of the honest-degradation contract: a caller must
             # be able to tell "ran and found nothing" from "never ran".

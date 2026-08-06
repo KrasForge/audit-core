@@ -118,6 +118,10 @@ class TestRegistry:
             # p5 differential + metamorphic (#3301, #3303).
             "differential-harness.json",
             "metamorphic.json",
+            # p5 scenario seed sequences (#3320) — the artefact existed before
+            # the module was reachable from any tool, so it had no renderer and
+            # would have written JSON with no .md sibling.
+            "scenario-seeds.json",
             # Real-bug benchmark (#3305).
             "bugbench.json",
             # p5 cross-phase invariant consolidation (#3312) and the suite it

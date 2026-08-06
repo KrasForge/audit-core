@@ -4091,11 +4091,22 @@ def _render_differential_harness(d: dict) -> str:
     )
     if d.get("routing"):
         parts.append(f"*Routing:* {d['routing']}")
+    # A run that reached only the first call and one that walked a p2 attack
+    # shape are different results, and the reader has to be able to tell. (#3320)
+    if d.get("seeding"):
+        parts.append(f"*Seeding:* {d['seeding']}")
     if d.get("skippedReason"):
         parts.append(f"> ⚠️ {d['skippedReason']}")
     campaign = d.get("campaign") or {}
     if campaign.get("skippedReason"):
         parts.append(f"> ⚠️ campaign: {campaign['skippedReason']}")
+    seeds_skipped = _as_list(d.get("seedsSkipped"))
+    if seeds_skipped:
+        parts.append(_h2("Scenario sequences not replayed"))
+        parts.append(_table(
+            ["Sequence", "Why"],
+            [[x.get("id", ""), x.get("reason", "")] for x in seeds_skipped],
+        ))
 
     divergences = _as_list(d.get("divergences"))
     if divergences:
@@ -4126,6 +4137,57 @@ def _render_differential_harness(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_scenario_seeds(d: dict) -> str:
+    """Render scenario-seeds.json — the lowered sequences and what refused to lower.
+
+    The `unlowered` table is the load-bearing half. A scenario nobody could
+    compile looked exactly like one that compiled and passed, which is the
+    failure mode that made the generated invariant suite vacuous, so it is
+    rendered next to the successes rather than left in the JSON. (#3320)
+    """
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Scenario Seed Sequences")]
+    parts.append(
+        f"**Scenarios:** {summary.get('scenarios', 0)} | "
+        f"**Lowered:** {summary.get('lowered', 0)} | "
+        f"**Could not lower:** {summary.get('unloweredCount', 0)} | "
+        f"**Longest sequence:** {summary.get('longestSequence', 0)} call(s)"
+    )
+    if summary.get("note"):
+        parts.append(f"- {summary['note']}")
+    if d.get("skippedReason"):
+        parts.append(f"> {d['skippedReason']}")
+    if d.get("suite"):
+        parts.append(f"- Replay suite: `{d['suite']}`")
+
+    seeds = _as_list(d.get("seeds"))
+    if seeds:
+        parts.append(_h2("Lowered sequences"))
+        parts.append(_table(
+            ["ID", "Title", "Severity", "Sequence", "From"],
+            [[s.get("id", ""), s.get("title", ""), s.get("severity", ""),
+              " then ".join(
+                  str(st.get("function", ""))
+                  for st in _as_list(s.get("steps"))
+              ),
+              s.get("sourceArtifact", "")]
+             for s in seeds],
+        ))
+    unlowered = _as_list(d.get("unlowered"))
+    if unlowered:
+        parts.append(_h2(f"Could not be lowered ({len(unlowered)})"))
+        parts.append(_table(
+            ["ID", "Title", "Why"],
+            [[u.get("id", ""), u.get("title", ""), u.get("reason", "")]
+             for u in unlowered],
+        ))
+    driven = _as_list(d.get("drivenFunctions"))
+    if driven:
+        parts.append(_h2("Functions the handler drives"))
+        parts.append(", ".join(f"`{f}`" for f in driven))
+    return "\n".join(parts)
+
+
 def _render_metamorphic(d: dict) -> str:
     """Render metamorphic.json — the derived relations and what was refused.
 
@@ -4152,6 +4214,22 @@ def _render_metamorphic(d: dict) -> str:
     for note in _as_list(summary.get("notes")):
         parts.append(f"- {note}")
 
+    families = d.get("families")
+    if isinstance(families, dict) and families:
+        # Per family, because one of the three has a corpus measurement and two
+        # do not: a single number here would be read as covering all of them.
+        parts.append(_h2("Relation families"))
+        parts.append(_table(
+            ["Relation", "Derived", "Refused", "Corpus evidence"],
+            [
+                [name,
+                 str(row.get("relationCount", 0)),
+                 str(row.get("rejectedCount", 0)),
+                 str(row.get("corpusEvidence", ""))]
+                for name, row in families.items() if isinstance(row, dict)
+            ],
+        ))
+
     relations = _as_list(d.get("relations"))
     if relations:
         parts.append(_h2("Derived relations"))
@@ -4159,6 +4237,8 @@ def _render_metamorphic(d: dict) -> str:
             parts.append(f"**{r.get('id', '')}**: `{r.get('signature', '')}`")
             parts.append(f"- {r.get('description', '')}")
             parts.append(f"- *Precondition:* {r.get('precondition', '')}")
+            if r.get("form"):
+                parts.append(f"- *Form:* {r['form']}")
             parts.append(f"- *SpecIR:* `{r.get('term', '')}`")
             if r.get("expression"):
                 parts.append(f"- *Lowered:* `{r['expression']}`")
@@ -4166,8 +4246,9 @@ def _render_metamorphic(d: dict) -> str:
     if rejected:
         parts.append(_h2("Refused (legitimately non-equivalent)"))
         parts.append(_table(
-            ["Function", "Why", "Evidence"],
-            [[x.get("function", ""), x.get("reason", ""), x.get("evidence", "")]
+            ["Relation", "Function", "Why", "Evidence"],
+            [[x.get("relation", ""), x.get("function", ""),
+              x.get("reason", ""), x.get("evidence", "")]
              for x in rejected],
         ))
     violations = _as_list(d.get("violations"))
@@ -5202,6 +5283,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "lane-convergence.json": _render_lane_convergence,
     "differential-harness.json": _render_differential_harness,
     "metamorphic.json": _render_metamorphic,
+    "scenario-seeds.json": _render_scenario_seeds,
     "bugbench.json": _render_bugbench,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,

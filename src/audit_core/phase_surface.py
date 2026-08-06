@@ -181,6 +181,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("sbom", "sbom", "p0"),
     ("scan_all", "scan-all", "p3"),
     ("scenario_harness_generator", "scenario-harness", "p2"),
+    ("scenario_seeds", "scenario-seeds", "p5"),
     ("scope_conflicts", "scope-conflicts", "p0"),
     ("scope_recon", "scope-recon", "p0"),
     ("scope_signoff", "scope-signoff", "p0"),

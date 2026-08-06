@@ -32,6 +32,18 @@ from audit_core.phases.p3_automated_triage.detector_benchmark import (
 from audit_core.phases.p3_automated_triage.reentrancy_pass import ReentrancyFinding
 from audit_core.phases.p3_automated_triage.rounding_scan import RoundingIssue, RoundingSite
 from audit_core.phases.p3_automated_triage.taint_datalog import TaintFlow
+from audit_core.phases.p5_dynamic_analysis.metamorphic import (
+    MetamorphicRelation,
+    OrderCandidate,
+    Rejection,
+    ReplayCandidate,
+    SplitCandidate,
+)
+from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+    SeedSequence,
+    SeedStep,
+    UnloweredScenario,
+)
 
 # The registry of migrated value objects. Grow this list as more dataclasses are
 # audited and frozen (per #2046); do not remove an entry.
@@ -54,6 +66,21 @@ VALUE_OBJECTS = [
     VariablePack,
     SumBound,
     SumBoundRun,
+    # The p5 metamorphic families' candidates and refusals (#3303, #3358,
+    # #3359). Each is derived once from the source and then only read, and a
+    # mutated candidate would let one relation's suite be generated against
+    # another's precondition.
+    SplitCandidate,
+    OrderCandidate,
+    ReplayCandidate,
+    Rejection,
+    MetamorphicRelation,
+    # The lowered scenario sequences (#3320). They travel from scenario_seeds
+    # into the differential harness, which is exactly the aliasing surface
+    # frozen removes.
+    SeedStep,
+    SeedSequence,
+    UnloweredScenario,
 ]
 
 
