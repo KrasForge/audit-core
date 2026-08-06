@@ -545,6 +545,14 @@ def test_verify_evm_no_rpc(tmp_path: Path) -> None:
 def test_verify_evm_bytecode_retrieved_not_matched(tmp_path: Path) -> None:
     # #1670: retrieving on-chain bytecode is not a *match* — with no local
     # reference artifact to diff against, matched must stay False with a note.
+    #
+    # #3395 made the comparison possible, so this case narrowed from "we can
+    # never diff" to "this run had nothing to diff against", and the note it
+    # emits changed from "match not verified" to a sentence naming the build
+    # command that would fix it. The assertion tracks the new wording; the
+    # property under test is unchanged, and it is the load-bearing one: with a
+    # local artifact absent, `matched` is False and the note says NOT compared,
+    # so "retrieved" can still never read as "matched".
     import subprocess
     scope = {
         "chains": [{
@@ -561,7 +569,8 @@ def test_verify_evm_bytecode_retrieved_not_matched(tmp_path: Path) -> None:
             matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
     assert matched is False
     assert "retrieved" in notes
-    assert "match not verified" in notes
+    assert "NOT compared" in notes
+    assert "forge build" in notes
 
 
 def test_verify_evm_empty_bytecode(tmp_path: Path) -> None:
