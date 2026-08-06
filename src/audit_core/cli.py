@@ -5537,6 +5537,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     design_model_check = _load_json(
         None, p2_dir / "design-model-check.json", None, "design-model-check.json",
     )
+    # p5→p6: a reference-implementation differential divergence is a proven
+    # arithmetic bug carrying a runnable pocSeed. Empty when the reference was
+    # never authored (status scaffolded) or the artifact is absent. (#3371, #3307)
+    reference_differential = _load_json(
+        None, p5_dir / "reference-differential.json", None, "reference-differential.json",
+    )
 
     result = run_automated_exploit_prep(
         repo, findings_json, test_results, actors_json, threat_model,
@@ -5550,6 +5556,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         suspicious_sites=suspicious_sites or None,
         design_model_check=design_model_check or None,
         two_instance_harness=two_instance or None,
+        reference_differential=reference_differential or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -7006,6 +7013,14 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         lifecycle_review=_read_json_or_none(p4 / "lifecycle-review.json"),
         value_flow_completeness=_read_json_or_none(
             p1 / "value-flow-completeness.json",
+        ),
+        # Three more that were surfaced as resources and routed nowhere: the
+        # cross-chain VM diff, the ZK verifier provenance, and the monotonicity
+        # expectation-mismatches (whose reviewLeads were built for p4). (#3307)
+        vm_semantic_diff=_read_json_or_none(p2 / "vm-semantic-diff.json"),
+        zk_provenance=_read_json_or_none(p1 / "zk-provenance.json"),
+        monotonicity=_read_json_or_none(
+            output_dir / "p3_automated_triage" / "monotonicity.json",
         ),
         output_dir=p4,
     )

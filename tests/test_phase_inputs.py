@@ -287,6 +287,30 @@ def test_the_newly_wired_artifacts_have_a_declared_consumer() -> None:
         assert artifact in declared, f"{artifact} still has no declared consumer"
 
 
+def test_the_last_four_orphan_artifacts_have_a_declared_consumer() -> None:
+    """The four produced-and-read-by-nothing artifacts now have a consumer. (#3307)
+
+    vm-semantic-diff / zk-provenance / monotonicity route into the p4 lane
+    briefing (cross-chain, business-logic, accounting); reference-differential
+    divergences become p6 exploit candidates. Each was surfaced only in the
+    `audit://` resource map before, so whether anything read it depended on the
+    agent pulling the resource.
+    """
+    declared = {
+        fn for spec in PHASE_INPUTS.values() for fn in spec.filenames()
+    }
+    for artifact, consumer in (
+        ("vm-semantic-diff.json", "lane_briefing"),
+        ("zk-provenance.json", "lane_briefing"),
+        ("monotonicity.json", "lane_briefing"),
+        ("reference-differential.json", "exploit_prep"),
+    ):
+        assert artifact in declared, f"{artifact} still has no declared consumer"
+        assert artifact in PHASE_INPUTS[consumer].filenames(), (
+            f"{artifact} should be consumed by {consumer}"
+        )
+
+
 def test_artifact_reads_are_counted() -> None:
     """"unconsumed by code" and "never opened by anyone" are different claims,
     and only one of them was measurable. Every `audit://` read routes through
