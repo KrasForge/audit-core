@@ -4374,7 +4374,11 @@ async def differential_harness(
         ) or None,
         target_name=target, execute=run_forge, skip_tools=skip_tools,
     )
-    return await _write_and_return(p5 / "differential-harness.json", result, ctx)
+    # GATE_DEGRADE via the one-of matrix group (#3400): stamped only when
+    # NEITHER token-compatibility.json nor composability.json is present.
+    return await _write_and_return(
+        p5 / "differential-harness.json",
+        _stamped("differential_harness", o, result), ctx)
 
 
 @mcp.tool()
@@ -5417,7 +5421,11 @@ async def exploit_prep(
         design_model_check=dmc or None,
         two_instance_harness=tih or None,
     )
-    return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
+    # GATE_DEGRADE anchored on p4 findings.json (#3402): stamped only when p4
+    # never ran, never for a single-chain audit that skipped the harness.
+    return await _write_and_return(
+        p6 / "exploit-prep.json",
+        _stamped("exploit_prep", o, result.to_dict()), ctx)
 
 
 @mcp.tool()

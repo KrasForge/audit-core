@@ -136,18 +136,34 @@ class TestCandidateStream:
 
 
 class TestEntrypointParity:
-    def test_both_entrypoints_read_the_manifest(self) -> None:
-        """The edge is NOT declared in `phase_inputs`, so this guard replaces the
-        parity test that a declaration would have brought.
+    def test_the_edge_is_a_declared_phase_input(self) -> None:
+        """#3402 resolved: the p5→p6 two-instance edge IS declared now.
 
-        Declaring it would make `exploit_prep` a gated consumer, and the repo's
-        own guard (`test_degrade_stamp.py`) then requires a GATE_DEGRADE spec to
-        carry at least one `required=True` input plus a degrade stamp. Every
-        audit that did not run the two-instance harness -- or p4/p5 at all --
-        would then stamp `exploit-prep.json` incomplete and fail `validate`.
-        That is a pipeline-wide policy change rather than a wiring change, so it
-        is the repo owner's call, not this change's. (#3370)
+        #3370 left this as a bespoke guard because declaring `exploit_prep`
+        seemed to force a `required` input that would stamp every single-chain
+        audit incomplete -- the harness only runs for cross-chain targets. The
+        answer #3402 found is that the load-bearing input is not the harness but
+        p4's `findings.json`: anchoring the GATE_DEGRADE spec there stamps only a
+        run where p4 never happened, and leaves the harness (and the other
+        conditional feeds) optional, so a single-chain audit is never falsely
+        stamped. The whole 11-artifact set is now declared, so the standard
+        `test_phase_inputs` parity test guards the two-instance edge against
+        drift; this focused check remains as belt and suspenders on the exact
+        filename. (#3402, #3370)
         """
+        from audit_core.phase_inputs import PHASE_INPUTS
+
+        spec = PHASE_INPUTS["exploit_prep"]
+        assert "two-instance-harness.json" in spec.filenames()
+        # The anchor that lets the gate fire without over-stamping.
+        assert any(a.required and a.filename == "findings.json"
+                   for a in spec.artifacts)
+        # The harness stays optional, or every single-chain audit would stamp.
+        harness = next(a for a in spec.artifacts
+                       if a.filename == "two-instance-harness.json")
+        assert not harness.required
+
+    def test_both_entrypoints_read_the_manifest(self) -> None:
         for module, name in (
             (cli_mod, "_cmd_exploit_prep"), (mcp_server, "exploit_prep"),
         ):
