@@ -2765,10 +2765,19 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         args.triage, output_dir / "p3_automated_triage" / "triage.json", None,
         "triage.json",
     )
+    expected_policies = _load_json(
+        None, tm_dir / "expected-policies.json", None, "expected-policies.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
     result = run_review_allocation(
         threat_model or None,
         budget_hours=getattr(args, "budget_hours", 40),
         triage=triage or None,
+        expected_policies=expected_policies or None,
+        fingerprint=fingerprint or None,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),

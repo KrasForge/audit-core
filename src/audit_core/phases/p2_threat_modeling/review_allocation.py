@@ -33,7 +33,12 @@ from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.logic.review_allocation import allocate, lanes_from_specs
-from audit_core.models import AllocatedLocus, LaneBudget, ReviewAllocation
+from audit_core.models import (
+    AllocatedLocus,
+    LaneBudget,
+    LaneCoverage,
+    ReviewAllocation,
+)
 from audit_core.runner import log
 
 PHASE = "2.14"
@@ -109,11 +114,125 @@ def _str_list(value: object) -> list[str]:
     return [str(v) for v in value if str(v).strip()]
 
 
-def lane_for(entry_point: str, access_control: str) -> str:
-    """The p4 review lane that owns *entry_point*. Pure.
+#: The ten p4 review lanes that exist as subagents in `.claude/agents/`. Written
+#: down so a lane no routing rule can produce is a test failure here rather than
+#: a discovery two phases later. Three of them — reentrancy-composition,
+#: spec-conformance, account-abstraction — had no entry in `_LANE_TABLE` at all,
+#: so allocation could never emit them and every locus that belonged to them
+#: landed in business-logic. (#3413)
+P4_LANES: tuple[str, ...] = (
+    "access-control", "accounting", "oracle-pricing", "reentrancy-composition",
+    "upgradeability", "cross-chain", "mev-ordering", "business-logic",
+    "spec-conformance", "account-abstraction",
+)
 
-    Falls back to ``business-logic``, which is the lane that takes anything no
-    specialist lane claims. A locus is never dropped for want of a lane.
+#: Entry points that belong to the account-abstraction lane — consulted only
+#: when the target actually has an AA surface, which is the same conditional
+#: that decides whether the `account-abstraction-reviewer` subagent is
+#: dispatched at all.
+_AA_ENTRY_POINTS = (
+    "validateuserop", "validatepaymasteruserop", "executeuserop", "postop",
+    "installmodule", "uninstallmodule", "isvalidsignature", "executebatch",
+    "validatesignature", "oninstall", "onuninstall", "executefromexecutor",
+)
+
+#: Fingerprint / surface signals that the target has an AA surface at all.
+_AA_SURFACE_MARKERS = (
+    "4337", "6900", "7579", "7702", "account-abstraction", "accountabstraction",
+    "entrypoint", "paymaster", "smart-account",
+)
+
+
+def has_aa_surface(fingerprint: dict | None) -> bool:
+    """True when p1 found an account-abstraction surface. Pure. (#3413)"""
+    if not isinstance(fingerprint, dict):
+        return False
+    haystack = " ".join([
+        str(fingerprint.get("category") or ""),
+        str(fingerprint.get("specialistModule") or ""),
+        " ".join(str(e) for e in (fingerprint.get("ercsDetected") or [])),
+        " ".join(str(e) for e in (fingerprint.get("standardsDetected") or [])),
+    ]).lower()
+    return any(marker in haystack for marker in _AA_SURFACE_MARKERS)
+
+
+def policy_targets(expected_policies: dict | None) -> frozenset[str]:
+    """Every locus a reconstructed policy makes a claim about. Pure. (#3413)
+
+    Spec conformance is not a property of an entry point's *name* — no function
+    is called ``wrongPolicyTransfer`` — so a substring table cannot route it. The
+    signal is that a reconstructed policy speaks about the locus, which is
+    exactly what `expected-policies.json` records.
+    """
+    if not isinstance(expected_policies, dict):
+        return frozenset()
+    out: set[str] = set()
+    for policy in expected_policies.get("policies") or []:
+        if not isinstance(policy, dict):
+            continue
+        for key in ("function", "entryPoint", "locus", "target"):
+            value = str(policy.get(key) or "").strip()
+            if value:
+                out.add(value.rsplit(".", 1)[-1].split("(", 1)[0])
+        for value in policy.get("functions") or []:
+            if isinstance(value, str) and value.strip():
+                out.add(value.strip().rsplit(".", 1)[-1].split("(", 1)[0])
+    return frozenset(o for o in out if o)
+
+
+def lanes_for(
+    entry: dict,
+    *,
+    policies: frozenset[str] = frozenset(),
+    aa_surface: bool = False,
+) -> list[str]:
+    """Every p4 review lane that owns this locus, most specific first. Pure.
+
+    ``lane_for`` returned a single string on the first keyword match, so a
+    ``settleAuction`` that is simultaneously an MEV locus, an accounting locus
+    and a reentrancy locus was filed under exactly one. Multi-lane loci are the
+    norm, not the exception.
+
+    Three lanes are routed structurally rather than by name, because their
+    signal is not in the name and the keyword table actively absorbs them:
+    ``mint``, ``burn``, ``transfer``, ``withdraw`` and ``deposit`` are precisely
+    the functions where reentrancy lives and they all match ``accounting``
+    first — so the lane most likely to hold a reentrancy bug was the lane
+    guaranteed to claim it. The structural routes go ahead of the keyword table
+    for that reason: a detected AA surface, an external call beside a state
+    write, and a reconstructed policy are evidence; a substring is a guess.
+    (#3413)
+    """
+    entry_point = str(entry.get("entryPoint") or "")
+    access = str(entry.get("accessControl") or "")
+    lanes: list[str] = []
+
+    bare = entry_point.rsplit(".", 1)[-1].split("(", 1)[0]
+    if aa_surface and bare.lower() in _AA_ENTRY_POINTS:
+        lanes.append("account-abstraction")
+    if _str_list(entry.get("externalCalls")) and _str_list(
+        entry.get("stateVarsReadWritten")
+    ):
+        lanes.append("reentrancy-composition")
+    if bare and bare in policies:
+        lanes.append("spec-conformance")
+
+    haystack = f"{access} {entry_point}".lower()
+    for needle, lane in _LANE_TABLE:
+        if needle in haystack and lane not in lanes:
+            lanes.append(lane)
+
+    return lanes or ["business-logic"]
+
+
+def lane_for(entry_point: str, access_control: str) -> str:
+    """The p4 review lane that owns *entry_point*, by name alone. Pure.
+
+    The keyword half of :func:`lanes_for`, kept for callers that have only the
+    two strings. Falls back to ``business-logic``, which is the lane that takes
+    anything no specialist lane claims. A locus is never dropped for want of a
+    lane — though before #3413 that was true only in the weak sense: the locus
+    survived, routed to a lane that was not the one that would find its bug.
     """
     haystack = f"{access_control} {entry_point}".lower()
     for needle, lane in _LANE_TABLE:
@@ -220,12 +339,18 @@ def build_allocation(
     *,
     budget_hours: int = DEFAULT_BUDGET_HOURS,
     triage: dict | None = None,
+    expected_policies: dict | None = None,
+    fingerprint: dict | None = None,
 ) -> ReviewAllocation:
     """The whole ``review-allocation.json`` payload. Pure.
 
     *threat_model* is a ``threat-model.json`` payload; its ``reviewQueue`` is the
     locus list. *triage* is an optional p3 ``triage.json``, used only to lift the
     weight of a locus a confirmed lead already points at.
+
+    *expected_policies* and *fingerprint* are what make the spec-conformance and
+    account-abstraction lanes reachable; both optional, and their absence narrows
+    the routing rather than failing it. (#3413)
     """
     queue = _rows(threat_model, "reviewQueue")
     if not queue:
@@ -258,6 +383,8 @@ def build_allocation(
         budget = _MAX_BUDGET_HOURS
 
     confirmed_functions, confirmed_files = triage_signal(triage)
+    policies = policy_targets(expected_policies)
+    aa_surface = has_aa_surface(fingerprint)
     scored: list[dict] = []
     seen: set[str] = set()
     for entry in queue:
@@ -271,13 +398,18 @@ def build_allocation(
             priority = int(entry.get("priority") or 3)
         except (TypeError, ValueError):
             priority = 3
+        lanes = lanes_for(entry, policies=policies, aa_surface=aa_surface)
         scored.append({
             "id": entry_point,
             "priority": priority,
             "risk": risk,
             "hours": hours,
             "drivers": drivers,
-            "lane": lane_for(entry_point, str(entry.get("accessControl") or "")),
+            # The primary lane is what the knapsack groups by and what
+            # `laneBudget` attributes hours to, so it stays single-valued and
+            # the hours still sum to the budget. `lanes` carries the rest.
+            "lane": lanes[0],
+            "lanes": lanes,
         })
 
     if not scored:
@@ -318,6 +450,7 @@ def build_allocation(
             riskDensity=round(s["risk"] / s["hours"], 4),
             funded=s["id"] in funded,
             lane=s["lane"],
+            lanes=s["lanes"],
             drivers=s["drivers"],
         )
         for s in scored
@@ -335,6 +468,23 @@ def build_allocation(
         LaneBudget(lane=lane, hours=hours, loci=loci, risk=risk)
         for lane, (hours, loci, risk) in sorted(rollup.items())
     ]
+
+    # Every lane, including the ones that got nothing. The allocation report used
+    # to look complete because every locus was placed somewhere, so a lane with
+    # zero loci was invisible: on the reported engagement, reentrancy-composition
+    # and spec-conformance each got zero on a target whose worst bugs live in
+    # exactly those two lanes, and p2's own synthesis had to flag it by hand.
+    # An absence a reader can see is one they can question. (#3413)
+    lane_coverage = []
+    for lane in P4_LANES:
+        carrying = [a for a in allocations if lane in (a.lanes or [a.lane])]
+        lane_coverage.append(LaneCoverage(
+            lane=lane,
+            loci=len(carrying),
+            funded=sum(1 for a in carrying if a.funded),
+            primaryLoci=sum(1 for a in allocations if a.lane == lane),
+        ))
+    unfunded_lanes = [c.lane for c in lane_coverage if not c.funded]
 
     risk_total = sum(locus.risk for locus in allocations)
     notes = (
@@ -368,6 +518,14 @@ def build_allocation(
             "names. Read triage.json to tell those apart"
         )
 
+    if unfunded_lanes:
+        notes += (
+            ". Lanes with no funded locus: " + ", ".join(unfunded_lanes)
+            + ". A lane at zero is either genuinely absent from this target or "
+            "a routing gap; it is stated here so it can be questioned rather "
+            "than read off as covered"
+        )
+
     return ReviewAllocation(
         status="run",
         budgetHours=budget,
@@ -380,6 +538,8 @@ def build_allocation(
         riskCoverage=round(result.total_risk / risk_total, 4) if risk_total else 0.0,
         allocations=allocations,
         laneBudget=lane_budget,
+        laneCoverage=lane_coverage,
+        unfundedLanes=unfunded_lanes,
         deferred=[locus.entryPoint for locus in allocations if not locus.funded],
         coverageLimitation="; ".join(limitations),
         notes=notes,
@@ -391,11 +551,16 @@ def run_review_allocation(
     *,
     budget_hours: int = DEFAULT_BUDGET_HOURS,
     triage: dict | None = None,
+    expected_policies: dict | None = None,
+    fingerprint: dict | None = None,
     output_dir: Path | None = None,
 ) -> ReviewAllocation:
     """Allocate the review budget and write ``review-allocation.json``. The shell."""
     _log(f"allocating {budget_hours} reviewer-hour(s) across the review queue")
-    result = build_allocation(threat_model, budget_hours=budget_hours, triage=triage)
+    result = build_allocation(
+        threat_model, budget_hours=budget_hours, triage=triage,
+        expected_policies=expected_policies, fingerprint=fingerprint,
+    )
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
     else:

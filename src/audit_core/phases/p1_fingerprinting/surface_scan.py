@@ -164,9 +164,21 @@ ERC_PATTERNS: dict[str, re.Pattern] = {
     "ERC-1271": re.compile(r"isValidSignature|ERC1271", re.IGNORECASE),
 }
 
+# Kept in step with p0 `scope_recon._UPGRADE_PATTERNS`: the two used to disagree
+# about what an upgrade surface is, and a clone factory matched neither — so both
+# `scope.upgradeModel` and `fingerprint.upgradeModel` came back "" for a target
+# whose implementation contracts are permissionlessly initializable. (#3412)
 UPGRADE_PATTERNS = re.compile(
-    r"_authorizeUpgrade|UUPSUpgradeable|TransparentUpgradeableProxy"
-    r"|BeaconProxy|diamondCut|Initializable|initializer\b",
+    r"_authorizeUpgrade|UUPSUpgradeable|proxiableUUID|ERC1822"
+    r"|TransparentUpgradeableProxy|ProxyAdmin"
+    r"|BeaconProxy|UpgradeableBeacon|IBeacon"
+    r"|diamondCut|IDiamondLoupe|LibDiamond"
+    r"|\bClones\s*\.\s*clone|cloneDeterministic|ERC1167|\bLibClone\b"
+    r"|MetaProxy|ERC3448"
+    r"|ERC1967|_IMPLEMENTATION_SLOT"
+    r"|ERC7201|@custom:storage-location"
+    r"|function\s+setImplementation|function\s+upgradeTo\b"
+    r"|Initializable|initializer\b|reinitializer|_disableInitializers",
     re.IGNORECASE,
 )
 

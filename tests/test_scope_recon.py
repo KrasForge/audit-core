@@ -1278,3 +1278,125 @@ def test_a_resolved_framework_leaves_the_recon_clean(tmp_path: Path) -> None:
     assert scope.degraded is False
     assert scope.completeness == 1.0
     assert scope.notes == ""
+
+
+# ── #3412: the upgrade-pattern set covers the space ─────────────────────────
+
+
+_CLONE_FACTORY = """
+import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
+contract Factory {
+    address public auctionImpl;
+    function createBasket() external returns (address) {
+        IAuction newAuction = IAuction(Clones.clone(address(auctionImpl)));
+        IBasket newBasket = IBasket(Clones.clone(address(basketImpl)));
+        return address(newBasket);
+    }
+}
+"""
+
+
+def test_a_clone_factory_is_an_upgrade_model(tmp_path: Path) -> None:
+    # EIP-1167 was in neither pattern set, so a clone-factory protocol reported
+    # upgradeModel: "" — indistinguishable from "not upgradeable" — and the
+    # upgradeability lane, p3 proxy_scan gating and storage_layout_viz all
+    # stood down on a target whose implementations are permissionlessly
+    # initializable. (#3412)
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    assert "MinimalProxy" in _detect_upgrade_model(tmp_path)
+
+
+def test_the_initializer_surface_is_reported_alongside_the_family(
+    tmp_path: Path,
+) -> None:
+    # Orthogonal to "which proxy family": it is what tells the lane there is
+    # storage-init surface worth reading, and it is where the bug lives on both
+    # a Clones target and a UUPS one.
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    _write(tmp_path / "contracts" / "Basket.sol", """
+        contract Basket is ERC20Upgradeable {
+            function initialize(Proposal memory p) public override {
+                __ERC20_init(p.name, p.symbol);
+            }
+        }
+    """)
+    model = _detect_upgrade_model(tmp_path)
+    assert "MinimalProxy" in model
+    assert "InitializerBased" in model
+
+
+def test_an_initializer_alone_is_not_an_upgrade_model(tmp_path: Path) -> None:
+    # A one-shot constructor replacement is normal in a non-upgradeable
+    # contract, so it must not manufacture an upgrade model on its own.
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "T.sol",
+           "contract T { function initialize() external initializer {} }")
+    assert _detect_upgrade_model(tmp_path) == ""
+
+
+def test_every_proxy_family_is_recognised(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    cases = {
+        "UUPS": "contract C { function _authorizeUpgrade(address) internal {} }",
+        "TransparentProxy": "import {ProxyAdmin} from 'oz/ProxyAdmin.sol';",
+        "Beacon": "import {UpgradeableBeacon} from 'oz/UpgradeableBeacon.sol';",
+        "Diamond": "import {LibDiamond} from './LibDiamond.sol';",
+        "MinimalProxy": "contract F { function f() external { Clones.clone(a); } }",
+        "MetaProxy": "contract C { /* MetaProxy ERC3448 */ }",
+        "ERC1967Storage": "contract C { bytes32 constant _IMPLEMENTATION_SLOT = 0x0; }",
+        "NamespacedStorage": "/// @custom:storage-location erc7201:x.main",
+        "MutableImplementation":
+            "contract C { function setImplementation(address a) external {} }",
+    }
+    for expected, source in cases.items():
+        repo = tmp_path / expected
+        _write(repo / "contracts" / "C.sol", source)
+        assert expected in _detect_upgrade_model(repo), expected
+
+
+def test_none_found_is_distinguished_from_not_upgradeable(tmp_path: Path) -> None:
+    # A pattern scan can claim "no upgrade surface found"; it cannot claim "not
+    # upgradeable", and every consumer read the empty string as the latter.
+    from audit_core.phases.p0_scoping.scope_recon import (
+        UPGRADE_SURFACE_DETECTED,
+        UPGRADE_SURFACE_NONE_FOUND,
+        UPGRADE_SURFACE_UNKNOWN,
+        scan_upgrade_patterns,
+    )
+
+    _write(tmp_path / "plain" / "contracts" / "T.sol", "contract T {}")
+    assert scan_upgrade_patterns(tmp_path / "plain") == (
+        "", UPGRADE_SURFACE_NONE_FOUND)
+
+    (tmp_path / "empty").mkdir()
+    assert scan_upgrade_patterns(tmp_path / "empty") == (
+        "", UPGRADE_SURFACE_UNKNOWN)
+
+    _write(tmp_path / "clone" / "contracts" / "F.sol", _CLONE_FACTORY)
+    models, status = scan_upgrade_patterns(tmp_path / "clone")
+    assert status == UPGRADE_SURFACE_DETECTED
+    assert models
+
+
+def test_the_surface_status_reaches_scope_json(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert "MinimalProxy" in scope.upgradeModel
+    assert scope.upgradeSurface == "detected"
+
+
+def test_the_p1_pattern_set_agrees_with_p0(tmp_path: Path) -> None:
+    # The two scanned for different things, so a clone factory matched neither
+    # and both artefacts reported "".
+    from audit_core.phases.p1_fingerprinting.surface_scan import UPGRADE_PATTERNS
+
+    for source in (_CLONE_FACTORY,
+                   "contract C { function _authorizeUpgrade(address) internal {} }",
+                   "contract C { function setImplementation(address a) external {} }"):
+        assert UPGRADE_PATTERNS.search(source), source

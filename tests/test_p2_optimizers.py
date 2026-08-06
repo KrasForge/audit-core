@@ -511,8 +511,13 @@ class TestDeclaredWiring:
             "attack-scenarios.json",)
         assert set(PHASE_INPUTS["privilege_minimization"].filenames()) == {
             "actors.json", "threat-model.json"}
+        # expected-policies.json and fingerprint.json joined the set in #3413:
+        # the spec-conformance and account-abstraction lanes are not routable
+        # from an entry point's name, so without them allocation could emit only
+        # seven of the ten p4 lanes.
         assert set(PHASE_INPUTS["review_allocation"].filenames()) == {
-            "threat-model.json", "triage.json"}
+            "threat-model.json", "triage.json", "expected-policies.json",
+            "fingerprint.json"}
 
     def test_each_optimizer_has_a_declared_consumer(self) -> None:
         # The whole point of #3367: an artifact nothing declares as an input is
@@ -562,3 +567,160 @@ class TestDeclaredWiring:
             and "p2_threat_modeling" in f["artefact"]
         ]
         assert not offenders, offenders
+
+
+# ── #3413: all ten p4 lanes are reachable, and a zero lane is visible ───────
+
+
+class TestEveryReviewLaneIsReachable:
+    """Three of the ten lanes had no entry in the table at all."""
+
+    def _queue(self, *entries):
+        return {"reviewQueue": list(entries)}
+
+    def test_the_lane_vocabulary_covers_the_p4_subagents(self):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            P4_LANES,
+        )
+
+        assert set(P4_LANES) >= {
+            "reentrancy-composition", "spec-conformance", "account-abstraction"}
+
+    def test_every_declared_lane_can_actually_be_produced(self):
+        # A lane no routing rule can produce is a test failure here rather than
+        # a discovery two phases later.
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            P4_LANES,
+            lanes_for,
+        )
+
+        producible = set()
+        cases = [
+            ({"entryPoint": "setOwner", "accessControl": "onlyOwner"}, {}),
+            ({"entryPoint": "withdraw"}, {}),
+            ({"entryPoint": "getPrice"}, {}),
+            ({"entryPoint": "burn", "externalCalls": ["token.transfer"],
+              "stateVarsReadWritten": ["totalSupply"]}, {}),
+            ({"entryPoint": "upgradeTo"}, {}),
+            ({"entryPoint": "relayMessage"}, {}),
+            ({"entryPoint": "settleAuction"}, {}),
+            ({"entryPoint": "somethingUnclassifiable"}, {}),
+            ({"entryPoint": "publishNewIndex"},
+             {"policies": frozenset({"publishNewIndex"})}),
+            ({"entryPoint": "validateUserOp"}, {"aa_surface": True}),
+        ]
+        for entry, kwargs in cases:
+            producible.update(lanes_for(entry, **kwargs))
+        assert set(P4_LANES) <= producible, set(P4_LANES) - producible
+
+    def test_reentrancy_is_routed_from_structure_not_from_a_name(self):
+        # No function is called `reentrantWithdraw`. The signal is an external
+        # call beside a state write, and the accounting keywords — mint, burn,
+        # transfer, withdraw, deposit — are precisely the functions where
+        # reentrancy lives, so the lane most likely to hold the bug was the lane
+        # guaranteed to claim it.
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            lanes_for,
+        )
+
+        burn = {"entryPoint": "burn", "externalCalls": ["token.transfer"],
+                "stateVarsReadWritten": ["balances"]}
+        lanes = lanes_for(burn)
+        assert lanes[0] == "reentrancy-composition"
+        assert "accounting" in lanes, "it is still an accounting locus too"
+
+    def test_a_plain_accounting_locus_is_not_a_reentrancy_locus(self):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            lanes_for,
+        )
+
+        assert lanes_for({"entryPoint": "burn"}) == ["accounting"]
+
+    def test_spec_conformance_is_routed_from_the_reconstructed_policies(self):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            lanes_for,
+            policy_targets,
+        )
+
+        policies = policy_targets({"policies": [
+            {"id": "P1", "function": "Basket.publishNewIndex",
+             "statement": "the staged set is what is auctioned"},
+        ]})
+        assert "publishNewIndex" in policies
+        assert "spec-conformance" in lanes_for(
+            {"entryPoint": "publishNewIndex"}, policies=policies)
+
+    def test_account_abstraction_only_fires_with_an_aa_surface(self):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            has_aa_surface,
+            lanes_for,
+        )
+
+        assert has_aa_surface({"ercsDetected": ["ERC-4337"]})
+        assert not has_aa_surface({"ercsDetected": ["ERC-20"]})
+        entry = {"entryPoint": "validateUserOp"}
+        assert "account-abstraction" in lanes_for(entry, aa_surface=True)
+        assert "account-abstraction" not in lanes_for(entry, aa_surface=False)
+
+    def test_a_locus_may_carry_several_lanes(self):
+        # `settleAuction` is simultaneously an MEV locus, an accounting locus
+        # and a reentrancy locus, and was filed under exactly one.
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            build_allocation,
+        )
+
+        allocation = build_allocation(self._queue({
+            "entryPoint": "settleAuction", "priority": 1,
+            "externalCalls": ["token.transfer"],
+            "stateVarsReadWritten": ["ibRatio"],
+        }), budget_hours=40)
+        locus = allocation.allocations[0]
+        assert set(locus.lanes) >= {"reentrancy-composition", "mev-ordering"}
+        assert locus.lane in locus.lanes
+
+    def test_lanes_with_no_allocation_are_named(self):
+        # The report looked complete because every locus was placed somewhere,
+        # so a lane at zero was invisible and p2's own synthesis had to flag the
+        # gap by hand.
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            build_allocation,
+        )
+
+        allocation = build_allocation(
+            self._queue({"entryPoint": "setOwner", "priority": 1}),
+            budget_hours=40)
+        assert "reentrancy-composition" in allocation.unfundedLanes
+        assert "spec-conformance" in allocation.unfundedLanes
+        assert "access-control" not in allocation.unfundedLanes
+        assert "reentrancy-composition" in allocation.notes
+
+    def test_lane_coverage_reports_every_lane_including_the_empty_ones(self):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            P4_LANES,
+            build_allocation,
+        )
+
+        allocation = build_allocation(
+            self._queue({"entryPoint": "setOwner", "priority": 1}),
+            budget_hours=40)
+        assert [c.lane for c in allocation.laneCoverage] == list(P4_LANES)
+        by_lane = {c.lane: c for c in allocation.laneCoverage}
+        assert by_lane["access-control"].funded == 1
+        assert by_lane["spec-conformance"].loci == 0
+
+    def test_the_lane_budget_hours_still_sum_to_what_was_allocated(self):
+        # Multi-lane loci must not make the hours double-count: `laneBudget`
+        # attributes hours to the primary lane only, `laneCoverage` carries the
+        # membership.
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            build_allocation,
+        )
+
+        allocation = build_allocation(self._queue(
+            {"entryPoint": "settleAuction", "priority": 1,
+             "externalCalls": ["a.b"], "stateVarsReadWritten": ["x"]},
+            {"entryPoint": "withdraw", "priority": 2,
+             "externalCalls": ["c.d"], "stateVarsReadWritten": ["y"]},
+        ), budget_hours=40)
+        assert sum(b.hours for b in allocation.laneBudget) == (
+            allocation.hoursAllocated)

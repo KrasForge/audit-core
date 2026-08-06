@@ -892,9 +892,11 @@ def run_scope_recon(
         _log(scope.notes)
 
     # ── upgrade model heuristic ─────────────────────────────────────────
-    scope.upgradeModel = _detect_upgrade_model(repo)
+    scope.upgradeModel, scope.upgradeSurface = scan_upgrade_patterns(repo)
     if scope.upgradeModel:
         _log(f"upgrade model: {scope.upgradeModel}")
+    else:
+        _log(f"upgrade surface: {scope.upgradeSurface}")
 
     # ── previous audits ─────────────────────────────────────────────────
     prev_audits = detect_previous_audits(repo)
@@ -964,8 +966,73 @@ def _merge_prior_source(scope: ScopeArtefact, output_dir: Path | None) -> None:
         scope.target.repository = repo_url
 
 
-def _detect_upgrade_model(repo: Path) -> str:
-    """Detect upgrade patterns from source files.
+#: Every way a Solidity codebase puts logic behind an address it can later
+#: change, plus the initializer surface that all of them share.
+#:
+#: The set used to be four proxy families and stopped there, so a clone-factory
+#: protocol reported ``upgradeModel: ""`` — indistinguishable from "not
+#: upgradeable" — and every consumer that gates on it stood down: the
+#: upgradeability review lane, p3 `proxy_scan` gating, `storage_layout_viz`
+#: (which skips with "the target is not upgradeable"), and the client report's
+#: "Upgrade Model" line. A clone factory has a real and distinct attack surface,
+#: and it is exactly the one that lane exists to inspect — the initializer. On
+#: the reported target `Basket.initialize` was `public`, unguarded and reachable
+#: on every live clone, safe only because an inherited `initializer` modifier
+#: happened to sit on the last statement. (#3412)
+#:
+#: Order is the report order, most specific first. `abi_fingerprint` reaches
+#: `minimal-proxy` from deployed **bytecode**, which is `not-applicable` for a
+#: source-shipping target — so the one place that knew about EIP-1167 was the
+#: one place that could not run on a contest snapshot. `MinimalProxy` here is
+#: that same verdict, reached from source.
+_UPGRADE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("UUPS", re.compile(r"UUPSUpgradeable|_authorizeUpgrade|proxiableUUID"
+                        r"|ERC1822", re.IGNORECASE)),
+    ("TransparentProxy", re.compile(
+        r"TransparentUpgradeableProxy|ProxyAdmin|ITransparentUpgradeableProxy",
+        re.IGNORECASE)),
+    ("Beacon", re.compile(r"BeaconProxy|UpgradeableBeacon|IBeacon"
+                          r"|beaconAddress", re.IGNORECASE)),
+    ("Diamond", re.compile(r"DiamondCut|IDiamondCut|LibDiamond|IDiamondLoupe"
+                           r"|facetAddress|ERC2535", re.IGNORECASE)),
+    ("MinimalProxy", re.compile(
+        r"\bClones\s*\.\s*clone|cloneDeterministic|ERC1167|EIP1167"
+        r"|proxy/Clones\.sol|\bLibClone\b|createClone|predictDeterministicAddress",
+        re.IGNORECASE)),
+    ("MetaProxy", re.compile(r"MetaProxy|ERC3448|EIP3448", re.IGNORECASE)),
+    ("ERC1967Storage", re.compile(
+        # The raw slot, used directly by a hand-rolled proxy that imports none
+        # of the libraries above.
+        r"ERC1967|_IMPLEMENTATION_SLOT|_ADMIN_SLOT|_BEACON_SLOT"
+        r"|0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+        re.IGNORECASE)),
+    ("NamespacedStorage", re.compile(
+        # ERC-7201 exists to keep a storage layout upgrade-safe; using it is a
+        # statement of intent to upgrade even when no proxy ships in scope.
+        r"ERC7201|erc7201:|@custom:storage-location", re.IGNORECASE)),
+    ("MutableImplementation", re.compile(
+        # The hand-rolled dispatcher: an implementation address the owner can
+        # swap, with no library anywhere.
+        r"function\s+setImplementation|function\s+upgradeTo\b"
+        r"|function\s+upgradeToAndCall|function\s+setLogic"
+        r"|function\s+updateImplementation", re.IGNORECASE)),
+)
+
+#: Orthogonal to "which proxy family": what tells the upgradeability lane there
+#: is storage-init surface worth reading. A Clones target and a UUPS target share
+#: it for different reasons, and it is where the real bug lives on both. (#3412)
+_INITIALIZER_PATTERN = re.compile(
+    r"\bInitializable\b|\binitializer\b|\breinitializer\b|__\w+_init\b"
+    r"|_disableInitializers", re.IGNORECASE)
+
+#: What the detector can honestly claim about the upgrade surface.
+UPGRADE_SURFACE_DETECTED = "detected"
+UPGRADE_SURFACE_NONE_FOUND = "none-found"
+UPGRADE_SURFACE_UNKNOWN = "unknown"
+
+
+def scan_upgrade_patterns(repo: Path) -> tuple[str, str]:
+    """``(upgrade models, surface status)`` for *repo*.
 
     Deterministic and complete. Iterating an unsorted ``rglob`` and returning on
     the first hit made the answer depend on ``os.scandir`` order: a repo with a
@@ -975,15 +1042,13 @@ def _detect_upgrade_model(repo: Path) -> str:
     upgradeability review lane, p3 `proxy_scan` gating and the client report's
     "Upgrade Model" line all ran off a coin flip. Every matched model is now
     collected and reported in a fixed order. (#3001)
+
+    The status is the second half of the answer. ``""`` means "no upgrade
+    surface **found**", which is all a pattern scan can claim, and consumers read
+    it as "not upgradeable" — a stronger statement the detector is not entitled
+    to. ``UPGRADE_SURFACE_UNKNOWN`` separates the case where there was nothing to
+    scan at all. (#3412)
     """
-    patterns = {
-        "UUPS": re.compile(r"UUPSUpgradeable|_authorizeUpgrade", re.IGNORECASE),
-        "TransparentProxy": re.compile(
-            r"TransparentUpgradeableProxy|ProxyAdmin", re.IGNORECASE,
-        ),
-        "Beacon": re.compile(r"BeaconProxy|UpgradeableBeacon", re.IGNORECASE),
-        "Diamond": re.compile(r"DiamondCut|IDiamondCut|LibDiamond", re.IGNORECASE),
-    }
     # Scan every existing source dir — a mixed Hardhat+Foundry repo keeps
     # contracts under both src/ and contracts/, so stopping after the first
     # would miss upgrade patterns living in the other. (#894)
@@ -994,14 +1059,35 @@ def _detect_upgrade_model(repo: Path) -> str:
     # excludes vendored deps and test/mock/script dirs, so a proxy pattern in an
     # out-of-scope file still cannot yield a false upgradeModel. (#2687, #3001)
     found: set[str] = set()
+    scanned = 0
     for rel in select_solidity_files(repo)[0]:
         try:
             text = (repo / rel).read_text(errors="replace")
         except OSError:
             continue
-        for model_name, pat in patterns.items():
+        scanned += 1
+        for model_name, pat in _UPGRADE_PATTERNS:
             if pat.search(text):
                 found.add(model_name)
+        if _INITIALIZER_PATTERN.search(text):
+            found.add("InitializerBased")
+
+    if not scanned:
+        return "", UPGRADE_SURFACE_UNKNOWN
+    # An initializer alone is not an upgrade model — a one-shot constructor
+    # replacement is normal in a non-upgradeable contract too. It is reported
+    # only alongside a proxy family, where it names the surface to review.
+    proxies = [m for m, _ in _UPGRADE_PATTERNS if m in found]
+    if not proxies:
+        return "", UPGRADE_SURFACE_NONE_FOUND
     # Fixed order, so the value is a property of the code and not of the
     # filesystem; a repo with several proxy families keeps all of them.
-    return ", ".join(m for m in patterns if m in found)
+    models = [*proxies]
+    if "InitializerBased" in found:
+        models.append("InitializerBased")
+    return ", ".join(models), UPGRADE_SURFACE_DETECTED
+
+
+def _detect_upgrade_model(repo: Path) -> str:
+    """The upgrade-model string alone. See :func:`scan_upgrade_patterns`."""
+    return scan_upgrade_patterns(repo)[0]

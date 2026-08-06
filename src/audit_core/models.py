@@ -145,6 +145,13 @@ class ScopeArtefact(_Artefact):
     actors: list[ScopeActor] = field(default_factory=list)
     dependencies: list[ScopeDependency] = field(default_factory=list)
     upgradeModel: str = ""
+    #: What the pattern scan can honestly claim: ``detected`` (``upgradeModel``
+    #: names the families found), ``none-found`` (files were scanned and no
+    #: upgrade surface matched), or ``unknown`` (there was nothing to scan).
+    #: An empty ``upgradeModel`` used to carry all three meanings at once, and
+    #: every consumer read it as the strongest — "not upgradeable" — which is
+    #: the one claim a pattern scan is not entitled to make. (#3412)
+    upgradeSurface: str = ""
     severityRubric: str = ""
     previousAudits: list[PreviousAuditEntry] = field(default_factory=list)
     knownIssues: list[KnownIssueEntry] = field(default_factory=list)
@@ -2465,7 +2472,14 @@ class AllocatedLocus:
     #: readable: the funded set is the high-density head of the queue.
     riskDensity: float = 0.0
     funded: bool = False
+    #: The primary lane: what the knapsack groups by and what ``laneBudget``
+    #: attributes hours to, so the hours still sum to the budget.
     lane: str = ""
+    #: Every lane this locus belongs to, most specific first. A ``settleAuction``
+    #: is simultaneously an MEV locus, an accounting locus and a reentrancy
+    #: locus; routing returned one string on the first keyword match, so it was
+    #: filed under exactly one. Multi-lane loci are the norm. (#3413)
+    lanes: list[str] = field(default_factory=list)
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
@@ -2479,6 +2493,27 @@ class LaneBudget:
     hours: int = 0
     loci: int = 0
     risk: int = 0
+
+
+@dataclass
+class LaneCoverage:
+    """How much of one p4 review lane the allocation actually covers.
+
+    Emitted for **every** lane, including the ones that got nothing. The
+    allocation report used to look complete because every locus was placed
+    somewhere, so a lane at zero was invisible — and on a real engagement
+    reentrancy-composition and spec-conformance each got zero on a target whose
+    worst bugs live in exactly those two lanes. (#3413)
+    """
+
+    lane: str = ""
+    #: Loci that carry this lane at all (primary or secondary).
+    loci: int = 0
+    #: Of those, how many the budget funded.
+    funded: int = 0
+    #: Loci for which this is the primary lane, i.e. the ones whose hours
+    #: ``laneBudget`` attributes here.
+    primaryLoci: int = 0
 
 
 @dataclass
@@ -2502,6 +2537,11 @@ class ReviewAllocation(_Artefact):
     riskCoverage: float = 0.0
     allocations: list[AllocatedLocus] = field(default_factory=list)
     laneBudget: list[LaneBudget] = field(default_factory=list)
+    #: Every p4 lane and how much of it is covered, including the lanes at zero.
+    laneCoverage: list[LaneCoverage] = field(default_factory=list)
+    #: The lanes that received no funded locus. An absence a reader can see is
+    #: one they can question. (#3413)
+    unfundedLanes: list[str] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
     #: Set when the budget or the queue was clamped before the solve. The
     #: allocation is then over a subset, which a reader must be told.

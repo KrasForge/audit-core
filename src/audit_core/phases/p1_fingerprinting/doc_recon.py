@@ -281,22 +281,74 @@ def doc_roots(repo: Path) -> list[Path]:
     return roots
 
 
+#: Spec-bearing documents that sit **at** a root rather than under a doc
+#: directory. Matched case-insensitively against the file stem, so `README.md`,
+#: `readme.md` and `CONTEST-README.md` all qualify. (#3409)
+_ROOT_DOC_STEMS = (
+    "readme", "spec", "specification", "architecture", "design",
+    "whitepaper", "litepaper", "protocol", "overview", "contest",
+)
+
+
+def _is_root_doc(path: Path) -> bool:
+    stem = path.stem.lower()
+    return any(word in stem for word in _ROOT_DOC_STEMS)
+
+
 def _doc_files(repo: Path) -> list[Path]:
-    """Every markdown document under a doc directory of *repo* or its roots."""
+    """Every markdown document under a doc directory of *repo* or its roots.
+
+    Includes the spec-bearing documents that sit **at** a root. Only
+    ``<root>/<doc dir>/**/*.md`` used to be collected, so a `README.md` at a root
+    was invisible — while `doc_roots` was using the presence of a README as the
+    signal that a directory *is* a project root. The code used the README to
+    decide where to look and then declined to read it.
+
+    On a contest snapshot that is the whole specification: the target's
+    `code/README.md` carried the protocol description, the fee model, the auction
+    mechanics and the sponsor's declared areas of concern, NatSpec coverage was
+    none, and `expected_policies` reconstructed 0 policies from "Searched 0
+    document(s)" — leaving Phase 4's spec-conformance lane, the lane whose whole
+    job is diffing implementation against intended policy, with nothing to diff
+    against. (#3409)
+    """
     out: list[Path] = []
     seen: set[Path] = set()
+
+    def _take(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            return
+        seen.add(resolved)
+        out.append(path)
+
     for root in doc_roots(repo):
+        for path in sorted(root.glob("*.md")):
+            if _is_root_doc(path):
+                _take(path)
         for d in _DOC_DIRS:
             base = root / d
             if not base.is_dir():
                 continue
             for path in sorted(base.rglob("*.md")):
-                resolved = path.resolve()
-                if resolved in seen or not path.is_file():
-                    continue
-                seen.add(resolved)
-                out.append(path)
+                _take(path)
     return out
+
+
+def doc_search_description(repo: Path) -> str:
+    """What the document search actually looked for, in one line.
+
+    "Searched 0 documents" is honest but reads as a property of the *target*
+    ("this repo has no docs") when it is a property of the *search*. Naming the
+    roots and the filename shapes makes the claim falsifiable, which is what
+    invites the correction. (#3409)
+    """
+    roots = ", ".join(str(p) for p in doc_roots(repo)) or str(repo)
+    return (
+        f"searched {', '.join(f'{d}/' for d in _DOC_DIRS)} recursively, plus "
+        f"root *.md whose name contains {', '.join(_ROOT_DOC_STEMS)}, "
+        f"under: {roots}"
+    )
 
 
 def _collect_docs(repo: Path, sds: SpecDriftSources, *, max_chars: int = 60_000) -> str:

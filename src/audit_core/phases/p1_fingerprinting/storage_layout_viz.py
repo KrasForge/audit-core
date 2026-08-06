@@ -1729,11 +1729,20 @@ def capture_layout_baseline(
 
     if not _is_upgradeable(fingerprint):
         result["status"] = "notApplicable"
+        # "Not upgradeable" is a stronger claim than a pattern scan can make.
+        # It said exactly that for a clone factory whose implementations are
+        # permissionlessly initializable, because EIP-1167 was in neither
+        # pattern set. Say which one it is. (#3412)
+        model = (fingerprint.get("upgradeModel") or "").strip()
         result["reason"] = (
-            "the target is not upgradeable (upgradeModel "
-            f"{fingerprint.get('upgradeModel') or 'absent'!r}), so a storage "
-            "layout shift is not a defect and no baseline is needed. This is "
-            "'does not apply', not 'could not run'"
+            (f"the fingerprint records upgradeModel {model!r}, so the target is "
+             "not upgradeable" if model.lower() == "none" else
+             "no upgrade surface was FOUND in the scanned source (upgradeModel "
+             "is empty), so a storage layout shift is presumed not to be a "
+             "defect and no baseline is needed. 'None found' is weaker than "
+             "'not upgradeable': if the target deploys behind a proxy or clones "
+             "an implementation, take a baseline anyway")
+            + ". This is 'does not apply', not 'could not run'"
         )
         _write_baseline(output_dir, result)
         return result

@@ -750,6 +750,15 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      required=True, produced_by="review-planning"),
             Artifact("triage", "p3_automated_triage", "triage.json",
                      produced_by="triage-output"),
+            # The two inputs that make the spec-conformance and
+            # account-abstraction review lanes reachable at all: neither is
+            # routable from an entry point's name, and without them allocation
+            # could emit only seven of the ten lanes. Optional, because both
+            # legitimately narrow rather than fail the routing. (#3413)
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json", produced_by="expected-policies"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
         ),
         scalar_args=("budget_hours",),
         gate=GATE_DEGRADE,
