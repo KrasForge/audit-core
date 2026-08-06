@@ -14,6 +14,8 @@ import dataclasses
 
 import pytest
 
+from audit_core.logic.absint.houdini import Effect
+from audit_core.logic.absint.ice import Example, IceResult, IceRun
 from audit_core.logic.absint.invariant_synth import (
     AffineForm,
     CallTransition,
@@ -22,8 +24,6 @@ from audit_core.logic.absint.invariant_synth import (
     MinedInvariants,
     ScopeMining,
 )
-from audit_core.logic.absint.houdini import Effect
-from audit_core.logic.absint.ice import Example, IceResult, IceRun
 from audit_core.logic.absint.octagon import (
     Octagon,
     SumBound,
@@ -32,12 +32,12 @@ from audit_core.logic.absint.octagon import (
 )
 from audit_core.modelcheck.ctl import EscapeVerdict, Fsm, ReachabilityReport
 from audit_core.outcome import Failed, Produced, Skipped
+from audit_core.phases.p2_threat_modeling.design_model_check import ModelSources
 from audit_core.phases.p3_automated_triage.backward_slice import (
     BackwardSlice,
     ConeVariable,
 )
 from audit_core.phases.p3_automated_triage.blob_scan import BlobIssue
-from audit_core.phases.p2_threat_modeling.design_model_check import ModelSources
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
     CorrelationResult,

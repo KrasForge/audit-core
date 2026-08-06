@@ -629,6 +629,7 @@ def _collection_cells(samples: list[dict]) -> list[tuple[str, str]]:
         kinds = {_container(s[name]) for s in samples}
         if len(kinds) == 1 and kinds != {""}:
             out.append((name, kinds.pop()))
+    return out
 
 
 #: The distinct-state guard, public for the sample SUPPLIERS. A supplier that
@@ -642,7 +643,6 @@ MIN_DISTINCT_STATES = _MIN_DISTINCT_STATES
 def distinct_states(samples: list[dict]) -> int:
     """How many *different* states a sample set holds (#3354)."""
     return _distinct_states(samples)
-    return out
 
 
 def _is_staleness(name: str) -> bool:
