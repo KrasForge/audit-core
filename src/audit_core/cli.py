@@ -2693,6 +2693,74 @@ def _cmd_attack_scenarios(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_mitigation_cutset(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+        run_mitigation_cutset,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    scenarios = _load_json(
+        args.attack_scenarios, tm_dir / "attack-scenarios.json", None,
+        "attack-scenarios.json",
+    )
+    result = run_mitigation_cutset(scenarios or None)
+    _emit(tm_dir / "mitigation-cutset.json",
+          _stamped("mitigation_cutset", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_privilege_minimization(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.privilege_minimization import (
+        run_privilege_minimization,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    tm_dir = output_dir / "p2_threat_modeling"
+    actors = _load_json(args.actors, fp_dir / "actors.json", None, "actors.json")
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+    result = run_privilege_minimization(actors or None, threat_model or None)
+    _emit(tm_dir / "privilege-minimization.json",
+          _stamped("privilege_minimization", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_review_allocation(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.review_allocation import (
+        run_review_allocation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+    triage = _load_json(
+        args.triage, output_dir / "p3_automated_triage" / "triage.json", None,
+        "triage.json",
+    )
+    result = run_review_allocation(
+        threat_model or None,
+        budget_hours=getattr(args, "budget_hours", 40),
+        triage=triage or None,
+    )
+    _emit(tm_dir / "review-allocation.json",
+          _stamped("review_allocation", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.boundary_analysis import (
         run_boundary_analysis,
@@ -6179,12 +6247,19 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     threat_model = _load_json(
         args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
     )
+    # p2.12 minimal mitigation cut-set; folded into report.json's
+    # mitigationCutSet section. Absent → clean no-op. (#3376)
+    mitigation_cutset = _load_json(
+        getattr(args, "mitigation_cutset", None),
+        p2_dir / "mitigation-cutset.json", None, "mitigation-cutset.json",
+    )
 
     result = run_manual_report_writing(
         repo, report_prep, report_validation, triaged_findings,
         validated_findings, scope, fingerprint, threat_model,
         exploit_chains=exploit_chains,
         value_flow=value_flow,
+        mitigation_cutset=mitigation_cutset,
         output_dir=p8_dir,
     )
 
@@ -6401,6 +6476,11 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         taint=_read_json_or_none(
             output_dir / "p3_automated_triage" / "taint.json",
         ),
+        # The two p2 optimizers: the excess-privilege set becomes an
+        # access-control lead, the allocation makes each lane budget-aware.
+        # (#3377, #3378)
+        privilege=_read_json_or_none(p2 / "privilege-minimization.json"),
+        allocation=_read_json_or_none(p2 / "review-allocation.json"),
         output_dir=p4,
     )
     _emit(p4 / "lane-briefing.json",
@@ -6664,6 +6744,12 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         getattr(args, "validated_findings", None),
         p6_dir / "validated-findings.json", None, "validated-findings.json",
     )
+    # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
+    # absent → clean no-op. (#3376)
+    mitigation_cutset = _load_json(
+        None, output_dir / "p2_threat_modeling" / "mitigation-cutset.json",
+        None, "mitigation-cutset.json",
+    )
     deployment_info: dict = {}
     if args.deployment_info and args.deployment_info.exists():
         try:
@@ -6686,6 +6772,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         triage_results=triage,
         validated_findings=validated_findings,
         prior_review=(existing_rem or {}).get("review"),
+        mitigation_cutset=mitigation_cutset or None,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
@@ -8343,6 +8430,78 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_as.set_defaults(func=_cmd_attack_scenarios)
+
+    # ── 2.12 mitigation-cutset (the remediation dual of the tree, #3376) ──
+    p_mc = sub.add_parser(
+        "mitigation-cutset",
+        aliases=["cutset"],
+        help="Phase 2.12: smallest guard set that breaks every enumerated attack "
+             "path, ranked by paths severed. Writes mitigation-cutset.json",
+    )
+    p_mc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mc.add_argument(
+        "--attack-scenarios", type=Path, default=None, dest="attack_scenarios",
+        help="Path to attack-scenarios.json (default: <output>/p2_threat_modeling)")
+    p_mc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mc.set_defaults(func=_cmd_mitigation_cutset)
+
+    # ── 2.13 privilege-minimization (least privilege, #3377) ─────────────
+    p_pm = sub.add_parser(
+        "privilege-minimization",
+        aliases=["least-privilege"],
+        help="Phase 2.13: capabilities a role holds that no code-enforced path "
+             "requires, ranked by blast radius. Writes "
+             "privilege-minimization.json",
+    )
+    p_pm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pm.add_argument(
+        "--actors", type=Path, default=None,
+        help="Path to actors.json (default: <output>/p1_fingerprinting)")
+    p_pm.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_pm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_pm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pm.set_defaults(func=_cmd_privilege_minimization)
+
+    # ── 2.14 review-allocation (review budget knapsack, #3378) ───────────
+    p_ra = sub.add_parser(
+        "review-allocation",
+        aliases=["ralloc"],
+        help="Phase 2.14: allocate a reviewer-hour budget across the review "
+             "queue, maximising risk-weighted coverage. Writes "
+             "review-allocation.json",
+    )
+    p_ra.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ra.add_argument(
+        "--budget-hours", type=int, default=40, dest="budget_hours",
+        help="Reviewer-hours available for the manual pass (default: 40)")
+    p_ra.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_ra.add_argument(
+        "--triage", type=Path, default=None,
+        help="Path to triage.json (default: <output>/p3_automated_triage); "
+             "optional, it only lifts the weight of a locus a lead points at")
+    p_ra.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ra.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ra.set_defaults(func=_cmd_review_allocation)
 
     # ── 2.1.2 boundary-analysis ────────────────────────────────────────
     p_ba = sub.add_parser(
@@ -10299,6 +10458,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rw.add_argument("--scope", type=Path, default=None)
     p_rw.add_argument("--fingerprint", type=Path, default=None)
     p_rw.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rw.add_argument(
+        "--mitigation-cutset", type=Path, default=None, dest="mitigation_cutset",
+        help="Path to mitigation-cutset.json (default: "
+             "<output>/p2_threat_modeling); folded in as the cut-set section")
     p_rw.add_argument(
         "--html", action="store_true",
         help="Also write a self-contained report.html next to report.json",

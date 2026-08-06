@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 238 subcommands (238 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -157,6 +157,9 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 |---|---|---|
 | `trust-boundaries` | `tb` | Identify trust boundaries, writes `threat-model.json` |
 | `attack-scenarios` | `ascn` | Enumerate minimal attack-tree cut sets via clingo, writes `attack-scenarios.json` |
+| `mitigation-cutset` | `cutset` | Smallest guard set that breaks every enumerated attack path, ranked by paths severed, writes `mitigation-cutset.json` |
+| `privilege-minimization` | `least-privilege` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius, writes `privilege-minimization.json` |
+| `review-allocation` | `ralloc` | Allocate a reviewer-hour budget across the review queue, maximising risk-weighted coverage, writes `review-allocation.json` (`--budget-hours`) |
 | `boundary-analysis` | `ba` | Cross-boundary trust paths, missing validation, writes `threat-model.json` |
 | `environment-audit` | `ea` | Deployment config, compiler/optimizer, infra assumptions, writes `threat-model.json` |
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…), writes `threat-model.json` |

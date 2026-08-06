@@ -10,7 +10,7 @@ focuses on how to *use* audit-core from Claude Code.
 fingerprinting, threat-modeling, triage, manual review, dynamic analysis,
 exploit dev, severity, reporting, remediation, monitoring. It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
-an MCP server (`audit-core-mcp`, 219 tools) designed to be driven by an
+an MCP server (`audit-core-mcp`, 239 tools) designed to be driven by an
 LLM agent, which is Claude Code. The framework itself makes no LLM API calls.
 *You* are the reasoning layer that sequences the tools and interprets the
 artifacts.
@@ -109,7 +109,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **236 MCP tools + 235 core CLI subcommands**, plus per-ecosystem pack
+- **239 MCP tools + 238 core CLI subcommands**, plus per-ecosystem pack
   subcommands, which is 370 counting packs. Pick the *phase* by where you are,
   then run the full applicable surface within that phase rather than
   hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
@@ -129,7 +129,7 @@ slash commands intentionally name only the load-bearing tools.
   owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase. Call `set_phase("p3")` (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you are in. p3 drops the 236-tool surface to 32, and the
+  visible set to the phase you are in. p3 drops the 239-tool surface to 32, and the
   70 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups. Nothing is removed, it is one `set_phase` away. You can also

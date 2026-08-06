@@ -118,6 +118,27 @@ _JOINS: tuple[_Join, ...] = (
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
     ),
+    # The three p2 optimizers (#3376/#3377/#3378). Each consumer lists EVERY
+    # producer item, not only the interesting ones — every enumerated path, every
+    # analysed role, every queued locus — so a healthy run resolves 100% and the
+    # dead-output check stays quiet. A consumer that listed only its excesses
+    # would report the tightly-scoped roles as unread output, training the reader
+    # to ignore the one check whose job is catching a real broken join.
+    _Join(
+        "mitigation→attack-scenarios",
+        "p2_threat_modeling/mitigation-cutset.json", "pathCoverage", "scenarioId",
+        "p2_threat_modeling/attack-scenarios.json", "scenarios", "id",
+    ),
+    _Join(
+        "privilege→actors",
+        "p2_threat_modeling/privilege-minimization.json", "roles", "role",
+        "p1_fingerprinting/actors.json", "actors", "name",
+    ),
+    _Join(
+        "review-allocation→review-queue",
+        "p2_threat_modeling/review-allocation.json", "allocations", "entryPoint",
+        "p2_threat_modeling/threat-model.json", "reviewQueue", "entryPoint",
+    ),
 )
 
 

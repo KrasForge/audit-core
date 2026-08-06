@@ -1,0 +1,35 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "method": "",
+  "optimal": false,
+  "cutSetSize": 0,
+  "pathsAnalyzed": 0,
+  "pathsSevered": 0,
+  "pathsUncuttable": 0,
+  "fixes": [
+    {
+      "id": "",
+      "leaf": "",
+      "rank": 0,
+      "pathsSevered": 0,
+      "coverage": 0.0,
+      "scenarioIds": [],
+      "treeIds": [],
+      "topPlausibility": "",
+      "soleGuardFor": []
+    }
+  ],
+  "pathCoverage": [
+    {
+      "scenarioId": "",
+      "treeId": "",
+      "rootGoal": "",
+      "plausibility": "",
+      "leafCount": 0,
+      "severedBy": [],
+      "cuttable": true
+    }
+  ],
+  "notes": ""
+}

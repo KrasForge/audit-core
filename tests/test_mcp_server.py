@@ -113,6 +113,8 @@ def test_all_tools_registered() -> None:
         "read_only_reentrancy", "permit2_scan", "integration_packs_scan",
         "composability_scan",
         "trust_boundaries", "attack_scenarios", "threat_tooling",
+        # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+        "mitigation_cutset", "privilege_minimization", "review_allocation",
         "spec_reconstruction",
         "adversary_hypotheses", "expected_policies",
         "message_catalog", "cross_instance_invariants",
@@ -261,7 +263,11 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 111
+    # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+    assert "mitigation-cutset.json" in _ARTIFACT_MAP
+    assert "privilege-minimization.json" in _ARTIFACT_MAP
+    assert "review-allocation.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 114
 
 
 def test_read_artifact_unknown() -> None:
@@ -861,7 +867,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 111
+        assert len(data["artifacts"]) == 114
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

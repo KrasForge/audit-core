@@ -2178,6 +2178,13 @@ class AttackTree:
 class AttackScenario:
     """One minimal set of leaf preconditions that achieves an attack-tree root."""
 
+    #: Stable ``SCN-###`` handle for this cut set, assigned in enumeration order.
+    #: The enumerator emitted anonymous rows, so every downstream consumer had to
+    #: invent its own key: the harness generator stamped ``H-unknown`` on all of
+    #: them (#3292), and the mitigation cut-set had nothing to point at when it
+    #: reported which path a fix severs. An id is what makes a cross-artefact
+    #: id-join possible at all. (#3376)
+    id: str = ""
     treeId: str = ""
     rootGoal: str = ""
     leaves: list[str] = field(default_factory=list)   # leaf goals in this cut set
@@ -2207,6 +2214,221 @@ class AttackScenarios(_Artefact):
     scenarios: list[AttackScenario] = field(default_factory=list)
     treesAnalyzed: int = 0
     truncated: list[str] = field(default_factory=list)  # tree ids skipped (too many leaves)
+    notes: str = ""
+
+
+# ── mitigation-cutset.json (the remediation dual of the attack tree, #3376) ──
+#
+# `logic/mitigation.py` (#2090) computes the smallest set of guards that breaks
+# every enumerated attack path — a minimal hitting set over the cut sets. It was
+# written, tested in isolation and then imported by nothing, so p2 built the tree
+# and the "what is the smallest fix set that breaks it" question had nowhere to
+# run. These models are the artefact that question now writes to.
+
+
+@dataclass
+class MitigationFix:
+    """One guard in the cut set, with the attack paths it severs."""
+
+    id: str = ""                                        # FIX-###
+    leaf: str = ""                                      # the leaf precondition it neutralizes
+    rank: int = 0                                       # 1 = severs the most paths
+    pathsSevered: int = 0
+    #: ``pathsSevered`` over the cuttable-path total, 0..1. The ranking key that
+    #: makes "this fix breaks four paths" outrank "this one breaks a single leaf".
+    coverage: float = 0.0
+    scenarioIds: list[str] = field(default_factory=list)
+    treeIds: list[str] = field(default_factory=list)
+    #: The most plausible path this fix severs (high | medium | low), so a guard
+    #: that closes an easy attack outranks one that closes only a hard one.
+    topPlausibility: str = ""
+    #: Paths this fix is the ONLY chosen guard for. Dropping it reopens them.
+    soleGuardFor: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MitigationPathCoverage:
+    """One enumerated attack path and the chosen guards that break it."""
+
+    scenarioId: str = ""                                # joins AttackScenario.id
+    treeId: str = ""
+    rootGoal: str = ""
+    plausibility: str = ""
+    leafCount: int = 0
+    severedBy: list[str] = field(default_factory=list)  # MitigationFix ids
+    #: False when the path carries no leaf precondition at all. Such a path is
+    #: unconditionally reachable, so no guard over the leaves can break it, and
+    #: reporting it as covered would be the lie this field exists to prevent.
+    cuttable: bool = True
+
+
+@dataclass
+class MitigationCutSet(_Artefact):
+    """The minimal set of guards that breaks every enumerated attack path (#3376).
+
+    Reads the ASP cut-set enumeration in ``attack-scenarios.json`` and answers its
+    dual. ``status`` is ``skipped`` when there is no enumeration to reason over,
+    so "no attack path was analysed" never reads as "no fix is needed".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    #: How the hitting set was found: ``exact`` (a provably minimum set),
+    #: ``greedy`` (an approximation past the solver's exact-search limit) or
+    #: ``trivial`` (nothing to cut). Pure Python either way. The solver in
+    #: ``logic/mitigation`` has no clingo path, so there is no optional binary
+    #: here to degrade on.
+    method: str = ""
+    optimal: bool = False
+    cutSetSize: int = 0
+    pathsAnalyzed: int = 0
+    pathsSevered: int = 0
+    pathsUncuttable: int = 0
+    fixes: list[MitigationFix] = field(default_factory=list)
+    pathCoverage: list[MitigationPathCoverage] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── privilege-minimization.json (least privilege over the role model, #3377) ─
+#
+# `logic/privilege.py` (#2091) minimizes a role's grant set against the actions
+# that role must keep performing. Nothing imported it, so "which grants are
+# excessive" stayed an eyeball question even though p1's control-plane scan
+# already records, per power, the guard that ties it to the role.
+
+
+@dataclass
+class RoleGrant:
+    """One capability a role holds, and whether an observed path requires it."""
+
+    capability: str = ""
+    #: The modifier or role check that attributes the capability to this role
+    #: (``onlyOwner``, ``onlyRole(MINTER_ROLE)``). Empty means no code path was
+    #: found that requires *this* role for it.
+    enforcedBy: str = ""
+    needed: bool = False
+    #: What the capability reaches: ``value`` | ``freeze`` | ``brick`` |
+    #: ``upgrade``, from the p2 privilege matrix plus the upgrade name test.
+    blastRadius: list[str] = field(default_factory=list)
+    instant: bool = False
+    timelocked: bool = False
+
+
+@dataclass
+class ExcessiveGrant:
+    """A capability a role holds that no observed path requires, with its reach."""
+
+    id: str = ""                                        # LP-###
+    role: str = ""
+    capability: str = ""
+    blastRadius: list[str] = field(default_factory=list)
+    #: 3 = reaches value or upgrade, 2 = can freeze or brick, 1 = neither.
+    blastRank: int = 0
+    instant: bool = False
+    timelocked: bool = False
+    rationale: str = ""
+
+
+@dataclass
+class RoleMinimization:
+    """The least-privilege result for one role."""
+
+    role: str = ""
+    trustLevel: str = ""
+    #: ``code-enforced`` when at least one of the role's powers carries a guard,
+    #: ``declared-only`` when none does. A declared-only role cannot be minimized
+    #: (nothing observed requires any of its grants), so its whole grant set would
+    #: otherwise read as excessive, which is a detection gap and not a finding.
+    evidence: str = ""
+    grantedCount: int = 0
+    neededCount: int = 0
+    grants: list[RoleGrant] = field(default_factory=list)
+    overBroad: list[str] = field(default_factory=list)
+    removableEscalation: list[str] = field(default_factory=list)
+    isLeastPrivilege: bool = False
+    note: str = ""
+
+
+@dataclass
+class PrivilegeMinimization(_Artefact):
+    """Least-privilege minimization over the p1/p2 role and capability model (#3377).
+
+    ``status`` is ``skipped`` when the control-plane scan produced no actor, so an
+    empty excess list means "every grant is code-enforced" and never "nobody
+    looked".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    rolesAnalyzed: int = 0
+    roles: list[RoleMinimization] = field(default_factory=list)
+    excessiveGrants: list[ExcessiveGrant] = field(default_factory=list)
+    #: Roles whose every power is declared rather than code-enforced. Their
+    #: grants are UNKNOWN, not excessive.
+    unverifiedRoles: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── review-allocation.json (review effort under a budget, #3378) ────────────
+#
+# `logic/review_allocation.py` (#2094) is an exact 0/1 knapsack over the review
+# lanes. Nothing imported it, so the review plan said WHAT to review and no tool
+# said how much of a finite budget each locus gets.
+
+
+@dataclass
+class AllocatedLocus:
+    """One review-queue locus, its risk weight, its cost, and whether it is funded."""
+
+    entryPoint: str = ""                                # joins ReviewQueueEntry.entryPoint
+    priority: int = 0
+    risk: int = 0
+    hours: int = 0
+    #: ``risk / hours``. Reported because it is what makes the allocation
+    #: readable: the funded set is the high-density head of the queue.
+    riskDensity: float = 0.0
+    funded: bool = False
+    lane: str = ""
+    #: Why the risk weight is what it is, one phrase per contribution. An
+    #: unexplained weight is a number the reviewer cannot argue with.
+    drivers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaneBudget:
+    """The funded hours and risk that roll up to one review lane."""
+
+    lane: str = ""
+    hours: int = 0
+    loci: int = 0
+    risk: int = 0
+
+
+@dataclass
+class ReviewAllocation(_Artefact):
+    """Risk-weighted review-effort allocation under a time budget (#3378).
+
+    ``status`` is ``skipped`` when the review queue is empty, so an empty
+    allocation is never mistaken for "nothing needs reviewing".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    budgetHours: int = 0
+    hoursAllocated: int = 0
+    hoursUnallocated: int = 0
+    lociTotal: int = 0
+    lociFunded: int = 0
+    riskTotal: int = 0
+    riskCovered: int = 0
+    #: ``riskCovered`` over ``riskTotal``, 0..1.
+    riskCoverage: float = 0.0
+    allocations: list[AllocatedLocus] = field(default_factory=list)
+    laneBudget: list[LaneBudget] = field(default_factory=list)
+    deferred: list[str] = field(default_factory=list)
+    #: Set when the budget or the queue was clamped before the solve. The
+    #: allocation is then over a subset, which a reader must be told.
+    coverageLimitation: str = ""
     notes: str = ""
 
 
@@ -4657,6 +4879,11 @@ class Report(_Artefact):
     # value-flow.json (compatibility matrix, approval/Permit2 exposure, signature
     # semantics, return-value sites); empty when p1 found no such risks. (#1297)
     tokenCompatibility: dict = field(default_factory=dict)
+    # 8C.10 — the p2 minimal mitigation cut-set folded in from
+    # mitigation-cutset.json: "these N guards break M of the enumerated attack
+    # paths". Empty when p2.12 produced no cut set, so the section renders only on
+    # real signal, exactly like the two folds above it. (#3376)
+    mitigationCutSet: dict = field(default_factory=dict)
     # 8C.9 — degradation provenance for the report artefact: what actually ran
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
@@ -5270,6 +5497,13 @@ class Remediation(_Artefact):
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
+    # 9A.6 — the p2 mitigation cut-set carried in as a fix ORDER: the guard that
+    # severs the most enumerated attack paths first. Deliberately a separate list
+    # rather than an annotation on `fixes`: a cut-set entry is an attack-tree
+    # leaf, `fixes` is keyed by finding id, and joining two id-spaces that never
+    # intersect is how a 0%-hit-rate join gets shipped. Empty when p2.5 produced
+    # no cut set. (#3376)
+    mitigationPriority: list[dict] = field(default_factory=list)
     # 9B — semi-automated fix-diff review
     review: RemediationReview = field(default_factory=RemediationReview)
     # 9C — manual finalisation

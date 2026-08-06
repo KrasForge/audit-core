@@ -27,6 +27,9 @@ from audit_core.models import (
     ToolRun,
     TraceLink,
 )
+from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+    report_section as mitigation_report_section,
+)
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
@@ -817,6 +820,7 @@ def run_manual_report_writing(
     *,
     exploit_chains: dict | None = None,
     value_flow: dict | None = None,
+    mitigation_cutset: dict | None = None,
     output_dir: Path | None = None,
 ) -> Report:
     """Phase 8C orchestrator — assemble the final report."""
@@ -862,6 +866,15 @@ def run_manual_report_writing(
     _log("── 8C.8 Token & Signature Compatibility ──")
     token_compatibility = build_token_compatibility(value_flow)
 
+    # 8C.10 — the p2 mitigation cut-set. Third fold of the same shape as 8C.7
+    # and 8C.8: an upstream producer that computed the right thing and had no
+    # reader. (#3376)
+    _log("── 8C.10 Mitigation Cut-Set ──")
+    mitigation_section = mitigation_report_section(mitigation_cutset)
+    if mitigation_section:
+        _log(f"folded the mitigation cut-set into the report: "
+             f"{mitigation_section['summary']}")
+
     # 8C.9 — degradation provenance for the report itself. `Report.provenance`
     # existed and was never populated, so the second half of the renderer's
     # `_coverage_limitation_lines` (#1290) was dead: neither source produced a
@@ -881,6 +894,7 @@ def run_manual_report_writing(
         traceability=traceability,
         chainedExploits=chained_exploits,
         tokenCompatibility=token_compatibility,
+        mitigationCutSet=mitigation_section,
         provenance=provenance,
     )
 

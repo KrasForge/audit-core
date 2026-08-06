@@ -124,6 +124,10 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # The three p2 ASP optimizers, wired (#3376, #3377, #3378).
+            "mitigation-cutset.json",
+            "privilege-minimization.json",
+            "review-allocation.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

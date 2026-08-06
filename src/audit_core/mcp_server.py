@@ -1674,6 +1674,100 @@ async def attack_scenarios(
 
 
 @mcp.tool()
+async def mitigation_cutset(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.12 — Minimal mitigation cut-set over the enumerated attack paths.
+
+    attack-scenarios.json says which minimal leaf-sets achieve each attacker
+    goal. This answers the dual: the smallest set of guards that breaks every one
+    of those paths, with each guard ranked by how many paths it severs, so a fix
+    that closes four paths outranks one that closes a single leaf. Its output
+    feeds p9 fix prioritisation and the p8 report. No optional solver is
+    involved: the hitting-set search is pure Python, exact for a real attack
+    tree's candidate set and greedy beyond that. Skips with a reason when there
+    is no enumeration to reason over. Writes
+    p2_threat_modeling/mitigation-cutset.json. (#3376, #2090)
+    """
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+        run_mitigation_cutset,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    scenarios = _upstream(o, "p2_threat_modeling", "attack-scenarios.json")
+    result = run_mitigation_cutset(scenarios or None)
+    return await _write_and_return(
+        p2 / "mitigation-cutset.json",
+        _stamped("mitigation_cutset", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def privilege_minimization(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.13 — Least-privilege minimization over the role/capability model.
+
+    Joins p1's control-plane scan (which power each role holds, and the modifier
+    or role check that ties it there) to p2's privilege matrix (what each power
+    reaches) and reports the capabilities a role holds that no code-enforced path
+    requires, ranked by blast radius: reaching value or an upgrade outranks
+    freeze or brick. A role whose every power is merely declared is reported as
+    unverified rather than wholly excessive, because that is a gap in the scan
+    and not a finding. Writes p2_threat_modeling/privilege-minimization.json.
+    (#3377, #2091)
+    """
+    from audit_core.phases.p2_threat_modeling.privilege_minimization import (
+        run_privilege_minimization,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_privilege_minimization(actors or None, tm or None)
+    return await _write_and_return(
+        p2 / "privilege-minimization.json",
+        _stamped("privilege_minimization", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def review_allocation(
+    repo: str,
+    output_dir: str | None = None,
+    budget_hours: int = 40,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.14 — Allocate a finite review budget across the review queue.
+
+    The review plan says what Phase 4 should look at; this decides how much of
+    budget_hours each locus gets, by maximising risk-weighted coverage (an exact
+    0/1 knapsack). Risk comes from the queue's own priority tier plus the hazard
+    signals the entry carries, and from a p3 triage lead where one already points
+    at the locus. Every weight ships with the reasons that produced it. Halving
+    the budget concentrates the funded set on the highest risk-density loci.
+    Writes p2_threat_modeling/review-allocation.json. (#3378, #2094)
+    """
+    from audit_core.phases.p2_threat_modeling.review_allocation import (
+        run_review_allocation,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    triage = _upstream(o, "p3_automated_triage", "triage.json")
+    result = run_review_allocation(
+        tm or None, budget_hours=budget_hours, triage=triage or None)
+    return await _write_and_return(
+        p2 / "review-allocation.json",
+        _stamped("review_allocation", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def threat_tooling(
     repo: str,
     output_dir: str | None = None,
@@ -3423,6 +3517,15 @@ async def lane_briefing(
             o, "p2_threat_modeling", "adversary-hypotheses.json",
         ) or None,
         taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
+        # The two p2 optimizers: the excess-privilege set becomes an
+        # access-control lead, the allocation makes each lane budget-aware.
+        # (#3377, #3378)
+        privilege=_upstream(
+            o, "p2_threat_modeling", "privilege-minimization.json",
+        ) or None,
+        allocation=_upstream(
+            o, "p2_threat_modeling", "review-allocation.json",
+        ) or None,
         output_dir=p4,
     )
     return await _write_and_return(
@@ -5532,9 +5635,13 @@ async def report_write(
     # p1 value-flow weird-ERC20 / token-compatibility analysis — folded into
     # report.json's tokenCompatibility section; absent → clean no-op (#1297)
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    # p2.12 mitigation cut-set — the "these N guards break M paths" section;
+    # absent → clean no-op (#3376)
+    cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm,
-        exploit_chains=ec, value_flow=value_flow, output_dir=p8,
+        exploit_chains=ec, value_flow=value_flow,
+        mitigation_cutset=cutset, output_dir=p8,
     )
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _upstream(o, "p8_reporting", "report.json")
@@ -5633,6 +5740,9 @@ async def remediation_check(
     # Parity with the CLI: validated-findings.json carries the PoCs that
     # verify_fixes re-executes; without it the MCP path skips PoC re-run.
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
+    # absent → clean no-op. (#3376)
+    cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
     # Degrade like the CLI does: `deployment_info` is optional by construction
     # (`verify_deployment({})` returns an all-unverified block by design,
     # #1223), so a missing or malformed file must not abort the whole phase.
@@ -5662,6 +5772,7 @@ async def remediation_check(
         triage_results=triage,
         validated_findings=validated,
         prior_review=(existing_rem or {}).get("review"),
+        mitigation_cutset=cutset or None,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,
@@ -6082,6 +6193,9 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "zk-provenance.json": ("p1_fingerprinting", "ZK circuit / verifier provenance"),
     "known-exploit-matches.json": ("p1_fingerprinting", "Matches against historical DeFi exploits"),
     "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
+    "mitigation-cutset.json": ("p2_threat_modeling", "Minimal mitigation cut-set: the smallest guard set that breaks every enumerated attack path, ranked by paths severed (#3376)"),
+    "privilege-minimization.json": ("p2_threat_modeling", "Least privilege: capabilities a role holds that no code-enforced path requires, ranked by blast radius (#3377)"),
+    "review-allocation.json": ("p2_threat_modeling", "Review-effort allocation: risk-weighted budget per lane/locus under a reviewer-hour budget (#3378)"),
     "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
     "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
     "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
