@@ -41,6 +41,7 @@
     "hitRate": "",
     "falsePositiveRate": ""
   },
+  "mitigationPriority": [],
   "review": {
     "reviews": [
       {

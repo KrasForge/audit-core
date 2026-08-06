@@ -205,6 +205,24 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("async_composition", "p4_manual_review",
                      "async-composition.json", required=True,
                      produced_by="async-composition"),
+            # The two p2 optimizers are the exception to the paragraph above:
+            # they are NEW producers (#3377/#3378), so requiring them would stamp
+            # every run that predates them incomplete, and `validate` errors on a
+            # surviving stamp. Their absence really is "this tool did not exist
+            # when the run was made", which is not the gap the stamp exists to
+            # report. Optional until an audit is expected to run them.
+            Artifact("privilege", "p2_threat_modeling",
+                     "privilege-minimization.json",
+                     produced_by="privilege-minimization"),
+            Artifact("allocation", "p2_threat_modeling", "review-allocation.json",
+                     produced_by="review-allocation"),
+            # The surface map p1 builds *for* the reentrancy-composition lane.
+            # It was surfaced as an `audit://` resource and routed to nothing,
+            # so whether the lane that owns the hazard ever saw it rested on the
+            # agent choosing to pull the resource. (#3391)
+            Artifact("read_only_reentrancy", "p1_fingerprinting",
+                     "read-only-reentrancy.json", required=True,
+                     produced_by="read-only-reentrancy"),
             # #3368: four lifecycle / composition artifacts that were surfaced
             # in the `audit://` resource map and routed nowhere, so whether the
             # reviewing lane saw them depended on the agent pulling the
@@ -243,6 +261,143 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 5B.5 — the weird-token differential harness. #3301's own body states
+    # the dependency ("depends on token_compatibility_matrix to decide WHICH
+    # dimensions apply, rather than running every mock blindly") and nothing
+    # declared it, so the harness read only the aggregate copy and a run of the
+    # dedicated producer routed nothing. Both homes of the matrix are declared;
+    # neither is `required`, because the routing decision is already reported in
+    # the artifact itself — `matrixSource` names which artifact answered and
+    # `summary.routedByMatrix` is False for the blind fallback, so "no matrix
+    # reached us" is legible without a degrade stamp. (#3391)
+    "differential_harness": PhaseInputSpec(
+        key="differential_harness",
+        output_phase="p5_dynamic_analysis",
+        output_file="differential-harness.json",
+        cli_handler="_cmd_differential_harness",
+        mcp_tool="differential_harness",
+        artifacts=(
+            Artifact("token_compat", "p1_fingerprinting",
+                     "token-compatibility.json",
+                     produced_by="token-compatibility-matrix"),
+            Artifact("composability", "p1_fingerprinting", "composability.json",
+                     produced_by="composability-scan"),
+            # The lowered p2 scenarios the harness replays against each token
+            # pair (#3320). Also undeclared, and for the same reason the matrix
+            # was: an input read by both entrypoints but named in neither spec
+            # is one a later edit can drop from one side alone.
+            Artifact("seeds", "p5_dynamic_analysis", "scenario-seeds.json",
+                     produced_by="scenario-seeds"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 8C — report writing. Declared for the reason #3307 exists: an
+    # artifact with no declared consumer can go vacuous for months with nothing
+    # noticing. The load-bearing one here is the assume-guarantee residue
+    # (#3364/#3366) — an external callee's guarantee and a counterparty chain's
+    # emitting handler are undischargeable by definition, so the report is the
+    # ONLY place a residual trust assumption does any good, and a report that
+    # silently drops it states an unqualified result where a conditional one is
+    # true.
+    #
+    # Both A-G inputs are optional on purpose: a target with no external call
+    # and no bridge legitimately produces neither, and requiring them would
+    # stamp every such run incomplete. The p6/p7/p8 inputs the report is
+    # assembled FROM stay required.
+    "report_write": PhaseInputSpec(
+        key="report_write",
+        output_phase="p8_reporting",
+        output_file="report.json",
+        cli_handler="_cmd_report_write",
+        mcp_tool="report_write",
+        artifacts=(
+            Artifact("report_prep", "p8_reporting", "report-prep.json",
+                     required=True, produced_by="report-prep"),
+            Artifact("report_validation", "p8_reporting", "report-validation.json",
+                     required=True, produced_by="report-validation"),
+            Artifact("triaged_findings", "p7_severity_triage",
+                     "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     required=True, produced_by="validated-findings"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            Artifact("exploit_chains", "p6_exploit_development",
+                     "exploit-chains.json"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json"),
+            Artifact("disclosure", "p8_reporting", "disclosure.json"),
+            Artifact("interface_contracts", "p5_dynamic_analysis",
+                     "interface-contracts.json",
+                     produced_by="interface-contracts"),
+            Artifact("bridge_contracts", "p5_dynamic_analysis",
+                     "bridge-interface-contracts.json",
+                     produced_by="bridge-contracts"),
+            # Its own prior output, merged into on a re-run so auditor prose
+            # survives — absence is the normal first-run state.
+            Artifact("existing_report", "p8_reporting", "report.json"),
+        ),
+        gate=GATE_REFUSE,
+    ),
+    # Phase 5 — interface contracts (#3364). GATE_DEGRADE: the contract set is a
+    # map of what the protocol relies on, and a partial map is still worth
+    # having. Every input is required because each producer writes its artifact
+    # unconditionally, so an absent one means that producer never ran, which is
+    # a real gap and not a target with nothing to say.
+    "interface_contracts": PhaseInputSpec(
+        key="interface_contracts",
+        output_phase="p5_dynamic_analysis",
+        output_file="interface-contracts.json",
+        cli_handler="_cmd_interface_contracts",
+        mcp_tool="interface_contracts",
+        artifacts=(
+            Artifact("composability", "p1_fingerprinting",
+                     "composability-assumptions.json",
+                     required=True, produced_by="return-value-assumptions"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("token_compatibility", "p1_fingerprinting",
+                     "token-compatibility.json",
+                     required=True, produced_by="token-compatibility"),
+            Artifact("assumption_liveness", "p2_threat_modeling",
+                     "assumption-liveness.json",
+                     required=True, produced_by="assumption-liveness"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            # Auditor-authored, not phase output: a run where nobody declared a
+            # callee guarantee is the normal case, so never required.
+            Artifact("overrides", "p5_dynamic_analysis",
+                     "interface-contract-overrides.json"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5 — the cross-chain A-G pair (#3366). GATE_DEGRADE for the same
+    # reason, plus one specific to this tool: `message-lifecycle.json` is the
+    # only source of packet fields, so without it the tool reports
+    # not-applicable rather than silently finding nothing.
+    "bridge_contracts": PhaseInputSpec(
+        key="bridge_contracts",
+        output_phase="p5_dynamic_analysis",
+        output_file="bridge-interface-contracts.json",
+        cli_handler="_cmd_bridge_contracts",
+        mcp_tool="bridge_contracts",
+        artifacts=(
+            Artifact("message_lifecycle", "p2_threat_modeling",
+                     "message-lifecycle.json",
+                     required=True, produced_by="message-lifecycle"),
+            Artifact("cross_chain_code_scan", "p2_threat_modeling",
+                     "cross-chain-code-scan.json",
+                     required=True, produced_by="cross-chain-code-scan"),
+            Artifact("oapp_integration", "p2_threat_modeling",
+                     "oapp-integration-misuse.json",
+                     produced_by="oapp-integration-misuse"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
     # queue (#3315); without them the imperative path runs alone, which is the
     # prior behaviour, so DEGRADE rather than REFUSE.
@@ -255,6 +410,197 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         artifacts=(
             Artifact("correlation", "p3_automated_triage", "correlation.json",
                      required=True, produced_by="correlate"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # ── #3376/#3377/#3378: the three ASP optimizers, wired ────────────────
+    #
+    # `logic/mitigation`, `logic/privilege` and `logic/review_allocation` were
+    # each written, unit-tested and then imported by nothing: p2 built the attack
+    # tree, the role model and the review queue, and the three "what is the
+    # optimum over this" questions had no reachable surface. Declaring the
+    # upstream edge here is what makes the existing gate apply to them, so a cut
+    # set computed over an enumeration that never ran is stamped rather than
+    # reported as an answer.
+
+    # Phase 2.12 — the minimal mitigation cut-set. GATE_DEGRADE: an absent
+    # enumeration is already reported as status=skipped by the producer itself,
+    # so the stamp adds provenance rather than a second refusal.
+    "mitigation_cutset": PhaseInputSpec(
+        key="mitigation_cutset",
+        output_phase="p2_threat_modeling",
+        output_file="mitigation-cutset.json",
+        cli_handler="_cmd_mitigation_cutset",
+        mcp_tool="mitigation_cutset",
+        artifacts=(
+            Artifact("attack_scenarios", "p2_threat_modeling",
+                     "attack-scenarios.json",
+                     required=True, produced_by="attack-scenarios"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 2.13 — least privilege. actors.json is the role to capability map and
+    # is load-bearing; threat-model.json only supplies what each capability
+    # reaches, so a run without it is narrower rather than wrong.
+    "privilege_minimization": PhaseInputSpec(
+        key="privilege_minimization",
+        output_phase="p2_threat_modeling",
+        output_file="privilege-minimization.json",
+        cli_handler="_cmd_privilege_minimization",
+        mcp_tool="privilege_minimization",
+        artifacts=(
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     required=True, produced_by="control-plane-scan"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 2.14 — review-effort allocation. triage.json is deliberately optional:
+    # the allocator sits at the p2 to p4 seam and must work when run before p3,
+    # which is the common case. It only lifts a locus a lead already points at.
+    "review_allocation": PhaseInputSpec(
+        key="review_allocation",
+        output_phase="p2_threat_modeling",
+        output_file="review-allocation.json",
+        cli_handler="_cmd_review_allocation",
+        mcp_tool="review_allocation",
+        artifacts=(
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="review-planning"),
+            Artifact("triage", "p3_automated_triage", "triage.json",
+                     produced_by="triage-output"),
+        ),
+        scalar_args=("budget_hours",),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5 — invariant derivation. Declared because the DYNAMIC half of it had
+    # no supplier: neither entrypoint passed `state_samples=` or
+    # `writes_by_function=`, so the miner, the octagon pack and the Houdini gate
+    # ran on nothing in every real pipeline run. scope.json binds the deployed
+    # address the on-chain samplers read, visualizations.json names the storage
+    # slots so a sampled cell is `fees` rather than `slot_3`, and fork-delta.json
+    # supplies the changed surface the mined predicates are ranked against.
+    # GATE_DEGRADE: each of the three only makes the derivation richer, and a
+    # source-only target legitimately has none of them. (#3353, #3354)
+    "derive_invariants": PhaseInputSpec(
+        key="derive_invariants",
+        output_phase="p5_dynamic_analysis",
+        output_file="invariant-derivation.json",
+        cli_handler="_cmd_derive_invariants",
+        mcp_tool="derive_invariants",
+        artifacts=(
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     produced_by="value-flow-scan"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("visualizations", "p1_fingerprinting", "visualizations.json",
+                     produced_by="storage-layout-viz"),
+            Artifact("fork_delta", "p1_fingerprinting", "fork-delta.json",
+                     produced_by="fork-delta"),
+        ),
+        scalar_args=("rpc_url", "blocks", "tx_hashes", "skip_tools"),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5B — the invariant suite. The discharge→harness edge (#3369): before
+    # it was declared here, `invariant_discharge` classified every candidate
+    # (tautology / contradiction / contingent) and NOTHING consumed the verdict.
+    # The artefact was on the `audit://` resource map, so the filter existed only
+    # as something the agent might remember to apply — and a fuzzed tautology is
+    # both wasted campaign budget and a false green. GATE_DEGRADE, because z3 is
+    # optional: with no discharge the suite runs unfiltered, which is the prior
+    # behaviour and not a regression.
+    "invariant_suite": PhaseInputSpec(
+        key="invariant_suite",
+        output_phase="p5_dynamic_analysis",
+        output_file="invariant-suite.json",
+        cli_handler="_cmd_invariant_suite",
+        mcp_tool="invariant_suite",
+        artifacts=(
+            Artifact("consolidated", "p5_dynamic_analysis",
+                     "invariants-consolidated.json",
+                     required=True, produced_by="consolidate-invariants"),
+            # Optional on purpose: `invariant_discharge` no-ops without z3, so
+            # requiring it would gate the whole 5B lane on an optional solver.
+            Artifact("discharge", "p5_dynamic_analysis", "invariant-discharge.json",
+                     produced_by="invariant-discharge"),
+        ),
+        scalar_args=("target_type", "pragma"),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 2.13 — Design-level model checking (#3362). The whole modelcheck
+    # track was built, tested, and read by nothing; declaring its inputs here is
+    # what makes the flow visible to the linter instead of dead output.
+    # GATE_DEGRADE: a model built from fewer artefacts is thinner but still
+    # produced, and `modelSources.missingUpstream` names every producer that
+    # contributed nothing, so a thin model reads as "the upstream did not run"
+    # rather than "the target has no surface".
+    "design_model_check": PhaseInputSpec(
+        key="design_model_check",
+        output_phase="p2_threat_modeling",
+        output_file="design-model-check.json",
+        cli_handler="_cmd_design_model_check",
+        mcp_tool="design_model_check",
+        artifacts=(
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json",
+                     required=True, produced_by="expected-policies"),
+            # The load-bearing one: the reachability pass (#3363) has nothing to
+            # quantify over without the extracted machine, so an absent
+            # state-machine artefact means the AG(EF exit) half silently answers
+            # nothing at all.
+            Artifact("state_machine", "p2_threat_modeling",
+                     "state-machine-analysis.json",
+                     required=True, produced_by="state-machine-analysis"),
+            Artifact("attack_surface", "p1_fingerprinting", "attack-surface.json",
+                     required=True, produced_by="fingerprinting-questions"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json"),
+        ),
+        scalar_args=("skip_tools",),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5 — the design-to-code temporal lowering (#3355). The consumer edge
+    # that keeps design_model_check from being a producer with no reader:
+    # temporal-invariants.json is itself read by consolidate_invariants, so a
+    # design-level property reaches the harness rather than stopping at p2.
+    "temporal_invariants": PhaseInputSpec(
+        key="temporal_invariants",
+        output_phase="p5_dynamic_analysis",
+        output_file="temporal-invariants.json",
+        cli_handler="_cmd_temporal_invariants",
+        mcp_tool="temporal_invariants",
+        artifacts=(
+            Artifact("design_model_check", "p2_threat_modeling",
+                     "design-model-check.json",
+                     required=True, produced_by="design-model-check"),
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5B.8 — Scenario seed sequences. `scenario-harnesses.json` had a
+    # producer (an MCP tool at p2) and, for a while, a lowering module with no
+    # tool, no subcommand and no importer: 44 scenarios distilled from 15
+    # artifacts, and nothing in the pipeline could reach the code that compiles
+    # them. Declaring the consumer is what makes the gate apply, so a run whose
+    # p2 never produced scenarios is stamped rather than reported as "0 seeds".
+    # GATE_DEGRADE: seeds are an accelerant for the fuzz campaign, not a number a
+    # client acts on, so a run without them is thinner and not wrong. (#3320)
+    "scenario_seeds": PhaseInputSpec(
+        key="scenario_seeds",
+        output_phase="p5_dynamic_analysis",
+        output_file="scenario-seeds.json",
+        cli_handler="_cmd_scenario_seeds",
+        mcp_tool="scenario_seeds",
+        artifacts=(
+            Artifact("harnesses", "p2_threat_modeling", "scenario-harnesses.json",
+                     required=True, produced_by="scenario-harness"),
         ),
         gate=GATE_DEGRADE,
     ),
@@ -425,6 +771,13 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             # Its own prior output, merged into on a re-run — absence is the
             # normal first-run state, so never required.
             Artifact("existing_remediation", "p9_remediation", "remediation.json"),
+            # The p2 cut-set, carried in as 9A.6's coverage-ranked fix order.
+            # Optional for the same reason the two lane_briefing entries above
+            # are: it is a new producer, and requiring it would stamp every run
+            # that predates it. (#3376)
+            Artifact("mitigation_cutset", "p2_threat_modeling",
+                     "mitigation-cutset.json",
+                     produced_by="mitigation-cutset"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
     ),

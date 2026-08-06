@@ -434,13 +434,15 @@ class TestLeadsBySource:
     def test_every_routed_feed_has_a_row_even_at_zero(self) -> None:
         """A source missing from the map and a source that produced nothing must
         not look the same, which is the "empty != clean" rule applied to the
-        briefing's own inputs. This also pins the eleven-producer count the
+        briefing's own inputs. This also pins the fourteen-producer count the
         routed-feed module comment states: a feed added without a row here (or
         the reverse) is exactly the drift that comment exists to catch."""
         summary = build_briefing([], build_protocol_model())["summary"]
         assert set(summary["leadsBySource"]) == {
             "surface-sweep", "async-composition", "adversary-hypotheses",
-            "taint-flows", "known-exploits", "expected-policies",
+            "taint-flows", "known-exploits",
+            "excessive-privilege", "review-allocation", "read-only-reentrancy",
+            "expected-policies",
             "message-lifecycle", "oapp-integration-misuse", "config-interactions",
             "lifecycle-review", "value-flow-completeness",
         }

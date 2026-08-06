@@ -91,7 +91,11 @@ class _Join:
 # exits non-zero and gates CI. They are excluded from the join rather than
 # guessed at: an id-space this check cannot resolve yields no signal, not a
 # false alarm. (#2377)
-_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge")
+# ``2m`` joins them with the same shape: a design-level model-check
+# counterexample (#3362) carries the violated temporal property as its
+# ``sourceId``, because there is no p4 finding behind it -- the bug was found
+# in the protocol model before anybody read the code.
+_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge", "2m")
 
 
 # The finding threaded down the pipeline: manual review → exploitation →
@@ -128,6 +132,39 @@ _JOINS: tuple[_Join, ...] = (
         "remediation→report",
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
+    ),
+    # The three p2 optimizers (#3376/#3377/#3378). Each consumer lists EVERY
+    # producer item, not only the interesting ones — every enumerated path, every
+    # analysed role, every queued locus — so a healthy run resolves 100% and the
+    # dead-output check stays quiet. A consumer that listed only its excesses
+    # would report the tightly-scoped roles as unread output, training the reader
+    # to ignore the one check whose job is catching a real broken join.
+    _Join(
+        "mitigation→attack-scenarios",
+        "p2_threat_modeling/mitigation-cutset.json", "pathCoverage", "scenarioId",
+        "p2_threat_modeling/attack-scenarios.json", "scenarios", "id",
+    ),
+    _Join(
+        "privilege→actors",
+        "p2_threat_modeling/privilege-minimization.json", "roles", "role",
+        "p1_fingerprinting/actors.json", "actors", "name",
+    ),
+    _Join(
+        "review-allocation→review-queue",
+        "p2_threat_modeling/review-allocation.json", "allocations", "entryPoint",
+        "p2_threat_modeling/threat-model.json", "reviewQueue", "entryPoint",
+    ),
+    # Not a finding hop: the p5 discharge→harness gate (#3369). `invariant_suite`
+    # records one decision per candidate it gated, carrying the discharge verdict
+    # id it matched, so this join is what proves the verdicts were actually
+    # consumed rather than merely published on the resource map. A verdict no
+    # decision names shows up as a dead output, which is the exact shape the
+    # un-enforced hand-off took before the gate existed.
+    _Join(
+        "discharge→harness",
+        "p5_dynamic_analysis/invariant-suite.json",
+        "dischargeGate.decisions", "verdictId",
+        "p5_dynamic_analysis/invariant-discharge.json", "verdicts", "id",
     ),
     # ── producer → lane-briefing (#3368, #3370) ─────────────────────────
     #
@@ -236,17 +273,27 @@ def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
 
 
 def _list_at(data: object, list_field: str) -> list[dict]:
-    """The dict items at ``list_field``, which may be a nested ``a[].b`` path.
+    """The dict items at ``list_field``, which may be dotted and/or nested.
 
-    Flat is the common case and stays a plain lookup. The nested form exists
-    because the lane briefing groups its leads per lane, so the items a join
-    needs live at ``laneBriefings[].leads`` rather than at any top-level
-    key. (#3368)
+    Three shapes, because a join needs to reach whatever list the producer
+    naturally writes rather than forcing every artefact to hoist one to the root:
+
+    * ``"findings"`` — flat, and the common case;
+    * ``"dischargeGate.decisions"`` — a dotted walk into a summary block. Every
+      join used to name a top-level list, which forced an artefact that wanted to
+      be join-checked to copy its id list up to the root even when the natural
+      shape is a block holding it, and a hoisted duplicate is one more thing that
+      can disagree with the block it was copied from (#3369);
+    * ``"laneBriefings[].leads"`` — a flatten *across* a list of rows, because the
+      lane briefing groups its leads per lane, so the items a join needs live one
+      list inside another and no dotted walk can reach them (#3368).
     """
-    if not isinstance(data, dict):
-        return []
     head, sep, tail = list_field.partition("[].")
-    items = data.get(head)
+    items: object = data
+    for part in head.split("."):
+        if not isinstance(items, dict):
+            return []
+        items = items.get(part)
     if not isinstance(items, list):
         return []
     rows = [i for i in items if isinstance(i, dict)]

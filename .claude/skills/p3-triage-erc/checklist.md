@@ -6,12 +6,13 @@ Call `set_phase("p3-scan:erc")` first. **Run every tool below whose precondition
 
 > **Subphase of `p3-triage`.** These are the `p3-scan:erc` gated detectors. They already run as part of `scan_all` in the parent `p3-triage` skill — opt into this group with `set_phase("p3-scan:erc")` only for a **targeted re-run** of just these detectors. **Applies when** the target implements token standards — ERC-20 / permit / EIP-2612 / ERC-4626 vaults / NFTs (721/1155) / ERC-3009 / ERC-2771 / xERC20 / token-bound accounts / signature flows.
 
-## MCP tools (12)
+## MCP tools (13)
 
 - [ ] `async_vault_scan` — Phase 3.1.38: ERC-7540 async-vault safety (double-claim, controller auth, request-vs-claim pricing).
 - [ ] `erc20_scan` — Phase 3.1.27: ERC20 return-value safety (unchecked transfer / transferFrom / approve).
 - [ ] `erc2771_scan` — Phase 3.1.46b: ERC-2771 trusted-forwarder context spoofing (inconsistent _msgSender()/raw msg.sender identity, settable/over-trusted forwarder, _msgSender()/_msgData() override with no minimum-calldata-length guard).
 - [ ] `erc3009_scan` — Phase 3.1.46: ERC-3009 transferWithAuthorization safety (front-runnable integrator submit, authorization nonce not consumed, validity window not enforced).
+- [ ] `erc777_scan` — Phase 3.1.64: ERC-777 hook reentrancy (the imBTC / Lendf.me vector), where a line that reads like a benign ERC-20 transfer runs the counterparty tokensReceived / tokensToSend hook before it returns.
 - [ ] `nft_scan` — Phase 3.1.20: NFT safety (safe-mint reentrancy, ERC1155 batch length mismatch).
 - [ ] `permit_scan` — Phase 3.1.48: Permit2 + EIP-2612 permit safety (SignatureTransfer nonce not consumed, witness unbound, AllowanceTransfer expiration ignored, EIP-2612 permit-then-act front-run DoS).
 - [ ] `signature_scan` — Phase 3.1.6 — EIP-712 signature replay (missing chainId, nonce, deadline).

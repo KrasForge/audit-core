@@ -115,9 +115,16 @@ class TestRegistry:
             # p4 briefing + convergence (#3298, #3299).
             "lane-briefing.json",
             "lane-convergence.json",
-            # p5 differential + metamorphic (#3301, #3303).
+            # p5 differential + metamorphic (#3301, #3303), and the
+            # reference-implementation cross-check whose oracle is an
+            # independent exact reimplementation (#3371).
             "differential-harness.json",
+            "reference-differential.json",
             "metamorphic.json",
+            # p5 scenario seed sequences (#3320) — the artefact existed before
+            # the module was reachable from any tool, so it had no renderer and
+            # would have written JSON with no .md sibling.
+            "scenario-seeds.json",
             # Real-bug benchmark (#3305).
             "bugbench.json",
             # p5 cross-phase invariant consolidation (#3312) and the suite it
@@ -128,6 +135,18 @@ class TestRegistry:
             # its p5 siblings that was never rendered, so whether it was
             # scaffolded / wired / not-applicable was raw-JSON-only (#3370).
             "two-instance-harness.json",
+            # The three p2 ASP optimizers, wired (#3376, #3377, #3378).
+            "mitigation-cutset.json",
+            "privilege-minimization.json",
+            "review-allocation.json",
+            # The design-level model-checking track, wired into p2 (#3362), and
+            # the design-to-code lowering it feeds in p5 (#3355).
+            "design-model-check.json",
+            "temporal-invariants.json",
+            # p5 assume-guarantee: interface contracts + discharge (#3364) and
+            # the cross-chain A-G pair (#3366).
+            "interface-contracts.json",
+            "bridge-interface-contracts.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

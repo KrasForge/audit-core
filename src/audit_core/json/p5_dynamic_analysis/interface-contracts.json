@@ -1,0 +1,16 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "contracts": [],
+  "discharges": [],
+  "residualTrustAssumptions": [],
+  "findings": [],
+  "calleeGuarantees": [],
+  "internalCallees": 0,
+  "externalCallees": 0,
+  "unresolvedCallees": 0,
+  "discharged": 0,
+  "violated": 0,
+  "residual": 0,
+  "notes": ""
+}

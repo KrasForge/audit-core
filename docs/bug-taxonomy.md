@@ -3,7 +3,7 @@
 The catalogue of bug classes audit-core covers, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)**, the 70 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)**, the 72 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
 - **[phases.md](phases.md)**, the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).
@@ -60,6 +60,7 @@ callback.
 | Cross-contract reentrancy | Shared state re-entered via a second contract | reentrancy-composition lane, p5 |
 | Unsafe callback / hook | Attacker-controlled callback runs inside a critical section | `hook_scan`, `callback_auth_scan` |
 | Safe-mint / safe-transfer reentrancy | `onERC721Received` / `onERC1155Received` re-enters | `nft_scan` |
+| ERC-777 hook reentrancy | `tokensReceived` / `tokensToSend` fires inside a plain-looking transfer, or is callable directly | `erc777_scan`, `token_assumptions` |
 
 ## 2. Access control & authorization
 
@@ -256,6 +257,7 @@ reason when it does not.
 |---|---|---|
 | V4 hook safety | Callback auth, unsettled deltas, permission mismatch | `hook_scan` |
 | Transient storage (EIP-1153) | `tstore`/`tload` not cleared across the call | `transient_scan` |
+| Blob opcodes (EIP-4844) | `blobhash` returns 0 for an absent blob; `blobbasefee` is an unbounded market price | `blob_scan`, `bytecode_evm_analysis` |
 
 ## 19. Business logic & state machines
 

@@ -113,6 +113,8 @@ def test_all_tools_registered() -> None:
         "read_only_reentrancy", "permit2_scan", "integration_packs_scan",
         "composability_scan",
         "trust_boundaries", "attack_scenarios", "threat_tooling",
+        # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+        "mitigation_cutset", "privilege_minimization", "review_allocation",
         "spec_reconstruction",
         "adversary_hypotheses", "expected_policies",
         "message_catalog", "cross_instance_invariants",
@@ -121,6 +123,8 @@ def test_all_tools_registered() -> None:
         "boundary_analysis", "environment_audit", "threat_outputs",
         "vm_semantic_diff",
         "state_machine_analysis",
+        # The design-level model-checking track, wired at p2 (#3362).
+        "design_model_check",
         "message_lifecycle_analysis",
         "config_interaction_analysis",
         "oapp_integration_misuse_analysis",
@@ -146,9 +150,11 @@ def test_all_tools_registered() -> None:
         "hook_scan", "eip7702_scan", "aa_scan", "async_vault_scan",
         "restaking_scan", "intent_scan", "modular_account_scan",
         "tba_scan", "account_sig_scan", "xerc20_scan", "aa_ext_scan",
-        "erc3009_scan", "erc2771_scan", "safe_module_scan", "permit_scan",
+        "erc3009_scan", "erc2771_scan", "erc777_scan",
+        "safe_module_scan", "permit_scan",
         "token_standard_scan",
-        "checkpoint_scan", "transient_scan", "attested_settlement_scan",
+        "checkpoint_scan", "transient_scan", "blob_scan",
+        "attested_settlement_scan",
         "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
         "l2_scan", "accrual_scan", "callback_auth_scan",
         "array_length_scan", "pause_coverage_scan", "codeless_call_scan",
@@ -165,10 +171,14 @@ def test_all_tools_registered() -> None:
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "derive_invariants", "consolidate_invariants",
+        # The design-to-code temporal lowering (#3355).
+        "temporal_invariants",
         "invariant_suite", "invariant_discharge",
+        "interface_contracts", "bridge_contracts",
 
         "differential_harness",
         "metamorphic",
+        "scenario_seeds",
         "two_instance_harness",
         "halmos_check",
         "certora_prep",
@@ -261,7 +271,16 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 111
+    # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+    assert "mitigation-cutset.json" in _ARTIFACT_MAP
+    assert "privilege-minimization.json" in _ARTIFACT_MAP
+    assert "review-allocation.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 114
+    assert "design-model-check.json" in _ARTIFACT_MAP
+    assert "temporal-invariants.json" in _ARTIFACT_MAP
+    assert "interface-contracts.json" in _ARTIFACT_MAP
+    assert "bridge-interface-contracts.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 113
 
 
 def test_read_artifact_unknown() -> None:
@@ -861,7 +880,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 111
+        assert len(data["artifacts"]) == 114
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure
