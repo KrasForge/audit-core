@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 236 subcommands (236 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -263,6 +263,7 @@ counterexamples. See [phases › p5](phases.md).
 | `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json` |
 | `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json` |
+| `reference-differential` | `refdiff` | **Reference-implementation** differential: the target's arithmetic re-implemented independently in exact Python and diffed over the same fuzzed inputs, so the oracle is the other implementation and no invariant is needed (`--run` to execute), writes `reference-differential.json` |
 | `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus, writes `metamorphic.json` |
 
 ---

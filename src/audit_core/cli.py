@@ -4344,6 +4344,9 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
         run_invariant_derivation,
     )
+    from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
+        derivation_supply,
+    )
 
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
@@ -4358,8 +4361,32 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     value_flow = _load_json(
         args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
         None, "value-flow.json")
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", None, "scope.json")
+    visualizations = _load_json(
+        None, output_dir / "p1_fingerprinting" / "visualizations.json", None,
+        "visualizations.json")
+    fork_delta = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fork-delta.json", None,
+        "fork-delta.json")
+    sources = gather_sources(repo)
+    supply, writes, seeds, changed = derivation_supply(
+        repo, output_dir, sources, scope=scope, visualizations=visualizations,
+        fork_delta=fork_delta,
+        rpc_url=getattr(args, "rpc_url", "") or "",
+        blocks=getattr(args, "block", None) or [],
+        tx_hashes=getattr(args, "tx", None) or [],
+        skip_tools=getattr(args, "skip_tools", False),
+    )
     result = run_invariant_derivation(
-        repo, gather_sources(repo), fingerprint, value_flow)
+        repo, sources, fingerprint, value_flow,
+        state_samples=list(supply.samples) or None,
+        ordered_samples=supply.ordered,
+        seeds=seeds,
+        writes_by_function=writes,
+        sample_provenance=supply.to_dict(),
+        changed_surface=changed,
+    )
     _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
 
 
@@ -4528,6 +4555,26 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_reference_differential(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        run_reference_differential,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_reference_differential(
+        repo, gather_sources(repo), target_name=args.target,
+        execute=args.run, skip_tools=args.skip_tools,
+    )
+    _emit(output_dir / "p5_dynamic_analysis" / "reference-differential.json",
+          result.to_dict(), markdown=True)
+
+
 def _cmd_invariant_suite(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
         run_invariant_suite,
@@ -4543,9 +4590,16 @@ def _cmd_invariant_suite(args: argparse.Namespace) -> None:
     consolidated = _load_json(
         args.consolidated, p5_dir / "invariants-consolidated.json", None,
         "invariants-consolidated.json")
+    # The discharge verdicts are an ENFORCED input, not a resource the agent may
+    # remember to read: a candidate z3 proved tautological or vacuous never
+    # reaches the suite. Absent (z3-less) discharge leaves the pool as it was.
+    # (#3369)
+    discharge = _load_json(
+        args.discharge, p5_dir / "invariant-discharge.json", None,
+        "invariant-discharge.json")
     result = run_invariant_suite(
         repo, consolidated, target_type=args.target_type, pragma=args.pragma,
-        output_dir=p5_dir,
+        output_dir=p5_dir, discharge=discharge or None,
         test_dir=args.test_dir.resolve() if args.test_dir else None)
     _emit(p5_dir / "invariant-suite.json", result.to_dict(), markdown=True)
 
@@ -9150,6 +9204,16 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Path to fingerprint.json (default: <output>/p1_fingerprinting)")
     p_di.add_argument("--value-flow", type=Path, default=None, dest="value_flow",
                       help="Path to value-flow.json (default: <output>/p1_fingerprinting)")
+    p_di.add_argument("--rpc-url", type=str, default="", dest="rpc_url",
+                      help="Archival RPC for the on-chain sample suppliers "
+                           "(block deltas, fork history)")
+    p_di.add_argument("--block", type=int, action="append", default=None,
+                      help="Block height to sample storage at (repeatable, #3354)")
+    p_di.add_argument("--tx", type=str, action="append", default=None,
+                      help="Historical transaction to replay for samples "
+                           "(repeatable, #3353)")
+    p_di.add_argument("--skip-tools", action="store_true", dest="skip_tools",
+                      help="Skip external tools (cast)")
     p_di.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9209,6 +9273,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_is.add_argument("--consolidated", type=Path, default=None,
                       help="Path to invariants-consolidated.json "
                            "(default: <output>/p5_dynamic_analysis)")
+    p_is.add_argument("--discharge", type=Path, default=None,
+                      help="Path to invariant-discharge.json "
+                           "(default: <output>/p5_dynamic_analysis)")
     p_is.add_argument("--target-type", type=str, default="", dest="target_type",
                       help="Solidity type of the contract under test")
     p_is.add_argument("--pragma", type=str, default="^0.8.0",
@@ -9220,6 +9287,27 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_is.set_defaults(func=_cmd_invariant_suite)
+
+    # ── 5.11 reference-differential (independent-impl cross-check, #3371) ──
+    p_rd = sub.add_parser(
+        "reference-differential",
+        aliases=["refdiff"],
+        help="Phase 5.11: cross-check the target's arithmetic against an "
+             "independent exact reference implementation",
+    )
+    p_rd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rd.add_argument("--target", type=str, default="",
+                      help="Contract to cross-check (default: the most "
+                           "math-heavy in scope)")
+    p_rd.add_argument("--run", action="store_true",
+                      help="Execute the generated vector capture with forge test")
+    p_rd.add_argument("--skip-tools", action="store_true", dest="skip_tools",
+                      help="Skip external tools (forge)")
+    p_rd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rd.set_defaults(func=_cmd_reference_differential)
 
     # ── 5B.5 differential-harness (weird-token differential, #3301) ───
     p_dh = sub.add_parser(

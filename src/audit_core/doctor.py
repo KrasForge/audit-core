@@ -118,6 +118,18 @@ _JOINS: tuple[_Join, ...] = (
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
     ),
+    # Not a finding hop: the p5 discharge→harness gate (#3369). `invariant_suite`
+    # records one decision per candidate it gated, carrying the discharge verdict
+    # id it matched, so this join is what proves the verdicts were actually
+    # consumed rather than merely published on the resource map. A verdict no
+    # decision names shows up as a dead output, which is the exact shape the
+    # un-enforced hand-off took before the gate existed.
+    _Join(
+        "discharge→harness",
+        "p5_dynamic_analysis/invariant-suite.json",
+        "dischargeGate.decisions", "verdictId",
+        "p5_dynamic_analysis/invariant-discharge.json", "verdicts", "id",
+    ),
 )
 
 
@@ -184,7 +196,16 @@ def _collect_ids(data: object, list_field: str, id_field: str,
     """
     if not isinstance(data, dict):
         return []
-    items = data.get(list_field)
+    # A dotted path ("dischargeGate.decisions") walks into a nested block. Every
+    # join used to name a top-level list, which forced any artefact wanting to be
+    # join-checked to hoist its id list to the root even when the natural shape is
+    # a summary block holding it — and a hoisted duplicate is one more thing that
+    # can disagree with the block it was copied from. (#3369)
+    items: object = data
+    for part in list_field.split("."):
+        if not isinstance(items, dict):
+            return []
+        items = items.get(part)
     if not isinstance(items, list):
         return []
     out: list[str] = []

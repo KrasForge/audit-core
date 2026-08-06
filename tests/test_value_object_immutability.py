@@ -31,7 +31,22 @@ from audit_core.phases.p3_automated_triage.detector_benchmark import (
 )
 from audit_core.phases.p3_automated_triage.reentrancy_pass import ReentrancyFinding
 from audit_core.phases.p3_automated_triage.rounding_scan import RoundingIssue, RoundingSite
+from audit_core.phases.p3_automated_triage.taint_constraints import (
+    Comparison,
+    ConstraintMining,
+    Precondition,
+    Site,
+)
 from audit_core.phases.p3_automated_triage.taint_datalog import TaintFlow
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    DischargeDecision,
+    DischargeGate,
+)
+from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
+    SampleProvenance,
+    SampleSet,
+)
+from audit_core.phases.p5_dynamic_analysis.reference_differential import Observation
 
 # The registry of migrated value objects. Grow this list as more dataclasses are
 # audited and frozen (per #2046); do not remove an entry.
@@ -54,6 +69,23 @@ VALUE_OBJECTS = [
     VariablePack,
     SumBound,
     SumBoundRun,
+    # The p5 discharge gate (#3369). A decision that could be edited after the
+    # fact is a filter nobody can audit: the artefact's `dischargeGate` is the
+    # record of why a candidate did or did not reach the fuzzer.
+    DischargeDecision,
+    DischargeGate,
+    # The sample suppliers (#3353, #3354). A SampleSet carries both the observed
+    # states and the reason a supplier produced none, and the two must travel
+    # together or "empty" and "never ran" merge again.
+    SampleSet,
+    SampleProvenance,
+    # Taint-guided constraint mining (#3361).
+    Precondition,
+    ConstraintMining,
+    Comparison,
+    Site,
+    # The reference differential's captured observation (#3371).
+    Observation,
 ]
 
 

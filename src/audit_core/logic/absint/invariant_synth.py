@@ -120,6 +120,19 @@ def _undersampled(samples: list[dict]) -> bool:
     return _distinct_states(samples) < _MIN_DISTINCT_STATES
 
 
+#: The distinct-state guard, public for the sample SUPPLIERS. A supplier that
+#: fetched states off-chain has to be able to say "nothing moved across the
+#: sampled range" itself: the miner already declines below the threshold, but it
+#: declines about a sample set it was handed, and the supplier is the only thing
+#: that knows the range those samples came from. (#3354)
+MIN_DISTINCT_STATES = _MIN_DISTINCT_STATES
+
+
+def distinct_states(samples: list[dict]) -> int:
+    """How many *different* states a sample set holds (#3354)."""
+    return _distinct_states(samples)
+
+
 def conservation(samples: list[dict]) -> list[Invariant]:
     """Pairs whose sum is constant across all observed states: ``a + b == k``."""
     if _undersampled(samples):
