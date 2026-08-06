@@ -3943,8 +3943,11 @@ def _cmd_rule_equivalence(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     result = run_rule_equivalence()
+    # No `_stamped` wrapper: the harness has no upstream artifact to run short
+    # of, so there is no degrade gate to record. See the note in
+    # `phase_inputs.py` for why it carries no `PhaseInputSpec`.
     _emit(output_dir / "p0_scoping" / "rule-equivalence.json",
-          _stamped("rule_equivalence", output_dir, result.to_dict()),
+          result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
 

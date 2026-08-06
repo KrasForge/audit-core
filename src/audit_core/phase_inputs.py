@@ -274,20 +274,19 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
-    # Phase 0.10 — the rule-equivalence pre-flight. It takes NO upstream
-    # artifact by design: it asks whether audit-core's own Datalog engine still
-    # computes what the packaged rulesets are pinned to, which is a question
-    # about the toolchain and not about the target. The entry exists so the
-    # output is declared surface rather than a file some tool happens to write.
-    "rule_equivalence": PhaseInputSpec(
-        key="rule_equivalence",
-        output_phase="p0_scoping",
-        output_file="rule-equivalence.json",
-        cli_handler="_cmd_rule_equivalence",
-        mcp_tool="rule_equivalence",
-        artifacts=(),
-        gate=GATE_DEGRADE,
-    ),
+    # Phase 0.10 `rule_equivalence` (#2078) has NO entry here, and that is the
+    # decision rather than the oversight. It takes no upstream artifact by
+    # design: it asks whether audit-core's own Datalog engine still computes
+    # what the packaged rulesets are pinned to, which is a question about the
+    # toolchain, not about the target — the same class as `tools_report`, which
+    # has no entry either. A spec declared anyway would need a gate, and every
+    # gate here is a gate over *required inputs*: with none, it can never fire,
+    # which is exactly the dead stamp `tests/test_degrade_stamp.py
+    # ::test_every_degrade_spec_can_actually_trip` exists to forbid. Its output
+    # is still declared surface — `_ARTIFACT_MAP`, `_RENDERERS`,
+    # `_TEMPLATE_MODEL_MAP` and `phase_surface.TOOLS` all name it — and `doctor`
+    # asserts nothing about it, because its dead-output check runs off `_JOINS`
+    # and a pre-flight has no downstream id to join on.
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(
