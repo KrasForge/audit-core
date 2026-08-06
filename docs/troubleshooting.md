@@ -168,7 +168,7 @@ individual `*_scan` vanished after you moved phases.
 
 **Cause.** **This is almost always phase gating, not a bug.** The server tags
 every tool by phase and only exposes the active set. Calling `set_phase("p3")`
-narrows the 238-tool surface to 32, and folds the 70 individual scanners into
+narrows the 249-tool surface to 32, and folds the 72 individual scanners into
 `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into on demand. Starting the
 server with `--phase p3` or `AUDIT_CORE_MCP_PHASES=p3` does the same up front.
 Nothing is removed. It is one `set_phase` away.
@@ -421,9 +421,9 @@ No. The framework is the tooling and data layer; it makes **no** LLM API calls.
 interprets artifacts.
 
 **CLI or MCP: which do I use?**
-Same pipeline, two front-ends. The **CLI** (`audit-core`, 237 subcommands) is for
+Same pipeline, two front-ends. The **CLI** (`audit-core`, 248 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
-(`audit-core-mcp`, 219 tools) is for driving from an LLM agent like Claude Code,
+(`audit-core-mcp`, 249 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
 surface through slash commands ([Claude Code](claude-code.md)).
 

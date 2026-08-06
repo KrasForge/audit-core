@@ -40,6 +40,29 @@ class ToolSpec:
     #: Arguments for the optional liveness probe (``deep=True``). Empty means
     #: "do not probe" — for tools with no cheap no-op invocation.
     liveness: tuple[str, ...] = ("--version",)
+    #: Key into :data:`APPLICABILITY` naming the **target-side** precondition
+    #: this tool needs. Empty means unconditional.
+    #:
+    #: The existing guards are `which(...)` / import probes, which answer "is
+    #: the tool installed" — availability, never applicability. Nothing said
+    #: which tools only apply to *some* targets, so the generated checklist
+    #: listed the bytecode suite flat and an auditor on a contest repo (where
+    #: source is essentially always shipped) hand-reconciled the same tools as
+    #: N/A on every single run. A block that is habitually skipped trains the
+    #: reader to skip blocks, which erodes the completeness contract instead of
+    #: serving it. (#3393)
+    applies_when: str = ""
+
+
+#: Target-side preconditions a ToolSpec can carry: key → the sentence stating
+#: it. The prose lives here, once, so the generated checklist, the ✓/✗ report
+#: and the auto-reconciler cannot say three different things about the same
+#: condition.
+APPLICABILITY: dict[str, str] = {
+    "bytecode-only": (
+        "the target ships no source (bytecode-only or unverified deployment)"
+    ),
+}
 
 
 # A tool can be on PATH and still be incapable of running: evm-cfg-builder was
@@ -102,6 +125,118 @@ def _importable(module: str) -> bool:
         return False
 
 
+# ── target applicability (#3393) ────────────────────────────────────────────
+#
+# Availability answers "can this machine run the tool". Applicability answers
+# "does this target need it". They are different questions and only the first
+# had an answer, so a checklist derived from the registry could not tell an
+# auditor that six bytecode tools do not apply to a repo that ships source.
+
+
+@dataclass(frozen=True, slots=True)
+class TargetFacts:
+    """What the audit target *is*, as far as tool applicability is concerned.
+
+    A value object: built once by :func:`target_facts` from the repo (and
+    ``scope.json`` when one exists) and only read afterwards. Kept deliberately
+    small — this decides tool routing, not analysis.
+    """
+
+    source_available: bool = False
+    source_files: int = 0
+    onchain_addresses: int = 0
+    #: How ``source_available`` was decided, for the recorded N/A reason.
+    evidence: str = ""
+
+
+#: Applicability verdicts. ``unconditional`` is the common case (the tool
+#: applies to every target); ``undetermined`` is what a report built without
+#: target facts must say, because "we did not look" and "it does not apply" are
+#: the same distinction this repo keeps having to restore.
+APPLICABLE = "applicable"
+NOT_APPLICABLE = "not-applicable"
+UNCONDITIONAL = "unconditional"
+UNDETERMINED = "undetermined"
+
+
+def tool_applicability(
+    spec: ToolSpec, facts: TargetFacts | None,
+) -> tuple[str, str]:
+    """``(verdict, reason)`` for *spec* against *facts*. Pure.
+
+    With no facts a conditional tool is ``undetermined``, never applicable and
+    never N/A: a report that has not seen the target must not answer the
+    target's question. That is the same "empty is not clean" rule the phase
+    producers follow.
+    """
+    if not spec.applies_when:
+        return UNCONDITIONAL, ""
+    condition = APPLICABILITY.get(spec.applies_when, spec.applies_when)
+    if facts is None:
+        return UNDETERMINED, (
+            f"applies only when {condition}; no target was supplied, so this "
+            f"was not decided. Reconcile it by hand"
+        )
+    if spec.applies_when == "bytecode-only":
+        if facts.source_available:
+            return NOT_APPLICABLE, (
+                f"N/A: the target ships source ({facts.evidence}), and this "
+                f"tool recovers from bytecode what source already states"
+            )
+        return APPLICABLE, (
+            f"applies: no source was found ({facts.evidence}), so bytecode is "
+            f"the only description of the deployed behaviour"
+        )
+    # An unknown key is a registry bug, not a target verdict. Refusing to guess
+    # keeps a typo from silently reconciling a tool away.
+    return UNDETERMINED, (
+        f"applies only when {condition}; audit-core has no rule for that "
+        f"condition, so it was not decided"
+    )
+
+
+def target_facts(repo: object | None, scope: dict | None = None) -> TargetFacts:
+    """Read the target's source availability off disk. The I/O shell.
+
+    Source availability is decided from the in-scope Solidity/Vyper files the
+    rest of the pipeline already resolves (``sol_scope``), with the engagement's
+    ``scope.json`` narrowing it exactly as every other producer does. A repo
+    with no readable contract source and at least one on-chain address is the
+    bytecode-only case the bytecode suite exists for.
+    """
+    from pathlib import Path
+
+    if repo is None:
+        return TargetFacts(evidence="no repository supplied")
+    root = Path(str(repo))
+    files: list[str] = []
+    if root.is_dir():
+        try:
+            from audit_core.sol_scope import in_scope_sol_files
+
+            files = in_scope_sol_files(root, scope)
+        except OSError:
+            # An unreadable tree is "we could not look", which must not read as
+            # "no source": leave source_available False and say so.
+            return TargetFacts(evidence=f"{root} could not be read")
+    addresses = 0
+    for chain in (scope or {}).get("chains") or []:
+        addrs = chain.get("addresses") if isinstance(chain, dict) else None
+        if isinstance(addrs, dict):
+            addresses += sum(1 for a in addrs.values() if a)
+        elif isinstance(addrs, list):
+            addresses += sum(1 for a in addrs if a)
+    return TargetFacts(
+        source_available=bool(files),
+        source_files=len(files),
+        onchain_addresses=addresses,
+        evidence=(
+            f"{len(files)} in-scope Solidity source file(s)" if files
+            else f"no in-scope Solidity source file under {root.name}"
+        ),
+    )
+
+
 # Ordered phase labels for grouping/summary.
 PHASE_LABELS: dict[str, str] = {
     "p0": "Phase 0 scoping",
@@ -127,13 +262,17 @@ _INSTALLER = "bash scripts/install-audit-toolchains.sh"
 
 TOOLS: list[ToolSpec] = [
     # ── Static analysis ──────────────────────────────────────────────────
-    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p3", "p4"),
+    # p2 is a CROSS-TAG, not a move (#3379): Slither's *printers*
+    # (inheritance-graph, call-graph, data-dependency, function-summary) are the
+    # classic model-comprehension aids, and `set_phase("p2")` surfaced none of
+    # the tools that most help build a threat model. The detectors stay p1/p3/p4.
+    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p2", "p3", "p4"),
              install=f"pipx install slither-analyzer   (or {_INSTALLER})",
              role="The workhorse Solidity static-analysis detector suite + printers"),
     ToolSpec("Aderyn", "aderyn", "Static analysis", ("p3",),
              install=f"cargo install aderyn   (or {_INSTALLER})",
              role="Rust-based Solidity AST static analyzer"),
-    ToolSpec("Wake", "wake", "Static analysis", ("p3",),
+    ToolSpec("Wake", "wake", "Static analysis", ("p2", "p3"),
              install=f"pipx install eth-wake   (or {_INSTALLER})",
              role="Python framework static detectors and printers"),
     ToolSpec("Solhint", "solhint", "Static analysis", ("p3",),
@@ -154,22 +293,30 @@ TOOLS: list[ToolSpec] = [
     # regular dependency, so no extra package manager is required.
     ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
              install=f"{_INSTALLER}   (clone + npm install + a launcher script)",
-             role=("Gas + QA/security report generator (needs a launcher: no `bin` "
-                   "entry, writes `report.md`)")),
+             role="Gas + QA/security report generator (needs a launcher: no `bin` entry, writes `report.md`)"),
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
              install="go install github.com/byterocket/c4udit@latest",
              role="Fast gas/QA detector (Code4rena-style)"),
     ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
              install="cargo install --git https://github.com/nascentxyz/pyrometer",
              role="Data-flow / value-range analysis for Solidity"),
-    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",),  # proprietary
-             role="AI-assisted vulnerability detection"),
+    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",),
+             role="AI-assisted vulnerability detection"),  # proprietary
     ToolSpec("CodeQL", "codeql", "Static analysis", ("p3",),
              install="download from github.com/github/codeql-cli-binaries",
              role="Semantic code-query engine (data-flow queries)"),
     # ── Bytecode ─────────────────────────────────────────────────────────
+    #
+    # The whole category recovers selectors, ABIs, CFGs and pseudocode *from
+    # bytecode* — which is exactly what you do not need when the target ships
+    # source. Every member therefore carries `applies_when="bytecode-only"`, so
+    # a source-available audit reconciles them to N/A mechanically instead of
+    # the auditor answering the same four entries by hand on every run. They
+    # stay fully runnable: a bytecode-only target still runs the whole suite,
+    # unchanged. (#3393)
     ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})",
+             applies_when="bytecode-only",
              role="EVM bytecode decompiler / analysis toolkit"),
     # EVMole ships *bindings*, never an executable: the npm/PyPI/crates packages
     # are all libraries (`cargo install evmole` errors "has no binaries"). The
@@ -177,6 +324,7 @@ TOOLS: list[ToolSpec] = [
     # probe, so audit-core consumes it as a Python library instead.
     ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
              install="pip install evmole", module="evmole",
+             applies_when="bytecode-only",
              role="Function-selector and ABI extraction from bytecode"),
     # `evm_cfg_builder.__main__` imports `pkg_resources` at module scope, which
     # setuptools>=81 no longer ships, so a plain install lands a binary that
@@ -184,6 +332,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
              install=("pipx install evm-cfg-builder && pipx inject evm-cfg-builder "
                       f"'setuptools<81'   (or {_INSTALLER})"),
+             applies_when="bytecode-only",
              role="Control-flow-graph recovery from bytecode"),
     # No PyPI/npm package and the GitHub releases carry no assets, but the repo
     # commits a prebuilt artifact/EtherSolve.jar that runs on a modern JDK.
@@ -194,12 +343,18 @@ TOOLS: list[ToolSpec] = [
                       "&& printf '#!/bin/sh\\nexec java -jar $HOME/.local/lib/"
                       "ethersolve/EtherSolve.jar \"$@\"\\n' > ~/.local/bin/ethersolve "
                       "&& chmod +x ~/.local/bin/ethersolve"),
+             applies_when="bytecode-only",
              role="CFG + opcode-level bytecode analysis"),
+    # Ethpector and Erever were retired from this registry (both upstreams
+    # stopped; heimdall covers the decompile, and erever's disassembly fed
+    # nothing downstream). They are named alongside these four wherever the
+    # bytecode suite is discussed, so the note stays here rather than leaving a
+    # reader to conclude the gating missed two tools.
     # ── Visualization ────────────────────────────────────────────────────
-    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1",),
+    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1", "p2"),
              install=f"npm install -g sol2uml   (or {_INSTALLER})",
              role="UML class diagrams from Solidity source"),
-    ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
+    ToolSpec("Surya", "surya", "Visualization", ("p1", "p2", "p3"),
              install=f"npm install -g surya   (or {_INSTALLER})",
              role="Call graphs, inheritance graphs, function summaries"),
     # Solgraph was removed with the rest of the dead engines: unmaintained since
@@ -211,8 +366,8 @@ TOOLS: list[ToolSpec] = [
     # `which` can never satisfy it and the liveness probe has nothing to run —
     # it could only ever report ✗ with no way to fix it.
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
-             install="",  # not on PyPI; the GitHub repo ships no pyproject.toml
-             role="Sequence diagrams from Solidity call flows"),
+             install="",
+             role="Sequence diagrams from Solidity call flows"),  # not on PyPI; the GitHub repo ships no pyproject.toml
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
     # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
     # `forge build`, but the p0 tag was missing — so the pre-flight filed
@@ -231,8 +386,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("Foundry (forge)", "forge", "Dynamic",
              ("p0", "p1", "p3", "p4", "p5", "p6"),
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})",
-             role=("Compile / test / invariant-fuzz / fork harness, the runtime "
-                   "backbone")),
+             role="Compile / test / invariant-fuzz / fork harness, the runtime backbone"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER,
              role="Property-based fuzzer"),
@@ -267,7 +421,10 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5"),
              install=f"pipx install halmos   (or {_INSTALLER})",
              role="Symbolic-execution bounded prover over Foundry tests"),
-    ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",),
+    # p2 as well as p5 (#3380): a CVL spec is *authored* against the trust
+    # boundaries and invariants p2 derives, and surfacing the prover only at p5
+    # put spec authoring after the phase that produces what the spec says.
+    ToolSpec("Certora", "certoraRun", "Formal verification", ("p2", "p5"),
              install="pipx install certora-cli   (needs CERTORAKEY)",
              role="Commercial formal verification (CVL specs)"),
     # p5 too: `manual_dynamic_analysis` drives kontrol alongside the other
@@ -292,19 +449,52 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install <the version the target's pragma pins>",
              role="solc's built-in SMT-based model checker"),
+    # The design-level model checkers. `modelcheck.driver` picks the first of the
+    # three that answers `which`, so any one of them satisfies the phase; they are
+    # listed separately because the install paths are unrelated. Registered with
+    # #3362, which is when the track first became callable at all — until then
+    # nothing in the pipeline could invoke them, so `/doctor` had no reason to
+    # ask and the auditor had no way to learn the p2 checker step was dark.
+    ToolSpec("Quint", "quint", "Formal verification", ("p2",),
+             install="npm install -g @informalsystems/quint",
+             role="Design-level temporal model checker (`design-model-check`)"),
+    ToolSpec("Apalache", "apalache-mc", "Formal verification", ("p2",),
+             install="download from github.com/apalache-mc/apalache/releases",
+             liveness=("version",),
+             role="Symbolic TLA+ model checker (`design-model-check`)"),
+    # The install hint deliberately carries no backticks: the generated phase
+    # checklist wraps the whole hint in a code span, so a nested backtick closes
+    # it early and the rest of the line renders as prose.
+    ToolSpec("TLC", "tlc", "Formal verification", ("p2",),
+             install="download tla2tools.jar from github.com/tlaplus/tlaplus/releases "
+                     "and wrap it in a tlc launcher script on PATH",
+             liveness=(),
+             role="Explicit-state TLA+ model checker (`design-model-check`)"),
     # ── Metrics ──────────────────────────────────────────────────────────
+    # The generic line counter. tokei is the PRIMARY: one invocation answers for
+    # every language, where cloc is invoked per-language. (#3392)
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
              install="cargo install tokei",
-             role="Fast lines-of-code counter"),
+             role="Fast lines-of-code counter (the primary; one pass, every language)"),
+    # FALLBACK-ONLY. cloc answers the same question as tokei, so p1 runs it only
+    # when tokei is absent, never in addition — two counters for one fact is two
+    # subprocesses buying nothing. Installing neither is fine: the surface scan
+    # falls through to its native counter and still produces its artefact.
     ToolSpec("cloc", "cloc", "Metrics", ("p1",),
-             install="npm install -g cloc",
-             role="Lines-of-code counter (per-language breakdown)"),
-    ToolSpec("solidity-metrics", "solidity-metrics", "Metrics", ("p1",),
+             install="npm install -g cloc   (fallback for tokei)",
+             role="Lines-of-code counter, the fallback used only when tokei is absent"),
+    # ONE tool, two phases (#3382). There used to be two entries sharing this
+    # install hint but declaring different binaries, `solidity-metrics` for p1
+    # and `solidity-code-metrics` for p2. The npm package's `bin` map is
+    # `{"solidity-code-metrics": "src/cli.js"}` — it ships that name only — so
+    # p1's `which("solidity-metrics")` could never succeed and its complexity /
+    # nSLOC path was permanently degraded. Silently: graceful degradation turns a
+    # wrong binary NAME into an ordinary "tool not installed" skip, so the
+    # artefact was empty and nothing said why.
+    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics",
+             ("p1", "p2"),
              install="npm install -g solidity-code-metrics",
              role="Solidity complexity / nSLOC report"),
-    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics", ("p2",),
-             install="npm install -g solidity-code-metrics",
-             role="Solidity complexity metrics"),
     # ── Threat modeling ──────────────────────────────────────────────────
     # Generic enterprise threat-modeling tools (Threagile/Threatspec/STRIDE-GPT)
     # and the Horus research tool were removed: STRIDE/DFD models map poorly to
@@ -351,7 +541,12 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("osv-scanner", "osv-scanner", "Dependencies", ("p4",),
              install="go install github.com/google/osv-scanner/cmd/osv-scanner@latest",
              role="OSV vulnerability scan of dependencies"),
-    ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p1",),
+    # p0 too: "is the source I audited what is actually deployed?" is Phase 0's
+    # ground-truth question, and diffyscan is the tool that answers it — but it
+    # was tagged p1 only (where it serves similarity / fork lineage), so the p0
+    # pre-flight never listed it and the generated p0 checklist never named it.
+    # `provenance_check` now drives it beside its own byte-level diff. (#3395)
+    ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p0", "p1"),
              install="pipx install git+https://github.com/lidofinance/diffyscan",
              role="Compare deployed bytecode against source / verified code"),
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
@@ -419,7 +614,7 @@ TOOLS: list[ToolSpec] = [
 
 #: Per-category retirement notes. These used to live only in
 #: `docs/external-tools.md` as hand-written blockquotes duplicating the `#`
-#: comments beside the removals below, which is how the doc could keep a
+#: comments beside the removals above, which is how the doc could keep a
 #: "Solgraph was removed" note while its own category header still counted a
 #: tool that no longer existed. The doc is generated from here now, so the note
 #: and the removal it explains cannot drift apart. (#3383)
@@ -435,6 +630,14 @@ CATEGORY_NOTES: dict[str, str] = {
         "over real transaction histories, is implemented in-tree instead "
         "(`logic/absint/invariant_synth`), so the capability is owned, not "
         "shelled out."
+    ),
+    "Formal verification": (
+        "The three model checkers are alternatives, not a set: `modelcheck.driver` "
+        "picks the first that answers `which`, so installing any one of them "
+        "lights up the Phase-2 checker step. With none installed "
+        "`design-model-check` still writes the model, the temporal properties and "
+        "the AG(EF exit) reachability verdicts, and records why the checker did "
+        "not run."
     ),
     "Threat modeling": (
         "Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the "
@@ -467,6 +670,7 @@ def probe_tools(
     tools: list[ToolSpec] | None = None,
     *,
     deep: bool = False,
+    target: TargetFacts | None = None,
 ) -> list[dict]:
     """Probe each tool — ``which`` on PATH, or an import for library-only tools.
 
@@ -474,6 +678,12 @@ def probe_tools(
     to check it can start. One that cannot is reported missing, with ``error``
     naming the crash, because a tool that answers ``which`` and then dies is
     indistinguishable from a working one in the ✓/✗ table this feeds.
+
+    *target* is the second, independent axis (#3393): ``available`` says the
+    machine can run the tool, ``applicability`` says the target needs it. Both
+    are always emitted, and ``applicability`` is ``undetermined`` for a
+    conditional tool when no target was supplied — the report never answers a
+    question it did not look at.
 
     A *missing* tool additionally carries whatever the toolchain installer
     observed for it (``unavailableReason``, plus ``archUnavailable`` when the
@@ -489,6 +699,7 @@ def probe_tools(
     results = []
     for t in registry:
         available = _importable(t.module) if t.module else bool(which(t.binary))
+        verdict, reason = tool_applicability(t, target)
         row = {
             "name": t.name,
             "binary": t.binary,
@@ -496,6 +707,11 @@ def probe_tools(
             "phases": list(t.phases),
             "available": available,
             "install": t.install,
+            # "" for the unconditional majority, so a reader scanning the rows
+            # sees a condition only where one exists.
+            "appliesWhen": APPLICABILITY.get(t.applies_when, t.applies_when),
+            "applicability": verdict,
+            "applicabilityReason": reason,
         }
         outcome = outcomes.get(t.binary)
         # Only a *gap* is attributed. A tool that is on PATH needs no excuse,
@@ -539,6 +755,13 @@ def _phase_summary(results: list[dict]) -> list[dict]:
     forcing every other caller to re-derive the grouping from each tool's
     `phases` list. Each row now also names the binaries present and missing in
     that phase, so the phase-grouped view is real data. (#3106)
+
+    ``notApplicableTools`` is the auto-reconciliation (#3393): a tool the target
+    does not need is answered here rather than by the auditor, on every run. It
+    is reported *alongside* the availability split, never folded into it — a
+    bytecode tool that is both absent and N/A is still absent, and quietly
+    dropping it from ``missingTools`` would rewrite an environment fact with a
+    target fact.
     """
     summary: list[dict] = []
     for phase, label in PHASE_LABELS.items():
@@ -547,6 +770,14 @@ def _phase_summary(results: list[dict]) -> list[dict]:
             continue
         available = [r["binary"] for r in in_phase if r["available"]]
         missing = [r["binary"] for r in in_phase if not r["available"]]
+        not_applicable = [
+            r["binary"] for r in in_phase
+            if r.get("applicability") == NOT_APPLICABLE
+        ]
+        undetermined = [
+            r["binary"] for r in in_phase
+            if r.get("applicability") == UNDETERMINED
+        ]
         summary.append(
             {
                 "phase": phase,
@@ -555,17 +786,26 @@ def _phase_summary(results: list[dict]) -> list[dict]:
                 "total": len(in_phase),
                 "availableTools": available,
                 "missingTools": missing,
+                "notApplicableTools": not_applicable,
+                # Conditional tools nobody decided — the entries that still need
+                # a hand-written run/N/A answer at phase close.
+                "undeterminedTools": undetermined,
             }
         )
     return summary
 
 
-def report_dict(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> dict:
+def report_dict(
+    tools: list[ToolSpec] | None = None,
+    *,
+    deep: bool = False,
+    target: TargetFacts | None = None,
+) -> dict:
     """Structured report for ``--json`` / MCP consumption."""
     from audit_core.kernel import kernel_info
     from audit_core.toolchain_arch import current_platform
 
-    results = probe_tools(tools, deep=deep)
+    results = probe_tools(tools, deep=deep, target=target)
     available = sum(1 for r in results if r["available"])
     return {
         "tools": results,
@@ -579,17 +819,37 @@ def report_dict(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> d
         "archUnavailable": [
             r["binary"] for r in results if r.get("archUnavailable")
         ],
+        # Target-side applicability (#3393). ``target`` is null when the report
+        # was built without a repo, which is what makes an ``undetermined``
+        # verdict readable as "not looked at" rather than "not applicable".
+        "target": (
+            {
+                "sourceAvailable": target.source_available,
+                "sourceFiles": target.source_files,
+                "onchainAddresses": target.onchain_addresses,
+                "evidence": target.evidence,
+            }
+            if target is not None else None
+        ),
+        "notApplicable": sum(
+            1 for r in results if r["applicability"] == NOT_APPLICABLE
+        ),
         # The optional native kernel (#2053): built vs regex-fallback, reported
         # alongside the external binaries.
         "kernel": kernel_info(),
     }
 
 
-def format_report(tools: list[ToolSpec] | None = None, *, deep: bool = False) -> str:
+def format_report(
+    tools: list[ToolSpec] | None = None,
+    *,
+    deep: bool = False,
+    target: TargetFacts | None = None,
+) -> str:
     """Human-readable ✓/✗ table, grouped by category *and* by phase."""
     from audit_core.toolchain_arch import current_platform
 
-    results = probe_tools(tools, deep=deep)
+    results = probe_tools(tools, deep=deep, target=target)
     lines: list[str] = []
     # Name the platform up front: the ✗ marks below are per (os, machine), and
     # the reader has to know which one they were measured on. (#3328)
@@ -609,16 +869,26 @@ def format_report(tools: list[ToolSpec] | None = None, *, deep: bool = False) ->
             mark = "✓" if r["available"] else "✗"
             phases = ",".join(p[1:] for p in r["phases"])  # p3 -> 3
             lines.append(f"  {mark} {r['name']:<24} {r['binary']:<20} phases {phases}")
-            # Why it is missing, when the installer observed a reason. An
-            # arch-attributable gap is the one the install hint cannot fix, so
-            # it is printed *instead of* the hint rather than beside it —
-            # telling an aarch64 reader to re-run an installer that has no
-            # asset to fetch is the bare ✗ all over again. (#3328)
+            # A conditional tool states its precondition inline, so the reader
+            # never has to hold "these six only apply to bytecode-only targets"
+            # in their head while reconciling. (#3393)
+            if r.get("appliesWhen"):
+                lines.append(f"      only when: {r['appliesWhen']}")
+            # Why it is missing, when the installer observed a reason. (#3328)
             if not r["available"] and r.get("unavailableReason"):
                 lines.append(f"      unavailable: {r['unavailableReason']}")
+            if r.get("applicability") == NOT_APPLICABLE:
+                lines.append(f"      {r['applicabilityReason']}")
             # For a missing tool, show the one-line install hint so the report is
             # actionable — "how to install what's degraded", not just "what's degraded".
-            if (not r["available"] and r.get("install")
+            # Two gates on it, for the same reason from opposite directions: a
+            # tool the target does not need is not a gap (telling an auditor to
+            # install a decompiler for a repo that ships source is the noise the
+            # applicability gating removes, #3393), and an arch-attributable gap
+            # is a gap the hint CANNOT close — telling an aarch64 reader to
+            # re-run an installer that has no asset to fetch is the bare ✗ all
+            # over again (#3328).
+            elif (not r["available"] and r.get("install")
                     and not r.get("archUnavailable")):
                 lines.append(f"      install: {r['install']}")
         lines.append("")
@@ -635,10 +905,26 @@ def format_report(tools: list[ToolSpec] | None = None, *, deep: bool = False) ->
             for i in range(0, len(binaries), 6):
                 row = "  ".join(f"{mark} {b}" for b in binaries[i:i + 6])
                 lines.append(f"    {row}")
+        # The phase-close reconciliation, pre-answered where the answer is
+        # known and left open where it is not. (#3393)
+        if s["notApplicableTools"]:
+            lines.append(
+                "    N/A for this target: " + ", ".join(s["notApplicableTools"]),
+            )
+        if s["undeterminedTools"]:
+            lines.append(
+                "    applicability undetermined (reconcile by hand): "
+                + ", ".join(s["undeterminedTools"]),
+            )
 
     available = sum(1 for r in results if r["available"])
     lines.append("")
     lines.append(f"Total: {available}/{len(results)} external tools installed")
+    n_a = sum(1 for r in results if r["applicability"] == NOT_APPLICABLE)
+    if n_a:
+        lines.append(
+            f"{n_a} tool(s) reconciled N/A for this target (see 'only when' above)",
+        )
 
     # Call the arch-attributable gaps out separately. They are the subset the
     # pre-flight's report -> install -> re-verify loop can never close, so

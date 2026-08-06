@@ -108,7 +108,10 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 |---|---|---|
 | `test_prep` | `tp` | Existing-suite analysis, invariant discovery, differential scaffolds, writes `test-prep.json` |
 | `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
+| `temporal_invariants` | `tinv` | Lower the p2 design-level temporal properties onto the code: a safety predicate that binds to public accessors becomes a ground assertion, a liveness/reachability property becomes a handler-maintained aggregate over a bounded horizon, prose is carried for review. Feeds `consolidate_invariants`. Writes `temporal-invariants.json` |
 | `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
+| `interface_contracts` | `ifc` | The assumption inventory as `(component, assume, guarantee)` triples: discharge the internal callees, surface the rest as residual trust assumptions, writes `interface-contracts.json` |
+| `bridge_contracts` | `brc` | The cross-chain bridge interface as an assume-guarantee pair; each destination assumption the source never guarantees is reported and handed to the two-instance harness, writes `bridge-interface-contracts.json` |
 | `halmos_check` | none | Generate + run Halmos symbolic property tests |
 | `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | none | Derive Scribble annotations + run `scribble --arm` |
@@ -118,6 +121,9 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 | `gas_dos_test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork_test` | `ft` | Mainnet-fork harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive_sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
+| `scenario_seeds` | `seeds` | Compile the p2 attack scenarios into ordered fuzz seed sequences + a deterministic replay suite, writes `scenario-seeds.json` |
+| `differential_harness` | `diffh` | Weird-token differential: the same sequence against a compliant and a non-compliant ERC20, replaying the `scenario_seeds` sequences, writes `differential-harness.json` |
+| `metamorphic` | `meta` | Metamorphic relations (split-equivalence, order-independence, replay-idempotence), opt-in via `--enable`, writes `metamorphic.json` |
 | `test_results` | `tr` | Aggregate all lanes, writes `test-results.json` (`--scan-dir`, repeatable) |
 
 ## Outputs

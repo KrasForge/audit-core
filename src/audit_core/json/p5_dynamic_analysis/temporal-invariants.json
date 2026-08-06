@@ -1,0 +1,27 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "invariants": [
+    {
+      "id": "",
+      "designProperty": "",
+      "kind": "",
+      "designFormula": "",
+      "designStatus": "skipped",
+      "description": "",
+      "expression": "",
+      "expressionLang": "solidity",
+      "route": "review",
+      "evidence": "design-stated",
+      "aggregate": "",
+      "machine": "",
+      "state": "",
+      "notes": ""
+    }
+  ],
+  "totalProperties": 0,
+  "byRoute": {},
+  "machineCheckableClaimed": 0,
+  "modelVerified": 0,
+  "notes": ""
+}

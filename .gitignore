@@ -21,3 +21,6 @@ kernel/target/
 # ethpector writes its on-chain lookup cache into the working directory, so a
 # test run or an audit driven from the repo root leaves it here.
 ethpector-lookup-cache/
+
+# Workflow agent worktrees — transient, never committed.
+.claude/worktrees/

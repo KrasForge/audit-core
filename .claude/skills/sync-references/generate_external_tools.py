@@ -95,6 +95,7 @@ def _escape_cell(text: str) -> str:
 def render_registry() -> str:
     """The whole "registry, by category" section: tables, counts, grand total."""
     from audit_core.tools_report import (
+        APPLICABILITY,
         CATEGORY_HEADINGS,
         CATEGORY_NOTES,
         TOOLS,
@@ -126,6 +127,21 @@ def render_registry() -> str:
                 f"{_phase_column(t.phases)} | {_escape_cell(t.role)} |"
             )
         lines.append("")
+        # A target-side precondition is generated, never typed: `applies_when`
+        # is what decides whether a phase checklist reconciles the tool to N/A
+        # for free (#3393), and a doc that omitted it would send a reader to
+        # install a decompiler for a repo that ships source.
+        conditions = sorted({t.applies_when for t in rows if t.applies_when})
+        for key in conditions:
+            named = [t.name for t in rows if t.applies_when == key]
+            lines.append(_wrap(
+                f"**Only when {APPLICABILITY.get(key, key)}.** "
+                f"{', '.join(named)} carry that precondition, so on any other "
+                f"target they reconcile as N/A rather than as a gap. "
+                f"`audit-core tools --repo <repo>` answers it per target.",
+                initial="> ", subsequent="> ",
+            ))
+            lines.append("")
         note = CATEGORY_NOTES.get(category)
         if note:
             lines.append(_wrap(note, initial="> ", subsequent="> "))

@@ -4,8 +4,9 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (19)
+## MCP tools (24)
 
+- [ ] `bridge_contracts` — Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
 - [ ] `derive_invariants` — Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
@@ -15,12 +16,16 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.
 - [ ] `halmos_check` — Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
 - [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
+- [ ] `interface_contracts` — Phase 5 — Pair every recorded assumption with the callee guarantee it needs.
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
 - [ ] `invariant_kill_rate` — Phase 5.10b — Mutation kill-rate of the GENERATED invariants.
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
-- [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split-equivalence).
+- [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
+- [ ] `reference_differential` — Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
+- [ ] `scenario_seeds` — Phase 5B.8 — Compile p2 attack scenarios into fuzz SEED SEQUENCES.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
+- [ ] `temporal_invariants` — Phase 5 — Lower the design-level temporal properties onto the code.
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.

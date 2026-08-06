@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 120 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 128 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -207,6 +207,19 @@ Where value enters, rests, and leaves, plus token surface and MEV exposure.
 
 *(+5 more, see `models.py`)*
 
+### `value-flow-completeness.json`: `ValueFlowCompleteness`
+The negative-space pass over `value-flow.json`: what the value map does *not*
+account for. No renderer, so read the JSON.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | Ran / degraded, so an empty `findings` is not read as clean |
+| `nodesAnalyzed` | `int` | Value-flow nodes the pass covered |
+| `findingCount` | `int` | Surviving findings |
+| `findings` | `list[NegativeSpaceFinding]` | Unaccounted flows |
+| `suppressed` | `list[NegativeSpaceFinding]` | Filtered, kept so a suppression is auditable |
+| `notes` | `str` | Degradation reason |
+
 ### `attack-surface.json`: `AttackSurface`
 Dependencies, async boundaries, lifecycle, timing deps, and coverage gaps.
 
@@ -332,9 +345,41 @@ Minimal attack-tree cut sets enumerated by clingo (#2013): the concrete leaf-pre
 
 | Field | Type | Notes |
 |---|---|---|
-| `scenarios` | `list[AttackScenario]` | One minimal cut set each (`leaves`, `plausibility`, `size`) |
+| `scenarios` | `list[AttackScenario]` | One minimal cut set each (`id`, `leaves`, `plausibility`, `size`) |
 | `treesAnalyzed` | `int` | Attack trees the solver saw |
 | `truncated` | `list[str]` | Tree ids skipped (too many leaves) |
+
+`AttackScenario.id` is the `SCN-###` handle downstream artifacts join on
+(`mitigation-cutset.json`'s `pathCoverage[].scenarioId`).
+
+### `mitigation-cutset.json`: `MitigationCutSet`
+The remediation dual of the attack tree (#3376): the smallest set of guards that breaks every enumerated attack path, each ranked by how many paths it severs. Pure Python (exact hitting-set search, greedy past its own limit), so no optional solver is involved. `status: skipped` when there is no enumeration to reason over. Folded into `report.json` (`mitigationCutSet`) and `remediation.json` (`mitigationPriority`).
+
+| Field | Type | Notes |
+|---|---|---|
+| `fixes` | `list[MitigationFix]` | The cut set, `rank` 1 first: `leaf`, `pathsSevered`, `coverage`, `soleGuardFor` |
+| `pathCoverage` | `list[MitigationPathCoverage]` | Every path, its `scenarioId`, and the guards that break it |
+| `method` / `optimal` | `str` / `bool` | `exact` / `greedy` / `trivial`, and whether the set is provably minimum |
+| `pathsAnalyzed` / `pathsSevered` / `pathsUncuttable` | `int` | A path with no leaf precondition is uncuttable, never "covered" |
+
+### `privilege-minimization.json`: `PrivilegeMinimization`
+Least privilege over the p1 role map and the p2 privilege matrix (#3377): the capabilities a role holds that no code-enforced path requires, ranked by blast radius. A role whose every power is merely declared is reported as unverified, not as wholly excessive.
+
+| Field | Type | Notes |
+|---|---|---|
+| `roles` | `list[RoleMinimization]` | Every analysed role: `evidence`, `grants`, `overBroad`, `isLeastPrivilege` |
+| `excessiveGrants` | `list[ExcessiveGrant]` | Ranked excess: `role`, `capability`, `blastRadius`, `blastRank` |
+| `unverifiedRoles` | `list[str]` | Declared-only roles, whose grants are UNKNOWN rather than excessive |
+
+### `review-allocation.json`: `ReviewAllocation`
+Risk-weighted review-effort allocation under a reviewer-hour budget (#3378): an exact 0/1 knapsack over the p2 review queue. Every weight ships with the reasons that produced it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `allocations` | `list[AllocatedLocus]` | Every locus: `risk`, `hours`, `riskDensity`, `funded`, `lane`, `drivers` |
+| `laneBudget` | `list[LaneBudget]` | Funded hours, loci and risk per p4 lane |
+| `deferred` | `list[str]` | Loci the budget does not reach |
+| `coverageLimitation` | `str` | Set when the budget or the queue was clamped before the solve |
 
 ### `invariants.json`: `Invariants`
 Concrete, checkable protocol properties, bucketed by domain.
@@ -391,6 +436,7 @@ dedicated top-level `_Artefact` class, see [phases](phases.md)).
 | `cross-instance-invariants.json` | `CrossInstanceInvariants` | `invariants` (`CrossInstanceInvariant`: `family` conservation/valuation/ordering/round-trip/liveness, `expression`, `scope`, `relatedMessages`, `tested`), `instanceCount`, built from `message-catalog.json` + `deployment-set.json` (#1977) |
 | `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
 | `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
+| `design-model-check.json` | `DesignModelCheck` | The design-level model-checking track, wired (#3362): the extracted transition system (`model`, `modelSources`), the generated TLA+/Quint `specs`, the temporal `properties` and their checker `results`, the keyless `reachability` verdicts and `permanentLockLeads` (#3363), plus the two hand-offs: `pocSeeds` to p6 and `verifiedInvariants` to p5. `status: skipped` with a reason when no checker is on PATH; the model and the reachability half still ship |
 
 ---
 
@@ -602,16 +648,67 @@ What the consolidated invariants compiled into (#3313). Replaces `gen_invariants
 | `files` | `list[InvariantSuiteFile]` | Per engine: foundry + echidna (fuzz), halmos (formal), regression |
 | `regressionProperties` | `int` | Proven-violable entries, emitted as a fix-branch gate and expected to FAIL on the audited commit |
 | `skipped` | `list[dict]` | Every entry that earned no function, with the reason |
+| `dischargeGate` | `dict` | What `invariant-discharge.json` decided about the pool (#3369): a candidate z3 classified tautological or vacuous is dropped before it is encoded, a contingent one is encoded first, and every decision carries the verdict id `doctor` joins on |
+
+### `reference-differential.json`: `ReferenceDifferential`
+Reference-implementation cross-check of the target's arithmetic (#3371). The oracle is the *other* implementation, so this needs no invariant at all, which is why it reaches the nonlinear and rounding math the derivation stack structurally cannot (Karr, zone and octagon are all linear). `scaffolded` is the honest middle state: the vector harness and the Python reference stub exist and NOTHING has been compared yet.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run` / `scaffolded` (reference not authored: nothing compared) / `no-target` |
+| `fragment` | `list[MathFragment]` | The side-effect-free numeric functions selected, ranked by how much arithmetic they do |
+| `outOfFragment` | `list[dict]` | Functions deliberately not cross-checked, each with the reason a pure reference is not an oracle for it |
+| `divergences` | `list[ReferenceDivergence]` | Each diverging input with both values, the rounding direction, and whether it favours the caller |
+| `pocSeeds` | `list[str]` | The diverging inputs, as p6 PoC seeds |
+| `vectorsCaptured` / `referenceResults` | `int` | How many observations each side produced |
+
+### `temporal-invariants.json`: `TemporalInvariants`
+The design-vs-code gap (#3355). The model checker verifies temporal properties on the *abstract model*; this lowers the same properties onto the implementation so the p5 harness can run them, reusing the `modelcheck/properties.py` vocabulary rather than authoring a second temporal language. A property that holds in the model and fails on the code is the finding this exists to surface. Feeds `consolidate_invariants`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `invariants` | `list[TemporalInvariant]` | Each names its `designProperty` and carries `designStatus` (what the model said) |
+| `byRoute` | `dict` | `assertion` (ground predicate, only when every identifier binds to a real accessor) / `fuzz` (handler-maintained aggregate over a bounded horizon) / `formal` / `review` |
+| `machineCheckableClaimed` | `int` | CLAIMED, not verified: an expression exists. Whether it binds is `invariant_suite`'s verdict |
+| `modelVerified` | `int` | How many the design-level checker actually established; `skipped` is never promoted |
+| `notes` | `str` | Fires when nothing carries a ground expression, so an absence of violations from this source reads as UNKNOWN, not clean |
 
 ### `invariant-discharge.json`: `InvariantDischarge`
 Static discharge of the #1986-derived invariants with z3 (#2014): abstracts each opaque call term as a fresh non-negative real and proves/refutes the decidable fragment. No-ops (`status: skipped`) when z3 is absent.
 
 | Field | Type | Notes |
 |---|---|---|
-| `verdicts` | `list[InvariantVerdict]` | Per-invariant `tautology` / `contradiction` / `contingent` / `unparsed` (+ CHC `preservation`) |
+| `verdicts` | `list[InvariantVerdict]` | Per-invariant `tautology` / `contradiction` / `contingent` / `unparsed` / `assumption-entailed` / `assumption-refuted` (+ CHC `preservation`, + the `assumptions` a conditional verdict rests on) |
 | `tautologies` / `contradictions` | `int` | Degenerate candidates (false-green / vacuous) caught |
 | `contingent` | `int` | Genuine properties handed to the fuzz/formal lane |
 | `machineCheckable` | `int` | Candidates the solver saw |
+| `assumptionEntailed` / `assumptionRefuted` | `int` | Decided only once a callee guarantee replaced the opaque-call fresh real: holds under a trust assumption, not unconditionally |
+| `interfaceContracts` | `int` | Callee guarantees available. Zero means the pre-#3365 opaque-call abstraction throughout |
+
+### `interface-contracts.json`: `InterfaceContracts`
+The assumption inventory as `(component, assume, guarantee)` triples, discharged where a callee is internal and surfaced as residual trust assumptions where it is not (#3364). Built from `composability-assumptions.json`, `token-compatibility.json`, `assumption-liveness.json` and `threat-model.json` without re-detecting anything.
+
+| Field | Type | Notes |
+|---|---|---|
+| `contracts` | `list[dict]` | One `(component, assume, guarantee)` triple per recorded assumption, with the producer it came from in `source` |
+| `discharges` | `list[dict]` | `discharged` / `violated` / `residual` per contract. `verified` is set only where a checker established the guarantee |
+| `findings` | `list[dict]` | The `violated` set: an internal callee that does not establish a caller's assumption |
+| `residualTrustAssumptions` | `list[dict]` | The undischargeable residue, bound for the p8 report |
+| `calleeGuarantees` | `list[dict]` | The machine-readable half, consumed as the cross-call transition model by `invariant_discharge` and Houdini (#3365) |
+| `internalCallees` / `externalCallees` / `unresolvedCallees` | `int` | How each callee resolved against the audited tree |
+
+Optional auditor input: `p5_dynamic_analysis/interface-contract-overrides.json`, a `calleeGuarantees` list declaring a bound or a preserved-cell set the artifacts cannot derive (an oracle's price band). A declared guarantee is labelled `origin: declared` and never sets `verified`.
+
+### `bridge-interface-contracts.json`: `BridgeInterfaceContracts`
+The cross-chain bridge interface as an assume-guarantee pair (#3366): what the destination relies on without re-checking, against what the emitting handler validates.
+
+| Field | Type | Notes |
+|---|---|---|
+| `pairs` | `list[dict]` | One row per packet field, with `covered` and the evidence that settled it |
+| `findings` | `list[dict]` | Uncovered fields where the emitting handler IS in the audited tree |
+| `residualTrustAssumptions` | `list[dict]` | Uncovered fields on an out-of-scope counterparty chain, plus the OApp protocol assumptions |
+| `witnessScenarios` | `list[str]` | The adversary sequences handed to `two_instance_harness` |
+| `sourceSideAudited` | `bool` | False when no `send`/`encode` pattern was found, i.e. every source guarantee is claimed rather than confirmed |
 
 ### `test-workspace.json`: `SuiteWorkspace`
 Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
@@ -633,6 +730,12 @@ Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
 | `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
+
+### Cross-instance artifacts
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `two-instance-harness.json` | `TwoInstanceHarness` | Two protocol instances plus a controllable relayer: `srcInstance`/`dstInstance`, `relayerAdversary`, `assertedInvariants`, `scaffoldPath`/`generatedFiles`, `wiringTodos` (what a human must still connect), `skippedReason` (#1977) |
 
 ---
 
@@ -728,6 +831,17 @@ Attack-cost vs attack-profit margin per trust assumption.
 | `safetyFactor` | `float` | Margin threshold |
 | `flaggedCount` | `int` | Net-profitable count |
 | `estimatorsRun` | `list[str]` | Which estimators ran |
+
+### Self-refutation artifacts (propose-then-commit)
+
+The refutation lane hands the agent a task file, reads its verdicts back, and
+records what the verdicts changed. No renderers, so read the JSON.
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `refutation-tasks.json` | `RefutationTasks` | `tasks` (`RefutationTask`), `taskCount`, `schemaHint` |
+| (one task) | `RefutationTask` | `conclusionId`, `kind`, `claim` (what was concluded safe/benign), `locus`, `targetFields`, `context`, `instructions` |
+| `refutations-applied.json` | `RefutationApplyResult` | `verdicts`, `refuted` (conclusions that did not survive), `skipped`, `appliedCount` |
 
 ---
 

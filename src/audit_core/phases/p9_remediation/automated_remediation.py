@@ -7,6 +7,7 @@ Fully automated checks after fixes are applied:
   9A.3 — Operational Readiness     (monitoring, emergency, multisig scan)
   9A.4 — Knowledge Capture         (bug patterns, scanner rules, invariants)
   9A.5 — Scanner Health            (aggregate hit rate, FP rate)
+  9A.6 — Mitigation Priority       (the p2 cut-set as a coverage-ranked fix order)
 
 → writes ``remediation.json``
 """
@@ -25,6 +26,9 @@ from audit_core.models import (
     OperationalReadiness,
     Remediation,
     ScannerHealth,
+)
+from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+    remediation_priority,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -900,6 +904,7 @@ def run_automated_remediation(
     triage_results: dict | None = None,
     validated_findings: dict | None = None,
     prior_review: dict | None = None,
+    mitigation_cutset: dict | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     output_dir: Path | None = None,
@@ -918,6 +923,10 @@ def run_automated_remediation(
     are the canonical fix set verified (doc 9.1); ``findings``/``triage`` then only
     supply the source locus. ``prior_review`` (an existing 9B review on disk)
     supplies each fix's ``storageLayoutSafe`` verdict. (#1231)
+
+    ``mitigation_cutset`` is the p2 cut-set artefact; it contributes the
+    coverage-ranked guard order in 9A.6 and nothing else, so a run without it is
+    the prior behaviour exactly. (#3376)
     """
     _log("starting automated remediation verification")
 
@@ -963,6 +972,16 @@ def run_automated_remediation(
     rem.scannerHealth = compute_scanner_health(
         triage_results or {}, validated_findings or {}
     )
+
+    # 9A.6 — the p2 mitigation cut-set as a fix order. p2 computed "these N
+    # guards break M attack paths" and nothing read it, so the operator applying
+    # fixes had no coverage-ranked order to work from. (#3376)
+    rem.mitigationPriority = remediation_priority(mitigation_cutset)
+    if rem.mitigationPriority:
+        _log(
+            f"9A.6 carried {len(rem.mitigationPriority)} mitigation guard(s) "
+            f"into the fix order, highest path coverage first"
+        )
 
     _log("done")
     return rem
