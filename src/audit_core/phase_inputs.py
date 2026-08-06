@@ -349,6 +349,8 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      produced_by="invariant-discharge"),
         ),
         scalar_args=("target_type", "pragma"),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.13 — Design-level model checking (#3362). The whole modelcheck
     # track was built, tested, and read by nothing; declaring its inputs here is
     # what makes the flow visible to the linter instead of dead output.
