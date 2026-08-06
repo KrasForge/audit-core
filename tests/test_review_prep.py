@@ -546,6 +546,9 @@ def test_osv_scan_null_database_specific(tmp_path: Path) -> None:
     def fake_run(cmd, cwd, timeout=0, env=None):
         return CompletedProcess(cmd, returncode=0, stdout=osv_json, stderr="")
 
+    # A declared manifest, because the scan is now scoped to the ones the
+    # project states rather than recursing the tree into node_modules. (#3421)
+    (tmp_path / "package.json").write_text('{"name": "t"}')
     with patch(f"{_MOD}.run", side_effect=fake_run):
         findings = _osv_scan(tmp_path)
     assert len(findings) == 1
@@ -2699,3 +2702,88 @@ def test_review_prep_markdown_shows_the_lanes_and_their_provenance(
     skipped = render("review-prep.json", run_automated_review_prep(
         tmp_path, skip_tools=True).to_dict())
     assert "Not routed" in skipped
+
+
+# ── #3421: cveScan sees the project, and an empty field says why ────────────
+
+
+def test_osv_scan_reads_declared_manifests_not_the_tree(tmp_path: Path) -> None:
+    # `--recursive <repo>` walked node_modules: a 6-file, 520-LoC target came
+    # back with 1134 CVE entries — the dependency tree of the dependency tree,
+    # unusable as a review input.
+    from audit_core.phases.p4_manual_review.automated_review_prep import _osv_scan
+
+    (tmp_path / "package.json").write_text('{"name": "t"}')
+    (tmp_path / "node_modules" / "hardhat").mkdir(parents=True)
+    (tmp_path / "node_modules" / "hardhat" / "package.json").write_text("{}")
+    seen: dict = {}
+
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        seen["cmd"] = list(cmd)
+        return CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    with patch(f"{_MOD}.run", side_effect=fake_run):
+        _osv_scan(tmp_path)
+
+    assert "--recursive" not in seen["cmd"]
+    lockfiles = [c for c in seen["cmd"] if str(c).startswith("--lockfile=")]
+    assert lockfiles == [f"--lockfile={tmp_path / 'package.json'}"]
+    assert not any("node_modules" in str(c) for c in seen["cmd"])
+
+
+def test_osv_scan_with_no_manifest_scans_nothing(tmp_path: Path) -> None:
+    from audit_core.phases.p4_manual_review.automated_review_prep import _osv_scan
+
+    with patch(f"{_MOD}.run") as runner:
+        assert _osv_scan(tmp_path) == []
+    runner.assert_not_called()
+
+
+def test_the_cve_scan_follows_a_nested_project(tmp_path: Path) -> None:
+    # The manifests sit beside the build config, which a contest snapshot puts
+    # one level down. (#3406, #3421)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _cve_project_root,
+        _declared_manifests,
+    )
+
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "hardhat.config.ts").write_text("export default {}")
+    (tmp_path / "contracts" / "package.json").write_text('{"name": "t"}')
+    root = _cve_project_root(tmp_path)
+    assert root == tmp_path / "contracts"
+    assert [m.name for m in _declared_manifests(root)] == ["package.json"]
+
+
+class TestAnEmptySynthesisLeadsSaysWhy:
+    """`prepare_finding_proposals` takes its whole work-queue from this field."""
+
+    def _note(self, synthesis, leads):
+        from audit_core.phases.p4_manual_review.automated_review_prep import (
+            _synthesis_lead_note,
+        )
+
+        return _synthesis_lead_note(synthesis, leads)
+
+    def test_a_populated_field_needs_no_note(self):
+        assert self._note({"reviewPriorityQueue": [1]}, [{"entryPoint": "f"}]) == ""
+
+    def test_an_absent_upstream_names_the_producer(self):
+        note = self._note(None, [])
+        assert "phase3-synthesis.json" in note
+        assert "triage-synthesis" in note
+        assert "UNKNOWN" in note
+
+    def test_an_empty_queue_is_distinguished_from_a_wiring_break(self):
+        note = self._note({"reviewPriorityQueue": []}, [])
+        assert "ranked no locus" in note
+
+    def test_a_queue_that_does_not_join_is_called_a_wiring_break(self):
+        # The failure that mattered: 19 ranked loci upstream, 76 findings
+        # downstream, and 0 leads — with `notes: ""`, indistinguishable from a
+        # legitimate zero.
+        note = self._note(
+            {"reviewPriorityQueue": [{"finalPriority": 9}, {"finalPriority": 8}]},
+            [])
+        assert "2 entry/entries" in note
+        assert "wiring break" in note

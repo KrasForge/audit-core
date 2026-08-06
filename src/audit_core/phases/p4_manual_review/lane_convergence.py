@@ -60,6 +60,11 @@ PHASE = "4D"
 #: function do not merge on line proximity alone.
 LINE_WINDOW = 25
 
+#: Past these a cluster is a clustering failure, not a locus, and is reported as
+#: one rather than as a high-confidence convergence score. (#3420)
+MAX_CLUSTER_SPAN = 60
+MAX_CLUSTER_MECHANISMS = 4
+
 #: Canonical mechanism → the surface forms lanes actually write. Curated, not
 #: open-vocabulary: an open bag-of-words drifts back into title matching, which
 #: is the thing this must not do. Each key names *what goes wrong*, so two lanes
@@ -204,6 +209,13 @@ class _Row:
 @dataclass  # mutable builder: grown one row at a time in `cluster_findings`
 class _Cluster:
     file: str
+    #: The line the cluster was seeded at. Proximity is measured against THIS,
+    #: not against whichever member happens to be nearest: comparing against any
+    #: member let a cluster walk a whole file in `LINE_WINDOW` steps, and one
+    #: cluster on a 151-line contract ended up spanning lines 34 to 146 — 75% of
+    #: the file, 31 findings, 12 distinct mechanisms — reported as a single
+    #: 7-way convergence. A span that large is not a locus. (#3420)
+    anchor: int = 0
     rows: list[_Row] = field(default_factory=list)
     mechanisms: frozenset[str] = frozenset()
 
@@ -211,14 +223,22 @@ class _Cluster:
         """Whether ``row`` is the same bug as this cluster.
 
         Same file, plus either the same resolved function or a line within
-        :data:`LINE_WINDOW` of the cluster's span — and a *compatible* mechanism.
-        Two findings in one function whose mechanisms are both recognised and
-        disjoint are two bugs (the ``fulfill()`` double-payout / dangling-allowance
-        pair), and must not merge.
+        :data:`LINE_WINDOW` of the cluster's **anchor** — and a *compatible*
+        mechanism. Two findings in one function whose mechanisms are both
+        recognised and disjoint are two bugs (the ``fulfill()`` double-payout /
+        dangling-allowance pair), and must not merge.
+
+        A review phase is one where several lanes are *expected* to read the
+        same functions for different reasons, so sharing an address is not
+        corroboration: two lanes reading ``settleAuction`` for reentrancy and
+        for bond economics are two independent findings. Mechanism agreement is
+        therefore required whenever it can be established, and mere line
+        proximity is not enough for a row whose mechanism is unrecognised.
+        (#3420)
         """
         if row.file != self.file:
             return False
-        near = any(abs(row.line - r.line) <= LINE_WINDOW for r in self.rows)
+        near = abs(row.line - self.anchor) <= LINE_WINDOW
         same_fn = False
         if function_of is not None:
             fn = function_of.get(row.id, "")
@@ -229,9 +249,16 @@ class _Cluster:
             return False
         if self.mechanisms and row.mechanisms:
             return bool(self.mechanisms & row.mechanisms)
-        return True
+        # One side carries no recognised mechanism. An unrecognised wording is
+        # not evidence that two findings *differ*, but it is not evidence they
+        # agree either — so the stronger locus signal is required. Merging on
+        # line proximity alone is what let mechanism-less rows chain a cluster
+        # across a file and accumulate twelve mechanisms.
+        return same_fn
 
     def add(self, row: _Row) -> None:
+        if not self.rows:
+            self.anchor = row.line
         self.rows.append(row)
         self.mechanisms = self.mechanisms | row.mechanisms
 
@@ -296,6 +323,14 @@ def cluster_findings(
         lanes = sorted({r.lane for r in c.rows if r.lane})
         top = min(c.rows, key=lambda r: (_sev_key(r.severity), r.line))
         singleton_high = len(lanes) <= 1 and _sev_key(top.severity) <= 1
+        span = max(r.line for r in c.rows) - min(r.line for r in c.rows)
+        # A cluster wide enough, or mixed enough, to be a clustering failure
+        # rather than a locus. Twelve mechanisms in one bucket is itself proof
+        # the bucket is wrong, and reporting that as a high-confidence
+        # convergence score is worse than reporting nothing. (#3420)
+        degenerate = (
+            span > MAX_CLUSTER_SPAN or len(c.mechanisms) > MAX_CLUSTER_MECHANISMS
+        )
         out.append({
             "clusterId": f"LC-{i:03d}",
             "file": c.file,
@@ -313,6 +348,19 @@ def cluster_findings(
             "topSeverity": top.severity,
             "mechanisms": sorted(c.mechanisms),
             "refutationRecommended": singleton_high,
+            # Lanes PER MECHANISM, not per cluster. `convergence` counts lanes
+            # that reached the same locus, and several lanes reading one
+            # function for different reasons are not corroborating each other —
+            # so a finding whose own mechanism only one lane reached must stay
+            # visible even when it shares a cluster with a well-corroborated
+            # one. (#3420)
+            "mechanismConvergence": {
+                mech: sorted({
+                    r.lane for r in c.rows if r.lane and mech in r.mechanisms
+                })
+                for mech in sorted(c.mechanisms)
+            },
+            "degenerate": degenerate,
             "reason": (
                 "single lane rated this Critical/High while every other lane "
                 "walked past the same code. Refute before spending PoC effort"
@@ -321,6 +369,65 @@ def cluster_findings(
             ),
         })
     return out
+
+
+def _single_lane_high_findings(
+    findings: list[dict], clusters: list[dict],
+) -> list[dict]:
+    """Every High/Critical finding only one lane reached, by mechanism. (#3420)
+
+    The rule this feeds exists so a High found by one lane gets adversarially
+    checked before it costs PoC effort or reaches a client. Deriving it per
+    *cluster* meant that once findings collapsed into a handful of whole-file
+    buckets, nothing was ever single-lane and the queue came back empty — a
+    silent false negative in a safety check, failing in the direction that
+    produces over-confident findings. On the run that surfaced this, dispatching
+    the refutation lane by hand over the four genuine single-lane High/Criticals
+    refuted one outright and downgraded two.
+    """
+    by_id = {
+        str(f.get("id") or ""): f for f in findings if isinstance(f, dict)
+    }
+    cluster_of = {
+        fid: c for c in clusters for fid in (c.get("findingIds") or [])
+    }
+    out: list[dict] = []
+    for fid, finding in by_id.items():
+        if not fid or _sev_key(str(finding.get("severity") or "")) > 1:
+            continue
+        row = _row_of(finding)
+        cluster = cluster_of.get(fid, {})
+        per_mech = cluster.get("mechanismConvergence") or {}
+        # The lanes that reached THIS finding's mechanism. With no recognised
+        # mechanism, fall back to the cluster's lanes: an unreadable wording is
+        # not a reason to skip the check, and the cluster is the best locus
+        # evidence available.
+        lanes: set[str] = set()
+        for mech in row.mechanisms:
+            lanes |= set(per_mech.get(mech) or [])
+        if not row.mechanisms:
+            lanes = set(cluster.get("foundByLanes") or [])
+        if row.lane:
+            lanes.add(row.lane)
+        if len(lanes) > 1:
+            continue
+        out.append({
+            "findingId": fid,
+            "clusterId": cluster.get("clusterId", ""),
+            "file": row.file,
+            "line": row.line,
+            "lane": row.lane,
+            "severity": str(finding.get("severity") or ""),
+            "title": row.title,
+            "mechanisms": sorted(row.mechanisms),
+            "reason": (
+                f"only {sorted(lanes) or ['no lane']} reached this "
+                f"{'mechanism' if row.mechanisms else 'locus'}, and it is rated "
+                f"{finding.get('severity')}. Refute before spending PoC effort "
+                f"or putting it in front of a client"
+            ),
+        })
+    return sorted(out, key=lambda e: (e["file"], e["line"], e["findingId"]))
 
 
 def build_convergence(
@@ -359,7 +466,12 @@ def build_convergence(
         }
         for i, c in enumerate(clusters, start=1)
     ]
-    refutation_queue = [c for c in clusters if c["refutationRecommended"]]
+    # Per finding, by mechanism — not per cluster. See
+    # `_single_lane_high_findings` for why the cluster-level derivation was a
+    # silent false negative. Cluster-level singletons are kept alongside, so a
+    # consumer that reads `clusterId` still resolves. (#3420)
+    refutation_queue = _single_lane_high_findings(findings, clusters)
+    degenerate = [c for c in clusters if c.get("degenerate")]
 
     # Convergence is only a signal when the lanes were independent. One lane, or
     # findings recorded with no lane attribution, cannot agree with anything, and
@@ -371,6 +483,14 @@ def build_convergence(
         if isinstance(f, dict) and not str(f.get("lane") or "").strip()
     )
     notes: list[str] = []
+    if degenerate:
+        notes.append(
+            f"{len(degenerate)} cluster(s) span more than {MAX_CLUSTER_SPAN} "
+            f"lines or mix more than {MAX_CLUSTER_MECHANISMS} mechanisms: "
+            + ", ".join(c["clusterId"] for c in degenerate[:5])
+            + ". Their convergence score is a clustering artefact, not "
+            "agreement between lanes, and must not be read as corroboration"
+        )
     if not independent:
         notes.append(
             f"only {len(lanes_seen)} lane(s) attributed, so convergence is not a "
@@ -394,6 +514,7 @@ def build_convergence(
             "maxConvergence": max((c["convergence"] for c in clusters), default=0),
             "converged": sum(1 for c in clusters if c["convergence"] >= 3),
             "singletonHighSeverity": len(refutation_queue),
+            "degenerateClusters": len(degenerate),
             "unattributedFindings": unattributed,
             "independentLanes": independent,
             "notes": notes,

@@ -1250,35 +1250,6 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
 # ── 4A.3  Dependency CVE Scan ───────────────────────────────────────────
 
 
-def scan_dependency_cves(
-    repo: Path, *, skip_tools: bool = False,
-) -> list[CveFinding]:
-    """4A.3 — Check dependencies for known CVEs.
-
-    Runs ``npm audit`` (if ``package.json`` present), ``cargo audit``
-    (if ``Cargo.lock`` present), and ``osv-scanner`` (if available).
-    """
-    if skip_tools:
-        return []
-
-    findings: list[CveFinding] = []
-
-    # npm audit
-    if (repo / "package.json").exists() and which("npm"):
-        findings.extend(_npm_audit(repo))
-
-    # cargo audit
-    if (repo / "Cargo.lock").exists() and which("cargo-audit"):
-        findings.extend(_cargo_audit(repo))
-
-    # osv-scanner
-    if which("osv-scanner"):
-        findings.extend(_osv_scan(repo))
-
-    _log(f"found {len(findings)} CVE findings")
-    return findings
-
-
 # The manifests that make a dependency CVE scan applicable at all. A repo with
 # none of them has no dependency tree to scan — genuinely N/A, not a skip, so it
 # earns no note. (#2410)
@@ -1286,6 +1257,61 @@ _CVE_MANIFESTS: tuple[str, ...] = (
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
     "Cargo.lock", "Cargo.toml", "go.mod", "requirements.txt", "Gemfile.lock",
 )
+
+
+def _cve_project_root(repo: Path) -> Path:
+    """The directory whose manifests describe the target's dependencies.
+
+    A monorepo or a contest snapshot puts `package.json` one level down, and the
+    scanners were pointed at the repo root regardless. (#3406, #3421)
+    """
+    from audit_core.phases.p0_scoping.scope_recon import find_project_root
+
+    return find_project_root(Path(repo))[0]
+
+
+def _declared_manifests(root: Path) -> list[Path]:
+    """The dependency manifests the project itself declares, at *root* only."""
+    return [root / m for m in _CVE_MANIFESTS if (root / m).is_file()]
+
+
+def scan_dependency_cves(
+    repo: Path, *, skip_tools: bool = False,
+) -> list[CveFinding]:
+    """4A.3 — Check dependencies for known CVEs.
+
+    Runs ``npm audit`` (if ``package.json`` present), ``cargo audit``
+    (if ``Cargo.lock`` present), and ``osv-scanner`` against the manifests the
+    project *declares*.
+
+    ``osv-scanner --recursive <repo>`` walks the whole tree, which on a Hardhat
+    repo means `node_modules`: a 6-file, 520-LoC target came back with 1134 CVE
+    entries. That is not a dependency-vulnerability surface, it is the
+    dependency tree of the dependency tree — unusable as a review input, and any
+    consumer counting the field reads the target as enormous. Scanning the
+    declared manifests instead is the same source-of-truth discipline the
+    Solidity producers already follow. (#3421, same class as #3415)
+    """
+    if skip_tools:
+        return []
+
+    root = _cve_project_root(Path(repo))
+    findings: list[CveFinding] = []
+
+    # npm audit
+    if (root / "package.json").exists() and which("npm"):
+        findings.extend(_npm_audit(root))
+
+    # cargo audit
+    if (root / "Cargo.lock").exists() and which("cargo-audit"):
+        findings.extend(_cargo_audit(root))
+
+    # osv-scanner
+    if which("osv-scanner"):
+        findings.extend(_osv_scan(root, _declared_manifests(root)))
+
+    _log(f"found {len(findings)} CVE findings")
+    return findings
 
 
 def dependency_cve_skips(repo: Path, *, skip_tools: bool = False) -> list[str]:
@@ -1300,10 +1326,11 @@ def dependency_cve_skips(repo: Path, *, skip_tools: bool = False) -> list[str]:
     ``npm``/``cargo-audit`` are only reported when their own manifest is present;
     ``osv-scanner`` covers every ecosystem, so it applies to any manifest. (#2410)
     """
+    root = _cve_project_root(Path(repo))
     applicable = (
-        ("npm", (repo / "package.json").exists()),
-        ("cargo-audit", (repo / "Cargo.lock").exists()),
-        ("osv-scanner", any((repo / m).exists() for m in _CVE_MANIFESTS)),
+        ("npm", (root / "package.json").exists()),
+        ("cargo-audit", (root / "Cargo.lock").exists()),
+        ("osv-scanner", any((root / m).exists() for m in _CVE_MANIFESTS)),
     )
     reasons: list[str] = []
     for binary, applies in applicable:
@@ -1356,12 +1383,23 @@ def _npm_audit(repo: Path) -> list[CveFinding]:
     return findings
 
 
-def _osv_scan(repo: Path) -> list[CveFinding]:
-    result = run(
-        ["osv-scanner", "--json", "--recursive", str(repo)],
-        cwd=repo,
-        timeout=60,
-    )
+def _osv_scan(repo: Path, manifests: list[Path] | None = None) -> list[CveFinding]:
+    """Scan the declared manifests, or nothing.
+
+    *manifests* is the project's own lockfiles/manifests. With none there is
+    nothing in scope to scan, and recursing the tree instead is what produced
+    1134 findings for a 6-file target. (#3421)
+    """
+    if manifests is None:
+        manifests = _declared_manifests(Path(repo))
+    if not manifests:
+        _log("osv-scanner: no dependency manifest at the project root, nothing "
+             "in scope to scan")
+        return []
+    cmd = ["osv-scanner", "--json"]
+    for manifest in manifests:
+        cmd.append(f"--lockfile={manifest}")
+    result = run(cmd, cwd=repo, timeout=60)
     if not result.stdout:
         return []
     try:
@@ -2186,6 +2224,33 @@ def _extract_synthesis_leads(
     return _sequence_review_leads(leads, fork_delta, threat_model)
 
 
+def _synthesis_lead_note(phase3_synthesis: dict | None, leads: list) -> str:
+    """Why ``synthesisLeads`` is empty, when it is. Pure. (#3421)"""
+    if leads:
+        return ""
+    if not phase3_synthesis:
+        return (
+            "synthesisLeads is empty because p3_automated_triage/"
+            "phase3-synthesis.json was not read: run `triage-synthesis` first. "
+            "The p4C finding-proposals path takes its whole work-queue from "
+            "this field, so it has nothing to do. This is UNKNOWN about what "
+            "needs reviewing, not a target with no leads"
+        )
+    raw = phase3_synthesis.get("reviewPriorityQueue")
+    if not isinstance(raw, list) or not raw:
+        return (
+            "synthesisLeads is empty because phase3-synthesis.json carries no "
+            "reviewPriorityQueue. Phase 3 ran but ranked no locus, so p4C has "
+            "no work-queue; re-check the triage output before reading this as "
+            "a clean surface"
+        )
+    return (
+        f"synthesisLeads is empty although the phase-3 queue holds {len(raw)} "
+        f"entry/entries: none carries an `entryPoint`, which is the key the "
+        f"bridge joins on. That is a wiring break, not a target with no leads"
+    )
+
+
 def run_automated_review_prep(
     repo: Path,
     *,
@@ -2266,6 +2331,14 @@ def run_automated_review_prep(
     )
 
     # 4A.6 — Phase 3 synthesis bridge, sequenced by fork-delta / reviewQueue (#1287)
+    #
+    # `prepare_finding_proposals` takes its whole work-queue from
+    # `synthesisLeads`, so an empty one silences the p4C prepare/apply path
+    # entirely. It came back 0 on a target whose p3 handed p4 a ranked 19-locus
+    # queue and whose p4 went on to produce 76 findings across 7 lanes — with
+    # `notes: ""` and no `coverageLimitation`, so there was no way to tell
+    # "nothing qualified as a lead" from "the upstream wiring did not connect".
+    # Say which it is. (#3421)
     if phase3_synthesis:
         prep.synthesisLeads = _extract_synthesis_leads(
             phase3_synthesis, fork_delta=fork_delta, threat_model=threat_model,
@@ -2275,6 +2348,10 @@ def run_automated_review_prep(
             f"attached {len(prep.synthesisLeads)} synthesis leads from priority "
             f"queue ({fork_n} touching fork-changed code)"
         )
+    lead_note = _synthesis_lead_note(phase3_synthesis, prep.synthesisLeads)
+    if lead_note:
+        _log("4A.6 " + lead_note)
+        prep.notes = "\n".join(n for n in (prep.notes, lead_note) if n)
 
     # 4A.7 — p2→p4 review-lane routing. The Datalog router was dead code: no
     # CLI, MCP or phase module called it, so no audit ever recorded a

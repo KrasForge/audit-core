@@ -4532,10 +4532,15 @@ def _render_lane_convergence(d: dict) -> str:
             "the same code and walked past, has the shape of a false positive."
         )
         for c in refute:
+            # The queue is per finding since #3420, so the entry names the
+            # finding and its single lane; `foundByLanes` is the pre-#3420
+            # cluster shape and is still read for an artefact written by an
+            # older run.
+            lane = c.get("lane") or ", ".join(_as_list(c.get("foundByLanes")))
             parts.append(
-                f"- **{c.get('clusterId', '')}** {c.get('file', '')}: "
-                f"{(c.get('title') or '')[:80]} "
-                f"(lane: {', '.join(_as_list(c.get('foundByLanes')))})"
+                f"- **{c.get('findingId') or c.get('clusterId', '')}** "
+                f"{c.get('file', '')}:{c.get('line', '')} "
+                f"{(c.get('title') or '')[:80]} (lane: {lane})"
             )
     return "\n".join(parts)
 

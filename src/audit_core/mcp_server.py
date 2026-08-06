@@ -6080,8 +6080,10 @@ async def prepare_refutations(
     invariant that makes it NOT safe. The framework does NOT call an LLM: **you
     (the connected agent) attempt the refutation** and call ``apply_refutations``
     with ``{conclusionId, refuted, rationale, attackPath?, proposedSeverity?}``.
-    Writes refutation-tasks.json. Reads validated-findings.json,
-    triaged-findings.json, test-results.json. (#1976)
+    Also reads p4's ``lane-convergence.refutationQueue`` — a High/Critical
+    exactly one lane reached, which is the same question pointed the other way
+    (#3420). Writes refutation-tasks.json. Reads validated-findings.json,
+    triaged-findings.json, test-results.json, lane-convergence.json. (#1976)
     """
     from audit_core.phases.p6_exploit_development.refutation_proposals import (
         prepare_refutation_tasks,
@@ -6092,7 +6094,9 @@ async def prepare_refutations(
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_refutation_tasks(vf, tf, tr, output_dir=p6)
+    lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
+    result = prepare_refutation_tasks(
+        vf, tf, tr, lane_convergence=lc, output_dir=p6)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 
