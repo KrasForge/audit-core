@@ -2732,6 +2732,27 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.46a: governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
     ('transient_scan', 'audit_core.phases.p3_automated_triage.transient_scan',
      'Phase 3.1.48: Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
+    ('blob_scan', 'audit_core.phases.p3_automated_triage.blob_scan',
+     'Phase 3.1.63: EIP-4844 blob-opcode semantics, the source-level sibling of '
+     'transient_scan. blobhash-result-unchecked: a blobhash(index) return used '
+     'without ever being tested for zero. BLOBHASH does not revert, it yields '
+     'bytes32(0) for any index at or past the transaction blob count and for a '
+     'transaction with no blobs, so an absent blob is stored and later trusted '
+     'as a valid versioned hash (the hardcoded-blob-count loop is the same '
+     'defect). blobbasefee-unbounded-value: block.blobbasefee priced straight '
+     'into an outflow with no cap, so a blob-market spike scales the payout. '
+     'Gated to files that touch a blob opcode; a guarded use stays silent.'),
+    ('erc777_scan', 'audit_core.phases.p3_automated_triage.erc777_scan',
+     'Phase 3.1.64: ERC-777 hook reentrancy (the imBTC / Lendf.me vector), '
+     'where a line that reads like a benign ERC-20 transfer runs the '
+     'counterparty tokensReceived / tokensToSend hook before it returns. '
+     'erc777-hook-unauthenticated: a hook implementation that acts on its '
+     'arguments with no caller check, so anyone can call it directly and book '
+     'the credit for a deposit that never arrived. erc777-transfer-then-state: '
+     'a token transfer followed by a state write with no reentrancy guard, in a '
+     'file that already shows an ERC-777 surface. erc777-untrusted-token-lead: '
+     'the same shape on a caller-supplied token, emitted low/low as a '
+     'token-compatibility suspicion to confirm, not as a finding.'),
     ('attested_settlement_scan', 'audit_core.phases.p3_automated_triage.attested_settlement_scan',
      'Phase 3.1.49: off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay, which allows retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
     ('code_hygiene_scan', 'audit_core.phases.p3_automated_triage.code_hygiene_scan',

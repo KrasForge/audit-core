@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **236 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **238 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -36,7 +36,7 @@ whole surface and are documented in full in the [tool surface](tool-surface.md).
 
 Every tool is tagged into a group by the `Phase N` marker in its docstring:
 one group per phase (`p0`..`p10`), an always-on `core` group of cross-phase
-utilities, and (because Phase 3 alone owns 70 source-level scanners) four
+utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 **`p3-scan:*` sub-groups** that bucket those scanners by vulnerability domain so
 `p3` itself stays a small orchestration set.
 
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 70 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 236-tool surface |
+| `set_phase("all")` | Restore the full 238-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -213,11 +213,11 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (16 + 70 scanners)
+### `p3`: Automated triage (16 + 72 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
-lists the orchestration tools; the 70 source-level scanner tools are gated into
+lists the orchestration tools; the 72 source-level scanner tools are gated into
 the four `p3-scan:*` sub-groups below.
 
 | Tool | What it does |
@@ -239,10 +239,10 @@ the four `p3-scan:*` sub-groups below.
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
 
-#### The `p3-scan:*` scanner sub-groups (70)
+#### The `p3-scan:*` scanner sub-groups (72)
 
 Each scanner is a `*_scan` producer that folds into `static-analysis.json`;
-`scan_all` runs 61 of them at once. They are bucketed by domain so you can opt into
+`scan_all` runs 63 of them at once. They are bucketed by domain so you can opt into
 a targeted re-run (`set_phase("p3-scan:aa")`) without the other 59 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md). The names below are the handles.
@@ -260,8 +260,9 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `stuck_value_scan`,
 `taint_scan`, `unicode_scan`, `validation_scan`, `vrf_scan`.
 
-**`p3-scan:erc`** (12) covers token / vault / permit / signature standards:
-`async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`, `nft_scan`,
+**`p3-scan:erc`** (13) covers token / vault / permit / signature standards:
+`async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`,
+`erc777_scan`, `nft_scan`,
 `permit_scan`, `signature_scan`, `tba_scan`, `token_scan`,
 `token_standard_scan`, `vault_scan`, `xerc20_scan`.
 
@@ -269,8 +270,9 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `aa_ext_scan`, `aa_scan`, `account_compat_scan`, `account_sig_scan`,
 `eip7702_scan`, `modular_account_scan`, `safe_module_scan`.
 
-**`p3-scan:crypto`** (11) covers precompiles / ZK / hooks / cross-chain / restaking:
-`attested_settlement_scan`, `checkpoint_scan`, `code_hygiene_scan`,
+**`p3-scan:crypto`** (12) covers precompiles / ZK / hooks / cross-chain / restaking
+plus the EVM-opcode-semantics passes:
+`attested_settlement_scan`, `blob_scan`, `checkpoint_scan`, `code_hygiene_scan`,
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
@@ -415,7 +417,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`236 MCP tools` / `235 CLI subcommands` headline numbers. See the
+`238 MCP tools` / `237 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

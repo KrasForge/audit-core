@@ -21,6 +21,7 @@ from audit_core.logic.absint.octagon import (
     VariablePack,
 )
 from audit_core.outcome import Failed, Produced, Skipped
+from audit_core.phases.p3_automated_triage.blob_scan import BlobIssue
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
     CorrelationResult,
@@ -29,6 +30,7 @@ from audit_core.phases.p3_automated_triage.detector_benchmark import (
     BenchmarkResult,
     ShapeMetric,
 )
+from audit_core.phases.p3_automated_triage.erc777_scan import Erc777Issue
 from audit_core.phases.p3_automated_triage.reentrancy_pass import ReentrancyFinding
 from audit_core.phases.p3_automated_triage.rounding_scan import RoundingIssue, RoundingSite
 from audit_core.phases.p3_automated_triage.taint_datalog import TaintFlow
@@ -54,6 +56,9 @@ VALUE_OBJECTS = [
     VariablePack,
     SumBound,
     SumBoundRun,
+    # The two Phase-3 EVM-semantics / ERC-777 detector records (#3373, #3374).
+    BlobIssue,
+    Erc777Issue,
 ]
 
 

@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 237 subcommands (237 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -388,13 +388,14 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 70 source-level detectors are the `*-scan` producers that fold
+The 72 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
-60 of them** in one zero-false-positive sweep; run an individual one only for a
+63 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
 `process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
-`spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept out of the
-curated aggregate so `scan-all` stays zero-FP. Under MCP phase gating they split into four
+`spec-conformance-scan`, `conservation-scan`, `effect-scan`, `taint-scan`,
+`interval-scan`) are kept out of the curated aggregate so `scan-all` stays
+zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
@@ -421,7 +422,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 **Storage, EVM semantics & compiler:**
 `storage-scan`, `slot-alias-scan`, `encoding-scan`, `transient-scan`,
-`selfdestruct-scan`,
+`blob-scan`, `selfdestruct-scan`,
 `context-hazard-scan`, `pragma-scan`, `unicode-scan`, `randomness-scan`,
 `vrf-scan`, `signature-scan`, `vyper-scan`
 
@@ -432,7 +433,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 `spec-conformance-scan`
 
 **Token / vault / permit standards:**
-`erc20-scan`, `erc3009-scan`, `token-scan`, `token-standard-scan`,
+`erc20-scan`, `erc3009-scan`, `erc777-scan`, `token-scan`, `token-standard-scan`,
 `nft-scan`, `vault-scan`, `async-vault-scan`, `permit-scan`, `xerc20-scan`
 
 **Account abstraction & smart accounts:**
