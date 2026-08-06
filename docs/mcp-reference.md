@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **240 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **245 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 240-tool surface |
+| `set_phase("all")` | Restore the full 245-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -329,9 +329,10 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10: Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
-| `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
 | `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed |
-| `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
+| `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks, replaying the `scenario_seeds` sequences when they exist |
+| `metamorphic` | 5B.6: Metamorphic relations: split-equivalence (f(a+b) vs f(a);f(b)), order-independence (independent ops commute), replay-idempotence (a consumed op replayed is a no-op) |
+| `scenario_seeds` | 5B.8: Compile the p2 attack scenarios into ordered fuzz seed sequences; a scenario that cannot be lowered is reported, not dropped |
 
 ### `p6`: Exploit development (13)
 
@@ -423,7 +424,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`240 MCP tools` / `239 CLI subcommands` headline numbers. See the
+`245 MCP tools` / `244 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

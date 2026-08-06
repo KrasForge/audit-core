@@ -4664,6 +4664,14 @@ def _cmd_metamorphic(args: argparse.Namespace) -> None:
     path, contract, text = best or ("", "", "")
     result = run_metamorphic_harness(
         repo, target_contract=contract, import_path=path, source_text=text,
+        # replay-idempotence reuses p2's terminal-state transitions as
+        # consume-once markers rather than re-deriving lifecycle state. Absent,
+        # its own source scan is the fallback. (#3359)
+        state_machine=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
+        ),
+        families=[r.strip() for r in args.relation.split(",") if r.strip()]
+        if args.relation else None,
         enabled=args.enable, execute=args.run, skip_tools=args.skip_tools,
     )
     _emit(output_dir / "p5_dynamic_analysis" / "metamorphic.json", result,
@@ -4692,6 +4700,9 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
     result = differential_from_repo(
         repo, gather_sources(repo),
         token_compat=token_compat if isinstance(token_compat, dict) else None,
+        # The point of a differential is running IDENTICAL sequences against
+        # different tokens, so the sequences p2 enumerated belong here. (#3320)
+        seeds=_read_json_or_none(p5_dir / "scenario-seeds.json"),
         target_name=args.target,
         execute=args.run,
         skip_tools=args.skip_tools,
@@ -4718,6 +4729,33 @@ def _cmd_reference_differential(args: argparse.Namespace) -> None:
     )
     _emit(output_dir / "p5_dynamic_analysis" / "reference-differential.json",
           result.to_dict(), markdown=True)
+
+
+def _cmd_scenario_seeds(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        seeds_from_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    harnesses = _load_json(
+        args.harnesses,
+        output_dir / "p2_threat_modeling" / "scenario-harnesses.json",
+        None,
+        "scenario-harnesses.json",
+    )
+    result = seeds_from_repo(
+        repo, gather_sources(repo), harnesses=harnesses, target_name=args.target,
+    )
+    _emit(p5_dir / "scenario-seeds.json",
+          _stamped("scenario_seeds", output_dir, result),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_invariant_suite(args: argparse.Namespace) -> None:
@@ -9618,6 +9656,28 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rd.set_defaults(func=_cmd_reference_differential)
+    # ── 5B.8 scenario-seeds (scenarios to fuzz seed sequences, #3320) ─
+    p_ss = sub.add_parser(
+        "scenario-seeds",
+        aliases=["seeds"],
+        help="Phase 5B.8: compile the p2 attack scenarios into ordered fuzz "
+             "seed sequences and write the deterministic replay suite. A "
+             "scenario that cannot be lowered is reported with its reason, "
+             "never dropped. Writes scenario-seeds.json",
+    )
+    p_ss.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ss.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_ss.add_argument(
+        "--harnesses", type=Path, default=None,
+        help="Path to scenario-harnesses.json (default: "
+             "<output-dir>/p2_threat_modeling/scenario-harnesses.json)",
+    )
+    p_ss.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_ss.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ss.set_defaults(func=_cmd_scenario_seeds)
 
     # ── 5B.5 differential-harness (weird-token differential, #3301) ───
     p_dh = sub.add_parser(
@@ -9641,22 +9701,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_dh.set_defaults(func=_cmd_differential_harness)
 
-    # ── 5B.6 metamorphic (split-equivalence, #3303) ───────────────────
+    # ── 5B.6 metamorphic (split #3303, order #3358, replay #3359) ─────
     p_mm = sub.add_parser(
         "metamorphic",
         aliases=["meta"],
         help="Phase 5B.6: derive metamorphic relations (split-equivalence: one "
-             "op of size N ≡ N ops of size 1). Writes metamorphic.json",
+             "op of size N ≡ N ops of size 1; order-independence: independent "
+             "ops commute; replay-idempotence: replaying a consumed op is a "
+             "no-op). Writes metamorphic.json",
     )
     p_mm.add_argument("repo", type=Path, help="Path to the target repository")
     p_mm.add_argument("--target", type=str, default=None, help="Target contract name")
     p_mm.add_argument(
+        "--relation", type=str, default=None,
+        help="Comma-separated subset of the relation families to derive "
+             "(split-equivalence, order-independence, replay-idempotence). "
+             "Default: all three.",
+    )
+    p_mm.add_argument(
         "--enable", action="store_true",
-        help="Actually generate and assert the relation. OFF by default: its "
-             "false-positive rate has not been measured by execution across the "
-             "corpus yet, and a relation that fires on correct code is worse "
-             "than no relation. Without this the relations are derived and "
-             "reported but nothing is asserted.",
+        help="Actually generate and assert the relations. OFF by default: no "
+             "relation's false-positive rate has been measured by execution "
+             "across the corpus yet, and a relation that fires on correct code "
+             "is worse than no relation. Without this the relations are derived "
+             "and reported but nothing is asserted.",
     )
     p_mm.add_argument(
         "--run", action="store_true",

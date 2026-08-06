@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audit_core.phases.p5_dynamic_analysis.differential_harness import (
     BASELINE,
+    MAX_SEED_SEQUENCES,
     TOKEN_MOCKS,
     Injection,
     differential_from_repo,
@@ -29,6 +30,7 @@ from audit_core.phases.p5_dynamic_analysis.differential_harness import (
     run_differential,
     run_differential_harness,
     select_dimensions,
+    select_seed_sequences,
     write_mocks,
 )
 
@@ -252,6 +254,121 @@ class TestSuiteGeneration:
         suite = self._suite(["no-return"])
         assert 'import {UnsafeVault} from "src/Unsafe.sol";' in suite
         assert 'import "src/Unsafe.sol";' in suite
+
+
+SEED = {
+    "id": "S-01", "title": "Router double-payout via fulfill",
+    "sourceArtifact": "attack-trees.json",
+    "steps": [
+        {"function": "deposit", "fromStep": "router calls deposit",
+         "signature": "deposit(address,uint256)"},
+        {"function": "deposit", "fromStep": "user calls deposit again",
+         "signature": "deposit(address,uint256)"},
+    ],
+}
+SEED_NO_ABI = {
+    "id": "S-02", "title": "Timelock bypass",
+    "steps": [{"function": "deposit", "fromStep": "call deposit"}],
+}
+
+
+class TestSeedConsumption:
+    """The whole point of a differential is IDENTICAL sequences against
+    different tokens, so the sequences p2 enumerated belong here. (#3320)"""
+
+    def _suite(self, seeds: list[dict] | None) -> str:
+        return generate_suite(
+            target_contract="UnsafeVault", import_path="src/Unsafe.sol",
+            injection=find_injection(UNSAFE) or Injection(kind="param"),
+            dimensions=["no-return"], source_text=UNSAFE, ledger="credited",
+            seeds=seeds,
+        )
+
+    def test_a_seeded_run_is_distinguishable_from_an_unseeded_one(self) -> None:
+        """The acceptance criterion: not folded into the same numbers."""
+        unseeded = self._suite(None)
+        seeded = self._suite([SEED])
+        assert "function testDifferentialSeeded_" not in unseeded
+        assert "function testDifferentialSeeded_no_return_S_01" in seeded
+        # The plain single-call test survives alongside it.
+        assert "testDifferential_no_return(" in seeded
+
+    def test_the_same_sequence_runs_against_both_tokens(self) -> None:
+        suite = self._suite([SEED])
+        assert suite.count(
+            'abi.encodeWithSignature("deposit(address,uint256)", address(a), amount)'
+        ) >= 3
+        assert "okSeedA0" in suite and "okSeedB0" in suite
+
+    def test_every_prelude_step_carries_revert_parity(self) -> None:
+        """The two runs differ in nothing but the token, so a step that
+        succeeds against the compliant token and reverts against the weird one
+        is attributable to the token."""
+        suite = self._suite([SEED])
+        assert suite.count("AUDITCORE-DIVERGENCE no-return revert-parity") == 4
+
+    def test_a_step_with_no_abi_signature_is_reported_not_guessed(self) -> None:
+        """A low-level call to a fabricated selector fails silently and looks
+        exactly like a step that ran."""
+        usable, skipped = select_seed_sequences([SEED_NO_ABI])
+        assert usable == []
+        assert skipped[0]["id"] == "S-02"
+        assert "no usable ABI signature" in skipped[0]["reason"]
+        assert "function testDifferentialSeeded_" not in self._suite([SEED_NO_ABI])
+
+    def test_a_malformed_signature_is_refused_not_spliced_in(self) -> None:
+        """scenario-seeds.json is on disk and hand-editable, and a malformed
+        signature would go straight into the generated Solidity."""
+        for bad in ("deposit(", "deposit address,uint256)", "(uint256)", ""):
+            seed = {"id": "S-99", "steps": [
+                {"function": "deposit", "signature": bad},
+            ]}
+            assert select_seed_sequences([seed])[0] == [], bad
+
+    def test_the_sequence_budget_is_recorded_not_silent(self) -> None:
+        many = [
+            {"id": f"S-{i:02d}", "steps": [
+                {"function": "deposit", "signature": "deposit(address,uint256)"},
+            ] * (10 - i)}
+            for i in range(6)
+        ]
+        usable, skipped = select_seed_sequences(many)
+        assert len(usable) == MAX_SEED_SEQUENCES
+        # Longest first: the deepest state is worth the build time.
+        assert [s["id"] for s in usable] == ["S-00", "S-01", "S-02"]
+        assert {s["id"] for s in skipped} == {"S-03", "S-04", "S-05"}
+        assert all("budget" in s["reason"] for s in skipped)
+
+    def test_an_unseeded_run_says_so_rather_than_staying_silent(
+        self, tmp_path: Path,
+    ) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=UNSAFE, execute=False,
+        )
+        assert result["seedSequences"] == []
+        assert "unseeded" in result["seeding"]
+        assert result["summary"]["seedSequenceCount"] == 0
+
+    def test_a_seeded_run_records_which_sequences_it_replayed(
+        self, tmp_path: Path,
+    ) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=UNSAFE, seeds={"seeds": [SEED, SEED_NO_ABI]},
+            execute=False,
+        )
+        assert result["seedSequences"] == ["S-01"]
+        assert [s["id"] for s in result["seedsSkipped"]] == ["S-02"]
+        assert "replayed 1 p2 scenario sequence(s)" in result["seeding"]
+
+    def test_a_malformed_seeds_artifact_is_a_no_op(self, tmp_path: Path) -> None:
+        for bad in ({}, {"seeds": "nope"}, {"seeds": [None, 7]}):
+            result = run_differential_harness(
+                tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+                source_text=UNSAFE, seeds=bad, execute=False,
+            )
+            assert result["seedSequences"] == []
 
 
 class TestDivergenceParsing:

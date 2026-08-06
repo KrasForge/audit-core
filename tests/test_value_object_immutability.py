@@ -64,7 +64,19 @@ from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
     SampleProvenance,
     SampleSet,
 )
+from audit_core.phases.p5_dynamic_analysis.metamorphic import (
+    MetamorphicRelation,
+    OrderCandidate,
+    Rejection,
+    ReplayCandidate,
+    SplitCandidate,
+)
 from audit_core.phases.p5_dynamic_analysis.reference_differential import Observation
+from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+    SeedSequence,
+    SeedStep,
+    UnloweredScenario,
+)
 from audit_core.phases.p5_dynamic_analysis.temporal_invariants import Accessors
 
 # The registry of migrated value objects. Grow this list as more dataclasses are
@@ -137,6 +149,21 @@ VALUE_OBJECTS = [
     ReachabilityReport,
     ModelSources,
     Accessors,
+    # The p5 metamorphic families' candidates and refusals (#3303, #3358,
+    # #3359). Each is derived once from the source and then only read, and a
+    # mutated candidate would let one relation's suite be generated against
+    # another's precondition.
+    SplitCandidate,
+    OrderCandidate,
+    ReplayCandidate,
+    Rejection,
+    MetamorphicRelation,
+    # The lowered scenario sequences (#3320). They travel from scenario_seeds
+    # into the differential harness, which is exactly the aliasing surface
+    # frozen removes.
+    SeedStep,
+    SeedSequence,
+    UnloweredScenario,
 ]
 
 

@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 122 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 124 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -206,6 +206,19 @@ Where value enters, rests, and leaves, plus token surface and MEV exposure.
 | `tokenCompatibilityMatrix` | `list[TokenCompatibilityEntry]` | Weird-token tolerance. Each check carries a four-state `status` (`safe` / `unsafe` / `notApplicable` / `unknown`) alongside the legacy `safe` bool, so a dimension nobody could decide is distinguishable from one that is genuinely handled (#3302) |
 
 *(+5 more, see `models.py`)*
+
+### `value-flow-completeness.json`: `ValueFlowCompleteness`
+The negative-space pass over `value-flow.json`: what the value map does *not*
+account for. No renderer, so read the JSON.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | Ran / degraded, so an empty `findings` is not read as clean |
+| `nodesAnalyzed` | `int` | Value-flow nodes the pass covered |
+| `findingCount` | `int` | Surviving findings |
+| `findings` | `list[NegativeSpaceFinding]` | Unaccounted flows |
+| `suppressed` | `list[NegativeSpaceFinding]` | Filtered, kept so a suppression is auditable |
+| `notes` | `str` | Degradation reason |
 
 ### `attack-surface.json`: `AttackSurface`
 Dependencies, async boundaries, lifecycle, timing deps, and coverage gaps.
@@ -683,6 +696,12 @@ Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
 | `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
 
+### Cross-instance artifacts
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `two-instance-harness.json` | `TwoInstanceHarness` | Two protocol instances plus a controllable relayer: `srcInstance`/`dstInstance`, `relayerAdversary`, `assertedInvariants`, `scaffoldPath`/`generatedFiles`, `wiringTodos` (what a human must still connect), `skippedReason` (#1977) |
+
 ---
 
 ## p6: Exploit development (`p6_exploit_development/`)
@@ -777,6 +796,17 @@ Attack-cost vs attack-profit margin per trust assumption.
 | `safetyFactor` | `float` | Margin threshold |
 | `flaggedCount` | `int` | Net-profitable count |
 | `estimatorsRun` | `list[str]` | Which estimators ran |
+
+### Self-refutation artifacts (propose-then-commit)
+
+The refutation lane hands the agent a task file, reads its verdicts back, and
+records what the verdicts changed. No renderers, so read the JSON.
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `refutation-tasks.json` | `RefutationTasks` | `tasks` (`RefutationTask`), `taskCount`, `schemaHint` |
+| (one task) | `RefutationTask` | `conclusionId`, `kind`, `claim` (what was concluded safe/benign), `locus`, `targetFields`, `context`, `instructions` |
+| `refutations-applied.json` | `RefutationApplyResult` | `verdicts`, `refuted` (conclusions that did not survive), `skipped`, `appliedCount` |
 
 ---
 

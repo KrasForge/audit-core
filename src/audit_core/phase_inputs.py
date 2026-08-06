@@ -405,6 +405,26 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 5B.8 — Scenario seed sequences. `scenario-harnesses.json` had a
+    # producer (an MCP tool at p2) and, for a while, a lowering module with no
+    # tool, no subcommand and no importer: 44 scenarios distilled from 15
+    # artifacts, and nothing in the pipeline could reach the code that compiles
+    # them. Declaring the consumer is what makes the gate apply, so a run whose
+    # p2 never produced scenarios is stamped rather than reported as "0 seeds".
+    # GATE_DEGRADE: seeds are an accelerant for the fuzz campaign, not a number a
+    # client acts on, so a run without them is thinner and not wrong. (#3320)
+    "scenario_seeds": PhaseInputSpec(
+        key="scenario_seeds",
+        output_phase="p5_dynamic_analysis",
+        output_file="scenario-seeds.json",
+        cli_handler="_cmd_scenario_seeds",
+        mcp_tool="scenario_seeds",
+        artifacts=(
+            Artifact("harnesses", "p2_threat_modeling", "scenario-harnesses.json",
+                     required=True, produced_by="scenario-harness"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(

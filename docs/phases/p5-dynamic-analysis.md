@@ -112,6 +112,9 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 | `gas_dos_test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork_test` | `ft` | Mainnet-fork harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive_sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
+| `scenario_seeds` | `seeds` | Compile the p2 attack scenarios into ordered fuzz seed sequences + a deterministic replay suite, writes `scenario-seeds.json` |
+| `differential_harness` | `diffh` | Weird-token differential: the same sequence against a compliant and a non-compliant ERC20, replaying the `scenario_seeds` sequences, writes `differential-harness.json` |
+| `metamorphic` | `meta` | Metamorphic relations (split-equivalence, order-independence, replay-idempotence), opt-in via `--enable`, writes `metamorphic.json` |
 | `test_results` | `tr` | Aggregate all lanes, writes `test-results.json` (`--scan-dir`, repeatable) |
 
 ## Outputs

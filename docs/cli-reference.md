@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 239 subcommands (239 core +
+The complete `audit-core` command surface: 244 subcommands (244 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -267,9 +267,10 @@ counterexamples. See [phases › p5](phases.md).
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json` |
-| `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json` |
 | `reference-differential` | `refdiff` | **Reference-implementation** differential: the target's arithmetic re-implemented independently in exact Python and diffed over the same fuzzed inputs, so the oracle is the other implementation and no invariant is needed (`--run` to execute), writes `reference-differential.json` |
-| `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus, writes `metamorphic.json` |
+| `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json`. Replays the `scenario-seeds` sequences when they exist |
+| `scenario-seeds` | `seeds` | Compile the p2 attack scenarios into ordered fuzz **seed sequences** and write the deterministic replay suite; a scenario that cannot be lowered is reported with its reason, writes `scenario-seeds.json` |
+| `metamorphic` | `meta` | Metamorphic relations: split-equivalence, order-independence, replay-idempotence (`--relation` to narrow). **Opt-in** via `--enable`: off until each one's false-positive rate is measured across the corpus, writes `metamorphic.json` |
 
 ---
 

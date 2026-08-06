@@ -177,6 +177,7 @@ def test_all_tools_registered() -> None:
 
         "differential_harness",
         "metamorphic",
+        "scenario_seeds",
         "two_instance_harness",
         "halmos_check",
         "certora_prep",

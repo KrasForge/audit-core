@@ -281,7 +281,7 @@ phases stay fully offline-first and never depend on them.
 
 | Server | Package | Env vars | Role |
 |---|---|---|---|
-| `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (205 tools) |
+| `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (245 tools) |
 | `etherscan` | `mcp-etherscan-server` | `ETHERSCAN_API_KEY` | Verified source, ABI, deployment tx, compiler settings |
 | `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` mapped to `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
 | `evm` | `@mcpdotdirect/evm-mcp-server` | none (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |

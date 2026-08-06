@@ -4,7 +4,7 @@
 
 Call `set_phase("p2")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `threat-modeler` · command: `/threat-model`.
 
-## MCP tools (26)
+## MCP tools (27)
 
 - [ ] `adversary_hypotheses` — Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
 - [ ] `apply_invariant_expressions` — Phase 2E — apply your proposed invariant expressions (MCP apply step).
@@ -34,7 +34,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `trust_boundaries` — Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly.
 - [ ] `vm_semantic_diff` — Phase 2.5 — VM semantic diff: detect boundary-condition mismatches between chains.
 
-## External binaries this phase invokes (15)
+## External binaries this phase invokes (18)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -54,5 +54,5 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `tlc` (TLC) — install: `download tla2tools.jar from github.com/tlaplus/tlaplus/releases and wrap it in a tlc launcher script on PATH`
+- [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`
