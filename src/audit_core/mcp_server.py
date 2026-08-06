@@ -793,9 +793,8 @@ async def rule_equivalence(
     _, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     result = run_rule_equivalence()
-    # No `_stamped` wrapper: the harness has no upstream artefact to run short
-    # of, so there is no degrade gate to record. See the note in
-    # `phase_inputs.py` for why it carries no `PhaseInputSpec`.
+    # No `_stamped` wrapper: the spec is GATE_NONE because the harness has no
+    # upstream artefact to run short of, so there is no degrade stamp to write.
     return await _write_and_return(
         p0 / "rule-equivalence.json", result.to_dict(), ctx)
 
