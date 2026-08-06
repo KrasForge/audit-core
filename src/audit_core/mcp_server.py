@@ -3423,6 +3423,24 @@ async def lane_briefing(
             o, "p2_threat_modeling", "adversary-hypotheses.json",
         ) or None,
         taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_upstream(
+            o, "p2_threat_modeling", "message-lifecycle.json",
+        ) or None,
+        oapp_misuse=_upstream(
+            o, "p2_threat_modeling", "oapp-integration-misuse.json",
+        ) or None,
+        config_interactions=_upstream(
+            o, "p2_threat_modeling", "config-interactions.json",
+        ) or None,
+        lifecycle_review=_upstream(
+            o, "p4_manual_review", "lifecycle-review.json",
+        ) or None,
+        value_flow_completeness=_upstream(
+            o, "p1_fingerprinting", "value-flow-completeness.json",
+        ) or None,
         output_dir=p4,
     )
     return await _write_and_return(
@@ -4508,10 +4526,15 @@ async def exploit_prep(
     # is dropped before the report.
     rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     ss = _upstream(o, "p4_manual_review", "suspicious-sites.json")
+    # p5→p6: a two-instance cross-chain break reaches the candidate stream
+    # attributed to the Sigma-invariant it broke, not as an anonymous property
+    # failure. (#3370)
+    tih = _upstream(o, "p5_dynamic_analysis", "two-instance-harness.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
         review_candidates=rc or None, suspicious_sites=ss or None,
+        two_instance_harness=tih or None,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 

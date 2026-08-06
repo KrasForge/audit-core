@@ -49,7 +49,7 @@ Phase 4 degrades to reading the whole codebase blind.
 
 ## Methodology
 
-Two deterministic pre-computation tiers, then the human review across nine lanes, then recording.
+Two deterministic pre-computation tiers, then the human review across ten lanes, then recording.
 
 1. **Automated review prep (4A)** (`review_prep`). Pre-computes review scaffolding: transfer sites
    (`rg` for token/ETH moves), auth surface (Slither), dependency CVEs (`npm audit` / `osv-scanner`
@@ -70,16 +70,25 @@ Two deterministic pre-computation tiers, then the human review across nine lanes
    completeness map that stops a single flagship finding from leaving the rest of an
    entrypoint's reachable effects unreviewed. Writes `surface-sweep.json`.
 
-**The nine review lanes.** The reading itself is organised by bug class, highest risk first:
+**The ten review lanes.** The reading itself is organised by bug class, highest risk first:
 **access-control** (auth, privilege escalation, unprotected `init`), **accounting** (share/asset
 math, rounding, inflation, fees), **oracle/pricing** (spot-price manipulation, staleness/bounds),
 **reentrancy/composition** (classic / read-only / cross-fn, callbacks), **upgradeability**
 (storage collisions, uninitialized impls, `delegatecall`), **cross-chain** (replay, trusted-remote
 misconfig, L2 semantics), **MEV/ordering** (front-run, sandwich, slippage/deadline),
-**business-logic** (spec-vs-impl gaps, state-machine errors), and **spec-conformance**
+**business-logic** (spec-vs-impl gaps, state-machine errors), **spec-conformance**
 (implementation vs the reconstructed intended policy in `expected-policies.json`, the wrong
 reward basis / loss allocation / fee routing, code that is self-consistent but implements the
-wrong policy). Each maps to a lane specialist (see below).
+wrong policy), and **account-abstraction** (ERC-4337 paymaster drain economics and EntryPoint
+deposit/stake accounting, ERC-6900/7579 module install order and storage namespacing, EIP-7702
+delegation lifecycle, Safe module wiring). Each maps to a lane specialist (see below).
+
+**Two lanes are conditional**, and their applicability is decided by the briefing rather than by
+taste: **cross-chain** on a bridge / messaging / OApp surface, **account-abstraction** on an
+ERC-4337 / ERC-6900 / ERC-7579 / EIP-7702 / Safe-module surface. `lane-briefing.json` emits a
+`laneBriefings[]` entry for every lane in `summary.lanesRoutable`, so a lane with `leadCount: 0`
+carries the `reason` it is empty and that *is* the recorded N/A. A lane with no entry at all is a
+wiring hole, not a clean target. (#3396, #3397)
 
 **Recording. Nothing lives only in your head.** Every observation goes into a typed artifact,
 idempotently (an MCP retry or lane re-run upserts in place, never duplicates):
@@ -155,7 +164,7 @@ Delegate the reading-heavy review to the p4 team so the main thread stays lean. 
 
 | Agent | Role |
 |---|---|
-| ★ `manual-reviewer` | **Lead**: reads the prioritised loci, checks each invariant by hand, fans out the 9 lanes **in parallel**, then dedups and consolidates |
+| ★ `manual-reviewer` | **Lead**: reads the prioritised loci, checks each invariant by hand, fans out the 10 lanes **in parallel**, then dedups and consolidates |
 | `access-control-reviewer` | Missing/incorrect auth, privilege escalation, unprotected init, role confusion |
 | `accounting-reviewer` | Share/asset math: rounding direction, precision loss, inflation attacks, fee math |
 | `oracle-pricing-reviewer` | Price manipulation, stale/bounds checks, sequencer/decimals issues |
@@ -165,6 +174,7 @@ Delegate the reading-heavy review to the p4 team so the main thread stays lean. 
 | `mev-ordering-reviewer` | Front-running, sandwich, ordering dependence: slippage/deadline, liquidations |
 | `business-logic-reviewer` | Protocol-specific spec-vs-impl gaps, state-machine errors, edge cases |
 | `spec-conformance-reviewer` | Implementation vs the reconstructed intended policy (`p2_threat_modeling/expected-policies.json`): wrong reward basis, loss allocation, fee routing, access intent |
+| `account-abstraction-reviewer` | **Conditional** (AA surface only): ERC-4337 paymaster drain economics, ERC-6900/7579 module composition and storage namespacing, EIP-7702 delegation lifecycle, Safe module wiring |
 
 Each lane specialist is least-privilege. It gets its phase's finding-recorder tools
 (`add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`,
@@ -240,4 +250,4 @@ artifact via its `audit://<name>` resource only when you need field-level detail
 - [The playbook](../phases.md), the p4 section and the full 11-phase overview
 - [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md), the complete p4 tool surface
 - [Artifacts](../artifacts.md), schemas for every file this phase reads and writes
-- [Subagents](../subagents.md), the `manual-reviewer` lead and the nine review-lane specialists
+- [Subagents](../subagents.md), the `manual-reviewer` lead and the ten review-lane specialists

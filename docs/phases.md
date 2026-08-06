@@ -336,11 +336,14 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 `untested-invariants.json`. See [artifacts](artifacts.md) for the schema of every
 file this phase reads and writes.
 
-**Subagents (review lanes).** `manual-reviewer` fans out in parallel to nine lane
+**Subagents (review lanes).** `manual-reviewer` fans out in parallel to ten lane
 specialists, then dedups and consolidates: `access-control-reviewer`,
 `accounting-reviewer`, `oracle-pricing-reviewer`, `reentrancy-composition-reviewer`,
 `upgradeability-reviewer`, `cross-chain-reviewer`, `mev-ordering-reviewer`,
-`business-logic-reviewer`, `spec-conformance-reviewer`. See
+`business-logic-reviewer`, `spec-conformance-reviewer`,
+`account-abstraction-reviewer`. The last two of those are conditional:
+`cross-chain-reviewer` on a bridge/messaging surface, `account-abstraction-reviewer`
+on an ERC-4337 / ERC-6900 / ERC-7579 / EIP-7702 / Safe-module surface. See
 [subagents](subagents.md) for each lane's brief and least-privilege tool scope.
 
 **Tools.** The table above names the load-bearing tools. The phase's full MCP/CLI surface

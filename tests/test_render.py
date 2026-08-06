@@ -124,6 +124,10 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # The only cross-chain harness in the pipeline, and the only one of
+            # its p5 siblings that was never rendered, so whether it was
+            # scaffolded / wired / not-applicable was raw-JSON-only (#3370).
+            "two-instance-harness.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

@@ -54,8 +54,12 @@ class _Join:
 
     name: str
     consumer: str        # "phase/artefact.json"
-    consumer_list: str   # top-level list field holding the referring items
-    ref_field: str       # per-item field holding the producer id
+    # Top-level list field holding the referring items. May be a *nested* path
+    # written `outer[].inner`, because the lane briefing keeps its leads two
+    # levels down (`laneBriefings[].leads`) and a flat-only reader could not
+    # reach them at all. (#3368)
+    consumer_list: str
+    ref_field: str       # per-item field holding the producer id (str or list)
     producer: str        # "phase/artefact.json"
     producer_list: str   # top-level list field holding the produced items
     id_field: str        # per-item field holding the id
@@ -68,6 +72,13 @@ class _Join:
     # dropped before the join is evaluated: their ref field names an id from a
     # different producer's id-space entirely. (#2377)
     foreign_source_phases: tuple[str, ...] = ()
+    # Keep-filter, the inverse of the drop above: only consumer items whose
+    # ``select_field`` is one of ``select_values`` take part. The lane briefing
+    # pools every feed's leads into one list, so without it a briefing holding
+    # only structural leads would be judged a 0%-hit-rate broken join against
+    # every upstream producer at once. (#3368)
+    select_field: str = ""
+    select_values: tuple[str, ...] = ()
 
 
 # ``sourcePhase`` values marking a p6 record whose ``sourceId`` does *not* live
@@ -117,6 +128,60 @@ _JOINS: tuple[_Join, ...] = (
         "remediation→report",
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
+    ),
+    # ── producer → lane-briefing (#3368, #3370) ─────────────────────────
+    #
+    # These artifacts were surfaced in the `audit://` resource map and consumed
+    # by nothing, so "did the reviewing lane see this" had no answer a linter
+    # could give. Now each routes into `lane-briefing.json` carrying the
+    # producer's own ids in `factIds`, which makes the hand-off checkable: a
+    # producer whose items reach no lead is dead output, and a briefing whose
+    # refs resolve to none of them is a broken join.
+    #
+    # `select_field` is load-bearing here. All feeds pool their leads into
+    # `laneBriefings[].leads`, so each join must look only at the leads carrying
+    # its own `factKind`, or a briefing built from one feed would read as a
+    # broken join against every other.
+    *(
+        _Join(
+            f"{producer_stem}→briefing",
+            "p4_manual_review/lane-briefing.json",
+            "laneBriefings[].leads", "factIds",
+            producer, producer_list, "id",
+            select_field="factKind", select_values=kinds,
+        )
+        for producer_stem, producer, producer_list, kinds in (
+            (
+                "message-lifecycle",
+                "p2_threat_modeling/message-lifecycle.json", "edgeCases",
+                ("message-lifecycle-edge-case",),
+            ),
+            (
+                "oapp-integration-misuse",
+                "p2_threat_modeling/oapp-integration-misuse.json", "scenarios",
+                ("oapp-integration-misuse",),
+            ),
+            (
+                "config-interactions",
+                "p2_threat_modeling/config-interactions.json", "scenarios",
+                ("config-interaction",),
+            ),
+            (
+                "lifecycle-review",
+                "p4_manual_review/lifecycle-review.json", "items",
+                ("lifecycle-state",),
+            ),
+            (
+                "value-flow-completeness",
+                "p1_fingerprinting/value-flow-completeness.json", "findings",
+                ("missing-mechanism",),
+            ),
+            (
+                "expected-policies",
+                "p2_threat_modeling/expected-policies.json", "policies",
+                ("expected-policy",),
+            ),
+        )
     ),
 )
 
@@ -170,35 +235,64 @@ def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
     return findings
 
 
+def _list_at(data: object, list_field: str) -> list[dict]:
+    """The dict items at ``list_field``, which may be a nested ``a[].b`` path.
+
+    Flat is the common case and stays a plain lookup. The nested form exists
+    because the lane briefing groups its leads per lane, so the items a join
+    needs live at ``laneBriefings[].leads`` rather than at any top-level
+    key. (#3368)
+    """
+    if not isinstance(data, dict):
+        return []
+    head, sep, tail = list_field.partition("[].")
+    items = data.get(head)
+    if not isinstance(items, list):
+        return []
+    rows = [i for i in items if isinstance(i, dict)]
+    if not sep:
+        return rows
+    return [inner for row in rows for inner in _list_at(row, tail)]
+
+
 def _collect_ids(data: object, list_field: str, id_field: str,
                  fallbacks: tuple[str, ...] = (),
-                 foreign_source_phases: tuple[str, ...] = ()) -> list[str]:
+                 foreign_source_phases: tuple[str, ...] = (),
+                 select_field: str = "",
+                 select_values: tuple[str, ...] = ()) -> list[str]:
     """Truthy string ids at ``data[list_field][*][id_field]``.
 
     *fallbacks* are extra per-item fields tried, in order, when ``id_field`` is
-    absent or blank on that item — one id per item, never several. (#2218)
+    absent or blank on that item — one id per item, never several, *unless* the
+    field itself holds a list, in which case every id in it counts (the lane
+    briefing's ``factIds``). (#2218, #3368)
 
     *foreign_source_phases* names ``sourcePhase`` values whose id belongs to
     another producer's id-space; those items contribute no id at all, so they
     can neither resolve nor fail to resolve against this producer. (#2377)
+
+    *select_field* / *select_values* keep only the items belonging to this join,
+    for a consumer list that pools several producers' items together. (#3368)
     """
-    if not isinstance(data, dict):
-        return []
-    items = data.get(list_field)
-    if not isinstance(items, list):
-        return []
     out: list[str] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
+    for item in _list_at(data, list_field):
         phase = item.get("sourcePhase")
         if isinstance(phase, str) and phase.strip().lower() in foreign_source_phases:
             continue
+        if select_field:
+            selector = item.get(select_field)
+            if not isinstance(selector, str) or selector not in select_values:
+                continue
         for key in (id_field, *fallbacks):
             val = item.get(key)
             if isinstance(val, str) and val:
                 out.append(val)
                 break
+            if isinstance(val, list):
+                ids = [v for v in val if isinstance(v, str) and v]
+                if ids:
+                    out.extend(ids)
+                    break
     return out
 
 
@@ -224,6 +318,7 @@ def _check_joins(run_dir: Path) -> list[DoctorFinding]:
         refs = _collect_ids(
             consumer, join.consumer_list, join.ref_field, join.ref_fallbacks,
             join.foreign_source_phases,
+            join.select_field, join.select_values,
         )
         producer_ids = _collect_ids(producer, join.producer_list, join.id_field)
         if not producer_ids:

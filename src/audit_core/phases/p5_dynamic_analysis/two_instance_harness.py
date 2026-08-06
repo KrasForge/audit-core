@@ -31,6 +31,23 @@ _HARNESS_REL = "test/audit-core/TwoInstanceCrossChain.t.sol"
 
 _ADVERSARY_MODES = ("delay", "reorder", "drop", "duplicate", "replay")
 
+#: The invariant functions this scaffold emits. They are the join key back from
+#: ``test-results.json``: the scaffold lands in ``test/audit-core/``, which is
+#: exactly the glob ``invariant_harness.run_invariants`` fuzzes, so a break shows
+#: up there as an anonymous high with no way back to the cross-instance
+#: invariants it was asserting. (#3370)
+HARNESS_INVARIANTS: tuple[str, ...] = (
+    "invariant_conservationAcrossInstances",
+    "invariant_noReplayDoubleApply",
+)
+
+#: The reverts this module writes into an *un-wired* invariant body. A break on
+#: one of these means the scaffold was never bound to real state, which is an
+#: UNWIRED invariant rather than a broken property. Treating it as a violation
+#: manufactured a High out of a scaffold, the same class of defect #2278 fixed
+#: for the vacuously-passing empty body. (#3370)
+_UNWIRED_MARKERS = ("invariant not bound",)
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -425,6 +442,60 @@ def run_two_instance_harness(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def harness_violations(
+    manifest: dict | None, test_results: dict | None,
+) -> list[dict]:
+    """Cross-instance invariant breaks attributable to this harness. Pure. (#3370)
+
+    A harness violation *is* a finding, but the manifest is a scaffold record and
+    carries no violation channel of its own; the break lands in
+    ``test-results.json`` because the scaffold is written into the very glob the
+    p5 invariant campaign fuzzes. So the join is the routing: match a violation's
+    ``property`` against this module's own invariant function names and attach the
+    cross-instance invariant ids the manifest says it was asserting. Without it a
+    Sigma-conservation break arrives as an anonymous high and reads like any other
+    fuzz failure.
+
+    Two things are deliberately NOT violations:
+
+    * a run whose manifest never wrote a scaffold (``not-applicable`` /
+      ``not-scaffolded``) cannot have broken anything;
+    * a break whose counterexample is this module's own "invariant not bound"
+      revert, which marks an invariant that was never wired to real state. That is
+      unwired, not broken, and reporting it manufactures a High out of a scaffold.
+    """
+    status = str((manifest or {}).get("status") or "").strip().lower()
+    if status in {"", "not-applicable", "not-scaffolded"}:
+        return []
+    asserted = [
+        str(i) for i in ((manifest or {}).get("assertedInvariants") or [])
+        if isinstance(i, str) and i
+    ]
+    rows = (test_results or {}).get("violations")
+    out: list[dict] = []
+    for v in rows if isinstance(rows, list) else []:
+        if not isinstance(v, dict):
+            continue
+        prop = str(v.get("property") or "")
+        if prop not in HARNESS_INVARIANTS:
+            continue
+        counterexample = str(v.get("counterexample") or "")
+        if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
+            continue
+        out.append({
+            "property": prop,
+            "invariantIds": asserted,
+            "counterexample": counterexample,
+            "severity": str(v.get("severity") or "high"),
+            "scaffoldPath": str((manifest or {}).get("scaffoldPath") or ""),
+            "adversary": [
+                str(m) for m in ((manifest or {}).get("relayerAdversary") or [])
+                if isinstance(m, str)
+            ],
+        })
+    return out
 
 
 def _target_ctor_types(repo: Path, target: str) -> tuple[str, ...]:

@@ -31,7 +31,9 @@ Work lane by lane, highest risk first:
 Confirmed findings with `file:line`, the invariant/logic each breaks, and a concrete failure scenario; a suspicious-sites list for anything unproven; and the untested invariants to hand to `/dynamic`. Recommend `/dynamic` (fuzz them) or `/exploit` (build PoCs).
 
 ## Specialists (review lanes)
-**Run `lane_briefing` first**, then fan out. It derives the protocol model and the per-lane structural leads from this target's source, so each specialist gets its own leads with `file:line` evidence instead of a generic "hunt for" list — that hand-written context is what made the lanes productive on the runs that worked, and it is now generated (#3298). Hand each lane the `laneBriefings[]` entry matching its name; a lane with no lead genuinely has no matching structure.
+**Run `lane_briefing` first**, then fan out. It derives the protocol model and the per-lane structural leads from this target's source, so each specialist gets its own leads with `file:line` evidence instead of a generic "hunt for" list — that hand-written context is what made the lanes productive on the runs that worked, and it is now generated (#3298). Hand each lane the `laneBriefings[]` entry matching its name.
+
+**A lane with no lead means one of two things, and the briefing says which.** Every routable lane gets an entry even when nothing routed to it, carrying a `reason` and `leadCount: 0`: that is a *derived* absence, so the lane genuinely has no matching structure. A lane with **no entry at all** is a wiring hole — nothing could ever route there — and must not be read as a clean target. Check `summary.lanesRoutable` and `summary.lanesEmpty` before recording any lane N/A. (#3396)
 
 Fan out to the lane reviewers **in parallel** — each owns a distinct bug class over the review plan — then dedup and consolidate their findings:
 - `access-control-reviewer` — authorization / privilege / init
@@ -43,7 +45,8 @@ Fan out to the lane reviewers **in parallel** — each owns a distinct bug class
 - `mev-ordering-reviewer` — front-running, sandwich, slippage/deadline
 - `business-logic-reviewer` — protocol-specific spec-vs-impl and edge cases
 - `spec-conformance-reviewer` — implementation vs the reconstructed intended policy (`expected-policies.json`): wrong reward basis / loss allocation / fee routing / access intent
+- `account-abstraction-reviewer` — ERC-4337 paymaster/validation economics, ERC-6900/7579 module composition & storage namespacing, EIP-7702 delegation lifecycle, Safe modules (if applicable)
 
-**Completeness:** dispatch **every** review lane whose surface the target has — don't stop at the top-ranked one. `business-logic-reviewer` applies to every target; `spec-conformance-reviewer` applies whenever `expected-policies.json` reconstructed any policy (usually every target with docs/NatSpec); the others fire whenever their surface is present (access control, value math, oracle/pricing, callbacks, proxy/upgrade, bridge/messaging, MEV/ordering). Skip a lane only when its surface is genuinely absent, and record which lanes ran vs. were N/A so no bug class silently sits out.
+**Completeness:** dispatch **every** review lane whose surface the target has — don't stop at the top-ranked one. `business-logic-reviewer` applies to every target; `spec-conformance-reviewer` applies whenever `expected-policies.json` reconstructed any policy (usually every target with docs/NatSpec); the others fire whenever their surface is present (access control, value math, oracle/pricing, callbacks, proxy/upgrade, bridge/messaging, MEV/ordering). `account-abstraction-reviewer` is conditional in the same way `cross-chain-reviewer` is: dispatch it when the target has an AA surface (an ERC-4337 entry point, ERC-6900/7579 module wiring, an EIP-7702 delegation, or Safe modules — the briefing's `account-abstraction` lane is empty with that reason when it does not), and record it N/A otherwise. Skip a lane only when its surface is genuinely absent, and record which lanes ran vs. were N/A so no bug class silently sits out.
 
 The full Phase 4 playbook is in `docs/phases.md`.

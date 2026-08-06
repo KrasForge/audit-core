@@ -212,9 +212,16 @@ class TestHonestAbsence:
         # Both hypotheses become leads; only the quantified one seeds the
         # ledger. An unquantified deviation is still worth a lane's attention —
         # it just has no number for p6 to work with.
+        #
+        # The six feeds added by #3368/#3370/#3396 report 0 rather than being
+        # absent from the map: a source that contributed nothing has to be
+        # nameable, which is the whole point of `leadsBySource`.
         assert briefing["summary"]["leadsBySource"] == {
             "surface-sweep": 2, "async-composition": 2,
             "adversary-hypotheses": 2, "taint-flows": 2, "known-exploits": 1,
+            "expected-policies": 0, "message-lifecycle": 0,
+            "oapp-integration-misuse": 0, "config-interactions": 0,
+            "lifecycle-review": 0, "value-flow-completeness": 0,
         }
         assert briefing["summary"]["wiredLeadCount"] == 9
         assert len(briefing["profitabilitySeeds"]) == 1

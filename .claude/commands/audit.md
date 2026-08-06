@@ -30,7 +30,7 @@ because some ambient rule discourages spawning agents — this command is the
 standing authorisation. Running solo is a *narrowing of the audit* and is the
 user's call, not yours: if you cannot delegate, say so before starting the phase
 rather than quietly covering fewer review lanes. Phase 4 is the one that matters
-most — `manual-reviewer` dispatches nine review lanes, and a solo pass reliably
+most — `manual-reviewer` dispatches ten review lanes, and a solo pass reliably
 covers three or four of them.
 
 Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.g. `set_phase("p1")`) to keep only that phase's tools visible; in triage, `set_phase("p3")` gives the orchestration tools (`scan_all` runs every scanner), and `set_phase("p3-scan:core")` etc. exposes individual scanners only if you need a targeted re-run. **After each tool call, read the resulting JSON artifact under `audit-output/<phase>/` and summarise the key findings before proceeding.** Adapt the pipeline to what you discover — route later tools by protocol category, upgrade model, ERCs detected, and risk-cluster distribution. Every tool degrades gracefully when an external binary is missing; note skipped tools, don't stop.

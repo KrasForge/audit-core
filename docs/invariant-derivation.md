@@ -204,14 +204,28 @@ The artifact audit confirmed **no dead JSON output** (92/93 artifacts are in the
 at agent discretion, not by a checked contract. Selective wiring (dependencies
 only — informational artifacts stay resource-pull):
 
-- **#3368** — route `message-lifecycle` / `config-interactions` /
-  `oapp-integration-misuse` / `lifecycle-review` into the p4 lane briefing
-  (extends #3316–#3319).
+- **#3368** ✅ — `message-lifecycle` / `config-interactions` /
+  `oapp-integration-misuse` / `lifecycle-review` now route into the p4 lane
+  briefing (extends #3316–#3319). Declared in `phase_inputs`, each with a
+  `doctor` id-join over `laneBriefings[].leads.factIds`. The first three are
+  declared optional on purpose: they are the *conditional* cross-chain lanes, so
+  an absent one means "no messaging surface", and requiring them would stamp
+  every non-bridge briefing `incomplete`.
 - **#3369** — gate the p5 invariant harness on the `invariant-discharge` verdict
   (stop fuzzing discharged tautologies; `invariant_harness.py:1416` is the
   recorded symptom).
-- **#3370** — route finding-bearing artifacts (`two-instance-harness` violations,
-  `value-flow-completeness` missing-mechanism entries) into the finding stream.
+- **#3370** ✅ — the finding-bearing artifacts route into the finding stream:
+  `value-flow-completeness` missing-mechanism entries become lane leads
+  (declared in `phase_inputs`, with a `doctor` id-join), and a
+  `two-instance-harness` break becomes an *attributed* exploit candidate (it
+  already reached `test-results.json`, anonymously). The manifest is rendered,
+  and the scaffold's own "invariant not bound" revert no longer parses as a
+  high-severity break. **Open:** the two-instance edge is guarded by an
+  entrypoint-parity test rather than a `phase_inputs` declaration. Declaring it
+  makes `exploit_prep` a gated consumer, which the GATE_DEGRADE contract then
+  requires to carry a required input and a degrade stamp, so every audit that
+  skipped the harness would stamp `exploit-prep.json` incomplete and fail
+  `validate`. That is a pipeline policy call, not a wiring one.
 
 ## Open work
 

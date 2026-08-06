@@ -1184,11 +1184,21 @@ def parse_invariant_failures(text: str) -> list[dict]:
     return out
 
 
-#: The placeholder this module itself emits for an invariant it could not encode
-#: (``revert("invariant_<id> not implemented …")``). The revert is deliberate —
-#: an empty body would pass vacuously and be counted as a *tested* invariant —
-#: but it is NOT a property violation.
-_UNIMPLEMENTED_RE = re.compile(r"not implemented", re.IGNORECASE)
+#: The placeholder an audit-core scaffold emits for an invariant it could not
+#: encode. Two forms, both of them a deliberate revert (an empty body would pass
+#: vacuously and be counted as a *tested* invariant) and neither of them a
+#: property violation:
+#:
+#: * ``revert("invariant_<id> not implemented …")`` — this module, for an
+#:   invariant `gen_invariants` could not encode;
+#: * ``revert("two-instance … invariant not bound - …")`` —
+#:   ``two_instance_harness``, for an invariant it could not bind to real target
+#:   state. That scaffold is written into ``test/audit-core/``, i.e. into the very
+#:   glob this campaign fuzzes, so every un-wired two-instance run reported its
+#:   own placeholder as a high-severity break and seeded an exploit candidate off
+#:   it. Same defect as the 17 fabricated Highs the ``not implemented`` clause
+#:   was added for. (#3370)
+_UNIMPLEMENTED_RE = re.compile(r"not implemented|invariant not bound", re.IGNORECASE)
 
 
 def _is_unimplemented(failure: dict) -> bool:

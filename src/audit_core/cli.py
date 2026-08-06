@@ -4988,6 +4988,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json", None, "test-results.json",
     )
+    # Phase 5 two-instance harness — a cross-instance break reaches the candidate
+    # stream attributed to the Sigma-invariant it broke, instead of arriving as an
+    # anonymous property failure. (#3370)
+    two_instance = _load_json(
+        None, p5_dir / "two-instance-harness.json", None, "two-instance-harness.json",
+    )
     actors_json = _load_json(
         args.actors, fp_dir / "actors.json", None, "actors.json",
     )
@@ -5011,6 +5017,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         ),
         review_candidates=review_candidates or None,
         suspicious_sites=suspicious_sites or None,
+        two_instance_harness=two_instance or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -6400,6 +6407,16 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
         taint=_read_json_or_none(
             output_dir / "p3_automated_triage" / "taint.json",
+        ),
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_read_json_or_none(p2 / "message-lifecycle.json"),
+        oapp_misuse=_read_json_or_none(p2 / "oapp-integration-misuse.json"),
+        config_interactions=_read_json_or_none(p2 / "config-interactions.json"),
+        lifecycle_review=_read_json_or_none(p4 / "lifecycle-review.json"),
+        value_flow_completeness=_read_json_or_none(
+            p1 / "value-flow-completeness.json",
         ),
         output_dir=p4,
     )
