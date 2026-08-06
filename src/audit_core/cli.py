@@ -8393,9 +8393,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    # The vocabulary is stated, not hinted at. It used to be a closed set of
+    # eleven keys discoverable only by reading the source, and anything else
+    # mapped to zero priority objectives in silence. (#3407)
+    from audit_core.phases.p0_scoping.target_profile import PROTOCOL_TYPES
+
     p_tp.add_argument(
-        "--protocol-type", default=None,
-        help="Override auto-detected protocol type (e.g. vault, lending, bridge)",
+        "--protocol-type", default=None, metavar="TYPE",
+        help="Override the auto-detected protocol type. One of: "
+             + ", ".join(PROTOCOL_TYPES)
+             + ". Common synonyms are accepted (dex, perp, money-market, "
+               "index-fund, lst, 4337, …)",
     )
     p_tp.set_defaults(func=_cmd_target_profile)
 

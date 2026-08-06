@@ -588,6 +588,18 @@ async def target_profile(
 
     Auto-detects protocol type, maps to priority attacker objectives,
     and pre-fills selection criteria.
+
+    *protocol_type* overrides the auto-detection. The taxonomy is: vault,
+    asset-management, yield-aggregator, yield-tokenization, lending, stablecoin,
+    amm, orderbook-dex, aggregator-router, intents-solver, perpetuals,
+    options-derivatives, prediction-market, staking, liquid-staking, restaking,
+    bridge, governance, dao-treasury, wallet-multisig, account-abstraction,
+    upgradeable, hooks-plugins, launchpad, airdrop-distribution,
+    payments-streaming, escrow, token, nft, nft-marketplace, rwa, gaming,
+    oracle, insurance, zk, new-deployment. Common synonyms resolve too (dex,
+    perp, money-market, index-fund, lst, 4337, …). A type outside the taxonomy
+    maps to no attacker objectives and says so in ``coverageLimitation``,
+    rather than returning an empty list that reads as "no objectives". (#3407)
     """
     from audit_core.phases.p0_scoping.target_profile import run_target_profile
 

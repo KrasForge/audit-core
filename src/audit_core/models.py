@@ -61,6 +61,13 @@ class TargetRepo:
     commit: str = ""
     branch: str = ""
     framework: str = ""
+    #: The directory that holds the build config, relative to the repo root;
+    #: ``""`` when they are the same directory. A monorepo or a contest snapshot
+    #: (``repo/contracts/hardhat.config.ts``) puts the project one level down,
+    #: and every phase that re-derived it from the repo root instead got
+    #: framework="" and 0 dependencies while `inScope` looked complete. Recorded
+    #: once here so later phases resolve the build against it. (#3406)
+    projectRoot: str = ""
 
 
 @dataclass
@@ -361,6 +368,12 @@ class TargetProfile(_Artefact):
     priorityObjectives: list[str] = field(default_factory=list)
     selection: SelectionCriteria = field(default_factory=SelectionCriteria)
     competitiveEdge: list[str] = field(default_factory=list)
+    #: Why ``priorityObjectives`` is empty, when it is. An empty list reads to
+    #: every consumer as "this target has no priority objectives", which is never
+    #: true — it means the protocol type was not detected, or was not in the
+    #: taxonomy. Recording the reason is what makes "empty" distinguishable from
+    #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
+    coverageLimitation: str = ""
     notes: str = ""
 
 

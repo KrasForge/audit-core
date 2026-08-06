@@ -726,6 +726,23 @@ _PROFILE_TO_BUCKET: dict[str, str] = {
     "staking": "staking-rewards",
     "governance": "governance-timelock",
     "oracle": "oracle-adapter",
+    # The p0 taxonomy grew past the eleven keys this table was written against
+    # (#3407). Three of the four entries above already named p0 types that did
+    # not exist — `staking`, `dex` and `oracle` — so the cross-check was silently
+    # inert for them; they are real p0 types now. These are the further p0 types
+    # with a p1 bucket that means the same thing. A p0 type with no p1 equivalent
+    # is still skipped, which is the correct behaviour: the check compares like
+    # with like or says nothing.
+    "yield-aggregator": "vault-erc4626",
+    "stablecoin": "lending-cdp",
+    "orderbook-dex": "amm-dex",
+    "aggregator-router": "amm-dex",
+    "liquid-staking": "staking-rewards",
+    "restaking": "staking-rewards",
+    "dao-treasury": "governance-timelock",
+    "account-abstraction": "account-abstraction",
+    "hooks-plugins": "hooks-plugins",
+    "upgradeable": "upgradeable-modular",
 }
 
 

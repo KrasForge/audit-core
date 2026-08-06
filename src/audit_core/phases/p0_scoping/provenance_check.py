@@ -398,13 +398,22 @@ def check_build_reproducible(
     if skip_tools:
         return False, "build reproducibility check skipped (skip_tools)"
 
+    # The build runs where the config is, which is not always the repo root: a
+    # monorepo or contest snapshot puts it one level down, and `forge build` /
+    # `npx hardhat compile` in the wrong directory fails on a repo that builds
+    # fine. The Soroban branch below already resolved its workspace this way.
+    # (#3406)
+    from audit_core.phases.p0_scoping.scope_recon import find_project_root
+
+    build_root = find_project_root(repo)[0]
+
     if framework == "foundry" and which("forge"):
         _log("verifying build compiles with forge build")
-        result = _run(["forge", "build"], cwd=repo, timeout=120)
+        result = _run(["forge", "build"], cwd=build_root, timeout=120)
         return _build_outcome("forge build", result.returncode, 120)
     if framework == "hardhat" and which("npx"):
         _log("verifying build compiles with hardhat compile")
-        result = _run(["npx", "hardhat", "compile"], cwd=repo, timeout=120)
+        result = _run(["npx", "hardhat", "compile"], cwd=build_root, timeout=120)
         return _build_outcome("hardhat compile", result.returncode, 120)
     if framework == "soroban":
         ws = _find_soroban_workspace(repo)

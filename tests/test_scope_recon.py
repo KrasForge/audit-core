@@ -1175,3 +1175,106 @@ def test_critical_id_class_still_rejects_prose(tmp_path: Path) -> None:
         "## C-01 Real critical finding\n"
     )
     assert [k.id for k in detect_known_issues(tmp_path)] == ["C-01"]
+
+
+# ── #3406: the build config may not be at the repo root ────────────────────
+
+
+def _contest_snapshot(root: Path) -> None:
+    """The contest-snapshot layout: the hardhat project is one level down."""
+    _write(root / "README.md", "# Kuiper\n")
+    _write(root / "contracts" / "hardhat.config.ts", "export default {}")
+    _write(root / "contracts" / "package.json", json.dumps(
+        {"dependencies": {"@openzeppelin/contracts": "4.3.2"},
+         "devDependencies": {"hardhat": "2.6.4"}}))
+    _write(root / "contracts" / "contracts" / "Auction.sol", "contract Auction {}")
+    _write(root / "contracts" / "contracts" / "Basket.sol", "contract Basket {}")
+
+
+def test_framework_is_found_one_level_down(tmp_path: Path) -> None:
+    # Probing the repo root alone returned "" for the single most common contest
+    # layout, and `detect_solidity_files` globs recursively — so `inScope` looked
+    # complete while framework and dependencies were empty. (#3406)
+    _contest_snapshot(tmp_path)
+    assert detect_framework(tmp_path) == "hardhat"
+
+
+def test_the_discovered_project_root_is_recorded(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import project_root_rel
+
+    _contest_snapshot(tmp_path)
+    assert project_root_rel(tmp_path) == "contracts"
+
+
+def test_the_repo_root_records_an_empty_project_root(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import project_root_rel
+
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    assert project_root_rel(tmp_path) == ""
+
+
+def test_dependencies_resolve_against_the_nested_project(tmp_path: Path) -> None:
+    # The other half of the same failure: 15 dependencies read as 0, so the SBOM
+    # and every version-specific integration check ran blind. (#3406)
+    _contest_snapshot(tmp_path)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.target.framework == "hardhat"
+    assert scope.target.projectRoot == "contracts"
+    assert {d.name for d in scope.dependencies} == {
+        "@openzeppelin/contracts", "hardhat"}
+
+
+def test_vendored_config_never_wins_the_shallowest_hit(tmp_path: Path) -> None:
+    # A foundry `lib/` is full of dependencies that each ship a foundry.toml; a
+    # naive shallowest-hit walk would resolve the project root into one of them.
+    _write(tmp_path / "packages" / "core" / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "lib" / "forge-std" / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "node_modules" / "hardhat" / "hardhat.config.js", "{}")
+    from audit_core.phases.p0_scoping.scope_recon import find_project_root
+
+    root, framework = find_project_root(tmp_path)
+    assert framework == "foundry"
+    assert root == tmp_path / "packages" / "core"
+
+
+def test_a_root_config_still_beats_a_nested_one(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "contracts" / "hardhat.config.ts", "export default {}")
+    assert detect_framework(tmp_path) == "foundry"
+
+
+def test_no_config_anywhere_is_still_empty(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    assert detect_framework(tmp_path) == ""
+
+
+def test_nested_hardhat_sources_setting_is_honoured(tmp_path: Path) -> None:
+    # `sources` is declared in the nested config and is relative to it, so the
+    # in-scope paths must be prefixed with the project root to resolve from the
+    # repo the caller passed.
+    _write(tmp_path / "contracts" / "hardhat.config.ts",
+           "export default { paths: { sources: './protocol' } }")
+    _write(tmp_path / "contracts" / "protocol" / "Basket.sol", "contract Basket {}")
+    assert detect_solidity_files(tmp_path) == ["contracts/protocol/Basket.sol"]
+
+
+def test_source_files_without_a_build_config_are_reported_as_degraded(
+    tmp_path: Path,
+) -> None:
+    # The half-failure said out loud: populated inScope plus an empty framework
+    # used to be indistinguishable from a clean recon. (#3406)
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.inScope == ["src/Vault.sol"]
+    assert scope.target.framework == ""
+    assert scope.degraded is True
+    assert scope.completeness < 1.0
+    assert "no build config" in scope.notes
+
+
+def test_a_resolved_framework_leaves_the_recon_clean(tmp_path: Path) -> None:
+    _contest_snapshot(tmp_path)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.degraded is False
+    assert scope.completeness == 1.0
+    assert scope.notes == ""

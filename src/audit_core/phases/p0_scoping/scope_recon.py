@@ -46,22 +46,115 @@ def _has_excluded_dir(rel: str, excluded: set[str]) -> bool:
 # ── repo metadata via git ──────────────────────────────────────────────────
 
 
-def detect_framework(repo: Path) -> str:
-    """Detect the smart-contract framework from config files."""
-    if (repo / "foundry.toml").exists():
-        return "foundry"
-    if (repo / "hardhat.config.ts").exists() or (repo / "hardhat.config.js").exists():
-        return "hardhat"
-    if (repo / "truffle-config.js").exists():
-        return "truffle"
-    if (repo / "brownie-config.yaml").exists():
-        return "brownie"
-    if (repo / "ape-config.yaml").exists():
-        return "ape"
-    # Soroban / Stellar smart contracts (Rust + soroban-sdk)
-    if _is_soroban_project(repo):
-        return "soroban"
+#: Build-config filenames that identify a smart-contract project root, keyed by
+#: the framework each implies. Ordered most-specific-first: the order is the
+#: explicit tie-break when two sibling directories at the same depth each carry
+#: a config, so the winner is a stated ranking rather than whichever name the
+#: filesystem happened to list first (the same failure `_PROTOCOL_ORDER` fixed
+#: for protocol detection, #3089).
+_FRAMEWORK_CONFIGS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("foundry", ("foundry.toml",)),
+    # `.cjs`/`.mjs` are accepted here because `_configured_source_dirs` already
+    # reads all four extensions; a repo whose config is `hardhat.config.cjs`
+    # had its `sources` honoured while its framework read as "".
+    ("hardhat", ("hardhat.config.ts", "hardhat.config.js",
+                 "hardhat.config.cjs", "hardhat.config.mjs")),
+    ("truffle", ("truffle-config.js",)),
+    ("brownie", ("brownie-config.yaml",)),
+    ("ape", ("ape-config.yaml",)),
+)
+
+#: How far below *repo* the project-root walk descends. Three levels covers the
+#: layouts seen in practice — `repo/contracts/` (the contest snapshot),
+#: `repo/packages/<name>/` and `repo/apps/<name>/` (monorepos) — without turning
+#: a probe into a whole-tree walk.
+_PROJECT_ROOT_MAX_DEPTH = 3
+
+#: Directories the project-root walk never descends into. Vendored dependencies
+#: ship their own build config, so without this a foundry `lib/` full of them
+#: (or an npm `node_modules/`) wins the shallowest-hit race against the real
+#: project root.
+_PROJECT_SKIP_DIRS = {
+    "node_modules", "lib", "libs", "vendor", "dependencies", "third_party",
+    "target", "out", "cache", "artifacts", "coverage", "broadcast",
+    "typechain", "typechain-types", ".git", ".cargo",
+}
+
+
+def _framework_at(directory: Path) -> str:
+    """The framework whose build config sits *directly* in *directory*, or ""."""
+    for framework, names in _FRAMEWORK_CONFIGS:
+        if any((directory / name).is_file() for name in names):
+            return framework
     return ""
+
+
+def find_project_root(repo: Path) -> tuple[Path, str]:
+    """``(project root, framework)`` for *repo* — the build config may be nested.
+
+    Probing the repo root alone returned ``""`` for every layout that puts the
+    build project one level down: a monorepo, or the very common contest-snapshot
+    shape ``repo/contracts/{hardhat.config.ts,package.json,contracts/*.sol}``.
+    That is worse than a wrong string, because `detect_solidity_files` globs
+    ``.sol`` recursively — so `inScope` looked complete while `framework` and
+    `dependencies` were empty, and the caller had no signal that recon had half
+    failed. An empty framework then silently degrades the p1 build, the p3
+    solc-version pick, `automated_test_prep` and `provenance_check`, which
+    reports "build not verified: no supported build toolchain" against a repo
+    that builds fine. (#3406, the same bug class as #2687 for source dirs)
+
+    The root probe and the Soroban probe run first and unchanged, so no layout
+    that resolved before resolves differently now; the walk only fills the case
+    that used to return "".
+    """
+    root_framework = _framework_at(repo)
+    if root_framework:
+        return repo, root_framework
+    # Soroban / Stellar smart contracts (Rust + soroban-sdk). Kept ahead of the
+    # descent because it is already a whole-repo probe, not a fixed filename at
+    # a fixed depth, so it answers for the nested case on its own.
+    if _is_soroban_project(repo):
+        return repo, "soroban"
+
+    level = [repo]
+    for _ in range(_PROJECT_ROOT_MAX_DEPTH):
+        children: list[Path] = []
+        for parent in level:
+            try:
+                entries = sorted(p for p in parent.iterdir() if p.is_dir())
+            except OSError:
+                continue
+            children += [
+                p for p in entries
+                if p.name.lower() not in _PROJECT_SKIP_DIRS
+                and not p.name.startswith(".")
+            ]
+        hits = [(d, fw) for d in children if (fw := _framework_at(d))]
+        if hits:
+            order = {name: i for i, (name, _) in enumerate(_FRAMEWORK_CONFIGS)}
+            return min(hits, key=lambda h: (order[h[1]], str(h[0])))
+        level = children
+    return repo, ""
+
+
+def detect_framework(repo: Path) -> str:
+    """Detect the smart-contract framework from config files. (#3406)"""
+    return find_project_root(repo)[1]
+
+
+def project_root_rel(repo: Path) -> str:
+    """The discovered project root, relative to *repo* — ``""`` for the root itself.
+
+    Recorded as ``scope.target.projectRoot`` so every later phase resolves the
+    build against the directory that actually holds the config, instead of each
+    re-deriving it (and re-deriving it wrong).
+    """
+    root, _ = find_project_root(repo)
+    try:
+        rel = root.relative_to(repo).as_posix()
+    except ValueError:
+        return ""
+    return "" if rel == "." else rel
 
 
 #: Directories to skip when walking for Cargo.toml. Shared by both walkers so
@@ -106,9 +199,16 @@ def _configured_source_dirs(repo: Path) -> list[str]:
     layout produced ``inScope: []`` while the framework probe still succeeded —
     so the caller believed recon had worked, and every downstream ``if in_scope:``
     silently fell back to whole-repo behaviour. (#2687)
+
+    The config is read at the *discovered* project root, and each declared
+    directory is returned relative to *repo*, so a nested project's `src`/
+    `sources` setting is honoured and the returned paths still resolve from the
+    repo the caller passed. (#3406)
     """
     dirs: list[str] = []
-    toml = repo / "foundry.toml"
+    root, _ = find_project_root(repo)
+    prefix = project_root_rel(repo)
+    toml = root / "foundry.toml"
     if toml.is_file():
         try:
             text = toml.read_text(errors="replace")
@@ -117,7 +217,7 @@ def _configured_source_dirs(repo: Path) -> list[str]:
         for m in re.finditer(r'(?m)^\s*src\s*=\s*["\']([^"\']+)["\']', text):
             dirs.append(m.group(1).strip("/"))
     for ext in ("ts", "js", "cjs", "mjs"):
-        cfg = repo / f"hardhat.config.{ext}"
+        cfg = root / f"hardhat.config.{ext}"
         if not cfg.is_file():
             continue
         try:
@@ -126,7 +226,8 @@ def _configured_source_dirs(repo: Path) -> list[str]:
             continue
         for m in re.finditer(r"""sources\s*:\s*["'`]([^"'`]+)["'`]""", text):
             dirs.append(m.group(1).lstrip("./").rstrip("/"))
-    return [d for d in dict.fromkeys(dirs) if d]
+    scoped = [f"{prefix}/{d}" if prefix else d for d in dirs]
+    return [d for d in dict.fromkeys(scoped) if d]
 
 
 def _excluded_sol(rel: str) -> bool:
@@ -701,6 +802,14 @@ def run_scope_recon(
 
     scope = ScopeArtefact()
 
+    # ── the project root ────────────────────────────────────────────────
+    # Resolved once, here, so the framework probe, the config-declared source
+    # dirs and the dependency manifests all read the same directory. Each used
+    # to probe `repo` independently, which is why a nested layout produced
+    # framework="" *and* 0 dependencies while inScope looked complete. (#3406)
+    project_root, project_framework = find_project_root(repo)
+    project_rel = project_root_rel(repo)
+
     # ── git metadata ────────────────────────────────────────────────────
     has_git = _is_git_worktree(repo)
     if has_git and not skip_tools:
@@ -714,14 +823,17 @@ def run_scope_recon(
             repository=remote_url,
             commit=commit,
             branch=branch,
-            framework=detect_framework(repo),
+            framework=project_framework,
+            projectRoot=project_rel,
         )
         _log(f"git: commit={commit[:8]}... branch={branch}")
         save_raw(output_dir, "git-metadata", (
             f"commit: {commit}\nbranch: {branch}\nremote: {remote_url}\n"
         ))
     else:
-        scope.target = TargetRepo(framework=detect_framework(repo))
+        scope.target = TargetRepo(
+            framework=project_framework, projectRoot=project_rel,
+        )
         if has_git:
             _log("skip_tools set, skipping git metadata")
         else:
@@ -747,12 +859,37 @@ def run_scope_recon(
         _log(f"{len(excluded)} file(s) recorded out of scope")
 
     # ── dependencies ────────────────────────────────────────────────────
+    # Read at the project root: `lib/` and `package.json` sit beside the build
+    # config, not necessarily at the repo root, so a nested layout reported 0
+    # dependencies (and an empty SBOM) for a project with 15. (#3406)
     if framework == "soroban":
         deps = detect_dependencies_cargo(repo)
     else:
-        deps = detect_dependencies_foundry(repo) + detect_dependencies_npm(repo)
+        deps = (detect_dependencies_foundry(project_root)
+                + detect_dependencies_npm(project_root))
     scope.dependencies = deps
     _log(f"found {len(deps)} dependencies")
+
+    # ── the half-failure, said out loud ─────────────────────────────────
+    # Source files but no build config anywhere is almost always a layout this
+    # probe still cannot see, and it is the combination that used to pass for a
+    # clean recon: `inScope` is populated, so nothing downstream looks twice,
+    # while framework="" silently degrades the p1 build, the p3 solc pick and
+    # `provenance_check`'s build verification. Say it in the artefact, not only
+    # in a log line that dies with the process. (#3406)
+    if in_files and not framework:
+        scope.degraded = True
+        # Half the recon resolved: the file set did, the build model did not.
+        scope.completeness = 0.5
+        scope.notes = (
+            f"{len(in_files)} source file(s) found but no build config "
+            f"(foundry.toml / hardhat.config.* / truffle-config.js / "
+            f"brownie-config.yaml / ape-config.yaml) within "
+            f"{_PROJECT_ROOT_MAX_DEPTH} directory level(s) of the repo root. "
+            f"framework and dependencies are empty as a result. Pass the "
+            f"directory that holds the build config as the repo, or add one."
+        )
+        _log(scope.notes)
 
     # ── upgrade model heuristic ─────────────────────────────────────────
     scope.upgradeModel = _detect_upgrade_model(repo)
