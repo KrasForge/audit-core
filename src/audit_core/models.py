@@ -323,6 +323,15 @@ class Provenance(_Artefact):
     generatedFiles: list[str] = field(default_factory=list)
     buildReproducible: bool = False
     deployedBytecodeMatch: bool = False
+    # Four-state provenance of the bytecode check, distinct from the boolean
+    # (True only after a real byte-level diff agreed): "matched" | "mismatch" |
+    # "not-compared" | "not-deployed". The boolean alone collapsed a genuine
+    # supply-chain mismatch, a comparison that could not be performed and a
+    # source-only audit into one indistinguishable `false` — and until #3395 the
+    # check could not return True at all, so `false` meant nothing. Defaults to
+    # "not-deployed": nothing was compared until proven otherwise, the same safe
+    # default commitVerificationStatus follows. (#1670, #3395)
+    deployedBytecodeStatus: str = "not-deployed"
     # Degradation provenance for the git-based checks (commit / submodules /
     # vendored deps): "empty ≠ clean". ``degraded`` is True and
     # ``completeness`` < 1.0 whenever git was unavailable or a git command could
@@ -629,6 +638,61 @@ class Intake(_Artefact):
     documentationReadiness: DocumentationReadiness = field(
         default_factory=DocumentationReadiness,
     )
+    notes: str = ""
+
+
+# ── Phase 0.10 — rule-equivalence.json (backend equivalence harness, #2078) ──
+#
+# ADR-001 keeps the ``.dl`` rulesets as the single source of truth and treats
+# Soufflé as an optional accelerator "with an equivalence-test harness so the two
+# backends provably agree". `logic/equivalence.py` is that harness, and it had
+# zero consumers: nothing in the pipeline ever asked whether the engine the
+# declarative detectors run on still computes what the goldens say. That is a
+# pre-flight question — it is about audit-core's own toolchain, not about the
+# target — so it belongs beside the other Phase-0 readiness checks. (#3367)
+
+
+@dataclass
+class RulePackCheck:
+    """One packaged rule unit, run through the backends."""
+
+    pack: str = ""
+    #: The shipped ruleset this unit exercises (``negative_space``,
+    #: ``solql_stdlib``), or empty for a synthetic unit that tests the engine
+    #: itself rather than a ruleset the pipeline runs.
+    ruleset: str = ""
+    outputs: list[str] = field(default_factory=list)
+    matchesGolden: bool = False
+    backendsAgree: bool = False
+    #: ``souffle`` when both backends were diffed, ``python-only`` when the
+    #: binary is absent and the unit was checked against its golden alone.
+    comparedBackend: str = ""
+    skippedReason: str = ""
+    derivedCount: int = 0
+    #: Per-output disagreement detail, e.g. ``reach: +2 unexpected, -1 missing``.
+    #: A bare ``matchesGolden: false`` says a rule broke without saying how.
+    mismatches: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RuleEquivalence(_Artefact):
+    """Pure-Python vs Soufflé equivalence over the packaged rule units (#2078).
+
+    The pure-Python engine is mandatory, so the golden arm always runs. Soufflé
+    is the optional accelerator: absent, each unit records ``python-only`` plus
+    the reason and the run stays ``run`` rather than ``skipped``, because the
+    goldens were still checked.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    #: Which backend :func:`solve_datalog` would pick under ``auto``.
+    backend: str = ""                              # souffle | python
+    souffleAvailable: bool = False
+    packsChecked: int = 0
+    packsAgreeing: int = 0
+    packsFailing: int = 0
+    packs: list[RulePackCheck] = field(default_factory=list)
     notes: str = ""
 
 
@@ -2178,6 +2242,13 @@ class AttackTree:
 class AttackScenario:
     """One minimal set of leaf preconditions that achieves an attack-tree root."""
 
+    #: Stable ``SCN-###`` handle for this cut set, assigned in enumeration order.
+    #: The enumerator emitted anonymous rows, so every downstream consumer had to
+    #: invent its own key: the harness generator stamped ``H-unknown`` on all of
+    #: them (#3292), and the mitigation cut-set had nothing to point at when it
+    #: reported which path a fix severs. An id is what makes a cross-artefact
+    #: id-join possible at all. (#3376)
+    id: str = ""
     treeId: str = ""
     rootGoal: str = ""
     leaves: list[str] = field(default_factory=list)   # leaf goals in this cut set
@@ -2207,6 +2278,221 @@ class AttackScenarios(_Artefact):
     scenarios: list[AttackScenario] = field(default_factory=list)
     treesAnalyzed: int = 0
     truncated: list[str] = field(default_factory=list)  # tree ids skipped (too many leaves)
+    notes: str = ""
+
+
+# ── mitigation-cutset.json (the remediation dual of the attack tree, #3376) ──
+#
+# `logic/mitigation.py` (#2090) computes the smallest set of guards that breaks
+# every enumerated attack path — a minimal hitting set over the cut sets. It was
+# written, tested in isolation and then imported by nothing, so p2 built the tree
+# and the "what is the smallest fix set that breaks it" question had nowhere to
+# run. These models are the artefact that question now writes to.
+
+
+@dataclass
+class MitigationFix:
+    """One guard in the cut set, with the attack paths it severs."""
+
+    id: str = ""                                        # FIX-###
+    leaf: str = ""                                      # the leaf precondition it neutralizes
+    rank: int = 0                                       # 1 = severs the most paths
+    pathsSevered: int = 0
+    #: ``pathsSevered`` over the cuttable-path total, 0..1. The ranking key that
+    #: makes "this fix breaks four paths" outrank "this one breaks a single leaf".
+    coverage: float = 0.0
+    scenarioIds: list[str] = field(default_factory=list)
+    treeIds: list[str] = field(default_factory=list)
+    #: The most plausible path this fix severs (high | medium | low), so a guard
+    #: that closes an easy attack outranks one that closes only a hard one.
+    topPlausibility: str = ""
+    #: Paths this fix is the ONLY chosen guard for. Dropping it reopens them.
+    soleGuardFor: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MitigationPathCoverage:
+    """One enumerated attack path and the chosen guards that break it."""
+
+    scenarioId: str = ""                                # joins AttackScenario.id
+    treeId: str = ""
+    rootGoal: str = ""
+    plausibility: str = ""
+    leafCount: int = 0
+    severedBy: list[str] = field(default_factory=list)  # MitigationFix ids
+    #: False when the path carries no leaf precondition at all. Such a path is
+    #: unconditionally reachable, so no guard over the leaves can break it, and
+    #: reporting it as covered would be the lie this field exists to prevent.
+    cuttable: bool = True
+
+
+@dataclass
+class MitigationCutSet(_Artefact):
+    """The minimal set of guards that breaks every enumerated attack path (#3376).
+
+    Reads the ASP cut-set enumeration in ``attack-scenarios.json`` and answers its
+    dual. ``status`` is ``skipped`` when there is no enumeration to reason over,
+    so "no attack path was analysed" never reads as "no fix is needed".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    #: How the hitting set was found: ``exact`` (a provably minimum set),
+    #: ``greedy`` (an approximation past the solver's exact-search limit) or
+    #: ``trivial`` (nothing to cut). Pure Python either way. The solver in
+    #: ``logic/mitigation`` has no clingo path, so there is no optional binary
+    #: here to degrade on.
+    method: str = ""
+    optimal: bool = False
+    cutSetSize: int = 0
+    pathsAnalyzed: int = 0
+    pathsSevered: int = 0
+    pathsUncuttable: int = 0
+    fixes: list[MitigationFix] = field(default_factory=list)
+    pathCoverage: list[MitigationPathCoverage] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── privilege-minimization.json (least privilege over the role model, #3377) ─
+#
+# `logic/privilege.py` (#2091) minimizes a role's grant set against the actions
+# that role must keep performing. Nothing imported it, so "which grants are
+# excessive" stayed an eyeball question even though p1's control-plane scan
+# already records, per power, the guard that ties it to the role.
+
+
+@dataclass
+class RoleGrant:
+    """One capability a role holds, and whether an observed path requires it."""
+
+    capability: str = ""
+    #: The modifier or role check that attributes the capability to this role
+    #: (``onlyOwner``, ``onlyRole(MINTER_ROLE)``). Empty means no code path was
+    #: found that requires *this* role for it.
+    enforcedBy: str = ""
+    needed: bool = False
+    #: What the capability reaches: ``value`` | ``freeze`` | ``brick`` |
+    #: ``upgrade``, from the p2 privilege matrix plus the upgrade name test.
+    blastRadius: list[str] = field(default_factory=list)
+    instant: bool = False
+    timelocked: bool = False
+
+
+@dataclass
+class ExcessiveGrant:
+    """A capability a role holds that no observed path requires, with its reach."""
+
+    id: str = ""                                        # LP-###
+    role: str = ""
+    capability: str = ""
+    blastRadius: list[str] = field(default_factory=list)
+    #: 3 = reaches value or upgrade, 2 = can freeze or brick, 1 = neither.
+    blastRank: int = 0
+    instant: bool = False
+    timelocked: bool = False
+    rationale: str = ""
+
+
+@dataclass
+class RoleMinimization:
+    """The least-privilege result for one role."""
+
+    role: str = ""
+    trustLevel: str = ""
+    #: ``code-enforced`` when at least one of the role's powers carries a guard,
+    #: ``declared-only`` when none does. A declared-only role cannot be minimized
+    #: (nothing observed requires any of its grants), so its whole grant set would
+    #: otherwise read as excessive, which is a detection gap and not a finding.
+    evidence: str = ""
+    grantedCount: int = 0
+    neededCount: int = 0
+    grants: list[RoleGrant] = field(default_factory=list)
+    overBroad: list[str] = field(default_factory=list)
+    removableEscalation: list[str] = field(default_factory=list)
+    isLeastPrivilege: bool = False
+    note: str = ""
+
+
+@dataclass
+class PrivilegeMinimization(_Artefact):
+    """Least-privilege minimization over the p1/p2 role and capability model (#3377).
+
+    ``status`` is ``skipped`` when the control-plane scan produced no actor, so an
+    empty excess list means "every grant is code-enforced" and never "nobody
+    looked".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    rolesAnalyzed: int = 0
+    roles: list[RoleMinimization] = field(default_factory=list)
+    excessiveGrants: list[ExcessiveGrant] = field(default_factory=list)
+    #: Roles whose every power is declared rather than code-enforced. Their
+    #: grants are UNKNOWN, not excessive.
+    unverifiedRoles: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── review-allocation.json (review effort under a budget, #3378) ────────────
+#
+# `logic/review_allocation.py` (#2094) is an exact 0/1 knapsack over the review
+# lanes. Nothing imported it, so the review plan said WHAT to review and no tool
+# said how much of a finite budget each locus gets.
+
+
+@dataclass
+class AllocatedLocus:
+    """One review-queue locus, its risk weight, its cost, and whether it is funded."""
+
+    entryPoint: str = ""                                # joins ReviewQueueEntry.entryPoint
+    priority: int = 0
+    risk: int = 0
+    hours: int = 0
+    #: ``risk / hours``. Reported because it is what makes the allocation
+    #: readable: the funded set is the high-density head of the queue.
+    riskDensity: float = 0.0
+    funded: bool = False
+    lane: str = ""
+    #: Why the risk weight is what it is, one phrase per contribution. An
+    #: unexplained weight is a number the reviewer cannot argue with.
+    drivers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaneBudget:
+    """The funded hours and risk that roll up to one review lane."""
+
+    lane: str = ""
+    hours: int = 0
+    loci: int = 0
+    risk: int = 0
+
+
+@dataclass
+class ReviewAllocation(_Artefact):
+    """Risk-weighted review-effort allocation under a time budget (#3378).
+
+    ``status`` is ``skipped`` when the review queue is empty, so an empty
+    allocation is never mistaken for "nothing needs reviewing".
+    """
+
+    status: str = "run"                                 # run | skipped
+    skippedReason: str = ""
+    budgetHours: int = 0
+    hoursAllocated: int = 0
+    hoursUnallocated: int = 0
+    lociTotal: int = 0
+    lociFunded: int = 0
+    riskTotal: int = 0
+    riskCovered: int = 0
+    #: ``riskCovered`` over ``riskTotal``, 0..1.
+    riskCoverage: float = 0.0
+    allocations: list[AllocatedLocus] = field(default_factory=list)
+    laneBudget: list[LaneBudget] = field(default_factory=list)
+    deferred: list[str] = field(default_factory=list)
+    #: Set when the budget or the queue was clamped before the solve. The
+    #: allocation is then over a subset, which a reader must be told.
+    coverageLimitation: str = ""
     notes: str = ""
 
 
@@ -2388,6 +2674,142 @@ class ConsolidatedInvariants(_Artefact):
     notes: str = ""
 
 
+# ── reference-differential.json ─────────────────────────────────────────────
+# The reference-implementation differential (#3371): the target's own arithmetic
+# re-implemented independently in exact Python, run over the same inputs, and
+# diffed. The oracle is the OTHER implementation, so this needs no invariant —
+# which is why it reaches the nonlinear and rounding math the whole invariant
+# derivation stack structurally cannot (Karr, zone and octagon are all linear).
+
+
+@dataclass
+class MathFragment:
+    """One side-effect-free numeric function worth cross-checking."""
+
+    name: str = ""
+    paramTypes: list[str] = field(default_factory=list)
+    returnType: str = ""
+    #: How much arithmetic the function does, which is what orders the fragment.
+    mathScore: int = 0
+    rationale: str = ""
+
+
+@dataclass
+class ReferenceDivergence:
+    """One input where the on-chain math and the exact reference disagree."""
+
+    function: str = ""
+    args: list[int] = field(default_factory=list)
+    onchain: int = 0
+    reference: int = 0
+    delta: int = 0
+    #: ceil / floor, relative to the exact reference — the rounding direction.
+    direction: str = ""
+    #: Who the function's value credits, from rounding_scan's own classifier.
+    credits: str = ""
+    favoursCaller: bool = False
+    note: str = ""
+    #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
+    pocSeed: str = ""
+
+
+@dataclass
+class ReferenceDifferential(_Artefact):
+    """Reference-implementation cross-check of a target's arithmetic (#3371).
+
+    ``scaffolded`` is the honest middle state: the vector harness and the Python
+    reference stub exist, and until the reference is authored NOTHING has been
+    compared. Reporting that as "no divergence" would be the loudest false green
+    in the lane.
+    """
+
+    status: str = "scaffolded"        # run | scaffolded | no-target
+    targetContract: str = ""
+    fragment: list[MathFragment] = field(default_factory=list)
+    #: Functions deliberately not cross-checked, each with the reason — a
+    #: side-effecting function is not something a pure reference can be an
+    #: oracle for, and dropping it silently would hide a whole class from view.
+    outOfFragment: list[dict] = field(default_factory=list)
+    suite: str = ""
+    referenceStub: str = ""
+    vectorsCaptured: int = 0
+    referenceResults: int = 0
+    divergences: list[ReferenceDivergence] = field(default_factory=list)
+    pocSeeds: list[str] = field(default_factory=list)
+    campaign: dict = field(default_factory=dict)
+    skippedReason: str = ""
+    # The producer passes `notes=` on three of its return paths and the renderer
+    # reads it, but the field was never declared — so every one of those paths
+    # raised `TypeError: unexpected keyword argument 'notes'` and the whole
+    # `TestShell` suite failed from the day #3371 landed. The field is the one
+    # carrying "nothing was compared; this is 'not applicable', not 'clean'",
+    # which is the distinction this artefact exists to make. (#3371)
+    notes: str = ""
+
+
+# ── temporal-invariants.json ────────────────────────────────────────────────
+#
+# The design-level model checker verifies temporal properties on the abstract
+# model; nothing asked whether the *code* satisfies the same properties. That
+# design-vs-code gap is #3355. This artefact carries each design-level property
+# lowered to something the p5 harness can run: a ground assertion when the
+# predicate binds to public accessors, a handler-maintained aggregate when the
+# temporal operator cannot go inline, and an explicit review route when the
+# predicate is prose. Nothing is marked verified here — the design-level verdict
+# travels on `designStatus`, and whether the implementation agrees is the open
+# question the harness answers.
+
+
+@dataclass
+class TemporalInvariant:
+    """One design-level temporal property lowered to a code-level candidate."""
+
+    id: str = ""
+    #: The `modelcheck.properties` property this came from. The vocabulary is
+    #: reused rather than re-invented so a design-level verdict and a code-level
+    #: one can be compared instead of merely coexisting.
+    designProperty: str = ""
+    #: safety | liveness | deadlock | reachability | escape | conformance
+    kind: str = ""
+    designFormula: str = ""
+    #: What the design-level checker said: holds | violated | skipped | error.
+    #: `skipped` is the normal case with no checker binary installed.
+    designStatus: str = "skipped"
+    description: str = ""
+    #: A ground Solidity predicate over `target`, and ONLY when every identifier
+    #: in the design predicate binds to a real public accessor. An expression
+    #: that does not bind breaks the harness build for the whole repository, so
+    #: an unbindable predicate is carried with no expression instead. (#3301)
+    expression: str = ""
+    expressionLang: str = "solidity"
+    #: assertion | fuzz | formal | review — which p5 lane can take it.
+    route: str = "review"
+    #: model-verified (the design-level checker held it) | design-stated.
+    evidence: str = "design-stated"
+    #: The handler-maintained ghost a temporal form needs, as a recipe: the
+    #: harness owns the handler, this owns what the handler must maintain.
+    aggregate: str = ""
+    machine: str = ""
+    state: str = ""
+    notes: str = ""
+
+
+@dataclass
+class TemporalInvariants(_Artefact):
+    """Output of the p5 design-to-code temporal lowering."""
+
+    status: str = "run"              # run | skipped
+    skippedReason: str = ""
+    invariants: list[TemporalInvariant] = field(default_factory=list)
+    totalProperties: int = 0
+    byRoute: dict = field(default_factory=dict)
+    #: CLAIMED, not verified: an expression exists. Whether it binds and compiles
+    #: against this target is decided by invariant_suite.
+    machineCheckableClaimed: int = 0
+    modelVerified: int = 0
+    notes: str = ""
+
+
 # ── invariant-suite.json ────────────────────────────────────────────────────
 # What the consolidated invariants compiled into. Replaces gen_invariants,
 # which emitted one unimplemented stub per property and encoded 0 of 2705
@@ -2436,6 +2858,14 @@ class InvariantSuite(_Artefact):
     #: routine: the properties were sound and a hardcoded forge-std import was
     #: the only thing wrong. (#3348)
     lostProperties: int = 0
+    #: What ``invariant-discharge.json`` decided about the candidate pool:
+    #: ``{status, skippedReason, considered, droppedCount, prioritisedCount,
+    #: decisions[]}``. Discharge already classified every machine-checkable
+    #: candidate as tautology / contradiction / contingent, but nothing consumed
+    #: the verdict, so a candidate the solver had proven vacuous was still fuzzed
+    #: — wasted budget and a false green. ``decisions[].verdictId`` is the join
+    #: back onto the discharge verdicts, which ``doctor`` checks resolves. (#3369)
+    dischargeGate: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -2476,6 +2906,49 @@ class ExpectedPolicies(_Artefact):
     policyCount: int = 0
     valueAffectingCount: int = 0
     policies: list[ExpectedPolicy] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── design-model-check.json ─────────────────────────────────────────────────
+#
+# The design-level model-checking track (#2081 to #2108) was built, tested and
+# then reachable from nothing: no MCP tool, no CLI subcommand, no phase. This is
+# the artefact of its p2 entrypoint (#3362). It carries the extracted transition
+# system, the temporal properties, whatever the checker said about them, and the
+# two hand-offs that were the point of the track: a counterexample becomes a p6
+# PoC seed, and a held invariant becomes a p5 seed tagged `model-verified`.
+#
+# `reachability` is the fairness-independent AG(EF exit) complement (#3363): it
+# needs no binary, so it is the half that still answers on a machine with no
+# model checker installed.
+
+
+@dataclass
+class DesignModelCheck(_Artefact):
+    """Output of the p2 design-level model-checking pass."""
+
+    status: str = "run"              # run | skipped
+    skippedReason: str = ""
+    checker: str = ""                # quint | apalache-mc | tlc | "" when absent
+    model: dict = field(default_factory=dict)
+    #: Which upstream artefact contributed each part of the model, and which were
+    #: absent. A thin model because an upstream producer never ran is a different
+    #: fact from a target with no surface, and only this separates them.
+    modelSources: dict = field(default_factory=dict)
+    #: Written spec file name to absolute path (TLA+, Quint, interleaving).
+    specs: dict = field(default_factory=dict)
+    properties: list[dict] = field(default_factory=list)
+    results: list[dict] = field(default_factory=list)
+    scenarios: list[dict] = field(default_factory=list)
+    reachability: list[dict] = field(default_factory=list)
+    #: Leads, not proven findings: the machine is an abstraction of the code, so
+    #: a reviewer still confirms the guard is unsatisfiable rather than unmodelled.
+    permanentLockLeads: list[dict] = field(default_factory=list)
+    reachabilityCorroboration: list[dict] = field(default_factory=list)
+    pocSeeds: list[dict] = field(default_factory=list)
+    verifiedInvariants: list[dict] = field(default_factory=list)
+    violatedInvariants: list[str] = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -2671,6 +3144,128 @@ class TaintScan(_Artefact):
     skippedReason: str = ""
     flows: list[TaintFlowRow] = field(default_factory=list)
     flowCount: int = 0
+    notes: str = ""
+
+
+# ── solql.json (declarative detectors over the shape AST, #2067) ─────────────
+#
+# `logic/solql.py` ports three detectors (reentrancy, missing-access-control,
+# unchecked-transfer) from bespoke regex to declarative queries over a semantic
+# fact schema, and every result carries why-provenance. It was written, tested
+# and imported by nothing, so the whole declarative detector layer was
+# unreachable from any tool or subcommand. These models are the artefact the
+# query layer now writes to. (#3367, #2067)
+
+
+@dataclass
+class SolqlDetection:
+    """One function a SolQL std-library detector derived, with its provenance."""
+
+    id: str = ""                                   # SOLQL-###
+    detector: str = ""                             # solql.reentrancy | …
+    function: str = ""                             # ``Contract.function``
+    contract: str = ""
+    file: str = ""
+    line: int = 0
+    severity: str = ""
+    confidence: str = ""
+    #: The EDB facts the rule fired on (``external("V.withdraw")``, …). A
+    #: declarative detector's whole advantage over a regex is that it can say
+    #: *why*, so dropping the provenance would leave only a worse regex.
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SolqlDetectorSummary:
+    """Per-detector roll-up, so a detector that derived nothing stays visible."""
+
+    detector: str = ""
+    findings: int = 0
+    functions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SolqlReport(_Artefact):
+    """Declarative detector results over the SolQL fact schema (#2067).
+
+    ``status`` is ``skipped`` when no in-scope Solidity was enumerated, because a
+    query over zero facts derives zero rows and that is indistinguishable from a
+    clean target unless the artefact says which one happened.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    filesAnalyzed: int = 0
+    functionsAnalyzed: int = 0
+    findingCount: int = 0
+    detectors: list[SolqlDetectorSummary] = field(default_factory=list)
+    findings: list[SolqlDetection] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── negative-space.json (missing-mechanism family, #2071) ────────────────────
+#
+# `logic/negative_space.py` is the generic driver over the grown
+# ``negative_space.dl`` family — the seven "a required mechanism is absent"
+# conclusions. Nothing imported it, and the p1 producer that does reach the same
+# ruleset (`value_flow_completeness`) feeds facts for only three of the seven, so
+# `read_never_written`, `unguarded_sink`, `oracle_no_staleness` and
+# `unpausable_mutation` were derived by the rules and surfaced nowhere. (#3367)
+#
+# `NegativeSpaceFinding` (the #1980 row above) is deliberately NOT reused: it is
+# the value-flow-graph shape (inflows/outflows, policy-intent suppression) and
+# carries no why-provenance, which is the one thing a declarative family adds
+# over the imperative templates. Reusing it would have meant adding a `because`
+# field to p1's artefact that p1's producer never populates.
+
+
+@dataclass
+class MissingMechanism:
+    """One absent-mechanism defect, with the facts that (failed to) fire."""
+
+    id: str = ""                                   # NS-###
+    kind: str = ""                                 # stuck-value | unguarded-sink | …
+    subject: str = ""                              # the storage node or function
+    file: str = ""
+    line: int = 0
+    severity: str = ""
+    confidence: str = "low"
+    message: str = ""
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class NegativeSpaceKindSummary:
+    """Per-rule roll-up. A rule that derived nothing still gets a row, so
+    "this shape was checked and is absent" reads differently from "this shape
+    was never checked"."""
+
+    kind: str = ""
+    predicate: str = ""
+    defects: int = 0
+
+
+@dataclass
+class NegativeSpaceReport(_Artefact):
+    """The missing-check family, run over facts extracted from source (#2071).
+
+    ``status`` is ``skipped`` when no in-scope Solidity was enumerated. The
+    family is negation-as-failure, so an empty fact base derives an empty model:
+    without the status a corpus that was never read would be reported as a target
+    with no missing checks.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    filesAnalyzed: int = 0
+    factCount: int = 0
+    defectCount: int = 0
+    kinds: list[NegativeSpaceKindSummary] = field(default_factory=list)
+    defects: list[MissingMechanism] = field(default_factory=list)
+    #: What this run could not decide. The family has no policy-intent input
+    #: (#1979), so a deliberate burn or donation is reported as a stuck value
+    #: here unless p1's intent-suppressed view is supplied.
+    coverageLimitation: str = ""
     notes: str = ""
 
 
@@ -3144,6 +3739,18 @@ class InvariantDerivation(_Artefact):
     candidateHarnesses: list[DerivedHarness] = field(default_factory=list)
     machineCheckableCount: int = 0
     descriptiveCount: int = 0
+    #: Which sample supplier produced the observed states the miner ran on, and
+    #: why the ones that produced nothing produced nothing. Before #3353/#3354 no
+    #: supplier reached the miner in a real pipeline run at all — neither
+    #: entrypoint passed ``state_samples`` — so "mined nothing" and "was never
+    #: given a state to mine" were the same empty result.
+    sampleProvenance: dict = field(default_factory=dict)
+    #: Mined predicates whose variables touch the surface a fork MODIFIED
+    #: (``fork-delta.json``). A relation that held across the whole upstream
+    #: history, over code the fork then changed, is the first thing to fuzz —
+    #: "the bug lives in the diff" with a property attached. Ranking only: every
+    #: one of these is still a ``verified: False`` candidate. (#3353)
+    priorityFuzzTargets: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -3159,6 +3766,9 @@ class InvariantVerdict:
     family: str = ""
     expression: str = ""
     # tautology | contradiction | contingent | unparsed
+    # | assumption-entailed | assumption-refuted  (the last two: decided only
+    # once an interface contract's callee guarantee replaced the opaque-call
+    # fresh real, #3365)
     verdict: str = ""
     # True for tautology / contradiction — a degenerate candidate (trivially true
     # or vacuous) that would give a false-green if only fuzzed. NOT set for a
@@ -3173,6 +3783,11 @@ class InvariantVerdict:
     # Why a verdict should be read with a caveat (e.g. a reals-only tautology
     # that is a genuine uint256 underflow property). (#2314)
     note: str = ""
+    # The call terms whose interface-contract guarantee the verdict rested on.
+    # Non-empty only for assumption-entailed / assumption-refuted, so "proven"
+    # and "proven under assumption X" can never be read as the same claim.
+    # (#3365)
+    assumptions: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3183,6 +3798,12 @@ class InvariantDischarge(_Artefact):
     refutes the decidable fragment (tautology / contradiction), handing the
     contingent ones — whose truth depends on the transition semantics — to the
     p5 fuzz/formal lane. No-ops (status ``skipped``) when z3 is absent.
+
+    Where ``interface-contracts.json`` supplies a callee guarantee for a call
+    term, that guarantee replaces the fresh real and a candidate the bare
+    abstraction could not decide becomes decidable (#3365). Those verdicts are
+    counted separately, because they hold under a trust assumption the audit has
+    not discharged rather than unconditionally.
     """
 
     status: str = "run"                            # run | skipped
@@ -3195,6 +3816,97 @@ class InvariantDischarge(_Artefact):
     contradictions: int = 0
     contingent: int = 0
     unparsed: int = 0
+    assumptionEntailed: int = 0
+    assumptionRefuted: int = 0
+    #: How many callee guarantees were available. Zero means the run used the
+    #: pre-#3365 opaque-call abstraction throughout, which is the honest reading
+    #: of a result with no assumption-entailed verdicts.
+    interfaceContracts: int = 0
+    notes: str = ""
+
+
+# ── interface-contracts.json (assume-guarantee, #3364) ───────────────────
+#
+# The rows are the frozen value objects `logic/assume_guarantee.py` returns,
+# carried as plain dicts rather than re-declared here. Re-declaring them would
+# put the same schema in two places, and the pure core's definitions are the
+# ones a checker actually constructs, so they are the ones that must not drift.
+
+
+@dataclass
+class InterfaceContracts(_Artefact):
+    """The assumption inventory as ``(component, assume, guarantee)`` triples.
+
+    audit-core collected assumptions from four producers and never paired one
+    with a guarantee, checked it, or discharged it. This is that pairing plus
+    the discharge step (#3364).
+
+    * ``contracts`` — one triple per caller-side assumption, each tracing back
+      to the producer that recorded it via ``source``. Nothing is re-detected.
+    * ``discharges`` — ``discharged`` where a checker established the callee's
+      guarantee, ``violated`` where the callee demonstrably does not provide it,
+      ``residual`` everywhere else. There is no path from "could not decide" to
+      "discharged".
+    * ``residualTrustAssumptions`` — every ``residual``, as the caveat the
+      report has to carry: the result holds *if* the integrated protocol
+      behaves. An external callee's guarantee is undischargeable by definition,
+      so this is the normal destination for one, not a failure.
+    * ``findings`` — the ``violated`` set. An internal callee that does not
+      establish a caller's assumption is a bug in this codebase.
+    * ``calleeGuarantees`` — the machine-readable half, consumed as the
+      cross-call transition model by ``invariant_discharge`` and Houdini in
+      place of the opaque-call abstraction (#3365).
+    """
+
+    status: str = "run"                    # run | skipped
+    skippedReason: str = ""
+    contracts: list[dict] = field(default_factory=list)
+    discharges: list[dict] = field(default_factory=list)
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    calleeGuarantees: list[dict] = field(default_factory=list)
+    internalCallees: int = 0
+    externalCallees: int = 0
+    unresolvedCallees: int = 0
+    discharged: int = 0
+    violated: int = 0
+    residual: int = 0
+    notes: str = ""
+
+
+# ── bridge-interface-contracts.json (cross-chain A-G, #3366) ─────────────
+
+
+@dataclass
+class BridgeInterfaceContracts(_Artefact):
+    """The cross-chain bridge interface as an assume-guarantee pair (#3366).
+
+    The replay and ordering harnesses check two instances against each other
+    and never state the interface itself as a contract. The high-value
+    cross-chain bug lives exactly there: the destination assumes more than the
+    source guarantees.
+
+    ``pairs`` is one row per packet field. A field the destination re-checks is
+    covered, because re-checking is the opposite of assuming. A field the
+    emitter validates is covered, because validating is what guaranteeing
+    means. A field that is neither is the mismatch. ``witnessScenarios`` are the
+    mismatches handed to the two-instance harness as the replay/ordering
+    scenario that would exhibit them.
+    """
+
+    status: str = "run"                    # run | skipped | not-applicable
+    skippedReason: str = ""
+    channel: dict = field(default_factory=dict)
+    pairs: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
+    witnessScenarios: list[str] = field(default_factory=list)
+    #: False when no ``send``/``encode`` pattern was found, i.e. the emitting
+    #: handler lives on a counterparty chain this audit never saw. Every gap is
+    #: then a residual trust assumption rather than a finding.
+    sourceSideAudited: bool = False
+    covered: int = 0
+    gaps: int = 0
     notes: str = ""
 
 
@@ -3266,6 +3978,102 @@ class MutationResults(_Artefact):
     #: an over-broad exclusion is visible rather than silently shrinking
     #: ``filesAnalyzed``. (#2318)
     excludedFiles: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 5.10b — invariant-kill-rate.json (#3372) ───────────────────────
+# `mutation_testing` measures the TARGET's test-suite adequacy. This measures
+# audit-core's own *generated invariants*: seed a fault, ask whether a derived
+# invariant catches it. Unlike corpus recall (#3305) it needs no labelled ground
+# truth, so it scores the derivation layer on any target at all.
+
+
+# mutable builder: one row per planned mutant, created up front so the plan is
+# emitted even when nothing runs, then stamped with its verdict as the campaign
+# reaches it. Building the plan twice (once to report, once to score) is how the
+# offline output and the measured output drift apart.
+@dataclass
+class MutantKill:
+    """One mutant, and which generated invariants killed it."""
+
+    mutantId: str = ""
+    file: str = ""
+    line: int = 0
+    operator: str = ""
+    snippet: str = ""
+    #: killed | survived | not-run | unapplied. ``survived`` is a coverage gap
+    #: in the DERIVATION, not in the target's tests.
+    status: str = "not-run"
+    killedBy: list[str] = field(default_factory=list)   # invariant ids
+
+
+@dataclass
+class InvariantKillScore:
+    invariantId: str = ""
+    function: str = ""
+    #: The derivation method(s) that produced this invariant, so the score can
+    #: be attributed to a method rather than only to the whole layer.
+    methods: list[str] = field(default_factory=list)
+    mutantsKilled: int = 0
+    killRate: float | None = None
+
+
+@dataclass
+class MethodKillScore:
+    """The gate number: a derivation method's measured mutant kill-rate."""
+
+    method: str = ""
+    invariants: int = 0
+    mutantsKilled: int = 0
+    killRate: float | None = None
+
+
+@dataclass
+class DischargeCrossCheck:
+    """Discharge verdict vs. measured kills, for one invariant.
+
+    An independent confirmation in both directions: a candidate discharge calls
+    a **tautology** checks nothing, so it must kill zero mutants, and a
+    **contingent** one that kills nothing is suspicious. A divergence is a bug in
+    one of the two passes, and which one is not decidable from here. (#3369)
+    """
+
+    invariantId: str = ""
+    verdict: str = ""
+    mutantsKilled: int = 0
+    divergence: bool = False
+    note: str = ""
+
+
+@dataclass
+class InvariantKillRate(_Artefact):
+    #: run | planned | no-mutants | no-invariants. ``planned`` means the plan
+    #: below stands and the score is UNMEASURED, never zero.
+    status: str = "planned"
+    skippedReason: str = ""
+    degraded: bool = True
+    driver: str = ""                 # what executed the mutants
+    invariantsPlanned: int = 0
+    invariantsScored: int = 0
+    mutantsPlanned: int = 0
+    mutantsScored: int = 0
+    mutantsKilled: int = 0
+    #: killed / scored. ``None`` when nothing was executed — the difference
+    #: between "our invariants kill 0%" and "we never measured".
+    invariantKillRate: float | None = None
+    perMutant: list[MutantKill] = field(default_factory=list)
+    perInvariant: list[InvariantKillScore] = field(default_factory=list)
+    perMethod: list[MethodKillScore] = field(default_factory=list)
+    #: Mutants no invariant killed. Each is a lead: add a family, or a manual
+    #: invariant. Not a test-suite gap.
+    unkilled: list[MutantKill] = field(default_factory=list)
+    dischargeCrossCheck: list[DischargeCrossCheck] = field(default_factory=list)
+    #: Properties that do not HOLD on the unmutated tree, so they cannot
+    #: distinguish a mutant from the original and are excluded from scoring.
+    excludedInvariants: list[dict] = field(default_factory=list)
+    #: The #3304-parallel gate: which derivation methods carry a measured
+    #: kill-rate and which do not.
+    gate: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -3850,6 +4658,300 @@ class ProfitabilityLedger(_Artefact):
     flaggedCount: int = 0
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
+#
+# Monotonicity is a property of a TRANSITION, not of a state, so the domain
+# abstracts the transition relation itself. It was written and imported by
+# nothing, leaving the whole family reachable only through a dynamic miner that
+# needs the fuzzer to have produced the decreasing sequence. (#3367)
+
+
+@dataclass
+class ContractMonotonicity:
+    """One contract's per-variable verdicts and the three things they feed.
+
+    ``checkedArithmetic`` is read from the pragma and gates the whole contract:
+    under a wrapping pragma no direction survives an overflow, so the domain
+    skips rather than reporting one that holds only until it wraps.
+
+    ``withheld`` is the honest half. A variable the domain cannot speak about
+    (assembly writes it, a delegatecall may, its type is outside the fragment)
+    is listed with the reason rather than joined to a direction it cannot
+    support.
+    """
+
+    contract: str = ""
+    file: str = ""
+    checkedArithmetic: bool = False
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    entryPoints: list[str] = field(default_factory=list)
+    variables: list[dict] = field(default_factory=list)
+    candidates: list[dict] = field(default_factory=list)
+    reviewLeads: list[dict] = field(default_factory=list)
+    monitorSeeds: list[dict] = field(default_factory=list)
+    withheld: list[dict] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class Monotonicity(_Artefact):
+    """Monotonicity verdicts across the target, split by who consumes them.
+
+    ``candidates`` join the Houdini pool, ``reviewLeads`` are p4 questions about
+    a name that promises a direction the code does not hold, and
+    ``monitorSeeds`` lower to p10 per-block monitors. One producer, because they
+    are three readings of one analysis.
+    """
+
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    contractsAnalyzed: int = 0
+    contracts: list[ContractMonotonicity] = field(default_factory=list)
+    candidates: list[dict] = field(default_factory=list)
+    reviewLeads: list[dict] = field(default_factory=list)
+    monitorSeeds: list[dict] = field(default_factory=list)
+    #: Contracts skipped for a wrapping pragma. Named rather than counted, so a
+    #: reader can see WHICH contracts have no monotonicity verdict at all.
+    wrappingArithmetic: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 9.6 — mechanical remediations as patches (#2098) ───────────────
+#
+# The mechanical subset of a recommendation is a structural rewrite a machine
+# can apply exactly. `autofix.py` implemented the applier and was imported by
+# nothing, so every fix stayed prose a human retypes. (#3367)
+
+
+@dataclass
+class FilePatch:
+    """A unified diff for one file, and which rules produced it."""
+
+    file: str = ""
+    rulesApplied: list[str] = field(default_factory=list)
+    diff: str = ""
+    hunks: int = 0
+
+
+@dataclass
+class UnmatchedRule:
+    """A rule that produced no patch, and which of the two reasons it was.
+
+    "A finding justified this rule and the code did not have the shape" and "no
+    finding named this class" are different facts: the first says the mechanical
+    fix does not fit, the second says the gate held. Merging them would make a
+    rule that never fires indistinguishable from one that never applied.
+    """
+
+    id: str = ""
+    description: str = ""
+    reason: str = ""
+
+
+@dataclass
+class AutofixPatch(_Artefact):
+    """Mechanical remediation patches, emitted and deliberately not applied.
+
+    ``engineAvailable`` is False when neither Comby nor ast-grep is installed
+    and the pure-Python applier produced the diff: still a real patch, but
+    textual rather than AST-precise, which a reader must know before applying.
+    """
+
+    status: str = "skipped"     # run | skipped
+    skippedReason: str = ""
+    engine: str = ""            # comby | ast-grep | pure-python
+    engineAvailable: bool = False
+    patches: list[FilePatch] = field(default_factory=list)
+    filesPatched: int = 0
+    rulesFired: list[str] = field(default_factory=list)
+    unmatchedRules: list[UnmatchedRule] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 5B.9 — concolic seeds past the coverage wall (#2112) ───────────
+#
+# The fuzzer stalls at a guard it will not stumble onto, and the campaign still
+# reports "no violations" from in front of it. `concolic.py` modelled the
+# fuzz-then-solve loop and was imported by nothing. (#3367)
+
+
+@dataclass
+class SolvedSeed:
+    """A concrete input that crosses a guard the fuzzer kept missing."""
+
+    var: str = ""
+    value: str = ""
+    branch: str = ""
+    solvedBy: str = "interval"    # interval | halmos | hevm
+
+
+@dataclass
+class UnsolvedBranch:
+    """A guard that produced no seed, and which of the two reasons it was.
+
+    An empty interval means no input satisfies the guard, which is unreachable
+    code and a finding about the contract. Outside-the-fragment means the
+    solver could not decide it and a symbolic engine must. Neither is a seed,
+    and neither is silence.
+    """
+
+    branch: str = ""
+    guard: str = ""
+    reason: str = ""
+
+
+@dataclass
+class ConcolicSeeds(_Artefact):
+    """Inputs solved for the branches a fuzz campaign never reached.
+
+    ``status`` separates three states that a boolean would collapse: ``run``
+    (a plateau was detected and the guards were solved), ``still-growing`` (the
+    supplied history shows the fuzzer is still finding coverage, so solving is
+    premature), and ``no-history`` (nobody said either way, because nothing in
+    the pipeline records a per-round coverage series).
+    """
+
+    status: str = "skipped"   # run | still-growing | no-history | skipped
+    skippedReason: str = ""
+    plateaued: bool = False
+    coverageHistory: list[int] = field(default_factory=list)
+    uncoveredFunctions: list[str] = field(default_factory=list)
+    candidateBranches: list[str] = field(default_factory=list)
+    seeds: list[SolvedSeed] = field(default_factory=list)
+    deadBranches: list[UnsolvedBranch] = field(default_factory=list)
+    needsSymbolic: list[UnsolvedBranch] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 10.9 — budgeted monitor placement (#2092) ──────────────────────
+#
+# Which monitors to run under a finite budget is a maximum-coverage problem.
+# `logic/monitor_placement.py` solved it and was imported by nothing, so the
+# choice stayed manual and the unwatched set was never written down. (#3367)
+
+
+@dataclass
+class MonitorCandidate:
+    """One proposed monitor, priced, with the value flows it names.
+
+    ``cost`` is a proxy derived from ``type`` and ``costBasis`` says which type
+    it came from; nothing in the pipeline measures what a monitor costs to run,
+    so ``costMeasured`` is False on every row. ``covers`` is a NAME match
+    against the value flows, which under-reports rather than over-reports: a
+    monitor that watches a flow without naming it reads as not covering it.
+    """
+
+    id: str = ""
+    source: str = ""          # monitoring-plan | monitor-patterns
+    type: str = ""
+    tool: str = ""
+    severity: str = ""
+    cost: int = 0
+    costBasis: str = ""
+    #: Always False. The field exists so a consumer cannot spend against this
+    #: budget without meeting the word that says the prices are estimated.
+    costMeasured: bool = False
+    covers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UncoveredFlow:
+    """A value path left unwatched, and which of the two reasons it was.
+
+    "No monitor names this flow" is a gap in the monitor set; "a monitor covers
+    it but the budget did not reach it" is a gap in the budget. They call for
+    opposite actions, so they are never merged into one silent absence.
+    """
+
+    flow: str = ""
+    reason: str = ""
+    coveredBy: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MonitorPlacement(_Artefact):
+    """The monitor set chosen under a cost budget, and what it leaves unwatched."""
+
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    budget: int = 0
+    spent: int = 0
+    withinBudget: bool = False
+    fullCoverage: bool = False
+    flows: list[str] = field(default_factory=list)
+    chosen: list[MonitorCandidate] = field(default_factory=list)
+    rejected: list[MonitorCandidate] = field(default_factory=list)
+    covered: list[str] = field(default_factory=list)
+    uncovered: list[UncoveredFlow] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 6.9 — the Pareto frontier over the exploit set (#2095) ─────────
+#
+# The two existing optimizers scalarize to net profit and return one winner.
+# `logic/pareto.py` computed the whole non-dominated set and was imported by
+# nothing, so the trade-off an auditor reasons over had no artefact. (#3367)
+
+
+@dataclass
+class FrontierEntry:
+    """One exploit placed on (or off) the frontier, with the axes it was placed by.
+
+    ``profit`` and ``capital`` come from the profitability ledger and are
+    measured. ``detectability`` does NOT: nothing in the pipeline estimates it,
+    so it is a structural proxy over the chain's own steps and
+    ``detectabilityBasis`` records what drove the number. A reader who disagrees
+    with the proxy can see exactly what it counted.
+
+    ``dominatedBy`` names every exploit that beats this one on all three axes.
+    Empty means nothing dominates it, which is what puts it on the frontier.
+    """
+
+    id: str = ""
+    title: str = ""
+    profit: float = 0.0
+    capital: float = 0.0
+    detectability: int = 0
+    detectabilityBasis: str = ""
+    #: Always False. The field exists so a consumer cannot read the third axis
+    #: as measured without meeting the word that says it is not.
+    detectabilityMeasured: bool = False
+    severity: str = ""
+    ledgerAssumption: str = ""
+    confidence: str = "low"
+    onFrontier: bool = False
+    dominatedBy: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UnrankedExploit:
+    """A chain the frontier could not place, and why.
+
+    A chain with no ledger row has UNKNOWN profit and capital. Defaulting those
+    to zero would make it a free attack that dominates every priced one, so it
+    is reported here instead of ranked.
+    """
+
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass
+class ExploitFrontier(_Artefact):
+    """The Pareto-optimal exploit set over (profit, capital, detectability)."""
+
+    status: str = "skipped"          # run | skipped
+    skippedReason: str = ""
+    entries: list[FrontierEntry] = field(default_factory=list)
+    frontierSize: int = 0
+    exploitsConsidered: int = 0
+    unranked: list[UnrankedExploit] = field(default_factory=list)
+    objectives: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -4657,6 +5759,17 @@ class Report(_Artefact):
     # value-flow.json (compatibility matrix, approval/Permit2 exposure, signature
     # semantics, return-value sites); empty when p1 found no such risks. (#1297)
     tokenCompatibility: dict = field(default_factory=dict)
+    # 8C.10 — the p2 minimal mitigation cut-set folded in from
+    # mitigation-cutset.json: "these N guards break M of the enumerated attack
+    # paths". Empty when p2.12 produced no cut set, so the section renders only on
+    # real signal, exactly like the two folds above it. (#3376)
+    mitigationCutSet: dict = field(default_factory=dict)
+    # 8C.10 — the assume-guarantee residue (#3364/#3366). An external callee's
+    # guarantee is undischargeable by definition, and a counterparty chain's
+    # emitting handler is outside the audit, so those assumptions can only ever
+    # be *reported*. Dropping them silently is what turns "this holds if the
+    # integrated protocol behaves" into an unqualified clean bill of health.
+    residualTrustAssumptions: list[dict] = field(default_factory=list)
     # 8C.9 — degradation provenance for the report artefact: what actually ran
     # across the pipeline. Feeds the auto "Coverage & Limitations" section so an
     # empty/partial run reads as "unknown", not "clean". Default = full run. (#1290)
@@ -5091,6 +6204,49 @@ class UntestedInvariants(_Artefact):
     provenProperties: list[ProvenInvariant] = field(default_factory=list)
 
 
+# ── Phase 4C — lane-shard-merge.json (#3330) ─────────────────────────────
+# `flock` serialises the p4 recorders on ONE host (#3300) and does nothing for
+# lanes in separate containers against a network-backed store. Each lane writes
+# its own shard, which no other writer can touch, and this records what the
+# single-writer merge folded back in.
+
+
+@dataclass
+class LaneShardSummary:
+    """What one lane's shard contributed to the merge."""
+
+    lane: str = ""
+    writer: str = ""       # host+pid that produced the shard
+    path: str = ""
+    findings: int = 0
+    sites: int = 0
+    candidates: int = 0
+    invariants: int = 0
+
+
+@dataclass
+class LaneShardMerge(_Artefact):
+    #: ``run`` when there were shards (readable or not); ``no-shards`` when
+    #: there were none, which is the normal single-host case rather than a
+    #: failure.
+    status: str = "no-shards"
+    shards: list[LaneShardSummary] = field(default_factory=list)
+    merged: int = 0
+    findings: int = 0
+    sites: int = 0
+    candidates: int = 0
+    invariants: int = 0
+    #: Shards that could not be parsed. Their lanes' records are **missing** from
+    #: this run, so this list is the loudest field here.
+    unreadableShards: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    #: "empty != clean": a merge that folded nothing because every shard was
+    #: unreadable must not read like one that folded nothing because there was
+    #: nothing to fold.
+    degraded: bool = False
+    notes: str = ""
+
+
 # ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────
 
 
@@ -5270,6 +6426,13 @@ class Remediation(_Artefact):
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
+    # 9A.6 — the p2 mitigation cut-set carried in as a fix ORDER: the guard that
+    # severs the most enumerated attack paths first. Deliberately a separate list
+    # rather than an annotation on `fixes`: a cut-set entry is an attack-tree
+    # leaf, `fixes` is keyed by finding id, and joining two id-spaces that never
+    # intersect is how a 0%-hit-rate join gets shipped. Empty when p2.5 produced
+    # no cut set. (#3376)
+    mitigationPriority: list[dict] = field(default_factory=list)
     # 9B — semi-automated fix-diff review
     review: RemediationReview = field(default_factory=RemediationReview)
     # 9C — manual finalisation
@@ -5821,6 +6984,12 @@ class TwoInstanceHarness(_Artefact):
     scaffoldPath: str = ""           # generated .t.sol relative path
     generatedFiles: list[str] = field(default_factory=list)
     wiringTodos: list[str] = field(default_factory=list)
+    #: Bridge assume-guarantee mismatches handed over by
+    #: ``bridge-interface-contracts.json`` (#3366), each as the concrete
+    #: adversary sequence that would exhibit it. A mismatch is a claim about the
+    #: *interface*; this harness is the only thing that can witness it, which is
+    #: why the two are wired together rather than reported side by side.
+    witnessScenarios: list[str] = field(default_factory=list)
     #: Why nothing was scaffolded, when ``status`` is not "scaffolded". (#2326)
     skippedReason: str = ""
     notes: str = ""
@@ -6530,6 +7699,137 @@ class CoverageDashboard(_Artefact):
     uncovered: list[str] = field(default_factory=list)
     gaps: list[CoverageGap] = field(default_factory=list)
     zeroCoverageFunctions: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── the monitor-lowering track (analysis → runtime monitors, #3367) ─────────
+#
+# `monitor_dsl` (#2110) gave Phase 10 a complex-event-processing IR,
+# `invariant_monitor` (#2115) lowers a p2 invariant to it, `exploit_monitor`
+# (#2116) lowers a p6 exploit scenario to it, and `monitor_compile` (#2114)
+# lowers the IR to a Forta / Defender / Tenderly config. All four were written,
+# unit-tested and then imported by nothing, so an audit's own invariants and its
+# own proven exploits could not become production monitors: 10A derived monitors
+# from scratch, and the properties the audit actually proved stayed offline.
+# These are the two artifacts that track now writes to.
+
+
+@dataclass
+class MonitorPattern:
+    """One CEP pattern lowered from an audited property."""
+
+    id: str = ""                                  # MON-INV-### | MON-EXP-###
+    name: str = ""
+    #: ``invariant`` (p2, #2115) or ``exploit-scenario`` (p6, #2116). The two
+    #: producers share this artifact and each rewrites only its own origin, so
+    #: running one never erases the other's patterns.
+    origin: str = ""
+    #: The upstream record this came from: an invariant id, a chain id or a
+    #: validated-finding id. It is what ties a live monitor back to the audit.
+    sourceId: str = ""
+    severity: str = ""
+    description: str = ""
+    #: The pattern in canonical DSL text, e.g. ``Borrow -> Liquidate WHERE
+    #: victim``. Human-readable next to the IR, and re-parseable.
+    dsl: str = ""
+    events: list[str] = field(default_factory=list)
+    #: The CEP IR node (``monitor_dsl`` ``to_dict`` form), rehydrated by
+    #: ``monitor_dsl.pattern_from_dict`` when the compiler reads it back.
+    body: dict = field(default_factory=dict)
+    provenance: dict = field(default_factory=dict)
+
+
+@dataclass
+class UnloweredSource:
+    """An upstream record that produced no monitor, and why.
+
+    A property that cannot be watched at runtime is a coverage gap, so it is
+    reported. Dropping it would make an unwatchable invariant indistinguishable
+    from a watched one.
+    """
+
+    origin: str = ""
+    sourceId: str = ""
+    source: str = ""      # the invariant expression / scenario title
+    reason: str = ""
+
+
+@dataclass
+class LoweringSource:
+    """Per-origin outcome, so one skipped upstream never hides the other."""
+
+    origin: str = ""
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    read: int = 0         # upstream records examined
+    lowered: int = 0      # patterns produced
+    unlowered: int = 0
+
+
+@dataclass
+class MonitorPatterns(_Artefact):
+    """monitor-patterns.json — the CEP patterns derived from the audit (#3367).
+
+    ``status`` is ``skipped`` only when NO origin produced anything, so "no
+    invariant carried a checkable expression" can never read as "the protocol
+    needs no monitors".
+    """
+
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    sources: list[LoweringSource] = field(default_factory=list)
+    patterns: list[MonitorPattern] = field(default_factory=list)
+    skipped: list[UnloweredSource] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class CompiledMonitorConfig:
+    """One pattern lowered to one backend's deployable configuration."""
+
+    id: str = ""          # CMON-###
+    patternId: str = ""   # joins MonitorPattern.id
+    backend: str = ""     # forta | defender | tenderly
+    name: str = ""
+    origin: str = ""
+    severity: str = ""
+    #: True when the backend's credential env var is set in THIS environment.
+    #: Generating the config never needs it; deploying does.
+    deployable: bool = False
+    #: Cross-event patterns are not expressible in any of the three backends'
+    #: declarative trigger, so they ship a stateful handler skeleton beside the
+    #: trigger config. Empty for a single-event pattern.
+    handler: str = ""
+    config: dict = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    provenance: dict = field(default_factory=dict)
+
+
+@dataclass
+class BackendDeployability:
+    """Whether a backend could be deployed to from this environment."""
+
+    backend: str = ""
+    credentialEnv: str = ""
+    configured: bool = False
+    #: Set when ``credentialEnv`` is absent. The config is still written; only
+    #: the deploy step no-ops, which is the ADR-001 degradation contract.
+    skippedReason: str = ""
+
+
+@dataclass
+class CompiledMonitors(_Artefact):
+    """compiled-monitors.json — the patterns as deployable backend configs (#3367)."""
+
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    backends: list[str] = field(default_factory=list)
+    patternsRead: int = 0
+    statefulHandlers: int = 0
+    monitors: list[CompiledMonitorConfig] = field(default_factory=list)
+    #: Patterns no backend could be given, each with its reason.
+    unlowered: list[UnloweredSource] = field(default_factory=list)
+    deployability: list[BackendDeployability] = field(default_factory=list)
     notes: str = ""
 
 

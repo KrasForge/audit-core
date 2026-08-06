@@ -95,6 +95,9 @@ def test_all_tools_registered() -> None:
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",
+        # The declarative layer, wired (#3367): the backend-equivalence
+        # pre-flight (#2078).
+        "rule_equivalence",
         "environment_setup", "skeleton", "surface_scan", "control_plane_scan",
         "value_flow_scan", "value_flow_completeness",
         "dependency_scan", "test_scan", "doc_recon",
@@ -113,6 +116,8 @@ def test_all_tools_registered() -> None:
         "read_only_reentrancy", "permit2_scan", "integration_packs_scan",
         "composability_scan",
         "trust_boundaries", "attack_scenarios", "threat_tooling",
+        # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+        "mitigation_cutset", "privilege_minimization", "review_allocation",
         "spec_reconstruction",
         "adversary_hypotheses", "expected_policies",
         "message_catalog", "cross_instance_invariants",
@@ -121,6 +126,8 @@ def test_all_tools_registered() -> None:
         "boundary_analysis", "environment_audit", "threat_outputs",
         "vm_semantic_diff",
         "state_machine_analysis",
+        # The design-level model-checking track, wired at p2 (#3362).
+        "design_model_check",
         "message_lifecycle_analysis",
         "config_interaction_analysis",
         "oapp_integration_misuse_analysis",
@@ -146,9 +153,11 @@ def test_all_tools_registered() -> None:
         "hook_scan", "eip7702_scan", "aa_scan", "async_vault_scan",
         "restaking_scan", "intent_scan", "modular_account_scan",
         "tba_scan", "account_sig_scan", "xerc20_scan", "aa_ext_scan",
-        "erc3009_scan", "erc2771_scan", "safe_module_scan", "permit_scan",
+        "erc3009_scan", "erc2771_scan", "erc777_scan",
+        "safe_module_scan", "permit_scan",
         "token_standard_scan",
-        "checkpoint_scan", "transient_scan", "attested_settlement_scan",
+        "checkpoint_scan", "transient_scan", "blob_scan",
+        "attested_settlement_scan",
         "precompile_crypto_scan", "fiat_shamir_scan", "selfdestruct_scan",
         "l2_scan", "accrual_scan", "callback_auth_scan",
         "array_length_scan", "pause_coverage_scan", "codeless_call_scan",
@@ -160,15 +169,32 @@ def test_all_tools_registered() -> None:
         "triage_workflow", "cross_referencing", "fp_classification",
         "triage_output",
         "correlate", "taint_scan",
+        # SolQL-lite (#2067) and the missing-mechanism family (#2071), the two
+        # declarative detector producers wired in #3367.
+        "solql_query", "negative_space",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "derive_invariants", "consolidate_invariants",
+        # The design-to-code temporal lowering (#3355).
+        "temporal_invariants",
         "invariant_suite", "invariant_discharge",
+        "interface_contracts", "bridge_contracts",
 
         "differential_harness",
+        # Registered by the p5 sample-supplier cluster (#3371) and never added
+        # here, so this test asserted 249 against a live 250 the moment that
+        # cluster landed. The count assertion below is what catches a tool the
+        # list forgot, which only works if the list is corrected rather than the
+        # count.
+        # A union merge kept the tool and dropped its name from this list, so
+        # `len(tools) == len(expected)` was one short from the day #3371 landed.
+        # Registered by #3371 and never added here, so the registry carried a
+        # tool this list did not know about and the length check failed.
+        "reference_differential",
         "metamorphic",
+        "scenario_seeds",
         "two_instance_harness",
         "halmos_check",
         "certora_prep",
@@ -176,6 +202,7 @@ def test_all_tools_registered() -> None:
         "smtcheck",
         "formal_verify",
         "mutation_test",
+        "invariant_kill_rate",
         "gas_dos_test",
         "incentive_sim",
         "fork_test",
@@ -184,11 +211,22 @@ def test_all_tools_registered() -> None:
         "business_logic_review",
         "lane_briefing",
         "lane_convergence",
+        "merge_lane_shards",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",
         "economic_optimum",
         "profitability_ledger",
+        # The Pareto frontier over the exploit set (#3367, #2095).
+        "exploit_frontier",
+        # Budgeted monitor placement (#3367, #2092).
+        "monitor_placement",
+        # Concolic seeds past the coverage wall (#3367, #2112).
+        "concolic_seeds",
+        # Mechanical remediation patches (#3367, #2098).
+        "autofix_patch",
+        # The monotonicity domain (#3367, #3101).
+        "monotonicity",
         "economic_attack_paths",
         "prepare_author_fields",
         "apply_author_field_proposals",
@@ -210,6 +248,8 @@ def test_all_tools_registered() -> None:
         "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",
+        # the monitor-lowering track, wired (#3367)
+        "invariant_monitor", "exploit_monitor", "monitor_compile",
         "coverage_dashboard", "reaudit_delta",
         "scope_conflicts", "scope_signoff",
         "list_artifacts",
@@ -261,7 +301,36 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 111
+    # The three p2 ASP optimizers, wired (#3376/#3377/#3378).
+    assert "mitigation-cutset.json" in _ARTIFACT_MAP
+    assert "privilege-minimization.json" in _ARTIFACT_MAP
+    assert "review-allocation.json" in _ARTIFACT_MAP
+    assert "design-model-check.json" in _ARTIFACT_MAP
+    assert "temporal-invariants.json" in _ARTIFACT_MAP
+    assert "interface-contracts.json" in _ARTIFACT_MAP
+    assert "bridge-interface-contracts.json" in _ARTIFACT_MAP
+    # The p10 monitor-lowering track, wired (#3367).
+    assert "monitor-patterns.json" in _ARTIFACT_MAP
+    assert "compiled-monitors.json" in _ARTIFACT_MAP
+    # The declarative layer, wired (#3367).
+    assert "solql.json" in _ARTIFACT_MAP
+    assert "negative-space.json" in _ARTIFACT_MAP
+    assert "rule-equivalence.json" in _ARTIFACT_MAP
+    # ONE count assertion, at the end. Two merges each left their own behind, so
+    # the test asserted 114 and then 113 over the same dict -- the second was
+    # dead the moment the first passed, and either could go stale unnoticed.
+    # ONE count assertion, at the end. Three separate merges each left their
+    # own behind — 113, 114, 119, 121, 122 — and every one after the first was
+    # dead the moment the first passed, so any of them could go stale without
+    # CI noticing, and a stranded one mid-list stopped the membership checks
+    # below it from running at all.
+    # The p4 single-writer shard merge (#3330) and the p5 kill-rate of the
+    # generated invariants (#3372). Both are declared here so their `audit://`
+    # URI resolves: terse mode is this repo's default, so an artefact absent
+    # from the map is one whose finding-level detail is unreachable over MCP.
+    assert "lane-shard-merge.json" in _ARTIFACT_MAP
+    assert "invariant-kill-rate.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 131
 
 
 def test_read_artifact_unknown() -> None:
@@ -861,7 +930,8 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 111
+        # Against the live map, not a second hardcoded copy of the same number.
+        assert len(data["artifacts"]) == len(_ARTIFACT_MAP)
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

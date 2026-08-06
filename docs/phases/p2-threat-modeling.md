@@ -97,7 +97,7 @@ missed. `threat_outputs` consolidates everything into the final `threat-model.js
 
 ## Tools
 
-The p2 surface is 23 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
+The p2 surface is 27 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
 the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most producers
 **fold into a shared `threat-model.json`**.
 
@@ -108,6 +108,9 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `environment_audit`, `ea` | Deployment config, compiler/optimizer settings, infra assumptions. Writes `threat-model.json` |
 | `threat_tooling`, `tt` | Risk clusters, attack hypotheses, attack trees. Writes `threat-model.json` |
 | `attack_scenarios`, `ascn` | Minimal attack-tree cut sets enumerated via clingo. Writes `attack-scenarios.json` |
+| `mitigation_cutset`, `cutset` | The dual of the above: the smallest guard set that breaks every enumerated attack path, ranked by paths severed. Feeds p9 fix prioritisation and the p8 report. Writes `mitigation-cutset.json` |
+| `privilege_minimization`, `least-privilege` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane. Writes `privilege-minimization.json` |
+| `review_allocation`, `ralloc` | Spend a reviewer-hour budget across `reviewQueue` so the highest-risk surface is covered first, `--budget-hours`. Feeds the p4 lane briefing. Writes `review-allocation.json` |
 | `adversary_hypotheses`, `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`. Writes `adversary-hypotheses.json` |
 | `spec_reconstruction`, `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists. Writes `invariants.json` (+ `threat-model.json`) |
 | `prepare_invariant_expressions`, `iep` | One authoring task per invariant that carries only prose. **Phase 5 can compile only an invariant with an `expression`**, and nothing used to ask for one. Writes `invariant-expression-tasks.json` |
@@ -118,9 +121,11 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `threat_outputs`, `to` | Consolidate everything into the final `threat-model.json` |
 | **Conditional: cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog`, feeding into `cross_instance_invariants` |
 | **Conditional: state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
+| `design_model_check`, `dmc` | Design-level model checking: extracts the TLA+/Quint transition system with an adversary from the artefacts above, checks the temporal properties through the quint/apalache-mc/tlc seam, and emits the fairness-independent `AG(EF exit)` reachability verdict, which needs no binary. Counterexamples become p6 PoC seeds, held invariants become p5 `model-verified` seeds. Writes `design-model-check.json` |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
-set. The load-bearing tools are the thirteen named individually, and the conditional lanes run
+set. The load-bearing tools are the sixteen named individually, and the conditional lanes run
+set. The load-bearing tools are the fourteen named individually, and the conditional lanes run
 only when the fingerprint warrants them. The count and the table are the *whole* gate.
 They previously stated 17 and omitted `attack_scenarios`, `expected_policies`,
 `message_catalog` and `cross_instance_invariants`, so a reader treating the table as
@@ -137,7 +142,10 @@ full field-level schema of every file.
 |---|---|---|
 | `threat-model.json` | `ThreatModel` | `trustBoundaries`, `environmentAssumptions`, `riskClusters`, `topBugClasses`, `reviewQueue` (the p4 lane plan), `privilegeMatrix`, `hypotheses`/`attackTrees`, `externalStateDependencies` |
 | `invariants.json` | `Invariants` | `accounting`, `authorization`, `lifecycle`, `economic`: each a list of `InvariantEntry` (`id`, `description`, `category`, `related`, `expression`/`expressionLang`, `confidence`, `source`). **No tested/untested field**. That lives in `p4_manual_review/untested-invariants.json` (#2542) |
-| `attack-scenarios.json` | `AttackScenarios` | `scenarios` (minimal cut sets), `treesAnalyzed`, `truncated`: `status: skipped` when clingo is absent |
+| `attack-scenarios.json` | `AttackScenarios` | `scenarios` (minimal cut sets, each with its `SCN-###` `id`), `treesAnalyzed`, `truncated`: `status: skipped` when clingo is absent |
+| `mitigation-cutset.json` | `MitigationCutSet` | `fixes` (the guard set, rank 1 first), `pathCoverage` (every path and what breaks it), `method`/`optimal`: `status: skipped` when there is no enumeration to cut |
+| `privilege-minimization.json` | `PrivilegeMinimization` | `roles`, `excessiveGrants` (ranked by blast radius), `unverifiedRoles` (declared-only, so UNKNOWN rather than excessive) |
+| `review-allocation.json` | `ReviewAllocation` | `allocations` (every locus, funded or deferred, with the drivers behind its weight), `laneBudget`, `deferred`, `coverageLimitation` |
 | `adversary-hypotheses.json` | `AdversaryHypotheses` | `lensesEvaluated`, `topK`, `hypotheses` |
 | `expected-policies.json` | `ExpectedPolicies` | `policies`, `policyCount`, `valueAffectingCount`: the intended behaviour the p4 spec-conformance lane diffs against |
 | `checklist.json` | *(no top-level class)* | Protocol-specific historical-findings checklist localised to the code |
@@ -145,9 +153,12 @@ full field-level schema of every file.
 
 **Downstream consumers.** Phase 3 cross-references its static-analyzer survivors against
 `threat-model.json`. Phase 4 executes `reviewQueue` and diffs the code against
-`expected-policies.json`. Phase 5 makes executable the invariants Phase 4 recorded as
-untested. Phase 7 uses the recorded trusted-admin assumptions to dispute bounty claims.
-See [the playbook](../phases.md).
+`expected-policies.json`, and its lane briefing carries the excess-privilege set as
+access-control leads plus the allocation's per-lane budget. Phase 5 makes executable the
+invariants Phase 4 recorded as untested. Phase 7 uses the recorded trusted-admin
+assumptions to dispute bounty claims. Phase 8 folds the mitigation cut-set into
+`report.json`, and Phase 9 carries it as `mitigationPriority`, the coverage-ranked fix
+order. See [the playbook](../phases.md).
 
 ## Subagent team
 
@@ -186,9 +197,11 @@ PYTHONPATH=src python3 -m audit_core.cli threat-outputs ./target         # conso
 
 Or drive it tool-by-tool over MCP after `set_phase("p2")`: `trust_boundaries`, then
 `boundary_analysis`, then `environment_audit`, then `threat_tooling`, then
-`attack_scenarios`, then `spec_reconstruction`, then `expected_policies`, then
-`review_planning`, then `checklist`, then (conditional lanes, incl. `message_catalog`
-feeding into `cross_instance_invariants` on a multi-instance target), then
+`attack_scenarios`, then `mitigation_cutset` (which reads what `attack_scenarios`
+enumerated), then `spec_reconstruction`, then `expected_policies`, then
+`privilege_minimization`, then `review_planning`, then `review_allocation` (which reads the
+queue `review_planning` wrote), then `checklist`, then (conditional lanes, incl.
+`message_catalog` feeding into `cross_instance_invariants` on a multi-instance target), then
 `threat_outputs`. Terse returns are on by default. Read the full `audit://threat-model` /
 `audit://invariants` resource only when you need entry-level detail. `list_artifacts`
 enumerates what landed on disk.

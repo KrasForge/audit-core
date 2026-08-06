@@ -227,10 +227,24 @@ def _render_provenance(d: dict) -> str:
     # An explicit null `notes` is a legal unfilled placeholder; `"x" in None`
     # raised and took the whole provenance page with it. (#2466)
     notes = d.get("notes") or ""
-    if bytecode_match:
-        parts.append("**Deployed Bytecode Match:** Yes")
-    elif "Source-only audit" in notes:
+    # Prefer the four-state field: "a mismatch was found", "the comparison could
+    # not be performed" and "there is nothing deployed yet" all rendered as a
+    # bare "No", which is the one distinction a client needs from this line.
+    # Fall back to the boolean + notes for an artefact written before #3395.
+    status = d.get("deployedBytecodeStatus") or ""
+    if status == "matched" or (not status and bytecode_match):
+        parts.append("**Deployed Bytecode Match:** Yes (byte-level comparison)")
+    elif status == "mismatch":
+        parts.append(
+            "**Deployed Bytecode Match:** NO. Deployed code differs from the "
+            "audited source",
+        )
+    elif status == "not-deployed" or "Source-only audit" in notes:
         parts.append("**Deployed Bytecode Match:** N/A (source-only audit)")
+    elif status == "not-compared":
+        parts.append(
+            "**Deployed Bytecode Match:** not compared (unknown, not clean)",
+        )
     else:
         parts.append("**Deployed Bytecode Match:** No")
 
@@ -1456,6 +1470,132 @@ def _render_attack_scenarios(d: dict) -> str:
     return "\n".join(x for x in parts if x)
 
 
+def _render_mitigation_cutset(d: dict) -> str:
+    """Render mitigation-cutset.json — the remediation dual of the attack tree.
+
+    The fix table comes first because it is the deliverable ("fix these N guards
+    and M paths close"); the per-path coverage follows so a reader can check the
+    claim rather than take it. (#3376)
+    """
+    parts: list[str] = [_h1("Minimal Mitigation Cut-Set")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Guards:** {d.get('cutSetSize', 0)} | "
+        f"**Paths severed:** {d.get('pathsSevered', 0)} of "
+        f"{d.get('pathsAnalyzed', 0)} | "
+        f"**Search:** {d.get('method', '')}"
+        + ("" if d.get("optimal") else " (approximation)")
+    )
+    if d.get("pathsUncuttable"):
+        parts.append(_kv(
+            "Paths with no leaf precondition (no guard cuts them)",
+            d["pathsUncuttable"],
+        ))
+    fixes = _as_list(d.get("fixes"))
+    if fixes:
+        parts.append(_h2("Guards, highest coverage first"))
+        parts.append(_table(
+            ["Rank", "Id", "Guard", "Paths severed", "Coverage",
+             "Top plausibility", "Sole guard for"],
+            [[str(f.get("rank", "")), f.get("id", ""), f.get("leaf", ""),
+              str(f.get("pathsSevered", 0)),
+              f"{float(f.get('coverage') or 0) * 100:.0f}%",
+              f.get("topPlausibility", ""),
+              ", ".join(_as_list(f.get("soleGuardFor")))] for f in fixes],
+        ))
+    coverage = _as_list(d.get("pathCoverage"))
+    if coverage:
+        parts.append(_h2("Attack paths and the guards that break them"))
+        parts.append(_table(
+            ["Scenario", "Tree", "Root goal", "Plausibility", "Severed by"],
+            [[c.get("scenarioId", ""), c.get("treeId", ""),
+              c.get("rootGoal", ""), c.get("plausibility", ""),
+              ", ".join(_as_list(c.get("severedBy")))
+              or ("uncuttable" if not c.get("cuttable") else "")]
+             for c in coverage],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_privilege_minimization(d: dict) -> str:
+    """Render privilege-minimization.json — the least-privilege result. (#3377)"""
+    parts: list[str] = [_h1("Least Privilege")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    excess = _as_list(d.get("excessiveGrants"))
+    parts.append(
+        f"**Roles analysed:** {d.get('rolesAnalyzed', 0)} | "
+        f"**Excessive grants:** {len(excess)}"
+    )
+    if d.get("unverifiedRoles"):
+        parts.append(_kv(
+            "Roles with declared-only powers (UNKNOWN, not excessive)",
+            ", ".join(_as_list(d["unverifiedRoles"])),
+        ))
+    if excess:
+        parts.append(_h2("Excessive grants, widest blast radius first"))
+        parts.append(_table(
+            ["Id", "Role", "Capability", "Reaches", "Instant", "Timelocked"],
+            [[e.get("id", ""), e.get("role", ""), e.get("capability", ""),
+              ", ".join(_as_list(e.get("blastRadius"))) or "none recorded",
+              "yes" if e.get("instant") else "no",
+              "yes" if e.get("timelocked") else "no"] for e in excess],
+        ))
+    roles = _as_list(d.get("roles"))
+    if roles:
+        parts.append(_h2("Per-role minimization"))
+        parts.append(_table(
+            ["Role", "Trust", "Evidence", "Granted", "Needed", "Over-broad",
+             "Least privilege"],
+            [[r.get("role", ""), r.get("trustLevel", ""), r.get("evidence", ""),
+              str(r.get("grantedCount", 0)), str(r.get("neededCount", 0)),
+              str(len(_as_list(r.get("overBroad")))),
+              "yes" if r.get("isLeastPrivilege") else "no"] for r in roles],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_review_allocation(d: dict) -> str:
+    """Render review-allocation.json — the review budget, spent. (#3378)"""
+    parts: list[str] = [_h1("Review-Effort Allocation")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Budget:** {d.get('budgetHours', 0)}h | "
+        f"**Allocated:** {d.get('hoursAllocated', 0)}h | "
+        f"**Loci funded:** {d.get('lociFunded', 0)} of {d.get('lociTotal', 0)} | "
+        f"**Risk covered:** {float(d.get('riskCoverage') or 0) * 100:.0f}%"
+    )
+    if d.get("coverageLimitation"):
+        parts.append(f"> ⚠️ {d['coverageLimitation']}")
+    lanes = _as_list(d.get("laneBudget"))
+    if lanes:
+        parts.append(_h2("Budget by lane"))
+        parts.append(_table(
+            ["Lane", "Hours", "Loci", "Risk"],
+            [[b.get("lane", ""), str(b.get("hours", 0)), str(b.get("loci", 0)),
+              str(b.get("risk", 0))] for b in lanes],
+        ))
+    allocations = _as_list(d.get("allocations"))
+    if allocations:
+        parts.append(_h2("Loci, highest risk density first"))
+        parts.append(_table(
+            ["Entry point", "Lane", "Risk", "Hours", "Density", "Funded", "Why"],
+            [[a.get("entryPoint", ""), a.get("lane", ""), str(a.get("risk", 0)),
+              str(a.get("hours", 0)), f"{float(a.get('riskDensity') or 0):.2f}",
+              "yes" if a.get("funded") else "deferred",
+              "; ".join(_as_list(a.get("drivers")))] for a in allocations],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_threat_model(d: dict) -> str:
     parts: list[str] = [_h1("Threat Model")]
 
@@ -1642,6 +1782,147 @@ def _render_consolidated_invariants(d: dict) -> str:
             [[e.get("artifact", ""), str(e.get("count", 0)), e.get("reason", "")]
              for e in excluded],
         ))
+
+    return "\n".join(parts)
+
+
+def _render_design_model_check(d: dict) -> str:
+    """Render design-model-check.json (2.13).
+
+    The degraded banner is load-bearing here: with no checker on PATH every
+    property comes back `skipped`, and a table of skipped properties reads as a
+    clean design unless the run says otherwise. The reachability half needs no
+    binary, so it is rendered separately: those verdicts ARE answers even on a
+    machine with nothing installed. (#3362, #3363)
+    """
+    parts: list[str] = [_h1("Design-Level Model Check (2.13)")]
+    summary = d.get("summary", {}) or {}
+    parts.append(
+        f"**Status:** {d.get('status', '')} "
+        f"| **Checker:** {d.get('checker') or 'none'} "
+        f"| **Properties:** {summary.get('checked', 0)} "
+        f"(violated {summary.get('violated', 0)}, holds {summary.get('holds', 0)}, "
+        f"skipped {summary.get('skipped', 0)}) "
+        f"| **Permanent-lock leads:** {summary.get('permanentLockLeads', 0)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"\n> ⚠ **Degraded run**: {d['skippedReason']}\n")
+
+    missing = (d.get("modelSources", {}) or {}).get("missingUpstream") or []
+    if missing:
+        parts.append(
+            "\n> The model was built without: " + ", ".join(str(m) for m in missing)
+            + ". A thin model here is a missing upstream producer, not a small target.\n"
+        )
+
+    specs = d.get("specs", {}) or {}
+    if specs:
+        parts.append(_h2("Generated specs"))
+        parts.append(_table(
+            ["Spec", "Path"],
+            [[name, _code(str(path))] for name, path in sorted(specs.items())],
+        ))
+
+    props = d.get("properties", []) or []
+    results = {r.get("invariant", ""): r for r in (d.get("results", []) or [])
+               if isinstance(r, dict)}
+    if props:
+        parts.append(_h2(f"Temporal properties ({len(props)})"))
+        parts.append(_table(
+            ["Property", "Kind", "Formula", "Verdict"],
+            [[p.get("name", ""), p.get("kind", ""), _code(p.get("formula", "")),
+              (results.get(p.get("name", ""), {}) or {}).get("status", "not run")]
+             for p in props],
+        ))
+
+    reach = d.get("reachability", []) or []
+    if reach:
+        parts.append(_h2("Reachability (CTL, no binary needed)"))
+        parts.append(_table(
+            ["Machine", "Property", "Formula", "Status", "Permanent locks"],
+            [[r.get("machine", ""), r.get("property", ""),
+              _code(r.get("formula", "")), r.get("status", ""),
+              ", ".join(r.get("permanentLocks", [])) or "none"] for r in reach],
+        ))
+
+    leads = d.get("permanentLockLeads", []) or []
+    if leads:
+        parts.append(_h2(f"Permanent-lock leads ({len(leads)})"))
+        parts.append(
+            "Leads, not proven findings: the machine is an abstraction of the "
+            "code, so confirm the escape guard is unsatisfiable rather than "
+            "merely unmodelled.\n"
+        )
+        parts.append(_table(
+            ["Machine", "State", "Property", "LTL would pass", "Escape states"],
+            [[x.get("machine", ""), x.get("state", ""), x.get("property", ""),
+              "Yes" if x.get("ltlWouldPass") else "No",
+              ", ".join(x.get("escapeStates", [])) or "none"] for x in leads],
+        ))
+
+    seeds = d.get("pocSeeds", []) or []
+    if seeds:
+        parts.append(_h2(f"PoC seeds handed to Phase 6 ({len(seeds)})"))
+        parts.append(_table(
+            ["Violated property", "Steps"],
+            [[s.get("invariant", ""), " then ".join(s.get("steps", []) or [])]
+             for s in seeds],
+        ))
+
+    verified = d.get("verifiedInvariants", []) or []
+    if verified:
+        parts.append(_h2(f"Model-verified seeds handed to Phase 5 ({len(verified)})"))
+        parts.append(_table(
+            ["Invariant", "Source", "Confidence"],
+            [[v.get("invariant", ""), v.get("source", ""), v.get("confidence", "")]
+             for v in verified],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_temporal_invariants(d: dict) -> str:
+    """Render temporal-invariants.json (5T) — the design-to-code lowering (#3355)."""
+    parts: list[str] = [_h1("Temporal Invariants: design lowered onto code (5T)")]
+    parts.append(
+        f"**Status:** {d.get('status', '')} "
+        f"| **Lowered:** {len(d.get('invariants', []) or [])} "
+        f"from {d.get('totalProperties', 0)} design propert(ies) "
+        f"| **With a ground expression:** {d.get('machineCheckableClaimed', 0)} "
+        f"| **Model-verified:** {d.get('modelVerified', 0)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"\n> ⚠ **Degraded run**: {d['skippedReason']}\n")
+    if d.get("notes"):
+        parts.append(f"\n> {d['notes']}")
+
+    by_route = d.get("byRoute", {}) or {}
+    if by_route:
+        parts.append(_h2("By route"))
+        parts.append(_table(
+            ["Route", "Count"],
+            [[k, str(v)] for k, v in sorted(by_route.items())],
+        ))
+
+    items = d.get("invariants", []) or []
+    if items:
+        parts.append(_h2(f"Candidates ({len(items)})"))
+        parts.append(_table(
+            ["ID", "Design property", "Design verdict", "Kind", "Route",
+             "Expression", "Description"],
+            [[i.get("id", ""), i.get("designProperty", ""),
+              i.get("designStatus", ""), i.get("kind", ""), i.get("route", ""),
+              _code(i.get("expression", "")) if i.get("expression") else "none",
+              i.get("description", "")[:160]] for i in items],
+        ))
+        aggregates = [i for i in items if i.get("aggregate")]
+        if aggregates:
+            parts.append(_h2("Handler-maintained aggregates"))
+            parts.append(_table(
+                ["ID", "What the handler must maintain"],
+                [[i.get("id", ""), i.get("aggregate", "")] for i in aggregates],
+            ))
 
     return "\n".join(parts)
 
@@ -2726,6 +3007,98 @@ def _render_test_results(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_invariant_kill_rate(d: dict) -> str:
+    """Render invariant-kill-rate.json — the DERIVATION layer's score. (#3372)
+
+    An unmeasured run is rendered as unmeasured, never as 0%: "our invariants
+    killed nothing" and "we never ran them" are opposite conclusions and the
+    same empty artefact would otherwise carry both.
+    """
+    parts: list[str] = [_h1("Generated-Invariant Mutation Kill-Rate")]
+    status = d.get("status", "planned")
+    rate = d.get("invariantKillRate")
+    if status == "run" and rate is not None:
+        parts.append(
+            f"**Kill-rate:** {rate:.1%} "
+            f"({d.get('mutantsKilled', 0)}/{d.get('mutantsScored', 0)} mutants) | "
+            f"**Invariants scored:** {d.get('invariantsScored', 0)}"
+            f" of {d.get('invariantsPlanned', 0)} | "
+            f"**Driver:** {d.get('driver') or 'none'}"
+        )
+    else:
+        parts.append(
+            f"**Status:** {status}. Kill-rate **UNMEASURED**, not zero. "
+            f"Plan: {d.get('mutantsPlanned', 0)} mutant(s), "
+            f"{d.get('invariantsPlanned', 0)} generated invariant(s) that would run."
+        )
+        if d.get("skippedReason"):
+            parts.append(f"> Skipped: {d['skippedReason']}")
+
+    methods = _as_list(d.get("perMethod"))
+    if methods:
+        parts.append(_h2("By derivation method (the gate number)"))
+        parts.append(_table(
+            ["Method", "Invariants", "Mutants killed", "Kill-rate"],
+            [[
+                m.get("method", ""), str(m.get("invariants", 0)),
+                str(m.get("mutantsKilled", 0)),
+                "unmeasured" if m.get("killRate") is None
+                else f"{m['killRate']:.1%}",
+            ] for m in methods],
+        ))
+    gate = d.get("gate") or {}
+    if gate.get("methodsUnmeasured"):
+        parts.append(
+            "> Unmeasured method(s): "
+            + ", ".join(gate["methodsUnmeasured"])
+            + ". " + str(gate.get("rule", ""))
+        )
+
+    divergences = [c for c in _as_list(d.get("dischargeCrossCheck"))
+                   if c.get("divergence")]
+    if divergences:
+        parts.append(_h2(f"Discharge cross-check divergences ({len(divergences)})"))
+        parts.append(
+            "Mutation score is an independent confirmation of the discharge "
+            "verdict, so a disagreement is a bug in one of the two passes. "
+            "Which one is not decidable from here."
+        )
+        for c in divergences:
+            parts.append(
+                f"- **{c.get('invariantId', '')}** ({c.get('verdict', '')}, "
+                f"{c.get('mutantsKilled', 0)} kill(s)): {c.get('note', '')}"
+            )
+
+    unkilled = _as_list(d.get("unkilled"))
+    if unkilled:
+        parts.append(_h2(f"Mutants no invariant killed ({len(unkilled)})"))
+        parts.append(
+            "Each is a coverage gap in the **derivation**, not in the target's "
+            "tests: a lead to add a family or a manual invariant."
+        )
+        parts.append(_table(
+            ["Mutant", "File:line", "Operator", "Snippet"],
+            [[
+                m.get("mutantId", ""),
+                f"{m.get('file', '')}:{m.get('line', 0)}",
+                m.get("operator", ""), (m.get("snippet") or "")[:70],
+            ] for m in unkilled[:40]],
+        ))
+
+    excluded = _as_list(d.get("excludedInvariants"))
+    if excluded:
+        parts.append(_h2(f"Invariants excluded from scoring ({len(excluded)})"))
+        for e in excluded:
+            parts.append(
+                f"- `{e.get('function', '')}` ({e.get('id', '')}): "
+                f"{e.get('reason', '')}"
+            )
+    if d.get("notes"):
+        parts.append(_h2("Notes"))
+        parts.append(str(d["notes"]))
+    return "\n".join(parts)
+
+
 def _render_mutation_results(d: dict) -> str:
     parts: list[str] = [_h1("Mutation Testing")]
 
@@ -2901,6 +3274,47 @@ def _render_fork_testing(d: dict) -> str:
         ))
     if d.get("harnessScaffoldPath"):
         parts.append(f"**Fork harness:** `{d['harnessScaffoldPath']}`")
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_two_instance_harness(d: dict) -> str:
+    """Render two-instance-harness.json. (#3370)
+
+    Its p5 siblings `fork-testing` and `gas-dos` were rendered from the start;
+    this one was not, so the only cross-chain harness in the pipeline never
+    appeared in a report and a reader had to open the raw JSON to learn whether
+    it was scaffolded, wired, or not applicable. `status` and `wiringTodos` lead,
+    because "scaffolded" is not "run" and the whole point of the manifest is
+    keeping those apart.
+    """
+    parts: list[str] = [_h1("Two-Instance Cross-Chain Harness")]
+    status = d.get("status", "")
+    todos = d.get("wiringTodos", []) or []
+    asserted = d.get("assertedInvariants", []) or []
+    parts.append(
+        f"**Status:** {status or 'unknown'} | "
+        f"**Instances:** {d.get('srcInstance', '')} / {d.get('dstInstance', '')} | "
+        f"**Asserted invariants:** {len(asserted)} | "
+        f"**Wiring gaps:** {len(todos)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"**Not scaffolded:** {d['skippedReason']}")
+    if d.get("scaffoldPath"):
+        parts.append(f"**Scaffold:** {_code(d['scaffoldPath'])}")
+    adversary = d.get("relayerAdversary", []) or []
+    if adversary:
+        parts.append(f"**Relayer adversary:** {', '.join(str(a) for a in adversary)}")
+    if asserted:
+        parts.append(_h2(f"Asserted cross-instance invariants ({len(asserted)})"))
+        parts.extend(f"- {_code(str(i))}" for i in asserted)
+    if todos:
+        parts.append(_h2(f"Wiring gaps ({len(todos)})"))
+        parts.append(
+            "Scaffolded is not verified: each gap below is a part of the harness "
+            "that could not be derived and is not asserting anything yet."
+        )
+        parts.extend(f"- {t}" for t in todos)
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -3598,6 +4012,44 @@ def _render_report(d: dict) -> str:
             parts.append(_h3(title))
             parts.append(_table(headers, rows))
 
+    cut_set = d.get("mitigationCutSet", {}) or {}
+    cut_fixes = _as_list(cut_set.get("fixes"))
+    if cut_fixes:
+        parts.append(_h2("Mitigation Cut-Set"))
+        if cut_set.get("summary"):
+            parts.append(str(cut_set["summary"]))
+        if not cut_set.get("optimal"):
+            parts.append(
+                "_The candidate set was past the exact-search limit, so this is "
+                "an approximation: it breaks every cuttable path but may not be "
+                "the smallest set that does._"
+            )
+        parts.append(_table(
+            ["Rank", "Guard", "Paths severed", "Coverage", "Top plausibility"],
+            [[str(f.get("rank", "")), f.get("leaf", ""),
+              str(f.get("pathsSevered", 0)),
+              f"{float(f.get('coverage') or 0) * 100:.0f}%",
+              f.get("topPlausibility", "")] for f in cut_fixes],
+        ))
+
+    # 8C.10 — the assume-guarantee residue (#3364/#3366). These are the results
+    # that hold only if an integrated protocol or a counterparty chain behaves,
+    # and the report is the only place saying so does any good.
+    residual_trust = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual_trust:
+        parts.append(_h2(f"Residual Trust Assumptions ({len(residual_trust)})"))
+        parts.append(
+            "_Each result that depends on one of these holds only while the "
+            "named party behaves as stated. None was discharged by this audit._")
+        parts.append(_table(
+            ["Id", "Component", "Assumption", "Guarantee required", "Why it stands"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("guarantee", ""), r.get("reason", "")]
+             for r in residual_trust],
+        ))
+
     trace = d.get("traceability", [])
     if trace:
         parts.append(_h2("Traceability"))
@@ -3651,6 +4103,21 @@ def _render_remediation(d: dict) -> str:
               "Yes" if f.get("rootCauseAddressed") else "No",
               f.get("pocResult", ""), f.get("regressionResult", "")]
              for f in fixes],
+        ))
+
+    # 9A.6 — the p2 cut-set as a fix order. Printed right after the fix table
+    # because it answers "which of these first", which is the question the fix
+    # table leaves open. (#3376)
+    priority = [p for p in _as_list(d.get("mitigationPriority")) if isinstance(p, dict)]
+    if priority:
+        parts.append(_h2("Mitigation Priority (9A.6)"))
+        parts.append(_table(
+            ["Rank", "Guard", "Paths severed", "Top plausibility",
+             "Sole guard for"],
+            [[str(p.get("rank", "")), p.get("guard", ""),
+              str(p.get("pathsSevered", 0)), p.get("topPlausibility", ""),
+              ", ".join(str(s) for s in _as_list(p.get("soleGuardFor")))]
+             for p in priority],
         ))
 
     # 9B — semi-automated fix-diff review, folded in here: the standalone
@@ -4073,6 +4540,54 @@ def _render_lane_convergence(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_lane_shard_merge(d: dict) -> str:
+    """Render lane-shard-merge.json — what the single writer folded back in.
+
+    The unreadable shards are rendered first, above the counts. A shard that did
+    not merge is a lane's whole output missing from findings.json, and a thinner
+    findings.json reads as a cleaner audit unless something says otherwise.
+    (#3330)
+    """
+    parts: list[str] = [_h1("Lane-Shard Merge")]
+    status = d.get("status") or ""
+    parts.append(
+        f"**Status:** {status} | **Records merged:** {d.get('merged', 0)} "
+        f"(findings {d.get('findings', 0)}, sites {d.get('sites', 0)}, "
+        f"candidates {d.get('candidates', 0)}, "
+        f"invariants {d.get('invariants', 0)}) | "
+        f"**Shards:** {len(_as_list(d.get('shards')))}"
+    )
+    unreadable = _as_list(d.get("unreadableShards"))
+    if unreadable:
+        parts.append(_h2(f"NOT merged: unreadable shards ({len(unreadable)})"))
+        parts.append(
+            "Each of these is one lane's records missing from this run. Recover "
+            "the file or re-run that lane before reading the finding count."
+        )
+        for path in unreadable:
+            parts.append(f"- `{path}`")
+    errors = _as_list(d.get("errors"))
+    if errors:
+        parts.append(_h2(f"Records that failed to replay ({len(errors)})"))
+        for err in errors:
+            parts.append(f"- {err}")
+    shards = _as_list(d.get("shards"))
+    if shards:
+        parts.append(_h2("Merged shards"))
+        parts.append(_table(
+            ["Lane", "Writer", "Findings", "Sites", "Candidates", "Invariants"],
+            [[
+                s.get("lane", ""), s.get("writer", ""),
+                str(s.get("findings", 0)), str(s.get("sites", 0)),
+                str(s.get("candidates", 0)), str(s.get("invariants", 0)),
+            ] for s in shards],
+        ))
+    if d.get("notes"):
+        parts.append(_h2("Notes"))
+        parts.append(str(d.get("notes")))
+    return "\n".join(parts)
+
+
 def _render_differential_harness(d: dict) -> str:
     """Render differential-harness.json — the weird-token comparison campaign.
 
@@ -4091,11 +4606,22 @@ def _render_differential_harness(d: dict) -> str:
     )
     if d.get("routing"):
         parts.append(f"*Routing:* {d['routing']}")
+    # A run that reached only the first call and one that walked a p2 attack
+    # shape are different results, and the reader has to be able to tell. (#3320)
+    if d.get("seeding"):
+        parts.append(f"*Seeding:* {d['seeding']}")
     if d.get("skippedReason"):
         parts.append(f"> ⚠️ {d['skippedReason']}")
     campaign = d.get("campaign") or {}
     if campaign.get("skippedReason"):
         parts.append(f"> ⚠️ campaign: {campaign['skippedReason']}")
+    seeds_skipped = _as_list(d.get("seedsSkipped"))
+    if seeds_skipped:
+        parts.append(_h2("Scenario sequences not replayed"))
+        parts.append(_table(
+            ["Sequence", "Why"],
+            [[x.get("id", ""), x.get("reason", "")] for x in seeds_skipped],
+        ))
 
     divergences = _as_list(d.get("divergences"))
     if divergences:
@@ -4126,6 +4652,128 @@ def _render_differential_harness(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_reference_differential(d: dict) -> str:
+    """Render reference-differential.json — the exact-reference cross-check.
+
+    Two things carry: the status line, because ``scaffolded`` means NOTHING was
+    compared and must never read like "no divergence"; and the out-of-fragment
+    table, because "we did not cross-check this function, and here is why" is a
+    coverage statement a reader can act on. (#3371)
+    """
+    status = d.get("status") or "scaffolded"
+    parts: list[str] = [_h1("Reference-Implementation Differential")]
+    parts.append(
+        "The oracle is the *other* implementation: the target's arithmetic "
+        "re-implemented independently in exact Python and diffed over the same "
+        "inputs. No invariant is asserted, which is why this reaches the "
+        "nonlinear and rounding math the derived invariants structurally cannot."
+    )
+    divergences = _as_list(d.get("divergences"))
+    parts.append(
+        f"**Status:** {status} | **Target:** {d.get('targetContract') or 'none'} | "
+        f"**Cross-checked:** {len(_as_list(d.get('fragment')))} | "
+        f"**Vectors:** {d.get('vectorsCaptured', 0)} | "
+        f"**Divergences:** {len(divergences)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> ⚠️ {d['skippedReason']}")
+    if d.get("notes"):
+        parts.append(f"*{d['notes']}*")
+
+    if divergences:
+        parts.append(_h2(f"Divergences ({len(divergences)})"))
+        parts.append(_table(
+            ["Function", "Input", "On-chain", "Exact", "Direction", "Favours caller"],
+            [[x.get("function", ""),
+              ", ".join(str(a) for a in _as_list(x.get("args"))),
+              str(x.get("onchain", "")), str(x.get("reference", "")),
+              x.get("direction", ""), "yes" if x.get("favoursCaller") else "no"]
+             for x in divergences],
+        ))
+        parts.append(_h2("PoC seeds"))
+        for seed in _as_list(d.get("pocSeeds")):
+            parts.append(f"- {seed}")
+
+    fragment = _as_list(d.get("fragment"))
+    if fragment:
+        parts.append(_h2("Cross-checked fragment"))
+        parts.append(_table(
+            ["Function", "Signature", "Math score"],
+            [[f.get("name", ""),
+              f"({', '.join(_as_list(f.get('paramTypes')))}) -> "
+              f"{f.get('returnType', '')}",
+              str(f.get("mathScore", 0))] for f in fragment],
+        ))
+    outside = _as_list(d.get("outOfFragment"))
+    if outside:
+        parts.append(_h2("Not cross-checked"))
+        parts.append(
+            "A pure reference is not an oracle for these. Reported rather than "
+            "dropped, so an absence reads as a decision rather than an oversight."
+        )
+        parts.append(_table(
+            ["Function", "Why"],
+            [[x.get("function", ""), x.get("reason", "")] for x in outside],
+        ))
+    if d.get("referenceStub"):
+        parts.append(_h2("Generated files"))
+        if d.get("suite"):
+            parts.append(f"- `{d['suite']}` (vector capture)")
+        parts.append(f"- `{d['referenceStub']}` (author the reference here)")
+    return "\n".join(parts)
+
+
+def _render_scenario_seeds(d: dict) -> str:
+    """Render scenario-seeds.json — the lowered sequences and what refused to lower.
+
+    The `unlowered` table is the load-bearing half. A scenario nobody could
+    compile looked exactly like one that compiled and passed, which is the
+    failure mode that made the generated invariant suite vacuous, so it is
+    rendered next to the successes rather than left in the JSON. (#3320)
+    """
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Scenario Seed Sequences")]
+    parts.append(
+        f"**Scenarios:** {summary.get('scenarios', 0)} | "
+        f"**Lowered:** {summary.get('lowered', 0)} | "
+        f"**Could not lower:** {summary.get('unloweredCount', 0)} | "
+        f"**Longest sequence:** {summary.get('longestSequence', 0)} call(s)"
+    )
+    if summary.get("note"):
+        parts.append(f"- {summary['note']}")
+    if d.get("skippedReason"):
+        parts.append(f"> {d['skippedReason']}")
+    if d.get("suite"):
+        parts.append(f"- Replay suite: `{d['suite']}`")
+
+    seeds = _as_list(d.get("seeds"))
+    if seeds:
+        parts.append(_h2("Lowered sequences"))
+        parts.append(_table(
+            ["ID", "Title", "Severity", "Sequence", "From"],
+            [[s.get("id", ""), s.get("title", ""), s.get("severity", ""),
+              " then ".join(
+                  str(st.get("function", ""))
+                  for st in _as_list(s.get("steps"))
+              ),
+              s.get("sourceArtifact", "")]
+             for s in seeds],
+        ))
+    unlowered = _as_list(d.get("unlowered"))
+    if unlowered:
+        parts.append(_h2(f"Could not be lowered ({len(unlowered)})"))
+        parts.append(_table(
+            ["ID", "Title", "Why"],
+            [[u.get("id", ""), u.get("title", ""), u.get("reason", "")]
+             for u in unlowered],
+        ))
+    driven = _as_list(d.get("drivenFunctions"))
+    if driven:
+        parts.append(_h2("Functions the handler drives"))
+        parts.append(", ".join(f"`{f}`" for f in driven))
+    return "\n".join(parts)
+
+
 def _render_metamorphic(d: dict) -> str:
     """Render metamorphic.json — the derived relations and what was refused.
 
@@ -4152,6 +4800,22 @@ def _render_metamorphic(d: dict) -> str:
     for note in _as_list(summary.get("notes")):
         parts.append(f"- {note}")
 
+    families = d.get("families")
+    if isinstance(families, dict) and families:
+        # Per family, because one of the three has a corpus measurement and two
+        # do not: a single number here would be read as covering all of them.
+        parts.append(_h2("Relation families"))
+        parts.append(_table(
+            ["Relation", "Derived", "Refused", "Corpus evidence"],
+            [
+                [name,
+                 str(row.get("relationCount", 0)),
+                 str(row.get("rejectedCount", 0)),
+                 str(row.get("corpusEvidence", ""))]
+                for name, row in families.items() if isinstance(row, dict)
+            ],
+        ))
+
     relations = _as_list(d.get("relations"))
     if relations:
         parts.append(_h2("Derived relations"))
@@ -4159,6 +4823,8 @@ def _render_metamorphic(d: dict) -> str:
             parts.append(f"**{r.get('id', '')}**: `{r.get('signature', '')}`")
             parts.append(f"- {r.get('description', '')}")
             parts.append(f"- *Precondition:* {r.get('precondition', '')}")
+            if r.get("form"):
+                parts.append(f"- *Form:* {r['form']}")
             parts.append(f"- *SpecIR:* `{r.get('term', '')}`")
             if r.get("expression"):
                 parts.append(f"- *Lowered:* `{r['expression']}`")
@@ -4166,8 +4832,9 @@ def _render_metamorphic(d: dict) -> str:
     if rejected:
         parts.append(_h2("Refused (legitimately non-equivalent)"))
         parts.append(_table(
-            ["Function", "Why", "Evidence"],
-            [[x.get("function", ""), x.get("reason", ""), x.get("evidence", "")]
+            ["Relation", "Function", "Why", "Evidence"],
+            [[x.get("relation", ""), x.get("function", ""),
+              x.get("reason", ""), x.get("evidence", "")]
              for x in rejected],
         ))
     violations = _as_list(d.get("violations"))
@@ -5039,12 +5706,139 @@ def _render_invariant_discharge(d: dict) -> str:
         f"**Contradiction:** {d.get('contradictions', 0)}  |  "
         f"**Contingent:** {d.get('contingent', 0)}  |  "
         f"**Unparsed:** {d.get('unparsed', 0)}")
+    if d.get("interfaceContracts"):
+        parts.append(
+            f"**Callee guarantees used:** {d.get('interfaceContracts', 0)}  |  "
+            f"**Assumption-entailed:** {d.get('assumptionEntailed', 0)}  |  "
+            f"**Assumption-refuted:** {d.get('assumptionRefuted', 0)}")
     parts.append(_table(
-        ["Id", "Family", "Verdict", "Degenerate", "Expression", "CHC"],
+        ["Id", "Family", "Verdict", "Degenerate", "Expression", "CHC",
+         "Rests on"],
         [[v.get("id", ""), v.get("family", ""), v.get("verdict", ""),
           "⚠️ yes" if v.get("degenerate") else "no", v.get("expression", ""),
-          v.get("preservation", "")] for v in d.get("verdicts", []) or []],
+          v.get("preservation", ""), ", ".join(v.get("assumptions") or [])]
+         for v in d.get("verdicts", []) or []],
     ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_interface_contracts(d: dict) -> str:
+    """Render interface-contracts.json (#3364)."""
+    parts: list[str] = [_h1("Interface Contracts (assume-guarantee)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Internal callees:** {d.get('internalCallees', 0)}  |  "
+        f"**External:** {d.get('externalCallees', 0)}  |  "
+        f"**Unresolved:** {d.get('unresolvedCallees', 0)}  |  "
+        f"**Discharged:** {d.get('discharged', 0)}  |  "
+        f"**Violated:** {d.get('violated', 0)}  |  "
+        f"**Residual:** {d.get('residual', 0)}")
+
+    status_by_id = {
+        str(v.get("contractId", "")): v
+        for v in _as_list(d.get("discharges")) if isinstance(v, dict)
+    }
+    contracts = [c for c in _as_list(d.get("contracts")) if isinstance(c, dict)]
+    parts.append(_h2("Contracts"))
+    parts.append(_table(
+        ["Id", "Component", "Callee", "Assume", "Guarantee", "Verdict"],
+        [[c.get("id", ""), c.get("component", ""), c.get("calleeKind", ""),
+          c.get("assume", ""),
+          (c.get("guarantee") or {}).get("predicate", ""),
+          status_by_id.get(str(c.get("id", "")), {}).get("status", "")]
+         for c in contracts],
+    ))
+
+    violated = [f for f in _as_list(d.get("findings")) if isinstance(f, dict)]
+    if violated:
+        parts.append(_h2(f"Findings ({len(violated)})"))
+        parts.append(_table(
+            ["Id", "Component", "Location", "Description"],
+            [[f.get("id", ""), f.get("component", ""), f.get("location", ""),
+              f.get("description", "")] for f in violated],
+        ))
+
+    residual = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual:
+        parts.append(_h2(f"Residual Trust Assumptions ({len(residual)})"))
+        parts.append(_table(
+            ["Id", "Component", "Assume", "Why it is undischargeable"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("reason", "")] for r in residual],
+        ))
+
+    guarantees = [
+        g for g in _as_list(d.get("calleeGuarantees")) if isinstance(g, dict)
+    ]
+    if guarantees:
+        parts.append(_h2(f"Callee Guarantees (cross-call transition model, {len(guarantees)})"))
+        parts.append(_table(
+            ["Term", "Kind", "Bound", "Preserves", "Origin"],
+            [[g.get("term", ""), g.get("kind", ""),
+              (f"[{g.get('lo')}, {g.get('hi')}]"
+               if g.get("lo") is not None or g.get("hi") is not None else ""),
+              ", ".join(g.get("preserves") or []), g.get("origin", "")]
+             for g in guarantees],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_bridge_contracts(d: dict) -> str:
+    """Render bridge-interface-contracts.json (#3366)."""
+    parts: list[str] = [_h1("Bridge Interface (assume-guarantee pair)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(_kv(
+        "Emitting handler in the audited tree",
+        "yes" if d.get("sourceSideAudited") else
+        "no, so every source guarantee is claimed rather than confirmed"))
+    parts.append(
+        f"**Covered:** {d.get('covered', 0)}  |  **Gaps:** {d.get('gaps', 0)}")
+
+    pairs = [p for p in _as_list(d.get("pairs")) if isinstance(p, dict)]
+    parts.append(_h2("Pairs"))
+    parts.append(_table(
+        ["Id", "Field", "Destination assumes", "Source guarantees", "Covered",
+         "Disposition"],
+        [[p.get("id", ""), p.get("field", ""), p.get("destinationAssume", ""),
+          p.get("sourceGuarantee", "") or p.get("evidence", ""),
+          "yes" if p.get("covered") else "no", p.get("disposition", "")]
+         for p in pairs],
+    ))
+
+    findings = [f for f in _as_list(d.get("findings")) if isinstance(f, dict)]
+    if findings:
+        parts.append(_h2(f"Findings ({len(findings)})"))
+        parts.append(_table(
+            ["Id", "Field", "Description"],
+            [[f.get("id", ""), f.get("component", ""), f.get("description", "")]
+             for f in findings],
+        ))
+
+    residual = [
+        r for r in _as_list(d.get("residualTrustAssumptions")) if isinstance(r, dict)
+    ]
+    if residual:
+        parts.append(_h2(f"Residual Cross-Chain Trust Assumptions ({len(residual)})"))
+        parts.append(_table(
+            ["Id", "Component", "Assume", "Why it is undischargeable"],
+            [[r.get("id", ""), r.get("component", ""), r.get("assume", ""),
+              r.get("reason", "")] for r in residual],
+        ))
+
+    witnesses = [str(w) for w in _as_list(d.get("witnessScenarios"))]
+    if witnesses:
+        parts.append(_h2("Witness scenarios handed to the two-instance harness"))
+        for w in witnesses:
+            parts.append(f"- {w}")
+        parts.append("")
     parts.append(_notes(d))
     return "\n".join(x for x in parts if x)
 
@@ -5143,6 +5937,465 @@ def _render_taint_scan(d: dict) -> str:
     return "\n".join(x for x in out if x) + "\n"
 
 
+def _render_monitor_patterns(d: dict) -> str:
+    """Render monitor-patterns.json — the audit's properties as CEP patterns.
+
+    The per-origin table comes first because it answers the question a reader
+    opens this with: did BOTH lowerings run. A single top-level status could not
+    say that, and "the invariants had no expression" reading as "this protocol
+    needs no monitors" is the exact mistake this artifact exists to prevent.
+    (#3367)
+    """
+    parts: list[str] = [_h1("Runtime Monitor Patterns")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    sources = _as_list(d.get("sources"))
+    if sources:
+        parts.append(_h2("Sources"))
+        parts.append(_table(
+            ["Origin", "Status", "Records read", "Monitors", "Not lowerable",
+             "Reason"],
+            [[s.get("origin", ""), s.get("status", ""), str(s.get("read", 0)),
+              str(s.get("lowered", 0)), str(s.get("unlowered", 0)),
+              s.get("skippedReason", "")] for s in sources],
+        ))
+    patterns = _as_list(d.get("patterns"))
+    if patterns:
+        parts.append(_h2("Patterns"))
+        parts.append(_table(
+            ["Id", "Name", "Origin", "Source", "Severity", "Pattern"],
+            [[p.get("id", ""), p.get("name", ""), p.get("origin", ""),
+              p.get("sourceId", ""), p.get("severity", ""), p.get("dsl", "")]
+             for p in patterns],
+        ))
+    skipped = _as_list(d.get("skipped"))
+    if skipped:
+        parts.append(_h2("Not lowered to a monitor"))
+        parts.append(_table(
+            ["Origin", "Source", "Property", "Why"],
+            [[s.get("origin", ""), s.get("sourceId", ""), s.get("source", ""),
+              s.get("reason", "")] for s in skipped],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_compiled_monitors(d: dict) -> str:
+    """Render compiled-monitors.json — the patterns as deployable configs. (#3367)"""
+    parts: list[str] = [_h1("Compiled Runtime Monitors")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    monitors = _as_list(d.get("monitors"))
+    parts.append(
+        f"**Configurations:** {len(monitors)} | "
+        f"**Patterns:** {d.get('patternsRead', 0)} | "
+        f"**Backends:** {', '.join(str(b) for b in _as_list(d.get('backends')))} | "
+        f"**Stateful handlers:** {d.get('statefulHandlers', 0)}"
+    )
+    deployability = _as_list(d.get("deployability"))
+    if deployability:
+        parts.append(_h2("Deployability"))
+        parts.append(_table(
+            ["Backend", "Credential", "Configured", "Note"],
+            [[b.get("backend", ""), b.get("credentialEnv", ""),
+              "yes" if b.get("configured") else "no",
+              b.get("skippedReason", "")] for b in deployability],
+        ))
+    if monitors:
+        parts.append(_h2("Configurations"))
+        parts.append(_table(
+            ["Id", "Pattern", "Backend", "Name", "Severity", "Deployable",
+             "Stateful", "Notes"],
+            [[m.get("id", ""), m.get("patternId", ""), m.get("backend", ""),
+              m.get("name", ""), m.get("severity", ""),
+              "yes" if m.get("deployable") else "no",
+              "yes" if m.get("handler") else "no",
+              "; ".join(str(n) for n in _as_list(m.get("notes")))]
+             for m in monitors],
+        ))
+    unlowered = _as_list(d.get("unlowered"))
+    if unlowered:
+        parts.append(_h2("Not compiled"))
+        parts.append(_table(
+            ["Origin", "Source", "Pattern", "Why"],
+            [[u.get("origin", ""), u.get("sourceId", ""), u.get("source", ""),
+              u.get("reason", "")] for u in unlowered],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+def _render_solql(d: dict) -> str:
+    """Render solql.json (#3367, #2067).
+
+    The per-detector roll-up comes first and lists every detector, including the
+    ones that derived nothing: a report that shows only the detectors that fired
+    cannot tell "this query matched no function" from "this query never ran".
+    """
+    out = [_h1("SolQL Declarative Detectors")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Functions:** {d.get('functionsAnalyzed', 0)} | "
+        f"**Findings:** {d.get('findingCount', 0)}"
+    )
+    detectors = _as_list(d.get("detectors"))
+    if detectors:
+        out.append(_h2("Detectors"))
+        out.append(_table(
+            ["Detector", "Findings", "Functions"],
+            [[t.get("detector", ""), str(t.get("findings", 0)),
+              ", ".join(_as_list(t.get("functions"))) or "none"]
+             for t in detectors],
+        ))
+    findings = _as_list(d.get("findings"))
+    if findings:
+        out.append(_h2("Findings, with the facts each rule fired on"))
+        out.append(_table(
+            ["Id", "Detector", "Function", "File", "Line", "Severity",
+             "Confidence", "Derived from"],
+            [[f.get("id", ""), f.get("detector", ""), f.get("function", ""),
+              f.get("file", ""), str(f.get("line", 0)), f.get("severity", ""),
+              f.get("confidence", ""),
+              "; ".join(_as_list(f.get("because")))] for f in findings],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
+
+
+def _render_negative_space(d: dict) -> str:
+    """Render negative-space.json (#3367, #2071)."""
+    out = [_h1("Missing-Mechanism Family")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Facts:** {d.get('factCount', 0)} | "
+        f"**Defects:** {d.get('defectCount', 0)}"
+    )
+    if d.get("coverageLimitation"):
+        out.append(f"> Coverage limitation: {d['coverageLimitation']}")
+    kinds = _as_list(d.get("kinds"))
+    if kinds:
+        out.append(_h2("Rules"))
+        out.append(_table(
+            ["Kind", "Rule", "Defects"],
+            [[k.get("kind", ""), k.get("predicate", ""), str(k.get("defects", 0))]
+             for k in kinds],
+        ))
+    defects = _as_list(d.get("defects"))
+    if defects:
+        out.append(_h2("Defects, with the facts each rule fired on"))
+        out.append(_table(
+            ["Id", "Kind", "Subject", "File", "Line", "Severity", "What is absent",
+             "Derived from"],
+            [[x.get("id", ""), x.get("kind", ""), x.get("subject", ""),
+              x.get("file", ""), str(x.get("line", 0)), x.get("severity", ""),
+              x.get("message", ""),
+              "; ".join(_as_list(x.get("because")))] for x in defects],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
+
+
+def _render_rule_equivalence(d: dict) -> str:
+    """Render rule-equivalence.json (#3367, #2078)."""
+    out = [_h1("Datalog Rule Equivalence")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Backend:** {d.get('backend', '')} | "
+        f"**Packs:** {d.get('packsChecked', 0)} | "
+        f"**Agreeing:** {d.get('packsAgreeing', 0)} | "
+        f"**Failing:** {d.get('packsFailing', 0)}"
+    )
+    if not d.get("souffleAvailable"):
+        out.append(
+            "> The souffle binary is absent, so the packs were checked against "
+            "their goldens only and the two backends were not diffed."
+        )
+    packs = _as_list(d.get("packs"))
+    if packs:
+        out.append(_h2("Rule packs"))
+        out.append(_table(
+            ["Pack", "Ruleset", "Outputs", "Matches golden", "Backends agree",
+             "Compared", "Derived", "Mismatches"],
+            [[p.get("pack", ""), p.get("ruleset", "") or "engine",
+              ", ".join(_as_list(p.get("outputs"))),
+              "yes" if p.get("matchesGolden") else "no",
+              "yes" if p.get("backendsAgree") else "no",
+              p.get("comparedBackend", ""), str(p.get("derivedCount", 0)),
+              "; ".join(_as_list(p.get("mismatches"))) or "none"]
+             for p in packs],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
+
+
+def _render_exploit_frontier(d: dict) -> str:
+    """Render exploit-frontier.json, the non-dominated exploit set.
+
+    The frontier flag and the third axis carry the meaning here. An exploit is
+    on the frontier because nothing beats it on ALL of profit, capital and
+    detectability, so the table shows what dominates each one that is off it.
+    Detectability is a proxy, and the basis column is what lets a reader
+    disagree with it rather than take the number. (#3367, #2095)
+    """
+    parts: list[str] = [_h1("Exploit Frontier")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**On frontier:** {d.get('frontierSize', 0)} of "
+        f"{d.get('exploitsConsidered', 0)} | "
+        f"**Unranked:** {len(_as_list(d.get('unranked')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    entries = _as_list(d.get("entries"))
+    if entries:
+        parts.append(_h2("Trade-off surface"))
+        parts.append(_table(
+            ["On frontier", "Exploit", "Profit", "Capital", "Detectability",
+             "Basis", "Dominated by"],
+            [["yes" if e.get("onFrontier") else "no",
+              f"{e.get('id', '')} {e.get('title', '')}".strip(),
+              str(e.get("profit", 0)), str(e.get("capital", 0)),
+              str(e.get("detectability", 0)), e.get("detectabilityBasis", ""),
+              ", ".join(str(x) for x in _as_list(e.get("dominatedBy"))) or "nothing"]
+             for e in entries],
+        ))
+    unranked = _as_list(d.get("unranked"))
+    if unranked:
+        parts.append(_h2(f"Unranked ({len(unranked)})"))
+        parts.append(
+            "_These chains carry no price, so they are reported rather than "
+            "placed. An unpriced attack ranked at zero cost would sit on the "
+            "frontier and dominate every priced one._"
+        )
+        parts.append(_table(
+            ["Exploit", "Why"],
+            [[f"{u.get('id', '')} {u.get('title', '')}".strip(), u.get("reason", "")]
+             for u in unranked],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_monitor_placement(d: dict) -> str:
+    """Render monitor-placement.json, the budgeted monitor set.
+
+    The uncovered table is the load-bearing half: it is the list of value paths
+    that will not be watched, split by whether the gap is in the monitor set or
+    in the budget. Those call for opposite actions, so they are never merged.
+    (#3367, #2092)
+    """
+    parts: list[str] = [_h1("Monitor Placement")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Spent:** {d.get('spent', 0)}/{d.get('budget', 0)} | "
+        f"**Within budget:** {'yes' if d.get('withinBudget') else 'no'} | "
+        f"**Full coverage:** {'yes' if d.get('fullCoverage') else 'no'} | "
+        f"**Flows:** {len(_as_list(d.get('flows')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    chosen = _as_list(d.get("chosen"))
+    if chosen:
+        parts.append(_h2(f"Chosen ({len(chosen)})"))
+        parts.append(_table(
+            ["Monitor", "Type", "Cost", "Cost basis", "Covers"],
+            [[c.get("id", ""), c.get("type", ""), str(c.get("cost", 0)),
+              c.get("costBasis", ""),
+              ", ".join(str(x) for x in _as_list(c.get("covers")))]
+             for c in chosen],
+        ))
+    uncovered = _as_list(d.get("uncovered"))
+    if uncovered:
+        parts.append(_h2(f"Left unwatched ({len(uncovered)})"))
+        parts.append(_table(
+            ["Value flow", "Why", "Would be covered by"],
+            [[u.get("flow", ""), u.get("reason", ""),
+              ", ".join(str(x) for x in _as_list(u.get("coveredBy"))) or "nothing"]
+             for u in uncovered],
+        ))
+    rejected = _as_list(d.get("rejected"))
+    if rejected:
+        parts.append(_h2(f"Not placed ({len(rejected)})"))
+        parts.append(_table(
+            ["Monitor", "Type", "Cost", "Covers"],
+            [[c.get("id", ""), c.get("type", ""), str(c.get("cost", 0)),
+              ", ".join(str(x) for x in _as_list(c.get("covers"))) or "no named flow"]
+             for c in rejected],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_concolic_seeds(d: dict) -> str:
+    """Render concolic-seeds.json, the inputs solved past the coverage wall.
+
+    The status line carries the meaning. `no-history` means nobody measured
+    whether the fuzzer plateaued, which is not the same as measuring that it had
+    not, and a reader who takes the two as the same will read an unmeasured
+    campaign as a finished one. (#3367, #2112)
+    """
+    parts: list[str] = [_h1("Concolic Seeds")]
+    status = d.get("status") or "skipped"
+    parts.append(
+        f"**Status:** {status} | "
+        f"**Plateaued:** {'yes' if d.get('plateaued') else 'no'} | "
+        f"**Seeds:** {len(_as_list(d.get('seeds')))} | "
+        f"**Unreached functions:** {len(_as_list(d.get('uncoveredFunctions')))}"
+    )
+    history = _as_list(d.get("coverageHistory"))
+    if history:
+        parts.append(
+            "**Coverage per round:** " + " -> ".join(str(x) for x in history))
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    seeds = _as_list(d.get("seeds"))
+    if seeds:
+        parts.append(_h2(f"Solved seeds ({len(seeds)})"))
+        parts.append(_table(
+            ["Variable", "Value", "Branch", "Solved by"],
+            [[s.get("var", ""), s.get("value", ""), s.get("branch", ""),
+              s.get("solvedBy", "")] for s in seeds],
+        ))
+    dead = _as_list(d.get("deadBranches"))
+    if dead:
+        parts.append(_h2(f"Dead branches ({len(dead)})"))
+        parts.append(
+            "_No input satisfies these guards, so the code behind them is "
+            "unreachable. That is a finding about the contract, not a gap in "
+            "the campaign._"
+        )
+        parts.append(_table(
+            ["Branch", "Guard"],
+            [[b.get("branch", ""), b.get("guard", "")] for b in dead],
+        ))
+    symbolic = _as_list(d.get("needsSymbolic"))
+    if symbolic:
+        parts.append(_h2(f"Need a symbolic engine ({len(symbolic)})"))
+        parts.append(_table(
+            ["Branch", "Guard", "Why"],
+            [[b.get("branch", ""), b.get("guard", ""), b.get("reason", "")]
+             for b in symbolic],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_autofix_patch(d: dict) -> str:
+    """Render autofix-patch.json, the mechanical fixes as diffs.
+
+    The banner says NOT APPLIED, because a reader who takes these as landed
+    changes would re-run remediation-check against a tree that never changed and
+    read the still-open finding as a failed fix. (#3367, #2098)
+    """
+    parts: list[str] = [_h1("Mechanical Remediation Patches")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Engine:** {d.get('engine') or 'none'} | "
+        f"**Files patched:** {d.get('filesPatched', 0)} | "
+        f"**Rules fired:** {len(_as_list(d.get('rulesFired')))}"
+    )
+    parts.append(
+        "> **These patches are NOT applied.** Review each diff, apply it "
+        "yourself, then re-run `remediation-check`."
+    )
+    if not d.get("engineAvailable") and d.get("status") == "run":
+        parts.append(
+            "_No structural engine was installed, so these diffs come from the "
+            "textual applier. They are not AST-precise._"
+        )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    for patch in _as_list(d.get("patches")):
+        parts.append(_h2(patch.get("file", "")))
+        rules = ", ".join(str(r) for r in _as_list(patch.get("rulesApplied")))
+        parts.append(f"_Rules: {rules or 'none'}_")
+        diff = str(patch.get("diff") or "")
+        if diff:
+            parts.append("```diff\n" + diff.rstrip("\n") + "\n```")
+    unmatched = _as_list(d.get("unmatchedRules"))
+    if unmatched:
+        parts.append(_h2(f"Rules that produced no patch ({len(unmatched)})"))
+        parts.append(_table(
+            ["Rule", "What it fixes", "Why it did not fire"],
+            [[u.get("id", ""), u.get("description", ""), u.get("reason", "")]
+             for u in unmatched],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_monotonicity(d: dict) -> str:
+    """Render monotonicity.json, the per-variable transition verdicts.
+
+    The withheld table and the wrapping-arithmetic list are the load-bearing
+    halves: a variable with no verdict because the domain cannot speak about it,
+    and a contract with no verdicts at all because its pragma wraps, both read
+    as "clean" if they are only ever counted. (#3367, #3101)
+    """
+    parts: list[str] = [_h1("Monotonicity")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Contracts:** {d.get('contractsAnalyzed', 0)} | "
+        f"**Candidates:** {len(_as_list(d.get('candidates')))} | "
+        f"**Review leads:** {len(_as_list(d.get('reviewLeads')))} | "
+        f"**Monitor seeds:** {len(_as_list(d.get('monitorSeeds')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    wrapping = _as_list(d.get("wrappingArithmetic"))
+    if wrapping:
+        parts.append(
+            "> **No verdict at all for:** " + ", ".join(str(c) for c in wrapping)
+            + ". Their pragma predates checked arithmetic, so an addition wraps "
+            "and no direction survives an overflow."
+        )
+    parts.append(_notes(d))
+
+    leads = _as_list(d.get("reviewLeads"))
+    if leads:
+        parts.append(_h2(f"Name promises a direction the code does not hold ({len(leads)})"))
+        parts.append(_table(
+            ["Variable", "Expected", "Verdict", "Why"],
+            [[x.get("variable", ""), x.get("expected", ""), x.get("verdict", ""),
+              x.get("reason", "")] for x in leads],
+        ))
+    candidates = _as_list(d.get("candidates"))
+    if candidates:
+        parts.append(_h2(f"Candidate invariants ({len(candidates)})"))
+        parts.append(_table(
+            ["Invariant", "Read off"],
+            [[x.get("invariant", ""),
+              ", ".join(str(e) for e in _as_list(x.get("entryPoints")))]
+             for x in candidates],
+        ))
+    for row in _as_list(d.get("contracts")):
+        withheld = _as_list(row.get("withheld"))
+        if not withheld:
+            continue
+        parts.append(_h2(f"Withheld in {row.get('contract', '')}"))
+        parts.append(
+            "_The domain cannot speak about these, so they carry no verdict "
+            "rather than an approximated one._"
+        )
+        parts.append(_table(
+            ["Variable", "Why"],
+            [[w.get("variable", ""), w.get("reason", "")] for w in withheld],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -5154,6 +6407,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "sbom.json": _render_sbom,
     "engagement-terms.json": _render_engagement_terms,
     "intake.json": _render_intake,
+    "rule-equivalence.json": _render_rule_equivalence,
     # Phase 1
     "environment.json": _render_environment,
     "fingerprint.json": _render_fingerprint,
@@ -5174,10 +6428,15 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 2
     "threat-model.json": _render_threat_model,
     "attack-scenarios.json": _render_attack_scenarios,
+    "mitigation-cutset.json": _render_mitigation_cutset,
+    "privilege-minimization.json": _render_privilege_minimization,
+    "review-allocation.json": _render_review_allocation,
     "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
     "invariants-consolidated.json": _render_consolidated_invariants,
     "invariant-suite.json": _render_invariant_suite,
+    "design-model-check.json": _render_design_model_check,
+    "temporal-invariants.json": _render_temporal_invariants,
     "adversary-hypotheses.json": _render_adversary_hypotheses,
     "vm-semantic-diff.json": _render_vm_semantic_diff,
     "message-lifecycle.json": _render_message_lifecycle,
@@ -5200,8 +6459,11 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "business-logic-review.json": _render_business_logic_review,
     "lane-briefing.json": _render_lane_briefing,
     "lane-convergence.json": _render_lane_convergence,
+    "lane-shard-merge.json": _render_lane_shard_merge,
     "differential-harness.json": _render_differential_harness,
+    "reference-differential.json": _render_reference_differential,
     "metamorphic.json": _render_metamorphic,
+    "scenario-seeds.json": _render_scenario_seeds,
     "bugbench.json": _render_bugbench,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
@@ -5211,14 +6473,20 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-prep.json": _render_test_prep,
     "invariant-derivation.json": _render_invariant_derivation,
     "invariant-discharge.json": _render_invariant_discharge,
+    "interface-contracts.json": _render_interface_contracts,
+    "bridge-interface-contracts.json": _render_bridge_contracts,
     "correlation.json": _render_correlation,
     "taint.json": _render_taint_scan,
+    "solql.json": _render_solql,
+    "negative-space.json": _render_negative_space,
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
+    "invariant-kill-rate.json": _render_invariant_kill_rate,
     "gas-dos.json": _render_gas_dos,
     "incentive-simulation.json": _render_incentive_sim,
     "fork-testing.json": _render_fork_testing,
+    "two-instance-harness.json": _render_two_instance_harness,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,
@@ -5227,6 +6495,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "exploit-chains.json": _render_exploit_chains,
     "optimal-exploit-chains.json": _render_optimal_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
+    "exploit-frontier.json": _render_exploit_frontier,
     "economic-optimum.json": _render_economic_optimum,
     "economic-attack-paths.json": _render_economic_attack_paths,
     "author-field-tasks.json": _render_author_field_tasks,
@@ -5251,6 +6520,17 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
+    # Phase 10 — the monitor-lowering track (#3367)
+    "monitor-patterns.json": _render_monitor_patterns,
+    "compiled-monitors.json": _render_compiled_monitors,
+    # Phase 10.9 — budgeted monitor placement (#3367, #2092)
+    "monitor-placement.json": _render_monitor_placement,
+    # Phase 5B.9 — concolic seeds past the coverage wall (#3367, #2112)
+    "concolic-seeds.json": _render_concolic_seeds,
+    # Phase 9.6 — mechanical remediation patches (#3367, #2098)
+    "autofix-patch.json": _render_autofix_patch,
+    # Phase 3.2.7 — the monotonicity domain (#3367, #3101)
+    "monotonicity.json": _render_monotonicity,
 }
 
 
@@ -5581,6 +6861,30 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                 for tc_row in tc_rows
             )
             parts.append(f"<table>{head}{body}</table>")
+
+    # The mitigation cut-set answers "which N fixes close the most attack paths",
+    # which is a remediation-planning answer rather than an executive one, so it
+    # follows the same view gate as the other technical folds. (#3376)
+    cut_set = (d.get("mitigationCutSet", {}) or {}) if view != "exec" else {}
+    cut_fixes = [f for f in (cut_set.get("fixes") or []) if isinstance(f, dict)]
+    if cut_fixes:
+        parts.append("<h2>Mitigation Cut-Set</h2>")
+        if cut_set.get("summary"):
+            parts.append(f"<div class='field'>{_esc(str(cut_set['summary']))}</div>")
+        rows = [
+            "<tr><th>Rank</th><th>Guard</th><th>Paths severed</th>"
+            "<th>Coverage</th><th>Top plausibility</th></tr>"
+        ]
+        for f in cut_fixes:
+            pct = f"{float(f.get('coverage') or 0) * 100:.0f}%"
+            rows.append(
+                f"<tr><td>{_esc(str(f.get('rank', '')))}</td>"
+                f"<td>{_esc(str(f.get('leaf', '')))}</td>"
+                f"<td>{_esc(str(f.get('pathsSevered', 0)))}</td>"
+                f"<td>{_esc(pct)}</td>"
+                f"<td>{_esc(str(f.get('topPlausibility', '')))}</td></tr>"
+            )
+        parts.append("<table>" + "".join(rows) + "</table>")
 
     trace = (d.get("traceability", []) or []) if view == "full" else []
     if trace:

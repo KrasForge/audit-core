@@ -505,16 +505,30 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def _cmd_tools(args: argparse.Namespace) -> None:
-    from audit_core.tools_report import format_report, report_dict
+    from audit_core.tools_report import format_report, report_dict, target_facts
 
     # Deep by default: this is the pre-flight an auditor reads to decide how
     # much of a phase will run, and a tool that answers `which` and then dies
     # on startup is the one answer that must not read as ✓.
     deep = not getattr(args, "fast", False)
+    # With a repo, the report also answers the *target's* half of the
+    # reconciliation: six bytecode tools apply only to a source-less target, and
+    # an auditor was hand-answering them as N/A on every contest run. Without a
+    # repo the conditional tools report "undetermined" rather than guessing.
+    # (#3393)
+    repo = getattr(args, "repo", None)
+    facts = None
+    if repo is not None:
+        repo = repo.resolve()
+        out = getattr(args, "output_dir", None)
+        out = out.resolve() if out else repo / DEFAULT_OUTPUT_DIR
+        facts = target_facts(
+            repo, _read_json_or_none(out / "p0_scoping" / "scope.json"),
+        )
     if getattr(args, "json", False):
-        print(json.dumps(report_dict(deep=deep), indent=2))
+        print(json.dumps(report_dict(deep=deep, target=facts), indent=2))
     else:
-        print(format_report(deep=deep))
+        print(format_report(deep=deep, target=facts))
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
@@ -2104,7 +2118,7 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     # The symbolic maps, when supplied: solc's storageLayout has no row for an
     # `sstore` to a computed slot, so drift there reads as a clean upgrade on the
     # declared diff alone. (#3352)
-    slot_maps = []
+    slot_maps: list[dict | None] = []
     for path in (getattr(args, "base_slot_map", None),
                  getattr(args, "head_slot_map", None)):
         if not path:
@@ -2693,6 +2707,74 @@ def _cmd_attack_scenarios(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_mitigation_cutset(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+        run_mitigation_cutset,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    scenarios = _load_json(
+        args.attack_scenarios, tm_dir / "attack-scenarios.json", None,
+        "attack-scenarios.json",
+    )
+    result = run_mitigation_cutset(scenarios or None)
+    _emit(tm_dir / "mitigation-cutset.json",
+          _stamped("mitigation_cutset", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_privilege_minimization(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.privilege_minimization import (
+        run_privilege_minimization,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    tm_dir = output_dir / "p2_threat_modeling"
+    actors = _load_json(args.actors, fp_dir / "actors.json", None, "actors.json")
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+    result = run_privilege_minimization(actors or None, threat_model or None)
+    _emit(tm_dir / "privilege-minimization.json",
+          _stamped("privilege_minimization", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_review_allocation(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.review_allocation import (
+        run_review_allocation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+    triage = _load_json(
+        args.triage, output_dir / "p3_automated_triage" / "triage.json", None,
+        "triage.json",
+    )
+    result = run_review_allocation(
+        threat_model or None,
+        budget_hours=getattr(args, "budget_hours", 40),
+        triage=triage or None,
+    )
+    _emit(tm_dir / "review-allocation.json",
+          _stamped("review_allocation", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.boundary_analysis import (
         run_boundary_analysis,
@@ -3082,9 +3164,17 @@ def _cmd_two_instance_harness(args: argparse.Namespace) -> None:
         None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
         "fingerprint.json",
     )
+    # The bridge A-G mismatches (#3366): the harness is the only thing that can
+    # drive the adversary sequence that would witness one, so it takes them as
+    # input rather than leaving them in a sibling artifact nobody acts on.
+    bridge = _load_json(
+        None, p5_dir / "bridge-interface-contracts.json", None,
+        "bridge-interface-contracts.json",
+    )
     result = run_two_instance_harness(
         repo, cross_instance_invariants=xi or None, message_catalog=mc or None,
         deployment_set=dset or None, fingerprint=fingerprint or None,
+        bridge_contracts=bridge or None,
         output_dir=p5_dir, skip_tools=getattr(args, "skip_tools", False),
     )
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -3523,6 +3613,77 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
           markdown=_want_markdown(args))
 
 
+def _cmd_design_model_check(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.design_model_check import (
+        run_design_model_check,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json")
+    invariants = _load_json(
+        args.invariants, tm_dir / "invariants.json", None, "invariants.json")
+    expected_policies = _load_json(
+        args.expected_policies, tm_dir / "expected-policies.json", None,
+        "expected-policies.json")
+    state_machine = _load_json(
+        args.state_machine, tm_dir / "state-machine-analysis.json", None,
+        "state-machine-analysis.json")
+    attack_surface = _load_json(
+        args.attack_surface, fp_dir / "attack-surface.json", None,
+        "attack-surface.json")
+    fingerprint = _load_json(
+        None, fp_dir / "fingerprint.json", None, "fingerprint.json")
+
+    result = run_design_model_check(
+        repo, threat_model=threat_model, invariants=invariants,
+        expected_policies=expected_policies, state_machine=state_machine,
+        attack_surface=attack_surface, fingerprint=fingerprint,
+        output_dir=tm_dir, skip_tools=getattr(args, "skip_tools", False),
+    )
+    _emit(tm_dir / "design-model-check.json",
+          _stamped("design_model_check", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
+
+
+def _cmd_temporal_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.temporal_invariants import (
+        run_temporal_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    design = _load_json(
+        args.design, tm_dir / "design-model-check.json", None,
+        "design-model-check.json")
+    policies = _load_json(
+        args.expected_policies, tm_dir / "expected-policies.json", None,
+        "expected-policies.json")
+
+    result = run_temporal_invariants(
+        repo, design_model_check=design, expected_policies=policies,
+        output_dir=p5_dir,
+    )
+    _emit(p5_dir / "temporal-invariants.json",
+          _stamped("temporal_invariants", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
+
+
 def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
         scan_cross_chain_code,
@@ -3872,6 +4033,81 @@ def _cmd_taint_scan(args: argparse.Namespace) -> None:
         skip_tools=getattr(args, "skip_tools", False),
     )
     _emit(triage_dir / "taint.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_solql_query(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.solql_query import (
+        fold_into_static_analysis,
+        run_solql_query,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    result = run_solql_query(repo, scope=scope or None)
+    _emit(triage_dir / "solql.json",
+          _stamped("solql_query", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+    # The declarative rows fold into the shared p3 artefact, so they reach
+    # triage and severity by the path every other detector already uses. (#3367)
+    sa_path = triage_dir / "static-analysis.json"
+    _emit(sa_path, fold_into_static_analysis(
+        _read_json_or_none(sa_path), result, repo))
+
+
+def _cmd_negative_space(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.negative_space_family import (
+        fold_into_static_analysis,
+        run_negative_space,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    completeness = _load_json(
+        args.value_flow_completeness,
+        output_dir / "p1_fingerprinting" / "value-flow-completeness.json",
+        None, "value-flow-completeness.json",
+    )
+    result = run_negative_space(
+        repo, scope=scope or None, value_flow_completeness=completeness or None)
+    _emit(triage_dir / "negative-space.json",
+          _stamped("negative_space", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+    sa_path = triage_dir / "static-analysis.json"
+    _emit(sa_path, fold_into_static_analysis(
+        _read_json_or_none(sa_path), result, repo))
+
+
+def _cmd_rule_equivalence(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.rule_equivalence import run_rule_equivalence
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_rule_equivalence()
+    # No `_stamped` wrapper: the spec is GATE_NONE because the harness has no
+    # upstream artifact to run short of, so there is no degrade stamp to write.
+    _emit(output_dir / "p0_scoping" / "rule-equivalence.json",
+          result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
 
@@ -4339,10 +4575,65 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_monotonicity(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        run_monotonicity,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_monotonicity(gather_sources(repo))
+    _emit(output_dir / "p3_automated_triage" / "monotonicity.json",
+          result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
+def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        run_concolic_seeds,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    coverage = _load_json(
+        args.coverage, output_dir / "p8_reporting" / "coverage.json",
+        None, "coverage.json",
+    )
+    # None and [] are different: None is "no history was supplied", which the
+    # producer reports as `no-history` rather than as a plateau that did not
+    # happen. Only an explicit flag produces a list. (#3367, #2112)
+    history = None
+    if args.coverage_history is not None:
+        history = [
+            int(x) for x in str(args.coverage_history).split(",")
+            if x.strip().lstrip("-").isdigit()
+        ]
+    result = run_concolic_seeds(
+        coverage or None, gather_sources(repo),
+        coverage_history=history, skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "concolic-seeds.json",
+          _stamped("concolic_seeds", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
         run_invariant_derivation,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
+        derivation_supply,
     )
 
     repo: Path = args.repo.resolve()
@@ -4358,9 +4649,35 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     value_flow = _load_json(
         args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
         None, "value-flow.json")
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", None, "scope.json")
+    visualizations = _load_json(
+        None, output_dir / "p1_fingerprinting" / "visualizations.json", None,
+        "visualizations.json")
+    fork_delta = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fork-delta.json", None,
+        "fork-delta.json")
+    sources = gather_sources(repo)
+    supply, writes, seeds, changed = derivation_supply(
+        repo, output_dir, sources, scope=scope, visualizations=visualizations,
+        fork_delta=fork_delta,
+        rpc_url=getattr(args, "rpc_url", "") or "",
+        blocks=getattr(args, "block", None) or [],
+        tx_hashes=getattr(args, "tx", None) or [],
+        skip_tools=getattr(args, "skip_tools", False),
+    )
     result = run_invariant_derivation(
-        repo, gather_sources(repo), fingerprint, value_flow)
-    _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
+        repo, sources, fingerprint, value_flow,
+        state_samples=list(supply.samples) or None,
+        ordered_samples=supply.ordered,
+        seeds=seeds,
+        writes_by_function=writes,
+        sample_provenance=supply.to_dict(),
+        changed_surface=changed,
+    )
+    _emit(p5_dir / "invariant-derivation.json",
+          _stamped("derive_invariants", output_dir, result.to_dict()),
+          markdown=True)
 
 
 def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
@@ -4396,6 +4713,12 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
         "invariant_derivation": _load_json(
             None, p5_dir / "invariant-derivation.json", None,
             "invariant-derivation.json"),
+        # The design-to-code lowering (#3355): without a reader here it would be
+        # another producer with no consumer, the failure the model-checking track
+        # spent a whole generation in.
+        "temporal_invariants": _load_json(
+            None, p5_dir / "temporal-invariants.json", None,
+            "temporal-invariants.json"),
         # Empty on a first pass (p6 runs later) and populated on a re-run, which
         # is when the proven-violable set matters — as a regression suite.
         "validated_findings": _load_json(
@@ -4437,8 +4760,91 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     _primary = max(
         (t for _p, t in _srcs), key=len, default="",
     ) if _srcs else ""
-    result = run_invariant_discharge(derivation or None, _primary)
+    # The callee guarantees (#3364) that replace the opaque-call fresh real, so
+    # a candidate whose truth depends on an external call can be decided under a
+    # named trust assumption instead of landing contingent. Absent, the
+    # abstraction is exactly the pre-#3365 one. (#3365)
+    contracts = _load_json(
+        None, p5_dir / "interface-contracts.json", None,
+        "interface-contracts.json")
+    result = run_invariant_discharge(
+        derivation or None, _primary, interface_contracts=contracts or None)
     _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_interface_contracts(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        run_interface_contracts,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1_dir = output_dir / "p1_fingerprinting"
+    p2_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    composability = _load_json(
+        args.composability, p1_dir / "composability-assumptions.json", None,
+        "composability-assumptions.json")
+    value_flow = _load_json(
+        None, p1_dir / "value-flow.json", None, "value-flow.json")
+    token_compatibility = _load_json(
+        None, p1_dir / "token-compatibility.json", None,
+        "token-compatibility.json")
+    assumption_liveness = _load_json(
+        None, p2_dir / "assumption-liveness.json", None,
+        "assumption-liveness.json")
+    threat_model = _load_json(
+        None, p2_dir / "threat-model.json", None, "threat-model.json")
+    # Auditor-authored, not phase output: absent is the normal state on a run
+    # where nobody declared a callee guarantee.
+    overrides = _load_json(
+        None, p5_dir / "interface-contract-overrides.json", None,
+        "interface-contract-overrides.json")
+    result = run_interface_contracts(
+        repo,
+        composability=composability or None, value_flow=value_flow or None,
+        token_compatibility=token_compatibility or None,
+        assumption_liveness=assumption_liveness or None,
+        threat_model=threat_model or None, overrides=overrides or None,
+    )
+    _emit(p5_dir / "interface-contracts.json",
+          _stamped("interface_contracts", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_bridge_contracts(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.bridge_contracts import (
+        run_bridge_contracts,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    lifecycle = _load_json(
+        None, p2_dir / "message-lifecycle.json", None, "message-lifecycle.json")
+    code_scan = _load_json(
+        None, p2_dir / "cross-chain-code-scan.json", None,
+        "cross-chain-code-scan.json")
+    oapp = _load_json(
+        None, p2_dir / "oapp-integration-misuse.json", None,
+        "oapp-integration-misuse.json")
+    result = run_bridge_contracts(
+        message_lifecycle=lifecycle or None,
+        cross_chain_code_scan=code_scan or None,
+        oapp_integration=oapp or None,
+    )
+    _emit(p5_dir / "bridge-interface-contracts.json",
+          _stamped("bridge_contracts", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
 
 
@@ -4492,6 +4898,14 @@ def _cmd_metamorphic(args: argparse.Namespace) -> None:
     path, contract, text = best or ("", "", "")
     result = run_metamorphic_harness(
         repo, target_contract=contract, import_path=path, source_text=text,
+        # replay-idempotence reuses p2's terminal-state transitions as
+        # consume-once markers rather than re-deriving lifecycle state. Absent,
+        # its own source scan is the fallback. (#3359)
+        state_machine=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
+        ),
+        families=[r.strip() for r in args.relation.split(",") if r.strip()]
+        if args.relation else None,
         enabled=args.enable, execute=args.run, skip_tools=args.skip_tools,
     )
     _emit(output_dir / "p5_dynamic_analysis" / "metamorphic.json", result,
@@ -4511,20 +4925,72 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-    # composability.json carries the token-compatibility matrix that routes which
-    # weird-token dimensions apply; without it every dimension runs. (#3302)
-    composability = _read_json_or_none(
-        output_dir / "p1_fingerprinting" / "composability.json",
-    )
-    token_compat = (composability or {}).get("tokenCompatibilityMatrix")
+    p1_dir = output_dir / "p1_fingerprinting"
+    # The token-compatibility matrix routes which weird-token dimensions apply;
+    # without it every dimension runs blindly (#3302). It lives in the dedicated
+    # token-compatibility.json and, identically, inside composability.json —
+    # only the aggregate was read, so an auditor who ran the single
+    # `token-compatibility-matrix` tool got no routing at all. Hand both to the
+    # harness and let `resolve_token_compat` pick. (#3391)
     result = differential_from_repo(
         repo, gather_sources(repo),
-        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        # The point of a differential is running IDENTICAL sequences against
+        # different tokens, so the sequences p2 enumerated belong here. (#3320)
+        seeds=_read_json_or_none(p5_dir / "scenario-seeds.json"),
+        token_compat=_read_json_or_none(p1_dir / "token-compatibility.json"),
+        composability=_read_json_or_none(p1_dir / "composability.json"),
         target_name=args.target,
         execute=args.run,
         skip_tools=args.skip_tools,
     )
     _emit(p5_dir / "differential-harness.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_reference_differential(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        run_reference_differential,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_reference_differential(
+        repo, gather_sources(repo), target_name=args.target,
+        execute=args.run, skip_tools=args.skip_tools,
+    )
+    _emit(output_dir / "p5_dynamic_analysis" / "reference-differential.json",
+          result.to_dict(), markdown=True)
+
+
+def _cmd_scenario_seeds(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        seeds_from_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    harnesses = _load_json(
+        args.harnesses,
+        output_dir / "p2_threat_modeling" / "scenario-harnesses.json",
+        None,
+        "scenario-harnesses.json",
+    )
+    result = seeds_from_repo(
+        repo, gather_sources(repo), harnesses=harnesses, target_name=args.target,
+    )
+    _emit(p5_dir / "scenario-seeds.json",
+          _stamped("scenario_seeds", output_dir, result),
           markdown=getattr(args, "markdown", False))
 
 
@@ -4543,11 +5009,20 @@ def _cmd_invariant_suite(args: argparse.Namespace) -> None:
     consolidated = _load_json(
         args.consolidated, p5_dir / "invariants-consolidated.json", None,
         "invariants-consolidated.json")
+    # The discharge verdicts are an ENFORCED input, not a resource the agent may
+    # remember to read: a candidate z3 proved tautological or vacuous never
+    # reaches the suite. Absent (z3-less) discharge leaves the pool as it was.
+    # (#3369)
+    discharge = _load_json(
+        args.discharge, p5_dir / "invariant-discharge.json", None,
+        "invariant-discharge.json")
     result = run_invariant_suite(
         repo, consolidated, target_type=args.target_type, pragma=args.pragma,
-        output_dir=p5_dir,
+        output_dir=p5_dir, discharge=discharge or None,
         test_dir=args.test_dir.resolve() if args.test_dir else None)
-    _emit(p5_dir / "invariant-suite.json", result.to_dict(), markdown=True)
+    _emit(p5_dir / "invariant-suite.json",
+          _stamped("invariant_suite", output_dir, result.to_dict()),
+          markdown=True)
 
 
 def _cmd_halmos_check(args: argparse.Namespace) -> None:
@@ -4797,6 +5272,54 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     _emit(tr_path, fold_into_test_results(existing_tr or None, result))
 
 
+def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        DEFAULT_MAX_MUTANTS,
+        run_invariant_kill_rate,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    # Path overrides go to the stamp too, not only to the loads: a run pointed
+    # at a mutation plan somewhere else is not missing that input, and stamping
+    # it "incomplete" would make the honest flag mean nothing.
+    overrides = {
+        "mutation": args.mutation,
+        "suite": args.suite,
+        "consolidated": args.consolidated,
+    }
+    result = run_invariant_kill_rate(
+        repo,
+        mutation=_load_json(
+            args.mutation, p5_dir / "mutation-results.json", None,
+            "mutation-results.json") or None,
+        suite=_load_json(
+            args.suite, p5_dir / "invariant-suite.json", None,
+            "invariant-suite.json") or None,
+        consolidated=_load_json(
+            args.consolidated, p5_dir / "invariants-consolidated.json", None,
+            "invariants-consolidated.json") or None,
+        derivation=_load_json(
+            None, p5_dir / "invariant-derivation.json", None,
+            "invariant-derivation.json") or None,
+        discharge=_load_json(
+            None, p5_dir / "invariant-discharge.json", None,
+            "invariant-discharge.json") or None,
+        max_mutants=(
+            args.max_mutants if args.max_mutants is not None
+            else DEFAULT_MAX_MUTANTS
+        ),
+        skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "invariant-kill-rate.json",
+          _stamped("invariant_kill_rate", output_dir, result.to_dict(),
+                   overrides=overrides),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
         fold_into_test_results,
@@ -4988,6 +5511,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json", None, "test-results.json",
     )
+    # Phase 5 two-instance harness — a cross-instance break reaches the candidate
+    # stream attributed to the Sigma-invariant it broke, instead of arriving as an
+    # anonymous property failure. (#3370)
+    two_instance = _load_json(
+        None, p5_dir / "two-instance-harness.json", None, "two-instance-harness.json",
+    )
     actors_json = _load_json(
         args.actors, fp_dir / "actors.json", None, "actors.json",
     )
@@ -5000,6 +5529,11 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     attack_surface = _load_json(
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
+    # p2→p6: a design-level counterexample is the outline of a PoC (#2088, wired
+    # by #3362). Empty on every run without a model checker installed.
+    design_model_check = _load_json(
+        None, p2_dir / "design-model-check.json", None, "design-model-check.json",
+    )
 
     result = run_automated_exploit_prep(
         repo, findings_json, test_results, actors_json, threat_model,
@@ -5011,6 +5545,8 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         ),
         review_candidates=review_candidates or None,
         suspicious_sites=suspicious_sites or None,
+        design_model_check=design_model_check or None,
+        two_instance_harness=two_instance or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -5132,6 +5668,29 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=args.max_steps)
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.exploit_frontier import (
+        run_exploit_frontier,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    chains = _load_json(
+        args.chains, p6_dir / "exploit-chains.json", None, "exploit-chains.json",
+    )
+    ledger = _load_json(
+        args.ledger, p6_dir / "profitability-ledger.json", None,
+        "profitability-ledger.json",
+    )
+    result = run_exploit_frontier(chains or None, ledger or None)
+    _emit(p6_dir / "exploit-frontier.json",
+          _stamped("exploit_frontier", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
 
 
@@ -6179,12 +6738,34 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     threat_model = _load_json(
         args.threat_model, p2_dir / "threat-model.json", None, "threat-model.json",
     )
+    # p2.12 minimal mitigation cut-set; folded into report.json's
+    # mitigationCutSet section. Absent → clean no-op. (#3376)
+    mitigation_cutset = _load_json(
+        getattr(args, "mitigation_cutset", None),
+        p2_dir / "mitigation-cutset.json", None, "mitigation-cutset.json",
+    )
+    # The assume-guarantee residue (#3364/#3366). An external callee's guarantee
+    # and a counterparty chain's emitting handler are undischargeable by
+    # definition, so the client report is the only place those assumptions can
+    # do any good. Absent → clean no-op. (#3307)
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    interface_contracts = _load_json(
+        None, p5_dir / "interface-contracts.json", None,
+        "interface-contracts.json",
+    )
+    bridge_contracts = _load_json(
+        None, p5_dir / "bridge-interface-contracts.json", None,
+        "bridge-interface-contracts.json",
+    )
 
     result = run_manual_report_writing(
         repo, report_prep, report_validation, triaged_findings,
         validated_findings, scope, fingerprint, threat_model,
         exploit_chains=exploit_chains,
         value_flow=value_flow,
+        mitigation_cutset=mitigation_cutset,
+        interface_contracts=interface_contracts,
+        bridge_contracts=bridge_contracts,
         output_dir=p8_dir,
     )
 
@@ -6392,14 +6973,33 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
             None, p2 / "expected-policies.json", None, "expected-policies.json",
         ) or None,
         recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
-        # Five producers that computed the right thing and were read by nothing;
-        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        # Fourteen producers that computed the right thing and were read by
+        # nothing; the briefing is where each becomes a lane lead.
+        # (#3316-#3319, #3324, #3368, #3370, #3377, #3378, #3391, #3396)
         surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
         async_composition=_read_json_or_none(p4 / "async-composition.json"),
         known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
         adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
         taint=_read_json_or_none(
             output_dir / "p3_automated_triage" / "taint.json",
+        ),
+        # The two p2 optimizers: the excess-privilege set becomes an
+        # access-control lead, the allocation makes each lane budget-aware.
+        # (#3377, #3378)
+        privilege=_read_json_or_none(p2 / "privilege-minimization.json"),
+        allocation=_read_json_or_none(p2 / "review-allocation.json"),
+        read_only_reentrancy=_read_json_or_none(
+            p1 / "read-only-reentrancy.json",
+        ),
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_read_json_or_none(p2 / "message-lifecycle.json"),
+        oapp_misuse=_read_json_or_none(p2 / "oapp-integration-misuse.json"),
+        config_interactions=_read_json_or_none(p2 / "config-interactions.json"),
+        lifecycle_review=_read_json_or_none(p4 / "lifecycle-review.json"),
+        value_flow_completeness=_read_json_or_none(
+            p1 / "value-flow-completeness.json",
         ),
         output_dir=p4,
     )
@@ -6422,6 +7022,19 @@ def _cmd_lane_convergence(args: argparse.Namespace) -> None:
         p4, repo=repo, lanes_dispatched=getattr(args, "lanes", 0) or 0,
     )
     _emit(p4 / "lane-convergence.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_merge_lane_shards(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.finding_shards import merge_lane_shards
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = merge_lane_shards(p4, clear=not getattr(args, "keep_shards", False))
+    _emit(p4 / "lane-shard-merge.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
 
@@ -6531,6 +7144,54 @@ def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> No
             path.with_suffix(".md").write_text(md + "\n")
 
 
+def _shard_lane(p4: Path, args: argparse.Namespace) -> str:
+    """The lane to shard this record under, decided **once** per invocation.
+
+    Resolved here and handed to the recorder rather than letting the recorder
+    decide again, so the shell and the recorder cannot reach opposite
+    conclusions about whether the shared artefact was written — which is what
+    decides whether `_emit_persisted` is allowed to read it back. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import shard_route
+
+    return shard_route(p4, getattr(args, "lane_shard", "") or "")
+
+
+def _emit_recorded(
+    path: Path, result: dict, *, lane: str, markdown: bool = False,
+) -> None:
+    """Print a recorder's result, reading the artefact back only if one was written.
+
+    A sharded record never touched ``path``, so ``_emit_persisted``'s fallback
+    would *create* the shared artefact out of shard rows that carry no allocated
+    id — and the merge would then record them a second time.
+
+    The shard is printed alongside because the caller needs the **shard-local
+    key** of the record it just wrote: that is its only handle for a later
+    `promote-candidate`, since the global `F-00N` does not exist until
+    `merge-lane-shards` allocates it. (#3330)
+    """
+    if lane:
+        from audit_core.phases.p4_manual_review.finding_shards import (
+            read_shard,
+            shard_path,
+            shard_to_dict,
+        )
+
+        p = shard_path(path.parent, lane)
+        shard = read_shard(p)
+        print(json.dumps({
+            "sharded": True,
+            "laneShard": lane,
+            "shardPath": str(p),
+            "mergeWith": "merge-lane-shards",
+            "shard": shard_to_dict(shard) if shard is not None else {},
+            "record": result,
+        }, indent=2))
+        return
+    _emit_persisted(path, result, markdown=markdown)
+
+
 def _cmd_add_finding(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.manual_findings import add_finding
 
@@ -6539,8 +7200,10 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_finding(
         p4,
+        lane_shard=lane_shard,
         lane=args.lane,
         status=args.status,
         severity=args.severity,
@@ -6556,8 +7219,8 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         needsFormal=args.needs_formal,
         finding_id=args.finding_id,
     )
-    _emit_persisted(p4 / "findings.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "findings.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
@@ -6570,8 +7233,10 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_suspicious_site(
         p4,
+        lane_shard=lane_shard,
         file=args.file,
         function=args.function,
         reason=args.reason,
@@ -6580,8 +7245,8 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         hypothesis=args.hypothesis,
         riskCluster=args.risk_cluster,
     )
-    _emit_persisted(p4 / "suspicious-sites.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "suspicious-sites.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_promote_candidate(args: argparse.Namespace) -> None:
@@ -6594,8 +7259,10 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = promote_to_exploit_candidate(
         p4,
+        lane_shard=lane_shard,
         findingId=args.finding_id,
         lane=args.lane,
         title=args.title,
@@ -6603,8 +7270,8 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
     )
-    _emit_persisted(p4 / "exploit-candidates.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
@@ -6617,15 +7284,37 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_untested_invariant(
         p4,
+        lane_shard=lane_shard,
         description=args.description,
         category=args.category,
         source=args.source,
         invariant_id=args.invariant_id,
     )
-    _emit_persisted(p4 / "untested-invariants.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "untested-invariants.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
+
+
+def _cmd_autofix_patch(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    report = _load_json(
+        args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
+    )
+    result = run_autofix_patch(
+        report or None, gather_sources(repo), skip_tools=args.skip_tools)
+    _emit(output_dir / "p9_remediation" / "autofix-patch.json",
+          _stamped("autofix_patch", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -6664,6 +7353,12 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         getattr(args, "validated_findings", None),
         p6_dir / "validated-findings.json", None, "validated-findings.json",
     )
+    # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
+    # absent → clean no-op. (#3376)
+    mitigation_cutset = _load_json(
+        None, output_dir / "p2_threat_modeling" / "mitigation-cutset.json",
+        None, "mitigation-cutset.json",
+    )
     deployment_info: dict = {}
     if args.deployment_info and args.deployment_info.exists():
         try:
@@ -6686,6 +7381,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         triage_results=triage,
         validated_findings=validated_findings,
         prior_review=(existing_rem or {}).get("review"),
+        mitigation_cutset=mitigation_cutset or None,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
@@ -6882,9 +7578,16 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
         getattr(args, "report", None), p8_dir / "report.json", None, "report.json",
     )
 
+    # 10.8's compiled configs become real files here: a Forta manifest or a
+    # Sentinel config is only a deployable watcher once it is on disk. Absent
+    # (the tool did not run) is a clean no-op. (#3367)
+    compiled = _load_json(
+        None, p10_dir / "compiled-monitors.json", None, "compiled-monitors.json",
+    )
     scaffolds, workflow = run_semi_automated_monitoring(
         repo, monitoring,
-        invariants=invariants, scope=scope, report=report, output_dir=p10_dir,
+        invariants=invariants, scope=scope, report=report,
+        compiled_monitors=compiled or None, output_dir=p10_dir,
     )
 
     # Fold the emitted scaffolds + re-audit workflow back into monitoring.json.
@@ -6899,6 +7602,122 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
     out_path = p10_dir / "monitoring.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, monitoring, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_monitor(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_invariant_monitors,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    p10_dir = output_dir / "p10_monitoring"
+    invariants = _load_json(
+        args.invariants, p2_dir / "invariants.json", None, "invariants.json",
+    )
+    # The artifact is shared with exploit-monitor, so this run must read what is
+    # already there and preserve the other origin's rows. (#3367)
+    existing = _load_json(
+        None, p10_dir / "monitor-patterns.json", None, "monitor-patterns.json",
+    )
+    result = run_invariant_monitors(
+        invariants or None,
+        existing=existing or None,
+        severity=getattr(args, "severity", "high"),
+    )
+    _emit(p10_dir / "monitor-patterns.json",
+          _stamped("invariant_monitor", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_exploit_monitors,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    p10_dir = output_dir / "p10_monitoring"
+    chains = _load_json(
+        args.exploit_chains, p6_dir / "exploit-chains.json", None,
+        "exploit-chains.json",
+    )
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json", None,
+        "validated-findings.json",
+    )
+    existing = _load_json(
+        None, p10_dir / "monitor-patterns.json", None, "monitor-patterns.json",
+    )
+    result = run_exploit_monitors(
+        chains or None, validated or None,
+        existing=existing or None,
+        severity=getattr(args, "severity", "critical"),
+    )
+    _emit(p10_dir / "monitor-patterns.json",
+          _stamped("exploit_monitor", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_compile(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_monitor_compile,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p10_dir = output_dir / "p10_monitoring"
+    patterns = _load_json(
+        args.patterns, p10_dir / "monitor-patterns.json", None,
+        "monitor-patterns.json",
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    report = _load_json(
+        args.report, output_dir / "p8_reporting" / "report.json", None,
+        "report.json",
+    )
+    result = run_monitor_compile(
+        patterns or None,
+        backends=getattr(args, "backends", None),
+        scope=scope or None, report=report or None,
+    )
+    _emit(p10_dir / "compiled-monitors.json",
+          _stamped("monitor_compile", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_placement(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_placement import (
+        run_monitor_placement,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p10_dir = output_dir / "p10_monitoring"
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json",
+    )
+    monitoring = _read_json_or_none(p10_dir / "monitoring.json")
+    patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
+    result = run_monitor_placement(
+        value_flow or None, monitoring, patterns, budget=args.budget)
+    _emit(p10_dir / "monitor-placement.json",
+          _stamped("monitor_placement", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
@@ -7051,6 +7870,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.attested_settlement_scan', 'attested-settlement-scan'),
     ('balance-scan', (), 'Phase 3.1.28: balance assumption / forced ether. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.balance_scan', 'balance-scan'),
+    ('blob-scan', (), 'Phase 3.1.63: EIP-4844 blob opcodes: a blobhash(index) return consumed without a zero-check (BLOBHASH yields bytes32(0) for an index past the tx blob count, and for a tx with no blobs, so an absent blob is recorded as a valid versioned hash), and block.blobbasefee priced straight into a value path with no cap. Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.blob_scan', 'blob-scan'),
     ('bridge-scan', (), 'Phase 3.1.17: cross-chain / bridge safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.bridge_scan', 'bridge-scan'),
     ('callback-auth-scan', (), 'Phase 3.1.54: receiver-side flash-loan / DEX pool callback authentication: a callback the lender/pool invokes (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks) that never verifies msg.sender is the lender/pool (no msg.sender check, caller-authority modifier or verifyCallback), so anyone can call it directly with forged arguments; plus onFlashLoan/executeOperation that check the caller but never bind initiator == address(this). Writes static-analysis.json',
@@ -7077,6 +7898,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.erc2771_scan', 'erc2771-scan'),
     ('erc3009-scan', (), 'Phase 3.1.46: ERC-3009 transferWithAuthorization safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.erc3009_scan', 'erc3009-scan'),
+    ('erc777-scan', (), 'Phase 3.1.64: ERC-777 hook reentrancy: a tokensReceived/tokensToSend hook that acts on its arguments without checking who called it (anyone can call it directly and forge the deposit it credits), a token transfer followed by a state write with no reentrancy guard in a file that already talks to ERC-777 (the transfer runs the counterparty hook before it returns), and a caller-supplied-token transfer-then-state emitted as a low-confidence token-compatibility lead. Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.erc777_scan', 'erc777-scan'),
     ('ethvalue-scan', (), 'Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether). Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.ethvalue_scan', 'ethvalue-scan'),
     ('fiat-shamir-scan', (), 'Phase 3.1.50: Fiat-Shamir transcript-completeness (taxonomy 16.7, the "Frozen Heart" class): for a PLONK / Halo2 / Nova / Bulletproofs verifier, flag a public input or prover commitment not absorbed into the challenge transcript before it is drawn; a transcript that can\'t be reconstructed emits a review checklist. Groth16 has no Fiat-Shamir, so no finding. Writes static-analysis.json',
@@ -7317,6 +8140,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--fast", action="store_true",
         help="Probe PATH only. Skips the startup check that catches an "
              "installed-but-broken tool, so a crashing binary reads as present",
+    )
+    p_tools.add_argument(
+        "--repo", type=Path, default=None,
+        help="Audit target. Decides target-side applicability, so the bytecode "
+             "suite reconciles to N/A automatically on a repo that ships "
+             "source. Without it, a conditional tool reports 'undetermined'",
+    )
+    p_tools.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Audit output directory holding p0_scoping/scope.json, used to "
+             f"narrow the source scan (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_tools.set_defaults(func=_cmd_tools)
 
@@ -7666,6 +8500,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_in.set_defaults(func=_cmd_intake)
+
+    # ── 0.10 rule-equivalence (the declarative-engine pre-flight, #2078) ──
+    p_re = sub.add_parser(
+        "rule-equivalence",
+        aliases=["rule-check"],
+        help="Phase 0.10: check the packaged Datalog rule units against their "
+             "golden models, and against the souffle backend when the binary is "
+             "present. Writes rule-equivalence.json",
+    )
+    p_re.add_argument("repo", type=Path, help="Path to the target repository")
+    p_re.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_re.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_re.set_defaults(func=_cmd_rule_equivalence)
 
     # ── 1.1 environment-setup ───────────────────────────────────────────
     p_env = sub.add_parser(
@@ -8344,6 +9196,78 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_as.set_defaults(func=_cmd_attack_scenarios)
 
+    # ── 2.12 mitigation-cutset (the remediation dual of the tree, #3376) ──
+    p_mc = sub.add_parser(
+        "mitigation-cutset",
+        aliases=["cutset"],
+        help="Phase 2.12: smallest guard set that breaks every enumerated attack "
+             "path, ranked by paths severed. Writes mitigation-cutset.json",
+    )
+    p_mc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mc.add_argument(
+        "--attack-scenarios", type=Path, default=None, dest="attack_scenarios",
+        help="Path to attack-scenarios.json (default: <output>/p2_threat_modeling)")
+    p_mc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mc.set_defaults(func=_cmd_mitigation_cutset)
+
+    # ── 2.13 privilege-minimization (least privilege, #3377) ─────────────
+    p_pm = sub.add_parser(
+        "privilege-minimization",
+        aliases=["least-privilege"],
+        help="Phase 2.13: capabilities a role holds that no code-enforced path "
+             "requires, ranked by blast radius. Writes "
+             "privilege-minimization.json",
+    )
+    p_pm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pm.add_argument(
+        "--actors", type=Path, default=None,
+        help="Path to actors.json (default: <output>/p1_fingerprinting)")
+    p_pm.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_pm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_pm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pm.set_defaults(func=_cmd_privilege_minimization)
+
+    # ── 2.14 review-allocation (review budget knapsack, #3378) ───────────
+    p_ra = sub.add_parser(
+        "review-allocation",
+        aliases=["ralloc"],
+        help="Phase 2.14: allocate a reviewer-hour budget across the review "
+             "queue, maximising risk-weighted coverage. Writes "
+             "review-allocation.json",
+    )
+    p_ra.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ra.add_argument(
+        "--budget-hours", type=int, default=40, dest="budget_hours",
+        help="Reviewer-hours available for the manual pass (default: 40)")
+    p_ra.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_ra.add_argument(
+        "--triage", type=Path, default=None,
+        help="Path to triage.json (default: <output>/p3_automated_triage); "
+             "optional, it only lifts the weight of a locus a lead points at")
+    p_ra.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ra.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ra.set_defaults(func=_cmd_review_allocation)
+
     # ── 2.1.2 boundary-analysis ────────────────────────────────────────
     p_ba = sub.add_parser(
         "boundary-analysis",
@@ -8734,6 +9658,45 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sma.set_defaults(func=_cmd_state_machine_analysis)
 
+    # ── 2.13 design-model-check (#3362 — wire the modelcheck track) ──────
+    p_dmc = sub.add_parser(
+        "design-model-check",
+        aliases=["dmc"],
+        help="Phase 2.13: design-level model checking (TLA+/Quint model, temporal "
+             "properties, AG(EF exit) reachability). Writes design-model-check.json",
+    )
+    p_dmc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_dmc.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--invariants", type=Path, default=None,
+        help="Path to invariants.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+        help="Path to expected-policies.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--state-machine", type=Path, default=None, dest="state_machine",
+        help="Path to state-machine-analysis.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+        help="Path to attack-surface.json (default: <output>/p1_fingerprinting)",
+    )
+    p_dmc.add_argument(
+        "--skip-tools", action="store_true", default=False, dest="skip_tools",
+        help="Skip the model-checker run (the model and properties still ship)",
+    )
+    p_dmc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_dmc)
+    p_dmc.set_defaults(func=_cmd_design_model_check)
+
     # ── 2.x cross-chain-code-scan ───────────────────────────────────────
     p_ccs = sub.add_parser(
         "cross-chain-code-scan",
@@ -8928,6 +9891,59 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_taint.set_defaults(func=_cmd_taint_scan)
+
+    # ── 3.2.5 solql (declarative detectors over the fact schema, #2067) ──
+    p_solql = sub.add_parser(
+        "solql-query",
+        aliases=["solql"],
+        help="Phase 3.2.5: SolQL-lite declarative detectors (reentrancy, "
+             "missing access control, unchecked transfer) over the AST fact "
+             "schema, each finding carrying the facts its rule fired on. Writes "
+             "solql.json and folds into static-analysis.json",
+    )
+    p_solql.add_argument("repo", type=Path, help="Path to the target repository")
+    p_solql.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json (default: <output>/p0_scoping); bounds the "
+             "corpus to the audited tree")
+    p_solql.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_solql.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_solql.set_defaults(func=_cmd_solql_query)
+
+    # ── 3.2.6 negative-space (the missing-mechanism family, #2071) ───────
+    p_ns = sub.add_parser(
+        "negative-space",
+        aliases=["missing-checks"],
+        help="Phase 3.2.6: the missing-mechanism family (stuck value, "
+             "permanent lock, dead write, uninitialized read, unguarded sink, "
+             "missing staleness check, unpausable mutation) derived by "
+             "negation-as-failure. Writes negative-space.json and folds into "
+             "static-analysis.json",
+    )
+    p_ns.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ns.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json (default: <output>/p0_scoping)")
+    p_ns.add_argument(
+        "--value-flow-completeness", type=Path, default=None,
+        dest="value_flow_completeness",
+        help="Path to value-flow-completeness.json (default: "
+             "<output>/p1_fingerprinting); optional, it supplies the "
+             "policy-intent decision that keeps a deliberate burn out of the "
+             "stuck-value rows")
+    p_ns.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ns.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ns.set_defaults(func=_cmd_negative_space)
 
     # ── 3.2.2 cross-referencing ─────────────────────────────────────────
     p_xref = sub.add_parser(
@@ -9150,11 +10166,46 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Path to fingerprint.json (default: <output>/p1_fingerprinting)")
     p_di.add_argument("--value-flow", type=Path, default=None, dest="value_flow",
                       help="Path to value-flow.json (default: <output>/p1_fingerprinting)")
+    p_di.add_argument("--rpc-url", type=str, default="", dest="rpc_url",
+                      help="Archival RPC for the on-chain sample suppliers "
+                           "(block deltas, fork history)")
+    p_di.add_argument("--block", type=int, action="append", default=None,
+                      help="Block height to sample storage at (repeatable, #3354)")
+    p_di.add_argument("--tx", type=str, action="append", default=None,
+                      help="Historical transaction to replay for samples "
+                           "(repeatable, #3353)")
+    p_di.add_argument("--skip-tools", action="store_true", dest="skip_tools",
+                      help="Skip external tools (cast)")
     p_di.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
+
+    # ── 5 temporal-invariants (design→code lowering, #3355) ──────────────
+    p_ti = sub.add_parser(
+        "temporal-invariants",
+        aliases=["tinv"],
+        help="Phase 5: lower the design-level temporal properties onto the code "
+             "(assertion / bounded-horizon aggregate / review). Writes "
+             "temporal-invariants.json",
+    )
+    p_ti.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ti.add_argument(
+        "--design", type=Path, default=None,
+        help="Path to design-model-check.json (default: <output>/p2_threat_modeling)")
+    p_ti.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+        help="Path to expected-policies.json (default: <output>/p2_threat_modeling)")
+    p_ti.add_argument(
+        "--format", choices=["json", "both"], default="both", dest="output_format",
+        help="Output format: json-only or both json+markdown (default: both)",
+    )
+    p_ti.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ti.set_defaults(func=_cmd_temporal_invariants)
 
     # ── 5 consolidate-invariants (merge every phase's invariants, #3312) ──
     p_ci = sub.add_parser(
@@ -9199,6 +10250,47 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_id.set_defaults(func=_cmd_invariant_discharge)
 
+    # ── 5 interface-contracts (assume-guarantee pairing + discharge, #3364) ──
+    p_ic = sub.add_parser(
+        "interface-contracts",
+        aliases=["ifc"],
+        help="Phase 5: pair every recorded assumption with the callee "
+             "guarantee that would make it hold, discharge the internal ones "
+             "and surface the rest as residual trust assumptions. Writes "
+             "interface-contracts.json",
+    )
+    p_ic.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ic.add_argument(
+        "--composability", type=Path, default=None,
+        help="Path to composability-assumptions.json "
+             "(default: <output>/p1_fingerprinting)")
+    p_ic.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ic.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ic.set_defaults(func=_cmd_interface_contracts)
+
+    # ── 5 bridge-contracts (cross-chain assume-guarantee pair, #3366) ────
+    p_bc = sub.add_parser(
+        "bridge-contracts",
+        aliases=["brc"],
+        help="Phase 5: frame the cross-chain bridge interface as an "
+             "assume-guarantee pair and report each destination assumption the "
+             "source never guarantees. Writes bridge-interface-contracts.json",
+    )
+    p_bc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_bc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_bc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_bc.set_defaults(func=_cmd_bridge_contracts)
+
     # ── 5B invariant-suite (consolidated invariants → fuzz + FV, #3313) ──
     p_is = sub.add_parser(
         "invariant-suite",
@@ -9208,6 +10300,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_is.add_argument("repo", type=Path, help="Path to the target repository")
     p_is.add_argument("--consolidated", type=Path, default=None,
                       help="Path to invariants-consolidated.json "
+                           "(default: <output>/p5_dynamic_analysis)")
+    p_is.add_argument("--discharge", type=Path, default=None,
+                      help="Path to invariant-discharge.json "
                            "(default: <output>/p5_dynamic_analysis)")
     p_is.add_argument("--target-type", type=str, default="", dest="target_type",
                       help="Solidity type of the contract under test")
@@ -9220,6 +10315,49 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_is.set_defaults(func=_cmd_invariant_suite)
+
+    # ── 5.11 reference-differential (independent-impl cross-check, #3371) ──
+    p_rd = sub.add_parser(
+        "reference-differential",
+        aliases=["refdiff"],
+        help="Phase 5.11: cross-check the target's arithmetic against an "
+             "independent exact reference implementation",
+    )
+    p_rd.add_argument("repo", type=Path, help="Path to the target repository")
+    p_rd.add_argument("--target", type=str, default="",
+                      help="Contract to cross-check (default: the most "
+                           "math-heavy in scope)")
+    p_rd.add_argument("--run", action="store_true",
+                      help="Execute the generated vector capture with forge test")
+    p_rd.add_argument("--skip-tools", action="store_true", dest="skip_tools",
+                      help="Skip external tools (forge)")
+    p_rd.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_rd.set_defaults(func=_cmd_reference_differential)
+    # ── 5B.8 scenario-seeds (scenarios to fuzz seed sequences, #3320) ─
+    p_ss = sub.add_parser(
+        "scenario-seeds",
+        aliases=["seeds"],
+        help="Phase 5B.8: compile the p2 attack scenarios into ordered fuzz "
+             "seed sequences and write the deterministic replay suite. A "
+             "scenario that cannot be lowered is reported with its reason, "
+             "never dropped. Writes scenario-seeds.json",
+    )
+    p_ss.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ss.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_ss.add_argument(
+        "--harnesses", type=Path, default=None,
+        help="Path to scenario-harnesses.json (default: "
+             "<output-dir>/p2_threat_modeling/scenario-harnesses.json)",
+    )
+    p_ss.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_ss.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ss.set_defaults(func=_cmd_scenario_seeds)
 
     # ── 5B.5 differential-harness (weird-token differential, #3301) ───
     p_dh = sub.add_parser(
@@ -9243,22 +10381,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_dh.set_defaults(func=_cmd_differential_harness)
 
-    # ── 5B.6 metamorphic (split-equivalence, #3303) ───────────────────
+    # ── 5B.6 metamorphic (split #3303, order #3358, replay #3359) ─────
     p_mm = sub.add_parser(
         "metamorphic",
         aliases=["meta"],
         help="Phase 5B.6: derive metamorphic relations (split-equivalence: one "
-             "op of size N ≡ N ops of size 1). Writes metamorphic.json",
+             "op of size N ≡ N ops of size 1; order-independence: independent "
+             "ops commute; replay-idempotence: replaying a consumed op is a "
+             "no-op). Writes metamorphic.json",
     )
     p_mm.add_argument("repo", type=Path, help="Path to the target repository")
     p_mm.add_argument("--target", type=str, default=None, help="Target contract name")
     p_mm.add_argument(
+        "--relation", type=str, default=None,
+        help="Comma-separated subset of the relation families to derive "
+             "(split-equivalence, order-independence, replay-idempotence). "
+             "Default: all three.",
+    )
+    p_mm.add_argument(
         "--enable", action="store_true",
-        help="Actually generate and assert the relation. OFF by default: its "
-             "false-positive rate has not been measured by execution across the "
-             "corpus yet, and a relation that fires on correct code is worse "
-             "than no relation. Without this the relations are derived and "
-             "reported but nothing is asserted.",
+        help="Actually generate and assert the relations. OFF by default: no "
+             "relation's false-positive rate has been measured by execution "
+             "across the corpus yet, and a relation that fires on correct code "
+             "is worse than no relation. Without this the relations are derived "
+             "and reported but nothing is asserted.",
     )
     p_mm.add_argument(
         "--run", action="store_true",
@@ -9458,6 +10604,41 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_mt.set_defaults(func=_cmd_mutation_test)
+
+    # ── 5.10b invariant-kill-rate ────────────────────────────────────
+    p_ikr = sub.add_parser(
+        "invariant-kill-rate",
+        aliases=["ikr"],
+        help="Phase 5.10b: how many seeded mutants the GENERATED invariants "
+             "kill (the derivation layer's score, not the suite's). Writes "
+             "invariant-kill-rate.json",
+    )
+    p_ikr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ikr.add_argument("--mutation", type=Path, default=None,
+                       help="mutation-results.json (the mutant plan to score against)")
+    p_ikr.add_argument("--suite", type=Path, default=None,
+                       help="invariant-suite.json (the compiled harness)")
+    p_ikr.add_argument("--consolidated", type=Path, default=None,
+                       help="invariants-consolidated.json (for method attribution)")
+    p_ikr.add_argument(
+        "--max-mutants", type=int, default=None, dest="max_mutants",
+        help="How many mutants to execute against the invariant harness. Each "
+             "is a full `forge test`, so the default samples; 0 runs the whole "
+             "plan (default: 60)",
+    )
+    p_ikr.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not run forge; emit the plan and which invariants WOULD run",
+    )
+    p_ikr.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
+    p_ikr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ikr.set_defaults(func=_cmd_invariant_kill_rate)
 
     # ── 5.11 gas-dos-test ────────────────────────────────────────────
     p_gdt = sub.add_parser(
@@ -9693,6 +10874,76 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
+
+
+
+    # ── 3.2.7 monotonicity (the transition domain, #3367 / #3101) ────────
+    p_mono = sub.add_parser(
+        "monotonicity",
+        aliases=["mono"],
+        help="Phase 3.2.7: per-variable monotonicity over the transition "
+             "relation; Houdini candidates, p4 leads, p10 monitor seeds. "
+             "Writes monotonicity.json",
+    )
+    p_mono.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mono.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mono.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mono.set_defaults(func=_cmd_monotonicity)
+    # ── 5B.9 concolic-seeds (past the coverage wall, #3367 / #2112) ──────
+    p_cs = sub.add_parser(
+        "concolic-seeds",
+        aliases=["concolic"],
+        help="Phase 5B.9: solve for inputs crossing the branches the fuzzer "
+             "never reached. Writes concolic-seeds.json",
+    )
+    p_cs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_cs.add_argument(
+        "--coverage", type=Path, default=None,
+        help="Path to coverage.json (default: <output>/p8_reporting)")
+    p_cs.add_argument(
+        "--coverage-history", type=str, default=None, dest="coverage_history",
+        help="Comma-separated coverage counts, oldest first, from two or more "
+             "fuzz rounds. A plateau is a fact about a series and nothing "
+             "records one; without this the run reports no-history rather than "
+             "guessing")
+    p_cs.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip halmos and report out-of-fragment branches unsolved")
+    p_cs.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_cs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_cs.set_defaults(func=_cmd_concolic_seeds)
+    # ── 6.9 exploit-frontier (the trade-off surface, #3367 / #2095) ──────
+    p_ef = sub.add_parser(
+        "exploit-frontier",
+        aliases=["frontier"],
+        help="Phase 6.9: Pareto frontier over the exploit set (profit up, "
+             "capital down, detectability down). Writes exploit-frontier.json",
+    )
+    p_ef.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ef.add_argument(
+        "--chains", type=Path, default=None,
+        help="Path to exploit-chains.json (default: <output>/p6_exploit_development)")
+    p_ef.add_argument(
+        "--ledger", type=Path, default=None,
+        help="Path to profitability-ledger.json (default: same directory)")
+    p_ef.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ef.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ef.set_defaults(func=_cmd_exploit_frontier)
 
     # ── 6.3 profitability-ledger ─────────────────────────────────────────
     p_pl = sub.add_parser(
@@ -10300,6 +11551,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rw.add_argument("--fingerprint", type=Path, default=None)
     p_rw.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_rw.add_argument(
+        "--mitigation-cutset", type=Path, default=None, dest="mitigation_cutset",
+        help="Path to mitigation-cutset.json (default: "
+             "<output>/p2_threat_modeling); folded in as the cut-set section")
+    p_rw.add_argument(
         "--html", action="store_true",
         help="Also write a self-contained report.html next to report.json",
     )
@@ -10535,6 +11790,26 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_lc.set_defaults(func=_cmd_lane_convergence)
 
+    # ── 4.18 merge-lane-shards ───────────────────────────────────────
+    p_mls = sub.add_parser(
+        "merge-lane-shards",
+        aliases=["mshards"],
+        help="Phase 4.18: fold every per-lane shard into the shared p4 "
+             "artefacts as the single writer. Writes lane-shard-merge.json",
+    )
+    p_mls.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mls.add_argument(
+        "--keep-shards", dest="keep_shards", action="store_true",
+        help="Do not delete a shard after merging it (default: delete, so a "
+             "second merge is a no-op rather than a double-record)",
+    )
+    p_mls.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_mls.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mls.set_defaults(func=_cmd_merge_lane_shards)
+
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(
         "add-finding",
@@ -10580,6 +11855,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_af.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_af.set_defaults(func=_cmd_add_finding)
 
     # ── 4C add-suspicious-site ───────────────────────────────────────
@@ -10604,6 +11887,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_ss.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_ss.set_defaults(func=_cmd_add_suspicious_site)
 
     # ── 4C promote-candidate ─────────────────────────────────────────
@@ -10627,6 +11918,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_pc.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_pc.set_defaults(func=_cmd_promote_candidate)
 
     # ── 4C add-untested-invariant ────────────────────────────────────
@@ -10648,9 +11947,41 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_ui.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_ui.set_defaults(func=_cmd_add_untested_invariant)
 
     # ── 9A remediation-check ─────────────────────────────────────────
+
+    # ── 9.6 autofix-patch (mechanical fixes as diffs, #3367 / #2098) ─────
+    p_af = sub.add_parser(
+        "autofix-patch",
+        aliases=["autofix"],
+        help="Phase 9.6: mechanical remediations as unified diffs, emitted for "
+             "review and NOT applied. Writes autofix-patch.json",
+    )
+    p_af.add_argument("repo", type=Path, help="Path to the target repository")
+    p_af.add_argument(
+        "--report", type=Path, default=None,
+        help="Path to report.json (default: <output>/p8_reporting). A rule "
+             "fires only where a finding for that file names its class")
+    p_af.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip comby / ast-grep and use the pure-Python applier")
+    p_af.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_af.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_af.set_defaults(func=_cmd_autofix_patch)
     p_rc = sub.add_parser(
         "remediation-check",
         aliases=["rc"],
@@ -10737,7 +12068,113 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_msc.set_defaults(func=_cmd_monitor_scaffold)
 
+    # ── 10.6 invariant-monitor (p2 invariant → runtime monitor, #3367) ───
+    p_ivm = sub.add_parser(
+        "invariant-monitor",
+        aliases=["inv-monitor"],
+        help="Phase 10.6: lower each p2 invariant to a per-block runtime "
+             "monitor firing on its violation. Writes monitor-patterns.json",
+    )
+    p_ivm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ivm.add_argument(
+        "--invariants", type=Path, default=None,
+        help="Path to invariants.json (default: <output>/p2_threat_modeling)")
+    p_ivm.add_argument(
+        "--severity", type=str, default="high",
+        help="Severity stamped on the emitted monitors (default: high)")
+    p_ivm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ivm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ivm.set_defaults(func=_cmd_invariant_monitor)
+
+    # ── 10.7 exploit-monitor (p6 exploit → detection pattern, #3367) ─────
+    p_exm = sub.add_parser(
+        "exploit-monitor",
+        aliases=["exp-monitor"],
+        help="Phase 10.7: lower each demonstrated p6 exploit to a correlated "
+             "on-chain detection pattern. Writes monitor-patterns.json",
+    )
+    p_exm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_exm.add_argument(
+        "--exploit-chains", type=Path, default=None, dest="exploit_chains",
+        help="Path to exploit-chains.json (default: "
+             "<output>/p6_exploit_development)")
+    p_exm.add_argument(
+        "--validated-findings", type=Path, default=None,
+        dest="validated_findings",
+        help="Path to validated-findings.json (default: "
+             "<output>/p6_exploit_development)")
+    p_exm.add_argument(
+        "--severity", type=str, default="critical",
+        help="Severity for a scenario that names none (default: critical)")
+    p_exm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_exm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_exm.set_defaults(func=_cmd_exploit_monitor)
+
+    # ── 10.8 monitor-compile (pattern → backend config, #3367) ───────────
+    p_mcp = sub.add_parser(
+        "monitor-compile",
+        aliases=["mcompile"],
+        help="Phase 10.8: compile the monitor patterns to Forta / Defender / "
+             "Tenderly configs. Writes compiled-monitors.json",
+    )
+    p_mcp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mcp.add_argument(
+        "--patterns", type=Path, default=None,
+        help="Path to monitor-patterns.json (default: <output>/p10_monitoring)")
+    p_mcp.add_argument(
+        "--backends", type=str, default="forta,defender,tenderly",
+        help="Comma-separated backends to compile for "
+             "(default: forta,defender,tenderly)")
+    p_mcp.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json; supplies the chain ids and watched addresses")
+    p_mcp.add_argument(
+        "--report", type=Path, default=None,
+        help="Path to report.json; supplies the deployed addresses")
+    p_mcp.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mcp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mcp.set_defaults(func=_cmd_monitor_compile)
+
     # ── 10C monitor-finalize ─────────────────────────────────────────────
+
+    # ── 10.9 monitor-placement (budgeted coverage, #3367 / #2092) ────────
+    p_mp = sub.add_parser(
+        "monitor-placement",
+        aliases=["mplace"],
+        help="Phase 10.9: choose the monitor set covering the most value flow "
+             "within a cost budget. Writes monitor-placement.json",
+    )
+    p_mp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mp.add_argument(
+        "--value-flow", type=Path, default=None, dest="value_flow",
+        help="Path to value-flow.json (default: <output>/p1_fingerprinting)")
+    p_mp.add_argument(
+        "--budget", type=int, default=10,
+        help="Monitor budget in relative cost units, where an event watcher is "
+             "1 and a per-block invariant read is 5 (default 10)")
+    p_mp.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mp.set_defaults(func=_cmd_monitor_placement)
     p_mfi = sub.add_parser(
         "monitor-finalize",
         aliases=["mfin"],

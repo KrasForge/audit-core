@@ -93,6 +93,20 @@ def _fraction(value: object) -> Fraction | None:
     return None
 
 
+def exact(value: object) -> Fraction | None:
+    """The public reading of :func:`_fraction`, for callers that build rows here.
+
+    ``invariant_synth`` computes the constant of a candidate relation from a
+    sample and then asks :meth:`KarrDomain.entails` whether the hull pins it
+    there (#3385). That question is only meaningful if both sides coerce a cell
+    the same way: a float turned into its exact binary expansion on one side and
+    ``limit_denominator``-ed on the other compares unequal, and the query would
+    answer "not entailed" for a relation that does hold. Re-implementing the
+    coercion in the caller is exactly the drift this alias removes.
+    """
+    return _fraction(value)
+
+
 # ── Exact linear algebra over ℚ ─────────────────────────────────────────────
 
 
@@ -580,6 +594,32 @@ class KarrDomain(Lattice[Affine]):
             return False  # not expressible — the domain's silence is not a proof
         return all(v == 0 for v in _residual(rows, row, self.n))
 
+    def evaluate(self, state: Affine, terms: Mapping[str, object]) -> Fraction | None:
+        """The value *state* pins ``Σ terms·v`` to, or None when it does not (#3356).
+
+        :meth:`entails` answers "is this exact equality proven?", which is enough
+        to *confirm* a candidate and useless for *refuting* one: a state that pins
+        ``a + b`` to 90 says nothing there about the candidate ``a + b == 100``
+        beyond "not proven", and Houdini would leave it unknown. Reading the
+        pinned value out instead turns that into a refutation with the value that
+        contradicts it, which is what a relational lane owes the p6 lead.
+
+        The residual of the query against the echelon form is the query's own
+        functional on the subspace, so all-zero coefficients mean the subspace
+        fixes the value and the remaining right-hand side *is* it. Anything else
+        leaves at least one degree of freedom, i.e. the state does not decide it.
+        """
+        rows = self._rows(state)
+        if rows is None:
+            return None
+        row = self._row(terms, 0)
+        if row is None:
+            return None  # not expressible — silence is not a value
+        residual = _residual(rows, row, self.n)
+        if any(value != 0 for value in residual[: self.n]):
+            return None
+        return -residual[self.n]
+
     def conserves(self, state: Affine, total: str, parts: Sequence[str]) -> bool:
         """Whether ``total == Σ parts`` is proven — the conservation law itself.
 
@@ -634,10 +674,20 @@ class KarrDomain(Lattice[Affine]):
         the dynamic miner: an equality read off this hull held on every observed
         state, and nothing is claimed about a state outside the sample set. No
         samples is ⊥, not ⊤ — "empty ≠ clean" holds here too.
+
+        Stops as soon as the hull reaches ⊤. ``join`` is a null-space
+        computation per sample, and ⊤ absorbs it (the hull of everything and
+        anything is everything), so the remaining samples cannot change the
+        answer and only cost time. That is the common case — most sample sets
+        entail no equality at all — and it is what keeps #3385's hull reading
+        affordable once a fork-history replay supplies tens of thousands of
+        states instead of a fuzz lane's few hundred.
         """
         out = self.bottom()
         for sample in samples:
             out = self.join(out, self.of_sample(sample))
+            if out.rows == ():
+                return out
         return out
 
 

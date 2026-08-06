@@ -1,0 +1,31 @@
+{
+  "status": "skipped",
+  "skippedReason": "",
+  "plateaued": false,
+  "coverageHistory": [],
+  "uncoveredFunctions": [],
+  "candidateBranches": [],
+  "seeds": [
+    {
+      "var": "",
+      "value": "",
+      "branch": "",
+      "solvedBy": "interval"
+    }
+  ],
+  "deadBranches": [
+    {
+      "branch": "",
+      "guard": "",
+      "reason": ""
+    }
+  ],
+  "needsSymbolic": [
+    {
+      "branch": "",
+      "guard": "",
+      "reason": ""
+    }
+  ],
+  "notes": ""
+}

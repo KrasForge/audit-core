@@ -1,0 +1,20 @@
+{
+  "status": "planned",
+  "skippedReason": "",
+  "degraded": true,
+  "driver": "",
+  "invariantsPlanned": 0,
+  "invariantsScored": 0,
+  "mutantsPlanned": 0,
+  "mutantsScored": 0,
+  "mutantsKilled": 0,
+  "invariantKillRate": null,
+  "perMutant": [],
+  "perInvariant": [],
+  "perMethod": [],
+  "unkilled": [],
+  "dischargeCrossCheck": [],
+  "excludedInvariants": [],
+  "gate": {},
+  "notes": ""
+}

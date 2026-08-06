@@ -19,6 +19,26 @@ recorders, so two lanes finishing together would otherwise both read N records,
 each append one, and each write N+1 — one finding silently gone, the file still
 valid JSON, no error anywhere.  The lock also covers id allocation, so two
 concurrent ``add_finding`` calls cannot both mint ``F-007``. (#3300)
+
+That lock is a **per-host** primitive, so it covers parallel lanes on one
+machine and nothing else.  Lanes in separate containers against a network-backed
+store are not serialised by it at all, and the same read-modify-write would drop
+findings there silently.  Each recorder therefore takes a ``lane_shard``: when
+set, the record goes to that lane's own shard file — a path no other writer
+touches — and :func:`~audit_core.phases.p4_manual_review.finding_shards.merge_lane_shards`
+folds every shard back in afterwards as the single writer, allocating the ids
+once.  The same routing happens *automatically* when
+:func:`~audit_core.filelock.store_locking` reports the store cannot serialise
+writers at all, because sharding is strictly better than both alternatives
+there: a lost update loses the auditor's finding, and refusing to record loses
+it too. (#3330)
+
+Each public recorder is therefore a thin router over a private ``_*_locked``
+twin that holds the real body.  The router takes ``**kwargs`` rather than
+restating the recorder's parameter list, which costs a caller's static signature
+check and buys the one thing that matters more here: a field added to
+``add_finding`` cannot be silently absent from the wrapper.  A parameter list
+copied in two places is the same drift this file's history is made of.
 """
 
 from __future__ import annotations
@@ -276,6 +296,63 @@ def _under_artifact_lock(
     return deco
 
 
+def shard_route(output_dir: Path, lane_shard: str) -> str:
+    """The lane to shard this record under, or ``""`` to write the artefact.
+
+    Two ways in.  An explicit *lane_shard* is a caller that knows its lanes are
+    distributed — nothing can detect that from inside one container, so it has
+    to be said.  The second is the store answering that it cannot serialise
+    writers at all (no ``fcntl``, or a mount whose ``flock`` does nothing): there
+    the shared-artefact path is a guaranteed silent lost update, so the record is
+    routed to a shard under a synthetic lane rather than raced.  Sharding beats
+    both alternatives — losing the auditor's finding to a race and refusing to
+    record it are the same loss. (#3330)
+    """
+    if lane_shard:
+        return lane_shard
+    from audit_core.filelock import store_locking
+
+    if store_locking(Path(output_dir) / "findings.json").serialises:
+        return ""
+    return _UNSERIALISED_LANE
+
+
+#: The lane a record is filed under when the *store* forced the shard rather
+#: than the caller.  Named so the merge report says why it exists.
+_UNSERIALISED_LANE = "store-cannot-serialise-writers"
+
+
+def _shard_note(lane: str, path: Path) -> str:
+    return (
+        f"recorded to the lane shard {path} under lane '{lane}'. Ids are "
+        f"allocated by `merge-lane-shards` (MCP `merge_lane_shards`), which "
+        f"runs once after the lanes join and is the only writer of the shared "
+        f"artefacts."
+    )
+
+
+def _shard_rows(output_dir: Path, lane: str, kind: str) -> list[dict]:
+    """This lane's shard rows for *kind*, as plain dicts.
+
+    Returned in place of the shared artefact's contents so a lane sees exactly
+    what it has recorded.  The rows carry ``localId`` and no ``id``: a lane
+    cannot know the global sequence, and handing it a plausible-looking ``F-003``
+    that the merge will not honour is worse than handing it nothing.
+    """
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        read_shard,
+        shard_path,
+    )
+
+    shard = read_shard(shard_path(Path(output_dir), lane))
+    if shard is None:
+        return []
+    return [
+        {**dict(r.fields), "localId": r.localId}
+        for r in shard.records if r.kind == kind
+    ]
+
+
 # ── public API ──────────────────────────────────────────────────────────
 
 
@@ -303,8 +380,38 @@ def _overlay(model_cls: type, supplied: dict, *, fid: str, is_new: bool) -> dict
 
 
 
-@_under_artifact_lock("findings.json")
 def add_finding(
+    output_dir: Path,
+    *,
+    lane_shard: str = "",
+    **kwargs: object,
+) -> ManualFindings:
+    """Record a finding: to the shared artefact, or to this lane's own shard.
+
+    The shard branch exists because ``artifact_lock`` is per-host: see
+    :func:`shard_route`. It is checked before the lock is taken, since the whole
+    point is that on a distributed store the lock proves nothing.
+    """
+    lane = shard_route(Path(output_dir), lane_shard)
+    if not lane:
+        return _add_finding_locked(output_dir, **kwargs)  # type: ignore[arg-type]
+
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        KIND_FINDING,
+        record_to_shard,
+        shard_path,
+    )
+
+    record_to_shard(Path(output_dir), lane, KIND_FINDING, kwargs)
+    rows = _shard_rows(Path(output_dir), lane, KIND_FINDING)
+    return ManualFindings(
+        findings=_rows_to_models(rows, Finding),
+        notes=_shard_note(lane, shard_path(Path(output_dir), lane)),
+    )
+
+
+@_under_artifact_lock("findings.json")
+def _add_finding_locked(
     output_dir: Path,
     *,
     lane: str | None = None,
@@ -402,8 +509,26 @@ def add_finding(
     )
 
 
-@_under_artifact_lock("suspicious-sites.json")
 def add_suspicious_site(
+    output_dir: Path, *, lane_shard: str = "", **kwargs: object,
+) -> SuspiciousSites:
+    """Record a suspicious site: shared artefact, or this lane's own shard."""
+    lane = shard_route(Path(output_dir), lane_shard)
+    if not lane:
+        return _add_suspicious_site_locked(output_dir, **kwargs)  # type: ignore[arg-type]
+
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        KIND_SITE,
+        record_to_shard,
+    )
+
+    record_to_shard(Path(output_dir), lane, KIND_SITE, kwargs)
+    return SuspiciousSites(sites=_rows_to_models(
+        _shard_rows(Path(output_dir), lane, KIND_SITE), SuspiciousSite))
+
+
+@_under_artifact_lock("suspicious-sites.json")
+def _add_suspicious_site_locked(
     output_dir: Path,
     *,
     file: str | None = None,
@@ -479,8 +604,32 @@ def _record_promotion_on_finding(output_dir: Path, finding_id: str) -> None:
         _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
 
 
-@_under_artifact_lock("exploit-candidates.json")
 def promote_to_exploit_candidate(
+    output_dir: Path, *, lane_shard: str = "", **kwargs: object,
+) -> ReviewExploitCandidates:
+    """Promote a finding: shared artefact, or this lane's own shard.
+
+    In a shard, ``findingId`` may be the *shard-local* key of a finding the same
+    lane recorded (``L-002``): the global id does not exist until the merge
+    allocates it, so promoting by a guessed ``F-00N`` would point the candidate
+    at whatever bug happened to land on that number.
+    """
+    lane = shard_route(Path(output_dir), lane_shard)
+    if not lane:
+        return _promote_to_exploit_candidate_locked(output_dir, **kwargs)  # type: ignore[arg-type]
+
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        KIND_CANDIDATE,
+        record_to_shard,
+    )
+
+    record_to_shard(Path(output_dir), lane, KIND_CANDIDATE, kwargs)
+    return ReviewExploitCandidates(candidates=_rows_to_models(
+        _shard_rows(Path(output_dir), lane, KIND_CANDIDATE), ReviewExploitCandidate))
+
+
+@_under_artifact_lock("exploit-candidates.json")
+def _promote_to_exploit_candidate_locked(
     output_dir: Path,
     *,
     findingId: str = "",
@@ -525,8 +674,26 @@ def promote_to_exploit_candidate(
     )
 
 
-@_under_artifact_lock("untested-invariants.json")
 def add_untested_invariant(
+    output_dir: Path, *, lane_shard: str = "", **kwargs: object,
+) -> UntestedInvariants:
+    """Record an untested invariant: shared artefact, or this lane's own shard."""
+    lane = shard_route(Path(output_dir), lane_shard)
+    if not lane:
+        return _add_untested_invariant_locked(output_dir, **kwargs)  # type: ignore[arg-type]
+
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        KIND_INVARIANT,
+        record_to_shard,
+    )
+
+    record_to_shard(Path(output_dir), lane, KIND_INVARIANT, kwargs)
+    return UntestedInvariants(invariants=_rows_to_models(
+        _shard_rows(Path(output_dir), lane, KIND_INVARIANT), UntestedInvariant))
+
+
+@_under_artifact_lock("untested-invariants.json")
+def _add_untested_invariant_locked(
     output_dir: Path,
     *,
     description: str | None = None,

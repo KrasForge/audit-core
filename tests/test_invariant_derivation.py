@@ -368,10 +368,11 @@ def test_absint_layer_has_no_orphan_module():
     # interval domain cannot represent, and renders the survivors into harness
     # assertions.
     #
-    # `monotonicity.analyze` still has no driver — it takes the `TypedFunction`s
-    # `conservation_scan` / `effect_scan` already build via `lower_function`, but
-    # nothing runs the fixpoint over a target's sources. (#3079)
-    _UNWIRED_BACKLOG = {"monotonicity"}
+    # `monotonicity` came off this list in #3101/#3367: the p3 `monotonicity`
+    # tool (`monotonicity_analysis.run_monotonicity`) now builds the
+    # `TypedFunction`s per contract and runs the fixpoint over a target's
+    # sources, emitting Houdini candidates, p4 leads and p10 monitor seeds.
+    _UNWIRED_BACKLOG: set[str] = set()
 
     orphans = sorted(m for m, users in importers.items() if not users)
     unexpected = sorted(set(orphans) - _UNWIRED_BACKLOG)

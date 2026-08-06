@@ -62,12 +62,28 @@ def parse_atoms(predicate: str) -> list[tuple[str, str, str]]:
 
 
 def _predicate_of(inv: object) -> str:
-    """Extract the predicate string from a str / dict / duck-typed invariant."""
+    """Extract the predicate string from a str / dict / duck-typed invariant.
+
+    ``expression`` is last in the chain and was missing entirely: the docstring
+    above says this lowers a p2 ``derive_invariants`` invariant, and a p2
+    ``InvariantEntry`` dict spells its machine-checkable predicate ``expression``
+    (#1308) and nothing else. So every real p2 invariant read here returned the
+    empty string and lowered to nothing. Prose ``description`` is deliberately
+    NOT read: p5 already treats an entry without an ``expression`` as
+    descriptive-only, and turning a sentence into a per-block comparison would
+    fabricate a check the audit never made. (#3367)
+    """
     if isinstance(inv, str):
         return inv
     if isinstance(inv, dict):
-        return str(inv.get("invariant") or inv.get("predicate") or inv.get("formula") or "")
-    pred = getattr(inv, "predicate", None) or getattr(inv, "invariant", None)
+        return str(
+            inv.get("invariant") or inv.get("predicate") or inv.get("formula")
+            or inv.get("expression") or ""
+        )
+    pred = (
+        getattr(inv, "predicate", None) or getattr(inv, "invariant", None)
+        or getattr(inv, "expression", None)
+    )
     return str(pred) if pred is not None else ""
 
 

@@ -20,16 +20,22 @@ hunt the bugs no generic detector catches, and record confirmed findings.
 4. **Actually perform the review:** open the cited contracts/functions, check the listed
    invariants, and record with `add_finding` / `add_suspicious_site` /
    `promote_to_exploit_candidate` / `add_untested_invariant`.
-5. Delegate to the **`manual-reviewer`** lead, which fans out to its nine lane
+5. Delegate to the **`manual-reviewer`** lead, which fans out to its ten lane
    specialists; `/review` drives this flow.
 
 ## Completeness
 
 Dispatch **every** review lane whose surface the target has — `business-logic` always;
 `spec-conformance` whenever `p2_threat_modeling/expected-policies.json` reconstructed any
-policy (usually every target with docs/NatSpec); the others (access-control, accounting,
-oracle/pricing, reentrancy/composition, upgradeability, cross-chain, MEV/ordering)
-whenever their surface is present. See [`checklist.md`](checklist.md) for the exhaustive
-p4 tool list. Skip a lane only when its surface is genuinely absent (record which and why)
-so no bug class silently sits out. Full playbook:
+policy (usually every target with docs/NatSpec); `account-abstraction` whenever the target
+has an ERC-4337 / ERC-6900 / ERC-7579 / EIP-7702 / Safe-module surface; the others
+(access-control, accounting, oracle/pricing, reentrancy/composition, upgradeability,
+cross-chain, MEV/ordering) whenever their surface is present. See
+[`checklist.md`](checklist.md) for the exhaustive p4 tool list. Skip a lane only when its
+surface is genuinely absent (record which and why) so no bug class silently sits out.
+
+`lane-briefing.json` is what makes that reconciliation checkable: `summary.lanesRoutable`
+names every lane it can address, and a lane with `leadCount: 0` carries the `reason` its
+entry is empty. An empty entry is a derived N/A; a **missing** entry is a wiring hole and
+must not be recorded as "no surface". Full playbook:
 [`../../../docs/phases.md`](../../../docs/phases.md).

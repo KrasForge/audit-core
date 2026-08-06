@@ -187,6 +187,10 @@ def run_attack_tree_enumeration(threat_model: dict | None) -> AttackScenarios:
             for cut in ranked:
                 plaus = min((leaf_feas[i] for i in cut), default=1)
                 scenarios.append(AttackScenario(
+                    # Numbered in emission order so the handle is stable for a
+                    # given tree set. Consumers had to invent their own key
+                    # without it, and two of them invented the same one. (#3376)
+                    id=f"SCN-{len(scenarios) + 1:03d}",
                     treeId=tid,
                     # The whole tree's goal, not the branch's: a scenario reached
                     # through one disjunct still achieves the root objective.

@@ -44,6 +44,7 @@ audit.
 | [p9](p9-remediation.md) | `remediation.json` | Deployed baseline + coverage source: which findings are fixed, which residual risks to watch |
 | [p2](p2-threat-modeling.md) | `threat-model.json`, `invariants.json` | Trust boundaries + the invariants to turn into live on-chain assertions |
 | [p1](../phases.md) | `actors.json`, `value-flow.json`, `fingerprint.json` | Privileged roles to watch, where value moves, contract surface |
+| [p6](p6-exploit-development.md) | `exploit-chains.json`, `validated-findings.json` | The demonstrated attacks whose call sequences become detection patterns (10.7) |
 | [p8](p8-reporting.md) | `report.json` | Findings worth a live-variant monitor, deployment addresses for Sentinel configs |
 | none | deployed addresses + chains | The live targets to point monitors at (ask the user) |
 
@@ -112,20 +113,36 @@ reverse-dependency closure, writing `reaudit-delta.json`.
 
 ## Tools
 
-`set_phase("p10")` narrows the surface to these four. Full schemas are in the
+`set_phase("p10")` narrows the surface to these seven. Full schemas are in the
 [MCP reference › p10](../mcp-reference.md), and the CLI names in the
 [CLI reference › p10](../cli-reference.md).
 
 | Tool | Tier | What it does |
 |---|---|---|
 | `monitoring_setup` | 10A | Derive the operated monitor set (coverage, owners, on-call, thresholds) from `remediation.json` into `monitoring.json` |
+| `invariant_monitor` | 10.6 | Lower each p2 invariant to a per-block runtime monitor firing on its violation, into `monitor-patterns.json` |
+| `exploit_monitor` | 10.7 | Lower each demonstrated p6 exploit to its correlated on-chain signature, into `monitor-patterns.json` |
+| `monitor_compile` | 10.8 | Compile those patterns to Forta / OZ Defender / Tenderly configurations, into `compiled-monitors.json` |
 | `monitor_scaffold` | 10B | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
 | `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds. IR-readiness sign-off, then finalizes `monitoring.json` |
 | `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change as no-op, targeted diff-audit, or full re-scope, writing `reaudit-delta.json` |
 
-The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `monitor-scaffold`/`mscaf`,
+The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `invariant-monitor`/`inv-monitor`,
+`exploit-monitor`/`exp-monitor`, `monitor-compile`/`mcompile`, `monitor-scaffold`/`mscaf`,
 `monitor-finalize`/`mfin` and `reaudit-delta`/`rd`. `monitor-derive`/`md-mon` exposes the
 10A monitor-derivation step on its own.
+
+**10.6 to 10.8 are a chain, and they are where the audit's own work becomes a live
+defense.** 10A derives its monitors from the artifacts; these three lower the properties the
+audit actually proved. An invariant `P` holds in every reachable state, so its violation is
+exactly the shape a monitor watches for; a demonstrated exploit's call sequence is exactly
+the event sequence a detector matches. Each emitted monitor cites the invariant, chain or
+finding it came from, so the production check cannot drift from what the audit assumed.
+Only an invariant carrying a machine-checkable `expression` lowers; a prose-only one is
+reported in `skipped` with that reason, because an unwatchable property is a coverage gap,
+not an absent one. Generating a backend config never needs credentials. Whether each
+backend can be *deployed* to from the current environment is recorded per backend in
+`deployability`, with the env var to set.
 
 ---
 
@@ -137,6 +154,8 @@ schemas: [artifacts › p10](../artifacts.md).
 | File / dir | Class | Load-bearing fields |
 |---|---|---|
 | `monitoring.json` | `Monitoring` | `monitoringPlan` (monitors + owners + thresholds), `incidentResponse`, `continuousAudit`, `bugBounty`, `invariantCoverage`, `scaffolds`, `findingTraceability`, `status` |
+| `monitor-patterns.json` | `MonitorPatterns` | `sources` (per-origin outcome), `patterns` (the CEP patterns, each citing the property it enforces), `skipped` (what could not be lowered, and why) |
+| `compiled-monitors.json` | `CompiledMonitors` | `monitors` (one backend config per pattern per backend), `deployability` (per backend: the credential env var), `unlowered`, `statefulHandlers` |
 | `reaudit-delta.json` | (element type) | Per-change re-scope classification vs the audited baseline |
 | `scaffolds/` | `MonitorScaffold` files | The emitted stubs (below) |
 
@@ -149,6 +168,7 @@ The emitted scaffolds:
 | Runtime invariant watchers | 10B.3 | p2 invariants to live assertions (ties to p5 harness) |
 | Tenderly alert rules | 10B.4 | threshold / failed-tx JSON |
 | Re-audit CI workflow | 10B.5 | GitHub Action running the diff-aware re-audit |
+| Derived monitor configs | 10B.8 | One file per `compiled-monitors.json` config, plus a stateful-handler `.js` for a cross-event pattern |
 
 ---
 
@@ -179,6 +199,9 @@ response side, and `reaudit-trigger-analyst` arms the loop.
 # Phase 10, MCP-driven (inside a Claude Code session)
 set_phase("p10")
 monitoring_setup(repo="/path/to/target")                    # 10A → monitoring.json
+invariant_monitor(repo="/path/to/target")                   # 10.6 → monitor-patterns.json
+exploit_monitor(repo="/path/to/target")                     # 10.7 → monitor-patterns.json
+monitor_compile(repo="/path/to/target")                     # 10.8 → compiled-monitors.json
 monitor_scaffold(repo="/path/to/target")                    # 10B → scaffolds/ (+ IR runbook)
 reaudit_delta(repo="/path/to/target", baseline="<audited-commit>")   # → reaudit-delta.json
 monitor_finalize(repo="/path/to/target")                    # 10C → finalizes monitoring.json

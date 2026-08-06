@@ -473,6 +473,61 @@ def collect_findings(output_dir: Path) -> list[dict]:
     return rows
 
 
+def collect_kill_rates(runs: dict[str, Path], corpus: dict) -> dict:
+    """The corpus-independent axis, read off each run. (#3372)
+
+    Recall answers "how many of the *labelled* bugs did we find?", so it is
+    bounded by corpus coverage and says nothing at all about a target nobody
+    labelled. Mutation kill-rate seeds the fault itself, so it is measurable on
+    every run here — including the ones that are **not in the corpus**, which is
+    what proves the axis is corpus-independent rather than merely claimed to be.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        bench_metric,
+    )
+
+    per_target: list[dict] = []
+    for target, out in sorted(runs.items()):
+        path = Path(out) / "p5_dynamic_analysis" / "invariant-kill-rate.json"
+        try:
+            raw = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        metric = bench_metric(raw)
+        if metric is None:
+            continue
+        per_target.append({
+            "target": target,
+            "inCorpus": target in corpus,
+            "labelledBugs": len(corpus.get(target, [])),
+            **metric,
+        })
+    if not per_target:
+        return {}
+    killed = sum(int(t.get("mutantsKilled") or 0) for t in per_target)
+    scored = sum(int(t.get("mutantsScored") or 0) for t in per_target)
+    unlabelled = [t["target"] for t in per_target if not t["inCorpus"]]
+    notes = [
+        "mutation kill-rate scores the DERIVATION layer, not the target's test "
+        "suite, and needs no labelled ground truth. It is the axis that does "
+        "not depend on corpus coverage."
+    ]
+    if unlabelled:
+        notes.append(
+            f"{len(unlabelled)} of these target(s) carry no labelled bugs at "
+            f"all ({', '.join(unlabelled[:5])}), so recall is undefined for "
+            f"them and this number is the only quality signal they can give."
+        )
+    return {
+        "targets": len(per_target),
+        "mutantsScored": scored,
+        "mutantsKilled": killed,
+        "killRate": round(killed / scored, 4) if scored else None,
+        "byTarget": per_target,
+        "notes": notes,
+    }
+
+
 def run_bugbench(
     ground_truth_dir: Path,
     runs: dict[str, Path],
@@ -484,6 +539,10 @@ def run_bugbench(
     ``runs`` maps a ground-truth target name to that target's ``audit-output``
     directory. A target with no run is reported as **not scored** rather than as
     0% recall — the distinction this whole module exists to preserve.
+
+    Recall is not the only axis reported. Every run's invariant kill-rate
+    (#3372) is folded in beside it, including for runs that are not corpus
+    targets at all, because that measure needs no labelled bugs. (#3372)
     """
     corpus = load_corpus(Path(ground_truth_dir))
     scores: list[dict] = []
@@ -500,6 +559,9 @@ def run_bugbench(
         "corpusTargets": len(corpus),
         "notScoredCount": len(not_run),
     }
+    kill_rates = collect_kill_rates(runs, corpus)
+    if kill_rates:
+        summary["invariantKillRate"] = kill_rates
     if not_run:
         summary["notes"].insert(
             0,

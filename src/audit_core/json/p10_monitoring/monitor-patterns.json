@@ -1,0 +1,37 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "sources": [
+    {
+      "origin": "",
+      "status": "run",
+      "skippedReason": "",
+      "read": 0,
+      "lowered": 0,
+      "unlowered": 0
+    }
+  ],
+  "patterns": [
+    {
+      "id": "",
+      "name": "",
+      "origin": "",
+      "sourceId": "",
+      "severity": "",
+      "description": "",
+      "dsl": "",
+      "events": [],
+      "body": {},
+      "provenance": {}
+    }
+  ],
+  "skipped": [
+    {
+      "origin": "",
+      "sourceId": "",
+      "source": "",
+      "reason": ""
+    }
+  ],
+  "notes": ""
+}

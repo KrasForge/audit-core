@@ -12,6 +12,7 @@ pranked actor functions drive the in-scope entry points under the fuzzer.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -682,6 +683,193 @@ class Invariant:
     expression: str = ""   # a Solidity bool expression, e.g. "t.a() >= t.b()"
     description: str = ""
 
+
+# ── the discharge gate: a degenerate candidate never reaches the fuzzer ──────
+#
+# `invariant_discharge` (#2014/#3310) already classifies every machine-checkable
+# candidate as tautology (checks nothing), contradiction (vacuous) or contingent
+# (a genuine property), and the artefact was published on the `audit://` resource
+# map — but nothing consumed the verdict programmatically. Whether a tautology
+# was filtered out therefore depended on the agent remembering to read the
+# resource and act on it, which is the un-enforced hand-off #3369 closes. The
+# recorded symptom is a few lines below in `write_harness`: a real run encoded a
+# `balance <= supply` near-tautology and emitted six reverting stubs beside it.
+# A fuzzed tautology is wasted campaign budget AND a false green, so the filter
+# belongs in the code rather than in the operator's memory.
+
+#: Verdicts that mean "this candidate decides nothing". Read off the verdict's
+#: own ``degenerate`` flag rather than recomputed from the verdict string: #2314
+#: already established that a tautology over unbounded reals whose expression
+#: contains a subtraction IS a genuine uint256 underflow property, and
+#: `invariant_discharge` encodes exactly that exception in ``degenerate``.
+#: Re-deriving "drop every tautology" here would discard those.
+DEGENERATE_VERDICTS = frozenset({"tautology", "contradiction"})
+
+#: The verdict worth fuzzing first: satisfiable AND falsifiable, so its truth
+#: depends on the transition semantics the campaign is there to explore.
+CONTINGENT = "contingent"
+
+
+@dataclass(frozen=True, slots=True)
+class DischargeDecision:
+    """What discharge said about one harness candidate, and what follows from it."""
+
+    index: int              # position in the caller's candidate sequence
+    id: str                 # the candidate's own id
+    verdictId: str = ""     # the invariant-discharge.json verdict it matched
+    verdict: str = ""       # tautology | contradiction | contingent | unparsed
+    decision: str = "keep"  # keep | drop | prioritise
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
+            "decision": self.decision, "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DischargeGate:
+    """The discharge verdicts applied to a candidate pool.
+
+    ``status == "skipped"`` is the graceful-degradation path and is NOT the same
+    as a gate that ran and dropped nothing: with z3 absent `invariant_discharge`
+    no-ops, so there is no verdict to enforce and the pool passes through
+    unfiltered, exactly as it did before the gate existed.
+    """
+
+    decisions: tuple[DischargeDecision, ...] = ()
+    status: str = "skipped"   # run | skipped
+    skippedReason: str = ""
+
+    @property
+    def dropped(self) -> tuple[DischargeDecision, ...]:
+        return tuple(d for d in self.decisions if d.decision == "drop")
+
+    @property
+    def prioritised(self) -> tuple[DischargeDecision, ...]:
+        return tuple(d for d in self.decisions if d.decision == "prioritise")
+
+    def order(self) -> tuple[int, ...]:
+        """Surviving candidate indexes, contingent ones first, otherwise stable."""
+        kept = [d for d in self.decisions if d.decision != "drop"]
+        return tuple(
+            d.index for d in sorted(
+                kept, key=lambda d: (0 if d.decision == "prioritise" else 1, d.index))
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "skippedReason": self.skippedReason,
+            "considered": len(self.decisions),
+            "droppedCount": len(self.dropped),
+            "prioritisedCount": len(self.prioritised),
+            # Every decision, not only the drops: the doctor id-join reads this
+            # list against invariant-discharge.json's verdict ids, and a list
+            # holding only the drops would report every kept verdict as a dead
+            # output. (#3369)
+            "decisions": [d.to_dict() for d in self.decisions],
+        }
+
+
+def _norm_expression(expr: object) -> str:
+    """An expression flattened for matching — whitespace is not meaning."""
+    return " ".join(str(expr or "").split())
+
+
+_GATE_NOT_RUN = (
+    "invariant-discharge.json is absent or did not run, so no verdict exists to "
+    "enforce and the candidate pool passes through unfiltered")
+
+
+def gate_on_discharge(
+    candidates: Sequence[tuple[str, str]],
+    discharge: Mapping | None,
+) -> DischargeGate:
+    """Apply ``invariant-discharge.json`` verdicts to ``(id, expression)`` pairs.
+
+    Pure. The caller supplies its candidates as ``(id, expression)`` so the same
+    gate serves the harness (:class:`Invariant` objects) and the 5B suite
+    (consolidated-invariant mappings) without either learning the other's shape.
+
+    Matching is on the **expression** first and the id second: discharge
+    classified an expression, and the id an expression travels under differs
+    between the derivation (`vault_share_price`) and the consolidated set
+    (`INV-007`) even when the Solidity is byte-identical.
+
+    A candidate discharge never saw is **kept**, with the reason recorded. Not
+    classified is not the same as classified harmless, and silently dropping the
+    unclassified would turn a coverage gap in the solver into a coverage gap in
+    the campaign.
+    """
+    verdicts = (discharge or {}).get("verdicts")
+    ran = (
+        isinstance(discharge, Mapping)
+        and str(discharge.get("status") or "") == "run"
+        and isinstance(verdicts, list)
+    )
+    if not ran:
+        reason = str((discharge or {}).get("skippedReason") or "") or _GATE_NOT_RUN
+        return DischargeGate(
+            decisions=tuple(
+                DischargeDecision(index=i, id=str(cid), decision="keep",
+                                  reason="discharge did not run")
+                for i, (cid, _expr) in enumerate(candidates)),
+            status="skipped", skippedReason=reason)
+
+    by_expression: dict[str, Mapping] = {}
+    by_id: dict[str, Mapping] = {}
+    for v in verdicts or ():
+        if not isinstance(v, Mapping):
+            continue
+        key = _norm_expression(v.get("expression"))
+        if key:
+            by_expression.setdefault(key, v)
+        vid = str(v.get("id") or "")
+        if vid:
+            by_id.setdefault(vid, v)
+
+    decisions: list[DischargeDecision] = []
+    for i, (cid, expr) in enumerate(candidates):
+        cid = str(cid)
+        verdict = by_expression.get(_norm_expression(expr)) or by_id.get(cid)
+        if verdict is None:
+            decisions.append(DischargeDecision(
+                index=i, id=cid, decision="keep",
+                reason="no discharge verdict for this candidate, so it was not "
+                       "classified and is not filtered"))
+            continue
+        kind = str(verdict.get("verdict") or "")
+        vid = str(verdict.get("id") or "")
+        if bool(verdict.get("degenerate")):
+            decisions.append(DischargeDecision(
+                index=i, id=cid, verdictId=vid, verdict=kind, decision="drop",
+                reason=f"discharge classified this {kind}, so it decides nothing: "
+                       f"fuzzing it burns campaign budget and reports a false green"))
+        elif kind == CONTINGENT:
+            decisions.append(DischargeDecision(
+                index=i, id=cid, verdictId=vid, verdict=kind,
+                decision="prioritise",
+                reason="discharge classified this contingent: a genuine property "
+                       "whose truth depends on the transition semantics"))
+        else:
+            note = str(verdict.get("note") or "")
+            decisions.append(DischargeDecision(
+                index=i, id=cid, verdictId=vid, verdict=kind, decision="keep",
+                reason=note or f"discharge verdict {kind or 'unknown'} is not "
+                               f"degenerate, so the candidate is kept"))
+    return DischargeGate(decisions=tuple(decisions), status="run")
+
+
+def apply_discharge_gate(
+    invariants: Sequence[Invariant], discharge: Mapping | None,
+) -> tuple[list[Invariant], DischargeGate]:
+    """The harness pool with the degenerate candidates removed, plus the gate."""
+    gate = gate_on_discharge(
+        [(inv.id, inv.expression) for inv in invariants], discharge)
+    return [invariants[i] for i in gate.order()], gate
+
 def ghost_invariants(
     entry_points: list[EntryPoint],
     source_text: str,
@@ -1184,11 +1372,21 @@ def parse_invariant_failures(text: str) -> list[dict]:
     return out
 
 
-#: The placeholder this module itself emits for an invariant it could not encode
-#: (``revert("invariant_<id> not implemented …")``). The revert is deliberate —
-#: an empty body would pass vacuously and be counted as a *tested* invariant —
-#: but it is NOT a property violation.
-_UNIMPLEMENTED_RE = re.compile(r"not implemented", re.IGNORECASE)
+#: The placeholder an audit-core scaffold emits for an invariant it could not
+#: encode. Two forms, both of them a deliberate revert (an empty body would pass
+#: vacuously and be counted as a *tested* invariant) and neither of them a
+#: property violation:
+#:
+#: * ``revert("invariant_<id> not implemented …")`` — this module, for an
+#:   invariant `gen_invariants` could not encode;
+#: * ``revert("two-instance … invariant not bound - …")`` —
+#:   ``two_instance_harness``, for an invariant it could not bind to real target
+#:   state. That scaffold is written into ``test/audit-core/``, i.e. into the very
+#:   glob this campaign fuzzes, so every un-wired two-instance run reported its
+#:   own placeholder as a high-severity break and seeded an exploit candidate off
+#:   it. Same defect as the 17 fabricated Highs the ``not implemented`` clause
+#:   was added for. (#3370)
+_UNIMPLEMENTED_RE = re.compile(r"not implemented|invariant not bound", re.IGNORECASE)
 
 
 def _is_unimplemented(failure: dict) -> bool:
@@ -1357,6 +1555,7 @@ def write_harness(
     constructor_params: tuple[str, ...] = (),
     source_text: str = "",
     seed_ghosts: bool = True,
+    discharge: Mapping | None = None,
 ) -> dict:
     """Write ``Handler.sol`` and ``Invariants.t.sol`` under ``test/audit-core/``.
 
@@ -1367,8 +1566,17 @@ def write_harness(
     When *seed_ghosts* is set (and the target qualifies) the conservation
     invariant over the handler's ghost accumulators is appended, so the running
     totals the handler maintains are actually asserted against. (#2338)
+    *discharge* is an ``invariant-discharge.json`` payload: a candidate it
+    classified degenerate is dropped before anything is generated, and a
+    contingent one is fuzzed first. Absent (or z3-less) discharge leaves the pool
+    exactly as it was. (#3369)
     """
     repo = Path(repo)
+    # The discharge verdict is enforced FIRST, on the pool as the caller handed
+    # it over: dropping a tautology after the ghost fold and the compilability
+    # demotion would still have paid for both, and the coverage split below would
+    # count a property the campaign was never going to decide. (#3369)
+    invariants, gate = apply_discharge_gate(list(invariants), discharge)
     # Fold the ghost conservation invariant in *before* the suite and the
     # coverage split are computed, so it is both asserted and reported like any
     # other invariant. (#2338)
@@ -1474,6 +1682,11 @@ def write_harness(
         # derived, and the whole point of the coverage split is that the two are
         # different. (#3301)
         "demotedInvariants": demoted,
+        # What the discharge verdicts decided about this pool, including the
+        # candidates they left alone. A gate whose status is "skipped" says the
+        # suite is unfiltered, which is the honest reading on a machine with no
+        # z3. (#3369)
+        "dischargeGate": gate.to_dict(),
         "generatedFiles": [
             audit_core_test_rel(repo, "Handler.sol"),
             audit_core_test_rel(repo, "Invariants.t.sol"),

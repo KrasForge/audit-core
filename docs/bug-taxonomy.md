@@ -3,7 +3,7 @@
 The catalogue of bug classes audit-core covers, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)**, the 70 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)**, the 72 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
 - **[phases.md](phases.md)**, the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).
@@ -60,6 +60,7 @@ callback.
 | Cross-contract reentrancy | Shared state re-entered via a second contract | reentrancy-composition lane, p5 |
 | Unsafe callback / hook | Attacker-controlled callback runs inside a critical section | `hook_scan`, `callback_auth_scan` |
 | Safe-mint / safe-transfer reentrancy | `onERC721Received` / `onERC1155Received` re-enters | `nft_scan` |
+| ERC-777 hook reentrancy | `tokensReceived` / `tokensToSend` fires inside a plain-looking transfer, or is callable directly | `erc777_scan`, `token_assumptions` |
 
 ## 2. Access control & authorization
 
@@ -182,11 +183,19 @@ callback.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
-| ERC-4337 paymaster / validation | Paymaster drain, EntryPoint checks, validation-rule violations | `aa_scan`, `aa_ext_scan` |
-| Modular accounts (ERC-6900 / 7579) | Unguarded module install, missing type check, validator bypass, unnamespaced storage | `modular_account_scan` |
-| EIP-7702 delegated EOA | Broken is-EOA check, storage collision, unprotected init | `eip7702_scan` |
-| Safe modules | Unsafe module wiring / guard bypass | `safe_module_scan` |
+| ERC-4337 paymaster / validation | Paymaster drain, EntryPoint checks, validation-rule violations | `aa_scan`, `aa_ext_scan`, account-abstraction lane |
+| Modular accounts (ERC-6900 / 7579) | Unguarded module install, missing type check, validator bypass, unnamespaced storage | `modular_account_scan`, account-abstraction lane |
+| EIP-7702 delegated EOA | Broken is-EOA check, storage collision, unprotected init | `eip7702_scan`, account-abstraction lane |
+| Safe modules | Unsafe module wiring / guard bypass | `safe_module_scan`, account-abstraction lane |
 | Smart-account compatibility | Unsafe `transferFrom`, `ecrecover`-only auth | `account_compat_scan` |
+
+The detectors answer the site-level questions here. The **conditional
+`account-abstraction-reviewer` lane** (#3397) takes the residue they structurally
+cannot reach: paymaster drain *economics* given this validation logic, install
+ordering and validator/hook *composition*, storage namespacing under the account's
+real install order, and the 7702 delegation lifecycle. It is dispatched only when
+the target has an AA surface, and `lane-briefing.json` records the N/A with its
+reason when it does not.
 
 ## 13. Cross-chain, bridges & L2
 
@@ -248,6 +257,7 @@ callback.
 |---|---|---|
 | V4 hook safety | Callback auth, unsettled deltas, permission mismatch | `hook_scan` |
 | Transient storage (EIP-1153) | `tstore`/`tload` not cleared across the call | `transient_scan` |
+| Blob opcodes (EIP-4844) | `blobhash` returns 0 for an absent blob; `blobbasefee` is an unbounded market price | `blob_scan`, `bytecode_evm_analysis` |
 
 ## 19. Business logic & state machines
 

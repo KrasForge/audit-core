@@ -363,6 +363,35 @@ contract C {
 }
 """, "unchecked-call-target-existence"),
 
+    _c("blob_hash_unchecked", """
+contract C {
+    mapping(uint256 => bytes32) commitment;
+    function record(uint256 id) external { commitment[id] = blobhash(0); }
+}
+""", "blobhash-result-unchecked"),
+
+    # Also carries gas_scan's fixed-stipend `.transfer`, which is a real second
+    # issue in this shape, so it is labeled rather than treated as noise.
+    _c("blob_basefee_unbounded", """
+contract C {
+    function reimburse(address poster, uint256 blobs) external {
+        uint256 cost = block.blobbasefee * 131072 * blobs;
+        payable(poster).transfer(cost);
+    }
+}
+""", "blobbasefee-unbounded-value", "fixed-gas-stipend"),
+
+    # token_assumptions raises its file-level `erc777-reentrancy` awareness note
+    # on any ERC-777 mention, so both this positive and its guarded negative
+    # below carry that label; the shape under test is the unauthenticated hook.
+    _c("erc777_hook_unauthenticated", """
+contract C is IERC777Recipient {
+    mapping(address => uint256) credit;
+    function tokensReceived(address, address from, address, uint256 amount, bytes calldata, bytes calldata)
+        external { credit[from] += amount; }
+}
+""", "erc777-hook-unauthenticated", "erc777-reentrancy"),
+
     # -- negatives: cases labeled so a detector must NOT over-fire on the
     #    shape they target (some carry unrelated real issues, labeled too) ---
     _c("clean_checked_transfer", """
@@ -443,4 +472,27 @@ contract C {
     }
 }
 """),
+
+    _c("clean_guarded_blobhash", """
+contract C {
+    mapping(uint256 => bytes32) commitment;
+    function record(uint256 id) external {
+        bytes32 h = blobhash(0);
+        require(h != bytes32(0), "no blob");
+        commitment[id] = h;
+    }
+}
+"""),
+
+    _c("clean_authenticated_erc777_hook", """
+contract C is IERC777Recipient {
+    address immutable token;
+    mapping(address => uint256) credit;
+    function tokensReceived(address, address from, address, uint256 amount, bytes calldata, bytes calldata)
+        external {
+        require(msg.sender == token, "not token");
+        credit[from] += amount;
+    }
+}
+""", "erc777-reentrancy"),
 ]

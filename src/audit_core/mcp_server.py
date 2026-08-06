@@ -327,6 +327,19 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     return await _return_persisted(path, data, ctx)
 
 
+def _csv(value: str | None) -> list[str] | None:
+    """A comma-separated MCP string argument as a list, or ``None`` when unset.
+
+    MCP tool arguments are scalars, so a "pick a subset" flag has to arrive as
+    text. ``None`` and ``""`` both mean "the callee's default", which is not the
+    same as an explicitly empty selection.
+    """
+    if value is None:
+        return None
+    items = [part.strip() for part in value.split(",") if part.strip()]
+    return items or None
+
+
 def _stamped(key: str, output_dir: Path, data: dict) -> dict:
     """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
 
@@ -754,6 +767,36 @@ async def intake(
     terms = _upstream(o, "p0_scoping", "engagement-terms.json") or None
     result = run_intake(r, scope, terms, output_dir=p0)
     return await _write_and_return(p0 / "intake.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def rule_equivalence(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.10 — Check the packaged Datalog rule units against their goldens.
+
+    The declarative layer that p1's negative-space templates, p2's review lanes,
+    p3's correlation, taint, SolQL and missing-check family all run on is one
+    engine and a set of packaged ``.dl`` rulesets. If either regressed, every one
+    of those producers degrades to "derived nothing", which reads exactly like a
+    clean target. This is the pre-flight that tells the two apart: each rule pack
+    is evaluated and diffed against the tuples it is pinned to, one firing and
+    one suppressed case per rule. Soufflé is the optional accelerator, so when
+    the binary is absent each pack records ``python-only`` plus the reason and
+    the golden arm still runs. A tooling check, not a target check: it takes no
+    upstream artefact. Writes p0_scoping/rule-equivalence.json. (#3367, #2078)
+    """
+    from audit_core.phases.p0_scoping.rule_equivalence import run_rule_equivalence
+
+    _, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    result = run_rule_equivalence()
+    # No `_stamped` wrapper: the spec is GATE_NONE because the harness has no
+    # upstream artefact to run short of, so there is no degrade stamp to write.
+    return await _write_and_return(
+        p0 / "rule-equivalence.json", result.to_dict(), ctx)
 
 
 # ── Phase 1 Tools ──────────────────────────────────────────────────────
@@ -1648,6 +1691,49 @@ async def trust_boundaries(
 
 
 @mcp.tool()
+async def design_model_check(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.13 — Design-level model checking: extract a protocol model and check it.
+
+    The whole modelcheck track (#2081 to #2108) was built, tested and reachable
+    from nothing — no MCP tool, no CLI subcommand, no phase — so an LTL property
+    library, an automatic TLA+/Alloy extractor with an adversary baked into Next,
+    a Quint scaffolder and the counterexample-to-PoC hand-off were dead output.
+    This is its entrypoint: it builds the transition system from the p2/p1
+    artifacts, writes the TLA+ and Quint specs, runs quint/apalache-mc/tlc through
+    the one degradation seam, and routes the results — counterexamples become p6
+    PoC seeds, held invariants become p5 seeds tagged model-verified. Also emits
+    the fairness-independent AG(EF exit) reachability verdict (#3363), which needs
+    no binary, so a permanent-lock lead still lands on a machine with no checker
+    installed. Writes p2_threat_modeling/design-model-check.json. (#3362)
+    """
+    from audit_core.phases.p2_threat_modeling.design_model_check import (
+        run_design_model_check,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    pol = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_design_model_check(
+        r, threat_model=tm, invariants=inv, expected_policies=pol,
+        state_machine=sm, attack_surface=atk, fingerprint=fp,
+        output_dir=p2, skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p2 / "design-model-check.json",
+        _stamped("design_model_check", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def attack_scenarios(
     repo: str,
     output_dir: str | None = None,
@@ -1671,6 +1757,100 @@ async def attack_scenarios(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_attack_tree_enumeration(tm or None)
     return await _write_and_return(p2 / "attack-scenarios.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def mitigation_cutset(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.12 — Minimal mitigation cut-set over the enumerated attack paths.
+
+    attack-scenarios.json says which minimal leaf-sets achieve each attacker
+    goal. This answers the dual: the smallest set of guards that breaks every one
+    of those paths, with each guard ranked by how many paths it severs, so a fix
+    that closes four paths outranks one that closes a single leaf. Its output
+    feeds p9 fix prioritisation and the p8 report. No optional solver is
+    involved: the hitting-set search is pure Python, exact for a real attack
+    tree's candidate set and greedy beyond that. Skips with a reason when there
+    is no enumeration to reason over. Writes
+    p2_threat_modeling/mitigation-cutset.json. (#3376, #2090)
+    """
+    from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+        run_mitigation_cutset,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    scenarios = _upstream(o, "p2_threat_modeling", "attack-scenarios.json")
+    result = run_mitigation_cutset(scenarios or None)
+    return await _write_and_return(
+        p2 / "mitigation-cutset.json",
+        _stamped("mitigation_cutset", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def privilege_minimization(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.13 — Least-privilege minimization over the role/capability model.
+
+    Joins p1's control-plane scan (which power each role holds, and the modifier
+    or role check that ties it there) to p2's privilege matrix (what each power
+    reaches) and reports the capabilities a role holds that no code-enforced path
+    requires, ranked by blast radius: reaching value or an upgrade outranks
+    freeze or brick. A role whose every power is merely declared is reported as
+    unverified rather than wholly excessive, because that is a gap in the scan
+    and not a finding. Writes p2_threat_modeling/privilege-minimization.json.
+    (#3377, #2091)
+    """
+    from audit_core.phases.p2_threat_modeling.privilege_minimization import (
+        run_privilege_minimization,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    actors = _upstream(o, "p1_fingerprinting", "actors.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_privilege_minimization(actors or None, tm or None)
+    return await _write_and_return(
+        p2 / "privilege-minimization.json",
+        _stamped("privilege_minimization", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def review_allocation(
+    repo: str,
+    output_dir: str | None = None,
+    budget_hours: int = 40,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.14 — Allocate a finite review budget across the review queue.
+
+    The review plan says what Phase 4 should look at; this decides how much of
+    budget_hours each locus gets, by maximising risk-weighted coverage (an exact
+    0/1 knapsack). Risk comes from the queue's own priority tier plus the hazard
+    signals the entry carries, and from a p3 triage lead where one already points
+    at the locus. Every weight ships with the reasons that produced it. Halving
+    the budget concentrates the funded set on the highest risk-density loci.
+    Writes p2_threat_modeling/review-allocation.json. (#3378, #2094)
+    """
+    from audit_core.phases.p2_threat_modeling.review_allocation import (
+        run_review_allocation,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    triage = _upstream(o, "p3_automated_triage", "triage.json")
+    result = run_review_allocation(
+        tm or None, budget_hours=budget_hours, triage=triage or None)
+    return await _write_and_return(
+        p2 / "review-allocation.json",
+        _stamped("review_allocation", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -2732,6 +2912,27 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.46a: governance checkpoint accounting (hand-rolled checkpoint binary-search off-by-one vs OZ Checkpoints; ERC20Votes transfer hook that never moves delegated voting power).'),
     ('transient_scan', 'audit_core.phases.p3_automated_triage.transient_scan',
      'Phase 3.1.48: Transient-storage (EIP-1153) failure modes (TSTORE lock/flag not cleared on every exit path so it persists within the tx, transient approval/auth surviving intra-tx).'),
+    ('blob_scan', 'audit_core.phases.p3_automated_triage.blob_scan',
+     'Phase 3.1.63: EIP-4844 blob-opcode semantics, the source-level sibling of '
+     'transient_scan. blobhash-result-unchecked: a blobhash(index) return used '
+     'without ever being tested for zero. BLOBHASH does not revert, it yields '
+     'bytes32(0) for any index at or past the transaction blob count and for a '
+     'transaction with no blobs, so an absent blob is stored and later trusted '
+     'as a valid versioned hash (the hardcoded-blob-count loop is the same '
+     'defect). blobbasefee-unbounded-value: block.blobbasefee priced straight '
+     'into an outflow with no cap, so a blob-market spike scales the payout. '
+     'Gated to files that touch a blob opcode; a guarded use stays silent.'),
+    ('erc777_scan', 'audit_core.phases.p3_automated_triage.erc777_scan',
+     'Phase 3.1.64: ERC-777 hook reentrancy (the imBTC / Lendf.me vector), '
+     'where a line that reads like a benign ERC-20 transfer runs the '
+     'counterparty tokensReceived / tokensToSend hook before it returns. '
+     'erc777-hook-unauthenticated: a hook implementation that acts on its '
+     'arguments with no caller check, so anyone can call it directly and book '
+     'the credit for a deposit that never arrived. erc777-transfer-then-state: '
+     'a token transfer followed by a state write with no reentrancy guard, in a '
+     'file that already shows an ERC-777 surface. erc777-untrusted-token-lead: '
+     'the same shape on a caller-supplied token, emitted low/low as a '
+     'token-compatibility suspicion to confirm, not as a finding.'),
     ('attested_settlement_scan', 'audit_core.phases.p3_automated_triage.attested_settlement_scan',
      'Phase 3.1.49: off-chain-attested reward settlement / Merkle-distributor safety (live root swappable with no timelock/delay, which allows retroactive dilution/redirect, claim payout to msg.sender/arbitrary `to` instead of the proof-committed earner, index-only nullifier replayable across root updates, deadline-less unclaimed-funds sweep seizing valid claims).'),
     ('code_hygiene_scan', 'audit_core.phases.p3_automated_triage.code_hygiene_scan',
@@ -3123,6 +3324,95 @@ async def taint_scan(
     return await _write_and_return(p3 / "taint.json", result.to_dict(), ctx)
 
 
+def _fold_run_into_static_analysis(output_dir: Path, folded: dict) -> None:
+    """Write a producer's merged ``static-analysis.json`` payload back to disk.
+
+    The two declarative producers below write two artefacts: their own view, and
+    their rows merged into the shared p3 artefact so triage and severity see them
+    by the path every other detector already uses. ``_write_and_return`` covers
+    the first; this covers the second. (#3367)
+    """
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    sa_path.parent.mkdir(parents=True, exist_ok=True)
+    sa_path.write_text(json.dumps(folded, indent=2) + "\n")
+
+
+@mcp.tool()
+async def solql_query(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
+
+    Runs the ``logic/rules/solql_stdlib.dl`` predicate std-library over
+    structural facts extracted from the shape AST, so reentrancy, missing access
+    control and unchecked low-level transfers are declarative *queries* over
+    semantics rather than regex proximity, and every hit carries the ground facts
+    its rule fired on. The rows also fold into static-analysis.json, so they
+    reach triage and severity like any other detector. No optional binary: the
+    engine is the mandatory pure-Python Datalog one. An empty corpus is recorded
+    as skipped with the reason, because a query over zero facts derives zero rows
+    and that is not the same as a clean target. Writes
+    p3_automated_triage/solql.json. (#3367, #2067)
+    """
+    from audit_core.phases.p3_automated_triage.solql_query import (
+        fold_into_static_analysis,
+        run_solql_query,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_solql_query(r, scope=scope or None)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    _fold_run_into_static_analysis(
+        o, fold_into_static_analysis(existing or None, result, r))
+    return await _write_and_return(
+        p3 / "solql.json", _stamped("solql_query", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def negative_space(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.6 — The missing-mechanism family, by negation-as-failure.
+
+    Absence is a bug class of its own: a value node with no drain, a lock never
+    cleared, a mapping written and never read, a mapping read and never written,
+    a sensitive sink with no dominating guard, an oracle read with no staleness
+    check, a state-mutating entry with no pause gate. Facts are extracted from
+    the source and the seven rules of ``logic/rules/negative_space.dl`` decide,
+    each defect carrying the facts its rule fired on. The rows also fold into
+    static-analysis.json. Four of the seven rules had no fact producer anywhere in
+    the pipeline, so they derived nothing and were surfaced nowhere. Supply
+    value-flow-completeness.json first for p1's policy-intent decision, or a
+    deliberate burn is reported here as a stuck value; the artefact records that
+    limitation either way. An empty corpus is recorded as skipped with the
+    reason. Writes p3_automated_triage/negative-space.json. (#3367, #2071)
+    """
+    from audit_core.phases.p3_automated_triage.negative_space_family import (
+        fold_into_static_analysis,
+        run_negative_space,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    completeness = _upstream(
+        o, "p1_fingerprinting", "value-flow-completeness.json")
+    result = run_negative_space(
+        r, scope=scope or None, value_flow_completeness=completeness or None)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    _fold_run_into_static_analysis(
+        o, fold_into_static_analysis(existing or None, result, r))
+    return await _write_and_return(
+        p3 / "negative-space.json",
+        _stamped("negative_space", o, result.to_dict()), ctx)
+
+
 @mcp.tool()
 async def known_exploit_matching(
     repo: str,
@@ -3410,8 +3700,9 @@ async def lane_briefing(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
         recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
-        # Five producers that computed the right thing and were read by nothing;
-        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        # Fourteen producers that computed the right thing and were read by
+        # nothing; the briefing is where each becomes a lane lead.
+        # (#3316-#3319, #3324, #3368, #3370, #3377, #3378, #3391, #3396)
         surface_sweep=_upstream(o, "p4_manual_review", "surface-sweep.json") or None,
         async_composition=_upstream(
             o, "p4_manual_review", "async-composition.json",
@@ -3423,6 +3714,36 @@ async def lane_briefing(
             o, "p2_threat_modeling", "adversary-hypotheses.json",
         ) or None,
         taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
+        # The two p2 optimizers: the excess-privilege set becomes an
+        # access-control lead, the allocation makes each lane budget-aware.
+        # (#3377, #3378)
+        privilege=_upstream(
+            o, "p2_threat_modeling", "privilege-minimization.json",
+        ) or None,
+        allocation=_upstream(
+            o, "p2_threat_modeling", "review-allocation.json",
+        ) or None,
+        read_only_reentrancy=_upstream(
+            o, "p1_fingerprinting", "read-only-reentrancy.json",
+        ) or None,
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_upstream(
+            o, "p2_threat_modeling", "message-lifecycle.json",
+        ) or None,
+        oapp_misuse=_upstream(
+            o, "p2_threat_modeling", "oapp-integration-misuse.json",
+        ) or None,
+        config_interactions=_upstream(
+            o, "p2_threat_modeling", "config-interactions.json",
+        ) or None,
+        lifecycle_review=_upstream(
+            o, "p4_manual_review", "lifecycle-review.json",
+        ) or None,
+        value_flow_completeness=_upstream(
+            o, "p1_fingerprinting", "value-flow-completeness.json",
+        ) or None,
         output_dir=p4,
     )
     return await _write_and_return(
@@ -3461,6 +3782,57 @@ async def lane_convergence(
 
 
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
+
+
+def _shard_lane(p4: Path, lane_shard: str) -> str:
+    """The lane to shard this record under, decided **once** per call.
+
+    Resolved here and passed down rather than letting the recorder decide
+    again, so the tool and the recorder cannot disagree about whether the
+    shared artefact was written — which is what decides whether
+    `_notify_persisted` may read it back. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import shard_route
+
+    return shard_route(p4, lane_shard or "")
+
+
+async def _recorded(
+    path: Path, result: dict, lane_shard: str, ctx: Context | None,
+) -> dict:
+    """Return a recorder's result, reading the artefact back only if one exists.
+
+    A sharded record never touched *path*, so `_notify_persisted`'s fallback
+    would **create** the shared artefact out of shard rows that carry no
+    allocated id, and `merge_lane_shards` would then record them a second time.
+    The shard answer names the lane and the merge step instead.
+
+    The shard itself rides along because the caller needs the **shard-local
+    key** (`localId`) of the record it just wrote: that is the only handle it
+    has for a later `promote_to_exploit_candidate`, since the global `F-00N`
+    does not exist until the merge allocates it. Returning the typed collection
+    alone would have left a lane with no way to refer to its own finding. (#3330)
+    """
+    if not lane_shard:
+        return await _notify_persisted(path, result, ctx)
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        read_shard,
+        shard_path,
+        shard_to_dict,
+    )
+
+    p = shard_path(path.parent, lane_shard)
+    shard = read_shard(p)
+    return {
+        "sharded": True,
+        "laneShard": lane_shard,
+        "shardPath": str(p),
+        "mergeWith": "merge_lane_shards",
+        # The record you just wrote is the last entry; its `localId` is what a
+        # promotion in this lane must reference.
+        "shard": shard_to_dict(shard) if shard is not None else {},
+        "record": result,
+    }
 
 
 async def _notify_persisted(path: Path, fallback: dict, ctx: Context | None) -> dict:
@@ -3505,6 +3877,7 @@ async def add_finding(
     needsFuzz: bool | None = None,
     needsFormal: bool | None = None,
     finding_id: str = "",
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3516,6 +3889,12 @@ async def add_finding(
     Re-calling it for the same finding updates in place and overlays **only the
     fields you pass** — omit a field and its stored value survives, rather than
     being reset to a default. (#2351)
+
+    `lane_shard` records into that lane's own shard instead of the shared
+    artefact, for lanes running in separate containers: the artefact lock is a
+    per-host primitive, so it does not serialise them and appends would be lost
+    silently. Fold every shard in afterwards with `merge_lane_shards`, which is
+    where the ids are allocated. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_finding as _add_finding,
@@ -3523,8 +3902,10 @@ async def add_finding(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_finding(
         p4,
+        lane_shard=lane_shard,
         lane=lane,
         status=status,
         severity=severity,
@@ -3540,7 +3921,8 @@ async def add_finding(
         needsFormal=needsFormal,
         finding_id=finding_id,
     )
-    return await _notify_persisted(p4 / "findings.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "findings.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3553,6 +3935,7 @@ async def add_suspicious_site(
     severity: str | None = None,
     hypothesis: str | None = None,
     riskCluster: str | None = None,
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3560,6 +3943,9 @@ async def add_suspicious_site(
 
     Use when a code location is flagged but not yet a confirmed finding.
     These feed into Phase 5 fuzz and formal-verification targets.
+
+    `lane_shard` records into that lane's own shard for a distributed fan-out;
+    see `add_finding`. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_suspicious_site as _add_suspicious_site,
@@ -3567,8 +3953,10 @@ async def add_suspicious_site(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_suspicious_site(
         p4,
+        lane_shard=lane_shard,
         file=file,
         function=function,
         reason=reason,
@@ -3577,7 +3965,8 @@ async def add_suspicious_site(
         hypothesis=hypothesis,
         riskCluster=riskCluster,
     )
-    return await _notify_persisted(p4 / "suspicious-sites.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "suspicious-sites.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3589,12 +3978,18 @@ async def promote_to_exploit_candidate(
     attackPath: str,
     lane: str | None = None,
     readyForPoc: bool | None = None,
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 
     Marks a finding as ready for Phase 6 PoC construction.
+
+    Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
+    finding the same lane recorded: the global id does not exist until
+    `merge_lane_shards` allocates it, so promoting by a guessed `F-00N` would
+    point the candidate at whichever bug landed on that number. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         promote_to_exploit_candidate as _promote,
@@ -3602,8 +3997,10 @@ async def promote_to_exploit_candidate(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _promote(
         p4,
+        lane_shard=lane_shard,
         findingId=findingId,
         lane=lane,
         title=title,
@@ -3611,7 +4008,8 @@ async def promote_to_exploit_candidate(
         attackPath=attackPath,
         readyForPoc=readyForPoc,
     )
-    return await _notify_persisted(p4 / "exploit-candidates.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3621,6 +4019,7 @@ async def add_untested_invariant(
     category: str | None = None,
     source: str | None = None,
     invariant_id: str = "",
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3628,6 +4027,9 @@ async def add_untested_invariant(
 
     Invariants identified during review that were never tested.
     Hands off to Phase 5 for invariant discovery and fuzzing.
+
+    `lane_shard` records into that lane's own shard for a distributed fan-out;
+    see `add_finding`. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_untested_invariant as _add_untested,
@@ -3635,16 +4037,46 @@ async def add_untested_invariant(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_untested(
         p4,
+        lane_shard=lane_shard,
         description=description,
         category=category,
         source=source,
         invariant_id=invariant_id,
     )
-    return await _notify_persisted(
-        p4 / "untested-invariants.json", result.to_dict(), ctx,
+    return await _recorded(
+        p4 / "untested-invariants.json", result.to_dict(), lane_shard, ctx)
+
+
+@mcp.tool()
+async def merge_lane_shards(
+    repo: str,
+    keep_shards: bool = False,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.18 — Fold every per-lane shard into the shared p4 artefacts.
+
+    Run this **once, after the review lanes join**. It is the single writer: it
+    replays every shard through the ordinary recorders, so ids are allocated
+    here and only here, and a promotion that referenced a shard-local key is
+    rewritten to the id its finding actually got.
+
+    Needed because the artefact lock is a per-host primitive. Lanes in separate
+    containers are not serialised by it, and their read-modify-write appends
+    would drop findings silently, in the exact phase that produces them. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        merge_lane_shards as _merge,
     )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _merge(p4, clear=not keep_shards)
+    return await _write_and_return(
+        p4 / "lane-shard-merge.json", result.to_dict(), ctx)
 
 
 # ── Phase 5 Tools ──────────────────────────────────────────────────────
@@ -3744,6 +4176,11 @@ async def invariant_suite(
     separately as a fix-branch regression gate. When nothing is encodable it
     writes no Solidity at all and says so, because a suite of unimplemented
     bodies reads as coverage while asserting nothing. (#3313)
+
+    invariant-discharge.json is an ENFORCED input: a candidate z3 classified
+    tautological (checks nothing) or vacuous is dropped before it is encoded, and
+    a contingent one is encoded first. With z3 absent the discharge no-ops and
+    the pool is unfiltered, exactly as before. (#3369)
     """
     from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
         run_invariant_suite,
@@ -3752,9 +4189,13 @@ async def invariant_suite(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     consolidated = _upstream(o, "p5_dynamic_analysis", "invariants-consolidated.json")
+    discharge = _upstream(o, "p5_dynamic_analysis", "invariant-discharge.json")
     result = run_invariant_suite(
-        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5)
-    return await _write_and_return(p5 / "invariant-suite.json", result.to_dict(), ctx)
+        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5,
+        discharge=discharge or None)
+    return await _write_and_return(
+        p5 / "invariant-suite.json",
+        _stamped("invariant_suite", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -3804,28 +4245,40 @@ async def metamorphic(
     repo: str,
     output_dir: str | None = None,
     target: str | None = None,
+    relations: str | None = None,
     enable: bool = False,
     run_forge: bool = False,
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B.6 — Metamorphic relations (split-equivalence).
+    """Phase 5B.6 — Metamorphic relations (split / order / replay).
 
     A second oracle that needs no property stated in advance: transform the input
     sequence in a way that should not change the outcome, and assert it doesn't.
-    Shipped first is **split-equivalence** — one op of size N must credit the same
-    as N ops of size 1 — which catches rounding that favours one path, per-call
-    fee math, and precision loss.
+    Three relations, each with its own enforced structural precondition:
 
-    The precondition is enforced, not assumed: a numeric amount parameter that
-    flows to a ledger write, with the two legitimate exceptions (a minimum on the
-    amount, a tiered fee/rate) detected and the relation refused on those
-    functions with the reason recorded.
+    * **split-equivalence** — one op of size N must credit the same as N ops of
+      size 1. Catches rounding that favours one path, per-call fee math, and
+      precision loss. Refused where a minimum or a tiered fee makes splitting
+      legitimately non-equivalent.
+    * **order-independence** — two calls by two distinct actors into a
+      msg.sender-keyed ledger must commute. Catches ordering-dependent
+      accounting. Refused on price-moving swaps, rate/index updates, first-caller
+      bootstrap branches and capacity caps, which are order-dependent by design.
+      Directional (a one-unit value-extraction bound) where the credit path
+      divides, because bitwise equality would fire on correct truncating code.
+    * **replay-idempotence** — replaying an op the source marks consume-once
+      (a used/claimed flag, a nonce bump, a terminal lifecycle state from
+      state-machine-analysis.json) must leave the ledger where one call left it.
+      Catches double-claim / double-spend / a message id processed twice.
+      Refused on toggles, admin-gated ops, and sites with no readable ledger.
 
-    **`enable` defaults to False.** The relation's false-positive rate has not
-    been measured by execution across the corpus, and a relation that fires on
-    correct code is worse than no relation. With it off the relations are still
-    derived and reported so you can read what would be asserted. Writes
+    `relations` is an optional comma-separated subset (default: all three).
+
+    **`enable` defaults to False.** No relation's false-positive rate has been
+    measured by execution across the corpus, and a relation that fires on correct
+    code is worse than no relation. With it off the relations are still derived
+    and reported so you can read what would be asserted. Writes
     p5_dynamic_analysis/metamorphic.json.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -3851,6 +4304,13 @@ async def metamorphic(
     path, contract, text = best
     result = run_metamorphic_harness(
         r, target_contract=contract, import_path=path, source_text=text,
+        # replay-idempotence reuses p2's terminal-state transitions as
+        # consume-once markers rather than re-deriving lifecycle state. Absent,
+        # its own source scan is the fallback. (#3359)
+        state_machine=_upstream(
+            o, "p2_threat_modeling", "state-machine-analysis.json",
+        ),
+        families=_csv(relations),
         enabled=enable, execute=run_forge, skip_tools=skip_tools,
     )
     return await _write_and_return(
@@ -3877,11 +4337,18 @@ async def differential_harness(
 
     Mocks are written into the Foundry test tree (test/audit-core/mocks/) so they
     are compiled and executed, not inert artifacts. Which dimensions run is routed
-    from the token-compatibility matrix in composability.json; a dimension with no
+    from the token-compatibility matrix — token-compatibility.json, or the copy
+    embedded in composability.json; a dimension with no
     sound generic oracle (blocklist / pausable / rebasing, whose divergence IS the
     token's designed behaviour) gets a mock for hand-written tests but is not
     auto-asserted, and says so. A suite that did not execute is reported as
-    "not run", never as "no divergence". Writes
+    "not run", never as "no divergence".
+
+    When `scenario_seeds` has run, the p2 attack sequences are replayed against
+    each token pair before the injected call, so the differential reaches the
+    state a scenario describes rather than only the first call. Those tests are
+    named testDifferentialSeeded_*, so a seeded run is distinguishable from an
+    unseeded one in the results. Writes
     p5_dynamic_analysis/differential-harness.json.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -3891,20 +4358,218 @@ async def differential_harness(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    composability = _upstream(o, "p1_fingerprinting", "composability.json") or {}
-    token_compat = composability.get("tokenCompatibilityMatrix")
+    # Both homes of the matrix, resolved inside the harness: only the aggregate
+    # was read here, so a run of the dedicated `token_compatibility_matrix` tool
+    # routed nothing and every mock ran blindly. (#3391)
     result = differential_from_repo(
         r, gather_sources(r),
-        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        # The point of a differential is running IDENTICAL sequences against
+        # different tokens, so the sequences p2 enumerated belong here. (#3320)
+        seeds=_upstream(o, "p5_dynamic_analysis", "scenario-seeds.json"),
+        token_compat=_upstream(
+            o, "p1_fingerprinting", "token-compatibility.json",
+        ) or None,
+        composability=_upstream(
+            o, "p1_fingerprinting", "composability.json",
+        ) or None,
         target_name=target, execute=run_forge, skip_tools=skip_tools,
     )
     return await _write_and_return(p5 / "differential-harness.json", result, ctx)
 
 
 @mcp.tool()
+async def reference_differential(
+    repo: str,
+    output_dir: str | None = None,
+    target: str = "",
+    run_forge: bool = True,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
+
+    The dominant technique for math-heavy targets, and the one the invariant
+    stack structurally cannot reach: Karr, the zone and the octagon are all
+    linear, so `x * y = k` and `mulDiv` rounding escape every derived invariant.
+    Here the oracle is the OTHER implementation, so no invariant is needed at all.
+
+    Selects the side-effect-free numeric functions worth cross-checking (a
+    state-changing or externally-calling function is reported out-of-fragment
+    with the reason, not silently dropped), emits a Foundry suite that fuzzes an
+    input vector per function and records each on-chain result, and emits a
+    Python reference stub for YOU to author from the spec — Python `int` is
+    arbitrary-precision and `fractions.Fraction` is exact, so the reference does
+    not reproduce the target's rounding, and the divergence is the finding.
+
+    Diffing reports the diverging input, the rounding direction, and who it
+    favours (through rounding_scan's own caller-favourable rule); each diverging
+    input is emitted as a p6 PoC seed. Until the reference is authored the lane
+    reports `scaffolded`, which means NOTHING was compared — not "no divergence".
+    Writes p5_dynamic_analysis/reference-differential.json. (#3371)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        run_reference_differential,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_reference_differential(
+        r, gather_sources(r), target_name=target, execute=run_forge,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "reference-differential.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def scenario_seeds(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.8 — Compile p2 attack scenarios into fuzz SEED SEQUENCES.
+
+    `scenario_harness_generator` distils the threat-modelling artifacts into test
+    scenarios (44 from 15 artifacts on the reference run) and nothing compiled
+    them, while the p5 fuzzer explored blind. This lowers each scenario to an
+    ordered call sequence against the generated handler, so the campaign starts
+    from the attack shapes phase 2 enumerated instead of from a random walk. The
+    hand-authored solvency invariant found that run's Critical in a three-call
+    sequence; a seeded run reaches that deterministically.
+
+    A scenario that cannot be lowered is REPORTED with its reason, never silently
+    dropped — that is the failure mode that made the generated invariant suite
+    vacuous. Each step carries the driven function's ABI signature so
+    `differential_harness` can replay the identical sequences against its token
+    mocks. Writes p5_dynamic_analysis/scenario-seeds.json and, when a target is
+    resolvable, the deterministic replay suite into the Foundry test tree.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        seeds_from_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = seeds_from_repo(
+        r, gather_sources(r),
+        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
+        target_name=target,
+    )
+    return await _write_and_return(
+        p5 / "scenario-seeds.json", _stamped("scenario_seeds", o, result), ctx,
+    )
+
+
+def _int_series(value: str | list | None) -> list[int] | None:
+    """A coverage series from a CSV string or a list, or None when unsupplied.
+
+    None and [] are different answers here: None is "nobody said", [] is "an
+    empty series", and the concolic producer reports them differently because a
+    plateau nobody measured is not a plateau that did not happen. (#3367, #2112)
+    """
+    if value is None:
+        return None
+    items = value.split(",") if isinstance(value, str) else list(value)
+    out: list[int] = []
+    for item in items:
+        try:
+            out.append(int(str(item).strip()))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+@mcp.tool()
+async def monotonicity(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.7 — Decide per-variable monotonicity over the transition relation.
+
+    A reward index that only grows, a lastUpdateTime that never rewinds, a nonce
+    that only increments: the expected direction is frequently exactly what a
+    bug breaks. The dynamic miner catches a rewindable index only if the fuzzer
+    happened to produce the decreasing sequence; this decides it statically, by
+    abstracting the transition relation per storage variable and joining across
+    every entry point.
+
+    Three outputs, three consumers: `candidates` join the Houdini pool,
+    `reviewLeads` are p4 questions about a variable whose NAME promises a
+    direction the code does not hold, and `monitorSeeds` lower to p10 per-block
+    monitors. A variable the domain cannot speak about (assembly, delegatecall,
+    an unchecked block) is withheld with its reason rather than approximated,
+    and a pre-0.8 pragma skips the contract because a direction that holds only
+    until an overflow is not a direction. Writes
+    p3_automated_triage/monotonicity.json. (#3367, #3101)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        run_monotonicity,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_monotonicity(gather_sources(r))
+    return await _write_and_return(
+        p3 / "monotonicity.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def concolic_seeds(
+    repo: str,
+    output_dir: str | None = None,
+    coverage_history: str | list | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.9 — Solve for inputs that cross the branches the fuzzer never reached.
+
+    The invariant fuzzer stalls at a guard it will not stumble onto (a magic
+    value, a tight bound), the code behind it stays unexercised, and the
+    campaign still reports "no violations" from in front of the wall. This reads
+    the functions the coverage dashboard marks unreached, extracts each guard
+    that compares one parameter against a literal, and solves it, so the next
+    round starts from an input that crosses.
+
+    A plateau is a fact about a SERIES and nothing in the pipeline records a
+    per-round coverage series, so pass coverage_history after two or more fuzz
+    rounds. Without it the run reports `no-history`, which is deliberately not
+    the same as "coverage is still growing". An empty interval is reported as a
+    dead branch (unreachable code, a finding about the contract) and a guard
+    outside the interval fragment is reported for halmos / hevm rather than
+    dropped. Writes p5_dynamic_analysis/concolic-seeds.json. (#3367, #2112)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        run_concolic_seeds,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    history = _int_series(coverage_history)
+    result = run_concolic_seeds(
+        _upstream(o, "p8_reporting", "coverage.json") or None,
+        gather_sources(r),
+        coverage_history=history,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "concolic-seeds.json",
+        _stamped("concolic_seeds", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def derive_invariants(
     repo: str,
     output_dir: str | None = None,
+    rpc_url: str = "",
+    blocks: str | list | None = None,
+    tx_hashes: str | list | None = None,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
@@ -3917,19 +4582,87 @@ async def derive_invariants(
     Solidity expression where the invariant_library binds one. The machine-checkable
     candidates feed consolidate_invariants, and from there invariant_suite, so a
     declaratively-derived invariant becomes a runnable assertion. (#1986, #3313)
+
+    Also drives the DYNAMIC half, which had no supplier at all: observed states
+    (Foundry fuzz logs, plus block-delta and replayed fork-history sampling when
+    an archival `rpc_url` with `blocks` / `tx_hashes` is given) go to the miner,
+    the taint layer's state-write model gives Houdini its transitions, and the
+    taint-derived preconditions enter as seeds. Every mined seed stays
+    `verified: False` and is filtered by Houdini/discharge before it can become
+    an assertion; predicates over `fork-delta.json`'s changed surface are listed
+    as the priority fuzz targets. (#3353, #3354, #3361)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
         run_invariant_derivation,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
+        derivation_supply,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
-    result = run_invariant_derivation(r, gather_sources(r), fingerprint, value_flow)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    visualizations = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    fork_delta = _upstream(o, "p1_fingerprinting", "fork-delta.json")
+    sources = gather_sources(r)
+    supply, writes, seeds, changed = derivation_supply(
+        r, o, sources, scope=scope, visualizations=visualizations,
+        fork_delta=fork_delta, rpc_url=rpc_url,
+        blocks=[int(b) for b in (_json_list_param(blocks) or [])],
+        tx_hashes=[str(t) for t in (_json_list_param(tx_hashes) or [])],
+        skip_tools=skip_tools,
+    )
+    result = run_invariant_derivation(
+        r, sources, fingerprint, value_flow,
+        state_samples=list(supply.samples) or None,
+        ordered_samples=supply.ordered,
+        seeds=seeds,
+        writes_by_function=writes,
+        sample_provenance=supply.to_dict(),
+        changed_surface=changed,
+    )
     return await _write_and_return(
-        p5 / "invariant-derivation.json", result.to_dict(), ctx)
+        p5 / "invariant-derivation.json",
+        _stamped("derive_invariants", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def temporal_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Lower the design-level temporal properties onto the code.
+
+    The model-checking track verifies temporal properties on the ABSTRACT model;
+    nothing asked whether the implementation satisfies the same properties, and a
+    property that holds in the model and fails on the code is exactly the
+    high-value finding. This closes that gap by reusing the modelcheck property
+    vocabulary rather than inventing a second temporal language: a safety
+    predicate that binds entirely to public accessors becomes a ground Solidity
+    assertion, a liveness/reachability/deadlock property becomes a
+    handler-maintained aggregate checked to a bounded horizon, and a prose policy
+    is carried for review rather than given a fabricated expression. Nothing is
+    marked verified — the design verdict travels on designStatus and the code-level
+    answer comes from the harness. Feeds consolidate_invariants. Writes
+    p5_dynamic_analysis/temporal-invariants.json. (#3355)
+    """
+    from audit_core.phases.p5_dynamic_analysis.temporal_invariants import (
+        run_temporal_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    design = _upstream(o, "p2_threat_modeling", "design-model-check.json")
+    policies = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    result = run_temporal_invariants(
+        r, design_model_check=design, expected_policies=policies, output_dir=p5)
+    return await _write_and_return(
+        p5 / "temporal-invariants.json",
+        _stamped("temporal_invariants", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -3969,6 +4702,11 @@ async def consolidate_invariants(
             o, "p4_manual_review", "untested-invariants.json"),
         "invariant_derivation": _upstream(
             o, "p5_dynamic_analysis", "invariant-derivation.json"),
+        # The design-to-code lowering (#3355): without a reader here it would be
+        # another producer with no consumer, the failure the model-checking track
+        # spent a whole generation in.
+        "temporal_invariants": _upstream(
+            o, "p5_dynamic_analysis", "temporal-invariants.json"),
         # p6 runs after p5, so this is empty on a first pass and populated on a
         # re-run — which is exactly when the proven-violable set is wanted, as a
         # regression suite for the fix.
@@ -4018,9 +4756,107 @@ async def invariant_discharge(
     _primary = max(
         (t for _p, t in _srcs), key=len, default="",
     ) if _srcs else ""
-    result = run_invariant_discharge(derivation or None, _primary)
+    # The callee guarantees (#3364) that replace the opaque-call fresh real, so
+    # a candidate whose truth depends on an external call is decided under a
+    # named trust assumption instead of landing contingent. Absent, the
+    # abstraction is exactly the pre-#3365 one. (#3365)
+    contracts = _upstream(o, "p5_dynamic_analysis", "interface-contracts.json")
+    result = run_invariant_discharge(
+        derivation or None, _primary, interface_contracts=contracts or None)
     return await _write_and_return(
         p5 / "invariant-discharge.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def interface_contracts(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Pair every recorded assumption with the callee guarantee it needs.
+
+    audit-core collected assumptions from four producers (return-value
+    assumptions, the assumption-liveness ledger, per-boundary assumptions, the
+    token-compatibility matrix) and never paired one with a guarantee or
+    discharged it. This turns them into (component, assume, guarantee) triples
+    without re-detecting anything, then splits them two ways: an internal callee
+    is checked against its own body, so one that does not establish a caller's
+    assumption becomes a finding; an external callee's guarantee is
+    undischargeable by definition and becomes a residual trust assumption bound
+    for the p8 report. Anything undecided is surfaced, never silently
+    discharged. The machine-readable guarantees double as the cross-call
+    transition model invariant_discharge and Houdini consume in place of the
+    opaque-call abstraction. Writes
+    p5_dynamic_analysis/interface-contracts.json. (#3364)
+    """
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        run_interface_contracts,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    composability = _upstream(
+        o, "p1_fingerprinting", "composability-assumptions.json")
+    value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    token_compatibility = _upstream(
+        o, "p1_fingerprinting", "token-compatibility.json")
+    assumption_liveness = _upstream(
+        o, "p2_threat_modeling", "assumption-liveness.json")
+    threat_model = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    # Auditor-authored, not phase output: absent is the normal state on a run
+    # where nobody declared a callee guarantee.
+    overrides = _upstream(
+        o, "p5_dynamic_analysis", "interface-contract-overrides.json")
+    result = run_interface_contracts(
+        r,
+        composability=composability or None, value_flow=value_flow or None,
+        token_compatibility=token_compatibility or None,
+        assumption_liveness=assumption_liveness or None,
+        threat_model=threat_model or None, overrides=overrides or None,
+    )
+    return await _write_and_return(
+        p5 / "interface-contracts.json",
+        _stamped("interface_contracts", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def bridge_contracts(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
+
+    The replay and ordering harnesses check two instances against each other and
+    never state the interface itself as a contract, yet that is where the
+    expensive cross-chain bug lives: the destination assumes more than the
+    source guarantees. This pairs each packet field's destination assumption
+    (what the relayer relies on without re-checking) against its source
+    guarantee (what the emitting handler validates), from message-lifecycle.json
+    and cross-chain-code-scan.json. A field that is neither re-checked nor
+    validated is reported, and handed to the two-instance harness as the
+    adversary sequence that would witness it. When the emitting handler is not
+    in the audited tree the same gap becomes a residual cross-chain trust
+    assumption instead of a finding. Writes
+    p5_dynamic_analysis/bridge-interface-contracts.json. (#3366)
+    """
+    from audit_core.phases.p5_dynamic_analysis.bridge_contracts import (
+        run_bridge_contracts,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    lifecycle = _upstream(o, "p2_threat_modeling", "message-lifecycle.json")
+    code_scan = _upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json")
+    oapp = _upstream(o, "p2_threat_modeling", "oapp-integration-misuse.json")
+    result = run_bridge_contracts(
+        message_lifecycle=lifecycle or None,
+        cross_chain_code_scan=code_scan or None,
+        oapp_integration=oapp or None,
+    )
+    return await _write_and_return(
+        p5 / "bridge-interface-contracts.json",
+        _stamped("bridge_contracts", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -4055,6 +4891,11 @@ async def two_instance_harness(
         message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
         deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
         fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        # The bridge A-G mismatches (#3366): this harness is the only thing that
+        # can drive the adversary sequence that would witness one, so it takes
+        # them as input rather than leaving them in a sibling artifact.
+        bridge_contracts=_upstream(
+            o, "p5_dynamic_analysis", "bridge-interface-contracts.json") or None,
         output_dir=p5,
         skip_tools=skip_tools,
     )
@@ -4311,6 +5152,60 @@ async def mutation_test(
 
 
 @mcp.tool()
+async def invariant_kill_rate(
+    repo: str,
+    output_dir: str | None = None,
+    max_mutants: int = 60,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.10b — Mutation kill-rate of the GENERATED invariants.
+
+    `mutation_test` scores the **target's test suite**. This scores
+    **audit-core's own derived invariants**: it drives the same mutant plan
+    against the compiled invariant harness and reports which invariants kill
+    each mutant, an aggregate kill-rate, and a per-derivation-method breakdown.
+
+    Unlike corpus recall (#3305) it needs no labelled ground truth, so it is
+    measurable on any target at all. A mutant no invariant kills is a coverage
+    gap in the **derivation** — a lead to add a family or a manual invariant —
+    not a gap in the target's tests.
+
+    Cross-checks `invariant_discharge`: a candidate discharge calls a tautology
+    must kill zero mutants, and a divergence in either direction is flagged as a
+    bug in one of the two passes. `gate` names which derivation methods carry a
+    measured kill-rate, mirroring the #3304 false-positive-rate rule.
+
+    Offline-first: with no forge, no compiled harness or no mutants, the plan
+    and the invariants that WOULD run are still emitted and the score stays null
+    (unmeasured, never zero). Writes p5_dynamic_analysis/invariant-kill-rate.json.
+    (#3372)
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        run_invariant_kill_rate,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_invariant_kill_rate(
+        r,
+        mutation=_upstream(o, "p5_dynamic_analysis", "mutation-results.json") or None,
+        suite=_upstream(o, "p5_dynamic_analysis", "invariant-suite.json") or None,
+        consolidated=_upstream(
+            o, "p5_dynamic_analysis", "invariants-consolidated.json") or None,
+        derivation=_upstream(
+            o, "p5_dynamic_analysis", "invariant-derivation.json") or None,
+        discharge=_upstream(
+            o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
+        max_mutants=max_mutants,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "invariant-kill-rate.json",
+        _stamped("invariant_kill_rate", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def gas_dos_test(
     repo: str,
     output_dir: str | None = None,
@@ -4508,10 +5403,19 @@ async def exploit_prep(
     # is dropped before the report.
     rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     ss = _upstream(o, "p4_manual_review", "suspicious-sites.json")
+    # p2→p6: a design-level counterexample is the outline of a PoC (#2088, wired
+    # by #3362). Empty on every run without a model checker installed.
+    dmc = _upstream(o, "p2_threat_modeling", "design-model-check.json")
+    # p5→p6: a two-instance cross-chain break reaches the candidate stream
+    # attributed to the Sigma-invariant it broke, not as an anonymous property
+    # failure. (#3370)
+    tih = _upstream(o, "p5_dynamic_analysis", "two-instance-harness.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
         review_candidates=rc or None, suspicious_sites=ss or None,
+        design_model_check=dmc or None,
+        two_instance_harness=tih or None,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
@@ -4629,6 +5533,40 @@ async def profitability_ledger(
         repo=r, safety_factor=safety_factor, rpc=rpc, skip_tools=skip_tools,
     )
     return await _write_and_return(p6 / "profitability-ledger.json", result, ctx)
+
+
+@mcp.tool()
+async def exploit_frontier(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.9 — Pareto frontier over the exploit set (profit, capital, detectability).
+
+    `optimal_exploit_chains` and `economic_optimum` scalarize to net profit and
+    return one winner. This returns the whole non-dominated set, so the reader
+    sees the trade-off surface instead of one arbitrary point on it: the biggest
+    payout, the one that needs the least capital, and the quietest, all at once.
+
+    Profit and capital are measured, from the profitability ledger.
+    Detectability is NOT measured anywhere in the pipeline, so it is a structural
+    proxy over the chain's own steps and every row carries the basis for its
+    score. A chain with no ledger row is reported as unranked, never priced at
+    zero, because a free attack dominates every real one. Writes
+    p6_exploit_development/exploit-frontier.json. (#3367, #2095)
+    """
+    from audit_core.phases.p6_exploit_development.exploit_frontier import (
+        run_exploit_frontier,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
+    ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
+    result = run_exploit_frontier(chains or None, ledger or None)
+    return await _write_and_return(
+        p6 / "exploit-frontier.json",
+        _stamped("exploit_frontier", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -5532,9 +6470,20 @@ async def report_write(
     # p1 value-flow weird-ERC20 / token-compatibility analysis — folded into
     # report.json's tokenCompatibility section; absent → clean no-op (#1297)
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    # p2.12 mitigation cut-set — the "these N guards break M paths" section;
+    # absent → clean no-op (#3376)
+    cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
+    # The assume-guarantee residue (#3364/#3366). An external callee's guarantee
+    # and a counterparty chain's emitting handler are undischargeable by
+    # definition, so the client report is the only place those assumptions can
+    # do any good. Absent → clean no-op. (#3307)
+    ifc = _upstream(o, "p5_dynamic_analysis", "interface-contracts.json")
+    brc = _upstream(o, "p5_dynamic_analysis", "bridge-interface-contracts.json")
     result = run_manual_report_writing(
         r, rp, rv, triaged, vf, scope, fp, tm,
-        exploit_chains=ec, value_flow=value_flow, output_dir=p8,
+        exploit_chains=ec, value_flow=value_flow,
+        mitigation_cutset=cutset,
+        interface_contracts=ifc, bridge_contracts=brc, output_dir=p8,
     )
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _upstream(o, "p8_reporting", "report.json")
@@ -5607,6 +6556,43 @@ async def disclosure(
 
 
 @mcp.tool()
+async def autofix_patch(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 9.6 — Mechanical remediations as unified diffs, emitted not applied.
+
+    For the mechanical subset of a recommendation (swap tx.origin for
+    msg.sender, check a low-level send, route a transfer through SafeERC20) the
+    fix is a structural rewrite a machine can apply exactly, and it has always
+    shipped as prose a human retypes.
+
+    A rule fires ONLY where a reported finding for that file names the class, so
+    a clean file is never rewritten for containing a matching string. Nothing is
+    applied: a text pattern cannot tell a real tx.origin check from one in a
+    comment, and a fix the audit applied is a fix the audit cannot then verify
+    independently. Review each diff, apply it yourself, re-run
+    remediation-check. Comby / ast-grep make the rewrite AST-precise where
+    installed; absent, the pure-Python applier still produces the patch and the
+    artefact says which ran. Writes p9_remediation/autofix-patch.json.
+    (#3367, #2098)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p9_remediation.autofix_patch import run_autofix_patch
+
+    r, o = _resolve(repo, output_dir)
+    p9 = o / "p9_remediation"
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = run_autofix_patch(
+        report or None, gather_sources(r), skip_tools=skip_tools)
+    return await _write_and_return(
+        p9 / "autofix-patch.json",
+        _stamped("autofix_patch", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def remediation_check(
     repo: str,
     output_dir: str | None = None,
@@ -5633,6 +6619,9 @@ async def remediation_check(
     # Parity with the CLI: validated-findings.json carries the PoCs that
     # verify_fixes re-executes; without it the MCP path skips PoC re-run.
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
+    # absent → clean no-op. (#3376)
+    cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
     # Degrade like the CLI does: `deployment_info` is optional by construction
     # (`verify_deployment({})` returns an all-unverified block by design,
     # #1223), so a missing or malformed file must not abort the whole phase.
@@ -5662,6 +6651,7 @@ async def remediation_check(
         triage_results=triage,
         validated_findings=validated,
         prior_review=(existing_rem or {}).get("review"),
+        mitigation_cutset=cutset or None,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,
@@ -5845,9 +6835,13 @@ async def monitor_scaffold(
     # from report.deployment.addresses, mirroring the CLI (#1740): without it the
     # MCP path silently produces weaker Sentinel configs than the CLI.
     report = _upstream(o, "p8_reporting", "report.json")
+    # 10.8's compiled configs become real files here: a Forta manifest or a
+    # Sentinel config is only a deployable watcher once it is on disk. Absent
+    # (the tool did not run) is a clean no-op. (#3367)
+    compiled = _upstream(o, "p10_monitoring", "compiled-monitors.json")
     scaffolds, workflow = run_semi_automated_monitoring(
         r, monitoring, invariants=invariants, scope=scope,
-        report=report, output_dir=p10,
+        report=report, compiled_monitors=compiled or None, output_dir=p10,
     )
     monitoring = monitoring or {}
     monitoring["scaffolds"] = [asdict(s) for s in scaffolds]
@@ -5857,6 +6851,152 @@ async def monitor_scaffold(
     ca["reAuditWorkflow"] = asdict(workflow)
     monitoring["continuousAudit"] = ca
     return await _write_and_return(p10 / "monitoring.json", monitoring, ctx)
+
+
+@mcp.tool()
+async def invariant_monitor(
+    repo: str,
+    output_dir: str | None = None,
+    severity: str = "high",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.6 — Lower each p2 invariant to a runtime monitor pattern.
+
+    An invariant P holds in every reachable state, so its violation is exactly
+    the shape a monitor watches for: this emits one per-block check per
+    comparison the invariant makes, firing when the audited property breaks.
+    Every pattern cites the invariant it enforces, so the production check
+    cannot drift from what the audit assumed. Only an invariant carrying a
+    machine-checkable expression lowers; a prose-only one is reported with that
+    reason rather than dropped, because an unwatchable property is a coverage
+    gap. Shares monitor-patterns.json with exploit-monitor and preserves its
+    rows. Writes p10_monitoring/monitor-patterns.json. (#3367, #2115)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_invariant_monitors,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    existing = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_invariant_monitors(
+        invariants or None, existing=existing or None, severity=severity,
+    )
+    return await _write_and_return(
+        p10 / "monitor-patterns.json",
+        _stamped("invariant_monitor", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def exploit_monitor(
+    repo: str,
+    output_dir: str | None = None,
+    severity: str = "critical",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.7 — Lower each demonstrated p6 exploit to a detection pattern.
+
+    A proven exploit is a detection pattern: its call sequence becomes an
+    ordered event sequence within a block window, correlated on the shared
+    victim so an unrelated interleaving does not alert. Reads the exploit chains
+    and the validated findings, so the highest-signal p10 detectors come from
+    what the audit actually demonstrated instead of being hand-written. A record
+    naming no call is reported with that reason, never silently skipped. Shares
+    monitor-patterns.json with invariant-monitor and preserves its rows. Writes
+    p10_monitoring/monitor-patterns.json. (#3367, #2116)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_exploit_monitors,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    existing = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_exploit_monitors(
+        chains or None, validated or None,
+        existing=existing or None, severity=severity,
+    )
+    return await _write_and_return(
+        p10 / "monitor-patterns.json",
+        _stamped("exploit_monitor", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def monitor_compile(
+    repo: str,
+    output_dir: str | None = None,
+    backends: str = "forta,defender,tenderly",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.8 — Compile the monitor patterns to Forta / Defender / Tenderly.
+
+    Turns each lowered pattern into the backend's own configuration: a Forta
+    detection-bot manifest, an OpenZeppelin Defender Sentinel, or a Tenderly
+    Web3 Action. A multi-event pattern is not expressible in any of the three
+    declarative triggers, so it also gets a stateful-handler skeleton. Chain ids
+    and watched addresses come from scope.json and the report's deployment
+    block, so the emitted config names real contracts. Generating never needs
+    credentials; whether each backend can be *deployed* to from this
+    environment is recorded per backend with the env var to set. Writes
+    p10_monitoring/compiled-monitors.json. (#3367, #2114)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_monitor_compile,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = run_monitor_compile(
+        patterns or None, backends=backends,
+        scope=scope or None, report=report or None,
+    )
+    return await _write_and_return(
+        p10 / "compiled-monitors.json",
+        _stamped("monitor_compile", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def monitor_placement(
+    repo: str,
+    output_dir: str | None = None,
+    budget: int = 10,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.9 — Choose the monitor set that covers the most value under a budget.
+
+    Which monitors to run has always been picked by hand. Under a finite budget
+    of on-chain reads and alert volume it is a budgeted maximum-coverage
+    problem: each candidate covers a set of value flows at a cost, and the
+    answer is the set that covers the most within budget.
+
+    The value flows come from value-flow.json and are measured. The cost is NOT
+    measured anywhere; it is a proxy from the monitor's type, and every row
+    carries the basis. A flow no monitor names is reported UNCOVERED rather than
+    assumed watched, and the artefact distinguishes "no monitor covers this"
+    from "a monitor covers it but the budget did not reach it" because those
+    call for opposite actions. Writes p10_monitoring/monitor-placement.json.
+    (#3367, #2092)
+    """
+    from audit_core.phases.p10_monitoring.monitor_placement import (
+        run_monitor_placement,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_monitor_placement(
+        vf or None, monitoring or None, patterns or None, budget=budget)
+    return await _write_and_return(
+        p10 / "monitor-placement.json",
+        _stamped("monitor_placement", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6070,6 +7210,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "sbom.json": ("p0_scoping", "Software bill of materials for the dependency tree"),
     "engagement-terms.json": ("p0_scoping", "Rules of engagement + RoE gate"),
     "intake.json": ("p0_scoping", "Client intake questionnaire + readiness gate"),
+    "rule-equivalence.json": ("p0_scoping", "Datalog rule packs checked against their goldens, and against souffle when present (#2078)"),
     "composability.json": ("p1_fingerprinting", "Composability / integration surface"),
     "composability-assumptions.json": ("p1_fingerprinting", "External-call return-value assumptions"),
     "token-compatibility.json": ("p1_fingerprinting", "Weird-ERC20 compatibility matrix"),
@@ -6082,14 +7223,25 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "zk-provenance.json": ("p1_fingerprinting", "ZK circuit / verifier provenance"),
     "known-exploit-matches.json": ("p1_fingerprinting", "Matches against historical DeFi exploits"),
     "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
+    "mitigation-cutset.json": ("p2_threat_modeling", "Minimal mitigation cut-set: the smallest guard set that breaks every enumerated attack path, ranked by paths severed (#3376)"),
+    "privilege-minimization.json": ("p2_threat_modeling", "Least privilege: capabilities a role holds that no code-enforced path requires, ranked by blast radius (#3377)"),
+    "review-allocation.json": ("p2_threat_modeling", "Review-effort allocation: risk-weighted budget per lane/locus under a reviewer-hour budget (#3378)"),
     "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
     "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
     "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
+    "solql.json": ("p3_automated_triage", "SolQL-lite declarative detector results over the AST fact schema, with why-provenance (#2067)"),
+    "negative-space.json": ("p3_automated_triage", "The missing-mechanism family: a required mechanism is absent, derived by negation-as-failure (#2071)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
     "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
+    "temporal-invariants.json": ("p5_dynamic_analysis", "The design-level temporal properties lowered onto the code: ground assertions, handler-maintained aggregates, and what stays a review item"),
     "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
+    "concolic-seeds.json": (
+        "p5_dynamic_analysis",
+        "Concolic seeds: inputs solved for the branches a fuzz campaign never reached",
+    ),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
+    "reference-differential.json": ("p5_dynamic_analysis", "Reference-implementation differential: the target's math re-implemented independently in exact arithmetic and diffed, so the oracle is the other implementation and no invariant is needed"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
     "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),
@@ -6116,7 +7268,12 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "assumption-liveness.json": ("p2_threat_modeling", "Assumption liveness: ledger, scenarios, status tracking"),
     "scenario-harnesses.json": ("p2_threat_modeling", "Scenario harnesses: generated test scenarios from threat model"),
     "state-machine-analysis.json": ("p2_threat_modeling", "State machine analysis: enum-based FSMs, transitions, risks"),
+    "design-model-check.json": ("p2_threat_modeling", "Design-level model check: extracted transition system, temporal properties + checker verdicts, AG(EF exit) reachability and permanent-lock leads, PoC seeds for p6, model-verified seeds for p5"),
     "static-analysis.json": ("p3_automated_triage", "Static analysis: tool runs and findings"),
+    "monotonicity.json": (
+        "p3_automated_triage",
+        "Monotonicity domain: per-variable direction verdicts, Houdini candidates, p4 leads and p10 monitor seeds",
+    ),
     "triage.json": ("p3_automated_triage", "Triage: confirmed, suspicious, dismissed"),
     "coverage-analysis.json": ("p3_automated_triage", "Coverage: line/branch/function gaps"),
     "visualizations.json": ("p1_fingerprinting", "Visualizations: call graphs, inheritance, control flow, decompilations"),
@@ -6132,11 +7289,15 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "suspicious-sites.json": ("p4_manual_review", "Suspicious sites: not yet confirmed, manual triage"),
     "exploit-candidates.json": ("p4_manual_review", "Exploit candidates: ready for Phase 6 PoC construction"),
     "untested-invariants.json": ("p4_manual_review", "Untested invariants: need dynamic testing in Phase 5"),
+    "lane-shard-merge.json": ("p4_manual_review", "What the single-writer merge folded back in from the per-lane shards, and any shard it could NOT read (#3330)"),
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "two-instance-harness.json": ("p5_dynamic_analysis", "Two-instance adversarial cross-chain harness scaffold: 2 instances + a controllable relayer asserting the Σ cross-instance invariants (#1977)"),
+    "interface-contracts.json": ("p5_dynamic_analysis", "Interface contracts: the assumption inventory as (component, assume, guarantee) triples, discharged on internal callees and surfaced as residual trust assumptions on external ones (#3364)"),
+    "bridge-interface-contracts.json": ("p5_dynamic_analysis", "Bridge interface as an assume-guarantee pair: each destination assumption paired with the source guarantee that should cover it, and the mismatches handed to the two-instance harness (#3366)"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
+    "invariant-kill-rate.json": ("p5_dynamic_analysis", "Mutation kill-rate of the GENERATED invariants: the derivation layer's score, not the suite's (#3372)"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
     "incentive-simulation.json": ("p5_dynamic_analysis", "Incentive / agent-strategy simulation (class 22): surfaced strategies"),
     "fork-testing.json": ("p5_dynamic_analysis", "Fork testing: bound addresses, scenarios, harness"),
@@ -6146,6 +7307,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
+    "exploit-frontier.json": (
+        "p6_exploit_development",
+        "Pareto frontier over the exploit set (profit, capital, detectability)",
+    ),
     "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
@@ -6170,8 +7335,18 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "coverage.json": ("p8_reporting", "Coverage dashboard: per-contract matrix over static/manual/fuzz/invariant/mutation/monitor tiers with gaps"),
     "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
+    "autofix-patch.json": (
+        "p9_remediation",
+        "Mechanical remediation patches as unified diffs, emitted for review not applied",
+    ),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
+    "monitor-placement.json": (
+        "p10_monitoring",
+        "Budgeted monitor placement: chosen set, cost, and the flows left unwatched",
+    ),
+    "monitor-patterns.json": ("p10_monitoring", "Runtime monitor patterns lowered from the p2 invariants and the p6 proven exploits, with what could not be lowered and why (#3367)"),
+    "compiled-monitors.json": ("p10_monitoring", "The monitor patterns compiled to Forta / Defender / Tenderly configurations, with per-backend deployability (#3367)"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
     "scope-conflicts.json": ("p0_scoping", "Scope conflicts: out-of-scope references, dependency reconciliation, boundary suggestions"),
     "scope-signoff.json": ("p0_scoping", "Scope sign-off: agreed in-scope set, out-of-scope acknowledgements, assumptions"),
@@ -7072,7 +8247,11 @@ def check_external_server_env(name: str | None = None) -> dict:
 
 
 @mcp.tool()
-def tools_report(deep: bool = False) -> dict:
+def tools_report(
+    deep: bool = False,
+    repo: str | None = None,
+    output_dir: str | None = None,
+) -> dict:
     """Report which optional external tools are installed on PATH.
 
     The framework orchestrates ~40 optional analysis tools that degrade
@@ -7083,14 +8262,25 @@ def tools_report(deep: bool = False) -> dict:
     With *deep*, each present binary is additionally run once to check it can
     start, so an installed-but-crashing tool reports missing with an ``error``
     instead of ✓. Costs one subprocess per tool.
-    """
-    from audit_core.tools_report import report_dict
 
+    Pass *repo* to also answer the TARGET's half of the phase reconciliation:
+    the p1 bytecode suite (Heimdall / EVMole / evm-cfg-builder / Ethersolve)
+    applies only to a source-less target, so on a repo that ships Solidity those
+    entries come back `applicability: not-applicable` with the reason recorded,
+    instead of the auditor hand-answering them on every run. Without *repo* a
+    conditional tool reports `undetermined` — never applicable, never N/A.
+    """
+    from audit_core.tools_report import report_dict, target_facts
+
+    facts = None
+    if repo:
+        r, o = _resolve(repo, output_dir)
+        facts = target_facts(r, _upstream(o, "p0_scoping", "scope.json") or None)
     # `deep` additionally runs each present binary once to check it can start,
     # which catches a tool that answers PATH and then crashes. It costs a
     # subprocess per tool, so it is opt-in here to stay inside the MCP call
     # budget; the CLI (`audit-core tools`) runs it by default.
-    return report_dict(deep=deep)
+    return report_dict(deep=deep, target=facts)
 
 
 # ── Phase-based tool gating (see audit_core.mcp_phases) ─────────────────────

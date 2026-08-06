@@ -364,3 +364,94 @@ def parse(text: str, *, name: str | None = None, severity: str = "high") -> Even
 def render(pattern: EventPattern) -> str:
     """Render an :class:`EventPattern` back to its canonical DSL text."""
     return str(pattern.body)
+
+
+# ---------------------------------------------------------------------------
+# Rehydration — the inverse ``to_dict`` never had
+# ---------------------------------------------------------------------------
+#
+# Every node serialised itself and nothing could read one back. That is why the
+# three modules of this track could never compose: #2115 and #2116 lower an
+# invariant / an exploit scenario to an EventPattern, but the moment that
+# pattern was written to an artifact it arrived at #2114's compiler as an inert
+# dict, and the compiler takes an EventPattern. So the "analysis to runtime
+# monitor" chain had no joint, and each module could only ever be called from a
+# test that held the objects in memory. Round-tripping the IR through the
+# artifact boundary is what makes the chain a chain. (#3367)
+
+
+def _constraints_from(raw: object) -> tuple[Constraint, ...]:
+    out: list[Constraint] = []
+    for item in raw if isinstance(raw, list) else ():
+        if not isinstance(item, dict):
+            raise ValueError(f"malformed constraint: {item!r}")
+        out.append(Constraint(
+            str(item.get("field", "")), str(item.get("op", "")),
+            str(item.get("value", "")),
+        ))
+    return tuple(out)
+
+
+def _window_from(raw: object) -> Window | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"malformed window: {raw!r}")
+    return Window(int(raw.get("amount", 0)), str(raw.get("unit", "blocks")))
+
+
+def pattern_from_dict(node: object) -> Pattern:
+    """Rebuild a :class:`Pattern` from its :meth:`to_dict` form.
+
+    Raises ``ValueError`` on an unknown or malformed node. That is deliberate:
+    a caller must report a pattern it cannot rebuild, with the reason, rather
+    than drop it. A monitor that vanishes between the lowering and the compiler
+    is a monitor nobody knows is missing.
+    """
+    if not isinstance(node, dict):
+        raise ValueError(f"not a pattern node: {node!r}")
+    kind = str(node.get("kind", ""))
+    if kind == "event":
+        return EventMatch(
+            str(node.get("event", "")), _constraints_from(node.get("constraints")),
+        )
+    if kind == "sequence":
+        steps = node.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("sequence node carries no steps")
+        return Sequence(
+            tuple(pattern_from_dict(s) for s in steps),
+            _window_from(node.get("window")),
+        )
+    if kind == "aggregate":
+        return Aggregate(
+            str(node.get("event", "")), str(node.get("func", "")),
+            str(node.get("op", "")), str(node.get("threshold", "")),
+            str(node.get("field", "*")), _window_from(node.get("window")),
+        )
+    if kind == "correlation":
+        keys = node.get("keys")
+        return Correlation(
+            pattern_from_dict(node.get("body")),
+            tuple(str(k) for k in keys) if isinstance(keys, list) else (),
+        )
+    raise ValueError(f"unknown pattern node kind: {kind!r}")
+
+
+def event_pattern_from_dict(data: object) -> EventPattern:
+    """Rebuild a whole :class:`EventPattern`, provenance included.
+
+    The provenance is the point: it names the invariant, finding or
+    counterexample the monitor came from, so a compiled backend config can still
+    cite the audited property after the round trip.
+    """
+    if not isinstance(data, dict):
+        raise ValueError(f"not an event pattern: {data!r}")
+    provenance = data.get("provenance")
+    return EventPattern(
+        name=str(data.get("name", "")),
+        body=pattern_from_dict(data.get("body")),
+        severity=str(data.get("severity", "high")),
+        description=str(data.get("description", "")),
+        provenance=dict(provenance) if isinstance(provenance, dict) else {},
+    )

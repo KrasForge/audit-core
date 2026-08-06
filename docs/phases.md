@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 236 MCP tools
-and 235 core CLI subcommands, or 386 with the 11 non-EVM packs, including 70
+sequences the tools and interprets the artifacts. The surface is large: 260 MCP tools
+and 259 core CLI subcommands, or 391 with the 11 non-EVM packs, including 72
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -50,7 +50,7 @@ source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
   phase you are in. The `core` group of control and cross-phase utilities is always on.
   Nothing is ever removed, and a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups, and you can also start pre-gated with `--phase p3` or
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 70 `*_scan` producers
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 72 `*_scan` producers
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups that you opt into only for a
   targeted single-scanner re-run, and `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -123,11 +123,12 @@ rather than discovered as a silently degraded phase later.
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection, writes `target-profile.json` |
 | `effort_estimate`, `sbom`, `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
 | `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
+| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against `souffle` when the binary is present, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
 
 **Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
 **Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
 `effort-estimate.json`, `sbom.json`, `deployment-set.json`, `engagement-terms.json`,
-`intake.json`, `scope-conflicts.json`, `scope-signoff.json`. See [artifacts](artifacts.md)
+`intake.json`, `scope-conflicts.json`, `scope-signoff.json`, `rule-equivalence.json`. See [artifacts](artifacts.md)
 for the schema of every file this phase reads and writes.
 
 **Subagents.** `scope-analyst` fans out to `provenance-analyst` (commit integrity, dependency
@@ -222,8 +223,11 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `review_planning` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) |
 | `checklist` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `adversary_hypotheses` | Ranked adversary hypotheses, writes `adversary-hypotheses.json` |
+| `mitigation_cutset` | After `attack_scenarios`: the smallest guard set that breaks every enumerated attack path, ranked by paths severed. Feeds the p9 fix order and the p8 report |
+| `privilege_minimization` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane |
+| `review_allocation` | After `review_planning`: spend `budget_hours` on the highest risk-weighted loci. Feeds the p4 lane briefing |
 | `threat_outputs` | Consolidate everything into the final `threat-model.json` |
-| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios, and `design_model_check` for the design-level temporal/reachability pass. |
 
 > **An invariant without an `expression` is never checked.** `spec_reconstruction`
 > writes prose; `invariant_suite` (p5) can only compile an invariant that also carries
@@ -266,7 +270,7 @@ p7 can dispute bounty claims later.
 
 ## p3: Automated triage (`p3_automated_triage/`)
 
-**Purpose.** Run the wrapped static analyzers + the 70 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the 72 source-level `*_scan`
 detectors, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
@@ -283,10 +287,13 @@ FP-classify into a risk-ordered manual-review queue.
 | `triage_workflow` | Dedup, cluster, FP-classify, writes `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, …: opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
 | Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP |
+| `solql_query` | SolQL-lite declarative detectors over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
+| `negative_space` | The missing-mechanism family by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json`. Advisory, so it is a standalone pass rather than part of the curated `scan_all` sweep |
 
 **Consumes:** `p1_fingerprinting/*.json`, `p2_threat_modeling/*.json`.
 **Produces:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`),
-`coverage-analysis.json`, `known-exploit-matches.json`. See [artifacts](artifacts.md) for the
+`coverage-analysis.json`, `known-exploit-matches.json`, `solql.json`,
+`negative-space.json`. See [artifacts](artifacts.md) for the
 schema of every file this phase reads and writes.
 
 **Subagents.** `triage-analyst` (dedup, TP/FP split, read the cited `file:line`), then hands off to
@@ -326,6 +333,7 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose-then-apply bridge for finding write-ups |
 | `lane_briefing` | Each lane's slice of the target, derived from its own source with the `file:line` that produced every lead, so a lane starts from evidence rather than a generic lens |
 | `lane_convergence` | Clusters findings that several lanes reached independently, so agreement between lanes is visible instead of arriving as duplicates |
+| `merge_lane_shards` | Folds every per-lane shard into the shared p4 artefacts as the **single writer**, allocating every id once. Needed only when the lanes run in separate containers: the recorders' `artifact_lock` is a per-host primitive, so it does not serialise them (#3330) |
 
 **Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
 `review_planning`), the triaged queue from `p3_automated_triage/triage.json`,
@@ -333,14 +341,18 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 **Produces:** `review-prep.json`, `review-workspace.json`, `surface-sweep.json`,
 `business-logic-review.json`, `lifecycle-review.json`, `async-composition.json`,
 `findings.json`, `suspicious-sites.json`, `exploit-candidates.json`,
-`untested-invariants.json`. See [artifacts](artifacts.md) for the schema of every
-file this phase reads and writes.
+`untested-invariants.json`, `lane-shard-merge.json` (only after a distributed
+fan-out). See [artifacts](artifacts.md) for the schema of every file this phase
+reads and writes.
 
-**Subagents (review lanes).** `manual-reviewer` fans out in parallel to nine lane
+**Subagents (review lanes).** `manual-reviewer` fans out in parallel to ten lane
 specialists, then dedups and consolidates: `access-control-reviewer`,
 `accounting-reviewer`, `oracle-pricing-reviewer`, `reentrancy-composition-reviewer`,
 `upgradeability-reviewer`, `cross-chain-reviewer`, `mev-ordering-reviewer`,
-`business-logic-reviewer`, `spec-conformance-reviewer`. See
+`business-logic-reviewer`, `spec-conformance-reviewer`,
+`account-abstraction-reviewer`. The last two of those are conditional:
+`cross-chain-reviewer` on a bridge/messaging surface, `account-abstraction-reviewer`
+on an ERC-4337 / ERC-6900 / ERC-7579 / EIP-7702 / Safe-module surface. See
 [subagents](subagents.md) for each lane's brief and least-privilege tool scope.
 
 **Tools.** The table above names the load-bearing tools. The phase's full MCP/CLI surface
@@ -371,7 +383,7 @@ drive the fuzzers/provers, and triage counterexamples into confirmed findings.
 | Prep / workspace | `test_prep`, `test_workspace`, `test_results` |
 | Invariant suite | `gen_invariants` (emits a runnable Foundry invariant suite under `<repo>/test/audit-core/`, seeded from the protocol's real actors/functions/invariants) |
 | Symbolic / formal | `halmos_check`, `certora_prep`, `scribble_arm`, `formal_verify` (`smtcheck` moved to p3: what it emits is per-line triage, not a property discharge) |
-| Robustness | `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim` |
+| Robustness | `mutation_test`, `invariant_kill_rate`, `gas_dos_test`, `fork_test`, `incentive_sim` |
 | Fuzzing | **baseline: Foundry's built-in invariant fuzzer** (`test_results` runs `forge test` over the generated suite, needs only `forge`, no echidna/medusa/halmos). Echidna / medusa layer on deeper campaigns via `test_workspace` when present |
 
 **Consumes:** invariants/untested properties from `p2_threat_modeling/invariants.json` and
@@ -581,14 +593,19 @@ post-deployment monitors, the incident-response runbook, and continuous re-audit
 | Tool | What it does |
 |---|---|
 | `monitoring_setup` | Derive the operated monitor set (coverage, named owners, on-call, thresholds) from `remediation.json` into `monitoring.json` |
-| `monitor_scaffold` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
+| `invariant_monitor` | Lower each p2 invariant to a per-block runtime monitor that fires when the audited property breaks, into `monitor-patterns.json` |
+| `exploit_monitor` | Lower each demonstrated p6 exploit to the correlated event sequence that is its on-chain signature, into `monitor-patterns.json` |
+| `monitor_compile` | Compile those patterns to Forta / OZ Defender / Tenderly configurations, into `compiled-monitors.json` |
+| `monitor_scaffold` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/`, including a file per compiled config |
 | `reaudit_delta` | Wire diff-detection against the audited baseline. Classify each change as no-op, targeted diff-audit, or full re-scope, and write `reaudit-delta.json` |
 | `monitor_finalize` | IR-readiness sign-off + bug-bounty triage/SLA, finalizes `monitoring.json` |
 
 **Consumes:** `p9_remediation/remediation.json` (deployed baseline + coverage source),
-`p2_threat_modeling/` (boundaries, invariants), `p1_fingerprinting/` (value-flow), and the
+`p2_threat_modeling/` (boundaries, invariants), `p6_exploit_development/` (the proven
+exploits the detection patterns watch for), `p1_fingerprinting/` (value-flow), and the
 deployed addresses/chains (ask the user for these).
-**Produces:** `monitoring.json`, `reaudit-delta.json`, plus a `scaffolds/` directory. See
+**Produces:** `monitoring.json`, `monitor-patterns.json`, `compiled-monitors.json`,
+`reaudit-delta.json`, plus a `scaffolds/` directory. See
 [artifacts](artifacts.md) for the schema of every file this phase reads and writes.
 
 **Subagents.** `monitoring-engineer` fans out to `ir-runbook-engineer` (pause drill,

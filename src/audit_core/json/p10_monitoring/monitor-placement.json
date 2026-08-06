@@ -1,0 +1,44 @@
+{
+  "status": "skipped",
+  "skippedReason": "",
+  "budget": 0,
+  "spent": 0,
+  "withinBudget": false,
+  "fullCoverage": false,
+  "flows": [],
+  "chosen": [
+    {
+      "id": "",
+      "source": "",
+      "type": "",
+      "tool": "",
+      "severity": "",
+      "cost": 0,
+      "costBasis": "",
+      "costMeasured": false,
+      "covers": []
+    }
+  ],
+  "rejected": [
+    {
+      "id": "",
+      "source": "",
+      "type": "",
+      "tool": "",
+      "severity": "",
+      "cost": 0,
+      "costBasis": "",
+      "costMeasured": false,
+      "covers": []
+    }
+  ],
+  "covered": [],
+  "uncovered": [
+    {
+      "flow": "",
+      "reason": "",
+      "coveredBy": []
+    }
+  ],
+  "notes": ""
+}

@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (56)
+## MCP tools (59)
 
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
@@ -39,7 +39,9 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `l2_scan` — Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss.
 - [ ] `lowlevel_scan` — Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).
 - [ ] `mev_scan` — Phase 3.1.12: MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).
+- [ ] `monotonicity` — Phase 3.2.7 — Decide per-variable monotonicity over the transition relation.
 - [ ] `mythril_analysis` — Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
+- [ ] `negative_space` — Phase 3.2.6 — The missing-mechanism family, by negation-as-failure.
 - [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
 - [ ] `pause_coverage_scan` — Phase 3.1.56: Pause coverage.
@@ -53,6 +55,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `slippage_scan` — Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read such as getAmountsOut / slot0 / previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).
 - [ ] `slot_alias_scan` — Phase 3.1.60: symbolic storage-slot aliasing.
 - [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+- [ ] `solql_query` — Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
 - [ ] `spec_conformance_scan` — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
@@ -69,6 +72,8 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+An entry marked **only when** carries a *target-side* precondition: it is **N/A** unless that condition holds, and it reconciles as N/A for free. Run `tools_report(repo=...)` / `audit-core tools --repo <repo>` and it answers each one against this target instead of leaving it to you.
+
 - [ ] `4naly3er` (4naly3er) — install: `bash scripts/install-audit-toolchains.sh   (clone + npm install + a launcher script)`
 - [ ] `aderyn` (Aderyn) — install: `cargo install aderyn   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `c4udit` (c4udit) — install: `go install github.com/byterocket/c4udit@latest`
@@ -77,12 +82,12 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo-call-stack` (cargo-call-stack) — install: `cargo install cargo-call-stack`
 - [ ] `cargo-tarpaulin` (cargo-tarpaulin) — install: `cargo install cargo-tarpaulin`
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
-- [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `evmole` (EVMole) — install: `pip install evmole`
+- [ ] `ethersolve` (Ethersolve) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
-- [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `heimdall` (Heimdall) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `myth` (Mythril) — install: `pipx install mythril   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
