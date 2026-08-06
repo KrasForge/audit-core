@@ -5143,6 +5143,96 @@ def _render_taint_scan(d: dict) -> str:
     return "\n".join(x for x in out if x) + "\n"
 
 
+def _render_monitor_patterns(d: dict) -> str:
+    """Render monitor-patterns.json — the audit's properties as CEP patterns.
+
+    The per-origin table comes first because it answers the question a reader
+    opens this with: did BOTH lowerings run. A single top-level status could not
+    say that, and "the invariants had no expression" reading as "this protocol
+    needs no monitors" is the exact mistake this artifact exists to prevent.
+    (#3367)
+    """
+    parts: list[str] = [_h1("Runtime Monitor Patterns")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    sources = _as_list(d.get("sources"))
+    if sources:
+        parts.append(_h2("Sources"))
+        parts.append(_table(
+            ["Origin", "Status", "Records read", "Monitors", "Not lowerable",
+             "Reason"],
+            [[s.get("origin", ""), s.get("status", ""), str(s.get("read", 0)),
+              str(s.get("lowered", 0)), str(s.get("unlowered", 0)),
+              s.get("skippedReason", "")] for s in sources],
+        ))
+    patterns = _as_list(d.get("patterns"))
+    if patterns:
+        parts.append(_h2("Patterns"))
+        parts.append(_table(
+            ["Id", "Name", "Origin", "Source", "Severity", "Pattern"],
+            [[p.get("id", ""), p.get("name", ""), p.get("origin", ""),
+              p.get("sourceId", ""), p.get("severity", ""), p.get("dsl", "")]
+             for p in patterns],
+        ))
+    skipped = _as_list(d.get("skipped"))
+    if skipped:
+        parts.append(_h2("Not lowered to a monitor"))
+        parts.append(_table(
+            ["Origin", "Source", "Property", "Why"],
+            [[s.get("origin", ""), s.get("sourceId", ""), s.get("source", ""),
+              s.get("reason", "")] for s in skipped],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_compiled_monitors(d: dict) -> str:
+    """Render compiled-monitors.json — the patterns as deployable configs. (#3367)"""
+    parts: list[str] = [_h1("Compiled Runtime Monitors")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    monitors = _as_list(d.get("monitors"))
+    parts.append(
+        f"**Configurations:** {len(monitors)} | "
+        f"**Patterns:** {d.get('patternsRead', 0)} | "
+        f"**Backends:** {', '.join(str(b) for b in _as_list(d.get('backends')))} | "
+        f"**Stateful handlers:** {d.get('statefulHandlers', 0)}"
+    )
+    deployability = _as_list(d.get("deployability"))
+    if deployability:
+        parts.append(_h2("Deployability"))
+        parts.append(_table(
+            ["Backend", "Credential", "Configured", "Note"],
+            [[b.get("backend", ""), b.get("credentialEnv", ""),
+              "yes" if b.get("configured") else "no",
+              b.get("skippedReason", "")] for b in deployability],
+        ))
+    if monitors:
+        parts.append(_h2("Configurations"))
+        parts.append(_table(
+            ["Id", "Pattern", "Backend", "Name", "Severity", "Deployable",
+             "Stateful", "Notes"],
+            [[m.get("id", ""), m.get("patternId", ""), m.get("backend", ""),
+              m.get("name", ""), m.get("severity", ""),
+              "yes" if m.get("deployable") else "no",
+              "yes" if m.get("handler") else "no",
+              "; ".join(str(n) for n in _as_list(m.get("notes")))]
+             for m in monitors],
+        ))
+    unlowered = _as_list(d.get("unlowered"))
+    if unlowered:
+        parts.append(_h2("Not compiled"))
+        parts.append(_table(
+            ["Origin", "Source", "Pattern", "Why"],
+            [[u.get("origin", ""), u.get("sourceId", ""), u.get("source", ""),
+              u.get("reason", "")] for u in unlowered],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -5251,6 +5341,9 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
+    # Phase 10 — the monitor-lowering track (#3367)
+    "monitor-patterns.json": _render_monitor_patterns,
+    "compiled-monitors.json": _render_compiled_monitors,
 }
 
 

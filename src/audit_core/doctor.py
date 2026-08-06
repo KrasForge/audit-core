@@ -118,6 +118,25 @@ _JOINS: tuple[_Join, ...] = (
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
     ),
+    # The monitor-lowering track (#3367). The compiler emits a config for every
+    # pattern it can rebuild and reports the rest in `unlowered`, so a healthy
+    # run resolves 100% and the dead-output check stays quiet; a compile that
+    # ran before the lowering shows up as exactly what it is.
+    #
+    # There is deliberately NO scaffolds→compiled join beside it, even though
+    # 10B is the real consumer of compiled-monitors.json. `scaffolds` is a
+    # single list holding two id-spaces: `sourceMonitorId` is a 10A monitor id
+    # (M-###) on most rows and a compiled-config id (CMON-###) on the derived
+    # ones. A run whose 10B pass predates 10.8 would carry only M-### refs, all
+    # of which resolve to none of the CMON ids, and that is reported as a RED
+    # 0%-hit-rate broken join — a false blocker on a run that is merely in
+    # order. The join would need a per-row discriminator the MonitorScaffold
+    # shape does not have.
+    _Join(
+        "compiled→monitor-patterns",
+        "p10_monitoring/compiled-monitors.json", "monitors", "patternId",
+        "p10_monitoring/monitor-patterns.json", "patterns", "id",
+    ),
 )
 
 

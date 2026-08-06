@@ -210,6 +210,8 @@ def test_all_tools_registered() -> None:
         "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",
+        # the monitor-lowering track, wired (#3367)
+        "invariant_monitor", "exploit_monitor", "monitor_compile",
         "coverage_dashboard", "reaudit_delta",
         "scope_conflicts", "scope_signoff",
         "list_artifacts",
@@ -261,7 +263,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 111
+    assert len(_ARTIFACT_MAP) == 113
 
 
 def test_read_artifact_unknown() -> None:
@@ -861,7 +863,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 111
+        assert len(data["artifacts"]) == 113
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

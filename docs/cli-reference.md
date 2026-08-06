@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 238 subcommands (238 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -351,6 +351,9 @@ Turn the audit's knowledge into live defenses for a deployed target. See
 |---|---|---|
 | `monitoring-setup` | `ms`, `monitoring` | Derive the post-deployment monitoring plan, writes `monitoring.json` |
 | `monitor-derive` | `md-mon` | Derive abstract monitors, writes `monitoring.json` |
+| `invariant-monitor` | `inv-monitor` | Lower each p2 invariant to a per-block runtime monitor firing on its violation, writes `monitor-patterns.json` |
+| `exploit-monitor` | `exp-monitor` | Lower each demonstrated p6 exploit to a correlated on-chain detection pattern, writes `monitor-patterns.json` |
+| `monitor-compile` | `mcompile` | Compile the monitor patterns to Forta / OZ Defender / Tenderly configs, writes `compiled-monitors.json` |
 | `monitor-scaffold` | `mscaf` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + IR runbook, writes `scaffolds/` |
 | `monitor-finalize` | `mfin` | Populate ownership, IR, bounty, thresholds; IR-readiness sign-off, writes `monitoring.json` |
 

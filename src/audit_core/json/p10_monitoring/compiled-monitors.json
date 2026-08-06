@@ -1,0 +1,39 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "backends": [],
+  "patternsRead": 0,
+  "statefulHandlers": 0,
+  "monitors": [
+    {
+      "id": "",
+      "patternId": "",
+      "backend": "",
+      "name": "",
+      "origin": "",
+      "severity": "",
+      "deployable": false,
+      "handler": "",
+      "config": {},
+      "notes": [],
+      "provenance": {}
+    }
+  ],
+  "unlowered": [
+    {
+      "origin": "",
+      "sourceId": "",
+      "source": "",
+      "reason": ""
+    }
+  ],
+  "deployability": [
+    {
+      "backend": "",
+      "credentialEnv": "",
+      "configured": false,
+      "skippedReason": ""
+    }
+  ],
+  "notes": ""
+}

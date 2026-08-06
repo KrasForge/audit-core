@@ -124,6 +124,9 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # p10 monitor lowering: patterns, then backend configs (#3367).
+            "monitor-patterns.json",
+            "compiled-monitors.json",
         }
         assert set(_RENDERERS.keys()) == expected
 
