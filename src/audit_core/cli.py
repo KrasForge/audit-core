@@ -4548,7 +4548,9 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
         sample_provenance=supply.to_dict(),
         changed_surface=changed,
     )
-    _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
+    _emit(p5_dir / "invariant-derivation.json",
+          _stamped("derive_invariants", output_dir, result.to_dict()),
+          markdown=True)
 
 
 def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
@@ -4891,7 +4893,9 @@ def _cmd_invariant_suite(args: argparse.Namespace) -> None:
         repo, consolidated, target_type=args.target_type, pragma=args.pragma,
         output_dir=p5_dir, discharge=discharge or None,
         test_dir=args.test_dir.resolve() if args.test_dir else None)
-    _emit(p5_dir / "invariant-suite.json", result.to_dict(), markdown=True)
+    _emit(p5_dir / "invariant-suite.json",
+          _stamped("invariant_suite", output_dir, result.to_dict()),
+          markdown=True)
 
 
 def _cmd_halmos_check(args: argparse.Namespace) -> None:

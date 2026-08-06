@@ -3963,7 +3963,9 @@ async def invariant_suite(
     result = run_invariant_suite(
         r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5,
         discharge=discharge or None)
-    return await _write_and_return(p5 / "invariant-suite.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p5 / "invariant-suite.json",
+        _stamped("invariant_suite", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -4294,7 +4296,8 @@ async def derive_invariants(
         changed_surface=changed,
     )
     return await _write_and_return(
-        p5 / "invariant-derivation.json", result.to_dict(), ctx)
+        p5 / "invariant-derivation.json",
+        _stamped("derive_invariants", o, result.to_dict()), ctx)
 
 
 @mcp.tool()

@@ -44,6 +44,24 @@ class TestSolidityMetrics:
             result = _run_solidity_metrics(tmp_path, tmp_path / "out")
         assert result is None
 
+    # These two used to feed the mock `'{"complexity": 5}'` and `"not-json"`,
+    # because the wrapper passed `--json` and called `json.loads`. The tool has
+    # no `--json` flag: it warns `Unknown option` and prints Markdown anyway, so
+    # the JSON path could never have parsed a real run and the suite was green
+    # against an interface that does not exist. The fixtures are now the tool's
+    # actual `Totals` row. (#3382)
+    # The tool's real table leads with a Type column, so `**Totals**` sits in
+    # the SECOND cell; `tests/test_surface_scan.py` pins the same shape for the
+    # pure parser.
+    _REPORT = (
+        "| Type | File | Logic Contracts | Interfaces | Lines | nLines | nSLOC "
+        "| Comment Lines | Complex. Score | Capabilities |\n"
+        "| ---- | ---- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| 📝 | Vault.sol | 1 | **** | 120 | 118 | 90 | 22 | 47 | **** |\n"
+        "| 📝 | **Totals** | **1** | **** | **120** | **118** | **90** "
+        "| **22** | **47** | **** |\n"
+    )
+
     def test_run_success(self, tmp_path: Path) -> None:
         from audit_core.phases.p1_fingerprinting.surface_scan import (
             _run_solidity_metrics,
@@ -55,9 +73,15 @@ class TestSolidityMetrics:
             patch("audit_core.phases.p1_fingerprinting.surface_scan.which", return_value=True),
             patch("audit_core.phases.p1_fingerprinting.surface_scan.run") as m,
         ):
-            m.return_value = _cp(0, '{"complexity": 5}')
+            m.return_value = _cp(0, self._REPORT)
             result = _run_solidity_metrics(tmp_path, out_dir)
-        assert result == {"complexity": 5}
+        assert result == {
+            "logicContracts": 1, "lines": 120, "nLines": 118, "nSLOC": 90,
+            "commentLines": 22, "complexityScore": 47,
+        }
+        # `****` is the tool's "not measured", and it is omitted rather than
+        # recorded as 0 — "no interfaces reported" is not "zero interfaces".
+        assert "interfaces" not in result
 
     def test_run_failure(self, tmp_path: Path) -> None:
         from audit_core.phases.p1_fingerprinting.surface_scan import (
@@ -85,7 +109,7 @@ class TestSolidityMetrics:
             patch("audit_core.phases.p1_fingerprinting.surface_scan.which", return_value=True),
             patch("audit_core.phases.p1_fingerprinting.surface_scan.run") as m,
         ):
-            m.return_value = _cp(0, "not-json")
+            m.return_value = _cp(0, "Unknown option '--json'\nno table here\n")
             result = _run_solidity_metrics(tmp_path, out_dir)
         assert result is None
 
