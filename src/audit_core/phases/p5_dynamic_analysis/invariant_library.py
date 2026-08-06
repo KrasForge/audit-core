@@ -148,11 +148,21 @@ def _actor_holdings(instance: str) -> str:
 
 def _is_erc4626(s: str) -> bool:
     return (_has(s, "ERC4626") or _has_getter(s, "convertToAssets")
-            or _has_getter(s, "convertToShares"))
+            or _has_getter(s, "convertToShares")
+            or "convertToAssets" in inherited_members(s))
 
 
 def _is_erc20(s: str) -> bool:
-    return _has(s, "ERC20") or (_has_getter(s, "totalSupply") and _has_getter(s, "balanceOf"))
+    # `_has` is word-bounded, so `contract Basket is ERC20Upgradeable` did NOT
+    # match `\bERC20\b` (the trailing `U` is a word char), and `_has_getter` is
+    # scoped to the contract's own body, so the inherited `totalSupply` /
+    # `balanceOf` looked absent too. An OZ-upgradeable token therefore typed as
+    # nothing at all, which is how a whole tokenised-basket protocol reached
+    # `derive_invariants` and came back with zero facts. Ask the base list what
+    # the bases supply. (#3431)
+    return (_has(s, "ERC20")
+            or {"totalSupply", "balanceOf"} <= inherited_members(s)
+            or (_has_getter(s, "totalSupply") and _has_getter(s, "balanceOf")))
 
 
 def _is_amm(s: str) -> bool:
@@ -233,6 +243,61 @@ def _is_position_manager(s: str) -> bool:
             and _has_getter(s, "getPosition"))
 
 
+# A ratio/index state variable: the scalar a basket/index token converts between
+# its own supply and the backing it custodies. Ordered by specificity, and every
+# name is checked as a real callable getter, so an internal `index` counter does
+# not qualify.
+_RATIO_GETTERS: tuple[str, ...] = (
+    "ibRatio", "indexRatio", "navPerShare", "pricePerShare",
+    "getPricePerFullShare", "sharePrice", "assetsPerShare", "exchangeRate",
+    "index",
+)
+
+# The contract holds a *set* of other tokens: an `IERC20[]` / `address[]`
+# collection, or a per-token ledger keyed by address.
+_TOKEN_SET_RE = re.compile(
+    r"\b(?:IERC20\w*|IERC777\w*|address)\s*\[\s*\]"
+    r"|\bmapping\s*\(\s*(?:address|IERC20\w*)\s*=>")
+_PULLS_TOKENS_RE = re.compile(r"\b(?:safeTransferFrom|transferFrom)\s*\(")
+_PUSHES_TOKENS_RE = re.compile(r"\b(?:safeTransfer|transfer)\s*\(")
+
+
+def _ratio_getter(s: str) -> str:
+    """The target's index/backing-ratio getter, or ``""``. (#3431)"""
+    return _first_present(s, _RATIO_GETTERS) or ""
+
+
+def _custodies_tokens(s: str) -> bool:
+    """True when the target holds a *set* of other tokens and moves them. (#3431)
+
+    Both directions are required: a contract that only pulls tokens in is an
+    escrow/sink, and one that only pushes is a distributor. A basket does both,
+    against a collection of legs rather than a single asset.
+    """
+    body = _strip_noncode(s)
+    return bool(
+        _TOKEN_SET_RE.search(body)
+        and _PULLS_TOKENS_RE.search(body)
+        and _PUSHES_TOKENS_RE.search(body))
+
+
+def _is_tokenised_basket(s: str) -> bool:
+    """A tokenised index fund / basket: ERC20 + custodies legs + a ratio. (#3431)
+
+    The vault families above are recognised by a *declared standard*
+    (`ERC4626`) or by a family-specific getter (`totalIdle`/`totalDebt`). A
+    protocol that mints its own ERC20 against a weighted basket of other ERC20s
+    declares neither, so it matched no shape at all and `derive_invariants`
+    returned `no-target` — while `incentive_sim`, reading the p1 category on the
+    same source in the same phase, typed it `vault`. The three conditions
+    together are what makes it vault-shaped: it is a share token (ERC20), the
+    shares are claims on something it holds (custody of a token *set*), and the
+    claim is denominated by a scalar (the ratio/index), which is exactly the
+    surface the accounting/solvency invariant families target.
+    """
+    return _is_erc20(s) and _custodies_tokens(s) and bool(_ratio_getter(s))
+
+
 def _is_vault_strategy(s: str) -> bool:
     # A vault that allocates deposits across strategies (Yearn v2/v3 family),
     # recognised by strategy-accounting getters (idle/debt/withdrawal-queue) that a
@@ -306,6 +371,52 @@ def _base_list(source: str) -> list[str]:
     return [b.strip() for b in bases.split(",") if b.strip()]
 
 
+# Getters a well-known base contributes, keyed by a substring of the base name.
+# `_has_getter` is scoped to the target's own body (deliberately — see #1803), so
+# an inherited getter looks absent. `_may_inherit_getters` below answers the
+# coarser "could *any* base carry token getters", and its `_NON_TOKEN_BASE_RE`
+# excludes anything ending `Upgradeable` — which drops `ERC20Upgradeable`, a base
+# that plainly does supply `totalSupply`/`balanceOf`. Answering per member instead
+# of per contract is what lets `totalSupply` stay encodable on an OZ-upgradeable
+# target while `convertToAssets` is correctly demoted. Ordered longest-first so
+# `ERC4626` is tested before `ERC20` cannot mis-bind. (#3301)
+#
+# This table used to live in `invariant_harness`, where only the p2-expression
+# demotion check read it. `invariant_derivation` asked the coarse per-contract
+# question instead and so emitted no `has_getter` fact for an inherited getter,
+# meaning the two passes disagreed about the same target. One table, both
+# callers. (#3431)
+_BASE_MEMBERS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("ERC4626", frozenset({
+        "asset", "totalAssets", "convertToShares", "convertToAssets",
+        "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
+        "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC20", frozenset({
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC721", frozenset({
+        "balanceOf", "ownerOf", "getApproved", "isApprovedForAll",
+        "name", "symbol", "tokenURI",
+    })),
+    ("Ownable", frozenset({"owner"})),
+    ("AccessControl", frozenset({"hasRole", "getRoleAdmin"})),
+    ("Pausable", frozenset({"paused"})),
+)
+
+
+def inherited_members(source: str) -> frozenset[str]:
+    """Getters the primary contract's declared bases plausibly supply. (#3301)"""
+    out: set[str] = set()
+    for base in _base_list(source):
+        for marker, members in _BASE_MEMBERS:
+            if marker.lower() in base.lower():
+                out |= members
+                break  # longest-first: the first marker that matches wins
+    return frozenset(out)
+
+
 def _may_inherit_getters(source: str) -> bool:
     """True when a base could plausibly supply the getters. (#2315, refined)
 
@@ -334,8 +445,20 @@ def _may_inherit_getters(source: str) -> bool:
 
 
 def _callable_or_inherited(source: str, *names: str) -> bool:
-    """Every *name* is a real zero-arg getter, or a base may supply it. (#2315)"""
-    return all(_has_getter(source, n) for n in names) or _may_inherit_getters(source)
+    """Every *name* is a real zero-arg getter, or a base may supply it. (#2315)
+
+    The per-member table is consulted first (#3431): it answers "does a base that
+    declares this standard supply *this* member", which is both stricter and
+    wider than the per-contract fallback — stricter because an `ERC721Holder`
+    base no longer vouches for `totalSupply`, wider because `ERC20Upgradeable`
+    now does, which `_may_inherit_getters` refuses on its `Upgradeable$` rule.
+    The coarse check stays as the fallback for the protocol-specific getters
+    (`totalIdle`, `isBaseToken`, …) that no standard base declares.
+    """
+    inherited = inherited_members(source)
+    if all(_has_getter(source, n) or n in inherited for n in names):
+        return True
+    return _may_inherit_getters(source)
 
 
 def library_invariants(source_text: str, instance: str = "target") -> list[Invariant]:
@@ -379,6 +502,19 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
             "the funded actors' combined balance never exceeds total supply "
             "(asserted over the transacting actor set, not the never-transacting "
             "test contract, so the bound is not vacuously true)"))
+
+    if _is_tokenised_basket(source_text):
+        # The ratio denominates every mint and burn, so a zero collapses the
+        # whole accounting: mint divides by it (revert, or a silent 0 shares)
+        # and burn hands out backing against nothing. `_ratio_getter` already
+        # checked the getter is callable, so the expression compiles. (#3431)
+        ratio = _ratio_getter(source_text)
+        invs.append(Invariant(
+            "basket_index_ratio_positive",
+            f"{t}.{ratio}() > 0",
+            f"the backing ratio ({ratio}) never collapses to zero. Every mint "
+            "and burn is denominated by it, so a zero either bricks entry or "
+            "redeems the legs against nothing"))
 
     if _is_position_manager(source_text):
         # Every expression below is guarded by a `length == 0 ||` prefix so it is

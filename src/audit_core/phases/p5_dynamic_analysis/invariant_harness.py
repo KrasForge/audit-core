@@ -941,47 +941,20 @@ def ghost_invariants(
 
 _TARGET_CALL_RE = re.compile(r"\btarget\s*\.\s*([A-Za-z_]\w*)\s*\(")
 
-# Getters a well-known base contributes, keyed by a substring of the base name.
-# `_exposes_getter` is scoped to the target's own body (deliberately — see
-# #1803), so an inherited getter looks absent. `invariant_library`'s
-# `_may_inherit_getters` answers the coarser "could *any* base carry token
-# getters", and its `_NON_TOKEN_BASE_RE` excludes anything ending `Upgradeable`
-# — which drops `ERC20Upgradeable`, a base that plainly does supply
-# `totalSupply`/`balanceOf`. Answering per member instead of per contract is what
-# lets `totalSupply` stay encodable on an OZ-upgradeable target while
-# `convertToAssets` is correctly demoted. Ordered longest-first so `ERC4626`
-# is tested before `ERC20` cannot mis-bind. (#3301)
-_BASE_GETTERS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("ERC4626", frozenset({
-        "asset", "totalAssets", "convertToShares", "convertToAssets",
-        "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
-        "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
-        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
-    })),
-    ("ERC20", frozenset({
-        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
-    })),
-    ("ERC721", frozenset({
-        "balanceOf", "ownerOf", "getApproved", "isApprovedForAll",
-        "name", "symbol", "tokenURI",
-    })),
-    ("Ownable", frozenset({"owner"})),
-    ("AccessControl", frozenset({"hasRole", "getRoleAdmin"})),
-    ("Pausable", frozenset({"paused"})),
-)
-
-
 def _members_from_bases(source: str) -> frozenset[str]:
-    """Getters the primary contract's declared bases plausibly supply. (#3301)"""
-    from audit_core.phases.p5_dynamic_analysis.invariant_library import _base_list
+    """Getters the primary contract's declared bases plausibly supply. (#3301)
 
-    out: set[str] = set()
-    for base in _base_list(source):
-        for marker, members in _BASE_GETTERS:
-            if marker.lower() in base.lower():
-                out |= members
-                break  # longest-first: the first marker that matches wins
-    return frozenset(out)
+    The table itself now lives in `invariant_library` beside `_base_list`, so the
+    p2-expression demotion check here and `invariant_derivation`'s `has_getter`
+    facts answer the inherited-getter question the same way instead of one
+    asking per member and the other per contract. (#3431) The import is deferred
+    because `invariant_library` imports this module at load time.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+        inherited_members,
+    )
+
+    return inherited_members(source)
 
 
 def _uncallable_members(

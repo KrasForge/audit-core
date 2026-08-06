@@ -46,6 +46,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _primary_contract,
 )
 from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+    _custodies_tokens,
     _has,
     _has_getter,
     _is_amm,
@@ -55,9 +56,11 @@ from audit_core.phases.p5_dynamic_analysis.invariant_library import (
     _is_psm,
     _is_restaking,
     _is_router,
+    _is_tokenised_basket,
     _is_vault_strategy,
     _is_vetoken,
     _is_yield_tokenization,
+    inherited_members,
     library_invariants,
 )
 
@@ -85,6 +88,7 @@ _TYPE_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
     ("is_psm", _is_psm),
     ("is_vetoken", _is_vetoken),
     ("is_yield_tokenization", _is_yield_tokenization),
+    ("is_tokenised_basket", _is_tokenised_basket),
 )
 
 # Fallback descriptions for descriptive (rule-only) templates and for a
@@ -117,7 +121,22 @@ _DESCRIPTIONS: dict[str, str] = {
     "vetoken_lock_conservation":
         "a re-lock / extend mints no voting power beyond the deposit",
     "router_no_leftover_native": "the router holds no native ETH at rest",
+    "basket_index_ratio_positive": (
+        "the backing ratio that denominates every mint and burn never collapses "
+        "to zero"),
+    "basket_backing_solvency": (
+        "a tokenised basket: each custodied leg must cover the claim its weight "
+        "implies against totalSupply, so no holder can redeem more than the "
+        "basket holds; fuzz mint / burn / rebalance sequences and assert every "
+        "leg's balance still backs the outstanding supply"),
 }
+
+# p1 protocol categories that mean "this target holds value on behalf of its
+# depositors". `incentive_sim` types a target straight off this field, which is
+# how it read the same source as `vault` while the derivation, asking only the
+# source classifiers, found no shape at all. (#3431)
+_VAULT_CATEGORY_RE = re.compile(
+    r"vault|index[\s-]?fund|basket|\betf\b|fund|yield|staking|share", re.IGNORECASE)
 
 # ``mock``/``mocks`` did not match ``mockups/``, the directory this repo's
 # reference target actually uses, so five mock contracts (DaiMockup,
@@ -148,6 +167,12 @@ def _upgradeable_from_fingerprint(fingerprint: dict) -> bool:
     return bool(model) and model not in ("none", "immutable", "non-upgradeable", "n/a")
 
 
+def _vault_category_from_fingerprint(fingerprint: dict) -> bool:
+    """True when p1 typed the repo as something that custodies for depositors."""
+    category = str(fingerprint.get("category", ""))
+    return bool(category.strip()) and bool(_VAULT_CATEGORY_RE.search(category))
+
+
 def _cross_chain_from_fingerprint(fingerprint: dict) -> bool:
     category = str(fingerprint.get("category", "")).lower()
     if "cross-chain" in category or "bridge" in category or "l2" in category:
@@ -175,6 +200,7 @@ def extract_facts(
         (value_flow.get("tokenSurface") or {}).get("feeOnTransfer"))
     upgradeable_repo = _upgradeable_from_fingerprint(fingerprint)
     cross_chain_repo = _cross_chain_from_fingerprint(fingerprint)
+    vault_category_repo = _vault_category_from_fingerprint(fingerprint)
 
     facts: list[tuple[str, tuple[Const, ...]]] = []
     contracts: list[str] = []
@@ -202,6 +228,16 @@ def extract_facts(
         if not contract:
             continue
         types = {name for name, fn in _TYPE_CLASSIFIERS if fn(text)}
+        # Reconcile with the p1 category the way `incentive_sim` reads it: when
+        # p1 typed the repo as custodial and this contract has the two hard
+        # structural halves (it is a share token and it holds a set of other
+        # tokens), the only thing `_is_tokenised_basket` was missing is a ratio
+        # getter whose NAME we happen to recognise. A protocol-specific name is a
+        # gap in the vocabulary, not evidence the contract is not vault-shaped.
+        # (#3431)
+        if (vault_category_repo and "is_tokenised_basket" not in types
+                and _is_erc20(text) and _custodies_tokens(text)):
+            types.add("is_tokenised_basket")
         # A shape classifier LABELS a contract; it must not decide whether the
         # contract is worth looking at. Using it as an admission filter meant a
         # protocol outside the ten known shapes (a rental/prediction market, say)
@@ -212,11 +248,20 @@ def extract_facts(
         contracts.append(contract)
         for name in sorted(types):
             facts.append((name, (contract,)))
+        # A getter the contract INHERITS is callable on the target and so is a
+        # real precondition, but `_has_getter` is scoped to the contract's own
+        # body. `contract Basket is ERC20Upgradeable` therefore emitted no
+        # has_getter fact at all, and every getter-gated rule in the ruleset
+        # (`erc20_balance_within_supply` among them) stayed unfired. The
+        # per-member base table answers this without vouching for a getter the
+        # bases do not declare. (#3431)
+        inherited = inherited_members(text)
         for g in _GETTERS:
-            if _has_getter(text, g):
+            if _has_getter(text, g) or g in inherited:
                 facts.append(("has_getter", (contract, g)))
 
-        is_vaultish = bool(types & {"is_erc4626", "is_vault_strategy", "is_lending"})
+        is_vaultish = bool(types & {
+            "is_erc4626", "is_vault_strategy", "is_lending", "is_tokenised_basket"})
         if (fee_on_transfer_repo or _has(text, "feeOnTransfer")) and is_vaultish:
             facts.append(("has_fee_on_transfer_asset", (contract,)))
         if _VIRTUAL_SHARES_RE.search(text):
@@ -499,6 +544,20 @@ def _octagon_coverage_note(run) -> str:
             "them was derived")
 
 
+def _no_target_note(contracts: list[str]) -> str:
+    """Say WHY nothing was derived, distinguishing the two causes. (#3431)"""
+    if not contracts:
+        return ("no instantiable contract to derive invariants for: every source "
+                "was filtered as a test/mock/script path, or held only "
+                "interfaces, libraries and abstract contracts")
+    named = ", ".join(contracts[:8]) + ("..." if len(contracts) > 8 else "")
+    return (f"{len(contracts)} contracts were read ({named}) and none matched a "
+            "known protocol shape or exposed a getter any rule keys on, so no "
+            "candidate invariant was derived. This is a gap in the shape "
+            "vocabulary, not a clean target: hand-author the accounting and "
+            "lifecycle properties for this protocol in Phase 2")
+
+
 def run_invariant_derivation(
     repo: Path,
     sources: list[tuple[str, str]],
@@ -617,11 +676,17 @@ def run_invariant_derivation(
 
     if not facts:
         if not seeded:
+            # "no protocol-typed contracts found" read the same whether the pass
+            # saw no contract at all or read several and recognised nothing in
+            # them. Those need different follow-ups: the first is a scoping or
+            # path-filter problem, the second is a gap in the shape vocabulary,
+            # and only the second is worth hand-authoring properties over. Name
+            # which one happened, and name the contracts. (#3431)
             return InvariantDerivation(
                 status="no-target", rulesetVersion=RULESET_VERSION,
                 factSources=sources_used, contractsAnalyzed=contracts,
                 sampleProvenance=provenance,
-                notes="no protocol-typed contracts found to derive invariants for")
+                notes=_no_target_note(contracts))
         # The rules found no protocol-typed contract, but a sound pass handed over
         # invariants — dropping them would discard an established result because the
         # *syntactic* classifier came up empty. Emit them, and say in the notes that
