@@ -177,6 +177,9 @@ def test_all_tools_registered() -> None:
         "interface_contracts", "bridge_contracts",
 
         "differential_harness",
+        # A union merge kept the tool and dropped its name from this list, so
+        # `len(tools) == len(expected)` was one short from the day #3371 landed.
+        "reference_differential",
         "metamorphic",
         "scenario_seeds",
         "two_instance_harness",
@@ -275,12 +278,14 @@ def test_artifact_map_completeness() -> None:
     assert "mitigation-cutset.json" in _ARTIFACT_MAP
     assert "privilege-minimization.json" in _ARTIFACT_MAP
     assert "review-allocation.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 114
     assert "design-model-check.json" in _ARTIFACT_MAP
     assert "temporal-invariants.json" in _ARTIFACT_MAP
     assert "interface-contracts.json" in _ARTIFACT_MAP
     assert "bridge-interface-contracts.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 113
+    # ONE count assertion. A union merge left two of them (113 and 114) with the
+    # 114 stranded mid-list, so whichever ran first failed and the membership
+    # checks below it never ran at all.
+    assert len(_ARTIFACT_MAP) == 119
 
 
 def test_read_artifact_unknown() -> None:
@@ -880,7 +885,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 114
+        assert len(data["artifacts"]) == len(_ARTIFACT_MAP)
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure
