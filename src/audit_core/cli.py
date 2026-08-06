@@ -4272,7 +4272,12 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
 
 
-def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: str) -> None:
+def _fold_scan_into_static_analysis(
+    args: argparse.Namespace, findings, tool: str, *, limitation: str = "",
+) -> None:
+    from audit_core.phases.p3_automated_triage._sa_merge import (
+        stamp_coverage_limitation,
+    )
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         fold_into_static_analysis,
     )
@@ -4283,7 +4288,11 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, findings, tool, args.repo.resolve()))
+    data = fold_into_static_analysis(
+        existing, findings, tool, args.repo.resolve())
+    data["runs"] = stamp_coverage_limitation(
+        data.get("runs") or [], tool, limitation)
+    _emit(sa_path, data)
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -7984,6 +7993,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.slot_alias_scan', 'slot-alias-scan'),
     ('spec-conformance-scan', (), 'Phase 3.1.59: spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority ("Allows the owner to…") while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.spec_conformance_scan', 'spec-conformance-scan'),
+    ('storage-copy-scan', (), 'Phase 3.1.73: struct copied to memory, mutated, never written back. Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.storage_copy_scan', 'storage-copy-scan'),
     ('storage-scan', (), 'Phase 3.1.24: storage / memory safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
     ('stuck-value-scan', (), 'Phase 3.1.58: value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow (no decrement, reset, delete, or transfer that spends it), so recoverable value is permanently locked. Writes static-analysis.json',
@@ -8021,11 +8032,19 @@ def _make_scan_handler(
     """Build the handler for a uniform Phase-3.1 scanner (see _SCAN_SPECS)."""
     def _handler(args: argparse.Namespace) -> None:
         import importlib
-        scan_repo = importlib.import_module(module).scan_repo
+        mod = importlib.import_module(module)
         repo: Path = args.repo.resolve()
         if not repo.is_dir():
             sys.exit(f"error: {repo} is not a directory")
-        _fold_scan_into_static_analysis(args, scan_repo(repo), label)
+        # Optional per-detector hook: a detector whose precondition excludes
+        # part of the target says so here, and it lands in the run's
+        # `coverageLimitation` rather than nowhere. (#3419)
+        limitation = ""
+        hook = getattr(mod, "coverage_limitation_for", None)
+        if callable(hook):
+            limitation = str(hook(repo) or "")
+        _fold_scan_into_static_analysis(
+            args, mod.scan_repo(repo), label, limitation=limitation)
     return _handler
 
 

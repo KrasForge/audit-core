@@ -175,3 +175,26 @@ def annotate_changed_runs(
     ]
     annotate_source_coverage(changed, repo)
     return after
+
+
+def stamp_coverage_limitation(
+    runs: list[dict], tool: str, limitation: str,
+) -> list[dict]:
+    """Record *limitation* on the rows *tool* produced. (#3419)
+
+    A detector that excludes part of the target by construction has to say so in
+    the field consumers read. `pause_coverage_scan` is the case that prompted
+    this: it reported `0` for a contract with no pause mechanism identically to
+    one that pauses everything it should, and the more dangerous case read as
+    the safe one.
+    """
+    if not limitation:
+        return runs
+    out: list[dict] = []
+    for run in runs:
+        if isinstance(run, dict) and run.get("tool") == tool and not run.get(
+            "coverageLimitation"
+        ):
+            run = {**run, "coverageLimitation": limitation}
+        out.append(run)
+    return out

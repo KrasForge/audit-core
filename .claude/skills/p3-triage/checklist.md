@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (59)
+## MCP tools (60)
 
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
@@ -58,6 +58,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `solql_query` — Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
 - [ ] `spec_conformance_scan` — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
+- [ ] `storage_copy_scan` — Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and never written back, so the state change the author wrote is discarded.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58.
 - [ ] `taint_scan` — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.

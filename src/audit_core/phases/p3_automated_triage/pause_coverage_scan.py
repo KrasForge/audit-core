@@ -197,6 +197,73 @@ def _chain_privileged(chain: list[_Func]) -> bool:
         for g in chain if _VALUE_MOVE_RE.search(g.body))
 
 
+def unpausable_contracts(sources: list[tuple[str, str]]) -> list[str]:
+    """The in-scope sources with **no pause mechanism at all**. (#3419)
+
+    Out of this detector's scope by construction — it checks *consistency* with
+    the author's own convention, and "you have no pause button" is a design
+    opinion rather than an inconsistency. That gate is right and stays. What was
+    wrong is that the gate short-circuited in silence: the artefact reported `0`
+    for a target with no `Pausable`, no pause, no rescue, no sweep and no admin
+    recovery of any kind, identically to a target that pauses everything it
+    should. Read alongside 71 other detectors, `pause-coverage-scan: 0` is
+    naturally read as "pause coverage is fine". It was the opposite: that target
+    had five distinct permanent-lock paths and no mechanism to pause, rescue or
+    recover from any of them, which is what turns each from an incident into an
+    unrecoverable loss.
+    """
+    out: list[str] = []
+    for entry in sources or ():
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            continue
+        path, raw = entry
+        if not isinstance(raw, str):
+            continue
+        text = strip_noncode(raw)
+        funcs = _functions(text)
+        if funcs and not any(_is_paused_guarded(f) for f in funcs):
+            out.append(str(path))
+    return out
+
+
+def coverage_limitation(sources: list[tuple[str, str]]) -> str:
+    """Why this detector said nothing about part of the target, or ``""``.
+
+    The convention `taint_scan` already applies well ("an empty result is
+    UNDECIDED, not clean") and `mythril_analysis` uses in its message ("This is
+    UNKNOWN, not clean"). (#3419)
+    """
+    unpausable = unpausable_contracts(sources)
+    if not unpausable:
+        return ""
+    total = len([
+        e for e in (sources or ())
+        if isinstance(e, (tuple, list)) and len(e) == 2 and isinstance(e[1], str)
+    ])
+    shown = ", ".join(unpausable[:8]) + (", …" if len(unpausable) > 8 else "")
+    return (
+        f"{len(unpausable)} of {total} in-scope contract(s) have no pause "
+        f"mechanism, so pause-coverage consistency was not evaluated for them: "
+        f"{shown}. This is UNKNOWN, not clean: a contract with no pause is out "
+        f"of this detector's scope by construction. If the protocol has no "
+        f"emergency stop and no recovery path at all, every permanent-lock bug "
+        f"in it is unrecoverable rather than an incident"
+    )
+
+
+def coverage_limitation_for(repo: Path) -> str:
+    """The optional per-detector hook both entrypoints call. (#3419)
+
+    A detector whose precondition excludes part of the target implements this to
+    say so; the CLI and MCP scan registrars stamp the result onto this
+    producer's run, so the reason lands in the field every consumer already
+    reads instead of dying in a log line.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return coverage_limitation(gather_sources(Path(repo)))
+
+
 def find_pause_coverage_issues(
     sources: list[tuple[str, str]],
 ) -> list[PauseCoverageIssue]:
@@ -206,7 +273,8 @@ def find_pause_coverage_issues(
         text = strip_noncode(raw)
         funcs = _functions(text)
         # Gate: the contract must pause-gate at least one function, so we only
-        # flag an *inconsistency* with the author's own convention.
+        # flag an *inconsistency* with the author's own convention. When it
+        # short-circuits, `coverage_limitation` records it — see #3419.
         if not any(_is_paused_guarded(f) for f in funcs):
             continue
         # Resolve intra-file delegation so a value move / pause check / auth
@@ -280,12 +348,21 @@ def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
 
 
 def fold_into_static_analysis(
-    existing: dict | None, findings: list[StaticAnalysisFinding],
+    existing: dict | None,
+    findings: list[StaticAnalysisFinding],
+    sources: list[tuple[str, str]] | None = None,
 ) -> dict:
+    """Fold the findings in, carrying why the gate stayed shut where it did.
+
+    *sources* is optional so the shared fold signature still works; without it
+    the run records findings only, as before. (#3419)
+    """
+    limitation = coverage_limitation(sources or [])
     data = dict(existing) if existing else StaticAnalysis().to_dict()
     runs = list(data.get("runs") or [])
     runs.append(asdict(StaticAnalysisRun(
         tool="pause-coverage-scan", command="audit-core pause-coverage-scan",
-        pathFilters=[], findings=findings)))
+        pathFilters=[], findings=findings,
+        coverageLimitation=limitation)))
     data["runs"] = runs
     return data

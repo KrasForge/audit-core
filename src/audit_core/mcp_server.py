@@ -2832,6 +2832,9 @@ async def triage_output(
 # Non-uniform producers (e.g. ``reentrancy``'s graph-facts wiring) keep their
 # own explicit ``@mcp.tool()`` definitions.
 _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
+    ('storage_copy_scan', 'audit_core.phases.p3_automated_triage.storage_copy_scan',
+     'Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and '
+     'never written back, so the state change the author wrote is discarded.'),
     ('conservation_scan', 'audit_core.phases.p3_automated_triage.conservation_scan',
      'Phase 3.1.61. Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
     ('effect_scan', 'audit_core.phases.p3_automated_triage.effect_scan',
@@ -3052,6 +3055,7 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
 
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
+            stamp_coverage_limitation,
         )
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
@@ -3062,6 +3066,12 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
         data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
+        # …and why the detector's own precondition excluded part of the target,
+        # when it did. The CLI registrar calls the same hook. (#3419)
+        hook = getattr(mod, "coverage_limitation_for", None)
+        if callable(hook):
+            data["runs"] = stamp_coverage_limitation(
+                data["runs"], name.replace("_", "-"), str(hook(r) or ""))
         return await _write_and_return(sa_path, data, ctx)
 
     _scan_tool.__name__ = name

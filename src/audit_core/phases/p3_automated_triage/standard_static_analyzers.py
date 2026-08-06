@@ -1620,7 +1620,10 @@ def _run_mythril_project(
         else:
             solc_notes.append(why)
     _log(f"myth analyze (whole project, {len(targets)} source(s))")
-    result = run(cmd, cwd=repo, timeout=timeout_per_target * 2)
+    # `env` carries the staged solc directory when the pin resolved: without it
+    # py-solc-x tries to download the pinned compiler from a mirror that no
+    # longer exists, and the retry dies for a reason unrelated to the code.
+    result = run(cmd, cwd=repo, timeout=timeout_per_target * 2, env=env)
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "mythril-project", combined)
 
