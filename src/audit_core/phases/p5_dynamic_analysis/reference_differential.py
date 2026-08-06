@@ -594,7 +594,9 @@ def run_reference_differential(
          "ok": False,
          "skippedReason": capture_blocked or "suite not executed"}
     )
-    onchain = parse_vectors(campaign.pop("output", ""))
+    # `campaign` is a heterogeneous dict, so mypy widens `.pop` to object;
+    # the captured output is always a string when present.
+    onchain = parse_vectors(str(campaign.pop("output", "") or ""))
     vectors_dir = Path(output_dir) if output_dir is not None else harness_dir
     vectors_file = vectors_dir / VECTORS_NAME
     if onchain:
