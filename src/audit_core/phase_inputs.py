@@ -295,6 +295,62 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         scalar_args=("budget_hours",),
         gate=GATE_DEGRADE,
     ),
+    # Phase 5 — invariant derivation. Declared because the DYNAMIC half of it had
+    # no supplier: neither entrypoint passed `state_samples=` or
+    # `writes_by_function=`, so the miner, the octagon pack and the Houdini gate
+    # ran on nothing in every real pipeline run. scope.json binds the deployed
+    # address the on-chain samplers read, visualizations.json names the storage
+    # slots so a sampled cell is `fees` rather than `slot_3`, and fork-delta.json
+    # supplies the changed surface the mined predicates are ranked against.
+    # GATE_DEGRADE: each of the three only makes the derivation richer, and a
+    # source-only target legitimately has none of them. (#3353, #3354)
+    "derive_invariants": PhaseInputSpec(
+        key="derive_invariants",
+        output_phase="p5_dynamic_analysis",
+        output_file="invariant-derivation.json",
+        cli_handler="_cmd_derive_invariants",
+        mcp_tool="derive_invariants",
+        artifacts=(
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     produced_by="value-flow-scan"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("visualizations", "p1_fingerprinting", "visualizations.json",
+                     produced_by="storage-layout-viz"),
+            Artifact("fork_delta", "p1_fingerprinting", "fork-delta.json",
+                     produced_by="fork-delta"),
+        ),
+        scalar_args=("rpc_url", "blocks", "tx_hashes", "skip_tools"),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5B — the invariant suite. The discharge→harness edge (#3369): before
+    # it was declared here, `invariant_discharge` classified every candidate
+    # (tautology / contradiction / contingent) and NOTHING consumed the verdict.
+    # The artefact was on the `audit://` resource map, so the filter existed only
+    # as something the agent might remember to apply — and a fuzzed tautology is
+    # both wasted campaign budget and a false green. GATE_DEGRADE, because z3 is
+    # optional: with no discharge the suite runs unfiltered, which is the prior
+    # behaviour and not a regression.
+    "invariant_suite": PhaseInputSpec(
+        key="invariant_suite",
+        output_phase="p5_dynamic_analysis",
+        output_file="invariant-suite.json",
+        cli_handler="_cmd_invariant_suite",
+        mcp_tool="invariant_suite",
+        artifacts=(
+            Artifact("consolidated", "p5_dynamic_analysis",
+                     "invariants-consolidated.json",
+                     required=True, produced_by="consolidate-invariants"),
+            # Optional on purpose: `invariant_discharge` no-ops without z3, so
+            # requiring it would gate the whole 5B lane on an optional solver.
+            Artifact("discharge", "p5_dynamic_analysis", "invariant-discharge.json",
+                     produced_by="invariant-discharge"),
+        ),
+        scalar_args=("target_type", "pragma"),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(

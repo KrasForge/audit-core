@@ -4,7 +4,7 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (18)
+## MCP tools (19)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
@@ -19,6 +19,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split-equivalence).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
+- [ ] `reference_differential` — Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.

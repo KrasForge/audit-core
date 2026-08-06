@@ -167,6 +167,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("read_only_reentrancy", "read-only-reentrancy", "p1"),
     ("reaudit_delta", "reaudit-delta", "p10"),
     ("reentrancy", "reentrancy", "p3"),
+    ("reference_differential", "reference-differential", "p5"),
     ("remediation_check", "remediation-check", "p9"),
     ("remediation_finalize", "remediation-finalize", "p9"),
     ("remediation_review", "remediation-review", "p9"),

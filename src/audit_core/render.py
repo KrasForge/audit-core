@@ -4287,6 +4287,77 @@ def _render_differential_harness(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_reference_differential(d: dict) -> str:
+    """Render reference-differential.json — the exact-reference cross-check.
+
+    Two things carry: the status line, because ``scaffolded`` means NOTHING was
+    compared and must never read like "no divergence"; and the out-of-fragment
+    table, because "we did not cross-check this function, and here is why" is a
+    coverage statement a reader can act on. (#3371)
+    """
+    status = d.get("status") or "scaffolded"
+    parts: list[str] = [_h1("Reference-Implementation Differential")]
+    parts.append(
+        "The oracle is the *other* implementation: the target's arithmetic "
+        "re-implemented independently in exact Python and diffed over the same "
+        "inputs. No invariant is asserted, which is why this reaches the "
+        "nonlinear and rounding math the derived invariants structurally cannot."
+    )
+    divergences = _as_list(d.get("divergences"))
+    parts.append(
+        f"**Status:** {status} | **Target:** {d.get('targetContract') or 'none'} | "
+        f"**Cross-checked:** {len(_as_list(d.get('fragment')))} | "
+        f"**Vectors:** {d.get('vectorsCaptured', 0)} | "
+        f"**Divergences:** {len(divergences)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> ⚠️ {d['skippedReason']}")
+    if d.get("notes"):
+        parts.append(f"*{d['notes']}*")
+
+    if divergences:
+        parts.append(_h2(f"Divergences ({len(divergences)})"))
+        parts.append(_table(
+            ["Function", "Input", "On-chain", "Exact", "Direction", "Favours caller"],
+            [[x.get("function", ""),
+              ", ".join(str(a) for a in _as_list(x.get("args"))),
+              str(x.get("onchain", "")), str(x.get("reference", "")),
+              x.get("direction", ""), "yes" if x.get("favoursCaller") else "no"]
+             for x in divergences],
+        ))
+        parts.append(_h2("PoC seeds"))
+        for seed in _as_list(d.get("pocSeeds")):
+            parts.append(f"- {seed}")
+
+    fragment = _as_list(d.get("fragment"))
+    if fragment:
+        parts.append(_h2("Cross-checked fragment"))
+        parts.append(_table(
+            ["Function", "Signature", "Math score"],
+            [[f.get("name", ""),
+              f"({', '.join(_as_list(f.get('paramTypes')))}) -> "
+              f"{f.get('returnType', '')}",
+              str(f.get("mathScore", 0))] for f in fragment],
+        ))
+    outside = _as_list(d.get("outOfFragment"))
+    if outside:
+        parts.append(_h2("Not cross-checked"))
+        parts.append(
+            "A pure reference is not an oracle for these. Reported rather than "
+            "dropped, so an absence reads as a decision rather than an oversight."
+        )
+        parts.append(_table(
+            ["Function", "Why"],
+            [[x.get("function", ""), x.get("reason", "")] for x in outside],
+        ))
+    if d.get("referenceStub"):
+        parts.append(_h2("Generated files"))
+        if d.get("suite"):
+            parts.append(f"- `{d['suite']}` (vector capture)")
+        parts.append(f"- `{d['referenceStub']}` (author the reference here)")
+    return "\n".join(parts)
+
+
 def _render_metamorphic(d: dict) -> str:
     """Render metamorphic.json — the derived relations and what was refused.
 
@@ -5365,6 +5436,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "lane-briefing.json": _render_lane_briefing,
     "lane-convergence.json": _render_lane_convergence,
     "differential-harness.json": _render_differential_harness,
+    "reference-differential.json": _render_reference_differential,
     "metamorphic.json": _render_metamorphic,
     "bugbench.json": _render_bugbench,
     "findings.json": _render_findings,

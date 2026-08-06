@@ -970,6 +970,49 @@ def reaches_any(
     return bool(reaches(sources, source, sink, max_depth=max_depth, first_only=True))
 
 
+def state_writes_by_function(
+    sources: list[tuple[str, str]],
+) -> dict[str, list[str]]:
+    """Which contract state cells each function writes — the transition model.
+
+    Houdini (``logic/absint/houdini``) refuses to run without transitions,
+    because every candidate is vacuously inductive under an empty transition
+    model, and ``invariant_render.transitions_from_writes`` turns exactly this
+    mapping into one havoc transition per state-changing function. Nothing in the
+    pipeline produced the mapping, so ``derive_invariants`` could never promote a
+    mined seed to an assertion however many samples it was given. The def-use
+    model this layer already builds answers it: an assignment whose left-hand
+    base names a contract-level state variable is a write to that cell. (#3353)
+
+    Heuristic in the same way the rest of this layer is, and deliberately COARSE
+    in the safe direction: a cell that is written becomes ⊤ in the abstraction, so
+    over-reporting a write weakens a candidate (it must hold however the cell
+    moves) while under-reporting one would promote a candidate the code can
+    break. What is not seen is what the statement model does not surface —
+    ``delete x``, ``x++``, and a write performed inside inline assembly.
+
+    Functions are keyed by NAME, and two contracts in the same tree may each
+    declare ``deposit``. Their writes are unioned rather than kept apart: the
+    model has no contract dimension, and merging over-approximates (more cells
+    havoced) where splitting would silently drop one contract's writes.
+    """
+    engine = TaintEngine(sources)
+    out: dict[str, set[str]] = {}
+    for fn in engine.functions():
+        state = engine.state_vars(fn.file)
+        if not state:
+            continue
+        written = {
+            name
+            for names, _rhs in _assignments(fn.body)
+            for name in names
+            if name in state
+        }
+        if written:
+            out.setdefault(fn.name, set()).update(written)
+    return {fn: sorted(cells) for fn, cells in sorted(out.items())}
+
+
 def scan_repo_functions(repo: Path) -> list[Function]:
     """Convenience: parse every in-scope function of a repo's Solidity sources."""
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources

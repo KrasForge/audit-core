@@ -629,6 +629,19 @@ def _collection_cells(samples: list[dict]) -> list[tuple[str, str]]:
         kinds = {_container(s[name]) for s in samples}
         if len(kinds) == 1 and kinds != {""}:
             out.append((name, kinds.pop()))
+
+
+#: The distinct-state guard, public for the sample SUPPLIERS. A supplier that
+#: fetched states off-chain has to be able to say "nothing moved across the
+#: sampled range" itself: the miner already declines below the threshold, but it
+#: declines about a sample set it was handed, and the supplier is the only thing
+#: that knows the range those samples came from. (#3354)
+MIN_DISTINCT_STATES = _MIN_DISTINCT_STATES
+
+
+def distinct_states(samples: list[dict]) -> int:
+    """How many *different* states a sample set holds (#3354)."""
+    return _distinct_states(samples)
     return out
 
 

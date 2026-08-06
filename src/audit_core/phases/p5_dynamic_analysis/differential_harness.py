@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import re
 import textwrap
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -793,19 +794,31 @@ def parse_divergences(text: str) -> list[dict]:
     return out
 
 
-def run_differential(
-    repo: Path, *, skip_tools: bool = False, timeout: int = 900,
+def run_forge_suite(
+    repo: Path,
+    *,
+    contract: str,
+    suite_file: str,
+    tool: str,
+    skip_tools: bool = False,
+    timeout: int = 900,
+    extra_args: Sequence[str] = (),
 ) -> dict:
-    """Execute the generated suite with ``forge test`` and ingest divergences.
+    """Execute one generated ``test/audit-core`` suite, honestly. Shell.
 
     An absent binary, a build failure, or a run that executed no test are all
     reported as **not run** — never as "no divergence found". A campaign that did
     not execute is unknown, not clean.
+
+    Parameterised over the suite so the sibling differential lanes drive the same
+    runner (#3371). A second copy of this would be a second place for "forge
+    printed nothing, so nothing diverged" to creep back in, which is the exact
+    failure the honest-degradation wording here exists to prevent.
     """
     repo = Path(repo)
     result: dict = {
-        "tool": "forge test (differential)", "ran": False, "ok": False,
-        "skippedReason": "", "divergences": [],
+        "tool": tool, "ran": False, "ok": False,
+        "skippedReason": "", "output": "", "divergences": [],
     }
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
@@ -813,27 +826,43 @@ def run_differential(
     if not which("forge"):
         result["skippedReason"] = "forge not found on PATH"
         return result
-    if not (audit_core_test_dir(repo) / _SUITE_NAME).is_file():
-        result["skippedReason"] = "no differential suite generated"
+    if not (audit_core_test_dir(repo) / suite_file).is_file():
+        result["skippedReason"] = f"no {suite_file} generated"
         return result
 
     proc = run(
-        ["forge", "test", "--match-contract", "DifferentialTest",
-         "--match-path", audit_core_test_rel(repo, "*")],
+        ["forge", "test", "--match-contract", contract,
+         "--match-path", audit_core_test_rel(repo, "*"), *extra_args],
         cwd=repo, timeout=timeout,
     )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    divergences = parse_divergences(text)
+    result["output"] = text
     executed = bool(re.search(r"\b\d+\s+tests?\s+(passed|failed)", text)) or bool(
         re.search(r"\[(PASS|FAIL)", text)
     )
     if not executed:
         result["skippedReason"] = (
-            "forge executed no differential test (build failure, or nothing "
-            "matched the suite path). This is 'not run', not 'no divergence'"
+            f"forge executed no {contract} test (build failure, or nothing "
+            f"matched the suite path). This is 'not run', not 'no divergence'"
         )
         return result
     result["ran"] = True
+    result["ok"] = True
+    return result
+
+
+def run_differential(
+    repo: Path, *, skip_tools: bool = False, timeout: int = 900,
+) -> dict:
+    """Execute the generated weird-token suite and ingest its divergences."""
+    result = run_forge_suite(
+        repo, contract="DifferentialTest", suite_file=_SUITE_NAME,
+        tool="forge test (differential)", skip_tools=skip_tools, timeout=timeout,
+    )
+    output = result.pop("output", "")
+    if not result["ran"]:
+        return result
+    divergences = parse_divergences(output)
     result["divergences"] = divergences
     result["ok"] = not divergences
     return result

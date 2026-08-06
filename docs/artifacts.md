@@ -627,6 +627,19 @@ What the consolidated invariants compiled into (#3313). Replaces `gen_invariants
 | `files` | `list[InvariantSuiteFile]` | Per engine: foundry + echidna (fuzz), halmos (formal), regression |
 | `regressionProperties` | `int` | Proven-violable entries, emitted as a fix-branch gate and expected to FAIL on the audited commit |
 | `skipped` | `list[dict]` | Every entry that earned no function, with the reason |
+| `dischargeGate` | `dict` | What `invariant-discharge.json` decided about the pool (#3369): a candidate z3 classified tautological or vacuous is dropped before it is encoded, a contingent one is encoded first, and every decision carries the verdict id `doctor` joins on |
+
+### `reference-differential.json`: `ReferenceDifferential`
+Reference-implementation cross-check of the target's arithmetic (#3371). The oracle is the *other* implementation, so this needs no invariant at all, which is why it reaches the nonlinear and rounding math the derivation stack structurally cannot (Karr, zone and octagon are all linear). `scaffolded` is the honest middle state: the vector harness and the Python reference stub exist and NOTHING has been compared yet.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run` / `scaffolded` (reference not authored: nothing compared) / `no-target` |
+| `fragment` | `list[MathFragment]` | The side-effect-free numeric functions selected, ranked by how much arithmetic they do |
+| `outOfFragment` | `list[dict]` | Functions deliberately not cross-checked, each with the reason a pure reference is not an oracle for it |
+| `divergences` | `list[ReferenceDivergence]` | Each diverging input with both values, the rounding direction, and whether it favours the caller |
+| `pocSeeds` | `list[str]` | The diverging inputs, as p6 PoC seeds |
+| `vectorsCaptured` / `referenceResults` | `int` | How many observations each side produced |
 
 ### `invariant-discharge.json`: `InvariantDischarge`
 Static discharge of the #1986-derived invariants with z3 (#2014): abstracts each opaque call term as a fresh non-negative real and proves/refutes the decidable fragment. No-ops (`status: skipped`) when z3 is absent.

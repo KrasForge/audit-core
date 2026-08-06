@@ -3847,6 +3847,11 @@ async def invariant_suite(
     separately as a fix-branch regression gate. When nothing is encodable it
     writes no Solidity at all and says so, because a suite of unimplemented
     bodies reads as coverage while asserting nothing. (#3313)
+
+    invariant-discharge.json is an ENFORCED input: a candidate z3 classified
+    tautological (checks nothing) or vacuous is dropped before it is encoded, and
+    a contingent one is encoded first. With z3 absent the discharge no-ops and
+    the pool is unfiltered, exactly as before. (#3369)
     """
     from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
         run_invariant_suite,
@@ -3855,8 +3860,10 @@ async def invariant_suite(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     consolidated = _upstream(o, "p5_dynamic_analysis", "invariants-consolidated.json")
+    discharge = _upstream(o, "p5_dynamic_analysis", "invariant-discharge.json")
     result = run_invariant_suite(
-        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5)
+        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5,
+        discharge=discharge or None)
     return await _write_and_return(p5 / "invariant-suite.json", result.to_dict(), ctx)
 
 
@@ -4005,9 +4012,58 @@ async def differential_harness(
 
 
 @mcp.tool()
+async def reference_differential(
+    repo: str,
+    output_dir: str | None = None,
+    target: str = "",
+    run_forge: bool = True,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
+
+    The dominant technique for math-heavy targets, and the one the invariant
+    stack structurally cannot reach: Karr, the zone and the octagon are all
+    linear, so `x * y = k` and `mulDiv` rounding escape every derived invariant.
+    Here the oracle is the OTHER implementation, so no invariant is needed at all.
+
+    Selects the side-effect-free numeric functions worth cross-checking (a
+    state-changing or externally-calling function is reported out-of-fragment
+    with the reason, not silently dropped), emits a Foundry suite that fuzzes an
+    input vector per function and records each on-chain result, and emits a
+    Python reference stub for YOU to author from the spec — Python `int` is
+    arbitrary-precision and `fractions.Fraction` is exact, so the reference does
+    not reproduce the target's rounding, and the divergence is the finding.
+
+    Diffing reports the diverging input, the rounding direction, and who it
+    favours (through rounding_scan's own caller-favourable rule); each diverging
+    input is emitted as a p6 PoC seed. Until the reference is authored the lane
+    reports `scaffolded`, which means NOTHING was compared — not "no divergence".
+    Writes p5_dynamic_analysis/reference-differential.json. (#3371)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.reference_differential import (
+        run_reference_differential,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_reference_differential(
+        r, gather_sources(r), target_name=target, execute=run_forge,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "reference-differential.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def derive_invariants(
     repo: str,
     output_dir: str | None = None,
+    rpc_url: str = "",
+    blocks: str | list | None = None,
+    tx_hashes: str | list | None = None,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
@@ -4020,17 +4076,48 @@ async def derive_invariants(
     Solidity expression where the invariant_library binds one. The machine-checkable
     candidates feed consolidate_invariants, and from there invariant_suite, so a
     declaratively-derived invariant becomes a runnable assertion. (#1986, #3313)
+
+    Also drives the DYNAMIC half, which had no supplier at all: observed states
+    (Foundry fuzz logs, plus block-delta and replayed fork-history sampling when
+    an archival `rpc_url` with `blocks` / `tx_hashes` is given) go to the miner,
+    the taint layer's state-write model gives Houdini its transitions, and the
+    taint-derived preconditions enter as seeds. Every mined seed stays
+    `verified: False` and is filtered by Houdini/discharge before it can become
+    an assertion; predicates over `fork-delta.json`'s changed surface are listed
+    as the priority fuzz targets. (#3353, #3354, #3361)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
         run_invariant_derivation,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
+        derivation_supply,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
-    result = run_invariant_derivation(r, gather_sources(r), fingerprint, value_flow)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    visualizations = _upstream(o, "p1_fingerprinting", "visualizations.json")
+    fork_delta = _upstream(o, "p1_fingerprinting", "fork-delta.json")
+    sources = gather_sources(r)
+    supply, writes, seeds, changed = derivation_supply(
+        r, o, sources, scope=scope, visualizations=visualizations,
+        fork_delta=fork_delta, rpc_url=rpc_url,
+        blocks=[int(b) for b in (_json_list_param(blocks) or [])],
+        tx_hashes=[str(t) for t in (_json_list_param(tx_hashes) or [])],
+        skip_tools=skip_tools,
+    )
+    result = run_invariant_derivation(
+        r, sources, fingerprint, value_flow,
+        state_samples=list(supply.samples) or None,
+        ordered_samples=supply.ordered,
+        seeds=seeds,
+        writes_by_function=writes,
+        sample_provenance=supply.to_dict(),
+        changed_surface=changed,
+    )
     return await _write_and_return(
         p5 / "invariant-derivation.json", result.to_dict(), ctx)
 
@@ -6204,6 +6291,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
     "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
+    "reference-differential.json": ("p5_dynamic_analysis", "Reference-implementation differential: the target's math re-implemented independently in exact arithmetic and diffed, so the oracle is the other implementation and no invariant is needed"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
     "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),

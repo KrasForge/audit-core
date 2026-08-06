@@ -301,7 +301,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (18)
+### `p5`: Dynamic analysis (19)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -326,6 +326,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
+| `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed |
 | `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
 ### `p6`: Exploit development (13)

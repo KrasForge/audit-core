@@ -450,6 +450,28 @@ def _ice_strengthening(
     examples = examples_from_pipeline(
         state_samples=state_samples, ordered=ordered, transitions=transitions)
     return strengthen_unknown(seeds, transitions, examples)
+def _priority_fuzz_targets(
+    seeds: list[dict], changed_surface: frozenset[str] | None,
+) -> list[str]:
+    """Mined predicates whose variables touch the fork's changed surface (#3353).
+
+    A relation that held across the whole upstream history, over code the fork
+    then modified, is the prime suspect: "the bug lives in the diff" with a
+    property attached. This is a RANKING and nothing else — the seed keeps
+    ``verified: False`` and still goes through Houdini / discharge like any
+    other, because mainnet history says what a bug would break, not what is
+    proven.
+    """
+    if not changed_surface:
+        return []
+    out: list[str] = []
+    for seed in seeds:
+        predicate = str(seed.get("invariant") or "").strip()
+        if not predicate or predicate in out:
+            continue
+        if set(re.findall(r"[A-Za-z_]\w*", predicate)) & changed_surface:
+            out.append(predicate)
+    return out
 
 
 def _suffix(note: str) -> str:
@@ -488,6 +510,8 @@ def run_invariant_derivation(
     ordered_samples: bool = False,
     seeds: list[dict] | None = None,
     writes_by_function: dict[str, list[str]] | None = None,
+    sample_provenance: dict | None = None,
+    changed_surface: frozenset[str] | None = None,
 ) -> InvariantDerivation:
     """Derive ranked candidate invariants + harness skeletons for a target.
 
@@ -498,6 +522,13 @@ def run_invariant_derivation(
     another sound pass already established, in the same seed shape. Supplying
     samples is recorded in ``factSources`` even when nothing is synthesized —
     "the synthesizer ran and found nothing" must not read like it never ran. (#3079)
+
+    *sample_provenance* is the per-supplier verdict from
+    ``invariant_samples.gather_state_samples``; it lands on the artefact so a run
+    with no samples says WHICH supplier had nothing and why. *changed_surface* is
+    the identifier set ``fork_delta`` reports as modified: a mined predicate over
+    it is listed in ``priorityFuzzTargets``, which is a ranking and never a
+    promotion — the seed stays ``verified: False``. (#3353, #3354)
     """
     facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
     # The miner's derived terms (`sum(<ledger>)`, `count(<ledger>)`) are steered
@@ -581,12 +612,15 @@ def run_invariant_derivation(
     seeded = _seeded_invariants(
         all_seeds, promoted_by_predicate=promoted_by_predicate,
         promoted_contract=render_contract if promoted_by_predicate else "")
+    priority = _priority_fuzz_targets(all_seeds, changed_surface)
+    provenance = dict(sample_provenance or {})
 
     if not facts:
         if not seeded:
             return InvariantDerivation(
                 status="no-target", rulesetVersion=RULESET_VERSION,
                 factSources=sources_used, contractsAnalyzed=contracts,
+                sampleProvenance=provenance,
                 notes="no protocol-typed contracts found to derive invariants for")
         # The rules found no protocol-typed contract, but a sound pass handed over
         # invariants — dropping them would discard an established result because the
@@ -603,6 +637,8 @@ def run_invariant_derivation(
             candidateInvariants=seeded,
             machineCheckableCount=seeded_checkable,
             descriptiveCount=len(seeded) - seeded_checkable,
+            sampleProvenance=provenance,
+            priorityFuzzTargets=priority,
             notes=("no protocol-typed contracts found; the candidates are "
                    "sound-analysis seeds, not taxonomy-derived"
                    + (f" ({seeded_checkable} discharged by Houdini and promoted "
@@ -654,6 +690,8 @@ def run_invariant_derivation(
         candidateHarnesses=harnesses,
         machineCheckableCount=checkable_n,
         descriptiveCount=len(invariants) - checkable_n,
+        sampleProvenance=provenance,
+        priorityFuzzTargets=priority,
         notes=_octagon_coverage_note(octagon_run),
     )
 

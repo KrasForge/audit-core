@@ -2610,6 +2610,73 @@ class ConsolidatedInvariants(_Artefact):
     notes: str = ""
 
 
+# ── reference-differential.json ─────────────────────────────────────────────
+# The reference-implementation differential (#3371): the target's own arithmetic
+# re-implemented independently in exact Python, run over the same inputs, and
+# diffed. The oracle is the OTHER implementation, so this needs no invariant —
+# which is why it reaches the nonlinear and rounding math the whole invariant
+# derivation stack structurally cannot (Karr, zone and octagon are all linear).
+
+
+@dataclass
+class MathFragment:
+    """One side-effect-free numeric function worth cross-checking."""
+
+    name: str = ""
+    paramTypes: list[str] = field(default_factory=list)
+    returnType: str = ""
+    #: How much arithmetic the function does, which is what orders the fragment.
+    mathScore: int = 0
+    rationale: str = ""
+
+
+@dataclass
+class ReferenceDivergence:
+    """One input where the on-chain math and the exact reference disagree."""
+
+    function: str = ""
+    args: list[int] = field(default_factory=list)
+    onchain: int = 0
+    reference: int = 0
+    delta: int = 0
+    #: ceil / floor, relative to the exact reference — the rounding direction.
+    direction: str = ""
+    #: Who the function's value credits, from rounding_scan's own classifier.
+    credits: str = ""
+    favoursCaller: bool = False
+    note: str = ""
+    #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
+    pocSeed: str = ""
+
+
+@dataclass
+class ReferenceDifferential(_Artefact):
+    """Reference-implementation cross-check of a target's arithmetic (#3371).
+
+    ``scaffolded`` is the honest middle state: the vector harness and the Python
+    reference stub exist, and until the reference is authored NOTHING has been
+    compared. Reporting that as "no divergence" would be the loudest false green
+    in the lane.
+    """
+
+    status: str = "scaffolded"        # run | scaffolded | no-target
+    targetContract: str = ""
+    fragment: list[MathFragment] = field(default_factory=list)
+    #: Functions deliberately not cross-checked, each with the reason — a
+    #: side-effecting function is not something a pure reference can be an
+    #: oracle for, and dropping it silently would hide a whole class from view.
+    outOfFragment: list[dict] = field(default_factory=list)
+    suite: str = ""
+    referenceStub: str = ""
+    vectorsCaptured: int = 0
+    referenceResults: int = 0
+    divergences: list[ReferenceDivergence] = field(default_factory=list)
+    pocSeeds: list[str] = field(default_factory=list)
+    campaign: dict = field(default_factory=dict)
+    skippedReason: str = ""
+    notes: str = ""
+
+
 # ── invariant-suite.json ────────────────────────────────────────────────────
 # What the consolidated invariants compiled into. Replaces gen_invariants,
 # which emitted one unimplemented stub per property and encoded 0 of 2705
@@ -2658,6 +2725,14 @@ class InvariantSuite(_Artefact):
     #: routine: the properties were sound and a hardcoded forge-std import was
     #: the only thing wrong. (#3348)
     lostProperties: int = 0
+    #: What ``invariant-discharge.json`` decided about the candidate pool:
+    #: ``{status, skippedReason, considered, droppedCount, prioritisedCount,
+    #: decisions[]}``. Discharge already classified every machine-checkable
+    #: candidate as tautology / contradiction / contingent, but nothing consumed
+    #: the verdict, so a candidate the solver had proven vacuous was still fuzzed
+    #: — wasted budget and a false green. ``decisions[].verdictId`` is the join
+    #: back onto the discharge verdicts, which ``doctor`` checks resolves. (#3369)
+    dischargeGate: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -3366,6 +3441,18 @@ class InvariantDerivation(_Artefact):
     candidateHarnesses: list[DerivedHarness] = field(default_factory=list)
     machineCheckableCount: int = 0
     descriptiveCount: int = 0
+    #: Which sample supplier produced the observed states the miner ran on, and
+    #: why the ones that produced nothing produced nothing. Before #3353/#3354 no
+    #: supplier reached the miner in a real pipeline run at all — neither
+    #: entrypoint passed ``state_samples`` — so "mined nothing" and "was never
+    #: given a state to mine" were the same empty result.
+    sampleProvenance: dict = field(default_factory=dict)
+    #: Mined predicates whose variables touch the surface a fork MODIFIED
+    #: (``fork-delta.json``). A relation that held across the whole upstream
+    #: history, over code the fork then changed, is the first thing to fuzz —
+    #: "the bug lives in the diff" with a property attached. Ranking only: every
+    #: one of these is still a ``verified: False`` candidate. (#3353)
+    priorityFuzzTargets: list[str] = field(default_factory=list)
     notes: str = ""
 
 

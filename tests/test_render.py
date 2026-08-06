@@ -115,8 +115,11 @@ class TestRegistry:
             # p4 briefing + convergence (#3298, #3299).
             "lane-briefing.json",
             "lane-convergence.json",
-            # p5 differential + metamorphic (#3301, #3303).
+            # p5 differential + metamorphic (#3301, #3303), and the
+            # reference-implementation cross-check whose oracle is an
+            # independent exact reimplementation (#3371).
             "differential-harness.json",
+            "reference-differential.json",
             "metamorphic.json",
             # Real-bug benchmark (#3305).
             "bugbench.json",

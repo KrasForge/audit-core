@@ -132,12 +132,16 @@ than a first pass suggested.
 | **A1 Dynamic mining** (Daikon / Trace2Inv / statistical delta) | **Partial** — miner (derived terms, n-ary affine, non-numeric, implications, per-function pre/post, graded confidence, redundancy suppression) + Houdini + guard built; only fuzz-lane samples | `invariant_synth` (#3083, #3384-#3389) | #3353, #3354 |
 | **A2 Abstract interpretation** | **Exists** — sign/interval/zone/octagon/karr; monotonicity built-unwired | `logic/absint/` | — |
 | **A3 SMT / inductive** (Houdini, CEGAR, Craig, ICE) | **Exists** — Houdini filters in a relational domain (#3356), ICE generates the strengthening (#3357), z3 discharge + halmos/smtcheck/certora built | `houdini`, `relational`, `ice`, `invariant_discharge`, `halmos_harness`, `certora_spec` | Craig interpolation (scoped future direction, not planned) |
+| **A1 Dynamic mining** (Daikon / Trace2Inv / statistical delta) | **Exists** — miner + Houdini + guard built, and three suppliers now reach it: the fuzz lane, replayed fork history (#3353) and sequential-block storage deltas (#3354). Both entrypoints hand the samples AND the transition model over, which neither did before | `invariant_synth` (#3083), `invariant_samples` | — |
+| **A2 Abstract interpretation** | **Exists** — sign/interval/zone/karr; monotonicity built-unwired | `logic/absint/` | #3351 (octagon) |
+| **A3 SMT / inductive** (Houdini, CEGAR, Craig, ICE) | **Partial** — Houdini + z3 discharge + halmos/smtcheck/certora built; filter under-powered by interval domain; no generator | `houdini`, `invariant_discharge`, `halmos_harness`, `certora_spec` | #3356 (filter), #3357 (ICE) |
 | **A4 Neuro-symbolic** (neural generate + symbolic prune) | **Is the architecture** — agent generates, discharge/halmos/certora prune; PoC contract = co-generation | whole pipeline | — |
 | **A5 Spec / grammar mining** | **Exists** | `state_machine_analysis`, `erc_compliance`, `invariant_library` | — |
-| **B1 Differential & metamorphic** | **Exists** (see B3 for the relation set) | `differential_harness`, `metamorphic`, `fork_delta`, `vm_semantic_diff` | — |
+| **B1 Differential & metamorphic** | **Exists** (see B3 for the relation set), plus the reference-implementation cross-check (#3371), whose oracle is an independent exact reimplementation and which therefore needs no invariant at all — the one method that reaches the nonlinear/rounding math every linear domain here structurally misses | `differential_harness`, `metamorphic`, `reference_differential`, `fork_delta`, `vm_semantic_diff` | — |
 | **B2 Separation logic / memory-shape** | **Partial** — the EVM reduction (symbolic slot-aliasing) exists in `storage_slots` (#2097), unwired | `storage_slots`, `storage_layout_viz`, `proxy_scan` | #3352 (wire + extend) |
 | **B3 Algebraic / group-theoretic** | **Partial** — ≈ B1 metamorphic; **1 of 3 relations built** (split-equivalence) | `metamorphic` (#3303), `invariant_library` | #3358 (commutativity), #3359 (idempotence) |
 | **B4 Slicing / dependency cone** | **Partial** — forward taint plus the backward slice (#3360), which supplies the relational domains' variable pack | `taint`, `taint_datalog`, `backward_slice` | #3361 (taint-guided) |
+| **B4 Slicing / dependency cone** | **Partial** — forward taint now DERIVES the validation bound a tainted state write needs, not just the reach (#3361); no backward slice yet | `taint`, `taint_datalog`, `taint_constraints` | #3360 (backward slice) |
 | **B5 Temporal / LTL-CTL** | **Partial** — a full design-level model checker is built (#2081–#2108) but **unwired**; code-level lowering separate | `modelcheck/` (Quint/TLA⁺/Apalache) | #3362 (wire), #3363 (CTL reach), #3355 (design↔code) |
 | **B6 Compositional / assume-guarantee** | **Partial** — assumption ledger richly built; no `(assume, guarantee)` pairing or discharge | `assumption_liveness`, `boundary_analysis`, `return_value_assumptions`, `two_instance_harness` | #3364 (contracts), #3365 (cross-call), #3366 (cross-chain) |
 
@@ -230,9 +234,12 @@ only — informational artifacts stay resource-pull):
 - **#3368** — route `message-lifecycle` / `config-interactions` /
   `oapp-integration-misuse` / `lifecycle-review` into the p4 lane briefing
   (extends #3316–#3319).
-- **#3369** — gate the p5 invariant harness on the `invariant-discharge` verdict
-  (stop fuzzing discharged tautologies; `invariant_harness.py:1416` is the
-  recorded symptom).
+- **#3369** — **closed**: the p5 invariant harness is gated on the
+  `invariant-discharge` verdict. `invariant_harness.gate_on_discharge` is the
+  shared pure gate, `invariant_suite` (the production 5B generator) enforces it,
+  the edge is declared in `phase_inputs`, and `doctor` carries a
+  `discharge→harness` id-join so a verdict nothing consumed shows up as a dead
+  output. With z3 absent the pool is unfiltered exactly as before.
 - **#3370** — route finding-bearing artifacts (`two-instance-harness` violations,
   `value-flow-completeness` missing-mechanism entries) into the finding stream.
 
@@ -244,12 +251,14 @@ than starting fresh.
 | Issue | Item | Thread |
 |---|---|---|
 | [#3352](https://github.com/KrasForge/audit-core/issues/3352) ⟳ | Slot-aliasing — wire + extend `storage_slots` (#2097) | B2 |
-| [#3353](https://github.com/KrasForge/audit-core/issues/3353) | Fork-history mining (Trace2Inv) | A1 |
-| [#3354](https://github.com/KrasForge/audit-core/issues/3354) | Block-delta mining (statistical delta) | A1 |
+| [#3353](https://github.com/KrasForge/audit-core/issues/3353) | ~~Fork-history mining (Trace2Inv)~~ **done** | A1 |
+| [#3354](https://github.com/KrasForge/audit-core/issues/3354) | ~~Block-delta mining (statistical delta)~~ **done** | A1 |
 | [#3355](https://github.com/KrasForge/audit-core/issues/3355) ⟳ | Design↔code temporal lowering — reuse `properties.py` | B5 |
 | [#3358](https://github.com/KrasForge/audit-core/issues/3358) | Metamorphic: order-independence (commutativity) | B3 |
 | [#3359](https://github.com/KrasForge/audit-core/issues/3359) | Metamorphic: replay-idempotence (idempotence) | B3 |
 | [#3361](https://github.com/KrasForge/audit-core/issues/3361) | Taint-guided constraint mining | B4 |
+| [#3360](https://github.com/KrasForge/audit-core/issues/3360) | Backward slice / dependency cone (variable-pack supplier) | B4 |
+| [#3361](https://github.com/KrasForge/audit-core/issues/3361) | ~~Taint-guided constraint mining~~ **done** | B4 |
 | [#3362](https://github.com/KrasForge/audit-core/issues/3362) | Wire the model-checking track | B5 |
 | [#3363](https://github.com/KrasForge/audit-core/issues/3363) ⟳ | CTL `AG(EF exit)` — reuse `reachability` (#2096) | B5 |
 | [#3364](https://github.com/KrasForge/audit-core/issues/3364) | Interface contracts + assumption discharge | B6 |
@@ -257,8 +266,9 @@ than starting fresh.
 | [#3366](https://github.com/KrasForge/audit-core/issues/3366) | Cross-chain bridge as an A-G pair | B6 |
 | [#3367](https://github.com/KrasForge/audit-core/issues/3367) | Epic: wire the #2067–#2116 generation + regression guard | unwired |
 | [#3368](https://github.com/KrasForge/audit-core/issues/3368) | Route lifecycle/composition artifacts into the lane briefing | wiring |
-| [#3369](https://github.com/KrasForge/audit-core/issues/3369) | Gate the invariant harness on the discharge verdict | wiring |
+| [#3369](https://github.com/KrasForge/audit-core/issues/3369) | ~~Gate the invariant harness on the discharge verdict~~ **done** | wiring |
 | [#3370](https://github.com/KrasForge/audit-core/issues/3370) | Route finding-bearing artifacts into the finding stream | wiring |
+| [#3371](https://github.com/KrasForge/audit-core/issues/3371) | ~~Reference-implementation differential (the oracle is the other impl)~~ **done** | B1 |
 
 **Highest net-new coverage, in order:** **B5** (#3362 — a whole model checker one
 wiring away, above the generic ceiling), **A1 fork-history** (#3353 —
