@@ -844,6 +844,79 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      required=True, produced_by="surface-scan"),
         ),
     ),
+    # ── #3367: the monitor-lowering track, wired ──────────────────────────
+    #
+    # `monitor_dsl`, `invariant_monitor`, `exploit_monitor` and
+    # `monitor_compile` were each written, unit-tested and then imported by
+    # nothing, so an audit's own invariants and its own proven exploits could
+    # not reach production monitoring. Declaring these edges is what makes the
+    # existing gate apply: a monitor set lowered from an invariants file that
+    # never ran is stamped, rather than reported as the protocol's monitoring
+    # coverage.
+
+    # Phase 10.6 — invariant to runtime monitor. GATE_DEGRADE: an absent or
+    # prose-only invariant set is already reported per origin by the producer
+    # itself, so the stamp adds provenance rather than a second refusal.
+    # `monitor-patterns.json` is its OWN input as well as its output: the two
+    # lowerings share the artifact and each must preserve the other's patterns,
+    # so a re-run of one is not a silent delete of the other.
+    "invariant_monitor": PhaseInputSpec(
+        key="invariant_monitor",
+        output_phase="p10_monitoring",
+        output_file="monitor-patterns.json",
+        cli_handler="_cmd_invariant_monitor",
+        mcp_tool="invariant_monitor",
+        artifacts=(
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+            Artifact("existing", "p10_monitoring", "monitor-patterns.json",
+                     produced_by="exploit-monitor"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 10.7 — exploit scenario to detection pattern. Both p6 inputs are
+    # required: each is written unconditionally by its producer, so an absent
+    # one means p6 never ran, and a detection set built from half of p6 would
+    # read as the full attack surface.
+    "exploit_monitor": PhaseInputSpec(
+        key="exploit_monitor",
+        output_phase="p10_monitoring",
+        output_file="monitor-patterns.json",
+        cli_handler="_cmd_exploit_monitor",
+        mcp_tool="exploit_monitor",
+        artifacts=(
+            Artifact("exploit_chains", "p6_exploit_development",
+                     "exploit-chains.json",
+                     required=True, produced_by="exploit-chains"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     required=True, produced_by="exploit-validation"),
+            Artifact("existing", "p10_monitoring", "monitor-patterns.json",
+                     produced_by="invariant-monitor"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 10.8 — pattern to deployable backend configuration. scope.json and
+    # report.json are optional because they only *sharpen* the emitted config
+    # (the chain ids a Forta manifest claims, the addresses a Defender Sentinel
+    # watches); the compile itself runs without them.
+    "monitor_compile": PhaseInputSpec(
+        key="monitor_compile",
+        output_phase="p10_monitoring",
+        output_file="compiled-monitors.json",
+        cli_handler="_cmd_monitor_compile",
+        mcp_tool="monitor_compile",
+        artifacts=(
+            Artifact("patterns", "p10_monitoring", "monitor-patterns.json",
+                     required=True, produced_by="invariant-monitor"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("report", "p8_reporting", "report.json",
+                     produced_by="report-write"),
+        ),
+        scalar_args=("backends",),
+        gate=GATE_DEGRADE,
+    ),
 }
 
 

@@ -21,6 +21,7 @@ from audit_core.models import (
     AuthorFieldTasks,
     BridgeInterfaceContracts,
     BusinessLogicReview,
+    CompiledMonitors,
     ConfigInteractionReport,
     ConsolidatedInvariants,
     Correlation,
@@ -61,6 +62,7 @@ from audit_core.models import (
     MessageLifecycleReport,
     MitigationCutSet,
     Monitoring,
+    MonitorPatterns,
     MutationResults,
     OAppIntegrationReport,
     OptimalExploitChains,
@@ -172,6 +174,10 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p9_remediation", "rootcause-verdict-tasks.json"): RootCauseVerdictTasks,
     ("p9_remediation", "rootcause-verdicts.json"): RootCauseVerdictApplyResult,
     ("p10_monitoring", "monitoring.json"): Monitoring,
+    # The monitor-lowering track (#3367): the p2 invariants and the p6 proven
+    # exploits, lowered to CEP patterns and then to backend configs.
+    ("p10_monitoring", "monitor-patterns.json"): MonitorPatterns,
+    ("p10_monitoring", "compiled-monitors.json"): CompiledMonitors,
     ("p0_scoping", "scope-conflicts.json"): ScopeConflicts,
     ("p0_scoping", "scope-signoff.json"): ScopeSignoff,
     ("p0_scoping", "targets.json"): TargetsArtefact,

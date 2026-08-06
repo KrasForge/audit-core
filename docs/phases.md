@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 247 MCP tools
-and 246 core CLI subcommands, or 397 with the 11 non-EVM packs, including 72
+sequences the tools and interprets the artifacts. The surface is large: 250 MCP tools
+and 249 core CLI subcommands, or 391 with the 11 non-EVM packs, including 72
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -584,14 +584,19 @@ post-deployment monitors, the incident-response runbook, and continuous re-audit
 | Tool | What it does |
 |---|---|
 | `monitoring_setup` | Derive the operated monitor set (coverage, named owners, on-call, thresholds) from `remediation.json` into `monitoring.json` |
-| `monitor_scaffold` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
+| `invariant_monitor` | Lower each p2 invariant to a per-block runtime monitor that fires when the audited property breaks, into `monitor-patterns.json` |
+| `exploit_monitor` | Lower each demonstrated p6 exploit to the correlated event sequence that is its on-chain signature, into `monitor-patterns.json` |
+| `monitor_compile` | Compile those patterns to Forta / OZ Defender / Tenderly configurations, into `compiled-monitors.json` |
+| `monitor_scaffold` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/`, including a file per compiled config |
 | `reaudit_delta` | Wire diff-detection against the audited baseline. Classify each change as no-op, targeted diff-audit, or full re-scope, and write `reaudit-delta.json` |
 | `monitor_finalize` | IR-readiness sign-off + bug-bounty triage/SLA, finalizes `monitoring.json` |
 
 **Consumes:** `p9_remediation/remediation.json` (deployed baseline + coverage source),
-`p2_threat_modeling/` (boundaries, invariants), `p1_fingerprinting/` (value-flow), and the
+`p2_threat_modeling/` (boundaries, invariants), `p6_exploit_development/` (the proven
+exploits the detection patterns watch for), `p1_fingerprinting/` (value-flow), and the
 deployed addresses/chains (ask the user for these).
-**Produces:** `monitoring.json`, `reaudit-delta.json`, plus a `scaffolds/` directory. See
+**Produces:** `monitoring.json`, `monitor-patterns.json`, `compiled-monitors.json`,
+`reaudit-delta.json`, plus a `scaffolds/` directory. See
 [artifacts](artifacts.md) for the schema of every file this phase reads and writes.
 
 **Subagents.** `monitoring-engineer` fans out to `ir-runbook-engineer` (pause drill,

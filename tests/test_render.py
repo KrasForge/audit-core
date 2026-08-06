@@ -143,6 +143,9 @@ class TestRegistry:
             # the cross-chain A-G pair (#3366).
             "interface-contracts.json",
             "bridge-interface-contracts.json",
+            # p10 monitor lowering: patterns, then backend configs (#3367).
+            "monitor-patterns.json",
+            "compiled-monitors.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

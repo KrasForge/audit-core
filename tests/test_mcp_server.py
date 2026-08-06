@@ -177,6 +177,12 @@ def test_all_tools_registered() -> None:
         "interface_contracts", "bridge_contracts",
 
         "differential_harness",
+        # Registered by the p5 sample-supplier cluster (#3371) and never added
+        # here, so this test asserted 249 against a live 250 the moment that
+        # cluster landed. The count assertion below is what catches a tool the
+        # list forgot, which only works if the list is corrected rather than the
+        # count.
+        "reference_differential",
         "metamorphic",
         "scenario_seeds",
         "two_instance_harness",
@@ -220,6 +226,8 @@ def test_all_tools_registered() -> None:
         "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",
+        # the monitor-lowering track, wired (#3367)
+        "invariant_monitor", "exploit_monitor", "monitor_compile",
         "coverage_dashboard", "reaudit_delta",
         "scope_conflicts", "scope_signoff",
         "list_artifacts",
@@ -275,12 +283,14 @@ def test_artifact_map_completeness() -> None:
     assert "mitigation-cutset.json" in _ARTIFACT_MAP
     assert "privilege-minimization.json" in _ARTIFACT_MAP
     assert "review-allocation.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 114
     assert "design-model-check.json" in _ARTIFACT_MAP
     assert "temporal-invariants.json" in _ARTIFACT_MAP
     assert "interface-contracts.json" in _ARTIFACT_MAP
     assert "bridge-interface-contracts.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 113
+    # The p10 monitor-lowering track, wired (#3367).
+    assert "monitor-patterns.json" in _ARTIFACT_MAP
+    assert "compiled-monitors.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 121
 
 
 def test_read_artifact_unknown() -> None:
@@ -880,7 +890,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 114
+        assert len(data["artifacts"]) == 121
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

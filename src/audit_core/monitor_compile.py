@@ -296,6 +296,21 @@ def compile_all(patterns: list[EventPattern], backend: str = "forta") -> dict:
 # ---------------------------------------------------------------------------
 
 
+def credential_env(backend: str) -> str:
+    """The env var whose presence means *backend* can be deployed to.
+
+    Public because the p10 orchestrator has to *name* the variable an operator
+    must set; a bare ``deployable: false`` says a config cannot be deployed and
+    not what to do about it. (#3367)
+    """
+    return _CRED_ENV.get(backend.lower(), "")
+
+
+def is_deployable(backend: str) -> bool:
+    """Whether *backend*'s deployment credentials are set in this environment."""
+    return _creds_present(backend.lower())
+
+
 def _creds_present(backend: str) -> bool:
     return bool(os.environ.get(_CRED_ENV.get(backend, "")))
 

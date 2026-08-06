@@ -26,10 +26,17 @@ from pathlib import Path
 
 from audit_core.models import MonitorScaffold, ReAuditWorkflow
 from audit_core.phases.p10_monitoring.automated_monitoring import bounty_scope_markdown
+from audit_core.phases.p10_monitoring.monitor_lowering import scaffold_files
 from audit_core.redact import redact
 from audit_core.runner import log
 
 PHASE = "10B"
+
+#: Backend id -> the tool name a MonitorScaffold records, matching the labels
+#: the hand-written 10B.1-10B.4 scaffolds already use.
+_BACKEND_TOOL = {
+    "forta": "Forta", "defender": "OZ Defender", "tenderly": "Tenderly",
+}
 
 
 def _log(msg: str) -> None:
@@ -474,6 +481,7 @@ def run_semi_automated_monitoring(
     invariants: dict | None = None,
     scope: dict | None = None,
     report: dict | None = None,
+    compiled_monitors: dict | None = None,
     output_dir: Path | None = None,
 ) -> tuple[list[MonitorScaffold], ReAuditWorkflow]:
     """Phase 10B — emit runnable monitoring scaffolds from a 10A plan."""
@@ -577,6 +585,30 @@ def run_semi_automated_monitoring(
                 path=path, description="Tenderly alert rule",
                 sourceMonitorId=mid,
             ))
+
+    # 10B.8 — the compiled monitor-lowering configs (10.8, #3367). 10A derives
+    # its monitors from the artifacts; these ARE the audit's own invariants and
+    # its own proven exploits, compiled to a backend config. They are written
+    # through the same redacting `_write` as every other scaffold, so a config
+    # that quotes an offending RPC URL is redacted like the rest. Each carries
+    # `sourceMonitorId` = the compiled id, which is what ties the deployed file
+    # back to the pattern and through it to the audited property.
+    for scaffold_id, backend, rel, content, compiled_id in scaffold_files(
+        compiled_monitors,
+    ):
+        path = _write(scaffold_dir, rel, content)
+        scaffolds.append(MonitorScaffold(
+            id=scaffold_id,
+            type=f"{backend}-derived",
+            tool=_BACKEND_TOOL.get(backend, backend),
+            path=path,
+            description=(
+                "Handler for a cross-event derived monitor"
+                if rel.endswith(".js")
+                else "Derived monitor compiled from an audited property"
+            ),
+            sourceMonitorId=compiled_id,
+        ))
 
     # A Tenderly failed-tx rule is always useful even without an explicit monitor.
     if not any(s.type == "tenderly-alert" for s in scaffolds):

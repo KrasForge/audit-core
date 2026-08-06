@@ -6358,9 +6358,13 @@ async def monitor_scaffold(
     # from report.deployment.addresses, mirroring the CLI (#1740): without it the
     # MCP path silently produces weaker Sentinel configs than the CLI.
     report = _upstream(o, "p8_reporting", "report.json")
+    # 10.8's compiled configs become real files here: a Forta manifest or a
+    # Sentinel config is only a deployable watcher once it is on disk. Absent
+    # (the tool did not run) is a clean no-op. (#3367)
+    compiled = _upstream(o, "p10_monitoring", "compiled-monitors.json")
     scaffolds, workflow = run_semi_automated_monitoring(
         r, monitoring, invariants=invariants, scope=scope,
-        report=report, output_dir=p10,
+        report=report, compiled_monitors=compiled or None, output_dir=p10,
     )
     monitoring = monitoring or {}
     monitoring["scaffolds"] = [asdict(s) for s in scaffolds]
@@ -6370,6 +6374,114 @@ async def monitor_scaffold(
     ca["reAuditWorkflow"] = asdict(workflow)
     monitoring["continuousAudit"] = ca
     return await _write_and_return(p10 / "monitoring.json", monitoring, ctx)
+
+
+@mcp.tool()
+async def invariant_monitor(
+    repo: str,
+    output_dir: str | None = None,
+    severity: str = "high",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.6 — Lower each p2 invariant to a runtime monitor pattern.
+
+    An invariant P holds in every reachable state, so its violation is exactly
+    the shape a monitor watches for: this emits one per-block check per
+    comparison the invariant makes, firing when the audited property breaks.
+    Every pattern cites the invariant it enforces, so the production check
+    cannot drift from what the audit assumed. Only an invariant carrying a
+    machine-checkable expression lowers; a prose-only one is reported with that
+    reason rather than dropped, because an unwatchable property is a coverage
+    gap. Shares monitor-patterns.json with exploit-monitor and preserves its
+    rows. Writes p10_monitoring/monitor-patterns.json. (#3367, #2115)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_invariant_monitors,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
+    existing = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_invariant_monitors(
+        invariants or None, existing=existing or None, severity=severity,
+    )
+    return await _write_and_return(
+        p10 / "monitor-patterns.json",
+        _stamped("invariant_monitor", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def exploit_monitor(
+    repo: str,
+    output_dir: str | None = None,
+    severity: str = "critical",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.7 — Lower each demonstrated p6 exploit to a detection pattern.
+
+    A proven exploit is a detection pattern: its call sequence becomes an
+    ordered event sequence within a block window, correlated on the shared
+    victim so an unrelated interleaving does not alert. Reads the exploit chains
+    and the validated findings, so the highest-signal p10 detectors come from
+    what the audit actually demonstrated instead of being hand-written. A record
+    naming no call is reported with that reason, never silently skipped. Shares
+    monitor-patterns.json with invariant-monitor and preserves its rows. Writes
+    p10_monitoring/monitor-patterns.json. (#3367, #2116)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_exploit_monitors,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    existing = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_exploit_monitors(
+        chains or None, validated or None,
+        existing=existing or None, severity=severity,
+    )
+    return await _write_and_return(
+        p10 / "monitor-patterns.json",
+        _stamped("exploit_monitor", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def monitor_compile(
+    repo: str,
+    output_dir: str | None = None,
+    backends: str = "forta,defender,tenderly",
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.8 — Compile the monitor patterns to Forta / Defender / Tenderly.
+
+    Turns each lowered pattern into the backend's own configuration: a Forta
+    detection-bot manifest, an OpenZeppelin Defender Sentinel, or a Tenderly
+    Web3 Action. A multi-event pattern is not expressible in any of the three
+    declarative triggers, so it also gets a stateful-handler skeleton. Chain ids
+    and watched addresses come from scope.json and the report's deployment
+    block, so the emitted config names real contracts. Generating never needs
+    credentials; whether each backend can be *deployed* to from this
+    environment is recorded per backend with the env var to set. Writes
+    p10_monitoring/compiled-monitors.json. (#3367, #2114)
+    """
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_monitor_compile,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = run_monitor_compile(
+        patterns or None, backends=backends,
+        scope=scope or None, report=report or None,
+    )
+    return await _write_and_return(
+        p10 / "compiled-monitors.json",
+        _stamped("monitor_compile", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6693,6 +6805,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
+    "monitor-patterns.json": ("p10_monitoring", "Runtime monitor patterns lowered from the p2 invariants and the p6 proven exploits, with what could not be lowered and why (#3367)"),
+    "compiled-monitors.json": ("p10_monitoring", "The monitor patterns compiled to Forta / Defender / Tenderly configurations, with per-backend deployability (#3367)"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),
     "scope-conflicts.json": ("p0_scoping", "Scope conflicts: out-of-scope references, dependency reconciliation, boundary suggestions"),
     "scope-signoff.json": ("p0_scoping", "Scope sign-off: agreed in-scope set, out-of-scope acknowledgements, assumptions"),

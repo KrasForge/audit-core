@@ -7274,9 +7274,16 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
         getattr(args, "report", None), p8_dir / "report.json", None, "report.json",
     )
 
+    # 10.8's compiled configs become real files here: a Forta manifest or a
+    # Sentinel config is only a deployable watcher once it is on disk. Absent
+    # (the tool did not run) is a clean no-op. (#3367)
+    compiled = _load_json(
+        None, p10_dir / "compiled-monitors.json", None, "compiled-monitors.json",
+    )
     scaffolds, workflow = run_semi_automated_monitoring(
         repo, monitoring,
-        invariants=invariants, scope=scope, report=report, output_dir=p10_dir,
+        invariants=invariants, scope=scope, report=report,
+        compiled_monitors=compiled or None, output_dir=p10_dir,
     )
 
     # Fold the emitted scaffolds + re-audit workflow back into monitoring.json.
@@ -7291,6 +7298,99 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
     out_path = p10_dir / "monitoring.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, monitoring, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_invariant_monitor(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_invariant_monitors,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p2_dir = output_dir / "p2_threat_modeling"
+    p10_dir = output_dir / "p10_monitoring"
+    invariants = _load_json(
+        args.invariants, p2_dir / "invariants.json", None, "invariants.json",
+    )
+    # The artifact is shared with exploit-monitor, so this run must read what is
+    # already there and preserve the other origin's rows. (#3367)
+    existing = _load_json(
+        None, p10_dir / "monitor-patterns.json", None, "monitor-patterns.json",
+    )
+    result = run_invariant_monitors(
+        invariants or None,
+        existing=existing or None,
+        severity=getattr(args, "severity", "high"),
+    )
+    _emit(p10_dir / "monitor-patterns.json",
+          _stamped("invariant_monitor", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_exploit_monitors,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    p10_dir = output_dir / "p10_monitoring"
+    chains = _load_json(
+        args.exploit_chains, p6_dir / "exploit-chains.json", None,
+        "exploit-chains.json",
+    )
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json", None,
+        "validated-findings.json",
+    )
+    existing = _load_json(
+        None, p10_dir / "monitor-patterns.json", None, "monitor-patterns.json",
+    )
+    result = run_exploit_monitors(
+        chains or None, validated or None,
+        existing=existing or None,
+        severity=getattr(args, "severity", "critical"),
+    )
+    _emit(p10_dir / "monitor-patterns.json",
+          _stamped("exploit_monitor", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_compile(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_lowering import (
+        run_monitor_compile,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p10_dir = output_dir / "p10_monitoring"
+    patterns = _load_json(
+        args.patterns, p10_dir / "monitor-patterns.json", None,
+        "monitor-patterns.json",
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    report = _load_json(
+        args.report, output_dir / "p8_reporting" / "report.json", None,
+        "report.json",
+    )
+    result = run_monitor_compile(
+        patterns or None,
+        backends=getattr(args, "backends", None),
+        scope=scope or None, report=report or None,
+    )
+    _emit(p10_dir / "compiled-monitors.json",
+          _stamped("monitor_compile", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
@@ -11388,6 +11488,88 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_msc.set_defaults(func=_cmd_monitor_scaffold)
+
+    # ── 10.6 invariant-monitor (p2 invariant → runtime monitor, #3367) ───
+    p_ivm = sub.add_parser(
+        "invariant-monitor",
+        aliases=["inv-monitor"],
+        help="Phase 10.6: lower each p2 invariant to a per-block runtime "
+             "monitor firing on its violation. Writes monitor-patterns.json",
+    )
+    p_ivm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ivm.add_argument(
+        "--invariants", type=Path, default=None,
+        help="Path to invariants.json (default: <output>/p2_threat_modeling)")
+    p_ivm.add_argument(
+        "--severity", type=str, default="high",
+        help="Severity stamped on the emitted monitors (default: high)")
+    p_ivm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ivm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ivm.set_defaults(func=_cmd_invariant_monitor)
+
+    # ── 10.7 exploit-monitor (p6 exploit → detection pattern, #3367) ─────
+    p_exm = sub.add_parser(
+        "exploit-monitor",
+        aliases=["exp-monitor"],
+        help="Phase 10.7: lower each demonstrated p6 exploit to a correlated "
+             "on-chain detection pattern. Writes monitor-patterns.json",
+    )
+    p_exm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_exm.add_argument(
+        "--exploit-chains", type=Path, default=None, dest="exploit_chains",
+        help="Path to exploit-chains.json (default: "
+             "<output>/p6_exploit_development)")
+    p_exm.add_argument(
+        "--validated-findings", type=Path, default=None,
+        dest="validated_findings",
+        help="Path to validated-findings.json (default: "
+             "<output>/p6_exploit_development)")
+    p_exm.add_argument(
+        "--severity", type=str, default="critical",
+        help="Severity for a scenario that names none (default: critical)")
+    p_exm.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_exm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_exm.set_defaults(func=_cmd_exploit_monitor)
+
+    # ── 10.8 monitor-compile (pattern → backend config, #3367) ───────────
+    p_mcp = sub.add_parser(
+        "monitor-compile",
+        aliases=["mcompile"],
+        help="Phase 10.8: compile the monitor patterns to Forta / Defender / "
+             "Tenderly configs. Writes compiled-monitors.json",
+    )
+    p_mcp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mcp.add_argument(
+        "--patterns", type=Path, default=None,
+        help="Path to monitor-patterns.json (default: <output>/p10_monitoring)")
+    p_mcp.add_argument(
+        "--backends", type=str, default="forta,defender,tenderly",
+        help="Comma-separated backends to compile for "
+             "(default: forta,defender,tenderly)")
+    p_mcp.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json; supplies the chain ids and watched addresses")
+    p_mcp.add_argument(
+        "--report", type=Path, default=None,
+        help="Path to report.json; supplies the deployed addresses")
+    p_mcp.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mcp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mcp.set_defaults(func=_cmd_monitor_compile)
 
     # ── 10C monitor-finalize ─────────────────────────────────────────────
     p_mfi = sub.add_parser(

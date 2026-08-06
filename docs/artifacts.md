@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 126 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 128 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -994,6 +994,37 @@ The operated monitor set, incident response, continuous audit, and bug-bounty pl
 | `scaffolds` | `list[MonitorScaffold]` | Forta/Defender/Tenderly/CI stubs |
 | `findingTraceability` | `list[TraceLink]` | Finding to monitor |
 | `status` | `str` | Finalisation state |
+
+### `monitor-patterns.json`: `MonitorPatterns`
+The audit's own properties as runtime monitor patterns: each p2 invariant lowered to the
+per-block check that fires when it breaks, and each demonstrated p6 exploit lowered to the
+event sequence that is its on-chain signature. Written by `invariant-monitor` (10.6) and
+`exploit-monitor` (10.7), which share the artifact and each preserve the other's rows.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run` when at least one origin produced patterns |
+| `skippedReason` | `str` | Set only when no origin produced anything |
+| `sources` | `list[LoweringSource]` | Per-origin outcome, so one skipped upstream cannot hide the other |
+| `patterns` | `list[MonitorPattern]` | The CEP patterns, each citing the property it enforces |
+| `skipped` | `list[UnloweredSource]` | Upstream records that produced no monitor, and why |
+| `notes` | `str` | Roll-up |
+
+### `compiled-monitors.json`: `CompiledMonitors`
+The patterns as deployable backend configurations: a Forta detection-bot manifest, an
+OpenZeppelin Defender Sentinel, or a Tenderly Web3 Action, plus a stateful-handler skeleton
+for a cross-event pattern. Written by `monitor-compile` (10.8), consumed by `monitor-scaffold`,
+which writes each config as a real file under `scaffolds/`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run` or `skipped` |
+| `backends` | `list[str]` | The backends compiled for |
+| `patternsRead` / `statefulHandlers` | `int` / `int` | Input size and how many need a handler |
+| `monitors` | `list[CompiledMonitorConfig]` | One config per pattern per backend |
+| `unlowered` | `list[UnloweredSource]` | Patterns no backend could be given, and why |
+| `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
+| `notes` | `str` | Roll-up |
 
 *Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
 re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*

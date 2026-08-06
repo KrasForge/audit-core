@@ -7092,6 +7092,137 @@ class CoverageDashboard(_Artefact):
     notes: str = ""
 
 
+# ── the monitor-lowering track (analysis → runtime monitors, #3367) ─────────
+#
+# `monitor_dsl` (#2110) gave Phase 10 a complex-event-processing IR,
+# `invariant_monitor` (#2115) lowers a p2 invariant to it, `exploit_monitor`
+# (#2116) lowers a p6 exploit scenario to it, and `monitor_compile` (#2114)
+# lowers the IR to a Forta / Defender / Tenderly config. All four were written,
+# unit-tested and then imported by nothing, so an audit's own invariants and its
+# own proven exploits could not become production monitors: 10A derived monitors
+# from scratch, and the properties the audit actually proved stayed offline.
+# These are the two artifacts that track now writes to.
+
+
+@dataclass
+class MonitorPattern:
+    """One CEP pattern lowered from an audited property."""
+
+    id: str = ""                                  # MON-INV-### | MON-EXP-###
+    name: str = ""
+    #: ``invariant`` (p2, #2115) or ``exploit-scenario`` (p6, #2116). The two
+    #: producers share this artifact and each rewrites only its own origin, so
+    #: running one never erases the other's patterns.
+    origin: str = ""
+    #: The upstream record this came from: an invariant id, a chain id or a
+    #: validated-finding id. It is what ties a live monitor back to the audit.
+    sourceId: str = ""
+    severity: str = ""
+    description: str = ""
+    #: The pattern in canonical DSL text, e.g. ``Borrow -> Liquidate WHERE
+    #: victim``. Human-readable next to the IR, and re-parseable.
+    dsl: str = ""
+    events: list[str] = field(default_factory=list)
+    #: The CEP IR node (``monitor_dsl`` ``to_dict`` form), rehydrated by
+    #: ``monitor_dsl.pattern_from_dict`` when the compiler reads it back.
+    body: dict = field(default_factory=dict)
+    provenance: dict = field(default_factory=dict)
+
+
+@dataclass
+class UnloweredSource:
+    """An upstream record that produced no monitor, and why.
+
+    A property that cannot be watched at runtime is a coverage gap, so it is
+    reported. Dropping it would make an unwatchable invariant indistinguishable
+    from a watched one.
+    """
+
+    origin: str = ""
+    sourceId: str = ""
+    source: str = ""      # the invariant expression / scenario title
+    reason: str = ""
+
+
+@dataclass
+class LoweringSource:
+    """Per-origin outcome, so one skipped upstream never hides the other."""
+
+    origin: str = ""
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    read: int = 0         # upstream records examined
+    lowered: int = 0      # patterns produced
+    unlowered: int = 0
+
+
+@dataclass
+class MonitorPatterns(_Artefact):
+    """monitor-patterns.json — the CEP patterns derived from the audit (#3367).
+
+    ``status`` is ``skipped`` only when NO origin produced anything, so "no
+    invariant carried a checkable expression" can never read as "the protocol
+    needs no monitors".
+    """
+
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    sources: list[LoweringSource] = field(default_factory=list)
+    patterns: list[MonitorPattern] = field(default_factory=list)
+    skipped: list[UnloweredSource] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class CompiledMonitorConfig:
+    """One pattern lowered to one backend's deployable configuration."""
+
+    id: str = ""          # CMON-###
+    patternId: str = ""   # joins MonitorPattern.id
+    backend: str = ""     # forta | defender | tenderly
+    name: str = ""
+    origin: str = ""
+    severity: str = ""
+    #: True when the backend's credential env var is set in THIS environment.
+    #: Generating the config never needs it; deploying does.
+    deployable: bool = False
+    #: Cross-event patterns are not expressible in any of the three backends'
+    #: declarative trigger, so they ship a stateful handler skeleton beside the
+    #: trigger config. Empty for a single-event pattern.
+    handler: str = ""
+    config: dict = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    provenance: dict = field(default_factory=dict)
+
+
+@dataclass
+class BackendDeployability:
+    """Whether a backend could be deployed to from this environment."""
+
+    backend: str = ""
+    credentialEnv: str = ""
+    configured: bool = False
+    #: Set when ``credentialEnv`` is absent. The config is still written; only
+    #: the deploy step no-ops, which is the ADR-001 degradation contract.
+    skippedReason: str = ""
+
+
+@dataclass
+class CompiledMonitors(_Artefact):
+    """compiled-monitors.json — the patterns as deployable backend configs (#3367)."""
+
+    status: str = "run"   # run | skipped
+    skippedReason: str = ""
+    backends: list[str] = field(default_factory=list)
+    patternsRead: int = 0
+    statefulHandlers: int = 0
+    monitors: list[CompiledMonitorConfig] = field(default_factory=list)
+    #: Patterns no backend could be given, each with its reason.
+    unlowered: list[UnloweredSource] = field(default_factory=list)
+    deployability: list[BackendDeployability] = field(default_factory=list)
+    notes: str = ""
+
+
 @dataclass
 class Monitoring(_Artefact):
     monitoringPlan: MonitoringPlan = field(default_factory=MonitoringPlan)
