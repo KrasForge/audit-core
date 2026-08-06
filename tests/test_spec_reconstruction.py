@@ -1296,3 +1296,110 @@ class TestCustodyInvariantNamesTheTarget:
     def test_no_custody_means_no_entry(self):
         inv = _extract_invariants({}, {"valueCustody": {}}, {"actors": []}, {}, {})
         assert not [i for i in inv.accounting if i.id == "acc-custody"]
+
+
+# ── #3410: 4626 semantics are gated on the ERC, never on a substring ────────
+
+
+class TestFourSixTwoSixContamination:
+    """The Kuiper chain: one mislabelled category contaminated spec and model."""
+
+    KUIPER = {
+        "category": "vault",          # the lossy proxy an index protocol got
+        "ercsDetected": ["ERC-20"],   # no 4626 anywhere
+        "abiFingerprints": [{"recoveredABI": [
+            {"name": "mintTo"}, {"name": "burn"}, {"name": "publishNewIndex"},
+            {"name": "totalSupply"}, {"name": "ibRatio"},
+        ]}],
+    }
+
+    def _ids(self, result):
+        return {i.id for bucket in (result.accounting, result.authorization,
+                                    result.lifecycle, result.economic)
+                for i in bucket}
+
+    def test_a_non_4626_target_gets_no_4626_invariants(self):
+        result = _extract_invariants(self.KUIPER, {}, {}, {})
+        ids = self._ids(result)
+        assert "acc-3" not in ids
+        assert not {"acc-round-deposit", "acc-round-withdraw",
+                    "acc-round-mint", "acc-round-redeem"} & ids
+        text = " ".join(i.description for i in result.accounting)
+        assert "convertToAssets" not in text
+        assert "totalAssets" not in text
+
+    def test_a_vault_category_still_contributes_share_accounting(self):
+        # Gating harder must not mean contributing nothing: there are shares and
+        # there is backing, so say that without naming a 4626 API.
+        result = _extract_invariants(self.KUIPER, {}, {}, {})
+        ids = self._ids(result)
+        assert {"acc-shares-backed", "acc-shares-supply",
+                "acc-shares-rounding"} <= ids
+
+    def test_a_real_4626_vault_is_unchanged(self):
+        fp = {"ercsDetected": ["ERC-4626"], "category": "vault"}
+        result = _extract_invariants(fp, {}, {}, {})
+        ids = self._ids(result)
+        assert "acc-3" in ids
+        assert "acc-shares-backed" not in ids
+
+    def test_a_hard_coded_expression_is_verified_against_real_members(self):
+        # acc-3's expression named three members, two of which the target does
+        # not have — and it was self-sealing, because apply_invariant_expressions
+        # never overwrites a non-empty expression.
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _finalise_invariants,
+        )
+
+        fp = {**self.KUIPER, "ercsDetected": ["ERC-4626"]}
+        result = _finalise_invariants(_extract_invariants(fp, {}, {}, {}), fp, {})
+        acc3 = next(i for i in result.accounting if i.id == "acc-3")
+        assert acc3.expression == ""
+        # …and the drop is recorded, not silent.
+        assert "convertToAssets" in result.coverageLimitation
+        assert "acc-3" in result.coverageLimitation
+
+    def test_an_expression_whose_members_all_exist_survives(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _finalise_invariants,
+        )
+
+        fp = {"ercsDetected": ["ERC-4626"], "category": "vault",
+              "abiFingerprints": [{"recoveredABI": [
+                  {"name": "convertToAssets"}, {"name": "totalSupply"},
+                  {"name": "totalAssets"}]}]}
+        result = _finalise_invariants(_extract_invariants(fp, {}, {}, {}), fp, {})
+        acc3 = next(i for i in result.accounting if i.id == "acc-3")
+        assert acc3.expression.startswith("target.convertToAssets(")
+        assert result.coverageLimitation == ""
+
+    def test_an_unknown_member_set_does_not_drop_anything(self):
+        # No ABI and no attack surface means "we do not know", not "the target
+        # has no members" — verification must withhold, not delete.
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _finalise_invariants,
+        )
+
+        fp = {"ercsDetected": ["ERC-4626"], "category": "vault"}
+        result = _finalise_invariants(_extract_invariants(fp, {}, {}, {}), fp, {})
+        acc3 = next(i for i in result.accounting if i.id == "acc-3")
+        assert acc3.expression != ""
+
+    def test_template_and_derived_invariants_are_distinguishable(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            ORIGIN_DERIVED,
+            ORIGIN_TEMPLATE,
+            _finalise_invariants,
+        )
+
+        fp = {"ercsDetected": ["ERC-4626"], "category": "vault"}
+        vf = {"valueCustody": {"direct": ["contracts/Vault.sol"]}}
+        result = _finalise_invariants(_extract_invariants(fp, vf, {}, {}), fp, {})
+        by_id = {i.id: i for i in result.accounting}
+        assert by_id["acc-3"].origin == ORIGIN_TEMPLATE
+        assert by_id["acc-custody"].origin == ORIGIN_DERIVED
+        # Every invariant carries one, so "unlabelled" is never a third state.
+        for bucket in (result.accounting, result.authorization,
+                       result.lifecycle, result.economic):
+            for entry in bucket:
+                assert entry.origin in (ORIGIN_TEMPLATE, ORIGIN_DERIVED)

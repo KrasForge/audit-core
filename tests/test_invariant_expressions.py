@@ -136,3 +136,140 @@ class TestApplyNeverDestroysAnAuthoredExpression:
             _art([dict(PROSE)]),
             [{"invariantId": "INV-001", "expression": "target.f()"}])
         assert "not what will be asserted" in out["notes"]
+
+
+# ── #3405: the shape the producer actually emits ────────────────────────────
+
+
+def _real_spec_reconstruction_output() -> dict:
+    """A real `spec_reconstruction` artefact, not a hand-built fixture.
+
+    A test that feeds `_rows` a `{"invariants": [...]}` fixture passed for the
+    entire life of this bug and proved nothing: that is a shape the producer
+    never emits. So this drives the producer and round-trips its own output.
+    """
+    from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+        _extract_invariants,
+    )
+
+    fingerprint = {"category": "vault", "ercsDetected": ["ERC-4626"],
+                   "upgradeModel": "UUPS"}
+    value_flow = {"valueCustody": {"direct": ["contracts/Vault.sol"]},
+                  "feeExtractionPoints": ["collectFee"]}
+    actors = {"actors": [{"name": "Admin", "powers": ["setFee", "pause"]}]}
+    return _extract_invariants(fingerprint, value_flow, actors, {}).to_dict()
+
+
+class TestTheProducerShapeIsReadable:
+    def test_prepare_sees_the_category_keyed_artefact(self):
+        # `_rows` accepted a flat list or {"invariants": [...]} and nothing
+        # else, so a valid populated artefact yielded 0 tasks and the note named
+        # spec_reconstruction — the producer that had already run successfully.
+        artefact = _real_spec_reconstruction_output()
+        assert "invariants" not in artefact          # the shape really is keyed
+        assert artefact["accounting"]
+
+        out = prepare_invariant_expression_tasks(artefact)
+        assert out["taskCount"] > 0
+        assert "spec_reconstruction" not in out["notes"]
+
+    def test_apply_lands_on_a_category_keyed_record(self):
+        artefact = _real_spec_reconstruction_output()
+        target = artefact["authorization"][0]["id"]
+        out = apply_invariant_expressions(
+            artefact, [{"invariantId": target, "expression": "target.f() == 1"}])
+        assert out["appliedCount"] == 1
+        applied = next(i for i in artefact["authorization"] if i["id"] == target)
+        assert applied["expression"] == "target.f() == 1"
+
+    def test_the_category_structure_survives_a_round_trip(self, tmp_path):
+        # Had the unregistered gate key been fixed alone, `apply` would have
+        # written back `_rows`' flat model and destroyed the categories
+        # `threat_outputs` reads. Fixing that bug without this one is worse than
+        # the failure it fixes.
+        artefact = _real_spec_reconstruction_output()
+        before = {k: len(v) for k, v in artefact.items() if isinstance(v, list)}
+        tasks = prepare_invariant_expression_tasks(artefact, output_dir=tmp_path)
+        proposals = [{"invariantId": t["invariantId"], "expression": "target.f()"}
+                     for t in tasks["tasks"]]
+
+        (tmp_path / "invariants.json").write_text(json.dumps(artefact))
+        apply_invariant_expressions(artefact, proposals, output_dir=tmp_path)
+
+        written = json.loads((tmp_path / "invariants.json").read_text())
+        assert {k: len(v) for k, v in written.items() if isinstance(v, list)} == before
+        assert "invariants" not in written
+        assert all(
+            i["expression"] for i in written["authorization"]
+        ), "the expressions actually landed"
+
+    def test_an_empty_upstream_never_overwrites_invariants_json(self, tmp_path):
+        # `invariants or {}` on an absent upstream used to reach the write-back
+        # and replace a real artefact with `{}`.
+        real = _real_spec_reconstruction_output()
+        (tmp_path / "invariants.json").write_text(json.dumps(real))
+        apply_invariant_expressions(
+            {}, [{"invariantId": "acc-1", "expression": "x"}], output_dir=tmp_path)
+        assert json.loads((tmp_path / "invariants.json").read_text()) == real
+
+    def test_the_flat_and_wrapped_shapes_still_read(self):
+        # The other two shapes in the tree keep working.
+        from audit_core.phases.p2_threat_modeling.invariant_shapes import (
+            invariant_records,
+        )
+
+        assert invariant_records([PROSE]) == [PROSE]
+        assert invariant_records({"invariants": [PROSE]}) == [PROSE]
+        assert invariant_records({"accounting": [PROSE]}) == [PROSE]
+        assert invariant_records(None) == []
+        assert invariant_records({"notes": "a string, not a record list"}) == []
+
+    def test_the_shared_reader_is_the_only_reader(self):
+        # threat_outputs counted 25 invariants for the same artefact that
+        # invariant_expressions read as 0, because each had its own flattener.
+        from audit_core.phases.p2_threat_modeling.invariant_shapes import (
+            invariant_records,
+        )
+        from audit_core.phases.p2_threat_modeling.threat_outputs import (
+            substance_tally,
+        )
+
+        artefact = _real_spec_reconstruction_output()
+        tally = substance_tally({}, artefact)
+        assert tally["invariants"] == len(invariant_records(artefact))
+        assert tally["invariants"] == len(
+            prepare_invariant_expression_tasks(artefact)["tasks"]
+        ) + prepare_invariant_expression_tasks(artefact)["alreadyEncoded"]
+
+
+def test_the_apply_gate_key_is_registered() -> None:
+    # `_gate_phase("invariant_expressions_apply", ...)` has been in both
+    # entrypoints since they were written, and the key was never in PHASE_INPUTS
+    # — so `get_spec` raised KeyError before any gate-enable check ran, and the
+    # tool could not complete on either surface. (#3405)
+    from audit_core.phase_inputs import GATE_REFUSE, get_spec
+
+    spec = get_spec("invariant_expressions_apply")
+    assert spec.gate == GATE_REFUSE
+    assert [a.filename for a in spec.artifacts] == ["invariants.json"]
+    assert spec.cli_handler == "_cmd_invariant_expressions_apply"
+    assert spec.mcp_tool == "apply_invariant_expressions"
+
+
+def test_every_gated_key_is_registered() -> None:
+    # The general form of the bug: an entrypoint gating on a key nobody declared
+    # fails with an unrelated KeyError, and the override flag cannot rescue it.
+    import re
+    from pathlib import Path
+
+    import audit_core.cli as cli_mod
+    import audit_core.mcp_server as mcp_mod
+    from audit_core.phase_inputs import PHASE_INPUTS
+
+    gated: set[str] = set()
+    for module in (cli_mod, mcp_mod):
+        source = Path(module.__file__).read_text()
+        gated |= set(re.findall(
+            r"""_gate_phase\(\s*["']([A-Za-z_]+)["']""", source))
+    assert gated, "the gate-key scan found nothing; the call shape changed"
+    assert gated <= set(PHASE_INPUTS), sorted(gated - set(PHASE_INPUTS))

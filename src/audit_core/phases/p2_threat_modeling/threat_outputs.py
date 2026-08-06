@@ -19,6 +19,7 @@ from audit_core.models import (
     PrivilegeMatrixEntry,
     ThreatModel,
 )
+from audit_core.phases.p2_threat_modeling.invariant_shapes import invariant_records
 from audit_core.runner import log, save_raw
 
 PHASE = "2.4"
@@ -105,10 +106,10 @@ def substance_tally(threat_model: dict, invariants: dict | None = None) -> dict:
         t for t in trees
         if str(t.get("id") or "") in ("boundary-derived", "cross-cutting")
     ]
-    inv_entries = [
-        i for group in (invariants or {}).values() if isinstance(group, list)
-        for i in group if isinstance(i, dict)
-    ]
+    # The shared reader, not a second copy of it: this flattener was correct and
+    # `invariant_expressions._rows` was not, and nothing held them together — so
+    # the same artefact read as 25 invariants here and 0 there. (#3405)
+    inv_entries = invariant_records(invariants or {})
     with_expression = [i for i in inv_entries if str(i.get("expression") or "").strip()]
 
     return {

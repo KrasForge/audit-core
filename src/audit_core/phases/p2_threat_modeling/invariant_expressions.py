@@ -34,6 +34,7 @@ from audit_core.models import (
     InvariantExpressionTask,
     InvariantExpressionTasks,
 )
+from audit_core.phases.p2_threat_modeling.invariant_shapes import invariant_records
 from audit_core.runner import log
 
 PHASE = "2E-invariant-expressions"
@@ -71,14 +72,15 @@ def _log(msg: str) -> None:
 
 
 def _rows(source: object) -> list[dict]:
-    """The invariant records in an ``invariants.json``-shaped artefact."""
-    if isinstance(source, dict):
-        rows = source.get("invariants")
-        if isinstance(rows, list):
-            return [r for r in rows if isinstance(r, dict)]
-    if isinstance(source, list):
-        return [r for r in source if isinstance(r, dict)]
-    return []
+    """The invariant records in an ``invariants.json``-shaped artefact.
+
+    Delegates to the one shared flattener. This function used to accept a flat
+    list or ``{"invariants": [...]}`` and nothing else — neither of which
+    `spec_reconstruction` emits — so it returned ``[]`` for every real artefact
+    and both halves of this module have never worked on a live engagement.
+    (#3405)
+    """
+    return invariant_records(source)
 
 
 def prepare_invariant_expression_tasks(
@@ -227,7 +229,18 @@ def apply_invariant_expressions(
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
         # The point of `apply` is that the *invariants* now carry expressions,
         # so write the updated artefact back, not only the receipt.
+        #
+        # `invariants` is written back verbatim, in the shape it arrived in:
+        # `_rows` hands out the caller's own record dicts, so the writes above
+        # already landed inside the category-keyed structure. Serialising a
+        # flattened model here instead would have destroyed the categories
+        # `threat_outputs` reads — which is why fixing the unregistered gate key
+        # alone would have been worse than the failure it fixed. (#3405)
+        #
+        # Nothing to apply means nothing to write: an `invariants` that came
+        # back empty (an absent or unreadable upstream) would otherwise overwrite
+        # a real invariants.json with `{}`.
         inv_out = output_dir / "invariants.json"
-        if isinstance(invariants, dict) and inv_out.parent.is_dir():
+        if rows and isinstance(invariants, dict) and inv_out.parent.is_dir():
             atomic_write_text(inv_out, json.dumps(invariants, indent=2) + "\n")
     return result.to_dict()

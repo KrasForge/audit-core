@@ -1053,6 +1053,29 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_REFUSE,
     ),
+    # Phase 2E — Apply the agent's proposed invariant expressions. GATE_REFUSE,
+    # for the identical reason as its Phase 7D sibling below: apply matches
+    # proposals against the records spec_reconstruction writes, and writes the
+    # artefact back.
+    #
+    # Both entrypoints have gated on this key since they were written —
+    # `cli._cmd_invariant_expressions_apply` and `mcp_server.apply_invariant_
+    # expressions` — but the key was never added here, so `_gate_phase` raised
+    # `KeyError: unknown phase-input key` from `get_spec` before any
+    # gate-enable check ran. `AUDIT_CORE_PHASE_GATE=off` did not rescue it
+    # either. The tool has therefore never completed on either surface. (#3405)
+    "invariant_expressions_apply": PhaseInputSpec(
+        key="invariant_expressions_apply",
+        output_phase="p2_threat_modeling",
+        output_file="invariant-expression-apply.json",
+        cli_handler="_cmd_invariant_expressions_apply",
+        mcp_tool="apply_invariant_expressions",
+        artifacts=(
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+        ),
+        gate=GATE_REFUSE,
+    ),
     # Phase 7D — Apply the auditor's severity decisions. GATE_REFUSE: apply
     # matches proposals against the records severity_triage writes, so running it
     # first returned "applied 0, skipped 0" — a success-shaped no-op that

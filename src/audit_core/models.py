@@ -2617,6 +2617,15 @@ class InvariantEntry:
     # directly and rewritten by the Certora/Scribble generators), ``scribble`` or
     # ``cvl``. Trailing/optional so existing artefacts stay valid. (#1308)
     expressionLang: str = "solidity"
+    # How this invariant came to exist: ``derived`` from the target's own
+    # fingerprint / value-flow / actors, or ``template`` boilerplate emitted for
+    # a protocol class. The two were indistinguishable in ``invariants.json``, so
+    # seven ERC-4626 invariants on a target with no 4626 surface read exactly
+    # like the ones reconstructed from its code, and the contamination
+    # propagated into `design_model_check`'s state variables. A reviewer and
+    # every downstream consumer can now tell reconstructed intent from
+    # boilerplate. (#3410)
+    origin: str = ""
 
 
 @dataclass
