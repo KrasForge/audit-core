@@ -4374,7 +4374,11 @@ async def differential_harness(
         ) or None,
         target_name=target, execute=run_forge, skip_tools=skip_tools,
     )
-    return await _write_and_return(p5 / "differential-harness.json", result, ctx)
+    # GATE_DEGRADE via the one-of matrix group (#3400): stamped only when
+    # NEITHER token-compatibility.json nor composability.json is present.
+    return await _write_and_return(
+        p5 / "differential-harness.json",
+        _stamped("differential_harness", o, result), ctx)
 
 
 @mcp.tool()

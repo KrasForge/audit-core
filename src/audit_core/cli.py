@@ -4943,7 +4943,10 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
         execute=args.run,
         skip_tools=args.skip_tools,
     )
-    _emit(p5_dir / "differential-harness.json", result,
+    # GATE_DEGRADE via the one-of matrix group (#3400): stamped only when
+    # NEITHER token-compatibility.json nor composability.json is present.
+    _emit(p5_dir / "differential-harness.json",
+          _stamped("differential_harness", output_dir, result),
           markdown=getattr(args, "markdown", False))
 
 

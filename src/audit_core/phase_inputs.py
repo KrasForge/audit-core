@@ -86,15 +86,19 @@ def phase_output_dir(output_dir: Path, phase: str) -> Path:
 #                surviving stamp, so a degraded run can never be reported as
 #                clean.
 # GATE_NONE  — the spec exists to declare the data flow (#3307) and nothing
-#              else: the producer is correct on any subset of its inputs and
-#              already reports which ones reached it inside its own artifact.
-#              Added because `differential_harness` has no load-bearing input
-#              to gate on. Its two matrix homes are ALTERNATIVES (either
-#              satisfies the routing), which `Artifact.required` cannot express
-#              — marking one required would stamp a perfectly routed run that
-#              happened to use the other as incomplete. Declaring GATE_DEGRADE
-#              with nothing required is worse than either: the stamp is
-#              unreachable, so the spec looks gated and is not.
+#              else: the producer has NO upstream input at all, so there is
+#              nothing that could be missing and nothing for a stamp to name.
+#              `rule_equivalence` is the case — it checks audit-core's own
+#              Datalog engine against its packaged rulesets, a question about the
+#              toolchain, not the target. It exists so a genuinely input-less
+#              producer is not forced onto GATE_DEGRADE, where its stamp could
+#              never fire and the spec would look gated without being so.
+#
+#              This is NOT the mode for "the input lives in one of two places" —
+#              that was `differential_harness`, and it is now a proper
+#              GATE_DEGRADE gated on an `Artifact.group` one-of set (#3400). A
+#              spec with a one-of group DOES have a load-bearing requirement and
+#              stamps correctly when every alternative is absent.
 GATE_REFUSE = "refuse"
 GATE_DEGRADE = "degrade"
 GATE_NONE = "none"
@@ -121,6 +125,18 @@ class Artifact:
     than only what is missing — the difference between the ``bug_reports``
     diagnostic that named ``prepare_report_writeups`` (actionable) and
     ``review_workspace``'s bare ``upstream artifact absent`` (not).
+
+    ``group`` marks an input as one **alternative** in a required one-of set:
+    every input sharing a non-empty ``group`` string satisfies the same
+    requirement, and the group trips the gate only when *all* of its members are
+    absent. This is the case ``required`` alone could not express — a value that
+    lives in two places, either of which will do. ``differential_harness`` reads
+    the token-compatibility matrix from a dedicated ``token-compatibility.json``
+    OR the copy embedded in ``composability.json``; marking one ``required``
+    would stamp a correctly-routed run that used the other as incomplete, and
+    marking neither leaves a ``GATE_DEGRADE`` spec whose stamp can never fire.
+    A member's own ``required`` flag is ignored — the group is the requirement.
+    (#3400)
     """
 
     param: str
@@ -128,6 +144,7 @@ class Artifact:
     filename: str
     required: bool = False
     produced_by: str = ""
+    group: str = ""
 
 
 @dataclass(frozen=True)
@@ -152,8 +169,32 @@ class PhaseInputSpec:
         return tuple(a.filename for a in self.artifacts)
 
     def required_artifacts(self) -> tuple[Artifact, ...]:
-        """The subset of inputs whose absence trips :attr:`gate`."""
-        return tuple(a for a in self.artifacts if a.required)
+        """Every input that participates in a gate constraint.
+
+        A single ``required`` input, or a member of a required one-of ``group``.
+        Non-empty means the gate can actually fire, which is what
+        ``test_degrade_stamp`` asserts for every ``GATE_DEGRADE`` spec, and every
+        member here names its producer for the actionable-error tests. The
+        checker treats singles and groups differently — see
+        :meth:`required_singles` and :meth:`required_groups`.
+        """
+        return tuple(a for a in self.artifacts if a.required or a.group)
+
+    def required_singles(self) -> tuple[Artifact, ...]:
+        """Inputs each individually required — absent, each one trips the gate."""
+        return tuple(a for a in self.artifacts if a.required and not a.group)
+
+    def required_groups(self) -> dict[str, tuple[Artifact, ...]]:
+        """One-of groups: ``{group name: members}``, each satisfied by any member.
+
+        A group trips the gate only when every member is absent or itself
+        incomplete. (#3400)
+        """
+        groups: dict[str, list[Artifact]] = {}
+        for a in self.artifacts:
+            if a.group:
+                groups.setdefault(a.group, []).append(a)
+        return {name: tuple(members) for name, members in groups.items()}
 
 
 # ── The spec ────────────────────────────────────────────────────────────────
@@ -276,17 +317,11 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # the dependency ("depends on token_compatibility_matrix to decide WHICH
     # dimensions apply, rather than running every mock blindly") and nothing
     # declared it, so the harness read only the aggregate copy and a run of the
-    # dedicated producer routed nothing. Both homes of the matrix are declared;
-    # neither is `required`, because the routing decision is already reported in
-    # the artifact itself — `matrixSource` names which artifact answered and
-    # `summary.routedByMatrix` is False for the blind fallback, so "no matrix
-    # reached us" is legible without a degrade stamp. (#3391)
-    #
-    # That makes it GATE_NONE rather than the default GATE_DEGRADE: the two
-    # matrix homes are alternatives, so no single input is load-bearing, and a
-    # GATE_DEGRADE spec with nothing required has an unreachable stamp. The
-    # "one of these two satisfies it" case the alternatives really want is
-    # tracked separately.
+    # dedicated producer routed nothing. Both homes of the matrix are declared
+    # as a one-of `group` (#3400): the harness routes from either, so the gate
+    # trips only when NEITHER is present. `matrixSource` / `summary.routedByMatrix`
+    # in the artifact still say which home answered, or that the blind fallback
+    # ran. (#3391)
     "differential_harness": PhaseInputSpec(
         key="differential_harness",
         output_phase="p5_dynamic_analysis",
@@ -294,19 +329,29 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_differential_harness",
         mcp_tool="differential_harness",
         artifacts=(
+            # The token-compatibility matrix has two homes and EITHER satisfies
+            # the routing: the dedicated producer writes token-compatibility.json,
+            # and composability_scan embeds the same payload. A one-of `group`
+            # (#3400) is the fix the GATE_NONE workaround stood in for: the gate
+            # trips only when NEITHER home is present, so a run that routed from
+            # one is not stamped for lacking the other, and a run with no matrix
+            # at all now IS stamped rather than silently blind. `matrixSource` /
+            # `summary.routedByMatrix` in the artifact still say which one
+            # answered.
             Artifact("token_compat", "p1_fingerprinting",
-                     "token-compatibility.json",
+                     "token-compatibility.json", group="matrix",
                      produced_by="token-compatibility-matrix"),
             Artifact("composability", "p1_fingerprinting", "composability.json",
-                     produced_by="composability-scan"),
+                     group="matrix", produced_by="composability-scan"),
             # The lowered p2 scenarios the harness replays against each token
             # pair (#3320). Also undeclared, and for the same reason the matrix
             # was: an input read by both entrypoints but named in neither spec
-            # is one a later edit can drop from one side alone.
+            # is one a later edit can drop from one side alone. Optional: an
+            # unseeded run is thinner, not wrong, and the artifact says so.
             Artifact("seeds", "p5_dynamic_analysis", "scenario-seeds.json",
                      produced_by="scenario-seeds"),
         ),
-        gate=GATE_NONE,
+        gate=GATE_DEGRADE,
     ),
     # Phase 8C — report writing. Declared for the reason #3307 exists: an
     # artifact with no declared consumer can go vacuous for months with nothing
@@ -1170,8 +1215,15 @@ class Precondition:
     #: ``missing`` — the file is absent or unreadable.
     #: ``incomplete`` — it exists but was itself produced on a degraded run.
     reason: str
+    #: For a required one-of GROUP that no member satisfied: the ``(path,
+    #: produced_by)`` of each alternative that would have. Empty for an ordinary
+    #: single-input miss. When present, ``param`` is the group name and every
+    #: rendering lists the alternatives with an "or". (#3400)
+    alternatives: tuple[tuple[str, str], ...] = ()
 
     def path(self) -> str:
+        if self.alternatives:
+            return " or ".join(p for p, _ in self.alternatives)
         return f"{self.phase_dir}/{self.filename}"
 
 
@@ -1202,14 +1254,22 @@ class PreconditionReport:
         """
         if self.ok():
             return {}
+        produced: dict[str, str] = {}
+        for p in self.unmet:
+            if p.alternatives:
+                # A one-of group: each alternative names its own producer, so an
+                # operator sees both ways to satisfy it. (#3400)
+                for alt_path, alt_prod in p.alternatives:
+                    if alt_prod:
+                        produced[alt_path] = alt_prod
+            elif p.produced_by:
+                produced[p.path()] = p.produced_by
         return {
             INCOMPLETE_KEY: {
                 "phase": self.key,
                 "missingUpstream": [p.path() for p in self.missing()],
                 "inheritedFrom": [p.path() for p in self.inherited()],
-                "producedBy": {
-                    p.path(): p.produced_by for p in self.unmet if p.produced_by
-                },
+                "producedBy": produced,
                 "notes": (
                     "this artifact was produced on an incomplete upstream phase; "
                     "its absences are UNKNOWN, not clean"
@@ -1225,7 +1285,13 @@ class PreconditionReport:
         for p in self.unmet:
             label = "MISSING " if p.reason == "missing" else "INCOMPLETE"
             lines.append(f"  {label}  {p.path()}")
-            if p.produced_by:
+            if p.alternatives:
+                # A one-of group: any one of these commands satisfies it. (#3400)
+                for _alt_path, alt_prod in p.alternatives:
+                    if alt_prod:
+                        lines.append(
+                            f"            or: audit-core {alt_prod} <repo>")
+            elif p.produced_by:
                 lines.append(f"            produced by: audit-core {p.produced_by} <repo>")
         phases = sorted({p.phase_dir for p in self.unmet})
         # The wording has to follow the gate: a degrading producer is not
@@ -1266,27 +1332,50 @@ def check_preconditions(
     """
     spec = get_spec(key)
     ov = overrides or {}
-    unmet: list[Precondition] = []
-    for art in spec.required_artifacts():
+
+    def unmet_reason(art: Artifact) -> str:
+        """``""`` if *art* is present and complete, else ``missing``/``incomplete``."""
         explicit = ov.get(art.param)
         path = (
             explicit if explicit is not None
             else output_dir / art.phase_dir / art.filename
         )
-        reason = ""
         if not path.is_file():
-            reason = "missing"
-        elif reader is not None:
+            return "missing"
+        if reader is not None:
             try:
                 if artifact_incompleteness(reader(path)):
-                    reason = "incomplete"
+                    return "incomplete"
             except Exception:  # noqa: BLE001 — an unreadable input is a missing one
-                reason = "missing"
+                return "missing"
+        return ""
+
+    unmet: list[Precondition] = []
+    # Singles: each individually required.
+    for art in spec.required_singles():
+        reason = unmet_reason(art)
         if reason:
             unmet.append(Precondition(
                 param=art.param, phase_dir=art.phase_dir, filename=art.filename,
                 produced_by=art.produced_by, reason=reason,
             ))
+    # One-of groups: unmet only when NO member is present-and-complete. The
+    # group's reason is `missing` when every member is absent, `incomplete` when
+    # one exists but was itself degraded — the same two states a single input
+    # has, lifted to the group. (#3400)
+    for name, members in spec.required_groups().items():
+        reasons = {a.param: unmet_reason(a) for a in members}
+        if any(r == "" for r in reasons.values()):
+            continue  # some alternative resolved — the requirement is met
+        group_reason = "incomplete" if "incomplete" in reasons.values() else "missing"
+        first = members[0]
+        unmet.append(Precondition(
+            param=name, phase_dir=first.phase_dir, filename=first.filename,
+            produced_by=first.produced_by, reason=group_reason,
+            alternatives=tuple(
+                (f"{a.phase_dir}/{a.filename}", a.produced_by) for a in members
+            ),
+        ))
     return PreconditionReport(key=key, gate=spec.gate, unmet=tuple(unmet))
 
 

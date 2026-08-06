@@ -292,3 +292,107 @@ def test_stamp_is_json_serialisable(tmp_path: Path) -> None:
     inc = round_tripped[INCOMPLETE_KEY]
     assert inc["missingUpstream"] == ["p3_automated_triage/triage.json"]
     assert inc["inheritedFrom"] == ["p0_scoping/scope.json"]
+
+
+# ── one-of required groups (#3400) ──────────────────────────────────────────
+#
+# `Artifact.required` is per-input, so it could not say "either of these two
+# satisfies the requirement". `differential_harness` reads the token matrix from
+# a dedicated artifact OR the copy inside composability.json; marking one
+# required stamped a correctly-routed run that used the other, and marking
+# neither left a GATE_DEGRADE spec whose stamp could never fire. A `group`
+# lifts the requirement to the set: satisfied by any member, tripped only by all.
+
+
+def _oneof_spec() -> PhaseInputSpec:
+    return PhaseInputSpec(
+        key="oneof_probe",
+        output_phase="p5_dynamic_analysis",
+        output_file="probe.json",
+        cli_handler="_cmd_probe",
+        mcp_tool="probe",
+        artifacts=(
+            Artifact("a", "p1_fingerprinting", "a.json", group="m",
+                     produced_by="make-a"),
+            Artifact("b", "p1_fingerprinting", "b.json", group="m",
+                     produced_by="make-b"),
+            Artifact("opt", "p2_threat_modeling", "opt.json", produced_by="make-opt"),
+        ),
+        gate=GATE_DEGRADE,
+    )
+
+
+def _touch(root: Path, phase_dir: str, filename: str) -> None:
+    p = root / phase_dir / filename
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{}")
+
+
+def test_group_members_all_count_as_gate_participants() -> None:
+    spec = _oneof_spec()
+    # required_artifacts() is the "can the gate ever fire" set; a group with no
+    # ungrouped `required` member must still make it non-empty, or a
+    # GATE_DEGRADE spec built only from a group has an unreachable stamp.
+    assert {a.param for a in spec.required_artifacts()} == {"a", "b"}
+    assert spec.required_singles() == ()
+    assert {g: {x.param for x in m} for g, m in spec.required_groups().items()} == {
+        "m": {"a", "b"}
+    }
+
+
+def test_a_group_is_satisfied_by_either_member(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(PHASE_INPUTS, "oneof_probe", _oneof_spec())
+    for present in ("a.json", "b.json"):
+        root = tmp_path / present.replace(".", "_")
+        _touch(root, "p1_fingerprinting", present)
+        report = check_preconditions("oneof_probe", root)
+        assert report.ok(), f"{present} present should satisfy the group"
+        assert report.stamp() == {}
+
+
+def test_a_group_trips_only_when_every_member_is_absent(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setitem(PHASE_INPUTS, "oneof_probe", _oneof_spec())
+    report = check_preconditions("oneof_probe", tmp_path)
+    assert not report.ok()
+    stamp = report.stamp()[INCOMPLETE_KEY]
+    # One entry for the group, naming both alternatives with an "or".
+    assert stamp["missingUpstream"] == [
+        "p1_fingerprinting/a.json or p1_fingerprinting/b.json"
+    ]
+    # Each alternative names its own producing command.
+    assert stamp["producedBy"] == {
+        "p1_fingerprinting/a.json": "make-a",
+        "p1_fingerprinting/b.json": "make-b",
+    }
+
+
+def test_the_optional_input_never_trips_the_group_gate(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setitem(PHASE_INPUTS, "oneof_probe", _oneof_spec())
+    # `opt` absent but a group member present: the run is complete.
+    _touch(tmp_path, "p1_fingerprinting", "a.json")
+    assert check_preconditions("oneof_probe", tmp_path).ok()
+
+
+def test_the_group_message_lists_both_producers(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(PHASE_INPUTS, "oneof_probe", _oneof_spec())
+    report = check_preconditions("oneof_probe", tmp_path)
+    msg = report.message()
+    assert "a.json or " in msg and "b.json" in msg
+    assert "audit-core make-a <repo>" in msg
+    assert "audit-core make-b <repo>" in msg
+
+
+def test_differential_harness_uses_the_group_not_gate_none() -> None:
+    # The concrete case #3400 was filed for: the workaround was GATE_NONE, the
+    # fix is a real GATE_DEGRADE gated on the one-of matrix group.
+    spec = PHASE_INPUTS["differential_harness"]
+    assert spec.gate == GATE_DEGRADE
+    assert spec.required_groups() == {
+        "matrix": tuple(
+            a for a in spec.artifacts if a.param in ("token_compat", "composability")
+        )
+    }
