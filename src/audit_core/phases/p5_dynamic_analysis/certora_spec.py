@@ -32,10 +32,10 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _augment_with_library,
     _contract_body,
     _ident,
-    p4_verdicts,
     _primary_contract,
     extract_entry_points,
     invariants_from_artefacts,
+    p4_verdicts,
 )
 from audit_core.runner import PROVER_ENV, run, save_raw
 
