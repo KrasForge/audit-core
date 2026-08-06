@@ -102,6 +102,7 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 |---|---|---|
 | `test_prep` | `tp` | Existing-suite analysis, invariant discovery, differential scaffolds, writes `test-prep.json` |
 | `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
+| `temporal_invariants` | `tinv` | Lower the p2 design-level temporal properties onto the code: a safety predicate that binds to public accessors becomes a ground assertion, a liveness/reachability property becomes a handler-maintained aggregate over a bounded horizon, prose is carried for review. Feeds `consolidate_invariants`. Writes `temporal-invariants.json` |
 | `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
 | `halmos_check` | none | Generate + run Halmos symbolic property tests |
 | `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |

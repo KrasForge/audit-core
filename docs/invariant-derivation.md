@@ -115,7 +115,7 @@ than a first pass suggested.
 | **B2 Separation logic / memory-shape** | **Partial** — the EVM reduction (symbolic slot-aliasing) exists in `storage_slots` (#2097), unwired | `storage_slots`, `storage_layout_viz`, `proxy_scan` | #3352 (wire + extend) |
 | **B3 Algebraic / group-theoretic** | **Partial** — ≈ B1 metamorphic; **1 of 3 relations built** (split-equivalence) | `metamorphic` (#3303), `invariant_library` | #3358 (commutativity), #3359 (idempotence) |
 | **B4 Slicing / dependency cone** | **Partial** — forward taint only; no backward slice | `taint`, `taint_datalog` | #3360 (backward slice), #3361 (taint-guided) |
-| **B5 Temporal / LTL-CTL** | **Partial** — a full design-level model checker is built (#2081–#2108) but **unwired**; code-level lowering separate | `modelcheck/` (Quint/TLA⁺/Apalache) | #3362 (wire), #3363 (CTL reach), #3355 (design↔code) |
+| **B5 Temporal / LTL-CTL** | **Exists** — the design-level checker is wired at p2 (`design_model_check`), the fairness-independent `AG(EF exit)` reachability pass runs with no binary, and the design properties are lowered onto the code at p5 (`temporal_invariants`) | `modelcheck/` (Quint/TLA⁺/Apalache), `modelcheck/ctl.py`, `p5/temporal_invariants.py` | Houdini gating of the lowered candidates; CVL emission for the temporal fragment |
 | **B6 Compositional / assume-guarantee** | **Partial** — assumption ledger richly built; no `(assume, guarantee)` pairing or discharge | `assumption_liveness`, `boundary_analysis`, `return_value_assumptions`, `two_instance_harness` | #3364 (contracts), #3365 (cross-call), #3366 (cross-chain) |
 
 ### A4 is already the operating model, not a gap
@@ -180,13 +180,17 @@ An import-graph reachability audit (rerun via
 unreachable from the tool surface. Tracked by the epic **#3367**. The
 derivation-relevant ones:
 
-- **`modelcheck/` track** (#2081–#2108) — a complete design-level model checker:
-  LTL property library (`properties.py`: funds-recoverable / no-permanent-lock /
-  no-deadlock), automatic TLA⁺/Alloy extraction from p2 artifacts with an
-  adversary (`model_extract.py`), Quint/Apalache/TLC runner, counterexample→PoC,
-  model-verified invariant seeds. Wiring: **#3362**.
-- **`logic/reachability.py`** (#2096) — CHC unreachability proofs (z3 Fixedpoint),
-  witness or proof. Reused by **#3363** (CTL `AG(EF exit)`).
+- ~~**`modelcheck/` track** (#2081–#2108)~~ — **wired (#3362)**. The p2
+  `design_model_check` tool (CLI `design-model-check`) extracts the transition
+  system from the p2/p1 artifacts, writes the TLA⁺ and Quint specs, runs
+  Quint/Apalache/TLC through the one degradation seam, and routes the outputs:
+  counterexamples to p6 `exploit_prep`, model-verified invariants to p5 through
+  `temporal_invariants` and `consolidate_invariants`.
+- ~~**`logic/reachability.py`** (#2096)~~ — **wired (#3363)** as
+  `modelcheck/ctl.py`: the same least-fixed-point engine, pointed at the
+  extracted state machine, computes `AG(EF exit)` and returns a witness or a
+  proof of unreachability. Keyless, so a permanent-lock lead lands even with no
+  model checker installed.
 - **`logic/storage_slots.py`** (#2097) — packing-aware slot-aliasing as z3
   constraints. Reused by **#3352**.
 - **`logic/absint/monotonicity.py`** (#3101) — transition-monotonicity domain.

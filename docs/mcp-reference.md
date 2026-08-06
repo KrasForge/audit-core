@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **236 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **238 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 70 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 236-tool surface |
+| `set_phase("all")` | Restore the full 238-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -182,7 +182,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 | `value_flow_completeness` | 1.2.4: Negative-space value-flow analysis: what should move but cannot |
 
-### `p2`: Threat modeling (23)
+### `p2`: Threat modeling (24)
 
 `p2_threat_modeling/`: trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -207,6 +207,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `assumption_liveness_analysis` | 2.9: Weird-condition scenarios, operational failures, recovery friction |
 | `scenario_harness_generator` | 2.10: Create test harnesses from prior threat-modeling artifacts |
 | `state_machine_analysis` | 2.11: Extract state enums, transitions, guards; detect lifecycle risks |
+| `design_model_check` | 2.13: Design-level model checking: extract the transition system with an adversary, check the temporal properties (quint/apalache-mc/tlc), emit the keyless AG(EF exit) reachability verdict, hand counterexamples to p6 and model-verified invariants to p5 (`design-model-check.json`) |
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
@@ -298,7 +299,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (18)
+### `p5`: Dynamic analysis (19)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -309,6 +310,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `test_prep` | 5A: Existing-suite analysis, invariant discovery, differential scaffolds |
 | `test_workspace` | 5B: Handler scaffolds, fuzz campaigns, adversarial mocks |
 | `derive_invariants` | 5: Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
+| `temporal_invariants` | 5: Lower the design-level temporal properties onto the code, reusing the modelcheck property vocabulary (`temporal-invariants.json`) |
 | `consolidate_invariants` | 5: Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set (`invariants-consolidated.json`) |
 | `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
@@ -415,7 +417,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`236 MCP tools` / `235 CLI subcommands` headline numbers. See the
+`238 MCP tools` / `237 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

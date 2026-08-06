@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 236 MCP tools
-and 235 core CLI subcommands, or 386 with the 11 non-EVM packs, including 70
+sequences the tools and interprets the artifacts. The surface is large: 238 MCP tools
+and 237 core CLI subcommands, or 386 with the 11 non-EVM packs, including 70
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -223,7 +223,7 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `checklist` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `adversary_hypotheses` | Ranked adversary hypotheses, writes `adversary-hypotheses.json` |
 | `threat_outputs` | Consolidate everything into the final `threat-model.json` |
-| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios, and `design_model_check` for the design-level temporal/reachability pass. |
 
 > **An invariant without an `expression` is never checked.** `spec_reconstruction`
 > writes prose; `invariant_suite` (p5) can only compile an invariant that also carries

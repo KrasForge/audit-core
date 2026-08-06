@@ -124,6 +124,10 @@ class TestRegistry:
             # compiles into (#3313).
             "invariants-consolidated.json",
             "invariant-suite.json",
+            # The design-level model-checking track, wired into p2 (#3362), and
+            # the design-to-code lowering it feeds in p5 (#3355).
+            "design-model-check.json",
+            "temporal-invariants.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

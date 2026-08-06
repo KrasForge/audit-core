@@ -250,6 +250,24 @@ TOOLS: list[ToolSpec] = [
     # `pragma solidity 0.8.7` target.
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install <the version the target's pragma pins>"),
+    # The design-level model checkers. `modelcheck.driver` picks the first of the
+    # three that answers `which`, so any one of them satisfies the phase; they are
+    # listed separately because the install paths are unrelated. Registered with
+    # #3362, which is when the track first became callable at all — until then
+    # nothing in the pipeline could invoke them, so `/doctor` had no reason to
+    # ask and the auditor had no way to learn the p2 checker step was dark.
+    ToolSpec("Quint", "quint", "Formal verification", ("p2",),
+             install="npm install -g @informalsystems/quint"),
+    ToolSpec("Apalache", "apalache-mc", "Formal verification", ("p2",),
+             install="download from github.com/apalache-mc/apalache/releases",
+             liveness=("version",)),
+    # The install hint deliberately carries no backticks: the generated phase
+    # checklist wraps the whole hint in a code span, so a nested backtick closes
+    # it early and the rest of the line renders as prose.
+    ToolSpec("TLC", "tlc", "Formal verification", ("p2",),
+             install="download tla2tools.jar from github.com/tlaplus/tlaplus/releases "
+                     "and wrap it in a tlc launcher script on PATH",
+             liveness=()),
     # ── Metrics ──────────────────────────────────────────────────────────
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
              install="cargo install tokei"),

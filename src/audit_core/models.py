@@ -2388,6 +2388,69 @@ class ConsolidatedInvariants(_Artefact):
     notes: str = ""
 
 
+# ── temporal-invariants.json ────────────────────────────────────────────────
+#
+# The design-level model checker verifies temporal properties on the abstract
+# model; nothing asked whether the *code* satisfies the same properties. That
+# design-vs-code gap is #3355. This artefact carries each design-level property
+# lowered to something the p5 harness can run: a ground assertion when the
+# predicate binds to public accessors, a handler-maintained aggregate when the
+# temporal operator cannot go inline, and an explicit review route when the
+# predicate is prose. Nothing is marked verified here — the design-level verdict
+# travels on `designStatus`, and whether the implementation agrees is the open
+# question the harness answers.
+
+
+@dataclass
+class TemporalInvariant:
+    """One design-level temporal property lowered to a code-level candidate."""
+
+    id: str = ""
+    #: The `modelcheck.properties` property this came from. The vocabulary is
+    #: reused rather than re-invented so a design-level verdict and a code-level
+    #: one can be compared instead of merely coexisting.
+    designProperty: str = ""
+    #: safety | liveness | deadlock | reachability | escape | conformance
+    kind: str = ""
+    designFormula: str = ""
+    #: What the design-level checker said: holds | violated | skipped | error.
+    #: `skipped` is the normal case with no checker binary installed.
+    designStatus: str = "skipped"
+    description: str = ""
+    #: A ground Solidity predicate over `target`, and ONLY when every identifier
+    #: in the design predicate binds to a real public accessor. An expression
+    #: that does not bind breaks the harness build for the whole repository, so
+    #: an unbindable predicate is carried with no expression instead. (#3301)
+    expression: str = ""
+    expressionLang: str = "solidity"
+    #: assertion | fuzz | formal | review — which p5 lane can take it.
+    route: str = "review"
+    #: model-verified (the design-level checker held it) | design-stated.
+    evidence: str = "design-stated"
+    #: The handler-maintained ghost a temporal form needs, as a recipe: the
+    #: harness owns the handler, this owns what the handler must maintain.
+    aggregate: str = ""
+    machine: str = ""
+    state: str = ""
+    notes: str = ""
+
+
+@dataclass
+class TemporalInvariants(_Artefact):
+    """Output of the p5 design-to-code temporal lowering."""
+
+    status: str = "run"              # run | skipped
+    skippedReason: str = ""
+    invariants: list[TemporalInvariant] = field(default_factory=list)
+    totalProperties: int = 0
+    byRoute: dict = field(default_factory=dict)
+    #: CLAIMED, not verified: an expression exists. Whether it binds and compiles
+    #: against this target is decided by invariant_suite.
+    machineCheckableClaimed: int = 0
+    modelVerified: int = 0
+    notes: str = ""
+
+
 # ── invariant-suite.json ────────────────────────────────────────────────────
 # What the consolidated invariants compiled into. Replaces gen_invariants,
 # which emitted one unimplemented stub per property and encoded 0 of 2705
@@ -2476,6 +2539,49 @@ class ExpectedPolicies(_Artefact):
     policyCount: int = 0
     valueAffectingCount: int = 0
     policies: list[ExpectedPolicy] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── design-model-check.json ─────────────────────────────────────────────────
+#
+# The design-level model-checking track (#2081 to #2108) was built, tested and
+# then reachable from nothing: no MCP tool, no CLI subcommand, no phase. This is
+# the artefact of its p2 entrypoint (#3362). It carries the extracted transition
+# system, the temporal properties, whatever the checker said about them, and the
+# two hand-offs that were the point of the track: a counterexample becomes a p6
+# PoC seed, and a held invariant becomes a p5 seed tagged `model-verified`.
+#
+# `reachability` is the fairness-independent AG(EF exit) complement (#3363): it
+# needs no binary, so it is the half that still answers on a machine with no
+# model checker installed.
+
+
+@dataclass
+class DesignModelCheck(_Artefact):
+    """Output of the p2 design-level model-checking pass."""
+
+    status: str = "run"              # run | skipped
+    skippedReason: str = ""
+    checker: str = ""                # quint | apalache-mc | tlc | "" when absent
+    model: dict = field(default_factory=dict)
+    #: Which upstream artefact contributed each part of the model, and which were
+    #: absent. A thin model because an upstream producer never ran is a different
+    #: fact from a target with no surface, and only this separates them.
+    modelSources: dict = field(default_factory=dict)
+    #: Written spec file name to absolute path (TLA+, Quint, interleaving).
+    specs: dict = field(default_factory=dict)
+    properties: list[dict] = field(default_factory=list)
+    results: list[dict] = field(default_factory=list)
+    scenarios: list[dict] = field(default_factory=list)
+    reachability: list[dict] = field(default_factory=list)
+    #: Leads, not proven findings: the machine is an abstraction of the code, so
+    #: a reviewer still confirms the guard is unsatisfiable rather than unmodelled.
+    permanentLockLeads: list[dict] = field(default_factory=list)
+    reachabilityCorroboration: list[dict] = field(default_factory=list)
+    pocSeeds: list[dict] = field(default_factory=list)
+    verifiedInvariants: list[dict] = field(default_factory=list)
+    violatedInvariants: list[str] = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
     notes: str = ""
 
 

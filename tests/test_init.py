@@ -27,6 +27,7 @@ from audit_core.models import (
     CrossChainCodeScanReport,
     CrossInstanceInvariants,
     DeploymentSet,
+    DesignModelCheck,
     DisclosurePlan,
     DynamicAnalysisResults,
     EconomicAttackPaths,
@@ -94,6 +95,7 @@ from audit_core.models import (
     TaintScan,
     TargetProfile,
     TargetsArtefact,
+    TemporalInvariants,
     ThreatModel,
     Triage,
     TriagedFindings,
@@ -198,6 +200,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     # otherwise, so the committed template documented a different model's
     # shape entirely and nothing noticed. (#3309)
     ("p2_threat_modeling", "state-machine-analysis.json"): StateMachineReport,
+    ("p2_threat_modeling", "design-model-check.json"): DesignModelCheck,
     ("p2_threat_modeling", "vm-semantic-diff.json"): VmSemanticDiffReport,
     ("p3_automated_triage", "taint.json"): TaintScan,
     ("p4_manual_review", "finding-proposal-tasks.json"): FindingProposalTasks,
@@ -210,6 +213,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p7_severity_triage", "severity-decisions-applied.json"): SeverityDecisionApplyResult,
     ("p8_reporting", "report-writeups-applied.json"): ReportWriteupApplyResult,
     ("p5_dynamic_analysis", "invariants-consolidated.json"): ConsolidatedInvariants,
+    ("p5_dynamic_analysis", "temporal-invariants.json"): TemporalInvariants,
     ("p5_dynamic_analysis", "invariant-suite.json"): InvariantSuite,
     ("p5_dynamic_analysis", "invariant-discharge.json"): InvariantDischarge,
     ("p5_dynamic_analysis", "two-instance-harness.json"): TwoInstanceHarness,

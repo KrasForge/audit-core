@@ -80,7 +80,11 @@ class _Join:
 # exits non-zero and gates CI. They are excluded from the join rather than
 # guessed at: an id-space this check cannot resolve yields no signal, not a
 # false alarm. (#2377)
-_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge")
+# ``2m`` joins them with the same shape: a design-level model-check
+# counterexample (#3362) carries the violated temporal property as its
+# ``sourceId``, because there is no p4 finding behind it -- the bug was found
+# in the protocol model before anybody read the code.
+_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge", "2m")
 
 
 # The finding threaded down the pipeline: manual review → exploitation →

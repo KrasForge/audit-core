@@ -1648,6 +1648,49 @@ async def trust_boundaries(
 
 
 @mcp.tool()
+async def design_model_check(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.13 — Design-level model checking: extract a protocol model and check it.
+
+    The whole modelcheck track (#2081 to #2108) was built, tested and reachable
+    from nothing — no MCP tool, no CLI subcommand, no phase — so an LTL property
+    library, an automatic TLA+/Alloy extractor with an adversary baked into Next,
+    a Quint scaffolder and the counterexample-to-PoC hand-off were dead output.
+    This is its entrypoint: it builds the transition system from the p2/p1
+    artifacts, writes the TLA+ and Quint specs, runs quint/apalache-mc/tlc through
+    the one degradation seam, and routes the results — counterexamples become p6
+    PoC seeds, held invariants become p5 seeds tagged model-verified. Also emits
+    the fairness-independent AG(EF exit) reachability verdict (#3363), which needs
+    no binary, so a permanent-lock lead still lands on a machine with no checker
+    installed. Writes p2_threat_modeling/design-model-check.json. (#3362)
+    """
+    from audit_core.phases.p2_threat_modeling.design_model_check import (
+        run_design_model_check,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    pol = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
+    atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    result = run_design_model_check(
+        r, threat_model=tm, invariants=inv, expected_policies=pol,
+        state_machine=sm, attack_surface=atk, fingerprint=fp,
+        output_dir=p2, skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p2 / "design-model-check.json",
+        _stamped("design_model_check", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def attack_scenarios(
     repo: str,
     output_dir: str | None = None,
@@ -3933,6 +3976,42 @@ async def derive_invariants(
 
 
 @mcp.tool()
+async def temporal_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Lower the design-level temporal properties onto the code.
+
+    The model-checking track verifies temporal properties on the ABSTRACT model;
+    nothing asked whether the implementation satisfies the same properties, and a
+    property that holds in the model and fails on the code is exactly the
+    high-value finding. This closes that gap by reusing the modelcheck property
+    vocabulary rather than inventing a second temporal language: a safety
+    predicate that binds entirely to public accessors becomes a ground Solidity
+    assertion, a liveness/reachability/deadlock property becomes a
+    handler-maintained aggregate checked to a bounded horizon, and a prose policy
+    is carried for review rather than given a fabricated expression. Nothing is
+    marked verified — the design verdict travels on designStatus and the code-level
+    answer comes from the harness. Feeds consolidate_invariants. Writes
+    p5_dynamic_analysis/temporal-invariants.json. (#3355)
+    """
+    from audit_core.phases.p5_dynamic_analysis.temporal_invariants import (
+        run_temporal_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    design = _upstream(o, "p2_threat_modeling", "design-model-check.json")
+    policies = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    result = run_temporal_invariants(
+        r, design_model_check=design, expected_policies=policies, output_dir=p5)
+    return await _write_and_return(
+        p5 / "temporal-invariants.json",
+        _stamped("temporal_invariants", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def consolidate_invariants(
     repo: str,
     output_dir: str | None = None,
@@ -3969,6 +4048,11 @@ async def consolidate_invariants(
             o, "p4_manual_review", "untested-invariants.json"),
         "invariant_derivation": _upstream(
             o, "p5_dynamic_analysis", "invariant-derivation.json"),
+        # The design-to-code lowering (#3355): without a reader here it would be
+        # another producer with no consumer, the failure the model-checking track
+        # spent a whole generation in.
+        "temporal_invariants": _upstream(
+            o, "p5_dynamic_analysis", "temporal-invariants.json"),
         # p6 runs after p5, so this is empty on a first pass and populated on a
         # re-run — which is exactly when the proven-violable set is wanted, as a
         # regression suite for the fix.
@@ -4508,10 +4592,14 @@ async def exploit_prep(
     # is dropped before the report.
     rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     ss = _upstream(o, "p4_manual_review", "suspicious-sites.json")
+    # p2→p6: a design-level counterexample is the outline of a PoC (#2088, wired
+    # by #3362). Empty on every run without a model checker installed.
+    dmc = _upstream(o, "p2_threat_modeling", "design-model-check.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
         review_candidates=rc or None, suspicious_sites=ss or None,
+        design_model_check=dmc or None,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
@@ -6088,6 +6176,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
     "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
+    "temporal-invariants.json": ("p5_dynamic_analysis", "The design-level temporal properties lowered onto the code: ground assertions, handler-maintained aggregates, and what stays a review item"),
     "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
@@ -6116,6 +6205,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "assumption-liveness.json": ("p2_threat_modeling", "Assumption liveness: ledger, scenarios, status tracking"),
     "scenario-harnesses.json": ("p2_threat_modeling", "Scenario harnesses: generated test scenarios from threat model"),
     "state-machine-analysis.json": ("p2_threat_modeling", "State machine analysis: enum-based FSMs, transitions, risks"),
+    "design-model-check.json": ("p2_threat_modeling", "Design-level model check: extracted transition system, temporal properties + checker verdicts, AG(EF exit) reachability and permanent-lock leads, PoC seeds for p6, model-verified seeds for p5"),
     "static-analysis.json": ("p3_automated_triage", "Static analysis: tool runs and findings"),
     "triage.json": ("p3_automated_triage", "Triage: confirmed, suspicious, dismissed"),
     "coverage-analysis.json": ("p3_automated_triage", "Coverage: line/branch/function gaps"),

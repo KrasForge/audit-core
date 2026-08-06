@@ -223,6 +223,60 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 2.13 — Design-level model checking (#3362). The whole modelcheck
+    # track was built, tested, and read by nothing; declaring its inputs here is
+    # what makes the flow visible to the linter instead of dead output.
+    # GATE_DEGRADE: a model built from fewer artefacts is thinner but still
+    # produced, and `modelSources.missingUpstream` names every producer that
+    # contributed nothing, so a thin model reads as "the upstream did not run"
+    # rather than "the target has no surface".
+    "design_model_check": PhaseInputSpec(
+        key="design_model_check",
+        output_phase="p2_threat_modeling",
+        output_file="design-model-check.json",
+        cli_handler="_cmd_design_model_check",
+        mcp_tool="design_model_check",
+        artifacts=(
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json",
+                     required=True, produced_by="expected-policies"),
+            # The load-bearing one: the reachability pass (#3363) has nothing to
+            # quantify over without the extracted machine, so an absent
+            # state-machine artefact means the AG(EF exit) half silently answers
+            # nothing at all.
+            Artifact("state_machine", "p2_threat_modeling",
+                     "state-machine-analysis.json",
+                     required=True, produced_by="state-machine-analysis"),
+            Artifact("attack_surface", "p1_fingerprinting", "attack-surface.json",
+                     required=True, produced_by="fingerprinting-questions"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json"),
+        ),
+        scalar_args=("skip_tools",),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5 — the design-to-code temporal lowering (#3355). The consumer edge
+    # that keeps design_model_check from being a producer with no reader:
+    # temporal-invariants.json is itself read by consolidate_invariants, so a
+    # design-level property reaches the harness rather than stopping at p2.
+    "temporal_invariants": PhaseInputSpec(
+        key="temporal_invariants",
+        output_phase="p5_dynamic_analysis",
+        output_file="temporal-invariants.json",
+        cli_handler="_cmd_temporal_invariants",
+        mcp_tool="temporal_invariants",
+        artifacts=(
+            Artifact("design_model_check", "p2_threat_modeling",
+                     "design-model-check.json",
+                     required=True, produced_by="design-model-check"),
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(

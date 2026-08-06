@@ -11,18 +11,22 @@ the counterexamples into confirmed findings. Seeded by p2 invariants and p4 find
 ## Run
 
 1. `set_phase("p5")`.
-2. `test_prep`, `gen_invariants` (emits a runnable Foundry invariant suite), `test_workspace`
+2. `temporal_invariants` — lower the Phase-2 design-level temporal properties onto the
+   code, then `consolidate_invariants` so they reach the harness. A property verified on
+   the *design* that fails on the *implementation* is the high-value finding this closes
+   the loop for; a no-op when `design_model_check` never ran.
+3. `test_prep`, `gen_invariants` (emits a runnable Foundry invariant suite), `test_workspace`
    (handlers + adversarial mocks). For a cross-chain / multi-instance target also
    `two_instance_harness` — scaffolds a 2-instance suite + a controllable relayer asserting
    the cross-instance invariants (the reorder/replay Highs a single-instance suite can't reach).
-3. Drive **all three** technique families (each no-ops with a `skippedReason` when its
+4. Drive **all three** technique families (each no-ops with a `skippedReason` when its
    toolchain is absent):
    - **fuzzing** → Echidna / Medusa via the workspace
    - **symbolic / formal** → `halmos_check`, `certora_prep`, `scribble_arm`,
      `formal_verify`
    - **robustness** → `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim`
-4. `test_results` — aggregate violations, coverage delta, confirmed findings.
-5. Delegate to the **`dynamic-analyst`** lead; `/dynamic` drives this flow.
+5. `test_results` — aggregate violations, coverage delta, confirmed findings.
+6. Delegate to the **`dynamic-analyst`** lead; `/dynamic` drives this flow.
 
 ## Completeness
 

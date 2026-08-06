@@ -135,7 +135,7 @@ The categories and phase wiring below are exactly those in
 > transaction histories — is implemented in-tree instead
 > (`logic/absint/invariant_synth`), so the capability is owned, not shelled out.
 
-### Formal verification (6)
+### Formal verification (9)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -145,6 +145,15 @@ The categories and phase wiring below are exactly those in
 | Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
 | Scribble | `scribble` | 2 | Spec-annotation to runtime-assertion instrumentation |
 | solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
+| Quint | `quint` | 2 | Design-level temporal model checker (`design-model-check`) |
+| Apalache | `apalache-mc` | 2 | Symbolic TLA+ model checker (`design-model-check`) |
+| TLC | `tlc` | 2 | Explicit-state TLA+ model checker (`design-model-check`) |
+
+> The three model checkers are alternatives, not a set: `modelcheck.driver` picks
+> the first that answers `which`, so installing any one of them lights up the
+> Phase-2 checker step. With none installed `design-model-check` still writes the
+> model, the temporal properties and the AG(EF exit) reachability verdicts, and
+> records why the checker did not run.
 
 ### Metrics (4)
 

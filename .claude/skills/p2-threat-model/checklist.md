@@ -4,7 +4,7 @@
 
 Call `set_phase("p2")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `threat-modeler` · command: `/threat-model`.
 
-## MCP tools (23)
+## MCP tools (24)
 
 - [ ] `adversary_hypotheses` — Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
 - [ ] `apply_invariant_expressions` — Phase 2E — apply your proposed invariant expressions (MCP apply step).
@@ -15,6 +15,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `config_interaction_analysis` — Phase 2.7 — Config interaction analysis: config surfaces, precedence, era transitions, in-flight safety.
 - [ ] `cross_chain_code_scan` — Phase 2.x — Cross-chain code scan: patterns, config surfaces, OApp features, and bug candidates.
 - [ ] `cross_instance_invariants` — Phase 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target.
+- [ ] `design_model_check` — Phase 2.13 — Design-level model checking: extract a protocol model and check it.
 - [ ] `environment_audit` — Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks.
 - [ ] `expected_policies` — Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
 - [ ] `message_catalog` — Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.
@@ -30,10 +31,11 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `trust_boundaries` — Phase 2.1.1 — Trust boundaries: external calls, privilege, oracles, assembly.
 - [ ] `vm_semantic_diff` — Phase 2.5 — VM semantic diff: detect boundary-condition mismatches between chains.
 
-## External binaries this phase invokes (10)
+## External binaries this phase invokes (13)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+- [ ] `apalache-mc` (Apalache) — install: `download from github.com/apalache-mc/apalache/releases`
 - [ ] `bulloak` (Bulloak) — install: `cargo install bulloak`
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
 - [ ] `erc20-verifier` (erc20-verifier) — install: `pipx install slither-analyzer   (slither-check-erc)`
@@ -41,6 +43,8 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `ityfuzz` (ityfuzz) — install: `curl -L https://ity.fuzz.land/ | bash && ityfuzzup`
 - [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `quint` (Quint) — install: `npm install -g @informalsystems/quint`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
+- [ ] `tlc` (TLC) — install: `download tla2tools.jar from github.com/tlaplus/tlaplus/releases and wrap it in a tlc launcher script on PATH`

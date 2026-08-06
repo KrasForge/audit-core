@@ -55,6 +55,9 @@ off them rather than adding a fourth:
 |---|---|
 | #2102 | **H1**: `model_extract`, a protocol becomes a TLA⁺ / Alloy transition-system model with a parameterized adversary (oracle move, flash loan, injection) baked into `Next`. |
 | #2108 | **H2**: `model_check`, a temporal-property library (safety / liveness / pause-reachability / ordering) + a checker runner through the one degradation seam (TLC / Apalache / Quint), turning each counterexample into a structured p6 exploit scenario. |
+| #3362 | **H0**: `design_model_check`, the p2 entrypoint. H1 and H2 landed and then nothing called them for a generation: no MCP tool, no CLI subcommand, no phase. This builds the model from the p2/p1 artefacts, writes the specs, runs the checker, and routes the outputs to p6 and p5. See the addendum in [ADR-005](adr-005-model-checking.md). |
+| #3363 | **H3**: `modelcheck/ctl.py`, `AG(EF exit)` over the extracted state machine. LTL liveness folds a fairness assumption into what should be a code property; the CTL form asks whether an escape is *reachable*, which TLA+ and Quint cannot express and `logic/reachability.py` (#2096) already computed. Keyless, so it answers with no binary installed. |
+| #3355 | **H4**: `temporal_invariants`, the design-vs-code half. The same properties, lowered onto the implementation for the p5 harness: a ground assertion when the predicate binds, a handler-maintained aggregate when the temporal operator cannot go inline, review when it is prose. |
 
 ### I: Runtime monitoring (CEP), the runtime face of H
 
