@@ -353,6 +353,53 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 6A — exploit prep. The p5→p6 two-instance-harness edge (#3370) was
+    # left as a bespoke entrypoint-parity test rather than a declaration,
+    # because #3402 worried a spec would force a `required` input that stamps
+    # every single-chain audit incomplete: the harness only runs for cross-chain
+    # targets. But the load-bearing input is not the harness — it is p4's
+    # `findings.json`, the candidates exploit prep promotes. Requiring THAT
+    # stamps only a run where p4 never happened (genuinely degraded for a p6
+    # prep) and leaves the harness and the other conditional feeds optional, so
+    # a single-chain audit is never falsely stamped. That declares the whole
+    # input set — including the two-instance edge — for `doctor` and the parity
+    # test, which is what #3402 asked for. (#3402, #3370)
+    "exploit_prep": PhaseInputSpec(
+        key="exploit_prep",
+        output_phase="p6_exploit_development",
+        output_file="exploit-prep.json",
+        cli_handler="_cmd_exploit_prep",
+        mcp_tool="exploit_prep",
+        artifacts=(
+            Artifact("findings", "p4_manual_review", "findings.json",
+                     required=True, produced_by="add-finding"),
+            Artifact("test_results", "p5_dynamic_analysis", "test-results.json",
+                     produced_by="test-results"),
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     produced_by="fingerprint"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     produced_by="trust-boundaries"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("attack_surface", "p1_fingerprinting", "attack-surface.json",
+                     produced_by="attack-surface"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
+            # The p4→p6 promotion edges (#1257, #1965) and the design-level and
+            # cross-chain PoC outlines (#2088/#3362, #3370). All conditional: an
+            # absent one means "this target had no promotions / no model checker
+            # / no cross-instance surface", not "a producer never ran".
+            Artifact("review_candidates", "p4_manual_review",
+                     "exploit-candidates.json", produced_by="promote-to-exploit-candidate"),
+            Artifact("suspicious_sites", "p4_manual_review", "suspicious-sites.json",
+                     produced_by="add-suspicious-site"),
+            Artifact("design_model_check", "p2_threat_modeling",
+                     "design-model-check.json", produced_by="design-model-check"),
+            Artifact("two_instance_harness", "p5_dynamic_analysis",
+                     "two-instance-harness.json", produced_by="two-instance-harness"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 8C — report writing. Declared for the reason #3307 exists: an
     # artifact with no declared consumer can go vacuous for months with nothing
     # noticing. The load-bearing one here is the assume-guarantee residue

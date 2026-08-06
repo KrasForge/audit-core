@@ -5554,7 +5554,10 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
 
     ep_path = p6_dir / "exploit-prep.json"
     ep_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(ep_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # GATE_DEGRADE anchored on p4 findings.json (#3402): stamped only when p4
+    # never ran, never for a single-chain audit that skipped the harness.
+    _emit(ep_path, _stamped("exploit_prep", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_validation(args: argparse.Namespace) -> None:

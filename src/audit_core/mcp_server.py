@@ -5421,7 +5421,11 @@ async def exploit_prep(
         design_model_check=dmc or None,
         two_instance_harness=tih or None,
     )
-    return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
+    # GATE_DEGRADE anchored on p4 findings.json (#3402): stamped only when p4
+    # never ran, never for a single-chain audit that skipped the harness.
+    return await _write_and_return(
+        p6 / "exploit-prep.json",
+        _stamped("exploit_prep", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
