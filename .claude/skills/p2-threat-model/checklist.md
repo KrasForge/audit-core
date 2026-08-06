@@ -4,7 +4,7 @@
 
 Call `set_phase("p2")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `threat-modeler` · command: `/threat-model`.
 
-## MCP tools (23)
+## MCP tools (26)
 
 - [ ] `adversary_hypotheses` — Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
 - [ ] `apply_invariant_expressions` — Phase 2E — apply your proposed invariant expressions (MCP apply step).
@@ -19,8 +19,11 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `expected_policies` — Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
 - [ ] `message_catalog` — Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.
 - [ ] `message_lifecycle_analysis` — Phase 2.6 — Message lifecycle analysis: replay, ordering, and duplication edge cases.
+- [ ] `mitigation_cutset` — Phase 2.12 — Minimal mitigation cut-set over the enumerated attack paths.
 - [ ] `oapp_integration_misuse_analysis` — Phase 2.8 — OApp integration misuse: hostile OApp scenarios, assumption checks, harness ideas.
 - [ ] `prepare_invariant_expressions` — Phase 2E — prepare invariant-expression tasks (MCP prepare step).
+- [ ] `privilege_minimization` — Phase 2.13 — Least-privilege minimization over the role/capability model.
+- [ ] `review_allocation` — Phase 2.14 — Allocate a finite review budget across the review queue.
 - [ ] `review_planning` — Phase 2.2 — Review planning: lane assignments, sub-phase ordering.
 - [ ] `scenario_harness_generator` — Phase 2.10 — Scenario harness generator: create test harnesses from prior threat-modeling artifacts.
 - [ ] `spec_reconstruction` — Phase 2.3 — Spec reconstruction: invariants, flow specs from code + docs.

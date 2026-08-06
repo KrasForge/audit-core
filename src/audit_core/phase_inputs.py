@@ -205,6 +205,17 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("async_composition", "p4_manual_review",
                      "async-composition.json", required=True,
                      produced_by="async-composition"),
+            # The two p2 optimizers are the exception to the paragraph above:
+            # they are NEW producers (#3377/#3378), so requiring them would stamp
+            # every run that predates them incomplete, and `validate` errors on a
+            # surviving stamp. Their absence really is "this tool did not exist
+            # when the run was made", which is not the gap the stamp exists to
+            # report. Optional until an audit is expected to run them.
+            Artifact("privilege", "p2_threat_modeling",
+                     "privilege-minimization.json",
+                     produced_by="privilege-minimization"),
+            Artifact("allocation", "p2_threat_modeling", "review-allocation.json",
+                     produced_by="review-allocation"),
         ),
         gate=GATE_DEGRADE,
     ),
@@ -221,6 +232,67 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("correlation", "p3_automated_triage", "correlation.json",
                      required=True, produced_by="correlate"),
         ),
+        gate=GATE_DEGRADE,
+    ),
+    # ── #3376/#3377/#3378: the three ASP optimizers, wired ────────────────
+    #
+    # `logic/mitigation`, `logic/privilege` and `logic/review_allocation` were
+    # each written, unit-tested and then imported by nothing: p2 built the attack
+    # tree, the role model and the review queue, and the three "what is the
+    # optimum over this" questions had no reachable surface. Declaring the
+    # upstream edge here is what makes the existing gate apply to them, so a cut
+    # set computed over an enumeration that never ran is stamped rather than
+    # reported as an answer.
+
+    # Phase 2.12 — the minimal mitigation cut-set. GATE_DEGRADE: an absent
+    # enumeration is already reported as status=skipped by the producer itself,
+    # so the stamp adds provenance rather than a second refusal.
+    "mitigation_cutset": PhaseInputSpec(
+        key="mitigation_cutset",
+        output_phase="p2_threat_modeling",
+        output_file="mitigation-cutset.json",
+        cli_handler="_cmd_mitigation_cutset",
+        mcp_tool="mitigation_cutset",
+        artifacts=(
+            Artifact("attack_scenarios", "p2_threat_modeling",
+                     "attack-scenarios.json",
+                     required=True, produced_by="attack-scenarios"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 2.13 — least privilege. actors.json is the role to capability map and
+    # is load-bearing; threat-model.json only supplies what each capability
+    # reaches, so a run without it is narrower rather than wrong.
+    "privilege_minimization": PhaseInputSpec(
+        key="privilege_minimization",
+        output_phase="p2_threat_modeling",
+        output_file="privilege-minimization.json",
+        cli_handler="_cmd_privilege_minimization",
+        mcp_tool="privilege_minimization",
+        artifacts=(
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     required=True, produced_by="control-plane-scan"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 2.14 — review-effort allocation. triage.json is deliberately optional:
+    # the allocator sits at the p2 to p4 seam and must work when run before p3,
+    # which is the common case. It only lifts a locus a lead already points at.
+    "review_allocation": PhaseInputSpec(
+        key="review_allocation",
+        output_phase="p2_threat_modeling",
+        output_file="review-allocation.json",
+        cli_handler="_cmd_review_allocation",
+        mcp_tool="review_allocation",
+        artifacts=(
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="review-planning"),
+            Artifact("triage", "p3_automated_triage", "triage.json",
+                     produced_by="triage-output"),
+        ),
+        scalar_args=("budget_hours",),
         gate=GATE_DEGRADE,
     ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
@@ -390,6 +462,13 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             # Its own prior output, merged into on a re-run — absence is the
             # normal first-run state, so never required.
             Artifact("existing_remediation", "p9_remediation", "remediation.json"),
+            # The p2 cut-set, carried in as 9A.6's coverage-ranked fix order.
+            # Optional for the same reason the two lane_briefing entries above
+            # are: it is a new producer, and requiring it would stamp every run
+            # that predates it. (#3376)
+            Artifact("mitigation_cutset", "p2_threat_modeling",
+                     "mitigation-cutset.json",
+                     produced_by="mitigation-cutset"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
     ),

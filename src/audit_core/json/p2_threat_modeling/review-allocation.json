@@ -1,0 +1,35 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "budgetHours": 0,
+  "hoursAllocated": 0,
+  "hoursUnallocated": 0,
+  "lociTotal": 0,
+  "lociFunded": 0,
+  "riskTotal": 0,
+  "riskCovered": 0,
+  "riskCoverage": 0.0,
+  "allocations": [
+    {
+      "entryPoint": "",
+      "priority": 0,
+      "risk": 0,
+      "hours": 0,
+      "riskDensity": 0.0,
+      "funded": false,
+      "lane": "",
+      "drivers": []
+    }
+  ],
+  "laneBudget": [
+    {
+      "lane": "",
+      "hours": 0,
+      "loci": 0,
+      "risk": 0
+    }
+  ],
+  "deferred": [],
+  "coverageLimitation": "",
+  "notes": ""
+}

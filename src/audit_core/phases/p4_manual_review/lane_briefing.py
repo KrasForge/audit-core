@@ -590,14 +590,17 @@ def build_briefing(
     known_exploits: dict | None = None,
     adversary: dict | None = None,
     taint: dict | None = None,
+    privilege: dict | None = None,
+    allocation: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
-    The briefing is the hub for five upstream producers that were each computing
-    the right thing and being read by nothing (#3316–#3319, #3324). Their leads
-    are merged into the same per-lane structure as the structural ones and carry
-    the same evidence contract, so a lane cannot tell — and should not need to —
-    whether a lead came from the source walk or from an upstream artifact.
+    The briefing is the hub for the upstream producers that were each computing
+    the right thing and being read by nothing (#3316–#3319, #3324, and the two
+    p2 optimizers #3377/#3378). Their leads are merged into the same per-lane
+    structure as the structural ones and carry the same evidence contract, so a
+    lane cannot tell — and should not need to — whether a lead came from the
+    source walk or from an upstream artifact.
     """
     lanes = route_leads(facts)
     kinds: dict[str, int] = {}
@@ -609,6 +612,8 @@ def build_briefing(
         *async_boundary_leads(async_composition),
         *adversary_hypothesis_leads(adversary),
         *taint_flow_leads(taint),
+        *privilege_leads(privilege),
+        *allocation_leads(allocation),
     ]
     prior_leads, prior_appendix = known_exploit_leads(known_exploits)
     wired.extend(prior_leads)
@@ -628,6 +633,8 @@ def build_briefing(
         "adversary-hypotheses": len(adversary_hypothesis_leads(adversary)),
         "taint-flows": len(taint_flow_leads(taint)),
         "known-exploits": len(prior_leads),
+        "excessive-privilege": len(privilege_leads(privilege)),
+        "review-allocation": len(allocation_leads(allocation)),
     }
 
     notes: list[str] = []
@@ -720,6 +727,8 @@ def run_lane_briefing(
     known_exploits: dict | None = None,
     adversary: dict | None = None,
     taint: dict | None = None,
+    privilege: dict | None = None,
+    allocation: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
@@ -733,6 +742,7 @@ def run_lane_briefing(
         facts, model,
         surface_sweep=surface_sweep, async_composition=async_composition,
         known_exploits=known_exploits, adversary=adversary, taint=taint,
+        privilege=privilege, allocation=allocation,
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
@@ -1068,6 +1078,131 @@ def taint_flow_leads(taint: dict | None) -> list[dict]:
                 "detail": " to ".join(str(p) for p in (flow.get("path") or [])[:6]),
                 "fragment": " to ".join(str(p) for p in (flow.get("path") or [])[:3]),
             }],
+        })
+    return out
+
+
+def privilege_leads(privilege: dict | None) -> list[dict]:
+    """Excessive role grants as access-control lane leads. (#3377)
+
+    ``privilege_minimization`` computes exactly what the access-control lane is
+    asked to find by hand: a role that holds a capability no code-enforced path
+    requires. The excess is a *lead* and not a finding, because "no guard ties
+    this power to this role" can also mean the power is granted somewhere the
+    scan does not read. Only the code-enforced roles reach here; a declared-only
+    role contributes nothing, because its whole grant set would otherwise arrive
+    as excess and bury the real ones.
+
+    An excess that reaches an *upgrade* is briefed to the upgradeability lane as
+    well, because that is where a rewrite of the implementation every other
+    guard lives in gets judged. A value-reaching one stays with access-control:
+    "who is allowed to move this" is that lane's question.
+    """
+    if not isinstance(privilege, dict) or privilege.get("status") != "run":
+        return []
+    out: list[dict] = []
+    for grant in _as_rows(privilege, "excessiveGrants"):
+        reach = [str(r) for r in (grant.get("blastRadius") or [])]
+        role = str(grant.get("role") or "")
+        capability = str(grant.get("capability") or "")
+        lanes = ["access-control"]
+        if "upgrade" in reach:
+            lanes.append("upgradeability")
+        for lane in lanes:
+            out.append({
+                "lane": lane,
+                "leadId": f"L-priv-{grant.get('id', '')}-{lane}",
+                "question": (
+                    f"`{role}` holds `{capability}` and no code path was found "
+                    f"that requires `{role}` for it. Decide whether the grant is "
+                    f"needed, or whether it is a privilege the role should not "
+                    f"have."
+                ),
+                "why": (
+                    "least-privilege minimization over the control-plane scan: "
+                    "the grant is in the role's power set and carries no guard "
+                    "attributing it to that role"
+                    + (f". It reaches {', '.join(reach)}" if reach else
+                       ". No reach was recorded for it, so the impact is unknown")
+                    + (", and the role acts instantly with no timelock"
+                       if grant.get("instant") and not grant.get("timelocked")
+                       else "")
+                ),
+                "factKind": "excessive-privilege",
+                "factIds": [str(grant.get("id") or "")],
+                "evidence": [{
+                    "file": "",
+                    "line": 0,
+                    "subject": f"{role}: {capability}",
+                    "detail": str(grant.get("rationale") or ""),
+                    "fragment": capability,
+                }],
+            })
+    return out
+
+
+def allocation_leads(allocation: dict | None) -> list[dict]:
+    """The per-lane review budget as a lane lead. (#3378)
+
+    One lead per funded lane, naming the hours that lane holds and the loci to
+    work first, so the manual pass is budget-aware without the reviewer opening
+    a second artefact. A lane with no funded locus contributes nothing rather
+    than a hedged lead, which is the briefing's own contract.
+    """
+    if not isinstance(allocation, dict) or allocation.get("status") != "run":
+        return []
+    by_lane: dict[str, list[dict]] = {}
+    for row in _as_rows(allocation, "allocations"):
+        if not row.get("funded"):
+            continue
+        by_lane.setdefault(str(row.get("lane") or "business-logic"), []).append(row)
+
+    hours_by_lane = {
+        str(b.get("lane") or ""): int(b.get("hours") or 0)
+        for b in _as_rows(allocation, "laneBudget")
+    }
+    deferred = [str(d) for d in (allocation.get("deferred") or [])]
+
+    out: list[dict] = []
+    for lane in sorted(by_lane):
+        loci = sorted(
+            by_lane[lane],
+            key=lambda r: (-float(r.get("riskDensity") or 0),
+                           str(r.get("entryPoint") or "")),
+        )
+        out.append({
+            "lane": lane,
+            "leadId": f"L-budget-{lane}",
+            "question": (
+                f"This lane holds {hours_by_lane.get(lane, 0)} of the "
+                f"engagement's {allocation.get('budgetHours', 0)} budgeted "
+                f"hour(s) across {len(loci)} locus/loci. Work them highest "
+                f"risk-density first: "
+                + ", ".join(str(r.get("entryPoint") or "") for r in loci[:6])
+                + "."
+            ),
+            "why": (
+                "the allocation maximises risk-weighted coverage under a finite "
+                "budget, so this order is where the hours buy the most"
+                + (f". {len(deferred)} locus/loci are deferred and stay "
+                   f"unreviewed unless the budget rises" if deferred else "")
+            ),
+            "factKind": "review-allocation",
+            "factIds": [str(r.get("entryPoint") or "") for r in loci],
+            "evidence": [
+                {
+                    "file": "",
+                    "line": 0,
+                    "subject": str(r.get("entryPoint") or ""),
+                    "detail": (
+                        f"risk {r.get('risk', 0)} over {r.get('hours', 0)} "
+                        f"hour(s): "
+                        + "; ".join(str(d) for d in (r.get("drivers") or []))
+                    ),
+                    "fragment": str(r.get("entryPoint") or ""),
+                }
+                for r in loci[:8]
+            ],
         })
     return out
 

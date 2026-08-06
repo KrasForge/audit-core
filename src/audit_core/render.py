@@ -1456,6 +1456,132 @@ def _render_attack_scenarios(d: dict) -> str:
     return "\n".join(x for x in parts if x)
 
 
+def _render_mitigation_cutset(d: dict) -> str:
+    """Render mitigation-cutset.json — the remediation dual of the attack tree.
+
+    The fix table comes first because it is the deliverable ("fix these N guards
+    and M paths close"); the per-path coverage follows so a reader can check the
+    claim rather than take it. (#3376)
+    """
+    parts: list[str] = [_h1("Minimal Mitigation Cut-Set")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Guards:** {d.get('cutSetSize', 0)} | "
+        f"**Paths severed:** {d.get('pathsSevered', 0)} of "
+        f"{d.get('pathsAnalyzed', 0)} | "
+        f"**Search:** {d.get('method', '')}"
+        + ("" if d.get("optimal") else " (approximation)")
+    )
+    if d.get("pathsUncuttable"):
+        parts.append(_kv(
+            "Paths with no leaf precondition (no guard cuts them)",
+            d["pathsUncuttable"],
+        ))
+    fixes = _as_list(d.get("fixes"))
+    if fixes:
+        parts.append(_h2("Guards, highest coverage first"))
+        parts.append(_table(
+            ["Rank", "Id", "Guard", "Paths severed", "Coverage",
+             "Top plausibility", "Sole guard for"],
+            [[str(f.get("rank", "")), f.get("id", ""), f.get("leaf", ""),
+              str(f.get("pathsSevered", 0)),
+              f"{float(f.get('coverage') or 0) * 100:.0f}%",
+              f.get("topPlausibility", ""),
+              ", ".join(_as_list(f.get("soleGuardFor")))] for f in fixes],
+        ))
+    coverage = _as_list(d.get("pathCoverage"))
+    if coverage:
+        parts.append(_h2("Attack paths and the guards that break them"))
+        parts.append(_table(
+            ["Scenario", "Tree", "Root goal", "Plausibility", "Severed by"],
+            [[c.get("scenarioId", ""), c.get("treeId", ""),
+              c.get("rootGoal", ""), c.get("plausibility", ""),
+              ", ".join(_as_list(c.get("severedBy")))
+              or ("uncuttable" if not c.get("cuttable") else "")]
+             for c in coverage],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_privilege_minimization(d: dict) -> str:
+    """Render privilege-minimization.json — the least-privilege result. (#3377)"""
+    parts: list[str] = [_h1("Least Privilege")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    excess = _as_list(d.get("excessiveGrants"))
+    parts.append(
+        f"**Roles analysed:** {d.get('rolesAnalyzed', 0)} | "
+        f"**Excessive grants:** {len(excess)}"
+    )
+    if d.get("unverifiedRoles"):
+        parts.append(_kv(
+            "Roles with declared-only powers (UNKNOWN, not excessive)",
+            ", ".join(_as_list(d["unverifiedRoles"])),
+        ))
+    if excess:
+        parts.append(_h2("Excessive grants, widest blast radius first"))
+        parts.append(_table(
+            ["Id", "Role", "Capability", "Reaches", "Instant", "Timelocked"],
+            [[e.get("id", ""), e.get("role", ""), e.get("capability", ""),
+              ", ".join(_as_list(e.get("blastRadius"))) or "none recorded",
+              "yes" if e.get("instant") else "no",
+              "yes" if e.get("timelocked") else "no"] for e in excess],
+        ))
+    roles = _as_list(d.get("roles"))
+    if roles:
+        parts.append(_h2("Per-role minimization"))
+        parts.append(_table(
+            ["Role", "Trust", "Evidence", "Granted", "Needed", "Over-broad",
+             "Least privilege"],
+            [[r.get("role", ""), r.get("trustLevel", ""), r.get("evidence", ""),
+              str(r.get("grantedCount", 0)), str(r.get("neededCount", 0)),
+              str(len(_as_list(r.get("overBroad")))),
+              "yes" if r.get("isLeastPrivilege") else "no"] for r in roles],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_review_allocation(d: dict) -> str:
+    """Render review-allocation.json — the review budget, spent. (#3378)"""
+    parts: list[str] = [_h1("Review-Effort Allocation")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Budget:** {d.get('budgetHours', 0)}h | "
+        f"**Allocated:** {d.get('hoursAllocated', 0)}h | "
+        f"**Loci funded:** {d.get('lociFunded', 0)} of {d.get('lociTotal', 0)} | "
+        f"**Risk covered:** {float(d.get('riskCoverage') or 0) * 100:.0f}%"
+    )
+    if d.get("coverageLimitation"):
+        parts.append(f"> ⚠️ {d['coverageLimitation']}")
+    lanes = _as_list(d.get("laneBudget"))
+    if lanes:
+        parts.append(_h2("Budget by lane"))
+        parts.append(_table(
+            ["Lane", "Hours", "Loci", "Risk"],
+            [[b.get("lane", ""), str(b.get("hours", 0)), str(b.get("loci", 0)),
+              str(b.get("risk", 0))] for b in lanes],
+        ))
+    allocations = _as_list(d.get("allocations"))
+    if allocations:
+        parts.append(_h2("Loci, highest risk density first"))
+        parts.append(_table(
+            ["Entry point", "Lane", "Risk", "Hours", "Density", "Funded", "Why"],
+            [[a.get("entryPoint", ""), a.get("lane", ""), str(a.get("risk", 0)),
+              str(a.get("hours", 0)), f"{float(a.get('riskDensity') or 0):.2f}",
+              "yes" if a.get("funded") else "deferred",
+              "; ".join(_as_list(a.get("drivers")))] for a in allocations],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_threat_model(d: dict) -> str:
     parts: list[str] = [_h1("Threat Model")]
 
@@ -3598,6 +3724,26 @@ def _render_report(d: dict) -> str:
             parts.append(_h3(title))
             parts.append(_table(headers, rows))
 
+    cut_set = d.get("mitigationCutSet", {}) or {}
+    cut_fixes = _as_list(cut_set.get("fixes"))
+    if cut_fixes:
+        parts.append(_h2("Mitigation Cut-Set"))
+        if cut_set.get("summary"):
+            parts.append(str(cut_set["summary"]))
+        if not cut_set.get("optimal"):
+            parts.append(
+                "_The candidate set was past the exact-search limit, so this is "
+                "an approximation: it breaks every cuttable path but may not be "
+                "the smallest set that does._"
+            )
+        parts.append(_table(
+            ["Rank", "Guard", "Paths severed", "Coverage", "Top plausibility"],
+            [[str(f.get("rank", "")), f.get("leaf", ""),
+              str(f.get("pathsSevered", 0)),
+              f"{float(f.get('coverage') or 0) * 100:.0f}%",
+              f.get("topPlausibility", "")] for f in cut_fixes],
+        ))
+
     trace = d.get("traceability", [])
     if trace:
         parts.append(_h2("Traceability"))
@@ -3651,6 +3797,21 @@ def _render_remediation(d: dict) -> str:
               "Yes" if f.get("rootCauseAddressed") else "No",
               f.get("pocResult", ""), f.get("regressionResult", "")]
              for f in fixes],
+        ))
+
+    # 9A.6 — the p2 cut-set as a fix order. Printed right after the fix table
+    # because it answers "which of these first", which is the question the fix
+    # table leaves open. (#3376)
+    priority = [p for p in _as_list(d.get("mitigationPriority")) if isinstance(p, dict)]
+    if priority:
+        parts.append(_h2("Mitigation Priority (9A.6)"))
+        parts.append(_table(
+            ["Rank", "Guard", "Paths severed", "Top plausibility",
+             "Sole guard for"],
+            [[str(p.get("rank", "")), p.get("guard", ""),
+              str(p.get("pathsSevered", 0)), p.get("topPlausibility", ""),
+              ", ".join(str(s) for s in _as_list(p.get("soleGuardFor")))]
+             for p in priority],
         ))
 
     # 9B — semi-automated fix-diff review, folded in here: the standalone
@@ -5174,6 +5335,9 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 2
     "threat-model.json": _render_threat_model,
     "attack-scenarios.json": _render_attack_scenarios,
+    "mitigation-cutset.json": _render_mitigation_cutset,
+    "privilege-minimization.json": _render_privilege_minimization,
+    "review-allocation.json": _render_review_allocation,
     "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
     "invariants-consolidated.json": _render_consolidated_invariants,
@@ -5581,6 +5745,30 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                 for tc_row in tc_rows
             )
             parts.append(f"<table>{head}{body}</table>")
+
+    # The mitigation cut-set answers "which N fixes close the most attack paths",
+    # which is a remediation-planning answer rather than an executive one, so it
+    # follows the same view gate as the other technical folds. (#3376)
+    cut_set = (d.get("mitigationCutSet", {}) or {}) if view != "exec" else {}
+    cut_fixes = [f for f in (cut_set.get("fixes") or []) if isinstance(f, dict)]
+    if cut_fixes:
+        parts.append("<h2>Mitigation Cut-Set</h2>")
+        if cut_set.get("summary"):
+            parts.append(f"<div class='field'>{_esc(str(cut_set['summary']))}</div>")
+        rows = [
+            "<tr><th>Rank</th><th>Guard</th><th>Paths severed</th>"
+            "<th>Coverage</th><th>Top plausibility</th></tr>"
+        ]
+        for f in cut_fixes:
+            pct = f"{float(f.get('coverage') or 0) * 100:.0f}%"
+            rows.append(
+                f"<tr><td>{_esc(str(f.get('rank', '')))}</td>"
+                f"<td>{_esc(str(f.get('leaf', '')))}</td>"
+                f"<td>{_esc(str(f.get('pathsSevered', 0)))}</td>"
+                f"<td>{_esc(pct)}</td>"
+                f"<td>{_esc(str(f.get('topPlausibility', '')))}</td></tr>"
+            )
+        parts.append("<table>" + "".join(rows) + "</table>")
 
     trace = (d.get("traceability", []) or []) if view == "full" else []
     if trace:

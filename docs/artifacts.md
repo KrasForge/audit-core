@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 118 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 121 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -332,9 +332,41 @@ Minimal attack-tree cut sets enumerated by clingo (#2013): the concrete leaf-pre
 
 | Field | Type | Notes |
 |---|---|---|
-| `scenarios` | `list[AttackScenario]` | One minimal cut set each (`leaves`, `plausibility`, `size`) |
+| `scenarios` | `list[AttackScenario]` | One minimal cut set each (`id`, `leaves`, `plausibility`, `size`) |
 | `treesAnalyzed` | `int` | Attack trees the solver saw |
 | `truncated` | `list[str]` | Tree ids skipped (too many leaves) |
+
+`AttackScenario.id` is the `SCN-###` handle downstream artifacts join on
+(`mitigation-cutset.json`'s `pathCoverage[].scenarioId`).
+
+### `mitigation-cutset.json`: `MitigationCutSet`
+The remediation dual of the attack tree (#3376): the smallest set of guards that breaks every enumerated attack path, each ranked by how many paths it severs. Pure Python (exact hitting-set search, greedy past its own limit), so no optional solver is involved. `status: skipped` when there is no enumeration to reason over. Folded into `report.json` (`mitigationCutSet`) and `remediation.json` (`mitigationPriority`).
+
+| Field | Type | Notes |
+|---|---|---|
+| `fixes` | `list[MitigationFix]` | The cut set, `rank` 1 first: `leaf`, `pathsSevered`, `coverage`, `soleGuardFor` |
+| `pathCoverage` | `list[MitigationPathCoverage]` | Every path, its `scenarioId`, and the guards that break it |
+| `method` / `optimal` | `str` / `bool` | `exact` / `greedy` / `trivial`, and whether the set is provably minimum |
+| `pathsAnalyzed` / `pathsSevered` / `pathsUncuttable` | `int` | A path with no leaf precondition is uncuttable, never "covered" |
+
+### `privilege-minimization.json`: `PrivilegeMinimization`
+Least privilege over the p1 role map and the p2 privilege matrix (#3377): the capabilities a role holds that no code-enforced path requires, ranked by blast radius. A role whose every power is merely declared is reported as unverified, not as wholly excessive.
+
+| Field | Type | Notes |
+|---|---|---|
+| `roles` | `list[RoleMinimization]` | Every analysed role: `evidence`, `grants`, `overBroad`, `isLeastPrivilege` |
+| `excessiveGrants` | `list[ExcessiveGrant]` | Ranked excess: `role`, `capability`, `blastRadius`, `blastRank` |
+| `unverifiedRoles` | `list[str]` | Declared-only roles, whose grants are UNKNOWN rather than excessive |
+
+### `review-allocation.json`: `ReviewAllocation`
+Risk-weighted review-effort allocation under a reviewer-hour budget (#3378): an exact 0/1 knapsack over the p2 review queue. Every weight ships with the reasons that produced it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `allocations` | `list[AllocatedLocus]` | Every locus: `risk`, `hours`, `riskDensity`, `funded`, `lane`, `drivers` |
+| `laneBudget` | `list[LaneBudget]` | Funded hours, loci and risk per p4 lane |
+| `deferred` | `list[str]` | Loci the budget does not reach |
+| `coverageLimitation` | `str` | Set when the budget or the queue was clamped before the solve |
 
 ### `invariants.json`: `Invariants`
 Concrete, checkable protocol properties, bucketed by domain.
