@@ -2738,6 +2738,15 @@ class ReferenceDifferential(_Artefact):
     pocSeeds: list[str] = field(default_factory=list)
     campaign: dict = field(default_factory=dict)
     skippedReason: str = ""
+    # The producer passes `notes=` on three of its return paths and the renderer
+    # reads it, but the field was never declared — so every one of those paths
+    # raised `TypeError: unexpected keyword argument 'notes'` and the whole
+    # `TestShell` suite failed from the day #3371 landed. The field is the one
+    # carrying "nothing was compared; this is 'not applicable', not 'clean'",
+    # which is the distinction this artefact exists to make. (#3371)
+    notes: str = ""
+
+
 # ── temporal-invariants.json ────────────────────────────────────────────────
 #
 # The design-level model checker verifies temporal properties on the abstract
