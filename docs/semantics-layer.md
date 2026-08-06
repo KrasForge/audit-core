@@ -16,13 +16,16 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 |---|---|---|
 | `logic/absint/engine.py`, `sign.py` | F1 | The abstract-interpretation engine core: a CFG fixpoint with widening over pluggable abstract domains. |
 | `logic/absint/interval.py` | F2 | A sound wrapped-interval domain with checked arithmetic + `prove_no_overflow`. `arithmetic_scan`'s heuristic becomes a proof for the sites it covers. |
-| `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples. `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
+| `logic/absint/invariant_synth.py` | F3 | Mines conservation / ordering / bound / monotonicity invariants from reachable-state samples, plus n-ary affine equalities, non-numeric (bool/address) relations, conditional `p ==> q` invariants and per-function pre/post/delta relations, over derived terms (`sum(ledger)`, clock differences) as well as raw cells. Confidence is graded by the supporting distinct-state count and implied candidates are suppressed (#3384-#3389). `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
 | `logic/typed_ir.py` | G1 | The typed-IR substrate over SlithIR: effect / linear / refinement layers on one `TypedFunction`. |
 | `phases/p3_automated_triage/conservation_scan.py` | G2 | Linear/affine asset-conservation checking. |
 | `phases/p3_automated_triage/effect_scan.py` | G3 | Reentrancy as a *typing rule* (extcall-before-write), not a pattern. |
 | `logic/refinement.py` | G4 | Refinement types discharged by interval reasoning (F2), falling to z3 (#2014), degrading with a reason when z3 is absent. |
 | `modelcheck/model_extract.py` | H1 | Protocol maps to a TLA⁺ / Alloy transition-system model with a parameterized adversary in `Next`. |
 | `modelcheck/model_check.py` | H2 | Temporal-property library + checker runner (TLC / Apalache / Quint), counterexample becomes a structured p6 scenario. |
+| `modelcheck/ctl.py` | H3 | `AG(EF exit)` reachability over the extracted state machine, via the `logic/reachability.py` least fixed point. Fairness-independent and keyless, so the permanent-lock question is answered with no checker installed (#3363). |
+| `phases/p2_threat_modeling/design_model_check.py` | H0 | The p2 entrypoint that makes H1 to H3 reachable: builds the model from the p2/p1 artefacts, writes the specs, runs the checker, and routes counterexamples to p6 and held invariants to p5 (#3362). |
+| `phases/p5_dynamic_analysis/temporal_invariants.py` | H4 | Lowers the H2 design-level properties onto the code (ground assertion / handler-maintained aggregate / review), reusing the H2 vocabulary rather than a second temporal language (#3355). |
 | `monitor_dsl.py` | I1 | The CEP event-pattern IR (sequence / window / correlation / aggregate) + a pure-Python parser. |
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
@@ -49,7 +52,12 @@ bidirectional:
   so an out-of-the-box run still derives from the syntactic path alone. The seam
   is reachable from the library API only (#3079).
 - **H2/J1 feeds p6**: a model-check counterexample or a solved symbolic witness becomes
-  a runnable PoC scaffold.
+  a runnable PoC scaffold. Wired at last (#3362): `exploit_prep` reads the
+  `pocSeeds` block of `design-model-check.json` and ingests each as a candidate.
+- **H feeds p5**: a held design-level property becomes a `model-verified` seed, and
+  H4 lowers the property set onto the code so `consolidate_invariants` and
+  `invariant_suite` can act on it (#3355). A property that holds in the model and
+  fails on the code is the finding the loop exists to produce.
 - **I-group feeds p10**: p2 invariants (I3) and p6/H exploit scenarios (I4) lower to
   compiled runtime monitors. The audited property becomes the production watcher.
 

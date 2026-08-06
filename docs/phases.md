@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 239 MCP tools
-and 238 core CLI subcommands, or 386 with the 11 non-EVM packs, including 70
+sequences the tools and interprets the artifacts. The surface is large: 250 MCP tools
+and 249 core CLI subcommands, or 386 with the 11 non-EVM packs, including 72
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -50,7 +50,7 @@ source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
   phase you are in. The `core` group of control and cross-phase utilities is always on.
   Nothing is ever removed, and a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups, and you can also start pre-gated with `--phase p3` or
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 70 `*_scan` producers
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 72 `*_scan` producers
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups that you opt into only for a
   targeted single-scanner re-run, and `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -223,8 +223,11 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `review_planning` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) |
 | `checklist` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `adversary_hypotheses` | Ranked adversary hypotheses, writes `adversary-hypotheses.json` |
+| `mitigation_cutset` | After `attack_scenarios`: the smallest guard set that breaks every enumerated attack path, ranked by paths severed. Feeds the p9 fix order and the p8 report |
+| `privilege_minimization` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane |
+| `review_allocation` | After `review_planning`: spend `budget_hours` on the highest risk-weighted loci. Feeds the p4 lane briefing |
 | `threat_outputs` | Consolidate everything into the final `threat-model.json` |
-| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios, and `design_model_check` for the design-level temporal/reachability pass. |
 
 > **An invariant without an `expression` is never checked.** `spec_reconstruction`
 > writes prose; `invariant_suite` (p5) can only compile an invariant that also carries
@@ -267,7 +270,7 @@ p7 can dispute bounty claims later.
 
 ## p3: Automated triage (`p3_automated_triage/`)
 
-**Purpose.** Run the wrapped static analyzers + the 70 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the 72 source-level `*_scan`
 detectors, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 

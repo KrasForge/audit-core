@@ -1,0 +1,42 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "rolesAnalyzed": 0,
+  "roles": [
+    {
+      "role": "",
+      "trustLevel": "",
+      "evidence": "",
+      "grantedCount": 0,
+      "neededCount": 0,
+      "grants": [
+        {
+          "capability": "",
+          "enforcedBy": "",
+          "needed": false,
+          "blastRadius": [],
+          "instant": false,
+          "timelocked": false
+        }
+      ],
+      "overBroad": [],
+      "removableEscalation": [],
+      "isLeastPrivilege": false,
+      "note": ""
+    }
+  ],
+  "excessiveGrants": [
+    {
+      "id": "",
+      "role": "",
+      "capability": "",
+      "blastRadius": [],
+      "blastRank": 0,
+      "instant": false,
+      "timelocked": false,
+      "rationale": ""
+    }
+  ],
+  "unverifiedRoles": [],
+  "notes": ""
+}

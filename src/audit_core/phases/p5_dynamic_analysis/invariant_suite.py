@@ -60,7 +60,11 @@ from audit_core.phases.p5_dynamic_analysis.invariant_bindings import (
     resolve_return_types,
 )
 from audit_core.phases.p5_dynamic_analysis.invariant_families import IERC20_LIKE
-from audit_core.phases.p5_dynamic_analysis.invariant_harness import _contract_body
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    DischargeGate,
+    _contract_body,
+    gate_on_discharge,
+)
 from audit_core.runner import audit_core_test_dir
 
 PHASE = "5B"
@@ -1214,6 +1218,23 @@ def infer_target_from_members(repo: Path, props: Sequence[Property]) -> str:
     return max(owners, key=lambda k: owners[k]) if owners else ""
 
 
+def gate_entries(
+    entries: Sequence[Mapping], discharge: Mapping | None,
+) -> tuple[list[Mapping], DischargeGate]:
+    """Consolidated entries with the discharge-degenerate ones removed. (#3369)
+
+    The 5B suite is the production harness generator, so this is where the
+    ``invariant-discharge.json`` verdict has to bite. The gate itself lives in
+    ``invariant_harness`` and is shared with the legacy handler generator, so the
+    two cannot come to different conclusions about the same verdict.
+    """
+    gate = gate_on_discharge(
+        [(str(e.get("id") or ""), str(e.get("expression") or "")) for e in entries],
+        discharge,
+    )
+    return [entries[i] for i in gate.order()], gate
+
+
 def build(
     consolidated: Mapping,
     *,
@@ -1226,6 +1247,7 @@ def build(
     exclude_ids: frozenset[str] = frozenset(),
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
+    discharge: Mapping | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1234,10 +1256,24 @@ def build(
 
     *members* are the target contract's public members, used to rebind protocol
     notation onto the harness receiver (see :func:`rebind_expression`).
+
+    *discharge* is an ``invariant-discharge.json`` payload. A property it
+    classified degenerate is never encoded, and a contingent one is encoded
+    first; without it the pool is unchanged. (#3369)
     """
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
-    props, skipped = encodable(entries, members, type_hints, ghost_hints)
+    gated, gate = gate_entries(entries, discharge)
+    props, skipped = encodable(gated, members, type_hints, ghost_hints)
+    # A dropped property is REPORTED, not deleted: `skipped` is what tells a
+    # reader that the suite decided not to check something and why, and a
+    # degenerate candidate vanishing without trace reads as one that was never
+    # derived. (#3369)
+    skipped = [
+        {"id": d.id, "reason": f"dropped by invariant discharge: {d.reason}",
+         "evidence": ""}
+        for d in gate.dropped
+    ] + skipped
     if exclude_ids:
         # Properties an earlier compile attempt proved uncompilable. They are
         # dropped from the emitted Solidity but stay in `skipped`, with the
@@ -1251,6 +1287,7 @@ def build(
             encoded=0,
             skipped=skipped,
             files=[],
+            dischargeGate=gate.to_dict(),
             notes=(
                 f"none of {len(entries)} consolidated invariant(s) carries a "
                 f"machine-checkable expression, so NO harness was written. "
@@ -1266,6 +1303,7 @@ def build(
             status="unbound-target",
             consolidatedTotal=len(entries),
             encoded=0,
+            dischargeGate=gate.to_dict(),
             skipped=skipped + [
                 {"id": p.id, "reason": "target type unknown", "evidence": p.evidence}
                 for p in props
@@ -1328,6 +1366,7 @@ def build(
         encoded=len(props),
         skipped=skipped,
         files=files,
+        dischargeGate=gate.to_dict(),
         targetType=target,
         properties=[
             {"id": p.id, "function": p.fn, "evidence": p.evidence,
@@ -1504,6 +1543,7 @@ def run_invariant_suite(
     output_dir: Path | None = None,
     test_dir: Path | None = None,
     verify: bool = True,
+    discharge: Mapping | None = None,
 ) -> InvariantSuite:
     """Shell: build the suite, write it, and roll it back if it does not compile.
 
@@ -1523,6 +1563,12 @@ def run_invariant_suite(
     # declared, and whether this repo's forge-std has StdInvariant at all.
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
+    # Gate here too, not only inside `build`: the target type, the imports and
+    # the binder types are all inferred from the properties that will actually be
+    # encoded, so inferring them from a pool that still holds the dropped
+    # candidates would type the fixture against a property the suite never emits.
+    # (#3369)
+    entries, _gate = gate_entries(entries, discharge)
     props, _skipped = encodable(entries)
     # Locus first (a p2/p5 entry names its contract), then the members the
     # properties actually call — a finding-derived property has no locus.
@@ -1560,7 +1606,7 @@ def run_invariant_suite(
             consolidated, target_type=inferred, pragma=pragma,
             target_import=target_import, std_invariant=has_std_invariant(repo),
             members=members, extra_imports=extra_imports, exclude_ids=exclude,
-            type_hints=type_hints, ghost_hints=ghost_hints,
+            type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
         )
 
     result, sources = _make(frozenset())

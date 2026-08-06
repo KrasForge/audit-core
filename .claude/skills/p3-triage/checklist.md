@@ -71,6 +71,8 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+An entry marked **only when** carries a *target-side* precondition: it is **N/A** unless that condition holds, and it reconciles as N/A for free. Run `tools_report(repo=...)` / `audit-core tools --repo <repo>` and it answers each one against this target instead of leaving it to you.
+
 - [ ] `4naly3er` (4naly3er) — install: `bash scripts/install-audit-toolchains.sh   (clone + npm install + a launcher script)`
 - [ ] `aderyn` (Aderyn) — install: `cargo install aderyn   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `c4udit` (c4udit) — install: `go install github.com/byterocket/c4udit@latest`
@@ -79,12 +81,12 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo-call-stack` (cargo-call-stack) — install: `cargo install cargo-call-stack`
 - [ ] `cargo-tarpaulin` (cargo-tarpaulin) — install: `cargo install cargo-tarpaulin`
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
-- [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `evmole` (EVMole) — install: `pip install evmole`
+- [ ] `ethersolve` (Ethersolve) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
-- [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `heimdall` (Heimdall) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `myth` (Mythril) — install: `pipx install mythril   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`

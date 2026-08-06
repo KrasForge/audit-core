@@ -27,6 +27,9 @@ from audit_core.models import (
     ToolRun,
     TraceLink,
 )
+from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
+    report_section as mitigation_report_section,
+)
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
@@ -592,6 +595,43 @@ def build_token_compatibility(value_flow: dict | None) -> dict:
     return out
 
 
+# ── 8C.10  Residual trust assumptions ────────────────────────────────────
+
+
+def build_residual_trust_assumptions(
+    interface_contracts: dict | None = None,
+    bridge_contracts: dict | None = None,
+) -> list[dict]:
+    """8C.10 — carry the undischargeable assume-guarantee residue into the report.
+
+    An interface contract whose callee is external cannot be discharged: the
+    audit has the ABI and never the implementation. A cross-chain pair whose
+    emitting handler sits on a counterparty chain is the same shape. Both
+    resolve to a residual trust assumption (#3364, #3366), and the *only* place
+    a residual trust assumption does any good is the client's report, as the
+    "this holds if the integrated protocol behaves" caveat next to the result it
+    qualifies.
+
+    Deduplicated on ``(component, assume)`` because the two producers overlap on
+    a bridge whose relayer is also an external callee: the same caveat printed
+    twice reads as two separate risks.
+    """
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for payload in (interface_contracts, bridge_contracts):
+        for entry in (payload or {}).get("residualTrustAssumptions") or []:
+            if not isinstance(entry, dict):
+                continue
+            key = (str(entry.get("component") or ""), str(entry.get("assume") or ""))
+            if not key[1] or key in seen:
+                continue
+            seen.add(key)
+            out.append(entry)
+    if out:
+        _log(f"carried {len(out)} residual trust assumption(s) into the report")
+    return out
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
@@ -817,6 +857,9 @@ def run_manual_report_writing(
     *,
     exploit_chains: dict | None = None,
     value_flow: dict | None = None,
+    mitigation_cutset: dict | None = None,
+    interface_contracts: dict | None = None,
+    bridge_contracts: dict | None = None,
     output_dir: Path | None = None,
 ) -> Report:
     """Phase 8C orchestrator — assemble the final report."""
@@ -862,6 +905,19 @@ def run_manual_report_writing(
     _log("── 8C.8 Token & Signature Compatibility ──")
     token_compatibility = build_token_compatibility(value_flow)
 
+    # 8C.10 — the p2 mitigation cut-set. Third fold of the same shape as 8C.7
+    # and 8C.8: an upstream producer that computed the right thing and had no
+    # reader. (#3376)
+    _log("── 8C.10 Mitigation Cut-Set ──")
+    mitigation_section = mitigation_report_section(mitigation_cutset)
+    if mitigation_section:
+        _log(f"folded the mitigation cut-set into the report: "
+             f"{mitigation_section['summary']}")
+    # 8C.10
+    _log("── 8C.10 Residual Trust Assumptions ──")
+    residual_trust = build_residual_trust_assumptions(
+        interface_contracts, bridge_contracts)
+
     # 8C.9 — degradation provenance for the report itself. `Report.provenance`
     # existed and was never populated, so the second half of the renderer's
     # `_coverage_limitation_lines` (#1290) was dead: neither source produced a
@@ -881,6 +937,8 @@ def run_manual_report_writing(
         traceability=traceability,
         chainedExploits=chained_exploits,
         tokenCompatibility=token_compatibility,
+        mitigationCutSet=mitigation_section,
+        residualTrustAssumptions=residual_trust,
         provenance=provenance,
     )
 

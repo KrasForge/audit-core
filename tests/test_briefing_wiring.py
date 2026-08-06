@@ -1,7 +1,7 @@
-"""Five computed-and-discarded artifacts routed into the lane briefing.
+"""Six computed-and-discarded artifacts routed into the lane briefing.
 
 #3316 surface-sweep · #3317 async-composition · #3318 known-exploit-matches ·
-#3319 adversary-hypotheses · #3324 taint flows.
+#3319 adversary-hypotheses · #3324 taint flows · #3391 read-only reentrancy.
 
 Each produced exactly the right thing on the Connext run and was read by
 nothing. The shared contract: a feed that produced nothing contributes nothing —
@@ -23,6 +23,7 @@ from audit_core.phases.p4_manual_review.lane_briefing import (
     build_protocol_model,
     known_exploit_leads,
     profitability_seeds,
+    ro_reentrancy_leads,
     surface_sweep_leads,
     taint_flow_leads,
 )
@@ -76,6 +77,20 @@ TAINT = {"status": "run", "ran": True, "flows": [
      "path": ["assign", "source", "sink"]},
     {"variable": "relayerFee", "sink": "transferAsset payout", "path": ["assign"]},
 ]}
+
+# The p1 read-only-reentrancy surface map: a view reading state a mutating
+# function leaves half-written across an external call. (#3391)
+RO_REENTRANCY = {"readOnlyReentrancy": [
+    {"viewFunction": "Pool.getVirtualPrice", "readsSlots": ["totalSupply"],
+     "dirtyDuring": {
+         "mutatingFunction": "Pool.removeLiquidity",
+         "externalCallInWindow": "token.transfer(msg.sender, amount)",
+         "slotsModifiedBeforeCall": ["totalSupply"],
+         "slotsModifiedAfterCall": ["balances"],
+     },
+     "risk": "high", "note": "price reads a burnt supply against un-debited balances",
+     "sourceFile": "contracts/Pool.sol"},
+], "summary": {"total": 1, "critical": 0, "high": 1, "medium": 0}}
 
 
 def _lanes(**kw) -> dict:
@@ -188,6 +203,57 @@ class TestTaintFlows:
         assert "assign" in lead["evidence"][0]["detail"]
 
 
+class TestReadOnlyReentrancy:
+    """#3391: the surface map p1 builds for the reentrancy lane reaches it."""
+
+    def test_every_entry_reaches_the_lane_that_owns_the_hazard(self) -> None:
+        lanes = _lanes(read_only_reentrancy=RO_REENTRANCY)
+        assert any(
+            "getVirtualPrice" in i for i in lanes["reentrancy-composition"]
+        )
+
+    def test_the_lead_names_the_view_the_mutator_and_the_call(self) -> None:
+        lead = ro_reentrancy_leads(RO_REENTRANCY)[0]
+        assert "Pool.getVirtualPrice" in lead["question"]
+        assert "Pool.removeLiquidity" in lead["question"]
+        assert "token.transfer" in lead["question"]
+
+    def test_the_lead_carries_the_dirty_window_as_evidence(self) -> None:
+        lead = ro_reentrancy_leads(RO_REENTRANCY)[0]
+        assert lead["evidence"][0]["file"] == "contracts/Pool.sol"
+        assert "totalSupply" in lead["why"]   # written before the call
+        assert "balances" in lead["why"]      # written after it
+        assert "high" in lead["why"]
+
+    def test_a_medium_surface_is_still_briefed(self) -> None:
+        # Risk annotates the lead, it does not gate it: a medium read-only
+        # reentrancy surface is the lane's own subject, and dropping it hides
+        # exactly the map the lane came for.
+        medium = {"readOnlyReentrancy": [
+            {"viewFunction": "V.peek", "risk": "medium",
+             "dirtyDuring": {"mutatingFunction": "V.poke"}},
+        ]}
+        assert len(ro_reentrancy_leads(medium)) == 1
+
+    def test_an_empty_map_contributes_nothing(self) -> None:
+        empty = {"readOnlyReentrancy": [], "summary": {"total": 0}}
+        assert ro_reentrancy_leads(empty) == []
+        assert ro_reentrancy_leads(None) == []
+
+    def test_a_malformed_artifact_degrades_rather_than_raising(self) -> None:
+        assert ro_reentrancy_leads({"readOnlyReentrancy": "nope"}) == []
+        assert ro_reentrancy_leads(
+            {"readOnlyReentrancy": [{"viewFunction": "V.peek",
+                                     "dirtyDuring": "nope"}]},
+        )[0]["lane"] == "reentrancy-composition"
+
+    def test_it_is_counted_as_its_own_source(self) -> None:
+        briefing = build_briefing(
+            [], build_protocol_model(), read_only_reentrancy=RO_REENTRANCY,
+        )
+        assert briefing["summary"]["leadsBySource"]["read-only-reentrancy"] == 1
+
+
 class TestHonestAbsence:
     def test_a_producer_that_contributed_nothing_is_named(self) -> None:
         """"the producer did not run" and "it found nothing" are different, and
@@ -215,6 +281,11 @@ class TestHonestAbsence:
         assert briefing["summary"]["leadsBySource"] == {
             "surface-sweep": 2, "async-composition": 2,
             "adversary-hypotheses": 2, "taint-flows": 2, "known-exploits": 1,
+            # The three feeds this fixture hands nothing still get a zero row:
+            # a source missing from the map and a source that produced no lead
+            # must not look the same. (#3377, #3378, #3391)
+            "excessive-privilege": 0, "review-allocation": 0,
+            "read-only-reentrancy": 0,
         }
         assert briefing["summary"]["wiredLeadCount"] == 9
         assert len(briefing["profitabilitySeeds"]) == 1

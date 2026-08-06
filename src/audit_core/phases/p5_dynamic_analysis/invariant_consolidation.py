@@ -29,8 +29,16 @@ The evidence tiers:
 ``hand-recorded``    a review lane wrote it down *and* flagged that nothing
                      tests it. Human-stated, unverified: the highest-value
                      target for a harness.
+``model-verified``   the design-level model checker *established* the property on
+                     the abstract model (#3362). Like a hand-recorded one it is
+                     stated with real backing and unverified against the code,
+                     which is why it ranks alongside rather than above: a
+                     property that holds in the model and fails on the code is
+                     the finding, so the design verdict is evidence, not a pass.
 ``source-derived``   extracted from the code by p2/p5 (modifiers, roles,
-                     lifecycle). Accurate but mechanical.
+                     lifecycle), or lowered from a design-level property the
+                     checker did not establish (``design-stated``). Accurate but
+                     mechanical.
 
 Three upstream artefacts are deliberately **not** adopted, and say so in
 ``excluded`` rather than silently inflating the count: ``assumption-liveness``
@@ -67,7 +75,13 @@ PHASE = "5B"
 EVIDENCE_RANK: dict[str, int] = {
     "proven-violable": 4,
     "hand-recorded": 3,
+    # A design-level checker held it on the abstract model (#3362). Same rank as
+    # hand-recorded for the same reason: real backing, still unverified against
+    # the code. `design-stated` is the residue the checker did not establish, so
+    # it sits with the other mechanically-derived entries.
+    "model-verified": 3,
     "source-derived": 2,
+    "design-stated": 2,
 }
 
 #: Upstream artefacts that carry statements which are not protocol invariants.
@@ -228,6 +242,35 @@ def from_p6_violated(data: object) -> list[Candidate]:
             artifact="p6_exploit_development/validated-findings.json",
             source_id=_text(f.get("id")),
             witness=_text(poc.get("file")) if isinstance(poc, dict) else "",
+        ))
+    return out
+
+
+def from_temporal_invariants(data: object) -> list[Candidate]:
+    """p5 ``temporal-invariants.json`` — the design-level properties, lowered (#3355).
+
+    The design-vs-code edge. Without a declared consumer here the lowering would
+    be another producer with no reader, which is the exact failure the whole
+    model-checking track suffered (#3362). ``evidence`` travels through unchanged
+    so a ``model-verified`` entry outranks a mechanically-derived one, and the
+    handler-maintained ``aggregate`` recipe rides in the description because a
+    temporal property with no ground expression still has to tell the harness
+    author what to maintain.
+    """
+    out: list[Candidate] = []
+    for e in _entries(data, "invariants"):
+        desc = _text(e.get("description"))
+        if not desc:
+            continue
+        aggregate = _text(e.get("aggregate"))
+        out.append(Candidate(
+            description=f"{desc} [{aggregate}]" if aggregate else desc,
+            category=_text(e.get("kind")),
+            expression=_text(e.get("expression")),
+            evidence=_text(e.get("evidence")) or "design-stated",
+            artifact="p5_dynamic_analysis/temporal-invariants.json",
+            source_id=_text(e.get("id")),
+            locus=_text(e.get("machine")),
         ))
     return out
 
@@ -481,6 +524,7 @@ def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
     candidates += from_p4_untested(sources.get("untested_invariants"))
     candidates += from_p2_invariants(sources.get("invariants"))
     candidates += from_p5_derivation(sources.get("invariant_derivation"))
+    candidates += from_temporal_invariants(sources.get("temporal_invariants"))
 
     entries = consolidate(candidates)
 

@@ -98,6 +98,11 @@ PIPELINE: list[tuple[int, str]] = [
     (2, "config-interaction"),
     (2, "assumption-liveness"),
     (2, "state-machine-analysis"),
+    (2, "expected-policies"),
+    # After the machine and the policies exist: the design model is built FROM
+    # them, and the AG(EF exit) reachability pass has nothing to quantify over
+    # without the extracted machine. (#3362)
+    (2, "design-model-check"),
     (2, "checklist"),
     # Phase 3 — automated triage
     (3, "standard-static-analyzers"),
@@ -114,7 +119,7 @@ _SKIP_TOOLS_CMDS = {
     "selector-fingerprint", "abi-fingerprint", "structural-fingerprint",
     "similarity-fingerprint", "doc-recon", "environment-audit", "threat-tooling",
     "review-planning", "spec-reconstruction", "standard-static-analyzers",
-    "coverage-analysis",
+    "coverage-analysis", "expected-policies", "design-model-check",
 }
 
 

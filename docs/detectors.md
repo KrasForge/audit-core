@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **70 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **72 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
@@ -158,6 +158,23 @@ but never `settle`/`take`/`sync`/`clear`s them; a declared hook permission with 
 matching hook function; a hook that re-enters the manager from a callback; and an
 unguarded return-delta hook. Scoped to V4-hook files (`IHooks`/`BaseHook`/
 `unlockCallback`/`beforeSwap`).
+
+**`erc777_scan`**: tag `erc777-hook-reentrancy`. ERC-777 hooks that fire inside a
+transfer (family 1, the imBTC / Lendf.me / Uniswap-V1 vector).
+`erc777-hook-unauthenticated` (H/M), `erc777-transfer-then-state` (M/M),
+`erc777-untrusted-token-lead` (L/L).
+Flags a `tokensReceived`/`tokensToSend` implementation that acts on its arguments
+with no caller check, so anyone can call the hook directly and book the credit for
+a deposit that never arrived; and, in a file that already shows an ERC-777 surface,
+a token transfer followed by a state write with no reentrancy guard (the transfer
+runs the counterparty's hook before it returns, so the state is still stale). The
+same shape on a *caller-supplied* token is emitted low/low as a
+token-compatibility **lead** to confirm, not as a finding, because no static pass
+can know an arbitrary token is ERC-777; that lead needs an ERC-777 signal somewhere
+in the analysed sources, or it would restate the generic CEI shape `reentrancy`
+already owns. A hook that authenticates its caller (`msg.sender` test, allow-list
+lookup, or an `only*` modifier) or does nothing but emit is silent, as is a
+guarded or state-first transfer.
 
 *Companions (not `*_scan` detectors, so outside the 58): the dedicated p3
 `reentrancy` pass and the p1 read-only-reentrancy map (see the composability
@@ -566,6 +583,19 @@ allowance/auth/"unlocked" flag never zeroed at end of its operation (live for ev
 call in the same tx / bundled `multicall`). Scoped to files touching the transient
 opcodes.
 
+**`blob_scan`**: tag `eip4844-blob`. EIP-4844 blob opcodes, the source-level
+sibling of `transient_scan` on the EVM-semantics surface (family 18).
+`blobhash-result-unchecked` (M/M), `blobbasefee-unbounded-value` (M/L).
+Flags a `blobhash(index)` return consumed without ever being tested for zero:
+`BLOBHASH` does not revert, it yields `bytes32(0)` for any index at or past the
+transaction's blob count and for a transaction carrying no blobs, so an absent blob
+is stored and later trusted as a valid versioned hash (a loop over a hardcoded blob
+count is the same defect, and is silent once it stops on the zero return). Also
+flags `block.blobbasefee` priced straight into an outflow (a reimbursement, a
+refund, a stored fee) with no cap, where a blob-market spike scales the payout.
+Scoped to files touching a blob opcode; any comparison of the blobhash result, and
+any cap in the paying function, keep it quiet.
+
 ## ETH value & balance
 
 **`ethvalue_scan`**: tag `eth-accounting`. ETH value handling.
@@ -717,7 +747,7 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector, MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`,
-  the 60 curated modules (61 passes) as the zero-false-positive sweep
+  the 62 curated modules (63 passes) as the zero-false-positive sweep
   (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
@@ -727,7 +757,7 @@ vulnerabilities).
   (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
   anything. An empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 70 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 72 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
