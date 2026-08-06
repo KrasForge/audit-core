@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **236 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **239 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 70 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 236-tool surface |
+| `set_phase("all")` | Restore the full 239-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -123,7 +123,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `bugbench` | Score completed runs against a corpus of **real labelled bugs**: L-class recall, per-tool attribution, false-positive budget. Recall is reported as a range; weak matches go to an adjudication queue rather than being counted (#3305) |
 | `validate` | Validate `audit-output` artifacts for schema and cross-phase drift |
 
-### `p0`: Scoping (12)
+### `p0`: Scoping (13)
 
 `p0_scoping/`: establish the engagement's ground truth before any analysis.
 
@@ -141,6 +141,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `intake` | 0.9: Kickoff questionnaire + documentation-readiness gate, writes `intake.json` |
 | `scope_conflicts` | 0B: Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope |
 | `scope_signoff` | 0C: Client scope sign-off: agreed in-scope set, out-of-scope acknowledgements |
+| `rule_equivalence` | 0.10: Check the packaged Datalog rule packs against their golden models, and against the `souffle` backend when the binary is present, writes `rule-equivalence.json`. A toolchain pre-flight, so it takes no upstream artifact |
 
 ### `p1`: Fingerprinting (32)
 
@@ -213,7 +214,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (16 + 70 scanners)
+### `p3`: Automated triage (18 + 70 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -237,6 +238,8 @@ the four `p3-scan:*` sub-groups below.
 | `correlate` | 3: Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known_exploit_matching` | 3.2 ext: Match pipeline artifacts against known historical DeFi exploits |
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
+| `solql_query` | 3.2.5: SolQL-lite declarative detectors over the AST fact schema (reentrancy, missing access control, unchecked transfer), each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
+| `negative_space` | 3.2.6: The missing-mechanism family derived by negation-as-failure (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation), writes `negative-space.json` and folds into `static-analysis.json` |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
 
 #### The `p3-scan:*` scanner sub-groups (70)
@@ -415,7 +418,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`236 MCP tools` / `235 CLI subcommands` headline numbers. See the
+`239 MCP tools` / `238 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

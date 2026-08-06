@@ -56,6 +56,17 @@ def family_predicates() -> list[str]:
     return sorted(_FAMILY)
 
 
+def family_kinds() -> dict[str, str]:
+    """Derived predicate to the defect kind it surfaces.
+
+    A producer needs the whole mapping, not only the predicate names, to emit a
+    row per rule *including the rules that derived nothing*. Reporting only the
+    rules that fired makes "this shape was checked and is absent" and "this rule
+    never ran" the same artefact. (#3367)
+    """
+    return {pred: kind for pred, (kind, _message) in _FAMILY.items()}
+
+
 def run_family(facts: dict[str, list[tuple[Const, ...]]]) -> list[NegativeSpaceDefect]:
     """Run the whole negative-space family over *facts* and collect the defects."""
     engine = Datalog().add_rules(load_ruleset(RULESET))

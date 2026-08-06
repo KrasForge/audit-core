@@ -756,6 +756,35 @@ async def intake(
     return await _write_and_return(p0 / "intake.json", result.to_dict(), ctx)
 
 
+@mcp.tool()
+async def rule_equivalence(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.10 — Check the packaged Datalog rule units against their goldens.
+
+    The declarative layer that p1's negative-space templates, p2's review lanes,
+    p3's correlation, taint, SolQL and missing-check family all run on is one
+    engine and a set of packaged ``.dl`` rulesets. If either regressed, every one
+    of those producers degrades to "derived nothing", which reads exactly like a
+    clean target. This is the pre-flight that tells the two apart: each rule pack
+    is evaluated and diffed against the tuples it is pinned to, one firing and
+    one suppressed case per rule. Soufflé is the optional accelerator, so when
+    the binary is absent each pack records ``python-only`` plus the reason and
+    the golden arm still runs. A tooling check, not a target check: it takes no
+    upstream artefact. Writes p0_scoping/rule-equivalence.json. (#3367, #2078)
+    """
+    from audit_core.phases.p0_scoping.rule_equivalence import run_rule_equivalence
+
+    _, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    result = run_rule_equivalence()
+    return await _write_and_return(
+        p0 / "rule-equivalence.json",
+        _stamped("rule_equivalence", o, result.to_dict()), ctx)
+
+
 # ── Phase 1 Tools ──────────────────────────────────────────────────────
 
 
@@ -3121,6 +3150,95 @@ async def taint_scan(
         skip_tools=skip_tools,
     )
     return await _write_and_return(p3 / "taint.json", result.to_dict(), ctx)
+
+
+def _fold_run_into_static_analysis(output_dir: Path, folded: dict) -> None:
+    """Write a producer's merged ``static-analysis.json`` payload back to disk.
+
+    The two declarative producers below write two artefacts: their own view, and
+    their rows merged into the shared p3 artefact so triage and severity see them
+    by the path every other detector already uses. ``_write_and_return`` covers
+    the first; this covers the second. (#3367)
+    """
+    sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+    sa_path.parent.mkdir(parents=True, exist_ok=True)
+    sa_path.write_text(json.dumps(folded, indent=2) + "\n")
+
+
+@mcp.tool()
+async def solql_query(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
+
+    Runs the ``logic/rules/solql_stdlib.dl`` predicate std-library over
+    structural facts extracted from the shape AST, so reentrancy, missing access
+    control and unchecked low-level transfers are declarative *queries* over
+    semantics rather than regex proximity, and every hit carries the ground facts
+    its rule fired on. The rows also fold into static-analysis.json, so they
+    reach triage and severity like any other detector. No optional binary: the
+    engine is the mandatory pure-Python Datalog one. An empty corpus is recorded
+    as skipped with the reason, because a query over zero facts derives zero rows
+    and that is not the same as a clean target. Writes
+    p3_automated_triage/solql.json. (#3367, #2067)
+    """
+    from audit_core.phases.p3_automated_triage.solql_query import (
+        fold_into_static_analysis,
+        run_solql_query,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_solql_query(r, scope=scope or None)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    _fold_run_into_static_analysis(
+        o, fold_into_static_analysis(existing or None, result, r))
+    return await _write_and_return(
+        p3 / "solql.json", _stamped("solql_query", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def negative_space(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.6 — The missing-mechanism family, by negation-as-failure.
+
+    Absence is a bug class of its own: a value node with no drain, a lock never
+    cleared, a mapping written and never read, a mapping read and never written,
+    a sensitive sink with no dominating guard, an oracle read with no staleness
+    check, a state-mutating entry with no pause gate. Facts are extracted from
+    the source and the seven rules of ``logic/rules/negative_space.dl`` decide,
+    each defect carrying the facts its rule fired on. The rows also fold into
+    static-analysis.json. Four of the seven rules had no fact producer anywhere in
+    the pipeline, so they derived nothing and were surfaced nowhere. Supply
+    value-flow-completeness.json first for p1's policy-intent decision, or a
+    deliberate burn is reported here as a stuck value; the artefact records that
+    limitation either way. An empty corpus is recorded as skipped with the
+    reason. Writes p3_automated_triage/negative-space.json. (#3367, #2071)
+    """
+    from audit_core.phases.p3_automated_triage.negative_space_family import (
+        fold_into_static_analysis,
+        run_negative_space,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    completeness = _upstream(
+        o, "p1_fingerprinting", "value-flow-completeness.json")
+    result = run_negative_space(
+        r, scope=scope or None, value_flow_completeness=completeness or None)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    _fold_run_into_static_analysis(
+        o, fold_into_static_analysis(existing or None, result, r))
+    return await _write_and_return(
+        p3 / "negative-space.json",
+        _stamped("negative_space", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6070,6 +6188,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "sbom.json": ("p0_scoping", "Software bill of materials for the dependency tree"),
     "engagement-terms.json": ("p0_scoping", "Rules of engagement + RoE gate"),
     "intake.json": ("p0_scoping", "Client intake questionnaire + readiness gate"),
+    "rule-equivalence.json": ("p0_scoping", "Datalog rule packs checked against their goldens, and against souffle when present (#2078)"),
     "composability.json": ("p1_fingerprinting", "Composability / integration surface"),
     "composability-assumptions.json": ("p1_fingerprinting", "External-call return-value assumptions"),
     "token-compatibility.json": ("p1_fingerprinting", "Weird-ERC20 compatibility matrix"),
@@ -6086,6 +6205,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
     "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
+    "solql.json": ("p3_automated_triage", "SolQL-lite declarative detector results over the AST fact schema, with why-provenance (#2067)"),
+    "negative-space.json": ("p3_automated_triage", "The missing-mechanism family: a required mechanism is absent, derived by negation-as-failure (#2071)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
     "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
     "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),

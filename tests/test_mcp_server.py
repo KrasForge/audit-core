@@ -95,6 +95,9 @@ def test_all_tools_registered() -> None:
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",
+        # The declarative layer, wired (#3367): the backend-equivalence
+        # pre-flight (#2078).
+        "rule_equivalence",
         "environment_setup", "skeleton", "surface_scan", "control_plane_scan",
         "value_flow_scan", "value_flow_completeness",
         "dependency_scan", "test_scan", "doc_recon",
@@ -160,6 +163,9 @@ def test_all_tools_registered() -> None:
         "triage_workflow", "cross_referencing", "fp_classification",
         "triage_output",
         "correlate", "taint_scan",
+        # SolQL-lite (#2067) and the missing-mechanism family (#2071), the two
+        # declarative detector producers wired in #3367.
+        "solql_query", "negative_space",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
@@ -261,7 +267,9 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 111
+    # +3: solql.json / negative-space.json / rule-equivalence.json, the
+    # declarative layer wired in #3367.
+    assert len(_ARTIFACT_MAP) == 114
 
 
 def test_read_artifact_unknown() -> None:
@@ -861,7 +869,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 111
+        assert len(data["artifacts"]) == 114
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

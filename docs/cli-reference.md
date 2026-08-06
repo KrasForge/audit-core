@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 235 subcommands (235 core +
+The complete `audit-core` command surface: 238 subcommands (238 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -95,6 +95,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `sbom` | `sb` | Lockfile / remapping ingestion, writes `sbom.json` |
 | `engagement-terms` | `roe` | Rules-of-engagement capture + RoE gate, writes `engagement-terms.json` |
 | `intake` | `ik` | Kickoff questionnaire + readiness gate, writes `intake.json` (blocks on unsigned terms) |
+| `rule-equivalence` | `rule-check` | Check the packaged Datalog rule packs against their golden models, and against the `souffle` backend when the binary is present, writes `rule-equivalence.json`. A toolchain pre-flight: takes no upstream artifact |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation, writes `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record, writes `scope-signoff.json` |
 | `targets` | `multi-target` | Fold per-target scopes into a roll-up, writes `targets.json` (repeat `--scope` per target). CLI-only, no MCP twin |
@@ -204,6 +205,8 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `correlate` | none | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known-exploits` | `kem` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, Wormhole, …), writes `known-exploit-matches.json` |
 | `taint-scan` | none | Inter-procedural taint (source to sink) over Slither data-dependency IR, writes `taint.json` |
+| `solql-query` | `solql` | SolQL-lite declarative detectors (reentrancy, missing access control, unchecked transfer) over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
+| `negative-space` | `missing-checks` | The missing-mechanism family (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation) derived by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules, writes an enriched `triage.json` |
 | `fp-classification` | `fpc` | False-positive classification, writes an enriched `triage.json` |
 | `triage-output` | `tout` | Finalize, writes `triage.json` + summary |

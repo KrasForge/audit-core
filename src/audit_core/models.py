@@ -632,6 +632,61 @@ class Intake(_Artefact):
     notes: str = ""
 
 
+# ── Phase 0.10 — rule-equivalence.json (backend equivalence harness, #2078) ──
+#
+# ADR-001 keeps the ``.dl`` rulesets as the single source of truth and treats
+# Soufflé as an optional accelerator "with an equivalence-test harness so the two
+# backends provably agree". `logic/equivalence.py` is that harness, and it had
+# zero consumers: nothing in the pipeline ever asked whether the engine the
+# declarative detectors run on still computes what the goldens say. That is a
+# pre-flight question — it is about audit-core's own toolchain, not about the
+# target — so it belongs beside the other Phase-0 readiness checks. (#3367)
+
+
+@dataclass
+class RulePackCheck:
+    """One packaged rule unit, run through the backends."""
+
+    pack: str = ""
+    #: The shipped ruleset this unit exercises (``negative_space``,
+    #: ``solql_stdlib``), or empty for a synthetic unit that tests the engine
+    #: itself rather than a ruleset the pipeline runs.
+    ruleset: str = ""
+    outputs: list[str] = field(default_factory=list)
+    matchesGolden: bool = False
+    backendsAgree: bool = False
+    #: ``souffle`` when both backends were diffed, ``python-only`` when the
+    #: binary is absent and the unit was checked against its golden alone.
+    comparedBackend: str = ""
+    skippedReason: str = ""
+    derivedCount: int = 0
+    #: Per-output disagreement detail, e.g. ``reach: +2 unexpected, -1 missing``.
+    #: A bare ``matchesGolden: false`` says a rule broke without saying how.
+    mismatches: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RuleEquivalence(_Artefact):
+    """Pure-Python vs Soufflé equivalence over the packaged rule units (#2078).
+
+    The pure-Python engine is mandatory, so the golden arm always runs. Soufflé
+    is the optional accelerator: absent, each unit records ``python-only`` plus
+    the reason and the run stays ``run`` rather than ``skipped``, because the
+    goldens were still checked.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    #: Which backend :func:`solve_datalog` would pick under ``auto``.
+    backend: str = ""                              # souffle | python
+    souffleAvailable: bool = False
+    packsChecked: int = 0
+    packsAgreeing: int = 0
+    packsFailing: int = 0
+    packs: list[RulePackCheck] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── environment.json ────────────────────────────────────────────────────────
 
 @dataclass
@@ -2671,6 +2726,128 @@ class TaintScan(_Artefact):
     skippedReason: str = ""
     flows: list[TaintFlowRow] = field(default_factory=list)
     flowCount: int = 0
+    notes: str = ""
+
+
+# ── solql.json (declarative detectors over the shape AST, #2067) ─────────────
+#
+# `logic/solql.py` ports three detectors (reentrancy, missing-access-control,
+# unchecked-transfer) from bespoke regex to declarative queries over a semantic
+# fact schema, and every result carries why-provenance. It was written, tested
+# and imported by nothing, so the whole declarative detector layer was
+# unreachable from any tool or subcommand. These models are the artefact the
+# query layer now writes to. (#3367, #2067)
+
+
+@dataclass
+class SolqlDetection:
+    """One function a SolQL std-library detector derived, with its provenance."""
+
+    id: str = ""                                   # SOLQL-###
+    detector: str = ""                             # solql.reentrancy | …
+    function: str = ""                             # ``Contract.function``
+    contract: str = ""
+    file: str = ""
+    line: int = 0
+    severity: str = ""
+    confidence: str = ""
+    #: The EDB facts the rule fired on (``external("V.withdraw")``, …). A
+    #: declarative detector's whole advantage over a regex is that it can say
+    #: *why*, so dropping the provenance would leave only a worse regex.
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SolqlDetectorSummary:
+    """Per-detector roll-up, so a detector that derived nothing stays visible."""
+
+    detector: str = ""
+    findings: int = 0
+    functions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SolqlReport(_Artefact):
+    """Declarative detector results over the SolQL fact schema (#2067).
+
+    ``status`` is ``skipped`` when no in-scope Solidity was enumerated, because a
+    query over zero facts derives zero rows and that is indistinguishable from a
+    clean target unless the artefact says which one happened.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    filesAnalyzed: int = 0
+    functionsAnalyzed: int = 0
+    findingCount: int = 0
+    detectors: list[SolqlDetectorSummary] = field(default_factory=list)
+    findings: list[SolqlDetection] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── negative-space.json (missing-mechanism family, #2071) ────────────────────
+#
+# `logic/negative_space.py` is the generic driver over the grown
+# ``negative_space.dl`` family — the seven "a required mechanism is absent"
+# conclusions. Nothing imported it, and the p1 producer that does reach the same
+# ruleset (`value_flow_completeness`) feeds facts for only three of the seven, so
+# `read_never_written`, `unguarded_sink`, `oracle_no_staleness` and
+# `unpausable_mutation` were derived by the rules and surfaced nowhere. (#3367)
+#
+# `NegativeSpaceFinding` (the #1980 row above) is deliberately NOT reused: it is
+# the value-flow-graph shape (inflows/outflows, policy-intent suppression) and
+# carries no why-provenance, which is the one thing a declarative family adds
+# over the imperative templates. Reusing it would have meant adding a `because`
+# field to p1's artefact that p1's producer never populates.
+
+
+@dataclass
+class MissingMechanism:
+    """One absent-mechanism defect, with the facts that (failed to) fire."""
+
+    id: str = ""                                   # NS-###
+    kind: str = ""                                 # stuck-value | unguarded-sink | …
+    subject: str = ""                              # the storage node or function
+    file: str = ""
+    line: int = 0
+    severity: str = ""
+    confidence: str = "low"
+    message: str = ""
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class NegativeSpaceKindSummary:
+    """Per-rule roll-up. A rule that derived nothing still gets a row, so
+    "this shape was checked and is absent" reads differently from "this shape
+    was never checked"."""
+
+    kind: str = ""
+    predicate: str = ""
+    defects: int = 0
+
+
+@dataclass
+class NegativeSpaceReport(_Artefact):
+    """The missing-check family, run over facts extracted from source (#2071).
+
+    ``status`` is ``skipped`` when no in-scope Solidity was enumerated. The
+    family is negation-as-failure, so an empty fact base derives an empty model:
+    without the status a corpus that was never read would be reported as a target
+    with no missing checks.
+    """
+
+    status: str = "run"                            # run | skipped
+    skippedReason: str = ""
+    filesAnalyzed: int = 0
+    factCount: int = 0
+    defectCount: int = 0
+    kinds: list[NegativeSpaceKindSummary] = field(default_factory=list)
+    defects: list[MissingMechanism] = field(default_factory=list)
+    #: What this run could not decide. The family has no policy-intent input
+    #: (#1979), so a deliberate burn or donation is reported as a stuck value
+    #: here unless p1's intent-suppressed view is supplied.
+    coverageLimitation: str = ""
     notes: str = ""
 
 

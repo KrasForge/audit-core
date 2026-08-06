@@ -1,0 +1,28 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "filesAnalyzed": 0,
+  "functionsAnalyzed": 0,
+  "findingCount": 0,
+  "detectors": [
+    {
+      "detector": "",
+      "findings": 0,
+      "functions": []
+    }
+  ],
+  "findings": [
+    {
+      "id": "",
+      "detector": "",
+      "function": "",
+      "contract": "",
+      "file": "",
+      "line": 0,
+      "severity": "",
+      "confidence": "",
+      "because": []
+    }
+  ],
+  "notes": ""
+}

@@ -133,8 +133,10 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 | `intake` | Kickoff questionnaire + documentation-readiness gate. Writes `intake.json` |
 | `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation. Writes `scope-conflicts.json` |
 | `scope_signoff` | Client scope sign-off record. Writes `scope-signoff.json` |
+| `rule_equivalence` | **Pre-flight**: check the packaged Datalog rule packs against their golden models, and against `souffle` when the binary is present. Writes `rule-equivalence.json`. A toolchain question, not a target question, so it takes no upstream artifact |
 
-CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`.
+CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`,
+`rule-check`.
 `multi-target` (`targets`) rolls up a multi-target engagement.
 
 ## Outputs
