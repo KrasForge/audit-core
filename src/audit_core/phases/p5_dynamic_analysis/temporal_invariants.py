@@ -445,7 +445,7 @@ def build(
     # covers the case where design_model_check ran before expected-policies.json
     # existed.
     seen_properties = {e.designProperty for e in entries}
-    policies = []
+    policies: list = []
     if isinstance(expected_policies, dict):
         policies = expected_policies.get("policies") or []
     index = 0

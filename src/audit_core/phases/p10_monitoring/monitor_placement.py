@@ -112,7 +112,12 @@ def value_flows(value_flow: dict | None) -> list[str]:
     # Order-preserving dedup: the artefact reads as a plan, so a stable order
     # matters more than a sorted one.
     seen: set[str] = set()
-    return [f for f in out if not (f in seen or seen.add(f))]
+    ordered: list[str] = []
+    for flow in out:
+        if flow not in seen:
+            seen.add(flow)
+            ordered.append(flow)
+    return ordered
 
 
 def monitor_cost(monitor: dict) -> tuple[int, str]:

@@ -277,8 +277,10 @@ def build_report(
             because=list(defect.because),
         ))
     defects.sort(key=lambda d: (d.kind, d.file, d.line, d.subject))
-    for i, defect in enumerate(defects, start=1):
-        defect.id = f"NS-{i:03d}"
+    # `defect` above is the source-side NegativeSpaceDefect; these are the
+    # emitted MissingMechanism rows, so the loop gets its own name.
+    for i, mechanism in enumerate(defects, start=1):
+        mechanism.id = f"NS-{i:03d}"
 
     summary = [
         NegativeSpaceKindSummary(

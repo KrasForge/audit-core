@@ -425,7 +425,7 @@ def permanent_lock_leads(reports: tuple[ReachabilityReport, ...]) -> list[dict]:
     leads: list[dict] = []
     for report in reports:
         for verdict in report.permanent_locks():
-            lead = {
+            lead: dict[str, object] = {
                 "machine": report.machine,
                 "property": report.property_name,
                 "formula": report.formula,

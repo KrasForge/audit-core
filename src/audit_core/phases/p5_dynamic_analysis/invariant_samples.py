@@ -338,10 +338,10 @@ def samples_from_fork_history(
             continue
         replayed += 1
         for slot, value in post.items():
-            name = tracked.get(str(slot))
+            tracked_name = tracked.get(str(slot))
             n = _word_to_int(value)
-            if name is not None and n is not None:
-                state[name] = n
+            if tracked_name is not None and n is not None:
+                state[tracked_name] = n
         states.append(dict(state))
     return _finish(
         states, source="fork-history", ordered=True,

@@ -617,7 +617,12 @@ def _aggregate(value: object) -> tuple[object, int | None, str]:
     container = _container(value)
     if not container:
         return None, None, ""
-    entries = list(value.values()) if container == "mapping" else list(value)
+    # `_container` already decided the shape; mypy cannot see that through the
+    # `object` parameter, so the narrowing is spelled out rather than asserted.
+    if container == "mapping":
+        entries = list(value.values()) if isinstance(value, dict) else []
+    else:
+        entries = list(value) if isinstance(value, (list, tuple, set)) else []
     total = sum(entries) if all(_is_number(v) for v in entries) else None
     return total, len(entries), container
 
@@ -763,7 +768,7 @@ def derive_samples(samples: list[dict], spec: DerivationSpec) -> list[dict]:
             row[key] = count
         for clock, stale in spec.clocks:
             now, then = sample.get(clock), sample.get(stale)
-            if _is_number(now) and _is_number(then):
+            if isinstance(now, (int, float)) and isinstance(then, (int, float)):
                 row[f"{clock} - {stale}"] = now - then
         out.append(row)
     return out
@@ -1178,7 +1183,9 @@ def _suppress_implied(invs: list[Invariant],
     forms = [i for i in invs if i.form is not None]
     if not forms or not samples:
         return list(invs), 0
-    names = sorted({name for i in forms for name, _ in i.form.terms})
+    names = sorted({
+        name for i in forms if i.form is not None for name, _ in i.form.terms
+    })
     dom = KarrDomain(names)
     state = dom.top()
     kept: list[Invariant] = []
@@ -1500,6 +1507,8 @@ def samples_from_decoded_logs(logs: str | Iterable[str]) -> list[dict]:
         if match is None and label is None:
             continue
         hit = match or label
+        if hit is None:            # unreachable: the guard above proves one hit
+            continue
         name, text = hit.group(1), hit.group(2)
         if name in current:
             out.append(current)

@@ -54,6 +54,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from math import inf
+from typing import Any
 
 from audit_core.logic.absint.houdini import (
     ASSIGN,
@@ -126,23 +127,25 @@ def _differences(c: Candidate) -> list[_Difference] | None:
         return None
     if c.right_is_const:
         k = c.constant
-        return {
+        by_op: dict[str, list[_Difference]] = {
             "<=": [(left, None, k)],
             "<": [(left, None, k - 1)],
             ">=": [(None, left, -k)],
             ">": [(None, left, -k - 1)],
             "==": [(left, None, k), (None, left, -k)],
-        }.get(c.op)
+        }
+        return by_op.get(c.op)
     right = c.right
     if not right:
         return None
-    return {
+    by_pair: dict[str, list[_Difference]] = {
         "<=": [(left, right, 0)],
         "<": [(left, right, -1)],
         ">=": [(right, left, 0)],
         ">": [(right, left, -1)],
         "==": [(left, right, 0), (right, left, 0)],
-    }.get(c.op)
+    }
+    return by_pair.get(c.op)
 
 
 def _decide_differences(
@@ -216,7 +219,9 @@ class ZoneLane:
 
     def expresses(self, c: Candidate) -> bool:
         constraints = _differences(c)
-        return bool(constraints) and all(
+        if not constraints:
+            return False
+        return all(
             name is None or name in self.zones.variables
             for a, b, _ in constraints for name in (a, b))
 
@@ -306,7 +311,9 @@ class OctagonLane:
             names = [*c.summands()] + ([] if c.right_is_const else [c.right])
             return all(name in tracked for name in names)
         constraints = _differences(c)
-        return bool(constraints) and all(
+        if not constraints:
+            return False
+        return all(
             name is None or name in tracked
             for a, b, _ in constraints for name in (a, b))
 
@@ -546,7 +553,7 @@ def select_lanes(
     candidates: Sequence[Candidate],
     *,
     domain: IntervalDomain | None = None,
-) -> list[Lane]:
+) -> list[Lane[Any]]:
     """The relational lanes *candidates* call for, by shape (#3356).
 
     Shape drives selection because a domain that no candidate can use is pure
@@ -565,7 +572,7 @@ def select_lanes(
     equalities = [c for c in candidates
                   if c.is_affine or (not c.addends and c.op == "=="
                                      and not c.right_is_const)]
-    lanes: list[Lane] = []
+    lanes: list[Lane[Any]] = []
     if relational and len(names) <= MAX_ZONE_VARIABLES:
         lanes.append(ZoneLane(names, domain=domain))
     if sums and len(names) <= MAX_PACK_VARIABLES:
@@ -575,11 +582,11 @@ def select_lanes(
     return lanes
 
 
-def interval_only(domain: IntervalDomain | None = None) -> list[Lane]:
+def interval_only(domain: IntervalDomain | None = None) -> list[Lane[Any]]:
     """The pre-#3356 lane set, for a caller that wants the old filter verbatim."""
     return [IntervalLane(domain)]
 
 
-def lane_names(lanes: Sequence[Lane]) -> tuple[str, ...]:
+def lane_names(lanes: Sequence[Lane[Any]]) -> tuple[str, ...]:
     """The lanes' identifiers, for an artifact that records what actually ran."""
     return tuple(lane.name for lane in lanes)

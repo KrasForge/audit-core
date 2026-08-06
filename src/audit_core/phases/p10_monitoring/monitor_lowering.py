@@ -143,7 +143,7 @@ def _existing_patterns(existing: dict | None, keep_origin: str) -> list[MonitorP
             description=str(row.get("description") or ""),
             dsl=str(row.get("dsl") or ""),
             events=[str(e) for e in (row.get("events") or [])],
-            body=row.get("body") if isinstance(row.get("body"), dict) else {},
+            body=dict(body) if isinstance(body := row.get("body"), dict) else {},
             provenance=(
                 dict(row["provenance"])
                 if isinstance(row.get("provenance"), dict) else {}

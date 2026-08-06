@@ -97,7 +97,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from typing import Protocol
+from typing import Any, Protocol, TypeVar
 
 from audit_core.logic.absint.interval import Interval, IntervalDomain
 from audit_core.logic.absint.karr import parse_affine
@@ -940,7 +940,16 @@ def _witness(c: Candidate, store: Store, dom: IntervalDomain) -> dict[str, str]:
 # ── Lanes: the domains the inductiveness check runs in (#3356) ───────────────
 
 
-class Lane(Protocol):
+#: A lane's abstract state. Invariant: it is both an argument and a return, and
+#: every lane speaks only its own (a zone DBM, an affine system, an interval
+#: store). The loop never inspects one, it only hands a lane back the state that
+#: same lane produced, which is exactly what a generic protocol says and what
+#: `state: object` could not: an implementation narrowing `object` to its own
+#: type is a contravariance violation, and mypy was right to reject it.
+S = TypeVar("S")
+
+
+class Lane(Protocol[S]):
     """One abstract domain the Houdini loop runs its check in.
 
     The loop is domain-agnostic; a lane is the whole of what is not. Every lane
@@ -957,19 +966,19 @@ class Lane(Protocol):
     #: Short, stable identifier written into :attr:`Verdict.domain`.
     name: str
 
-    def initial(self, init: Store | None) -> object:
+    def initial(self, init: Store | None) -> S:
         """The abstract state before any candidate is assumed."""
 
     def expresses(self, c: Candidate) -> bool:
         """Whether this domain can represent *c* at all."""
 
-    def assume(self, state: object, c: Candidate) -> object:
+    def assume(self, state: S, c: Candidate) -> S:
         """*state* refined by *c* holding; unchanged when it cannot be read."""
 
-    def check(self, state: object, c: Candidate) -> str:
+    def check(self, state: S, c: Candidate) -> str:
         """``holds`` / ``violated`` / ``undecided`` for *c* in *state*."""
 
-    def post(self, state: object, t: Transition) -> tuple[object, bool]:
+    def post(self, state: S, t: Transition) -> tuple[S, bool]:
         """*t*'s post-image, and whether the lane could actually evaluate it.
 
         ``False`` means the lane fell back to a sound but contentless state. It
@@ -978,7 +987,7 @@ class Lane(Protocol):
         knows nothing. Only a transition *no* lane could evaluate is degraded.
         """
 
-    def witness(self, state: object, c: Candidate) -> dict[str, str]:
+    def witness(self, state: S, c: Candidate) -> dict[str, str]:
         """The abstract counterexample state, restricted to *c*'s cells."""
 
 
@@ -1025,7 +1034,7 @@ def default_lanes(
     candidates: Sequence[Candidate],
     *,
     domain: IntervalDomain | None = None,
-) -> list[Lane]:
+) -> list[Lane[Any]]:
     """The lanes to run *candidates* in: intervals plus whatever their shape needs.
 
     Selection lives in :mod:`~audit_core.logic.absint.relational`, which imports
@@ -1043,7 +1052,7 @@ def default_lanes(
 
 
 def _lane_pre(
-    lane: Lane,
+    lane: Lane[Any],
     cands: Sequence[Candidate],
     live: set[int],
     init: Store | None,
@@ -1060,7 +1069,7 @@ def _lane_pre(
     return state
 
 
-def _decide(lanes: Sequence[Lane], states: Sequence[object], c: Candidate) -> tuple[str, str]:
+def _decide(lanes: Sequence[Lane[Any]], states: Sequence[object], c: Candidate) -> tuple[str, str]:
     """The pool-wide outcome for *c*, and the lane that reached it.
 
     ``holds`` from any lane wins outright: every lane over-approximates the same
@@ -1081,7 +1090,7 @@ def _decide(lanes: Sequence[Lane], states: Sequence[object], c: Candidate) -> tu
 
 
 def _lane_posts(
-    lanes: Sequence[Lane], pres: Sequence[object], t: Transition,
+    lanes: Sequence[Lane[Any]], pres: Sequence[object], t: Transition,
 ) -> tuple[list[object], bool]:
     """Every lane's post-image of *t*, and whether *any* lane evaluated it."""
     posts: list[object] = []
@@ -1096,7 +1105,7 @@ def _lane_posts(
 def _diagnose(
     c: Candidate,
     trans: Sequence[Transition],
-    lanes: Sequence[Lane],
+    lanes: Sequence[Lane[Any]],
     finals: Sequence[object],
 ) -> Verdict:
     """Why a dropped candidate did not survive, judged against the final survivors.
@@ -1136,7 +1145,7 @@ def _diagnose(
     return Verdict(id=c.id, expression=c.expression, verdict=UNKNOWN, reason=reason)
 
 
-def _also_tried(lanes: Sequence[Lane]) -> str:
+def _also_tried(lanes: Sequence[Lane[Any]]) -> str:
     """The relational lanes that also failed to decide, for the unknown reason.
 
     Naming them is the difference between "the cheap domain could not do it" and
@@ -1149,7 +1158,7 @@ def _also_tried(lanes: Sequence[Lane]) -> str:
 def _needed_assumptions(
     c: Candidate,
     trans: Sequence[Transition],
-    lanes: Sequence[Lane],
+    lanes: Sequence[Lane[Any]],
     finals: Sequence[object],
 ) -> tuple[str, ...]:
     """The trust assumptions this survivor actually leaned on (#3365).
@@ -1186,7 +1195,7 @@ def _needed_assumptions(
 def _survivor_verdict(
     c: Candidate,
     trans: Sequence[Transition],
-    lanes: Sequence[Lane],
+    lanes: Sequence[Lane[Any]],
     finals: Sequence[object],
     live_count: int,
     domain: str,
@@ -1221,7 +1230,7 @@ def houdini(
     *,
     domain: IntervalDomain | None = None,
     init: Store | None = None,
-    lanes: Sequence[Lane] | None = None,
+    lanes: Sequence[Lane[Any]] | None = None,
 ) -> HoudiniResult:
     """Drop every conjunct that is not inductive until the rest are mutually so.
 
@@ -1288,15 +1297,17 @@ def houdini(
         falsified: set[int] = set()
         proving = {}
         for k in live:
-            who: set[str] = set()
+            # The set of lanes that proved this candidate, distinct from the
+            # single deciding lane name the initiation pass above binds.
+            provers: set[str] = set()
             for per_lane in posts:
                 outcome, lane_name = _decide(active, per_lane, cands[k])
                 if outcome != HOLDS:
                     falsified.add(k)
                     break
-                who.add(lane_name)
+                provers.add(lane_name)
             else:
-                proving[k] = who
+                proving[k] = provers
         if not falsified:
             break
         live -= falsified
@@ -1324,7 +1335,7 @@ def filter_candidates(
     *,
     domain: IntervalDomain | None = None,
     init: Store | None = None,
-    lanes: Sequence[Lane] | None = None,
+    lanes: Sequence[Lane[Any]] | None = None,
 ) -> HoudiniResult:
     """Split a raw candidate-invariant pool three ways (#3093).
 

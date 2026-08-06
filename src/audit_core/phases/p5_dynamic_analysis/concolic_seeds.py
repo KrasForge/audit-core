@@ -85,7 +85,12 @@ def uncovered_functions(coverage: dict | None) -> list[str]:
                 if name:
                     out.append(str(name))
     seen: set[str] = set()
-    return [f for f in out if not (f in seen or seen.add(f))]
+    ordered: list[str] = []
+    for name in out:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
 
 
 def _function_bodies(text: str) -> dict[str, str]:
@@ -120,10 +125,10 @@ def constraints_for(
     that is the shape the interval reduction can produce a witness for, and a
     guard against another variable has no constant to solve for.
     """
-    wanted = {
-        (_QUALIFIED.match(f).group("function") if _QUALIFIED.match(f) else f): f
-        for f in functions
-    }
+    wanted: dict[str, str] = {}
+    for f in functions:
+        m = _QUALIFIED.match(f)
+        wanted[m.group("function") if m else f] = f
     out: list[PathConstraint] = []
     seen: set[tuple[str, str]] = set()
     for path, text in sources:

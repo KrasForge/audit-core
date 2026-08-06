@@ -2118,7 +2118,7 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     # The symbolic maps, when supplied: solc's storageLayout has no row for an
     # `sstore` to a computed slot, so drift there reads as a clean upgrade on the
     # declared diff alone. (#3352)
-    slot_maps = []
+    slot_maps: list[dict | None] = []
     for path in (getattr(args, "base_slot_map", None),
                  getattr(args, "head_slot_map", None)):
         if not path:

@@ -316,8 +316,8 @@ def examples_from_pipeline(
         if state:
             out.append(negative(state, source="houdini-refutation",
                                 violates=verdict.expression))
-    for state in exploit_states or ():
-        numeric = _numeric(state)
+    for replayed in exploit_states or ():
+        numeric = _numeric(replayed)
         if numeric:
             out.append(negative(numeric, source="p6-exploit-replay"))
     # Deduplicated with order preserved: the same state logged twice is one
@@ -792,7 +792,7 @@ def _implication_repair(
     if not parsed:
         return None
     known = {tuple(sorted(state.items())) for state in positives}
-    grown = list(positives)
+    grown: list[dict[str, int]] = [dict(state) for state in positives]
     for pair in implications:
         pre, post = pair.mapping, pair.successor_mapping
         if not post or tuple(sorted(post.items())) in known:

@@ -820,7 +820,7 @@ def gate_on_discharge(
 
     by_expression: dict[str, Mapping] = {}
     by_id: dict[str, Mapping] = {}
-    for v in verdicts:
+    for v in verdicts or ():
         if not isinstance(v, Mapping):
             continue
         key = _norm_expression(v.get("expression"))
