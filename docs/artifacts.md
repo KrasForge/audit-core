@@ -423,6 +423,7 @@ dedicated top-level `_Artefact` class, see [phases](phases.md)).
 | `cross-instance-invariants.json` | `CrossInstanceInvariants` | `invariants` (`CrossInstanceInvariant`: `family` conservation/valuation/ordering/round-trip/liveness, `expression`, `scope`, `relatedMessages`, `tested`), `instanceCount`, built from `message-catalog.json` + `deployment-set.json` (#1977) |
 | `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
 | `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
+| `design-model-check.json` | `DesignModelCheck` | The design-level model-checking track, wired (#3362): the extracted transition system (`model`, `modelSources`), the generated TLA+/Quint `specs`, the temporal `properties` and their checker `results`, the keyless `reachability` verdicts and `permanentLockLeads` (#3363), plus the two hand-offs: `pocSeeds` to p6 and `verifiedInvariants` to p5. `status: skipped` with a reason when no checker is on PATH; the model and the reachability half still ship |
 
 ---
 
@@ -640,6 +641,17 @@ Reference-implementation cross-check of the target's arithmetic (#3371). The ora
 | `divergences` | `list[ReferenceDivergence]` | Each diverging input with both values, the rounding direction, and whether it favours the caller |
 | `pocSeeds` | `list[str]` | The diverging inputs, as p6 PoC seeds |
 | `vectorsCaptured` / `referenceResults` | `int` | How many observations each side produced |
+
+### `temporal-invariants.json`: `TemporalInvariants`
+The design-vs-code gap (#3355). The model checker verifies temporal properties on the *abstract model*; this lowers the same properties onto the implementation so the p5 harness can run them, reusing the `modelcheck/properties.py` vocabulary rather than authoring a second temporal language. A property that holds in the model and fails on the code is the finding this exists to surface. Feeds `consolidate_invariants`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `invariants` | `list[TemporalInvariant]` | Each names its `designProperty` and carries `designStatus` (what the model said) |
+| `byRoute` | `dict` | `assertion` (ground predicate, only when every identifier binds to a real accessor) / `fuzz` (handler-maintained aggregate over a bounded horizon) / `formal` / `review` |
+| `machineCheckableClaimed` | `int` | CLAIMED, not verified: an expression exists. Whether it binds is `invariant_suite`'s verdict |
+| `modelVerified` | `int` | How many the design-level checker actually established; `skipped` is never promoted |
+| `notes` | `str` | Fires when nothing carries a ground expression, so an absence of violations from this source reads as UNKNOWN, not clean |
 
 ### `invariant-discharge.json`: `InvariantDischarge`
 Static discharge of the #1986-derived invariants with z3 (#2014): abstracts each opaque call term as a fresh non-negative real and proves/refutes the decidable fragment. No-ops (`status: skipped`) when z3 is absent.

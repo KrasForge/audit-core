@@ -3591,6 +3591,77 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
           markdown=_want_markdown(args))
 
 
+def _cmd_design_model_check(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.design_model_check import (
+        run_design_model_check,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    fp_dir = output_dir / "p1_fingerprinting"
+
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json")
+    invariants = _load_json(
+        args.invariants, tm_dir / "invariants.json", None, "invariants.json")
+    expected_policies = _load_json(
+        args.expected_policies, tm_dir / "expected-policies.json", None,
+        "expected-policies.json")
+    state_machine = _load_json(
+        args.state_machine, tm_dir / "state-machine-analysis.json", None,
+        "state-machine-analysis.json")
+    attack_surface = _load_json(
+        args.attack_surface, fp_dir / "attack-surface.json", None,
+        "attack-surface.json")
+    fingerprint = _load_json(
+        None, fp_dir / "fingerprint.json", None, "fingerprint.json")
+
+    result = run_design_model_check(
+        repo, threat_model=threat_model, invariants=invariants,
+        expected_policies=expected_policies, state_machine=state_machine,
+        attack_surface=attack_surface, fingerprint=fingerprint,
+        output_dir=tm_dir, skip_tools=getattr(args, "skip_tools", False),
+    )
+    _emit(tm_dir / "design-model-check.json",
+          _stamped("design_model_check", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
+
+
+def _cmd_temporal_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.temporal_invariants import (
+        run_temporal_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    tm_dir = output_dir / "p2_threat_modeling"
+
+    design = _load_json(
+        args.design, tm_dir / "design-model-check.json", None,
+        "design-model-check.json")
+    policies = _load_json(
+        args.expected_policies, tm_dir / "expected-policies.json", None,
+        "expected-policies.json")
+
+    result = run_temporal_invariants(
+        repo, design_model_check=design, expected_policies=policies,
+        output_dir=p5_dir,
+    )
+    _emit(p5_dir / "temporal-invariants.json",
+          _stamped("temporal_invariants", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
+
+
 def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
         scan_cross_chain_code,
@@ -4491,6 +4562,12 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
         "invariant_derivation": _load_json(
             None, p5_dir / "invariant-derivation.json", None,
             "invariant-derivation.json"),
+        # The design-to-code lowering (#3355): without a reader here it would be
+        # another producer with no consumer, the failure the model-checking track
+        # spent a whole generation in.
+        "temporal_invariants": _load_json(
+            None, p5_dir / "temporal-invariants.json", None,
+            "temporal-invariants.json"),
         # Empty on a first pass (p6 runs later) and populated on a re-run, which
         # is when the proven-violable set matters — as a regression suite.
         "validated_findings": _load_json(
@@ -5122,6 +5199,11 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     attack_surface = _load_json(
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
+    # p2→p6: a design-level counterexample is the outline of a PoC (#2088, wired
+    # by #3362). Empty on every run without a model checker installed.
+    design_model_check = _load_json(
+        None, p2_dir / "design-model-check.json", None, "design-model-check.json",
+    )
 
     result = run_automated_exploit_prep(
         repo, findings_json, test_results, actors_json, threat_model,
@@ -5133,6 +5215,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         ),
         review_candidates=review_candidates or None,
         suspicious_sites=suspicious_sites or None,
+        design_model_check=design_model_check or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -8951,6 +9034,45 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sma.set_defaults(func=_cmd_state_machine_analysis)
 
+    # ── 2.13 design-model-check (#3362 — wire the modelcheck track) ──────
+    p_dmc = sub.add_parser(
+        "design-model-check",
+        aliases=["dmc"],
+        help="Phase 2.13: design-level model checking (TLA+/Quint model, temporal "
+             "properties, AG(EF exit) reachability). Writes design-model-check.json",
+    )
+    p_dmc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_dmc.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+        help="Path to threat-model.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--invariants", type=Path, default=None,
+        help="Path to invariants.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+        help="Path to expected-policies.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--state-machine", type=Path, default=None, dest="state_machine",
+        help="Path to state-machine-analysis.json (default: <output>/p2_threat_modeling)",
+    )
+    p_dmc.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+        help="Path to attack-surface.json (default: <output>/p1_fingerprinting)",
+    )
+    p_dmc.add_argument(
+        "--skip-tools", action="store_true", default=False, dest="skip_tools",
+        help="Skip the model-checker run (the model and properties still ship)",
+    )
+    p_dmc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    _add_common_flags(p_dmc)
+    p_dmc.set_defaults(func=_cmd_design_model_check)
+
     # ── 2.x cross-chain-code-scan ───────────────────────────────────────
     p_ccs = sub.add_parser(
         "cross-chain-code-scan",
@@ -9382,6 +9504,31 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
+
+    # ── 5 temporal-invariants (design→code lowering, #3355) ──────────────
+    p_ti = sub.add_parser(
+        "temporal-invariants",
+        aliases=["tinv"],
+        help="Phase 5: lower the design-level temporal properties onto the code "
+             "(assertion / bounded-horizon aggregate / review). Writes "
+             "temporal-invariants.json",
+    )
+    p_ti.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ti.add_argument(
+        "--design", type=Path, default=None,
+        help="Path to design-model-check.json (default: <output>/p2_threat_modeling)")
+    p_ti.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+        help="Path to expected-policies.json (default: <output>/p2_threat_modeling)")
+    p_ti.add_argument(
+        "--format", choices=["json", "both"], default="both", dest="output_format",
+        help="Output format: json-only or both json+markdown (default: both)",
+    )
+    p_ti.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ti.set_defaults(func=_cmd_temporal_invariants)
 
     # ── 5 consolidate-invariants (merge every phase's invariants, #3312) ──
     p_ci = sub.add_parser(

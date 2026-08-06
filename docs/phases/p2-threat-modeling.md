@@ -121,9 +121,11 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `threat_outputs`, `to` | Consolidate everything into the final `threat-model.json` |
 | **Conditional: cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog`, feeding into `cross_instance_invariants` |
 | **Conditional: state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
+| `design_model_check`, `dmc` | Design-level model checking: extracts the TLA+/Quint transition system with an adversary from the artefacts above, checks the temporal properties through the quint/apalache-mc/tlc seam, and emits the fairness-independent `AG(EF exit)` reachability verdict, which needs no binary. Counterexamples become p6 PoC seeds, held invariants become p5 `model-verified` seeds. Writes `design-model-check.json` |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
 set. The load-bearing tools are the sixteen named individually, and the conditional lanes run
+set. The load-bearing tools are the fourteen named individually, and the conditional lanes run
 only when the fingerprint warrants them. The count and the table are the *whole* gate.
 They previously stated 17 and omitted `attack_scenarios`, `expected_policies`,
 `message_catalog` and `cross_instance_invariants`, so a reader treating the table as

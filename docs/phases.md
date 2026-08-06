@@ -226,7 +226,7 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `privilege_minimization` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane |
 | `review_allocation` | After `review_planning`: spend `budget_hours` on the highest risk-weighted loci. Feeds the p4 lane briefing |
 | `threat_outputs` | Consolidate everything into the final `threat-model.json` |
-| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios. |
+| **Conditional lanes** | Cross-chain/bridge maps to `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`. State machines map to `state_machine_analysis`. Then `scenario_harness_generator` for test scenarios, and `design_model_check` for the design-level temporal/reachability pass. |
 
 > **An invariant without an `expression` is never checked.** `spec_reconstruction`
 > writes prose; `invariant_suite` (p5) can only compile an invariant that also carries

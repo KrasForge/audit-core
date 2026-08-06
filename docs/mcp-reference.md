@@ -210,6 +210,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `assumption_liveness_analysis` | 2.9: Weird-condition scenarios, operational failures, recovery friction |
 | `scenario_harness_generator` | 2.10: Create test harnesses from prior threat-modeling artifacts |
 | `state_machine_analysis` | 2.11: Extract state enums, transitions, guards; detect lifecycle risks |
+| `design_model_check` | 2.13: Design-level model checking: extract the transition system with an adversary, check the temporal properties (quint/apalache-mc/tlc), emit the keyless AG(EF exit) reachability verdict, hand counterexamples to p6 and model-verified invariants to p5 (`design-model-check.json`) |
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
@@ -314,6 +315,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `test_prep` | 5A: Existing-suite analysis, invariant discovery, differential scaffolds |
 | `test_workspace` | 5B: Handler scaffolds, fuzz campaigns, adversarial mocks |
 | `derive_invariants` | 5: Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
+| `temporal_invariants` | 5: Lower the design-level temporal properties onto the code, reusing the modelcheck property vocabulary (`temporal-invariants.json`) |
 | `consolidate_invariants` | 5: Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set (`invariants-consolidated.json`) |
 | `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |

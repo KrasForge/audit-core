@@ -178,6 +178,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis, writes `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator, writes `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis, writes `state-machine-analysis.json` |
+| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties through the quint/apalache-mc/tlc seam, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
 | `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations, writes `expected-policies.json` |
 | `message-catalog` | `msgcat` | Typed cross-chain message edges (from srcFn to payload to dstHandler) + delivery semantics, writes `message-catalog.json` |
 | `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness), writes `cross-instance-invariants.json` |
@@ -253,6 +254,7 @@ counterexamples. See [phases › p5](phases.md).
 | `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds, writes `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results, writes `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `derive-invariants` | none | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
+| `temporal-invariants` | `tinv` | Lower the design-level temporal properties onto the code (ground assertion / bounded-horizon aggregate / review), writes `temporal-invariants.json` |
 | `consolidate-invariants` | none | Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set, writes `invariants-consolidated.json` |
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |

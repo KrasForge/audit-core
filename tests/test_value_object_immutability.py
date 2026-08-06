@@ -30,12 +30,14 @@ from audit_core.logic.absint.octagon import (
     SumBoundRun,
     VariablePack,
 )
+from audit_core.modelcheck.ctl import EscapeVerdict, Fsm, ReachabilityReport
 from audit_core.outcome import Failed, Produced, Skipped
 from audit_core.phases.p3_automated_triage.backward_slice import (
     BackwardSlice,
     ConeVariable,
 )
 from audit_core.phases.p3_automated_triage.blob_scan import BlobIssue
+from audit_core.phases.p2_threat_modeling.design_model_check import ModelSources
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
     CorrelationResult,
@@ -63,6 +65,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
     SampleSet,
 )
 from audit_core.phases.p5_dynamic_analysis.reference_differential import Observation
+from audit_core.phases.p5_dynamic_analysis.temporal_invariants import Accessors
 
 # The registry of migrated value objects. Grow this list as more dataclasses are
 # audited and frozen (per #2046); do not remove an entry.
@@ -125,6 +128,15 @@ VALUE_OBJECTS = [
     # The two Phase-3 EVM-semantics / ERC-777 detector records (#3373, #3374).
     BlobIssue,
     Erc777Issue,
+    # The design-level model-checking track's value objects (#3362, #3363). An
+    # FSM or a reachability verdict that could be mutated in place would be
+    # aliased across the AG(EF exit) quantification, which reads the same
+    # adjacency for every source state.
+    Fsm,
+    EscapeVerdict,
+    ReachabilityReport,
+    ModelSources,
+    Accessors,
 ]
 
 

@@ -123,6 +123,8 @@ def test_all_tools_registered() -> None:
         "boundary_analysis", "environment_audit", "threat_outputs",
         "vm_semantic_diff",
         "state_machine_analysis",
+        # The design-level model-checking track, wired at p2 (#3362).
+        "design_model_check",
         "message_lifecycle_analysis",
         "config_interaction_analysis",
         "oapp_integration_misuse_analysis",
@@ -169,6 +171,8 @@ def test_all_tools_registered() -> None:
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "derive_invariants", "consolidate_invariants",
+        # The design-to-code temporal lowering (#3355).
+        "temporal_invariants",
         "invariant_suite", "invariant_discharge",
 
         "differential_harness",
@@ -270,6 +274,9 @@ def test_artifact_map_completeness() -> None:
     assert "privilege-minimization.json" in _ARTIFACT_MAP
     assert "review-allocation.json" in _ARTIFACT_MAP
     assert len(_ARTIFACT_MAP) == 114
+    assert "design-model-check.json" in _ARTIFACT_MAP
+    assert "temporal-invariants.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 113
 
 
 def test_read_artifact_unknown() -> None:

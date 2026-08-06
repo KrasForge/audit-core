@@ -15,6 +15,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `config_interaction_analysis` — Phase 2.7 — Config interaction analysis: config surfaces, precedence, era transitions, in-flight safety.
 - [ ] `cross_chain_code_scan` — Phase 2.x — Cross-chain code scan: patterns, config surfaces, OApp features, and bug candidates.
 - [ ] `cross_instance_invariants` — Phase 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target.
+- [ ] `design_model_check` — Phase 2.13 — Design-level model checking: extract a protocol model and check it.
 - [ ] `environment_audit` — Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks.
 - [ ] `expected_policies` — Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
 - [ ] `message_catalog` — Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.
@@ -37,6 +38,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+- [ ] `apalache-mc` (Apalache) — install: `download from github.com/apalache-mc/apalache/releases`
 - [ ] `bulloak` (Bulloak) — install: `cargo install bulloak`
 - [ ] `certoraRun` (Certora) — install: `pipx install certora-cli   (needs CERTORAKEY)`
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
@@ -45,6 +47,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `ityfuzz` (ityfuzz) — install: `curl -L https://ity.fuzz.land/ | bash && ityfuzzup`
 - [ ] `kontrol` (Kontrol) — install: `kup install kontrol`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `quint` (Quint) — install: `npm install -g @informalsystems/quint`
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
@@ -52,3 +55,4 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `tlc` (TLC) — install: `download tla2tools.jar from github.com/tlaplus/tlaplus/releases and wrap it in a tlc launcher script on PATH`

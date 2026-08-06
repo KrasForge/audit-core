@@ -21,6 +21,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
 - [ ] `reference_differential` — Phase 5.11 — Cross-check the target's arithmetic against an exact reference.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
+- [ ] `temporal_invariants` — Phase 5 — Lower the design-level temporal properties onto the code.
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.

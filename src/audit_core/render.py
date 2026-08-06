@@ -1772,6 +1772,147 @@ def _render_consolidated_invariants(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_design_model_check(d: dict) -> str:
+    """Render design-model-check.json (2.13).
+
+    The degraded banner is load-bearing here: with no checker on PATH every
+    property comes back `skipped`, and a table of skipped properties reads as a
+    clean design unless the run says otherwise. The reachability half needs no
+    binary, so it is rendered separately: those verdicts ARE answers even on a
+    machine with nothing installed. (#3362, #3363)
+    """
+    parts: list[str] = [_h1("Design-Level Model Check (2.13)")]
+    summary = d.get("summary", {}) or {}
+    parts.append(
+        f"**Status:** {d.get('status', '')} "
+        f"| **Checker:** {d.get('checker') or 'none'} "
+        f"| **Properties:** {summary.get('checked', 0)} "
+        f"(violated {summary.get('violated', 0)}, holds {summary.get('holds', 0)}, "
+        f"skipped {summary.get('skipped', 0)}) "
+        f"| **Permanent-lock leads:** {summary.get('permanentLockLeads', 0)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"\n> ⚠ **Degraded run**: {d['skippedReason']}\n")
+
+    missing = (d.get("modelSources", {}) or {}).get("missingUpstream") or []
+    if missing:
+        parts.append(
+            "\n> The model was built without: " + ", ".join(str(m) for m in missing)
+            + ". A thin model here is a missing upstream producer, not a small target.\n"
+        )
+
+    specs = d.get("specs", {}) or {}
+    if specs:
+        parts.append(_h2("Generated specs"))
+        parts.append(_table(
+            ["Spec", "Path"],
+            [[name, _code(str(path))] for name, path in sorted(specs.items())],
+        ))
+
+    props = d.get("properties", []) or []
+    results = {r.get("invariant", ""): r for r in (d.get("results", []) or [])
+               if isinstance(r, dict)}
+    if props:
+        parts.append(_h2(f"Temporal properties ({len(props)})"))
+        parts.append(_table(
+            ["Property", "Kind", "Formula", "Verdict"],
+            [[p.get("name", ""), p.get("kind", ""), _code(p.get("formula", "")),
+              (results.get(p.get("name", ""), {}) or {}).get("status", "not run")]
+             for p in props],
+        ))
+
+    reach = d.get("reachability", []) or []
+    if reach:
+        parts.append(_h2("Reachability (CTL, no binary needed)"))
+        parts.append(_table(
+            ["Machine", "Property", "Formula", "Status", "Permanent locks"],
+            [[r.get("machine", ""), r.get("property", ""),
+              _code(r.get("formula", "")), r.get("status", ""),
+              ", ".join(r.get("permanentLocks", [])) or "none"] for r in reach],
+        ))
+
+    leads = d.get("permanentLockLeads", []) or []
+    if leads:
+        parts.append(_h2(f"Permanent-lock leads ({len(leads)})"))
+        parts.append(
+            "Leads, not proven findings: the machine is an abstraction of the "
+            "code, so confirm the escape guard is unsatisfiable rather than "
+            "merely unmodelled.\n"
+        )
+        parts.append(_table(
+            ["Machine", "State", "Property", "LTL would pass", "Escape states"],
+            [[x.get("machine", ""), x.get("state", ""), x.get("property", ""),
+              "Yes" if x.get("ltlWouldPass") else "No",
+              ", ".join(x.get("escapeStates", [])) or "none"] for x in leads],
+        ))
+
+    seeds = d.get("pocSeeds", []) or []
+    if seeds:
+        parts.append(_h2(f"PoC seeds handed to Phase 6 ({len(seeds)})"))
+        parts.append(_table(
+            ["Violated property", "Steps"],
+            [[s.get("invariant", ""), " then ".join(s.get("steps", []) or [])]
+             for s in seeds],
+        ))
+
+    verified = d.get("verifiedInvariants", []) or []
+    if verified:
+        parts.append(_h2(f"Model-verified seeds handed to Phase 5 ({len(verified)})"))
+        parts.append(_table(
+            ["Invariant", "Source", "Confidence"],
+            [[v.get("invariant", ""), v.get("source", ""), v.get("confidence", "")]
+             for v in verified],
+        ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_temporal_invariants(d: dict) -> str:
+    """Render temporal-invariants.json (5T) — the design-to-code lowering (#3355)."""
+    parts: list[str] = [_h1("Temporal Invariants: design lowered onto code (5T)")]
+    parts.append(
+        f"**Status:** {d.get('status', '')} "
+        f"| **Lowered:** {len(d.get('invariants', []) or [])} "
+        f"from {d.get('totalProperties', 0)} design propert(ies) "
+        f"| **With a ground expression:** {d.get('machineCheckableClaimed', 0)} "
+        f"| **Model-verified:** {d.get('modelVerified', 0)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"\n> ⚠ **Degraded run**: {d['skippedReason']}\n")
+    if d.get("notes"):
+        parts.append(f"\n> {d['notes']}")
+
+    by_route = d.get("byRoute", {}) or {}
+    if by_route:
+        parts.append(_h2("By route"))
+        parts.append(_table(
+            ["Route", "Count"],
+            [[k, str(v)] for k, v in sorted(by_route.items())],
+        ))
+
+    items = d.get("invariants", []) or []
+    if items:
+        parts.append(_h2(f"Candidates ({len(items)})"))
+        parts.append(_table(
+            ["ID", "Design property", "Design verdict", "Kind", "Route",
+             "Expression", "Description"],
+            [[i.get("id", ""), i.get("designProperty", ""),
+              i.get("designStatus", ""), i.get("kind", ""), i.get("route", ""),
+              _code(i.get("expression", "")) if i.get("expression") else "none",
+              i.get("description", "")[:160]] for i in items],
+        ))
+        aggregates = [i for i in items if i.get("aggregate")]
+        if aggregates:
+            parts.append(_h2("Handler-maintained aggregates"))
+            parts.append(_table(
+                ["ID", "What the handler must maintain"],
+                [[i.get("id", ""), i.get("aggregate", "")] for i in aggregates],
+            ))
+
+    return "\n".join(parts)
+
+
 def _render_invariant_suite(d: dict) -> str:
     parts: list[str] = [_h1("Invariant Suite (5B)")]
     parts.append(
@@ -5413,6 +5554,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "invariants.json": _render_invariants,
     "invariants-consolidated.json": _render_consolidated_invariants,
     "invariant-suite.json": _render_invariant_suite,
+    "design-model-check.json": _render_design_model_check,
+    "temporal-invariants.json": _render_temporal_invariants,
     "adversary-hypotheses.json": _render_adversary_hypotheses,
     "vm-semantic-diff.json": _render_vm_semantic_diff,
     "message-lifecycle.json": _render_message_lifecycle,
