@@ -4036,6 +4036,81 @@ def _cmd_taint_scan(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_solql_query(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.solql_query import (
+        fold_into_static_analysis,
+        run_solql_query,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    result = run_solql_query(repo, scope=scope or None)
+    _emit(triage_dir / "solql.json",
+          _stamped("solql_query", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+    # The declarative rows fold into the shared p3 artefact, so they reach
+    # triage and severity by the path every other detector already uses. (#3367)
+    sa_path = triage_dir / "static-analysis.json"
+    _emit(sa_path, fold_into_static_analysis(
+        _read_json_or_none(sa_path), result, repo))
+
+
+def _cmd_negative_space(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.negative_space_family import (
+        fold_into_static_analysis,
+        run_negative_space,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    completeness = _load_json(
+        args.value_flow_completeness,
+        output_dir / "p1_fingerprinting" / "value-flow-completeness.json",
+        None, "value-flow-completeness.json",
+    )
+    result = run_negative_space(
+        repo, scope=scope or None, value_flow_completeness=completeness or None)
+    _emit(triage_dir / "negative-space.json",
+          _stamped("negative_space", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+    sa_path = triage_dir / "static-analysis.json"
+    _emit(sa_path, fold_into_static_analysis(
+        _read_json_or_none(sa_path), result, repo))
+
+
+def _cmd_rule_equivalence(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.rule_equivalence import run_rule_equivalence
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    result = run_rule_equivalence()
+    # No `_stamped` wrapper: the spec is GATE_NONE because the harness has no
+    # upstream artifact to run short of, so there is no degrade stamp to write.
+    _emit(output_dir / "p0_scoping" / "rule-equivalence.json",
+          result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
         run_viz_arch_extraction,
@@ -8174,6 +8249,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_in.set_defaults(func=_cmd_intake)
 
+    # ── 0.10 rule-equivalence (the declarative-engine pre-flight, #2078) ──
+    p_re = sub.add_parser(
+        "rule-equivalence",
+        aliases=["rule-check"],
+        help="Phase 0.10: check the packaged Datalog rule units against their "
+             "golden models, and against the souffle backend when the binary is "
+             "present. Writes rule-equivalence.json",
+    )
+    p_re.add_argument("repo", type=Path, help="Path to the target repository")
+    p_re.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_re.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_re.set_defaults(func=_cmd_rule_equivalence)
+
     # ── 1.1 environment-setup ───────────────────────────────────────────
     p_env = sub.add_parser(
         "environment-setup",
@@ -9546,6 +9639,59 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_taint.set_defaults(func=_cmd_taint_scan)
+
+    # ── 3.2.5 solql (declarative detectors over the fact schema, #2067) ──
+    p_solql = sub.add_parser(
+        "solql-query",
+        aliases=["solql"],
+        help="Phase 3.2.5: SolQL-lite declarative detectors (reentrancy, "
+             "missing access control, unchecked transfer) over the AST fact "
+             "schema, each finding carrying the facts its rule fired on. Writes "
+             "solql.json and folds into static-analysis.json",
+    )
+    p_solql.add_argument("repo", type=Path, help="Path to the target repository")
+    p_solql.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json (default: <output>/p0_scoping); bounds the "
+             "corpus to the audited tree")
+    p_solql.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_solql.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_solql.set_defaults(func=_cmd_solql_query)
+
+    # ── 3.2.6 negative-space (the missing-mechanism family, #2071) ───────
+    p_ns = sub.add_parser(
+        "negative-space",
+        aliases=["missing-checks"],
+        help="Phase 3.2.6: the missing-mechanism family (stuck value, "
+             "permanent lock, dead write, uninitialized read, unguarded sink, "
+             "missing staleness check, unpausable mutation) derived by "
+             "negation-as-failure. Writes negative-space.json and folds into "
+             "static-analysis.json",
+    )
+    p_ns.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ns.add_argument(
+        "--scope", type=Path, default=None,
+        help="Path to scope.json (default: <output>/p0_scoping)")
+    p_ns.add_argument(
+        "--value-flow-completeness", type=Path, default=None,
+        dest="value_flow_completeness",
+        help="Path to value-flow-completeness.json (default: "
+             "<output>/p1_fingerprinting); optional, it supplies the "
+             "policy-intent decision that keeps a deliberate burn out of the "
+             "stuck-value rows")
+    p_ns.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ns.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ns.set_defaults(func=_cmd_negative_space)
 
     # ── 3.2.2 cross-referencing ─────────────────────────────────────────
     p_xref = sub.add_parser(

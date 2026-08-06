@@ -95,6 +95,9 @@ def test_all_tools_registered() -> None:
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "build_targets", "intake",
+        # The declarative layer, wired (#3367): the backend-equivalence
+        # pre-flight (#2078).
+        "rule_equivalence",
         "environment_setup", "skeleton", "surface_scan", "control_plane_scan",
         "value_flow_scan", "value_flow_completeness",
         "dependency_scan", "test_scan", "doc_recon",
@@ -166,6 +169,9 @@ def test_all_tools_registered() -> None:
         "triage_workflow", "cross_referencing", "fp_classification",
         "triage_output",
         "correlate", "taint_scan",
+        # SolQL-lite (#2067) and the missing-mechanism family (#2071), the two
+        # declarative detector producers wired in #3367.
+        "solql_query", "negative_space",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
@@ -290,7 +296,14 @@ def test_artifact_map_completeness() -> None:
     # The p10 monitor-lowering track, wired (#3367).
     assert "monitor-patterns.json" in _ARTIFACT_MAP
     assert "compiled-monitors.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 121
+    # The declarative layer, wired (#3367).
+    assert "solql.json" in _ARTIFACT_MAP
+    assert "negative-space.json" in _ARTIFACT_MAP
+    assert "rule-equivalence.json" in _ARTIFACT_MAP
+    # ONE count assertion, at the end. Two merges each left their own behind, so
+    # the test asserted 114 and then 113 over the same dict -- the second was
+    # dead the moment the first passed, and either could go stale unnoticed.
+    assert len(_ARTIFACT_MAP) == 124
 
 
 def test_read_artifact_unknown() -> None:
@@ -890,7 +903,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 121
+        assert len(data["artifacts"]) == 124
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

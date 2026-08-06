@@ -1,0 +1,29 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "filesAnalyzed": 0,
+  "factCount": 0,
+  "defectCount": 0,
+  "kinds": [
+    {
+      "kind": "",
+      "predicate": "",
+      "defects": 0
+    }
+  ],
+  "defects": [
+    {
+      "id": "",
+      "kind": "",
+      "subject": "",
+      "file": "",
+      "line": 0,
+      "severity": "",
+      "confidence": "low",
+      "message": "",
+      "because": []
+    }
+  ],
+  "coverageLimitation": "",
+  "notes": ""
+}

@@ -5844,6 +5844,115 @@ def _render_compiled_monitors(d: dict) -> str:
         ))
     parts.append(_notes(d))
     return "\n".join(x for x in parts if x)
+def _render_solql(d: dict) -> str:
+    """Render solql.json (#3367, #2067).
+
+    The per-detector roll-up comes first and lists every detector, including the
+    ones that derived nothing: a report that shows only the detectors that fired
+    cannot tell "this query matched no function" from "this query never ran".
+    """
+    out = [_h1("SolQL Declarative Detectors")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Functions:** {d.get('functionsAnalyzed', 0)} | "
+        f"**Findings:** {d.get('findingCount', 0)}"
+    )
+    detectors = _as_list(d.get("detectors"))
+    if detectors:
+        out.append(_h2("Detectors"))
+        out.append(_table(
+            ["Detector", "Findings", "Functions"],
+            [[t.get("detector", ""), str(t.get("findings", 0)),
+              ", ".join(_as_list(t.get("functions"))) or "none"]
+             for t in detectors],
+        ))
+    findings = _as_list(d.get("findings"))
+    if findings:
+        out.append(_h2("Findings, with the facts each rule fired on"))
+        out.append(_table(
+            ["Id", "Detector", "Function", "File", "Line", "Severity",
+             "Confidence", "Derived from"],
+            [[f.get("id", ""), f.get("detector", ""), f.get("function", ""),
+              f.get("file", ""), str(f.get("line", 0)), f.get("severity", ""),
+              f.get("confidence", ""),
+              "; ".join(_as_list(f.get("because")))] for f in findings],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
+
+
+def _render_negative_space(d: dict) -> str:
+    """Render negative-space.json (#3367, #2071)."""
+    out = [_h1("Missing-Mechanism Family")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Files:** {d.get('filesAnalyzed', 0)} | "
+        f"**Facts:** {d.get('factCount', 0)} | "
+        f"**Defects:** {d.get('defectCount', 0)}"
+    )
+    if d.get("coverageLimitation"):
+        out.append(f"> Coverage limitation: {d['coverageLimitation']}")
+    kinds = _as_list(d.get("kinds"))
+    if kinds:
+        out.append(_h2("Rules"))
+        out.append(_table(
+            ["Kind", "Rule", "Defects"],
+            [[k.get("kind", ""), k.get("predicate", ""), str(k.get("defects", 0))]
+             for k in kinds],
+        ))
+    defects = _as_list(d.get("defects"))
+    if defects:
+        out.append(_h2("Defects, with the facts each rule fired on"))
+        out.append(_table(
+            ["Id", "Kind", "Subject", "File", "Line", "Severity", "What is absent",
+             "Derived from"],
+            [[x.get("id", ""), x.get("kind", ""), x.get("subject", ""),
+              x.get("file", ""), str(x.get("line", 0)), x.get("severity", ""),
+              x.get("message", ""),
+              "; ".join(_as_list(x.get("because")))] for x in defects],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
+
+
+def _render_rule_equivalence(d: dict) -> str:
+    """Render rule-equivalence.json (#3367, #2078)."""
+    out = [_h1("Datalog Rule Equivalence")]
+    out.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d["skippedReason"]))
+    out.append(
+        f"**Backend:** {d.get('backend', '')} | "
+        f"**Packs:** {d.get('packsChecked', 0)} | "
+        f"**Agreeing:** {d.get('packsAgreeing', 0)} | "
+        f"**Failing:** {d.get('packsFailing', 0)}"
+    )
+    if not d.get("souffleAvailable"):
+        out.append(
+            "> The souffle binary is absent, so the packs were checked against "
+            "their goldens only and the two backends were not diffed."
+        )
+    packs = _as_list(d.get("packs"))
+    if packs:
+        out.append(_h2("Rule packs"))
+        out.append(_table(
+            ["Pack", "Ruleset", "Outputs", "Matches golden", "Backends agree",
+             "Compared", "Derived", "Mismatches"],
+            [[p.get("pack", ""), p.get("ruleset", "") or "engine",
+              ", ".join(_as_list(p.get("outputs"))),
+              "yes" if p.get("matchesGolden") else "no",
+              "yes" if p.get("backendsAgree") else "no",
+              p.get("comparedBackend", ""), str(p.get("derivedCount", 0)),
+              "; ".join(_as_list(p.get("mismatches"))) or "none"]
+             for p in packs],
+        ))
+    out.append(_notes(d))
+    return "\n".join(x for x in out if x)
 
 
 _RENDERERS: dict[str, Callable[[dict], str]] = {
@@ -5857,6 +5966,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "sbom.json": _render_sbom,
     "engagement-terms.json": _render_engagement_terms,
     "intake.json": _render_intake,
+    "rule-equivalence.json": _render_rule_equivalence,
     # Phase 1
     "environment.json": _render_environment,
     "fingerprint.json": _render_fingerprint,
@@ -5925,6 +6035,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "bridge-interface-contracts.json": _render_bridge_contracts,
     "correlation.json": _render_correlation,
     "taint.json": _render_taint_scan,
+    "solql.json": _render_solql,
+    "negative-space.json": _render_negative_space,
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,

@@ -146,6 +146,12 @@ class TestRegistry:
             # p10 monitor lowering: patterns, then backend configs (#3367).
             "monitor-patterns.json",
             "compiled-monitors.json",
+            # The declarative layer, wired (#3367): SolQL (#2067), the
+            # missing-mechanism family (#2071), the backend-equivalence
+            # pre-flight (#2078).
+            "solql.json",
+            "negative-space.json",
+            "rule-equivalence.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

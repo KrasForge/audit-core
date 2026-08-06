@@ -395,6 +395,79 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # ── #3367: the declarative detector layer, wired ──────────────────────
+    #
+    # `logic/solql`, `logic/negative_space` and `logic/equivalence` were each
+    # written, unit-tested and then imported by nothing: audit-core carried a
+    # declarative detector layer with why-provenance, a missing-check family, and
+    # the harness that proves the two Datalog backends agree, and none of the
+    # three was reachable from a tool, a subcommand or a `phase_inputs` edge.
+    # Declaring the edges here is what puts the existing gate around them, so a
+    # query run over a corpus that was never enumerated is stamped rather than
+    # reported as a target with nothing wrong.
+
+    # Phase 3.2.5 — SolQL-lite declarative detectors. `scope.json` bounds the
+    # corpus (an unbounded p3 pass scans the dependency tree, #3301);
+    # `static-analysis.json` is read to merge this run's rows into, so the fold
+    # cannot erase another producer's coverage (#3290).
+    "solql_query": PhaseInputSpec(
+        key="solql_query",
+        output_phase="p3_automated_triage",
+        output_file="solql.json",
+        cli_handler="_cmd_solql_query",
+        mcp_tool="solql_query",
+        artifacts=(
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("static_analysis", "p3_automated_triage",
+                     "static-analysis.json", produced_by="scan-all"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 3.2.6 — the missing-mechanism family. `value-flow-completeness.json`
+    # is OPTIONAL and carries p1's policy-intent decision: without it a
+    # deliberate burn is re-reported here as a stuck value, which is narrower
+    # rather than wrong, and the artefact records the limitation. Requiring it
+    # would stamp every run that does p3 before p1 finishes.
+    "negative_space": PhaseInputSpec(
+        key="negative_space",
+        output_phase="p3_automated_triage",
+        output_file="negative-space.json",
+        cli_handler="_cmd_negative_space",
+        mcp_tool="negative_space",
+        artifacts=(
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("value_flow_completeness", "p1_fingerprinting",
+                     "value-flow-completeness.json",
+                     produced_by="value-flow-completeness"),
+            Artifact("static_analysis", "p3_automated_triage",
+                     "static-analysis.json", produced_by="scan-all"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 0.10 — the rule-equivalence pre-flight (#2078). Declared so its
+    # output is registered surface (#3307) rather than a file some tool happens
+    # to write, with NO artifacts at all: it asks whether audit-core's own
+    # Datalog engine still computes what the packaged rulesets are pinned to,
+    # which is a question about the toolchain and not about the target. Nothing
+    # upstream can be missing, so there is nothing to gate on and nothing for a
+    # `skippedReason` to name.
+    #
+    # GATE_NONE for exactly the reason it was added: a GATE_DEGRADE spec with
+    # nothing required has an unreachable stamp, so the spec would look gated
+    # and not be. That is what `tests/test_degrade_stamp.py
+    # ::test_every_degrade_spec_can_actually_trip` forbids, and both entrypoints
+    # therefore write this artifact without a `_stamped` wrapper.
+    "rule_equivalence": PhaseInputSpec(
+        key="rule_equivalence",
+        output_phase="p0_scoping",
+        output_file="rule-equivalence.json",
+        cli_handler="_cmd_rule_equivalence",
+        mcp_tool="rule_equivalence",
+        artifacts=(),
+        gate=GATE_NONE,
+    ),
     # ── #3376/#3377/#3378: the three ASP optimizers, wired ────────────────
     #
     # `logic/mitigation`, `logic/privilege` and `logic/review_allocation` were

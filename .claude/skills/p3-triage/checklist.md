@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (56)
+## MCP tools (58)
 
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
@@ -40,6 +40,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `lowlevel_scan` — Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).
 - [ ] `mev_scan` — Phase 3.1.12: MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).
 - [ ] `mythril_analysis` — Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
+- [ ] `negative_space` — Phase 3.2.6 — The missing-mechanism family, by negation-as-failure.
 - [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
 - [ ] `pause_coverage_scan` — Phase 3.1.56: Pause coverage.
@@ -53,6 +54,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `slippage_scan` — Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read such as getAmountsOut / slot0 / previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).
 - [ ] `slot_alias_scan` — Phase 3.1.60: symbolic storage-slot aliasing.
 - [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+- [ ] `solql_query` — Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
 - [ ] `spec_conformance_scan` — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).

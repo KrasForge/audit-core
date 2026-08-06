@@ -1,0 +1,23 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "backend": "",
+  "souffleAvailable": false,
+  "packsChecked": 0,
+  "packsAgreeing": 0,
+  "packsFailing": 0,
+  "packs": [
+    {
+      "pack": "",
+      "ruleset": "",
+      "outputs": [],
+      "matchesGolden": false,
+      "backendsAgree": false,
+      "comparedBackend": "",
+      "skippedReason": "",
+      "derivedCount": 0,
+      "mismatches": []
+    }
+  ],
+  "notes": ""
+}

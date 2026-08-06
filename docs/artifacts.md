@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 128 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 131 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -127,6 +127,16 @@ Documentation-readiness intake questionnaire.
 |---|---|---|
 | `questionnaire` | `dict` | Intake answers |
 | `documentationReadiness` | `DocumentationReadiness` | Docs-completeness score |
+
+### `rule-equivalence.json`: `RuleEquivalence`
+Toolchain pre-flight (#2078): every packaged Datalog rule pack evaluated against its golden model, and against `souffle` when the binary is present. `status` stays `run` when `souffle` is absent, because the mandatory pure-Python arm still checked the goldens; each pack then records `comparedBackend: python-only`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `backend` | `str` | Which backend `solve_datalog` picks under `auto` |
+| `souffleAvailable` | `bool` | False degrades the run to the golden arm alone |
+| `packsChecked` / `packsAgreeing` / `packsFailing` | `int` | Roll-up |
+| `packs` | `list[RulePackCheck]` | Per-pack verdict + per-output mismatch detail |
 
 ### `scope-conflicts.json`: `ScopeConflicts`
 Where in-scope code references out-of-scope components, plus dependency reconciliation.
@@ -475,6 +485,25 @@ Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `tain
 | `ran` | `bool` | False when Slither absent / `--skip-tools` |
 | `skippedReason` | `str` | Degradation reason when not run |
 | `flowCount` | `int` | Number of flagged flows |
+
+### `solql.json`: `SolqlReport`
+SolQL-lite (#2067): the `solql_stdlib` predicate library run over structural facts from the shape AST, so reentrancy, missing access control and unchecked low-level transfers are declarative queries with why-provenance rather than regex proximity. `status` is `skipped` when no in-scope Solidity was enumerated, because a query over zero facts derives zero rows and that is not the same as a clean target. The rows also fold into `static-analysis.json`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `detectors` | `list[SolqlDetectorSummary]` | Every std-library detector, including the ones that derived nothing |
+| `findings` | `list[SolqlDetection]` | One row per derived function, with `because` |
+| `filesAnalyzed` / `functionsAnalyzed` / `findingCount` | `int` | Corpus size + roll-up |
+
+### `negative-space.json`: `NegativeSpaceReport`
+The missing-mechanism family (#2071): the seven `negative_space` rules derived by negation-as-failure over facts extracted from source. `status` is `skipped` on an empty corpus, since an empty fact base derives an empty model that reads exactly like a target with no missing checks. Supply `value-flow-completeness.json` for p1's policy-intent decision, or a deliberate burn is reported here as a stuck value; `coverageLimitation` records which of the two happened. The rows also fold into `static-analysis.json`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kinds` | `list[NegativeSpaceKindSummary]` | Every rule, including the ones that derived nothing |
+| `defects` | `list[MissingMechanism]` | One row per absent mechanism, with `because` |
+| `coverageLimitation` | `str` | What this run could not decide |
+| `filesAnalyzed` / `factCount` / `defectCount` | `int` | Corpus size + roll-up |
 
 ### `triage.json`: `Triage`
 Deduped, FP-classified survivors as a risk-ordered manual-review queue.

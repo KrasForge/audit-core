@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 250 MCP tools
-and 249 core CLI subcommands, or 391 with the 11 non-EVM packs, including 72
+sequences the tools and interprets the artifacts. The surface is large: 253 MCP tools
+and 252 core CLI subcommands, or 391 with the 11 non-EVM packs, including 72
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -123,11 +123,12 @@ rather than discovered as a silently degraded phase later.
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection, writes `target-profile.json` |
 | `effort_estimate`, `sbom`, `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
 | `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
+| `rule_equivalence` | **Pre-flight**: checks the packaged Datalog rule packs against their golden models, and against `souffle` when the binary is present, writes `rule-equivalence.json`. Every declarative producer downstream degrades to "derived nothing" if a ruleset regressed, which reads exactly like a clean target |
 
 **Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
 **Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
 `effort-estimate.json`, `sbom.json`, `deployment-set.json`, `engagement-terms.json`,
-`intake.json`, `scope-conflicts.json`, `scope-signoff.json`. See [artifacts](artifacts.md)
+`intake.json`, `scope-conflicts.json`, `scope-signoff.json`, `rule-equivalence.json`. See [artifacts](artifacts.md)
 for the schema of every file this phase reads and writes.
 
 **Subagents.** `scope-analyst` fans out to `provenance-analyst` (commit integrity, dependency
@@ -286,10 +287,13 @@ FP-classify into a risk-ordered manual-review queue.
 | `triage_workflow` | Dedup, cluster, FP-classify, writes `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, …: opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
 | Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan`: opt-in passes kept out of the curated aggregate so it stays zero-FP |
+| `solql_query` | SolQL-lite declarative detectors over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
+| `negative_space` | The missing-mechanism family by negation-as-failure, writes `negative-space.json` and folds into `static-analysis.json`. Advisory, so it is a standalone pass rather than part of the curated `scan_all` sweep |
 
 **Consumes:** `p1_fingerprinting/*.json`, `p2_threat_modeling/*.json`.
 **Produces:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`),
-`coverage-analysis.json`, `known-exploit-matches.json`. See [artifacts](artifacts.md) for the
+`coverage-analysis.json`, `known-exploit-matches.json`, `solql.json`,
+`negative-space.json`. See [artifacts](artifacts.md) for the
 schema of every file this phase reads and writes.
 
 **Subagents.** `triage-analyst` (dedup, TP/FP split, read the cited `file:line`), then hands off to
