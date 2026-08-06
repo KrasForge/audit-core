@@ -46,6 +46,25 @@ _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # -- CVL spec generation -----------------------------------------------------
 
 
+#: A Solidity scientific-notation literal: `1e18`, `2e6`, `1_000e18`.
+_SCI_LITERAL_RE = re.compile(r"\b(\d[\d_]*)e(\d+)\b", re.IGNORECASE)
+
+
+def _expand_scientific(expr: str) -> str:
+    """Expand ``1e18`` to its decimal literal. Pure.
+
+    CVL has no scientific-notation literal, and the lowering copied Solidity
+    literals through verbatim: ``Syntax error: unexpected token near `e18` ``,
+    which fails the whole spec at typecheck. For a DeFi target most invariant
+    expressions carry an ``NeM`` literal, so this is not an edge case. (#3427)
+    """
+    def _expand(m: re.Match[str]) -> str:
+        mantissa = m.group(1).replace("_", "")
+        return mantissa + "0" * int(m.group(2))
+
+    return _SCI_LITERAL_RE.sub(_expand, expr)
+
+
 def _cvl_expression(expr: str) -> str:
     """Best-effort rewrite of a Solidity assertion into CVL surface syntax.
 
@@ -65,6 +84,7 @@ def _cvl_expression(expr: str) -> str:
     """
     if not isinstance(expr, str):
         return ""
+    expr = _expand_scientific(expr)
     s = re.sub(
         r"\baddress\(\s*(?:target|t|this)\s*\)\s*\.\s*balance\b",
         "nativeBalances[currentContract]", expr)
@@ -91,7 +111,54 @@ def _cvl_safe(fragment: object) -> str:
     return collapsed.replace('"', '\\"').strip()
 
 
-def _spec_block(inv: Invariant, seen: set[str]) -> tuple[list[str], bool]:
+#: Identifiers CVL provides itself: keywords, types, builtins and the handle the
+#: lowering binds the contract to. Anything else in an expression must be a
+#: method the `methods` block declares.
+_CVL_BUILTINS = frozenset({
+    "currentContract", "nativeBalances", "lastReverted", "lastStorage",
+    "forall", "exists", "to_mathint", "to_uint256", "assert_uint256",
+    "require_uint256", "require", "assert", "havoc", "sinvoke", "invoke",
+    "true", "false", "e", "env", "calldataarg", "method", "mathint",
+    "max_uint", "max_uint256", "max_uint128", "max_uint64", "max_uint32",
+    "address", "bool", "bytes32", "uint", "int", "storage", "return",
+})
+_CVL_TYPE_RE = re.compile(r"^(?:u?int\d*|bytes\d*|string)$")
+_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\b\s*(\()?")
+
+
+def unbound_identifiers(expr: str, declared: set[str]) -> list[str]:
+    """Names *expr* uses that neither CVL nor the ``methods`` block provides.
+
+    A rule referencing an undeclared getter, or a free variable with no binder,
+    fails the CVL typechecker and takes the WHOLE spec down with it — so one
+    unbindable rule costs every other rule in the file. Two shapes were shipping:
+    ``ibRatio()`` where the state-variable regex had not declared the getter
+    (#3428), and ``token.allowance(currentContract, spender)`` where ``token``
+    and ``spender`` are simply undefined. Emitting a rule that cannot typecheck
+    is strictly worse than emitting none. (#3428, #3430)
+    """
+    if not expr:
+        return []
+    out: list[str] = []
+    for m in _IDENT_RE.finditer(expr):
+        name, called = m.group(1), bool(m.group(2))
+        if name in _CVL_BUILTINS or _CVL_TYPE_RE.match(name):
+            continue
+        if name in declared:
+            continue
+        # A member access (`x.f(...)`) is qualified by whatever precedes it; the
+        # qualifier itself is the thing that must be bound, and it is caught on
+        # its own iteration.
+        if m.start() and expr[m.start() - 1] == ".":
+            continue
+        if name not in out:
+            out.append(f"{name}()" if called else name)
+    return out
+
+
+def _spec_block(
+    inv: Invariant, seen: set[str], declared: set[str] | None = None,
+) -> tuple[list[str], bool]:
     """Render one invariant as a CVL block. Returns ``(lines, encoded)``.
 
     ``encoded`` is False when the invariant carried no machine-checkable
@@ -117,13 +184,31 @@ def _spec_block(inv: Invariant, seen: set[str]) -> tuple[list[str], bool]:
 
     desc = _cvl_safe(inv.description)
     expr = _cvl_safe(_cvl_expression(inv.expression))
-    if expr:
+    # `declared is not None`, not `declared` — an EMPTY methods block is exactly
+    # the case where no method call can bind, and skipping the check there is
+    # how an unbindable rule shipped in the first place.
+    unbound = (
+        unbound_identifiers(expr, declared) if declared is not None else []
+    )
+    if expr and not unbound:
         lines = []
         if desc:
             lines.append(f"// {desc}")
         lines.append(f"invariant {ident}()")
         lines.append(f"    {expr};")
         return lines, True
+    if expr and unbound:
+        # Commented out, not emitted: an unbindable rule fails the CVL
+        # typechecker and takes the whole spec with it. (#3428)
+        return [
+            f"// UNBINDABLE INVARIANT: {desc or _cvl_safe(inv.id)}",
+            f"// {', '.join(unbound)} is not declared by this contract's",
+            "// methods block and is not a CVL builtin, so the rule below would",
+            "// fail typechecking and take every other rule in this file with",
+            "// it. Declare the member (or bind the free name) and uncomment.",
+            f"// invariant {ident}()",
+            f"//     {expr};",
+        ], False
     return [
         f"// UNENCODED INVARIANT: {desc or _cvl_safe(inv.id)}",
         "// No machine-checkable expression was available. Write the assertion,",
@@ -150,9 +235,17 @@ def _cvl_return_clause(ep: EntryPoint) -> str:
 #: A public state variable whose compiler-generated getter takes NO argument:
 #: not a mapping, not an array. Those getters are exactly what a discovered or
 #: seeded invariant calls, and they were never declared. (#2249, #2270)
+#: The modifier run is order-free and open: Solidity writes `public override`,
+#: `public immutable`, `public constant override`, and any order of them. Only
+#: `public [constant|immutable]` matched, so `uint256 public override ibRatio;`
+#: declared no getter — and the generated rules then called `ibRatio()`, which
+#: the CVL typechecker rejects as undeclared. On the reported target that took
+#: out `INV_056`, the single highest-value property in the file. (#3428)
+_VAR_MODIFIERS = r"(?:public|override|constant|immutable|internal|private)"
 _PUBLIC_VAR_RE = re.compile(
     r"^[ \t]*(?P<type>[A-Za-z_]\w*(?:\s*\.\s*\w+)?)\s+"
-    r"(?:public)\s+(?:constant\s+|immutable\s+)?(?P<name>\w+)\s*(?:=|;)",
+    r"(?P<mods>(?:" + _VAR_MODIFIERS + r"\s+)*public(?:\s+" + _VAR_MODIFIERS
+    + r")*)\s+(?P<name>\w+)\s*(?:=|;)",
     re.MULTILINE,
 )
 #: Solidity value types whose CVL return type is the same token.
@@ -259,11 +352,14 @@ def generate_cvl_spec(
         lines.append("")
         lines += methods
 
+    # Every name the spec itself declares. A rule may reference these and the
+    # CVL builtins, and nothing else. (#3428)
+    declared_names = {ep.name for ep in eps}
     seen: set[str] = set()
     encoded = 0
     for inv in invariants:
         lines.append("")
-        block, is_encoded = _spec_block(inv, seen)
+        block, is_encoded = _spec_block(inv, seen, declared_names)
         lines += block
         encoded += int(is_encoded)
     lines.append("")
@@ -390,10 +486,20 @@ def generate_certora_conf(
     packages = _certora_packages(Path(repo))
     if packages:
         conf["packages"] = packages
-    notes = [n for n in (solc_note,) if n]
-    if notes:
-        conf["_auditCoreNotes"] = notes
+    # `_auditCoreNotes` used to be written into the conf here. certora-cli 8.x
+    # validates conf keys against a CLOSED set and refuses an unknown one
+    # outright: "Error when reading certora/Basket.conf: _auditCoreNotes appears
+    # in the conf file but is not a known attribute." The run aborted before
+    # solc was invoked, so 0 rules reached a solver — on every target, since the
+    # key was written unconditionally. The note is real signal and is kept; it
+    # travels in the audit-output artefact instead of in a file another tool
+    # parses. (#3426)
     return conf
+
+
+def conf_notes(solc_version: str = "") -> list[str]:
+    """The advisory notes that used to ride inside the conf. (#3426)"""
+    return [n for n in (_resolve_solc(solc_version)[1],) if n]
 
 
 def _resolve_solc(solc_version: str) -> tuple[str, str]:
@@ -787,6 +893,10 @@ def write_certora_scaffold(
         "specPath": spec_rel,
         "confPath": conf_rel,
         "conf": conf,
+        # Kept out of the conf itself, which certora-cli rejects unknown keys
+        # in, and surfaced here where a reader of the artefact still sees it.
+        # (#3426)
+        "confNotes": conf_notes(solc_version),
         "status": "generated",
     }
 

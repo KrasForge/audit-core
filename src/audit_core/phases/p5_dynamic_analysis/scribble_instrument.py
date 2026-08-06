@@ -113,6 +113,64 @@ def _scribble_expression(expr: str) -> str:
     return s.strip()
 
 
+#: Identifiers Solidity provides inside a contract body. Anything else an
+#: annotation names must be a member of the contract, or the armed source does
+#: not compile — and `scribble --arm` then instruments nothing at all.
+_SOL_BUILTINS = frozenset({
+    "this", "msg", "block", "tx", "now", "super", "type", "abi",
+    "address", "bool", "string", "bytes", "true", "false",
+    "keccak256", "sha256", "ripemd160", "ecrecover", "addmod", "mulmod",
+    "require", "assert", "revert", "selfdestruct", "gasleft", "blockhash",
+    "unchecked", "new", "delete", "forall", "old", "let", "in", "if", "else",
+    "uint", "int", "sum", "unchecked_sum",
+})
+_SOL_TYPE_RE = re.compile(r"^(?:u?int\d*|bytes\d+)$")
+_SCRIBBLE_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\b")
+
+
+def unbound_in_contract(expr: str, known: set[str]) -> list[str]:
+    """Names *expr* uses that are neither contract members nor Solidity builtins.
+
+    The scribble lane derived ONE annotation from 59 invariants, and that one
+    named ``token`` and ``spender`` — free identifiers with no binder anywhere.
+    ``scribble --arm`` therefore instrumented nothing and reported ``result:
+    "skip"``. Scribble is the cheapest of the four formal tools and the only one
+    needing no solver, so contributing zero properties there is a large loss for
+    a small defect. Degrading the expression to a TODO says why, and keeps the
+    other annotations armable. (#3430, shares its root cause with #3428)
+    """
+    if not expr:
+        return []
+    out: list[str] = []
+    for m in _SCRIBBLE_IDENT_RE.finditer(expr):
+        name = m.group(1)
+        if name in _SOL_BUILTINS or _SOL_TYPE_RE.match(name) or name in known:
+            continue
+        if m.start() and expr[m.start() - 1] == ".":
+            continue          # a member of something already checked
+        if name not in out:
+            out.append(name)
+    return out
+
+
+_FUNC_DECL_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+def declared_member_names(source_text: str) -> set[str]:
+    """Every function and state-variable name the source declares.
+
+    The bind check needs the contract's own surface, and ``entry_points`` alone
+    is not it: a caller may pass none, and a ``view`` getter is filtered out of
+    the state-changing set the classifier uses. Reading the source is what makes
+    the check reject only genuinely unbound names. (#3430)
+    """
+    if not source_text:
+        return set()
+    return ({m.group(1) for m in _FUNC_DECL_RE.finditer(source_text)}
+            | set(extract_state_vars(source_text))
+            | set(_public_state_var_names(source_text)))
+
+
 def extract_state_vars(source_text: str) -> list[str]:
     """Extract contract-level state-variable names from Solidity source.
 
@@ -237,6 +295,29 @@ def generate_annotations(
                 "id": inv.id,
                 "expr": "",
                 "text": f"// TODO: Scribble annotation for '{inv.id}': {desc}",
+            })
+            todo += 1
+            continue
+        # An expression naming something the contract does not have does not
+        # compile once armed, and one such annotation stops scribble
+        # instrumenting the file at all. (#3430)
+        unbound = unbound_in_contract(
+            expr,
+            sc_names | svars | public_vars
+            | {ep.name for ep in entry_points}
+            | declared_member_names(source_text))
+        if unbound:
+            annotations.append({
+                "kind": "todo",
+                "target": contract,
+                "id": inv.id,
+                "expr": "",
+                "text": (
+                    f"// TODO: Scribble annotation for '{inv.id}' names "
+                    f"{', '.join(unbound)}, which {contract} does not declare "
+                    f"and Solidity does not provide. Bind them (or rewrite "
+                    f"against members that exist) and re-run."
+                ),
             })
             todo += 1
             continue
@@ -500,6 +581,11 @@ def run_scribble(
     result["contract"] = contract
     result["annotationCount"] = manifest["count"]
     result["todoCount"] = manifest["todoCount"]
+    # The ratio, not just the numerator. "armed 1" reads as a small run; "1 of
+    # 59" reads as the gap it is, and the gap was the finding. (#3430)
+    result["invariantsConsidered"] = len(manifest["invariants"])
+    result["derivedRatio"] = (
+        f"{manifest['count']} of {len(manifest['invariants'])}")
     result["annotations"] = manifest["annotations"]
     result["generatedFiles"] = [rel]
 
