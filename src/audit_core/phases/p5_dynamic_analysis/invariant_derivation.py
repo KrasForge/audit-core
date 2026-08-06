@@ -389,7 +389,14 @@ def run_invariant_derivation(
     "the synthesizer ran and found nothing" must not read like it never ran. (#3079)
     """
     facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
-    synthesized = synthesized_seeds(state_samples, ordered=ordered_samples) \
+    # The miner's derived terms (`sum(<ledger>)`, `count(<ledger>)`) are steered
+    # by the same p1 custody block the octagon's pack is (#3323), so the two
+    # agree on what "the ledger total" is instead of each picking its own slots.
+    # Without it the miner falls back to aggregating every collection cell,
+    # which is bounded but untargeted. (#3384)
+    custody = value_flow.get("valueCustody") if isinstance(value_flow, dict) else None
+    synthesized = synthesized_seeds(
+        state_samples, ordered=ordered_samples, custody=custody) \
         if state_samples else []
     if state_samples:
         sources_used.append("invariant-synthesis")

@@ -14,6 +14,14 @@ import dataclasses
 
 import pytest
 
+from audit_core.logic.absint.invariant_synth import (
+    AffineForm,
+    CallTransition,
+    DerivationSpec,
+    Invariant,
+    MinedInvariants,
+    ScopeMining,
+)
 from audit_core.logic.absint.octagon import (
     Octagon,
     SumBound,
@@ -54,6 +62,16 @@ VALUE_OBJECTS = [
     VariablePack,
     SumBound,
     SumBoundRun,
+    # The dynamic miner's records (#3384-#3389). A mined candidate is passed
+    # between the templates, the redundancy pass and the seed renderer; one that
+    # could be mutated in place would let a suppression decision rewrite the
+    # predicate another scope already emitted.
+    AffineForm,
+    Invariant,
+    ScopeMining,
+    DerivationSpec,
+    CallTransition,
+    MinedInvariants,
 ]
 
 
