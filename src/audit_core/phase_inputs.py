@@ -205,6 +205,37 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("async_composition", "p4_manual_review",
                      "async-composition.json", required=True,
                      produced_by="async-composition"),
+            # The surface map p1 builds *for* the reentrancy-composition lane.
+            # It was surfaced as an `audit://` resource and routed to nothing,
+            # so whether the lane that owns the hazard ever saw it rested on the
+            # agent choosing to pull the resource. (#3391)
+            Artifact("read_only_reentrancy", "p1_fingerprinting",
+                     "read-only-reentrancy.json", required=True,
+                     produced_by="read-only-reentrancy"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5B.5 — the weird-token differential harness. #3301's own body states
+    # the dependency ("depends on token_compatibility_matrix to decide WHICH
+    # dimensions apply, rather than running every mock blindly") and nothing
+    # declared it, so the harness read only the aggregate copy and a run of the
+    # dedicated producer routed nothing. Both homes of the matrix are declared;
+    # neither is `required`, because the routing decision is already reported in
+    # the artifact itself — `matrixSource` names which artifact answered and
+    # `summary.routedByMatrix` is False for the blind fallback, so "no matrix
+    # reached us" is legible without a degrade stamp. (#3391)
+    "differential_harness": PhaseInputSpec(
+        key="differential_harness",
+        output_phase="p5_dynamic_analysis",
+        output_file="differential-harness.json",
+        cli_handler="_cmd_differential_harness",
+        mcp_tool="differential_harness",
+        artifacts=(
+            Artifact("token_compat", "p1_fingerprinting",
+                     "token-compatibility.json",
+                     produced_by="token-compatibility-matrix"),
+            Artifact("composability", "p1_fingerprinting", "composability.json",
+                     produced_by="composability-scan"),
         ),
         gate=GATE_DEGRADE,
     ),

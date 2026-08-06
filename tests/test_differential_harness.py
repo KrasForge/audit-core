@@ -26,6 +26,7 @@ from audit_core.phases.p5_dynamic_analysis.differential_harness import (
     find_ledger,
     generate_suite,
     parse_divergences,
+    resolve_token_compat,
     run_differential,
     run_differential_harness,
     select_dimensions,
@@ -180,6 +181,102 @@ class TestRouting:
             "unknownCounts": {"noReturnTransfer": 2},
         }})
         assert dims == ["no-return"]
+
+
+# The two artifacts that carry the same matrix. `token-compatibility.json` IS
+# the payload; `composability.json` nests it one level down, and the harness
+# used to read only the second — so a run of the dedicated tool routed nothing.
+# (#3391)
+_MATRIX = {
+    "tokenCompatibilityMatrix": [{"function": "deposit"}],
+    "summary": {
+        "examined": True,
+        "unsafeCounts": {"noReturnTransfer": 1},
+        "unknownCounts": {},
+    },
+}
+_TOKEN_COMPAT_JSON = _MATRIX
+_COMPOSABILITY_JSON = {"tokenCompatibilityMatrix": _MATRIX, "summary": {}}
+
+
+class TestMatrixSource:
+    """Which p1 artifact answered, and that either one can. (#3391)"""
+
+    def test_the_dedicated_artifact_routes(self) -> None:
+        matrix, source = resolve_token_compat(_TOKEN_COMPAT_JSON, None)
+        assert source == "p1_fingerprinting/token-compatibility.json"
+        assert select_dimensions(matrix)[0] == ["no-return"]
+
+    def test_the_aggregate_still_routes(self) -> None:
+        matrix, source = resolve_token_compat(None, _COMPOSABILITY_JSON)
+        assert source == "p1_fingerprinting/composability.json"
+        assert select_dimensions(matrix)[0] == ["no-return"]
+
+    def test_the_dedicated_artifact_wins_when_both_are_present(self) -> None:
+        _matrix, source = resolve_token_compat(
+            _TOKEN_COMPAT_JSON, _COMPOSABILITY_JSON,
+        )
+        assert source == "p1_fingerprinting/token-compatibility.json"
+
+    def test_an_aggregate_handed_in_under_the_wrong_keyword_is_unwrapped(
+        self,
+    ) -> None:
+        """The discriminator is the nested value's TYPE: a list is the row list
+        of the dedicated artifact, a dict is the aggregate's sub-scan."""
+        matrix, source = resolve_token_compat(_COMPOSABILITY_JSON, None)
+        assert source == "p1_fingerprinting/composability.json"
+        assert select_dimensions(matrix)[0] == ["no-return"]
+
+    def test_neither_artifact_reports_no_source(self) -> None:
+        assert resolve_token_compat(None, None) == (None, "")
+        assert resolve_token_compat({}, {}) == (None, "")
+
+    def test_a_malformed_artifact_degrades_to_the_fallback(self) -> None:
+        assert resolve_token_compat("nope", ["nope"]) == (None, "")
+
+    def test_the_artifact_records_which_matrix_routed(self, tmp_path: Path) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=UNSAFE, token_compat=_TOKEN_COMPAT_JSON, execute=False,
+        )
+        assert result["matrixSource"] == "p1_fingerprinting/token-compatibility.json"
+        assert result["summary"]["routedByMatrix"] is True
+        assert result["dimensions"] == ["no-return"]
+
+    def test_an_absent_matrix_is_not_reported_as_a_routing_decision(
+        self, tmp_path: Path,
+    ) -> None:
+        """A blind full-mock run and "the matrix said run everything" produced
+        the same dimension list; only `routedByMatrix` tells them apart."""
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=UNSAFE, execute=False,
+        )
+        assert result["matrixSource"] == ""
+        assert result["summary"]["routedByMatrix"] is False
+        assert "fallback" in result["routing"]
+
+    def test_a_target_with_no_weird_token_surface_instantiates_none(
+        self, tmp_path: Path,
+    ) -> None:
+        """The #3391 acceptance: an all-safe matrix means no mock is written and
+        the artifact says why."""
+        checks = ("noReturnTransfer", "feeOnTransfer", "rebasing", "blocklist",
+                  "pausable", "zeroDecimals")
+        all_safe = {"summary": {
+            "examined": True,
+            "unsafeCounts": dict.fromkeys(checks, 0),
+            "unknownCounts": dict.fromkeys(checks, 0),
+        }}
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=UNSAFE, token_compat=all_safe, execute=False,
+        )
+        assert result["dimensions"] == []
+        assert result["mocks"] == []
+        assert not (tmp_path / "test/audit-core/mocks").exists()
+        assert "no differential run is indicated" in result["skippedReason"]
+        assert result["summary"]["routedByMatrix"] is True
 
 
 class TestInjection:

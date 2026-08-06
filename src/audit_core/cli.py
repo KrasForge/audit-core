@@ -505,16 +505,30 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def _cmd_tools(args: argparse.Namespace) -> None:
-    from audit_core.tools_report import format_report, report_dict
+    from audit_core.tools_report import format_report, report_dict, target_facts
 
     # Deep by default: this is the pre-flight an auditor reads to decide how
     # much of a phase will run, and a tool that answers `which` and then dies
     # on startup is the one answer that must not read as ✓.
     deep = not getattr(args, "fast", False)
+    # With a repo, the report also answers the *target's* half of the
+    # reconciliation: six bytecode tools apply only to a source-less target, and
+    # an auditor was hand-answering them as N/A on every contest run. Without a
+    # repo the conditional tools report "undetermined" rather than guessing.
+    # (#3393)
+    repo = getattr(args, "repo", None)
+    facts = None
+    if repo is not None:
+        repo = repo.resolve()
+        out = getattr(args, "output_dir", None)
+        out = out.resolve() if out else repo / DEFAULT_OUTPUT_DIR
+        facts = target_facts(
+            repo, _read_json_or_none(out / "p0_scoping" / "scope.json"),
+        )
     if getattr(args, "json", False):
-        print(json.dumps(report_dict(deep=deep), indent=2))
+        print(json.dumps(report_dict(deep=deep, target=facts), indent=2))
     else:
-        print(format_report(deep=deep))
+        print(format_report(deep=deep, target=facts))
 
 
 def _cmd_sarif(args: argparse.Namespace) -> None:
@@ -4511,15 +4525,17 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-    # composability.json carries the token-compatibility matrix that routes which
-    # weird-token dimensions apply; without it every dimension runs. (#3302)
-    composability = _read_json_or_none(
-        output_dir / "p1_fingerprinting" / "composability.json",
-    )
-    token_compat = (composability or {}).get("tokenCompatibilityMatrix")
+    p1_dir = output_dir / "p1_fingerprinting"
+    # The token-compatibility matrix routes which weird-token dimensions apply;
+    # without it every dimension runs blindly (#3302). It lives in the dedicated
+    # token-compatibility.json and, identically, inside composability.json —
+    # only the aggregate was read, so an auditor who ran the single
+    # `token-compatibility-matrix` tool got no routing at all. Hand both to the
+    # harness and let `resolve_token_compat` pick. (#3391)
     result = differential_from_repo(
         repo, gather_sources(repo),
-        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        token_compat=_read_json_or_none(p1_dir / "token-compatibility.json"),
+        composability=_read_json_or_none(p1_dir / "composability.json"),
         target_name=args.target,
         execute=args.run,
         skip_tools=args.skip_tools,
@@ -6392,14 +6408,18 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
             None, p2 / "expected-policies.json", None, "expected-policies.json",
         ) or None,
         recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
-        # Five producers that computed the right thing and were read by nothing;
-        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        # Six producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead.
+        # (#3316-#3319, #3324, #3391)
         surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
         async_composition=_read_json_or_none(p4 / "async-composition.json"),
         known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
         adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
         taint=_read_json_or_none(
             output_dir / "p3_automated_triage" / "taint.json",
+        ),
+        read_only_reentrancy=_read_json_or_none(
+            p1 / "read-only-reentrancy.json",
         ),
         output_dir=p4,
     )
@@ -7317,6 +7337,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--fast", action="store_true",
         help="Probe PATH only. Skips the startup check that catches an "
              "installed-but-broken tool, so a crashing binary reads as present",
+    )
+    p_tools.add_argument(
+        "--repo", type=Path, default=None,
+        help="Audit target. Decides target-side applicability, so the bytecode "
+             "suite reconciles to N/A automatically on a repo that ships "
+             "source. Without it, a conditional tool reports 'undetermined'",
+    )
+    p_tools.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Audit output directory holding p0_scoping/scope.json, used to "
+             f"narrow the source scan (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_tools.set_defaults(func=_cmd_tools)
 

@@ -153,13 +153,25 @@ def _mcp_tools_for(grouped: dict, group_ids, extra: tuple[str, ...] = ()) -> \
     return sorted(set(rows))
 
 
-def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
-    """(display name, binary, install hint) for external tools this phase invokes."""
+def _external_bins_for(phase: str | None) -> list[tuple[str, str, str, str]]:
+    """(display name, binary, install hint, applies-when) for this phase's tools.
+
+    The fourth element is the tool's **target-side** precondition, empty for the
+    unconditional majority. Without it the p1 checklist listed the bytecode
+    suite flat beside slither and forge, so an auditor on a source-shipping
+    contest repo hand-reconciled the same tools as N/A on every run — and a
+    block that is habitually skipped trains the reader to skip blocks, which
+    erodes the completeness contract this checklist exists to enforce. (#3393)
+    """
     if phase is None:
         return []
-    from audit_core.tools_report import TOOLS
+    from audit_core.tools_report import APPLICABILITY, TOOLS
 
-    out = [(t.name, t.binary, t.install) for t in TOOLS if phase in t.phases]
+    out = [
+        (t.name, t.binary, t.install,
+         APPLICABILITY.get(t.applies_when, t.applies_when))
+        for t in TOOLS if phase in t.phases
+    ]
     return sorted(out, key=lambda r: r[1])
 
 
@@ -273,10 +285,24 @@ def render_checklist(spec: SkillSpec, grouped: dict) -> str:
         "From `tools_report` / the Phase-0 pre-flight. A missing binary degrades "
         "gracefully (its tool records a `skippedReason`); install it to un-degrade."
     )
+    conditional = [b for b in bins if b[3]]
+    if conditional:
+        L.append("")
+        L.append(
+            "An entry marked **only when** carries a *target-side* precondition: "
+            "it is **N/A** unless that condition holds, and it reconciles as N/A "
+            "for free. Run `tools_report(repo=...)` / "
+            "`audit-core tools --repo <repo>` and it answers each one against "
+            "this target instead of leaving it to you."
+        )
     L.append("")
     if bins:
-        for name, binary, hint in bins:
+        for name, binary, hint, applies in bins:
             tail = f" — install: `{hint}`" if hint else ""
+            if applies:
+                # The condition comes first: it decides whether the install hint
+                # is worth reading at all.
+                tail = f" — **only when:** {applies}{tail}"
             L.append(f"- [ ] `{binary}` ({name}){tail}")
     elif spec.kind == "p3-sub":
         L.append("_(none — these are pure source-level detectors; no external binary)_")

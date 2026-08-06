@@ -590,14 +590,15 @@ def build_briefing(
     known_exploits: dict | None = None,
     adversary: dict | None = None,
     taint: dict | None = None,
+    read_only_reentrancy: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
-    The briefing is the hub for five upstream producers that were each computing
-    the right thing and being read by nothing (#3316–#3319, #3324). Their leads
-    are merged into the same per-lane structure as the structural ones and carry
-    the same evidence contract, so a lane cannot tell — and should not need to —
-    whether a lead came from the source walk or from an upstream artifact.
+    The briefing is the hub for the upstream producers that were each computing
+    the right thing and being read by nothing (#3316–#3319, #3324, #3391). Their
+    leads are merged into the same per-lane structure as the structural ones and
+    carry the same evidence contract, so a lane cannot tell — and should not need
+    to — whether a lead came from the source walk or from an upstream artifact.
     """
     lanes = route_leads(facts)
     kinds: dict[str, int] = {}
@@ -609,6 +610,7 @@ def build_briefing(
         *async_boundary_leads(async_composition),
         *adversary_hypothesis_leads(adversary),
         *taint_flow_leads(taint),
+        *ro_reentrancy_leads(read_only_reentrancy),
     ]
     prior_leads, prior_appendix = known_exploit_leads(known_exploits)
     wired.extend(prior_leads)
@@ -628,6 +630,7 @@ def build_briefing(
         "adversary-hypotheses": len(adversary_hypothesis_leads(adversary)),
         "taint-flows": len(taint_flow_leads(taint)),
         "known-exploits": len(prior_leads),
+        "read-only-reentrancy": len(ro_reentrancy_leads(read_only_reentrancy)),
     }
 
     notes: list[str] = []
@@ -720,6 +723,7 @@ def run_lane_briefing(
     known_exploits: dict | None = None,
     adversary: dict | None = None,
     taint: dict | None = None,
+    read_only_reentrancy: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
@@ -733,6 +737,7 @@ def run_lane_briefing(
         facts, model,
         surface_sweep=surface_sweep, async_composition=async_composition,
         known_exploits=known_exploits, adversary=adversary, taint=taint,
+        read_only_reentrancy=read_only_reentrancy,
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
@@ -775,10 +780,11 @@ def briefing_for_lane(briefing: dict, lane: str) -> dict:
 
 # ── upstream artifacts routed into the briefing ─────────────────────────
 #
-# Four producers computed exactly the right thing and nothing read it. Each is
+# Five producers computed exactly the right thing and nothing read it. Each is
 # routed to the lane that owns its hazard, carrying its own evidence — the same
 # fact-not-prose rule the structural leads follow, so a feed that produced
-# nothing contributes nothing rather than a hedged lead. (#3316–#3319, #3324)
+# nothing contributes nothing rather than a hedged lead.
+# (#3316–#3319, #3324, #3391)
 
 
 #: consequence kind → the lane that owns that sink. A multi-consequence
@@ -1067,6 +1073,67 @@ def taint_flow_leads(taint: dict | None) -> list[dict]:
                 "subject": f"{variable} to {sink}",
                 "detail": " to ".join(str(p) for p in (flow.get("path") or [])[:6]),
                 "fragment": " to ".join(str(p) for p in (flow.get("path") or [])[:3]),
+            }],
+        })
+    return out
+
+
+def ro_reentrancy_leads(read_only_reentrancy: dict | None) -> list[dict]:
+    """The read-only-reentrancy surface map as reentrancy-lane leads. (#3391)
+
+    p1 builds a map of view functions whose backing storage is dirty while an
+    external call is in flight, naming the mutating function, the call in the
+    window and the slots written on each side of it. That map is *for* the
+    reentrancy-composition lane, and the lane never received it: the artifact was
+    surfaced as an ``audit://`` resource and nothing routed it, so whether the
+    lane saw it rested on the agent choosing to pull the resource.
+
+    Every entry goes to ``reentrancy-composition`` — the lane that owns this
+    hazard by name — so there is no lane table to route through and no default
+    to fall back to. Risk rides along in ``why`` rather than gating the lead: a
+    ``medium`` read-only-reentrancy surface is still the lane's own subject, and
+    dropping it would hide exactly the map the lane came for.
+    """
+    out: list[dict] = []
+    for entry in _as_rows(read_only_reentrancy, "readOnlyReentrancy"):
+        view_fn = str(entry.get("viewFunction") or "")
+        window = entry.get("dirtyDuring")
+        window = window if isinstance(window, dict) else {}
+        mutating = str(window.get("mutatingFunction") or "")
+        external_call = str(window.get("externalCallInWindow") or "")
+        slots = [str(s) for s in (entry.get("readsSlots") or []) if s]
+        before = [
+            str(s) for s in (window.get("slotsModifiedBeforeCall") or []) if s
+        ]
+        after = [
+            str(s) for s in (window.get("slotsModifiedAfterCall") or []) if s
+        ]
+        risk = str(entry.get("risk") or "")
+        out.append({
+            "lane": "reentrancy-composition",
+            "leadId": f"L-roreentrancy-{view_fn or mutating}".replace(" ", ""),
+            "question": (
+                f"`{view_fn or 'this view'}` reads "
+                f"{', '.join(slots) or 'protocol state'} that "
+                f"`{mutating or 'a mutating function'}` leaves dirty across "
+                f"`{external_call or 'an external call'}`. Reenter through that "
+                f"call and decide what an integrator reading "
+                f"`{view_fn or 'the view'}` mid-window is told."
+            ),
+            "why": (
+                f"read-only reentrancy, risk {risk or 'unrated'}: the view is not "
+                f"the bug, the half-applied write is. Slots written before the "
+                f"call: {', '.join(before) or 'none recorded'}; after: "
+                f"{', '.join(after) or 'none recorded'}"
+            ),
+            "factKind": "read-only-reentrancy",
+            "factIds": [],
+            "evidence": [{
+                "file": str(entry.get("sourceFile") or ""),
+                "line": 0,
+                "subject": f"{view_fn} dirty during {mutating}",
+                "detail": str(entry.get("note") or ""),
+                "fragment": external_call,
             }],
         })
     return out

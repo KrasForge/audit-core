@@ -7,15 +7,36 @@ Auto-populates provenance.json by verifying:
  - Vendored dependencies have local modifications
  - Build compiles (forge build / hardhat compile) — note: a clean compile is
    *not* byte-for-byte reproducibility, which we cannot prove here (#1670)
- - Deployed bytecode retrieval (a true match needs a local reference artifact
-   to diff against, which this build does not have) (#1670)
+ - Deployed bytecode **compared** against the locally compiled runtime artifact
+
+Phase 0 exists to establish how far the audited source can be trusted, and "is
+the source I audited what is actually deployed?" is its ground-truth question.
+For a long time it could not be answered: #1670 found the check structurally
+incapable of returning a positive match — it could retrieve on-chain bytecode
+but had no local reference artifact to diff it against — and shipped the honest
+half of its own two options, renaming the signal to what was really verified.
+
+This is the other half. The local reference *is* produced inside the phase:
+``check_build_reproducible`` already runs ``forge build`` / ``hardhat compile``,
+which writes ``deployedBytecode`` into the build artefacts, and nothing diffed
+it. :func:`compare_runtime_bytecode` now does, after the normalisation such a
+comparison requires (metadata trailer, immutables). Diffyscan runs alongside it
+where installed, as an independent second opinion.
+
+The #1670 honesty contract is unchanged and is the load-bearing part: a
+comparison that **cannot be performed** — no addresses, no RPC, no build, no
+matching artefact, tool absent — still returns ``(False, reason)``. Only an
+actual byte-level comparison may return True. "Retrieved" must never read as
+"matched". (#1670, #3395)
 """
 
 from __future__ import annotations
 
 import itertools
+import json
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core.models import Provenance, SubmoduleEntry, VendoredDep
@@ -421,6 +442,291 @@ def _find_soroban_workspace(repo: Path) -> Path:
     return repo
 
 
+# ── runtime-bytecode comparison (pure core) ─────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class BytecodeComparison:
+    """The outcome of one deployed-vs-compiled runtime comparison.
+
+    A value object: built by :func:`compare_runtime_bytecode` and only read
+    afterwards. ``matched`` is True **only** when two normalised runtime objects
+    were actually compared and were equal; every other outcome — including every
+    "we could not perform the comparison" case — is False with ``reason`` saying
+    which. That asymmetry is the whole point (#1670): a silent false match is
+    the one error this check must never make.
+    """
+
+    matched: bool = False
+    reason: str = ""
+    #: "byte-level" when a real diff ran, "" when none could be performed.
+    method: str = ""
+    #: Bytes compared after normalisation, so a reader can tell a real
+    #: comparison from one that degenerated to two empty strings.
+    comparedBytes: int = 0
+
+
+def strip_0x(code: str) -> str:
+    """Lower-cased hex body of *code*, without any ``0x`` prefix. Pure."""
+    raw = (code or "").strip()
+    if raw[:2].lower() == "0x":
+        raw = raw[2:]
+    return raw.lower()
+
+
+def strip_metadata(runtime_hex: str) -> str:
+    """Drop solc's trailing CBOR metadata blob from a runtime object. Pure.
+
+    solc appends ``<cbor><2-byte big-endian length>`` to the runtime object. The
+    blob holds the ipfs/bzzr hash of the *source metadata*, so it changes with a
+    comment, a file path or a compiler patch release while the executable code
+    is identical. Comparing it would report a mismatch for every target whose
+    deployer compiled from a different directory, which is a false alarm loud
+    enough to make the whole check ignorable.
+
+    An implausible length is left alone rather than trusted: truncating on a
+    bogus trailer would silently shorten *both* sides and could make two
+    different contracts compare equal.
+    """
+    body = strip_0x(runtime_hex)
+    if len(body) < 4:
+        return body
+    try:
+        length = int(body[-4:], 16)
+    except ValueError:
+        return body
+    total = (length + 2) * 2  # nibbles: blob + the 2-byte length suffix
+    if length <= 0 or total >= len(body):
+        return body
+    return body[:-total]
+
+
+def mask_immutables(runtime_hex: str, immutable_refs: object) -> str:
+    """Blank out immutable value slots in a runtime object. Pure.
+
+    ``immutableReferences`` is ``{astId: [{"start": byteOffset, "length": n}]}``
+    in both the Foundry and Hardhat artefact shapes. An immutable is written
+    into the runtime *at construction*, so the compiled artefact carries zeros
+    where the deployed code carries the real value. Comparing those bytes makes
+    every contract with an ``immutable`` field a false mismatch.
+
+    Masking, not deleting, keeps every other byte at its original offset, so a
+    genuine one-byte difference elsewhere still shows up.
+    """
+    body = strip_0x(runtime_hex)
+    if not isinstance(immutable_refs, dict) or not body:
+        return body
+    chars = list(body)
+    for spans in immutable_refs.values():
+        if not isinstance(spans, list):
+            continue
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            try:
+                start = int(span.get("start", -1))
+                length = int(span.get("length", 0))
+            except (TypeError, ValueError):
+                continue
+            if start < 0 or length <= 0:
+                continue
+            for i in range(start * 2, min((start + length) * 2, len(chars))):
+                chars[i] = "-"
+    return "".join(chars)
+
+
+def normalise_runtime(runtime_hex: str, immutable_refs: object = None) -> str:
+    """Runtime object reduced to the bytes that must match. Pure.
+
+    Constructor arguments are deliberately not handled here: they are appended
+    to the *creation* object, never to the runtime one, so comparing runtime
+    code is what removes that problem rather than a rule that compensates for
+    it. (#3395)
+    """
+    return mask_immutables(strip_metadata(runtime_hex), immutable_refs)
+
+
+def compare_runtime_bytecode(
+    on_chain: str, local: str, immutable_refs: object = None,
+) -> BytecodeComparison:
+    """Compare a fetched runtime object against a compiled one. Pure.
+
+    Either side empty means there was nothing to compare, which is reported as
+    a non-comparison and never as a mismatch: "we have no local artefact" and
+    "the deployed code is not the audited code" are different findings, and
+    conflating them would put a false supply-chain alarm in a client report.
+    """
+    fetched = strip_0x(on_chain)
+    compiled = strip_0x(local)
+    if not fetched:
+        return BytecodeComparison(reason="no on-chain runtime bytecode to compare")
+    if not compiled:
+        return BytecodeComparison(
+            reason="no locally compiled runtime artifact to compare against",
+        )
+    a = normalise_runtime(fetched, immutable_refs)
+    b = normalise_runtime(compiled, immutable_refs)
+    if not a or not b:
+        return BytecodeComparison(
+            reason=(
+                "runtime object was empty after stripping the metadata trailer, "
+                "so nothing could be compared"
+            ),
+        )
+    if a == b:
+        return BytecodeComparison(
+            matched=True,
+            reason=(
+                "deployed runtime bytecode matches the locally compiled "
+                "artifact (metadata trailer stripped, immutables masked)"
+            ),
+            method="byte-level",
+            comparedBytes=len(a) // 2,
+        )
+    return BytecodeComparison(
+        reason=(
+            "MISMATCH: deployed runtime bytecode differs from the locally "
+            "compiled artifact after normalisation. The audited source is not "
+            "what is deployed"
+        ),
+        method="byte-level",
+        comparedBytes=max(len(a), len(b)) // 2,
+    )
+
+
+#: Markers a diffyscan run prints for each verdict. The parse is deliberately
+#: total-or-nothing: anything that matches neither list is ``undetermined``, and
+#: an undetermined diffyscan changes no conclusion. It is a second opinion
+#: beside :func:`compare_runtime_bytecode`, never the thing that sets
+#: ``matched`` — #3249 already established that diffyscan's free-text output
+#: cannot soundly be turned into a claim, and a wrongly-parsed "matched" is the
+#: exact failure #1670 protected against. (#3395)
+_DIFFYSCAN_MATCH = ("fully matched", "bytecode matched", "sources are identical")
+_DIFFYSCAN_MISMATCH = ("not matched", "mismatch", "bytecode differs", "differences found")
+
+
+def parse_diffyscan(raw: str) -> tuple[str, str]:
+    """``(verdict, evidence)`` from diffyscan output. Pure.
+
+    ``verdict`` is ``"match"``, ``"mismatch"`` or ``"undetermined"``. A
+    mismatch marker wins over a match marker: diffyscan reports per contract, so
+    output containing both means at least one contract did not match, and the
+    loud reading is the safe one.
+    """
+    text = (raw or "").lower()
+    if not text.strip():
+        return "undetermined", "diffyscan produced no output"
+    for marker in _DIFFYSCAN_MISMATCH:
+        if marker in text:
+            return "mismatch", f"diffyscan output contains {marker!r}"
+    for marker in _DIFFYSCAN_MATCH:
+        if marker in text:
+            return "match", f"diffyscan output contains {marker!r}"
+    return "undetermined", (
+        "diffyscan ran but its verdict could not be read from the output; see "
+        "the saved raw output"
+    )
+
+
+# ── local build-artefact lookup (I/O) ───────────────────────────────────────
+
+
+#: Where a compiled runtime object lives in each artefact shape. Foundry nests
+#: it under ``deployedBytecode.object``; Hardhat writes a bare hex string at
+#: ``deployedBytecode``.
+def _artifact_runtime(data: dict) -> tuple[str, object]:
+    """``(runtime hex, immutableReferences)`` from one build artefact. Pure."""
+    deployed = data.get("deployedBytecode")
+    if isinstance(deployed, dict):
+        obj = deployed.get("object")
+        return (obj if isinstance(obj, str) else ""), deployed.get(
+            "immutableReferences",
+        )
+    if isinstance(deployed, str):
+        return deployed, data.get("immutableReferences")
+    return "", None
+
+
+def find_local_runtime(repo: Path, contract: str) -> tuple[str, object, str]:
+    """Locate the compiled runtime object for *contract*. The I/O shell.
+
+    Returns ``(runtime hex, immutableReferences, artifact path)``, all empty
+    when no artefact was found — which is a non-comparison, not a mismatch.
+    ``contract`` is the ``scope.chains[].addresses`` label, which is
+    conventionally the contract name; a label that names no artefact simply
+    finds nothing rather than matching some other contract by accident.
+    """
+    name = str(contract or "").strip()
+    if not name or not repo.is_dir():
+        return "", None, ""
+    # Accept a fully-qualified forge name ("src/Vault.sol:Vault") and a bare
+    # one; the artefact file is always "<Contract>.json".
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1]
+    name = name.rsplit("/", 1)[-1].removesuffix(".sol")
+    for root in (repo / "out", repo / "artifacts"):
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob(f"{name}.json")):
+            if ".dbg." in path.name:
+                continue
+            try:
+                data = json.loads(path.read_text(errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            runtime, refs = _artifact_runtime(data)
+            if strip_0x(runtime):
+                try:
+                    rel = str(path.relative_to(repo))
+                except ValueError:
+                    rel = path.name
+                return runtime, refs, rel
+    return "", None, ""
+
+
+def _run_diffyscan_p0(
+    repo: Path, address: str, rpc_url: str, output_dir: Path | None,
+) -> tuple[str, str]:
+    """Run diffyscan for the p0 provenance question. ``(verdict, evidence)``.
+
+    A thin p0-side driver rather than a reuse of p1's ``_run_diffyscan``: that
+    one returns raw text for a *similarity* note and p0 needs a verdict. The
+    binary is the same and it is now registered for both phases, so the
+    pre-flight installs it for the phase whose question it answers. (#3395)
+    """
+    if not which("diffyscan"):
+        return "undetermined", "diffyscan not installed"
+    import tempfile
+
+    # System temp, never the audited repo: a read-only checkout raises, and a
+    # writable one is left with a stray config visible to every detector
+    # walking the tree. Same reasoning as p1's copy. (#3139)
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False,
+        ) as fh:
+            json.dump({"contracts": {address: ""}, "rpc_url": rpc_url}, fh)
+            config_path = fh.name
+    except OSError as exc:
+        return "undetermined", f"diffyscan config could not be written ({exc})"
+    try:
+        result = _run(
+            ["diffyscan", "--config", config_path], cwd=repo, timeout=120,
+        )
+        raw = (result.stdout or "") + (result.stderr or "")
+        save_raw(output_dir, f"diffyscan-p0-{_slug_addr(address)}", raw)
+        return parse_diffyscan(raw)
+    finally:
+        Path(config_path).unlink(missing_ok=True)
+
+
+def _slug_addr(address: str) -> str:
+    """Filename-safe stem for an address out of the untrusted scope.json."""
+    return re.sub(r"[^0-9a-zA-Z]+", "-", str(address or ""))[:24].strip("-") or "unnamed"
+
+
 # ── deployed bytecode verification ──────────────────────────────────────────
 
 
@@ -439,16 +745,27 @@ def verify_deployed_bytecode(
     framework: str,
     *,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> tuple[bool, str]:
     """Fetch on-chain bytecode and report whether it matches build artifacts.
 
-    Returns (matched, notes). We can *retrieve* on-chain bytecode, but this
-    build has no local reference artifact to diff it against, so a genuine
-    match cannot be confirmed here. ``matched`` is therefore only ever True
-    when a real comparison was performed; when bytecode is merely retrieved we
-    return (False, note) so callers do not mistake "retrieved" for "matched".
-    If no addresses are provided this is a source-only audit and we likewise
-    return (False, explanation) so callers can surface it properly. (#1670)
+    Returns ``(matched, notes)``. ``matched`` is True only when a real
+    byte-level comparison ran and every compared address agreed: the fetched
+    runtime object is diffed against the runtime object the phase's own build
+    step compiled, after stripping solc's metadata trailer and masking
+    immutables (see :func:`compare_runtime_bytecode`).
+
+    Every non-comparable case still returns ``(False, reason)`` — no addresses,
+    no RPC, no ``cast``, no build artefact for that label, an address with no
+    code. "Retrieved" must never read as "matched", which is the #1670 contract
+    this extends rather than replaces. A source-only audit keeps its explicit
+    "deferred to post-deployment" note. (#1670, #3395)
+
+    Diffyscan runs beside the local diff where installed and is reported as a
+    second opinion. It can contradict a local match — a contradiction is worth
+    reading and costs only an unconfirmed verdict — but it can never *produce*
+    one: its output is free text, and a wrongly-parsed "matched" is exactly the
+    silent failure this check exists to prevent.
 
     Every chain with addresses is processed (not just the first), and the
     per-chain notes are aggregated into the returned string. (#1750)
@@ -463,6 +780,13 @@ def verify_deployed_bytecode(
         )
 
     notes: list[str] = []
+    # A run-wide tally, because "matched" is a claim about the whole target: one
+    # address that could not be compared makes the target's answer unconfirmed,
+    # and one that mismatched makes it a finding. Only "at least one real
+    # comparison ran AND none failed to be comparable AND none mismatched"
+    # earns True.
+    compared = 0
+    failures = 0
     for raw_chain in _as_list(_as_dict(scope).get("chains")):
         chain = _as_dict(raw_chain)
         addrs = _as_dict(chain.get("addresses"))
@@ -474,7 +798,10 @@ def verify_deployed_bytecode(
             continue
 
         if framework == "soroban":
-            # Stellar: use `stellar contract info` if available
+            # Stellar: use `stellar contract info` if available. The Soroban
+            # side stays retrieval-only — `stellar contract info` prints an
+            # interface summary, not the deployed WASM, so there is no object to
+            # diff. Saying so is the honest answer; inventing one is not.
             if not which("stellar"):
                 return False, "stellar-cli not found: cannot verify on-chain WASM"
             fetched = True
@@ -489,10 +816,11 @@ def verify_deployed_bytecode(
                 if result.returncode != 0 or not result.stdout.strip():
                     notes.append(f"Could not fetch contract info for {label} ({addr})")
                     fetched = False
+            failures += 1  # no WASM diff is available on this path
             if fetched:
                 notes.append(
                     "on-chain contract info retrieved for "
-                    f"'{name}'; no local artifact to compare (match not verified)",
+                    f"'{name}'; no deployed WASM object to diff (match not verified)",
                 )
             continue
 
@@ -504,8 +832,8 @@ def verify_deployed_bytecode(
                 f"No rpcUrl for chain '{name}'. "
                 "Add rpcUrl to scope.json chains[] for bytecode verification",
             )
+            failures += 1
             continue
-        retrieved = True
         for label, addr in addrs.items():
             # The address comes from the (untrusted) scope.json; pass it after a
             # `--` separator so an address like ``--rpc-url``/``-h`` is treated as
@@ -525,21 +853,78 @@ def verify_deployed_bytecode(
                     f"Could not fetch bytecode for {label} ({addr}) on '{name}': "
                     f"cast exited {result.returncode}",
                 )
-                retrieved = False
+                failures += 1
                 continue
             on_chain = (result.stdout or "").strip()
             if not on_chain or on_chain == "0x":
                 notes.append(f"No deployed bytecode at {addr} on {name}")
-                retrieved = False
-        if retrieved:
+                failures += 1
+                continue
+
+            # The local reference the #1670 docstring said did not exist: the
+            # phase's own `check_build_reproducible` compiled it moments ago.
+            local, refs, artifact = find_local_runtime(repo, label)
+            outcome = compare_runtime_bytecode(on_chain, local, refs)
+            if outcome.method != "byte-level":
+                notes.append(
+                    f"{label} ({addr}) on '{name}': bytecode retrieved but NOT "
+                    f"compared. {outcome.reason}. Run the build first "
+                    f"(forge build / hardhat compile) and make sure "
+                    f"scope.chains[].addresses names the contract",
+                )
+                failures += 1
+                continue
+            compared += 1
+            if not outcome.matched:
+                failures += 1
             notes.append(
-                "on-chain bytecode retrieved for "
-                f"'{name}'; no local artifact to compare (match not verified)",
+                f"{label} ({addr}) on '{name}' vs {artifact}: {outcome.reason} "
+                f"({outcome.comparedBytes} bytes compared)",
             )
+
+            # Second opinion. It cannot make a match, only unmake one.
+            verdict, evidence = _run_diffyscan_p0(repo, str(addr), rpc, output_dir)
+            if verdict == "mismatch" and outcome.matched:
+                failures += 1
+                notes.append(
+                    f"diffyscan DISAGREES for {label}: {evidence}. The local "
+                    f"diff matched, so the match is reported as unconfirmed "
+                    f"until the disagreement is resolved",
+                )
+            elif verdict != "undetermined":
+                notes.append(f"diffyscan {verdict} for {label}: {evidence}")
 
     if not notes:
         return False, "No chains with addresses found"
-    return False, " | ".join(notes)
+    matched = compared > 0 and failures == 0
+    if not matched and compared:
+        notes.append(
+            "overall: NOT confirmed. At least one address was not compared or "
+            "did not match, so the target's deployed code is not established "
+            "as the audited source",
+        )
+    return matched, " | ".join(notes)
+
+
+def _bytecode_status(scope: dict, matched: bool, notes: str) -> str:
+    """Four-state provenance of the bytecode check. Pure.
+
+    The boolean alone made three different situations look identical in the
+    rendered report: a real mismatch (the finding this check exists to catch), a
+    comparison that could not be performed, and a source-only audit where there
+    is nothing to compare yet. ``deployedBytecodeMatch: false`` was the answer
+    to all three. Mirrors ``commitVerificationStatus``. (#1670, #3395)
+
+    * ``matched``      — a byte-level diff ran and agreed.
+    * ``mismatch``     — a byte-level diff ran and disagreed.
+    * ``not-compared`` — addresses exist but no comparison could be performed.
+    * ``not-deployed`` — no on-chain address, so the question is not yet live.
+    """
+    if matched:
+        return "matched"
+    if not _has_deployment_addresses(scope):
+        return "not-deployed"
+    return "mismatch" if "MISMATCH:" in (notes or "") else "not-compared"
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -703,13 +1088,23 @@ def run_provenance_check(
     _log(f"build reproducible: {reproducible} ({build_notes})")
 
     # ── deployed bytecode verification ──────────────────────────────────
+    #
+    # Runs after the build on purpose: `check_build_reproducible` above is what
+    # writes the local runtime artefact this diffs against, so ordering is the
+    # difference between a real comparison and "no local artifact". (#3395)
     matched, bytecode_notes = verify_deployed_bytecode(
-        repo, scope, framework, skip_tools=skip_tools,
+        repo, scope, framework, skip_tools=skip_tools, output_dir=output_dir,
     )
     prov.deployedBytecodeMatch = matched
+    prov.deployedBytecodeStatus = _bytecode_status(
+        scope, matched, bytecode_notes,
+    )
     if bytecode_notes:
         prov.notes = (prov.notes + "\n" + bytecode_notes).strip()
-    _log(f"deployed bytecode match: {matched}")
+    _log(
+        f"deployed bytecode match: {matched} "
+        f"(status={prov.deployedBytecodeStatus})"
+    )
 
     _log("done")
     return prov

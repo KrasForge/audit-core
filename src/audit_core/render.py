@@ -227,10 +227,24 @@ def _render_provenance(d: dict) -> str:
     # An explicit null `notes` is a legal unfilled placeholder; `"x" in None`
     # raised and took the whole provenance page with it. (#2466)
     notes = d.get("notes") or ""
-    if bytecode_match:
-        parts.append("**Deployed Bytecode Match:** Yes")
-    elif "Source-only audit" in notes:
+    # Prefer the four-state field: "a mismatch was found", "the comparison could
+    # not be performed" and "there is nothing deployed yet" all rendered as a
+    # bare "No", which is the one distinction a client needs from this line.
+    # Fall back to the boolean + notes for an artefact written before #3395.
+    status = d.get("deployedBytecodeStatus") or ""
+    if status == "matched" or (not status and bytecode_match):
+        parts.append("**Deployed Bytecode Match:** Yes (byte-level comparison)")
+    elif status == "mismatch":
+        parts.append(
+            "**Deployed Bytecode Match:** NO. Deployed code differs from the "
+            "audited source",
+        )
+    elif status == "not-deployed" or "Source-only audit" in notes:
         parts.append("**Deployed Bytecode Match:** N/A (source-only audit)")
+    elif status == "not-compared":
+        parts.append(
+            "**Deployed Bytecode Match:** not compared (unknown, not clean)",
+        )
     else:
         parts.append("**Deployed Bytecode Match:** No")
 

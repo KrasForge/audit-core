@@ -19,6 +19,7 @@
   "generatedFiles": [],
   "buildReproducible": false,
   "deployedBytecodeMatch": false,
+  "deployedBytecodeStatus": "not-deployed",
   "degraded": false,
   "completeness": 1.0,
   "notes": ""

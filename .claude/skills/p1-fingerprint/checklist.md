@@ -43,6 +43,8 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+An entry marked **only when** carries a *target-side* precondition: it is **N/A** unless that condition holds, and it reconciles as N/A for free. Run `tools_report(repo=...)` / `audit-core tools --repo <repo>` and it answers each one against this target instead of leaving it to you.
+
 - [ ] `aptos` (Aptos CLI (Move)) — install: `curl -fsSL https://aptos.dev/scripts/install_cli.py | python3`
 - [ ] `bulloak` (Bulloak) — install: `cargo install bulloak`
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
@@ -53,12 +55,12 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cloc` (cloc) — install: `npm install -g cloc`
 - [ ] `cosmwasm-check` (cosmwasm-check) — install: `cargo install cosmwasm-check`
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
-- [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `evmole` (EVMole) — install: `pip install evmole`
+- [ ] `ethersolve` (Ethersolve) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pipx install evm-cfg-builder && pipx inject evm-cfg-builder 'setuptools<81'   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `git-cliff` (git-cliff) — install: `cargo install git-cliff`
-- [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `heimdall` (Heimdall) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
