@@ -218,7 +218,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (18 + 72 scanners)
+### `p3`: Automated triage (19 + 72 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection

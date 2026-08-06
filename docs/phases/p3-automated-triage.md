@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (18 tools, or 34 counting the
+`set_phase("p3")` keeps the orchestration group visible (19 tools, or 35 counting the
 always-on `core` utilities) and hides the 72 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
@@ -112,6 +112,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `coverage_analysis` | Line / branch / function coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
 | `solql_query` | SolQL-lite declarative detectors over the AST fact schema, each finding carrying the facts its rule fired on, writes `solql.json` and folds into `static-analysis.json` |
 | `negative_space` | The missing-mechanism family by negation-as-failure (stuck value, permanent lock, dead write, uninitialized read, unguarded sink, missing staleness check, unpausable mutation), writes `negative-space.json` and folds into `static-analysis.json` |
+| `monotonicity` | Per-variable monotonicity over the transition relation: `non-decreasing` / `non-increasing` verdicts become Houdini candidates, a name that promises a direction the code does not hold becomes a p4 lead, and a decided direction lowers to a p10 monitor seed, writes `monotonicity.json` |
 | `detector_benchmark` | Precision / recall of every source-level detector over the labeled corpus |
 
 **The `p3-scan:*` scanner sub-groups (72).** Because Phase 3 alone owns the scanner
