@@ -1,6 +1,6 @@
 ---
 name: p3-triage-crypto
-description: Phase 3 subphase — the cryptography & cross-chain static detectors (the p3-scan:crypto gating group). Covers crypto precompiles / ZK verifiers / Fiat-Shamir transcripts, cross-chain messaging, Uniswap-V4 hooks, restaking, intents, transient storage, and Vyper-specific checks. Use for a targeted re-run of just these detectors on a target that does on-chain crypto or cross-domain composition; the full triage runs them via scan_all in p3-triage.
+description: Phase 3 subphase — the cryptography & cross-chain static detectors (the p3-scan:crypto gating group). Covers crypto precompiles / ZK verifiers / Fiat-Shamir transcripts, cross-chain messaging, Uniswap-V4 hooks, restaking, intents, transient storage, EIP-4844 blob opcodes, and Vyper-specific checks. Use for a targeted re-run of just these detectors on a target that does on-chain crypto or cross-domain composition; the full triage runs them via scan_all in p3-triage.
 ---
 
 # Phase 3 subphase — cryptography & cross-chain detectors
@@ -19,14 +19,14 @@ Findings fold into `p3_automated_triage/static-analysis.json`; triage via the
 
 The target does on-chain cryptography or cross-domain composition — crypto precompiles /
 ZK verifiers / Fiat-Shamir, cross-chain messaging, Uniswap-V4 hooks, restaking, intents,
-transient storage, Vyper. If none are in the fingerprint, this group is N/A (record why).
+transient storage, EIP-4844 blob opcodes, Vyper. If none are in the fingerprint, this group is N/A (record why).
 
 > **Cross-chain messaging is not in this group.** The two cross-chain-messaging
 > detectors — `bridge_scan` and `l2_scan` — are gated to **`p3-scan:core`**, so they
 > are invisible under `set_phase("p3-scan:crypto")`. For a bridge / L2 target run
 > `set_phase("p3-scan:core")` (or `set_phase("p3")` + `scan_all`) instead; this
 > group covers the crypto-primitive side — precompiles, ZK verifiers, Fiat-Shamir,
-> hooks, restaking, intents, transient storage, Vyper. (#2812)
+> hooks, restaking, intents, transient storage, EIP-4844 blob opcodes, Vyper. (#2812)
 
 
 ## Completeness

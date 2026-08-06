@@ -103,23 +103,23 @@ and the skeleton (fewer code-reading tokens).
 
 Every tool is tagged into a group by the `Phase N` marker in its docstring
 (`mcp_phases.group_for`): one group per phase (`p0`..`p10`), plus a `core` group
-for the always-visible utilities. Phase 3 is the one fat phase. Its 70
+for the always-visible utilities. Phase 3 is the one fat phase. Its 72
 source-level `*_scan` producers split by vulnerability domain into four
 **`p3-scan:*` sub-groups**, so `p3` itself stays a small orchestration set:
 
 | Sub-group | Domain it buckets |
 |---|---|
 | `p3-scan:core` | General Solidity vuln classes (access, arithmetic, oracle, DoS, MEV, storage, …) |
-| `p3-scan:erc` | Token / vault / permit standards (ERC-20, 4626/7540, Permit2, xERC20, NFT, …) |
+| `p3-scan:erc` | Token / vault / permit standards (ERC-20, 4626/7540, Permit2, xERC20, NFT, 777, …) |
 | `p3-scan:aa` | Account-abstraction & smart accounts (4337, 6900/7579, 7702, Safe modules, …) |
-| `p3-scan:crypto` | Precompiles / ZK / cross-chain / hooks / restaking / intents |
+| `p3-scan:crypto` | Precompiles / ZK / cross-chain / hooks / restaking / intents, plus EVM-opcode semantics (EIP-1153, EIP-4844) |
 
 Call `set_phase(<selector>)` to narrow the live tool registry to a phase.
 The selector is comma/space-separated and accepts a phase (`p0`..`p10`), a
 sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate:
 
 ```text
-set_phase("p3")           → p3 orchestration + core  (the 70 scanners hide)
+set_phase("p3")           → p3 orchestration + core  (the 72 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
 set_phase("all")          → restore the full 240-tool surface
@@ -217,7 +217,7 @@ disk, and also exposed by the MCP server as resources at `audit://<name>`
 
 ## Detectors & the CLI/MCP parity guarantee
 
-The 70 source-level detectors are the `*_scan` producers that fold their
+The 72 source-level detectors are the `*_scan` producers that fold their
 findings into `p3_automated_triage/static-analysis.json`. `scan_all` runs 60 of
 them together as a zero-false-positive sweep. See
 [detectors.md](detectors.md) for the family-by-family list.

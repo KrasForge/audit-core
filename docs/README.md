@@ -21,7 +21,7 @@ framework itself makes no LLM API calls.
 | [CLI reference](cli-reference.md) | Every `audit-core` subcommand (core + pack), grouped by phase, with args and examples |
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
 | [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
-| [Detectors](detectors.md) | The 70 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
+| [Detectors](detectors.md) | The 72 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
 | [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it is caught across the pipeline: detector, review lane, dynamic/formal, economic |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |

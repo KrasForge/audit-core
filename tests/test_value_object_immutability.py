@@ -35,6 +35,7 @@ from audit_core.phases.p3_automated_triage.backward_slice import (
     BackwardSlice,
     ConeVariable,
 )
+from audit_core.phases.p3_automated_triage.blob_scan import BlobIssue
 from audit_core.phases.p3_automated_triage.correlation_rules import (
     CorrelationDecision,
     CorrelationResult,
@@ -43,6 +44,7 @@ from audit_core.phases.p3_automated_triage.detector_benchmark import (
     BenchmarkResult,
     ShapeMetric,
 )
+from audit_core.phases.p3_automated_triage.erc777_scan import Erc777Issue
 from audit_core.phases.p3_automated_triage.reentrancy_pass import ReentrancyFinding
 from audit_core.phases.p3_automated_triage.rounding_scan import RoundingIssue, RoundingSite
 from audit_core.phases.p3_automated_triage.taint_constraints import (
@@ -120,6 +122,9 @@ VALUE_OBJECTS = [
     Site,
     # The reference differential's captured observation (#3371).
     Observation,
+    # The two Phase-3 EVM-semantics / ERC-777 detector records (#3373, #3374).
+    BlobIssue,
+    Erc777Issue,
 ]
 
 

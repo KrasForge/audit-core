@@ -52,10 +52,10 @@ ALWAYS_ON_TOOLS = frozenset({
 _P3_SCAN_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("aa", ("aa_scan", "aa_ext", "modular_account", "account_compat",
             "account_sig", "safe_module", "eip7702")),
-    ("erc", ("erc20", "erc2771", "erc3009", "permit", "vault", "token",
-             "xerc20", "tba", "signature", "nft")),
+    ("erc", ("erc20", "erc2771", "erc3009", "erc777", "permit", "vault",
+             "token", "xerc20", "tba", "signature", "nft")),
     ("crypto", ("precompile_crypto", "fiat_shamir", "checkpoint", "transient",
-                "zk", "cross_chain", "hook", "restaking", "intent",
+                "blob", "zk", "cross_chain", "hook", "restaking", "intent",
                 "attested", "vyper", "code_hygiene", "process_defect",
                 "composability", "integration_packs")),
 )

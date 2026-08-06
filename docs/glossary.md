@@ -313,8 +313,8 @@ severity, `locations` = file+region) for GitHub code scanning / CI, via `export_
 ### `scan_all`
 
 The one-shot MCP tool / `scan-all` subcommand that runs the curated
-zero-false-positive detector modules together as a single sweep: 60 of the 67
-gated `*_scan` detectors. The 7 standalone passes (`vyper-scan`,
+zero-false-positive detector modules together as a single sweep: 63 of the 72
+gated `*_scan` detectors. The 9 standalone passes (`vyper-scan`,
 `code-hygiene-scan`, `process-defect-scan`, `pause-coverage-scan`,
 `spec-conformance-scan`, `taint-scan`, `interval-scan`, `conservation-scan`,
 `effect-scan`) are kept out so the aggregate stays

@@ -89,6 +89,8 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
     ("array-length-scan", "array_length_scan", "scan_findings"),
     ("codeless-call-scan", "codeless_call_scan", "scan_findings"),
     ("stuck-value-scan", "stuck_value_scan", "scan_findings"),
+    ("blob-scan", "blob_scan", "scan_findings"),
+    ("erc777-scan", "erc777_scan", "scan_findings"),
 )
 # NOTE: a few source-level detectors expose scan_findings() but are deliberately
 # NOT in _PASSES, so the aggregate stays a zero-false-positive vulnerability
