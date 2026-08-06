@@ -216,6 +216,43 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      produced_by="privilege-minimization"),
             Artifact("allocation", "p2_threat_modeling", "review-allocation.json",
                      produced_by="review-allocation"),
+            # The surface map p1 builds *for* the reentrancy-composition lane.
+            # It was surfaced as an `audit://` resource and routed to nothing,
+            # so whether the lane that owns the hazard ever saw it rested on the
+            # agent choosing to pull the resource. (#3391)
+            Artifact("read_only_reentrancy", "p1_fingerprinting",
+                     "read-only-reentrancy.json", required=True,
+                     produced_by="read-only-reentrancy"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 5B.5 — the weird-token differential harness. #3301's own body states
+    # the dependency ("depends on token_compatibility_matrix to decide WHICH
+    # dimensions apply, rather than running every mock blindly") and nothing
+    # declared it, so the harness read only the aggregate copy and a run of the
+    # dedicated producer routed nothing. Both homes of the matrix are declared;
+    # neither is `required`, because the routing decision is already reported in
+    # the artifact itself — `matrixSource` names which artifact answered and
+    # `summary.routedByMatrix` is False for the blind fallback, so "no matrix
+    # reached us" is legible without a degrade stamp. (#3391)
+    "differential_harness": PhaseInputSpec(
+        key="differential_harness",
+        output_phase="p5_dynamic_analysis",
+        output_file="differential-harness.json",
+        cli_handler="_cmd_differential_harness",
+        mcp_tool="differential_harness",
+        artifacts=(
+            Artifact("token_compat", "p1_fingerprinting",
+                     "token-compatibility.json",
+                     produced_by="token-compatibility-matrix"),
+            Artifact("composability", "p1_fingerprinting", "composability.json",
+                     produced_by="composability-scan"),
+            # The lowered p2 scenarios the harness replays against each token
+            # pair (#3320). Also undeclared, and for the same reason the matrix
+            # was: an input read by both entrypoints but named in neither spec
+            # is one a later edit can drop from one side alone.
+            Artifact("seeds", "p5_dynamic_analysis", "scenario-seeds.json",
+                     produced_by="scenario-seeds"),
         ),
         gate=GATE_DEGRADE,
     ),

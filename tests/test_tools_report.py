@@ -5,13 +5,27 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from audit_core.tools_report import (
+    APPLICABILITY,
+    NOT_APPLICABLE,
     PHASE_LABELS,
     TOOLS,
+    UNCONDITIONAL,
+    UNDETERMINED,
+    TargetFacts,
+    ToolSpec,
     _startup_failure,
     format_report,
     probe_tools,
     report_dict,
+    target_facts,
+    tool_applicability,
 )
+
+#: The p1 bytecode suite: recovers from bytecode what source already states, so
+#: it applies only to a source-less target. Ethpector and Erever are named in
+#: the same breath upstream but were retired from this registry, so the live
+#: suite is these four. (#3393)
+BYTECODE_SUITE = ("heimdall", "evmole", "evm-cfg-builder", "ethersolve")
 
 
 class TestRegistry:
@@ -115,7 +129,12 @@ class TestProbe:
     def test_record_shape(self):
         with patch("audit_core.tools_report.which", return_value=False):
             r = probe_tools()[0]
-        assert set(r) == {"name", "binary", "category", "phases", "available", "install"}
+        assert set(r) == {
+            "name", "binary", "category", "phases", "available", "install",
+            # The second, independent axis: availability is about the machine,
+            # applicability about the target. (#3393)
+            "appliesWhen", "applicability", "applicabilityReason",
+        }
 
 
 class TestReportDict:
@@ -267,3 +286,191 @@ class TestDeepProbe:
             rows = probe_tools(deep=True)
         path_probed = {t.binary for t in TOOLS if not t.module}
         assert all(r["available"] for r in rows if r["binary"] in path_probed)
+
+
+# ── target applicability (#3393) ───────────────────────────────────────────
+
+
+class TestBytecodeSuitePrecondition:
+    """The bytecode tools carry a stated source-availability precondition.
+
+    They recover selectors, ABIs, CFGs and pseudocode *from bytecode*, which is
+    exactly what a source-shipping target does not need. Nothing expressed that:
+    the guards are `which(...)`/import probes, i.e. availability, so the
+    generated p1 checklist listed them flat and an auditor on a contest repo
+    hand-reconciled the same entries as N/A on every single run.
+    """
+
+    def test_every_bytecode_tool_states_its_precondition(self):
+        for binary in BYTECODE_SUITE:
+            spec = next(t for t in TOOLS if t.binary == binary)
+            assert spec.applies_when == "bytecode-only", binary
+            assert spec.applies_when in APPLICABILITY
+
+    def test_the_whole_bytecode_category_is_conditional(self):
+        # If a bytecode tool is ever added without the tag, the checklist goes
+        # back to listing it flat — so hold the category, not a name list.
+        for spec in TOOLS:
+            if spec.category == "Bytecode":
+                assert spec.applies_when == "bytecode-only", spec.binary
+
+    def test_the_rest_of_the_registry_stays_unconditional(self):
+        for spec in TOOLS:
+            if spec.category != "Bytecode":
+                assert spec.applies_when == "", spec.binary
+
+
+class TestToolApplicability:
+    _BYTECODE = ToolSpec("X", "x", "Bytecode", ("p1",),
+                         applies_when="bytecode-only")
+    _PLAIN = ToolSpec("Y", "y", "Static analysis", ("p3",))
+
+    def test_an_unconditional_tool_is_never_gated(self):
+        verdict, reason = tool_applicability(self._PLAIN, None)
+        assert verdict == UNCONDITIONAL
+        assert reason == ""
+
+    def test_source_available_reconciles_to_not_applicable(self):
+        facts = TargetFacts(source_available=True, source_files=6,
+                            evidence="6 in-scope Solidity source file(s)")
+        verdict, reason = tool_applicability(self._BYTECODE, facts)
+        assert verdict == NOT_APPLICABLE
+        assert "6 in-scope Solidity source file(s)" in reason
+
+    def test_a_bytecode_only_target_still_runs_the_suite(self):
+        facts = TargetFacts(source_available=False, onchain_addresses=1,
+                            evidence="no in-scope Solidity source file under x")
+        verdict, reason = tool_applicability(self._BYTECODE, facts)
+        assert verdict == "applicable"
+        assert "no source was found" in reason
+
+    def test_no_target_is_undetermined_not_applicable_and_not_na(self):
+        """"we did not look" must never read as "it does not apply"."""
+        verdict, reason = tool_applicability(self._BYTECODE, None)
+        assert verdict == UNDETERMINED
+        assert "no target was supplied" in reason
+
+    def test_an_unknown_condition_key_refuses_to_guess(self):
+        spec = ToolSpec("Z", "z", "Bytecode", ("p1",), applies_when="martian")
+        verdict, _ = tool_applicability(spec, TargetFacts(source_available=True))
+        assert verdict == UNDETERMINED
+
+
+class TestTargetFacts:
+    def test_a_repo_with_solidity_is_source_available(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Vault.sol").write_text("contract V {}")
+        facts = target_facts(tmp_path)
+        assert facts.source_available is True
+        assert facts.source_files == 1
+
+    def test_a_repo_with_no_contract_source_is_bytecode_only(self, tmp_path):
+        (tmp_path / "README.md").write_text("# deployed only")
+        facts = target_facts(tmp_path, {"chains": [
+            {"addresses": {"Vault": "0x" + "ab" * 20}},
+        ]})
+        assert facts.source_available is False
+        assert facts.onchain_addresses == 1
+
+    def test_scope_narrows_the_source_scan(self, tmp_path):
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "Vault.t.sol").write_text("contract T {}")
+        # Only test sources: the shared selector drops them, so this is a
+        # target that ships no protocol source.
+        assert target_facts(tmp_path).source_available is False
+
+    def test_no_repo_reports_no_source_with_the_reason(self):
+        facts = target_facts(None)
+        assert facts.source_available is False
+        assert "no repository supplied" in facts.evidence
+
+
+class TestAutoReconciliation:
+    """The auditor does not hand-answer the bytecode block on every run."""
+
+    def test_report_marks_the_suite_na_on_a_source_available_target(
+        self, tmp_path,
+    ):
+        (tmp_path / "Vault.sol").write_text("contract V {}")
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
+            d = report_dict(target=target_facts(tmp_path))
+        rows = {r["binary"]: r for r in d["tools"]}
+        for binary in BYTECODE_SUITE:
+            assert rows[binary]["applicability"] == NOT_APPLICABLE, binary
+            assert "ships source" in rows[binary]["applicabilityReason"]
+        assert d["notApplicable"] == len(BYTECODE_SUITE)
+        p1 = next(s for s in d["phaseSummary"] if s["phase"] == "p1")
+        assert set(BYTECODE_SUITE) <= set(p1["notApplicableTools"])
+        assert p1["undeterminedTools"] == []
+
+    def test_a_bytecode_only_target_reconciles_them_as_expected_to_run(
+        self, tmp_path,
+    ):
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._importable", return_value=True):
+            d = report_dict(target=target_facts(tmp_path))
+        rows = {r["binary"]: r for r in d["tools"]}
+        for binary in BYTECODE_SUITE:
+            assert rows[binary]["applicability"] == "applicable", binary
+        assert d["notApplicable"] == 0
+
+    def test_availability_is_not_rewritten_by_applicability(self, tmp_path):
+        """A tool that is both absent and N/A is still absent: a target fact
+        must not overwrite an environment fact."""
+        (tmp_path / "Vault.sol").write_text("contract V {}")
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
+            d = report_dict(target=target_facts(tmp_path))
+        p1 = next(s for s in d["phaseSummary"] if s["phase"] == "p1")
+        assert set(BYTECODE_SUITE) <= set(p1["missingTools"])
+        assert len(p1["availableTools"]) + len(p1["missingTools"]) == p1["total"]
+
+    def test_without_a_target_the_report_says_undetermined(self):
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
+            d = report_dict()
+        rows = {r["binary"]: r for r in d["tools"]}
+        assert rows["heimdall"]["applicability"] == UNDETERMINED
+        assert d["target"] is None
+        p1 = next(s for s in d["phaseSummary"] if s["phase"] == "p1")
+        assert set(BYTECODE_SUITE) <= set(p1["undeterminedTools"])
+
+    def test_the_text_report_states_the_condition_and_the_verdict(
+        self, tmp_path,
+    ):
+        (tmp_path / "Vault.sol").write_text("contract V {}")
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
+            text = format_report(target=target_facts(tmp_path))
+        assert "only when: the target ships no source" in text
+        assert "N/A for this target: " in text
+        assert "reconciled N/A for this target" in text
+
+    def test_an_na_tool_gets_no_install_hint(self, tmp_path):
+        """Telling an auditor to install a decompiler for a repo that ships
+        source is the noise this gating removes."""
+        (tmp_path / "Vault.sol").write_text("contract V {}")
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
+            text = format_report(target=target_facts(tmp_path))
+        assert "install: curl -L https://get.heimdall.rs" not in text
+        # ... while a genuinely missing, applicable tool still gets one.
+        assert "install: pipx install mythril" in text
+
+
+class TestDiffyscanIsAPhaseZeroTool:
+    def test_diffyscan_is_tagged_p0_as_well_as_p1(self):
+        # "is the source I audited what is actually deployed?" is Phase 0's
+        # ground-truth question and diffyscan is the tool that answers it, but
+        # it was tagged p1 only — so the p0 pre-flight never listed it and the
+        # generated p0 checklist never named it. (#3395)
+        spec = next(t for t in TOOLS if t.binary == "diffyscan")
+        assert "p0" in spec.phases
+        assert "p1" in spec.phases  # the similarity/fork use is unaffected
+
+    def test_the_p0_phase_summary_names_it(self):
+        with patch("audit_core.tools_report.which", return_value=False):
+            d = report_dict()
+        p0 = next(s for s in d["phaseSummary"] if s["phase"] == "p0")
+        assert "diffyscan" in p0["missingTools"]

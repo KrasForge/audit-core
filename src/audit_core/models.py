@@ -323,6 +323,15 @@ class Provenance(_Artefact):
     generatedFiles: list[str] = field(default_factory=list)
     buildReproducible: bool = False
     deployedBytecodeMatch: bool = False
+    # Four-state provenance of the bytecode check, distinct from the boolean
+    # (True only after a real byte-level diff agreed): "matched" | "mismatch" |
+    # "not-compared" | "not-deployed". The boolean alone collapsed a genuine
+    # supply-chain mismatch, a comparison that could not be performed and a
+    # source-only audit into one indistinguishable `false` — and until #3395 the
+    # check could not return True at all, so `false` meant nothing. Defaults to
+    # "not-deployed": nothing was compared until proven otherwise, the same safe
+    # default commitVerificationStatus follows. (#1670, #3395)
+    deployedBytecodeStatus: str = "not-deployed"
     # Degradation provenance for the git-based checks (commit / submodules /
     # vendored deps): "empty ≠ clean". ``degraded`` is True and
     # ``completeness`` < 1.0 whenever git was unavailable or a git command could

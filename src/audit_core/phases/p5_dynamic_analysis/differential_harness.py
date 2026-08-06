@@ -27,11 +27,21 @@ assertion —
 A divergence is the finding. That reaches a class structural invariants provably
 cannot, and it needs no property stated in advance.
 
-**Which dimensions to run** comes from ``token_compatibility_matrix``
-(``composability.json``). Now that the matrix is no longer vacuous (#3302) it can
-route: a dimension it scored ``safe`` everywhere is not worth a run, and one it
-scored ``unsafe`` or ``unknown`` is. Running every mock blindly is the fallback,
-not the plan.
+**Which dimensions to run** comes from ``token_compatibility_matrix``. Now that
+the matrix is no longer vacuous (#3302) it can route: a dimension it scored
+``safe`` everywhere is not worth a run, and one it scored ``unsafe`` or
+``unknown`` is. Running every mock blindly is the fallback, not the plan.
+
+The matrix has two homes and the harness used to read only one. The dedicated
+producer writes ``p1_fingerprinting/token-compatibility.json``; the aggregate
+``composability_scan`` embeds the *same* payload under
+``composability.tokenCompatibilityMatrix``. Both entrypoints looked at the
+aggregate alone, so an auditor who ran ``token-compatibility-matrix`` on its own
+— the tool this dependency is named after — got no routing at all and every mock
+ran blindly, which is precisely the case #3301 set out to avoid.
+:func:`resolve_token_compat` reads both, prefers the dedicated artifact, and
+records which one answered so ``matrixSource`` distinguishes "routed from the
+matrix" from "no matrix was found". (#3391)
 
 **Seeded by the p2 scenarios.** A single injected call only reaches the shallow
 state. ``scenario_seeds`` (#3320) lowers the p2 attack scenarios into ordered
@@ -407,6 +417,49 @@ _MATRIX_ROUTES: dict[str, tuple[str, ...]] = {
     "pausable": ("pausable",),
     "zeroDecimals": ("weird-decimals",),
 }
+
+
+#: Where the token-compatibility matrix was found, in preference order. The
+#: dedicated producer wins over the aggregate's embedded copy: both carry the
+#: same payload, but the dedicated one is the artifact ``phase_inputs`` declares
+#: and the one an auditor running the single tool produces. (#3391)
+MATRIX_SOURCES: tuple[str, ...] = (
+    "p1_fingerprinting/token-compatibility.json",
+    "p1_fingerprinting/composability.json",
+)
+
+
+def resolve_token_compat(
+    token_compat: dict | None = None,
+    composability: dict | None = None,
+) -> tuple[dict | None, str]:
+    """The matrix to route from, and the artifact it came from. Pure.
+
+    Returns ``(matrix, source)``. ``source`` is ``""`` when neither artifact
+    carried one, which is what lets the caller report "no matrix was available"
+    rather than letting a blind full-mock run read as a routing decision.
+
+    A caller may hand either artifact in whole: ``token-compatibility.json`` *is*
+    the matrix payload, while ``composability.json`` nests the identical payload
+    under ``tokenCompatibilityMatrix``, so the aggregate is unwrapped one level
+    before it is used.
+    """
+    if isinstance(token_compat, dict) and token_compat:
+        # An aggregate handed in under the wrong keyword still resolves, and the
+        # discriminator is the nested value's TYPE, not its presence: in
+        # token-compatibility.json ``tokenCompatibilityMatrix`` is the row LIST,
+        # in composability.json it is the whole sub-scan DICT. Routing from
+        # nothing because a caller passed the aggregate here is the failure mode
+        # this issue is about, so unwrap rather than reject.
+        nested = token_compat.get("tokenCompatibilityMatrix")
+        if isinstance(nested, dict):
+            return nested, MATRIX_SOURCES[1]
+        return token_compat, MATRIX_SOURCES[0]
+    if isinstance(composability, dict):
+        nested = composability.get("tokenCompatibilityMatrix")
+        if isinstance(nested, dict) and nested:
+            return nested, MATRIX_SOURCES[1]
+    return None, ""
 
 
 def select_dimensions(token_compat: dict | None) -> tuple[list[str], str]:
@@ -920,6 +973,7 @@ class _Manifest:
     driven: list[str] = field(default_factory=list)
     mockOnly: list[dict] = field(default_factory=list)
     routing: str = ""
+    matrixSource: str = ""
     skippedReason: str = ""
     seedSequences: list[str] = field(default_factory=list)
     seedsSkipped: list[dict] = field(default_factory=list)
@@ -1034,6 +1088,7 @@ def differential_from_repo(
     *,
     token_compat: dict | None = None,
     seeds: dict | None = None,
+    composability: dict | None = None,
     target_name: str | None = None,
     execute: bool = True,
     skip_tools: bool = False,
@@ -1044,6 +1099,11 @@ def differential_from_repo(
     Selection is shared with the invariant harness on purpose: the two harnesses
     should be talking about the same contract, and a second, subtly different
     target-picker is how two artifacts end up describing different things.
+
+    ``token_compat`` is ``p1_fingerprinting/token-compatibility.json`` and
+    ``composability`` is ``p1_fingerprinting/composability.json``; either can
+    supply the routing matrix and both are optional (see
+    :func:`resolve_token_compat`). (#3391)
     """
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
         _concrete_contracts,
@@ -1063,13 +1123,15 @@ def differential_from_repo(
 
     if best is None or best_count <= 0:
         return run_differential_harness(
-            repo, token_compat=token_compat, seeds=seeds, execute=False,
+            repo, token_compat=token_compat, composability=composability,
+            seeds=seeds, execute=False,
             skip_tools=skip_tools, output_dir=output_dir,
         )
     path, contract, text = best
     return run_differential_harness(
         repo, target_contract=contract, import_path=path, source_text=text,
-        token_compat=token_compat, seeds=seeds, execute=execute,
+        token_compat=token_compat, composability=composability,
+        seeds=seeds, execute=execute,
         skip_tools=skip_tools, output_dir=output_dir,
     )
 
@@ -1082,6 +1144,7 @@ def run_differential_harness(
     source_text: str = "",
     token_compat: dict | None = None,
     seeds: dict | None = None,
+    composability: dict | None = None,
     execute: bool = True,
     skip_tools: bool = False,
     output_dir: Path | None = None,
@@ -1095,8 +1158,11 @@ def run_differential_harness(
     and the artifact says the run was unseeded.
     """
     repo = Path(repo)
-    dimensions, routing = select_dimensions(token_compat)
-    manifest = _Manifest(dimensions=list(dimensions), routing=routing)
+    matrix, matrix_source = resolve_token_compat(token_compat, composability)
+    dimensions, routing = select_dimensions(matrix)
+    manifest = _Manifest(
+        dimensions=list(dimensions), routing=routing, matrixSource=matrix_source,
+    )
     ledger = find_ledger(source_text) if source_text else ""
     seed_rows = (seeds or {}).get("seeds")
     sequences, seeds_skipped = select_seed_sequences(
@@ -1197,6 +1263,11 @@ def run_differential_harness(
         "mockOnlyDimensions": manifest.mockOnly,
         "ledgerAccessor": ledger,
         "routing": manifest.routing,
+        # Which p1 artifact answered, or "" when neither did. Without it a
+        # dimension list is ambiguous: "the matrix said run all six" and "no
+        # matrix reached us, so we ran all six blindly" produced the same
+        # field. (#3391)
+        "matrixSource": manifest.matrixSource,
         "mocks": manifest.mocks,
         "suite": manifest.suite,
         "generated": manifest.generated,
@@ -1222,6 +1293,10 @@ def run_differential_harness(
             "divergenceCount": len(divergences),
             "seedSequenceCount": len(manifest.seedSequences),
             "executed": bool(campaign.get("ran")),
+            # True when a real matrix picked the dimensions. False means the
+            # selection was the unrouted fallback, which must never be read as
+            # "the matrix said run everything". (#3391)
+            "routedByMatrix": bool(manifest.matrixSource),
             # The whole point of the honest-degradation contract: a caller must
             # be able to tell "ran and found nothing" from "never ran".
             "verdict": (

@@ -3581,8 +3581,9 @@ async def lane_briefing(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
         recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
-        # Five producers that computed the right thing and were read by nothing;
-        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        # Eight producers that computed the right thing and were read by
+        # nothing; the briefing is where each becomes a lane lead.
+        # (#3316-#3319, #3324, #3377, #3378, #3391)
         surface_sweep=_upstream(o, "p4_manual_review", "surface-sweep.json") or None,
         async_composition=_upstream(
             o, "p4_manual_review", "async-composition.json",
@@ -3602,6 +3603,9 @@ async def lane_briefing(
         ) or None,
         allocation=_upstream(
             o, "p2_threat_modeling", "review-allocation.json",
+        ) or None,
+        read_only_reentrancy=_upstream(
+            o, "p1_fingerprinting", "read-only-reentrancy.json",
         ) or None,
         output_dir=p4,
     )
@@ -4083,7 +4087,8 @@ async def differential_harness(
 
     Mocks are written into the Foundry test tree (test/audit-core/mocks/) so they
     are compiled and executed, not inert artifacts. Which dimensions run is routed
-    from the token-compatibility matrix in composability.json; a dimension with no
+    from the token-compatibility matrix — token-compatibility.json, or the copy
+    embedded in composability.json; a dimension with no
     sound generic oracle (blocklist / pausable / rebasing, whose divergence IS the
     token's designed behaviour) gets a mock for hand-written tests but is not
     auto-asserted, and says so. A suite that did not execute is reported as
@@ -4103,14 +4108,20 @@ async def differential_harness(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    composability = _upstream(o, "p1_fingerprinting", "composability.json") or {}
-    token_compat = composability.get("tokenCompatibilityMatrix")
+    # Both homes of the matrix, resolved inside the harness: only the aggregate
+    # was read here, so a run of the dedicated `token_compatibility_matrix` tool
+    # routed nothing and every mock ran blindly. (#3391)
     result = differential_from_repo(
         r, gather_sources(r),
-        token_compat=token_compat if isinstance(token_compat, dict) else None,
         # The point of a differential is running IDENTICAL sequences against
         # different tokens, so the sequences p2 enumerated belong here. (#3320)
         seeds=_upstream(o, "p5_dynamic_analysis", "scenario-seeds.json"),
+        token_compat=_upstream(
+            o, "p1_fingerprinting", "token-compatibility.json",
+        ) or None,
+        composability=_upstream(
+            o, "p1_fingerprinting", "composability.json",
+        ) or None,
         target_name=target, execute=run_forge, skip_tools=skip_tools,
     )
     return await _write_and_return(p5 / "differential-harness.json", result, ctx)
@@ -7467,7 +7478,11 @@ def check_external_server_env(name: str | None = None) -> dict:
 
 
 @mcp.tool()
-def tools_report(deep: bool = False) -> dict:
+def tools_report(
+    deep: bool = False,
+    repo: str | None = None,
+    output_dir: str | None = None,
+) -> dict:
     """Report which optional external tools are installed on PATH.
 
     The framework orchestrates ~40 optional analysis tools that degrade
@@ -7478,14 +7493,25 @@ def tools_report(deep: bool = False) -> dict:
     With *deep*, each present binary is additionally run once to check it can
     start, so an installed-but-crashing tool reports missing with an ``error``
     instead of ✓. Costs one subprocess per tool.
-    """
-    from audit_core.tools_report import report_dict
 
+    Pass *repo* to also answer the TARGET's half of the phase reconciliation:
+    the p1 bytecode suite (Heimdall / EVMole / evm-cfg-builder / Ethersolve)
+    applies only to a source-less target, so on a repo that ships Solidity those
+    entries come back `applicability: not-applicable` with the reason recorded,
+    instead of the auditor hand-answering them on every run. Without *repo* a
+    conditional tool reports `undetermined` — never applicable, never N/A.
+    """
+    from audit_core.tools_report import report_dict, target_facts
+
+    facts = None
+    if repo:
+        r, o = _resolve(repo, output_dir)
+        facts = target_facts(r, _upstream(o, "p0_scoping", "scope.json") or None)
     # `deep` additionally runs each present binary once to check it can start,
     # which catches a tool that answers PATH and then crashes. It costs a
     # subprocess per tool, so it is opt-in here to stay inside the MCP call
     # budget; the CLI (`audit-core tools`) runs it by default.
-    return report_dict(deep=deep)
+    return report_dict(deep=deep, target=facts)
 
 
 # ── Phase-based tool gating (see audit_core.mcp_phases) ─────────────────────
