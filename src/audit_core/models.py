@@ -4661,6 +4661,134 @@ class ProfitabilityLedger(_Artefact):
     notes: str = ""
 
 
+# ── Phase 10.9 — budgeted monitor placement (#2092) ──────────────────────
+#
+# Which monitors to run under a finite budget is a maximum-coverage problem.
+# `logic/monitor_placement.py` solved it and was imported by nothing, so the
+# choice stayed manual and the unwatched set was never written down. (#3367)
+
+
+@dataclass
+class MonitorCandidate:
+    """One proposed monitor, priced, with the value flows it names.
+
+    ``cost`` is a proxy derived from ``type`` and ``costBasis`` says which type
+    it came from; nothing in the pipeline measures what a monitor costs to run,
+    so ``costMeasured`` is False on every row. ``covers`` is a NAME match
+    against the value flows, which under-reports rather than over-reports: a
+    monitor that watches a flow without naming it reads as not covering it.
+    """
+
+    id: str = ""
+    source: str = ""          # monitoring-plan | monitor-patterns
+    type: str = ""
+    tool: str = ""
+    severity: str = ""
+    cost: int = 0
+    costBasis: str = ""
+    #: Always False. The field exists so a consumer cannot spend against this
+    #: budget without meeting the word that says the prices are estimated.
+    costMeasured: bool = False
+    covers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UncoveredFlow:
+    """A value path left unwatched, and which of the two reasons it was.
+
+    "No monitor names this flow" is a gap in the monitor set; "a monitor covers
+    it but the budget did not reach it" is a gap in the budget. They call for
+    opposite actions, so they are never merged into one silent absence.
+    """
+
+    flow: str = ""
+    reason: str = ""
+    coveredBy: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MonitorPlacement(_Artefact):
+    """The monitor set chosen under a cost budget, and what it leaves unwatched."""
+
+    status: str = "skipped"      # run | skipped
+    skippedReason: str = ""
+    budget: int = 0
+    spent: int = 0
+    withinBudget: bool = False
+    fullCoverage: bool = False
+    flows: list[str] = field(default_factory=list)
+    chosen: list[MonitorCandidate] = field(default_factory=list)
+    rejected: list[MonitorCandidate] = field(default_factory=list)
+    covered: list[str] = field(default_factory=list)
+    uncovered: list[UncoveredFlow] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── Phase 6.9 — the Pareto frontier over the exploit set (#2095) ─────────
+#
+# The two existing optimizers scalarize to net profit and return one winner.
+# `logic/pareto.py` computed the whole non-dominated set and was imported by
+# nothing, so the trade-off an auditor reasons over had no artefact. (#3367)
+
+
+@dataclass
+class FrontierEntry:
+    """One exploit placed on (or off) the frontier, with the axes it was placed by.
+
+    ``profit`` and ``capital`` come from the profitability ledger and are
+    measured. ``detectability`` does NOT: nothing in the pipeline estimates it,
+    so it is a structural proxy over the chain's own steps and
+    ``detectabilityBasis`` records what drove the number. A reader who disagrees
+    with the proxy can see exactly what it counted.
+
+    ``dominatedBy`` names every exploit that beats this one on all three axes.
+    Empty means nothing dominates it, which is what puts it on the frontier.
+    """
+
+    id: str = ""
+    title: str = ""
+    profit: float = 0.0
+    capital: float = 0.0
+    detectability: int = 0
+    detectabilityBasis: str = ""
+    #: Always False. The field exists so a consumer cannot read the third axis
+    #: as measured without meeting the word that says it is not.
+    detectabilityMeasured: bool = False
+    severity: str = ""
+    ledgerAssumption: str = ""
+    confidence: str = "low"
+    onFrontier: bool = False
+    dominatedBy: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UnrankedExploit:
+    """A chain the frontier could not place, and why.
+
+    A chain with no ledger row has UNKNOWN profit and capital. Defaulting those
+    to zero would make it a free attack that dominates every priced one, so it
+    is reported here instead of ranked.
+    """
+
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass
+class ExploitFrontier(_Artefact):
+    """The Pareto-optimal exploit set over (profit, capital, detectability)."""
+
+    status: str = "skipped"          # run | skipped
+    skippedReason: str = ""
+    entries: list[FrontierEntry] = field(default_factory=list)
+    frontierSize: int = 0
+    exploitsConsidered: int = 0
+    unranked: list[UnrankedExploit] = field(default_factory=list)
+    objectives: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── Phase 6.8 — Economic attack-path search ──────────────────────────────
 
 

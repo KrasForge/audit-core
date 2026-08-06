@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 254 subcommands (254 core +
+The complete `audit-core` command surface: 256 subcommands (256 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -298,6 +298,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `economic-modeling` | `em` | 6D: profitability, liquidation cascades, governance cost, MEV, token emission, writes `economic-modeling.json` |
 | `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
+| `exploit-frontier` | `frontier` | Pareto frontier over the exploit set (profit up, capital down, detectability down), writes `exploit-frontier.json` |
 | `economic-optimum` | `eo` | Optimal attack portfolio under a capital budget via clingo, writes `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation, writes `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks, writes `author-field-tasks.json` (no LLM call) |
@@ -373,6 +374,7 @@ Turn the audit's knowledge into live defenses for a deployed target. See
 | `monitor-compile` | `mcompile` | Compile the monitor patterns to Forta / OZ Defender / Tenderly configs, writes `compiled-monitors.json` |
 | `monitor-scaffold` | `mscaf` | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + IR runbook, writes `scaffolds/` |
 | `monitor-finalize` | `mfin` | Populate ownership, IR, bounty, thresholds; IR-readiness sign-off, writes `monitoring.json` |
+| `monitor-placement` | `mplace` | Monitor set covering the most value flow within a cost budget (`--budget`), writes `monitor-placement.json` |
 
 > `reaudit-delta` (the diff-aware re-audit) is a p10-tagged tool listed under
 > [Cross-cutting](#cross-cutting--lifecycle) with the other diff/lifecycle tools.

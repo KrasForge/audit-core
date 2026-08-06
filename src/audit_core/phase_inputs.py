@@ -415,6 +415,48 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
+    # Phase 6.9 — the exploit frontier. GATE_DEGRADE with the chain set
+    # required: a frontier over no chains is not a thin answer, it is a
+    # different claim ("nothing dominates anything" reads as "no exploit
+    # trades off against another"), so a run without it must be stamped. The
+    # ledger is optional because an unpriced chain is already reported as
+    # unranked with its reason inside the artefact. (#3367, #2095)
+    "exploit_frontier": PhaseInputSpec(
+        key="exploit_frontier",
+        output_phase="p6_exploit_development",
+        output_file="exploit-frontier.json",
+        cli_handler="_cmd_exploit_frontier",
+        mcp_tool="exploit_frontier",
+        artifacts=(
+            Artifact("chains", "p6_exploit_development", "exploit-chains.json",
+                     required=True, produced_by="exploit-chains"),
+            Artifact("ledger", "p6_exploit_development",
+                     "profitability-ledger.json",
+                     produced_by="profitability-ledger"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 10.9 — budgeted monitor placement. GATE_DEGRADE with the value
+    # flows required: a placement over no flows would report full coverage of
+    # nothing, which is the loudest possible false green for a monitoring
+    # plan. The monitor sources are optional and their absence is already
+    # reported as a skip with its reason. (#3367, #2092)
+    "monitor_placement": PhaseInputSpec(
+        key="monitor_placement",
+        output_phase="p10_monitoring",
+        output_file="monitor-placement.json",
+        cli_handler="_cmd_monitor_placement",
+        mcp_tool="monitor_placement",
+        artifacts=(
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("monitoring", "p10_monitoring", "monitoring.json",
+                     produced_by="monitor-scaffold"),
+            Artifact("patterns", "p10_monitoring", "monitor-patterns.json",
+                     produced_by="invariant-monitor"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
     # queue (#3315); without them the imperative path runs alone, which is the
     # prior behaviour, so DEGRADE rather than REFUSE.

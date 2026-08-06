@@ -217,6 +217,10 @@ def test_all_tools_registered() -> None:
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",
         "economic_optimum",
         "profitability_ledger",
+        # The Pareto frontier over the exploit set (#3367, #2095).
+        "exploit_frontier",
+        # Budgeted monitor placement (#3367, #2092).
+        "monitor_placement",
         "economic_attack_paths",
         "prepare_author_fields",
         "apply_author_field_proposals",
@@ -320,7 +324,7 @@ def test_artifact_map_completeness() -> None:
     # from the map is one whose finding-level detail is unreachable over MCP.
     assert "lane-shard-merge.json" in _ARTIFACT_MAP
     assert "invariant-kill-rate.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 126
+    assert len(_ARTIFACT_MAP) == 128
 
 
 def test_read_artifact_unknown() -> None:

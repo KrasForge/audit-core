@@ -5437,6 +5437,40 @@ async def profitability_ledger(
 
 
 @mcp.tool()
+async def exploit_frontier(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.9 — Pareto frontier over the exploit set (profit, capital, detectability).
+
+    `optimal_exploit_chains` and `economic_optimum` scalarize to net profit and
+    return one winner. This returns the whole non-dominated set, so the reader
+    sees the trade-off surface instead of one arbitrary point on it: the biggest
+    payout, the one that needs the least capital, and the quietest, all at once.
+
+    Profit and capital are measured, from the profitability ledger.
+    Detectability is NOT measured anywhere in the pipeline, so it is a structural
+    proxy over the chain's own steps and every row carries the basis for its
+    score. A chain with no ledger row is reported as unranked, never priced at
+    zero, because a free attack dominates every real one. Writes
+    p6_exploit_development/exploit-frontier.json. (#3367, #2095)
+    """
+    from audit_core.phases.p6_exploit_development.exploit_frontier import (
+        run_exploit_frontier,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
+    ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
+    result = run_exploit_frontier(chains or None, ledger or None)
+    return await _write_and_return(
+        p6 / "exploit-frontier.json",
+        _stamped("exploit_frontier", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def economic_optimum(
     repo: str,
     output_dir: str | None = None,
@@ -6792,6 +6826,44 @@ async def monitor_compile(
 
 
 @mcp.tool()
+async def monitor_placement(
+    repo: str,
+    output_dir: str | None = None,
+    budget: int = 10,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 10.9 — Choose the monitor set that covers the most value under a budget.
+
+    Which monitors to run has always been picked by hand. Under a finite budget
+    of on-chain reads and alert volume it is a budgeted maximum-coverage
+    problem: each candidate covers a set of value flows at a cost, and the
+    answer is the set that covers the most within budget.
+
+    The value flows come from value-flow.json and are measured. The cost is NOT
+    measured anywhere; it is a proxy from the monitor's type, and every row
+    carries the basis. A flow no monitor names is reported UNCOVERED rather than
+    assumed watched, and the artefact distinguishes "no monitor covers this"
+    from "a monitor covers it but the budget did not reach it" because those
+    call for opposite actions. Writes p10_monitoring/monitor-placement.json.
+    (#3367, #2092)
+    """
+    from audit_core.phases.p10_monitoring.monitor_placement import (
+        run_monitor_placement,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p10 = o / "p10_monitoring"
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
+    patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
+    result = run_monitor_placement(
+        vf or None, monitoring or None, patterns or None, budget=budget)
+    return await _write_and_return(
+        p10 / "monitor-placement.json",
+        _stamped("monitor_placement", o, result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def monitor_finalize(
     repo: str,
     output_dir: str | None = None,
@@ -7091,6 +7163,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "validated-findings.json": ("p6_exploit_development", "Validated findings: proven/discarded with PoCs and economics"),
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
+    "exploit-frontier.json": (
+        "p6_exploit_development",
+        "Pareto frontier over the exploit set (profit, capital, detectability)",
+    ),
     "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
@@ -7117,6 +7193,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),
     "remediation-review.json": ("p9_remediation", "Remediation review: fix-diff classification, regression risk, incomplete fixes"),
     "monitoring.json": ("p10_monitoring", "Monitoring: alert monitors, incident response, continuous re-audit, bug bounty, scaffolds"),
+    "monitor-placement.json": (
+        "p10_monitoring",
+        "Budgeted monitor placement: chosen set, cost, and the flows left unwatched",
+    ),
     "monitor-patterns.json": ("p10_monitoring", "Runtime monitor patterns lowered from the p2 invariants and the p6 proven exploits, with what could not be lowered and why (#3367)"),
     "compiled-monitors.json": ("p10_monitoring", "The monitor patterns compiled to Forta / Defender / Tenderly configurations, with per-backend deployability (#3367)"),
     "target-profile.json": ("p0_scoping", "Target profile: protocol type, objectives, competitive edge"),

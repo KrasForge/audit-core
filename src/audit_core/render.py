@@ -6136,6 +6136,106 @@ def _render_rule_equivalence(d: dict) -> str:
     return "\n".join(x for x in out if x)
 
 
+def _render_exploit_frontier(d: dict) -> str:
+    """Render exploit-frontier.json, the non-dominated exploit set.
+
+    The frontier flag and the third axis carry the meaning here. An exploit is
+    on the frontier because nothing beats it on ALL of profit, capital and
+    detectability, so the table shows what dominates each one that is off it.
+    Detectability is a proxy, and the basis column is what lets a reader
+    disagree with it rather than take the number. (#3367, #2095)
+    """
+    parts: list[str] = [_h1("Exploit Frontier")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**On frontier:** {d.get('frontierSize', 0)} of "
+        f"{d.get('exploitsConsidered', 0)} | "
+        f"**Unranked:** {len(_as_list(d.get('unranked')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    entries = _as_list(d.get("entries"))
+    if entries:
+        parts.append(_h2("Trade-off surface"))
+        parts.append(_table(
+            ["On frontier", "Exploit", "Profit", "Capital", "Detectability",
+             "Basis", "Dominated by"],
+            [["yes" if e.get("onFrontier") else "no",
+              f"{e.get('id', '')} {e.get('title', '')}".strip(),
+              str(e.get("profit", 0)), str(e.get("capital", 0)),
+              str(e.get("detectability", 0)), e.get("detectabilityBasis", ""),
+              ", ".join(str(x) for x in _as_list(e.get("dominatedBy"))) or "nothing"]
+             for e in entries],
+        ))
+    unranked = _as_list(d.get("unranked"))
+    if unranked:
+        parts.append(_h2(f"Unranked ({len(unranked)})"))
+        parts.append(
+            "_These chains carry no price, so they are reported rather than "
+            "placed. An unpriced attack ranked at zero cost would sit on the "
+            "frontier and dominate every priced one._"
+        )
+        parts.append(_table(
+            ["Exploit", "Why"],
+            [[f"{u.get('id', '')} {u.get('title', '')}".strip(), u.get("reason", "")]
+             for u in unranked],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
+def _render_monitor_placement(d: dict) -> str:
+    """Render monitor-placement.json, the budgeted monitor set.
+
+    The uncovered table is the load-bearing half: it is the list of value paths
+    that will not be watched, split by whether the gap is in the monitor set or
+    in the budget. Those call for opposite actions, so they are never merged.
+    (#3367, #2092)
+    """
+    parts: list[str] = [_h1("Monitor Placement")]
+    parts.append(
+        f"**Status:** {d.get('status') or 'skipped'} | "
+        f"**Spent:** {d.get('spent', 0)}/{d.get('budget', 0)} | "
+        f"**Within budget:** {'yes' if d.get('withinBudget') else 'no'} | "
+        f"**Full coverage:** {'yes' if d.get('fullCoverage') else 'no'} | "
+        f"**Flows:** {len(_as_list(d.get('flows')))}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"> WARNING: {d['skippedReason']}")
+    parts.append(_notes(d))
+
+    chosen = _as_list(d.get("chosen"))
+    if chosen:
+        parts.append(_h2(f"Chosen ({len(chosen)})"))
+        parts.append(_table(
+            ["Monitor", "Type", "Cost", "Cost basis", "Covers"],
+            [[c.get("id", ""), c.get("type", ""), str(c.get("cost", 0)),
+              c.get("costBasis", ""),
+              ", ".join(str(x) for x in _as_list(c.get("covers")))]
+             for c in chosen],
+        ))
+    uncovered = _as_list(d.get("uncovered"))
+    if uncovered:
+        parts.append(_h2(f"Left unwatched ({len(uncovered)})"))
+        parts.append(_table(
+            ["Value flow", "Why", "Would be covered by"],
+            [[u.get("flow", ""), u.get("reason", ""),
+              ", ".join(str(x) for x in _as_list(u.get("coveredBy"))) or "nothing"]
+             for u in uncovered],
+        ))
+    rejected = _as_list(d.get("rejected"))
+    if rejected:
+        parts.append(_h2(f"Not placed ({len(rejected)})"))
+        parts.append(_table(
+            ["Monitor", "Type", "Cost", "Covers"],
+            [[c.get("id", ""), c.get("type", ""), str(c.get("cost", 0)),
+              ", ".join(str(x) for x in _as_list(c.get("covers"))) or "no named flow"]
+             for c in rejected],
+        ))
+    return "\n".join(x for x in parts if x)
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -6235,6 +6335,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "exploit-chains.json": _render_exploit_chains,
     "optimal-exploit-chains.json": _render_optimal_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
+    "exploit-frontier.json": _render_exploit_frontier,
     "economic-optimum.json": _render_economic_optimum,
     "economic-attack-paths.json": _render_economic_attack_paths,
     "author-field-tasks.json": _render_author_field_tasks,
@@ -6262,6 +6363,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 10 — the monitor-lowering track (#3367)
     "monitor-patterns.json": _render_monitor_patterns,
     "compiled-monitors.json": _render_compiled_monitors,
+    # Phase 10.9 — budgeted monitor placement (#3367, #2092)
+    "monitor-placement.json": _render_monitor_placement,
 }
 
 

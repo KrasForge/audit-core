@@ -5619,6 +5619,29 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.exploit_frontier import (
+        run_exploit_frontier,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    chains = _load_json(
+        args.chains, p6_dir / "exploit-chains.json", None, "exploit-chains.json",
+    )
+    ledger = _load_json(
+        args.ledger, p6_dir / "profitability-ledger.json", None,
+        "profitability-ledger.json",
+    )
+    result = run_exploit_frontier(chains or None, ledger or None)
+    _emit(p6_dir / "exploit-frontier.json",
+          _stamped("exploit_frontier", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.profitability_ledger import (
         run_profitability_ledger,
@@ -7599,6 +7622,29 @@ def _cmd_monitor_compile(args: argparse.Namespace) -> None:
     )
     _emit(p10_dir / "compiled-monitors.json",
           _stamped("monitor_compile", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_monitor_placement(args: argparse.Namespace) -> None:
+    from audit_core.phases.p10_monitoring.monitor_placement import (
+        run_monitor_placement,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p10_dir = output_dir / "p10_monitoring"
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json",
+    )
+    monitoring = _read_json_or_none(p10_dir / "monitoring.json")
+    patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
+    result = run_monitor_placement(
+        value_flow or None, monitoring, patterns, budget=args.budget)
+    _emit(p10_dir / "monitor-placement.json",
+          _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
 
 
@@ -10757,6 +10803,29 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
+    # ── 6.9 exploit-frontier (the trade-off surface, #3367 / #2095) ──────
+    p_ef = sub.add_parser(
+        "exploit-frontier",
+        aliases=["frontier"],
+        help="Phase 6.9: Pareto frontier over the exploit set (profit up, "
+             "capital down, detectability down). Writes exploit-frontier.json",
+    )
+    p_ef.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ef.add_argument(
+        "--chains", type=Path, default=None,
+        help="Path to exploit-chains.json (default: <output>/p6_exploit_development)")
+    p_ef.add_argument(
+        "--ledger", type=Path, default=None,
+        help="Path to profitability-ledger.json (default: same directory)")
+    p_ef.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_ef.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ef.set_defaults(func=_cmd_exploit_frontier)
+
     # ── 6.3 profitability-ledger ─────────────────────────────────────────
     p_pl = sub.add_parser(
         "profitability-ledger",
@@ -11939,6 +12008,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mcp.set_defaults(func=_cmd_monitor_compile)
 
     # ── 10C monitor-finalize ─────────────────────────────────────────────
+
+    # ── 10.9 monitor-placement (budgeted coverage, #3367 / #2092) ────────
+    p_mp = sub.add_parser(
+        "monitor-placement",
+        aliases=["mplace"],
+        help="Phase 10.9: choose the monitor set covering the most value flow "
+             "within a cost budget. Writes monitor-placement.json",
+    )
+    p_mp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mp.add_argument(
+        "--value-flow", type=Path, default=None, dest="value_flow",
+        help="Path to value-flow.json (default: <output>/p1_fingerprinting)")
+    p_mp.add_argument(
+        "--budget", type=int, default=10,
+        help="Monitor budget in relative cost units, where an event watcher is "
+             "1 and a per-block invariant read is 5 (default 10)")
+    p_mp.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_mp.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mp.set_defaults(func=_cmd_monitor_placement)
     p_mfi = sub.add_parser(
         "monitor-finalize",
         aliases=["mfin"],

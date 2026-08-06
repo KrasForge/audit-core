@@ -160,6 +160,10 @@ class TestRegistry:
             # generated invariants (#3372).
             "lane-shard-merge.json",
             "invariant-kill-rate.json",
+            # The Pareto frontier over the exploit set (#3367, #2095).
+            "exploit-frontier.json",
+            # Budgeted monitor placement (#3367, #2092).
+            "monitor-placement.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

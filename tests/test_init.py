@@ -41,6 +41,7 @@ from audit_core.models import (
     ErcComplianceMatrix,
     ExpectedPolicies,
     ExploitChains,
+    ExploitFrontier,
     ExploitPrep,
     ExploitValidation,
     FindingProposalApplyResult,
@@ -65,6 +66,7 @@ from audit_core.models import (
     MitigationCutSet,
     Monitoring,
     MonitorPatterns,
+    MonitorPlacement,
     MutationResults,
     NegativeSpaceReport,
     OAppIntegrationReport,
@@ -159,6 +161,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p6_exploit_development", "validated-findings.json"): ValidatedFindings,
     ("p6_exploit_development", "exploit-chains.json"): ExploitChains,
     ("p6_exploit_development", "profitability-ledger.json"): ProfitabilityLedger,
+    ("p6_exploit_development", "exploit-frontier.json"): ExploitFrontier,
     ("p7_severity_triage", "severity-prep.json"): SeverityPrep,
     ("p7_severity_triage", "severity-calibration.json"): SeverityCalibration,
     ("p7_severity_triage", "triaged-findings.json"): TriagedFindings,
@@ -180,6 +183,7 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p9_remediation", "rootcause-verdict-tasks.json"): RootCauseVerdictTasks,
     ("p9_remediation", "rootcause-verdicts.json"): RootCauseVerdictApplyResult,
     ("p10_monitoring", "monitoring.json"): Monitoring,
+    ("p10_monitoring", "monitor-placement.json"): MonitorPlacement,
     # The monitor-lowering track (#3367): the p2 invariants and the p6 proven
     # exploits, lowered to CEP patterns and then to backend configs.
     ("p10_monitoring", "monitor-patterns.json"): MonitorPatterns,

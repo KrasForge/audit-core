@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **255 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **257 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 255-tool surface |
+| `set_phase("all")` | Restore the full 257-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -344,7 +344,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
 | `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
-### `p6`: Exploit development (13)
+### `p6`: Exploit development (14)
 
 `p6_exploit_development/`: turn confirmed findings into compiling PoCs, compose
 chains, and prove economic viability. `prepare_author_fields` /
@@ -359,6 +359,7 @@ prose.
 | `apply_author_field_proposals` | 6C: Apply your drafted author fields (apply step) |
 | `validated_findings` | 6C: Promote candidates, assemble `validated-findings.json` |
 | `profitability_ledger` | 6.3: Attack-cost vs attack-profit per trust assumption |
+| `exploit_frontier` | 6.9: Pareto frontier over the exploit set (profit up, capital down, detectability down); an unpriced chain is reported unranked, never priced at zero |
 | `economic_optimum` | 6.3: Optimal attack portfolio under a capital budget via clingo (knapsack) |
 | `exploit_chains` | 6.7: Chained / multi-step exploit construction |
 | `optimal_exploit_chains` | 6.7: Impact-optimal exploit-chain composition via clingo ASP (search + optimization) |
@@ -414,7 +415,7 @@ verdicts.
 | `apply_rootcause_verdicts` | 9: Apply your fix-review verdicts (apply step) |
 | `remediation_finalize` | 9C: Per-finding status, residual risk, sign-off, writes `remediation.json` |
 
-### `p10`: Monitoring (7)
+### `p10`: Monitoring (8)
 
 `p10_monitoring/`: post-deployment monitoring, IR runbook, and re-audit
 triggers.
@@ -427,6 +428,7 @@ triggers.
 | `monitor_compile` | 10.8: Compile the monitor patterns to Forta / Defender / Tenderly configs, writes `compiled-monitors.json` |
 | `monitor_scaffold` | 10B: Emit runnable monitoring scaffolds (Forta / Defender / Tenderly / CI) under `scaffolds/` |
 | `monitor_finalize` | 10C: Populate ownership, incident response, bug bounty, thresholds, writes `monitoring.json` |
+| `monitor_placement` | 10.9: Monitor set covering the most value flow within a cost budget; splits "no monitor names this flow" from "the budget did not reach it" |
 | `reaudit_delta` | 10: Incremental re-audit delta scoped to the git diff and its reverse-dependency closure, writes `reaudit-delta.json` |
 
 ## CLI and MCP parity
@@ -437,7 +439,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`255 MCP tools` / `254 CLI subcommands` headline numbers. See the
+`257 MCP tools` / `256 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
