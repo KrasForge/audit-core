@@ -5411,6 +5411,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json", None, "test-results.json",
     )
+    # Phase 5 two-instance harness — a cross-instance break reaches the candidate
+    # stream attributed to the Sigma-invariant it broke, instead of arriving as an
+    # anonymous property failure. (#3370)
+    two_instance = _load_json(
+        None, p5_dir / "two-instance-harness.json", None, "two-instance-harness.json",
+    )
     actors_json = _load_json(
         args.actors, fp_dir / "actors.json", None, "actors.json",
     )
@@ -5440,6 +5446,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         review_candidates=review_candidates or None,
         suspicious_sites=suspicious_sites or None,
         design_model_check=design_model_check or None,
+        two_instance_harness=two_instance or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -6843,9 +6850,9 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
             None, p2 / "expected-policies.json", None, "expected-policies.json",
         ) or None,
         recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
-        # Eight producers that computed the right thing and were read by
+        # Fourteen producers that computed the right thing and were read by
         # nothing; the briefing is where each becomes a lane lead.
-        # (#3316-#3319, #3324, #3377, #3378, #3391)
+        # (#3316-#3319, #3324, #3368, #3370, #3377, #3378, #3391, #3396)
         surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
         async_composition=_read_json_or_none(p4 / "async-composition.json"),
         known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
@@ -6860,6 +6867,16 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         allocation=_read_json_or_none(p2 / "review-allocation.json"),
         read_only_reentrancy=_read_json_or_none(
             p1 / "read-only-reentrancy.json",
+        ),
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_read_json_or_none(p2 / "message-lifecycle.json"),
+        oapp_misuse=_read_json_or_none(p2 / "oapp-integration-misuse.json"),
+        config_interactions=_read_json_or_none(p2 / "config-interactions.json"),
+        lifecycle_review=_read_json_or_none(p4 / "lifecycle-review.json"),
+        value_flow_completeness=_read_json_or_none(
+            p1 / "value-flow-completeness.json",
         ),
         output_dir=p4,
     )

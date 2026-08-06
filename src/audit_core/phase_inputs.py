@@ -234,6 +234,41 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("read_only_reentrancy", "p1_fingerprinting",
                      "read-only-reentrancy.json", required=True,
                      produced_by="read-only-reentrancy"),
+            # #3368: four lifecycle / composition artifacts that were surfaced
+            # in the `audit://` resource map and routed nowhere, so whether the
+            # reviewing lane saw them depended on the agent pulling the
+            # resource. Declaring them makes the hand-off a contract.
+            #
+            # The first three are NOT required, and that is the same rule the
+            # block above states rather than an exception to it: they are the
+            # *conditional* cross-chain / state-machine lanes (docs/artifacts.md
+            # groups them under that heading), so an absent one legitimately
+            # means "this target has no messaging surface" and not "the producer
+            # never ran". Marking them required would stamp every non-bridge
+            # audit's briefing `incomplete` and fail `validate` on a run that was
+            # in fact complete, which is the inverse of the error the stamp
+            # exists to catch.
+            Artifact("message_lifecycle", "p2_threat_modeling",
+                     "message-lifecycle.json",
+                     produced_by="message-lifecycle"),
+            Artifact("oapp_misuse", "p2_threat_modeling",
+                     "oapp-integration-misuse.json",
+                     produced_by="oapp-integration-misuse"),
+            Artifact("config_interactions", "p2_threat_modeling",
+                     "config-interactions.json",
+                     produced_by="config-interactions"),
+            # Unconditional, so absence really does mean the producer did not
+            # run: this lane writes "no lifecycle states found" rather than
+            # nothing.
+            Artifact("lifecycle_review", "p4_manual_review",
+                     "lifecycle-review.json", required=True,
+                     produced_by="lifecycle-review"),
+            # #3370: every entry in it IS a candidate finding (a missing
+            # mechanism), and it reached a reviewer only by resource pull. Also
+            # unconditional: it writes a status of run / degraded / undecided.
+            Artifact("value_flow_completeness", "p1_fingerprinting",
+                     "value-flow-completeness.json", required=True,
+                     produced_by="value-flow-completeness"),
         ),
         gate=GATE_DEGRADE,
     ),

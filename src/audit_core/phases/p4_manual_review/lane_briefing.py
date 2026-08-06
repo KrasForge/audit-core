@@ -34,6 +34,16 @@ briefing can never name state the target does not have, which is the failure mod
 that made ``cross-instance-invariants`` prose worthless. A target with no
 caller-growable collection gets no unbounded-growth lead; it does not get a
 hedged one.
+
+*Absent* is not the same as *empty*, though, and conflating them cost a whole
+lane. The Phase-4 lead operates under "a lane with no lead genuinely has no
+matching structure", which is only sound when every dispatched lane has a routing
+key here. ``spec-conformance`` never had one — the string did not occur in this
+module at all — so its specialist read "no entry" as "this target has no
+wrong-policy surface" when the truth was "the briefing cannot address me". Every
+routable lane now gets a *present but empty* entry carrying the reason it is
+empty, so the two cases stay distinguishable and the next lane added cannot
+repeat the misread. (#3396)
 """
 
 from __future__ import annotations
@@ -121,6 +131,41 @@ _APPROVE = re.compile(r"\b\w*[Aa]pprove\w*\s*\(|\bincreaseAllowance\s*\(")
 _TRY = re.compile(r"\btry\b")
 _EMIT = re.compile(r"\bemit\s+$")
 
+# ── account abstraction (#3397) ─────────────────────────────────────────
+#
+# The AA lane exists for the *semantic residue* the six AA detectors structurally
+# cannot reach: not "is the EntryPoint check missing" but "is THIS paymaster
+# drainable given THIS validation logic". So the facts here are scope + shape
+# only; the judgment is the lane's. The scope marker mirrors the detectors' own
+# (`aa_scan._AA_RE`, `modular_account_scan._MODULE_RE`,
+# `eip7702_scan._DELEGATION_RE`) so a file the detectors would not call an AA file
+# contributes no AA fact either, and a non-AA target gets an explicitly empty
+# lane rather than a hedged one.
+_AA_SCOPE = re.compile(
+    r"ERC-?4337|\bEntryPoint\b|UserOperation|PackedUserOperation|validateUserOp"
+    r"|validatePaymasterUserOp|IPaymaster|\bIAccount\b|BaseAccount"
+    r"|_requireFromEntryPoint|\bIAggregator\b"
+    r"|ERC-?6900|ERC-?7579|installModule|uninstallModule|installValidation"
+    r"|installExecution|moduleTypeId|execTransactionFromModule|enableModule"
+    r"|EIP-?7702|delegateDesignation"
+)
+#: The ERC-4337 validation/execution split, either side of the EntryPoint call.
+_AA_VALIDATION_FNS = frozenset({
+    "validateUserOp", "_validateUserOp",
+    "validatePaymasterUserOp", "_validatePaymasterUserOp",
+    "postOp", "_postOp", "executeUserOp", "validateSignatures",
+})
+#: An ERC-6900 / ERC-7579 / Safe module wiring change: the authority the account
+#: delegates is decided here, and it is decided by *composition*.
+_AA_MODULE_FN = re.compile(
+    r"^_?(?:install|uninstall|enable|disable|add|remove)"
+    r"(?:Module|Validator|Validation|Executor|Execution|Hook|Fallback)",
+)
+#: EIP-7702 delegation markers. Deliberately narrow, for the reason
+#: `eip7702_scan` documents: bare `delegate` / `authorize` are ordinary voting
+#: and access-control words and drag unrelated contracts into 7702 scope.
+_AA_DELEGATION = re.compile(r"7702|0xef0100|SET_CODE_TX|delegateDesignation")
+
 #: Parameter/state names that mean "the caller chose this address", i.e. an
 #: external-call target the attacker controls.
 _ATTACKER_TARGET_HINTS = (
@@ -179,6 +224,7 @@ def extract_structural_facts(
 
     for rel, raw in sources:
         text = _blank_comments(raw)
+        aa_file = bool(_AA_SCOPE.search(text))
 
         # ── declarations ------------------------------------------------
         ledgers: set[str] = set()
@@ -305,7 +351,37 @@ def extract_structural_facts(
                     ),
                 )
 
-            # 6. A ledger written in an externally reachable function.
+            # 6. Account-abstraction shapes, in an AA-scoped file only. (#3397)
+            if aa_file:
+                if fname in _AA_VALIDATION_FNS:
+                    add(
+                        kind="aa-validation", file=rel, line=fline, subject=fname,
+                        detail=f"{fname}() sits on the ERC-4337 "
+                               f"validation/execution split, so who pays and what "
+                               f"validation priced are decided here",
+                        fragment=_fragment(fm.group(0)),
+                    )
+                if _AA_MODULE_FN.match(fname):
+                    add(
+                        kind="aa-module-install", file=rel, line=fline,
+                        subject=fname,
+                        detail=f"{fname}() changes the account's module wiring, so "
+                               f"the authority it delegates depends on install "
+                               f"order and on what the siblings already hold",
+                        fragment=_fragment(fm.group(0)),
+                    )
+                dm = _AA_DELEGATION.search(body) or _AA_DELEGATION.search(params)
+                if dm:
+                    add(
+                        kind="aa-delegated-eoa", file=rel, line=fline,
+                        subject=fname,
+                        detail=f"{fname}() touches an EIP-7702 delegation, which "
+                               f"shares one storage layout across every delegate "
+                               f"the account has ever had",
+                        fragment=_fragment(dm.group(0)),
+                    )
+
+            # 7. A ledger written in an externally reachable function.
             for led in sorted(ledgers):
                 if external and re.search(
                     rf"\b{re.escape(led)}\b\s*(?:\[[^\]]*\]\s*)+[-+]?=", body,
@@ -346,6 +422,30 @@ class _Route:
     lane: str
     question: str
     why: str
+
+
+#: Every lane the briefing can, in principle, emit an entry for. It MUST cover
+#: the lane set `.claude/agents/manual-reviewer.md` dispatches, because that lead
+#: is instructed to read "no lead" as "no matching structure" — a lane missing
+#: from here gets its structural exclusion reported to it as a clean bill of
+#: health. `tests/test_lane_routing.py` pins this against the agent surface so
+#: adding a specialist without a routing key fails rather than silently
+#: repeating #3396.
+#:
+#: Names are the agent name minus the `-reviewer` suffix, which is the key the
+#: specialists already match on in `laneBriefings[]`.
+ROUTABLE_LANES: tuple[str, ...] = (
+    "access-control",
+    "account-abstraction",
+    "accounting",
+    "business-logic",
+    "cross-chain",
+    "mev-ordering",
+    "oracle-pricing",
+    "reentrancy-composition",
+    "spec-conformance",
+    "upgradeability",
+)
 
 
 #: One row per (fact kind → lane). A fact can brief more than one lane; each
@@ -441,6 +541,40 @@ ROUTES: tuple[_Route, ...] = (
         "An externally reachable ledger mutation is where authorisation and "
         "accounting meet.",
     ),
+    # ── account abstraction (#3397) ─────────────────────────────────────
+    # Each question is deliberately about the whole flow rather than the site:
+    # the six AA detectors already answer the site-level questions, and a lane
+    # that re-reports a pattern hit has added nothing.
+    _Route(
+        "aa-validation", "account-abstraction",
+        "Given THIS validation logic, who ends up funding this user-op, and can "
+        "one be crafted that validates and then costs the paymaster or the "
+        "account more than validation priced? Track the deposit and stake "
+        "accounting across the EntryPoint boundary.",
+        "A detector can see that the EntryPoint check is present and that no "
+        "banned opcode is read. Whether this paymaster is drainable given this "
+        "validation logic is a question about the economics of the whole flow, "
+        "which is what this lane is for.",
+    ),
+    _Route(
+        "aa-module-install", "account-abstraction",
+        "Work install and uninstall as an ordering problem: can a module be "
+        "installed that widens authority, collide with a sibling's storage "
+        "namespace, or leave state behind after uninstall? Judge the "
+        "composition, not the individual guard.",
+        "Install order, validator and hook composition, and storage namespacing "
+        "are properties of the account as a whole. A per-site detector sees one "
+        "install at a time and cannot decide any of them.",
+    ),
+    _Route(
+        "aa-delegated-eoa", "account-abstraction",
+        "Follow the delegation lifecycle: what does re-delegating this account "
+        "do to storage the previous delegate wrote, and who can claim a freshly "
+        "delegated account before its owner does?",
+        "An EIP-7702 delegate shares one storage layout with every delegate the "
+        "account has ever had, so the hazard lives in the lifecycle rather than "
+        "in any single function.",
+    ),
 )
 
 
@@ -448,9 +582,14 @@ def route_leads(facts: list[StructuralFact]) -> list[dict]:
     """Group the routed leads by lane. Pure.
 
     Returns one entry per lane that has at least one lead. A lane with no facts
-    is **absent**, not present-and-empty with hedged prose: a briefing that names
-    state the target lacks is worse than no briefing, because the lane spends its
-    budget looking for it.
+    gets no *lead* here, and never a hedged one: a briefing that names state the
+    target lacks is worse than no briefing, because the lane spends its budget
+    looking for it.
+
+    It does get an *entry*, though. :func:`build_briefing` adds a present-but-
+    empty one for every routable lane, carrying the reason it is empty, because
+    an absent entry is what the Phase-4 lead reads as "no matching
+    structure". (#3396)
     """
     by_lane: dict[str, list[dict]] = {}
     for route in ROUTES:
@@ -581,6 +720,47 @@ def build_protocol_model(
     return {k: v for k, v in model.items() if v or k in {"sources", "missing"}}
 
 
+#: Why a routable lane's entry is present and empty. Generic form; two lanes get
+#: a specific one below, because their feed is single and naming it is what makes
+#: the emptiness checkable rather than a shrug.
+_EMPTY_LANE_REASON = (
+    "no lead routed to this lane. The briefing HAS a routing key for it, so the "
+    "entry is present and empty on purpose: nothing in the source walk or in the "
+    "upstream feeds matched this lane's lens on this target. Read that as 'no "
+    "matching structure was found', not as 'the briefing cannot brief this lane'. "
+    "summary.leadsBySource names the feeds that contributed nothing at all."
+)
+
+#: The empty-entry reason for lanes whose leads come from one identifiable place,
+#: so "empty" states which input was empty. (#3396, #3397)
+_EMPTY_LANE_REASON_BY_LANE: dict[str, str] = {
+    "spec-conformance": (
+        "no lead routed to this lane because expected-policies.json reconstructed "
+        "no policy and recon.json recorded no spec drift. The entry is present "
+        "and empty on purpose: it means the intent could not be reconstructed, "
+        "not that the implementation matches its intent. Check whether "
+        "expected-policies ran at all before treating this lane as N/A."
+    ),
+    "account-abstraction": (
+        "no lead routed to this lane because no account-abstraction structure was "
+        "found in the in-scope source: no ERC-4337 validation entry point, no "
+        "ERC-6900 / ERC-7579 / Safe module wiring, and no EIP-7702 delegation "
+        "marker. This lane is conditional, so an empty entry here is the recorded "
+        "N/A for it rather than an unreviewed bug class."
+    ),
+}
+
+
+def _empty_lane_entry(lane: str) -> dict:
+    """A present-but-empty entry for a routable lane. (#3396)"""
+    return {
+        "lane": lane,
+        "leadCount": 0,
+        "leads": [],
+        "reason": _EMPTY_LANE_REASON_BY_LANE.get(lane, _EMPTY_LANE_REASON),
+    }
+
+
 def build_briefing(
     facts: list[StructuralFact],
     protocol_model: dict,
@@ -593,20 +773,42 @@ def build_briefing(
     privilege: dict | None = None,
     allocation: dict | None = None,
     read_only_reentrancy: dict | None = None,
+    policies: dict | None = None,
+    recon: dict | None = None,
+    message_lifecycle: dict | None = None,
+    oapp_misuse: dict | None = None,
+    config_interactions: dict | None = None,
+    lifecycle_review: dict | None = None,
+    value_flow_completeness: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
     The briefing is the hub for the upstream producers that were each computing
     the right thing and being read by nothing (#3316–#3319, #3324, the two p2
-    optimizers #3377/#3378, and the read-only-reentrancy map #3391). Their leads
-    are merged into the same per-lane structure as the structural ones and carry
-    the same evidence contract, so a lane cannot tell — and should not need to —
-    whether a lead came from the source walk or from an upstream artifact.
+    optimizers #3377/#3378, the read-only-reentrancy map #3391, then the
+    lifecycle/composition set #3368, the negative-space one #3370 and the
+    reconstructed intent #3396). Their leads are merged into the same per-lane
+    structure as the structural ones and carry the same evidence contract, so a
+    lane cannot tell — and should not need to — whether a lead came from the
+    source walk or from an upstream artifact.
+
+    Every lane in :data:`ROUTABLE_LANES` gets an entry even when nothing routed to
+    it, carrying the reason it is empty. Before that, a lane the briefing had no
+    key for was simply absent, and the Phase-4 lead's "no lead means no matching
+    structure" rule turned that absence into a clean bill of health. (#3396)
     """
     lanes = route_leads(facts)
     kinds: dict[str, int] = {}
     for f in facts:
         kinds[f.kind] = kinds.get(f.kind, 0) + 1
+
+    policy_leads = expected_policy_leads(policies, recon)
+    lifecycle_leads = message_lifecycle_leads(message_lifecycle)
+    oapp_leads = oapp_misuse_leads(oapp_misuse)
+    config_leads = config_interaction_leads(config_interactions)
+    state_leads = lifecycle_review_leads(lifecycle_review)
+    negative_space = value_flow_completeness_leads(value_flow_completeness)
+    prior_leads, prior_appendix = known_exploit_leads(known_exploits)
 
     wired = [
         *surface_sweep_leads(surface_sweep),
@@ -616,9 +818,14 @@ def build_briefing(
         *privilege_leads(privilege),
         *allocation_leads(allocation),
         *ro_reentrancy_leads(read_only_reentrancy),
+        *policy_leads,
+        *lifecycle_leads,
+        *oapp_leads,
+        *config_leads,
+        *state_leads,
+        *negative_space,
+        *prior_leads,
     ]
-    prior_leads, prior_appendix = known_exploit_leads(known_exploits)
-    wired.extend(prior_leads)
 
     by_lane = {entry["lane"]: entry for entry in lanes}
     for lead in wired:
@@ -627,6 +834,11 @@ def build_briefing(
         entry["leads"].append(lead)
     for entry in by_lane.values():
         entry["leadCount"] = len(entry["leads"])
+        entry["reason"] = ""
+    # A routable lane with nothing routed to it is present and EMPTY, never
+    # absent: absent is what the lead reads as "no matching structure". (#3396)
+    for lane in ROUTABLE_LANES:
+        by_lane.setdefault(lane, _empty_lane_entry(lane))
     lanes = [by_lane[k] for k in sorted(by_lane)]
 
     sources_used = {
@@ -638,6 +850,12 @@ def build_briefing(
         "excessive-privilege": len(privilege_leads(privilege)),
         "review-allocation": len(allocation_leads(allocation)),
         "read-only-reentrancy": len(ro_reentrancy_leads(read_only_reentrancy)),
+        "expected-policies": len(policy_leads),
+        "message-lifecycle": len(lifecycle_leads),
+        "oapp-integration-misuse": len(oapp_leads),
+        "config-interactions": len(config_leads),
+        "lifecycle-review": len(state_leads),
+        "value-flow-completeness": len(negative_space),
     }
 
     notes: list[str] = []
@@ -661,6 +879,64 @@ def build_briefing(
             "Read its own artifact to tell those apart; the briefing does not "
             "invent a lead to fill the gap."
         )
+    # The per-feed cap is deliberate, but silently dropping the tail would make
+    # "12 leads" read as "12 items existed". Say what was capped and where the
+    # rest still lives.
+    #
+    # The counts are the *eligible* rows, not the raw ones, and each list the
+    # feeds slice separately is counted separately. Counting raw rows would have
+    # claimed a cap that never fired: a message-lifecycle with 15 edge cases of
+    # which 4 are `derivedFrom=template` briefs 11 and caps nothing, and a
+    # value-flow-completeness that did not reach `status: run` briefs none at
+    # all. A note that over-claims is the same defect as one that under-reports.
+    capped = [
+        f"{label} ({n} item(s))"
+        for label, n in (
+            ("expected-policies policies", len(_as_rows(policies, "policies"))),
+            ("expected-policies specDrift", len(_as_rows(recon, "specDrift"))),
+            ("message-lifecycle edge cases", len([
+                e for e in _as_rows(message_lifecycle, "edgeCases")
+                if str(e.get("derivedFrom") or "").strip().lower() != "template"
+            ])),
+            ("oapp-integration-misuse scenarios",
+             len(_as_rows(oapp_misuse, "scenarios"))),
+            ("config-interactions scenarios",
+             len(_as_rows(config_interactions, "scenarios"))),
+            ("config-interactions transitions",
+             len(_as_rows(config_interactions, "suspiciousTransitions"))),
+            ("lifecycle-review items", len(_as_rows(lifecycle_review, "items"))),
+            ("value-flow-completeness findings", len([
+                f for f in _as_rows(value_flow_completeness, "findings")
+                if not f.get("intentSuppressed")
+            ]) if str(
+                (value_flow_completeness or {}).get("status") or "",
+            ).strip().lower() == "run" else 0),
+        )
+        if n > _MAX_LEADS_PER_FEED
+    ]
+    if capped:
+        notes.append(
+            f"capped at {_MAX_LEADS_PER_FEED} lead(s) per feed, so one verbose "
+            f"producer cannot crowd out a rare high-value one: "
+            + "; ".join(capped)
+            + ". The remainder is in each producer's own artifact, not lost."
+        )
+    templated = _template_edge_cases(message_lifecycle)
+    if templated:
+        notes.append(
+            f"message-lifecycle held {templated} edge case(s) marked "
+            f"derivedFrom=template, which describe the generic lifecycle rather "
+            f"than this target's states, so they were not briefed to a lane. Read "
+            f"message-lifecycle.json directly if you want them."
+        )
+    empty_lanes = [e["lane"] for e in lanes if not e["leadCount"]]
+    if empty_lanes:
+        notes.append(
+            "routable but empty: " + ", ".join(empty_lanes)
+            + ". Each carries its own reason. An empty entry is a derived "
+            "absence, which is not the same as a lane the briefing cannot "
+            "address."
+        )
     return {
         "protocolModel": protocol_model,
         "structuralFacts": [asdict(f) for f in facts],
@@ -673,7 +949,11 @@ def build_briefing(
         "summary": {
             "factCount": len(facts),
             "factKinds": dict(sorted(kinds.items())),
-            "lanesBriefed": [entry["lane"] for entry in lanes],
+            "lanesBriefed": [e["lane"] for e in lanes if e["leadCount"]],
+            # Every lane the briefing could have addressed, so "this lane got
+            # nothing" and "this lane has no key" stay tellable apart. (#3396)
+            "lanesRoutable": sorted(ROUTABLE_LANES),
+            "lanesEmpty": empty_lanes,
             "leadCount": sum(entry["leadCount"] for entry in lanes),
             "wiredLeadCount": len(wired),
             "leadsBySource": sources_used,
@@ -733,6 +1013,11 @@ def run_lane_briefing(
     privilege: dict | None = None,
     allocation: dict | None = None,
     read_only_reentrancy: dict | None = None,
+    message_lifecycle: dict | None = None,
+    oapp_misuse: dict | None = None,
+    config_interactions: dict | None = None,
+    lifecycle_review: dict | None = None,
+    value_flow_completeness: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
@@ -748,6 +1033,11 @@ def run_lane_briefing(
         known_exploits=known_exploits, adversary=adversary, taint=taint,
         privilege=privilege, allocation=allocation,
         read_only_reentrancy=read_only_reentrancy,
+        policies=policies, recon=recon,
+        message_lifecycle=message_lifecycle, oapp_misuse=oapp_misuse,
+        config_interactions=config_interactions,
+        lifecycle_review=lifecycle_review,
+        value_flow_completeness=value_flow_completeness,
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
@@ -762,39 +1052,93 @@ def run_lane_briefing(
     return result
 
 
+#: What a lane is told when the briefing holds no key for its name at all. This
+#: is the case #3396 was about: it is NOT a derived absence, and a specialist that
+#: reads it as one concludes the target has no surface for its bug class. (#3396)
+_UNROUTABLE_LANE_NOTE = (
+    "this lane has no routing key in the briefing, so the absence of leads is "
+    "NOT derived: nothing could ever route here. Do not read it as 'no matching "
+    "structure'. Work the generic lens and report the gap, because a lane the "
+    "briefing cannot address is a wiring defect rather than a clean target."
+)
+
+
 def briefing_for_lane(briefing: dict, lane: str) -> dict:
     """The slice one lane receives: the protocol model plus that lane's leads.
 
     The lead subagent hands this to each specialist, so a lane needs no
     hand-written target context — which is the acceptance test for #3298.
+
+    A lane with no leads gets one of two notes, and they mean opposite things: a
+    *routable* lane's emptiness is derived from this target, while an *unroutable*
+    lane's is a hole in the briefing. Collapsing the two is what let
+    ``spec-conformance`` be told its bug class was absent for as long as it
+    was. (#3396)
     """
     entry = next(
         (
             e for e in (briefing.get("laneBriefings") or [])
             if isinstance(e, dict) and e.get("lane") == lane
         ),
-        {"lane": lane, "leadCount": 0, "leads": []},
+        None,
     )
+    routable = lane in ROUTABLE_LANES
+    lead_count = int((entry or {}).get("leadCount") or 0)
+    if lead_count:
+        note = ""
+    elif not routable:
+        note = _UNROUTABLE_LANE_NOTE
+    elif entry is None:
+        # Routable, yet the briefing holds no entry: it was written before the
+        # routable-lane set existed, or hand-edited. Either way the absence was
+        # not derived from this target, so it must not be read as one.
+        note = (
+            "this briefing has no entry for a lane it CAN route to, so it "
+            "predates the routable-lane set or was edited by hand. Re-run "
+            "lane_briefing; do not read this absence as 'no matching structure'."
+        )
+    else:
+        note = (
+            "no structural lead routed to this lane. Work the generic lens; "
+            "the absence is derived, not an omission. "
+            + str(entry.get("reason") or _EMPTY_LANE_REASON)
+        )
     return {
         "lane": lane,
         "protocolModel": briefing.get("protocolModel", {}),
-        "leads": entry.get("leads", []),
-        "leadCount": entry.get("leadCount", 0),
-        "note": (
-            "no structural lead routed to this lane. Work the generic lens; "
-            "the absence is derived, not an omission"
-            if not entry.get("leadCount") else ""
-        ),
+        "leads": (entry or {}).get("leads", []),
+        "leadCount": lead_count,
+        # Explicit, so a lane never has to infer from an empty list whether the
+        # briefing had anything to say about it. (#3396)
+        "routable": routable,
+        "note": note,
     }
 
 
 # ── upstream artifacts routed into the briefing ─────────────────────────
 #
-# Eight producers computed exactly the right thing and nothing read it. Each is
-# routed to the lane that owns its hazard, carrying its own evidence — the same
-# fact-not-prose rule the structural leads follow, so a feed that produced
-# nothing contributes nothing rather than a hedged lead.
-# (#3316–#3319, #3324, #3377, #3378, #3391)
+# Fourteen producers computed exactly the right thing and nothing read it. Each
+# is routed to the lane that owns its hazard, carrying its own evidence — the
+# same fact-not-prose rule the structural leads follow, so a feed that produced
+# nothing contributes nothing rather than a hedged lead. The fourteen are
+# `surface_sweep_leads`, `async_boundary_leads`, `known_exploit_leads`,
+# `adversary_hypothesis_leads` and `taint_flow_leads` (#3316–#3319, #3324);
+# `privilege_leads`, `allocation_leads` and `ro_reentrancy_leads` (#3377, #3378,
+# #3391); `message_lifecycle_leads`, `oapp_misuse_leads`,
+# `config_interaction_leads` and `lifecycle_review_leads` (#3368);
+# `value_flow_completeness_leads` (#3370); and `expected_policy_leads` (#3396).
+# They are the same fourteen rows `build_briefing` reports in
+# `summary.leadsBySource`, so a feed added here without a row there (or the
+# reverse) is the drift this comment exists to catch.
+#
+# "Available in the resource map" is the weak guarantee: whether the reviewing
+# lane saw the artifact depended on the agent choosing to pull it. Routing it
+# here makes the hand-off a declared contract instead. (#3368)
+
+#: How many leads one feed may contribute. A single verbose producer (a
+#: forty-state lifecycle) must not crowd out a rare, high-value one, the same
+#: reason `_cap_by_kind` caps the structural facts per kind rather than overall.
+_MAX_LEADS_PER_FEED = 12
 
 
 #: consequence kind → the lane that owns that sink. A multi-consequence
@@ -1298,3 +1642,466 @@ def profitability_seeds(hypotheses: dict | None) -> list[dict]:
             "preconditions": [str(p) for p in (h.get("preconditions") or [])],
         })
     return seeds
+
+
+# ── the spec-conformance feed (#3396) ───────────────────────────────────
+
+
+_LOCUS_RE = re.compile(r"^(?P<file>.*?):(?P<line>\d+)\s*$")
+
+
+def _locus(text: str) -> tuple[str, int]:
+    """Split an ``expected-policies`` locus into ``(file, line)``.
+
+    The field is documented as "file:line, or a bare function name when the
+    source is project-level prose", so a bare name yields line 0 rather than a
+    fabricated one.
+    """
+    m = _LOCUS_RE.match(str(text or ""))
+    if not m:
+        return str(text or ""), 0
+    try:
+        return m.group("file"), int(m.group("line"))
+    except ValueError:  # pragma: no cover - the regex already bounded this
+        return str(text or ""), 0
+
+
+def expected_policy_leads(
+    policies: dict | None, recon: dict | None = None,
+) -> list[dict]:
+    """Reconstructed intent as per-lane leads for ``spec-conformance``. (#3396)
+
+    ``expected-policies.json`` was already consumed here, but only as the shared
+    ``protocolModel.statedIntent`` blob every lane sees. The lane whose whole job
+    is diffing intent against implementation got no lead of its own, and because
+    the briefing had no ``spec-conformance`` key at all its specialist was told
+    (by the Phase-4 lead's "no lead means no matching structure" rule) that the
+    target had no wrong-policy surface.
+
+    Value-affecting policies lead, because a divergence there is a fund-loss bug
+    rather than a documentation nit. ``recon.specDrift`` follows: those are
+    literal stated-versus-implemented divergences somebody already wrote down.
+
+    The shared ``statedIntent`` model is untouched; this adds leads beside it.
+    """
+    rows = _as_rows(policies, "policies")
+    ordered = sorted(rows, key=lambda p: 0 if p.get("valueAffecting") else 1)
+    out: list[dict] = []
+    for p in ordered[:_MAX_LEADS_PER_FEED]:
+        pid = str(p.get("id") or "")
+        statement = str(p.get("statement") or "").strip()
+        if not statement:
+            continue  # a policy with no statement states no intent to diff
+        fn = str(p.get("function") or "")
+        file, line = _locus(p.get("locus", ""))
+        value_affecting = bool(p.get("valueAffecting"))
+        out.append({
+            "lane": "spec-conformance",
+            "leadId": f"L-policy-{pid}" if pid else f"L-policy-{len(out) + 1:03d}",
+            "question": (
+                f"The authors state: \"{statement}\". Read "
+                f"{fn + '()' if fn else 'the implementation at this locus'} and "
+                f"decide whether it upholds THAT policy, not whether it is "
+                f"internally consistent."
+            ),
+            "why": (
+                f"reconstructed intent from {p.get('source') or 'the docs'} "
+                f"({p.get('category') or 'behavioral'})"
+                + (
+                    ". Value-affecting: a faithful implementation of the wrong "
+                    "policy moves funds and passes every detector."
+                    if value_affecting else
+                    ". Not value-affecting, so weigh it after the ones that are."
+                )
+                + (f" Check hint: {p.get('checkHint')}"
+                   if p.get("checkHint") else "")
+            ),
+            "factKind": "expected-policy",
+            "factIds": [pid] if pid else [],
+            "evidence": [{
+                "file": file,
+                "line": line,
+                "subject": fn or pid,
+                "detail": statement,
+                "fragment": str(p.get("checkHint") or statement),
+            }],
+        })
+
+    drifts = [d for d in ((recon or {}).get("specDrift") or []) if isinstance(d, dict)]
+    for n, d in enumerate(drifts[:_MAX_LEADS_PER_FEED], start=1):
+        claim = str(d.get("claim") or "").strip()
+        if not claim:
+            continue
+        actual = str(d.get("actual") or "").strip()
+        file, line = _locus(d.get("location", ""))
+        out.append({
+            "lane": "spec-conformance",
+            "leadId": f"L-drift-{n:02d}",
+            "question": (
+                f"The docs claim: \"{claim}\". The code was read as: "
+                f"\"{actual or 'not established'}\". Decide which is wrong and "
+                f"what the divergence costs."
+            ),
+            "why": (
+                f"a literal stated-versus-implemented divergence recorded by "
+                f"doc-recon from {d.get('docSource') or 'the project docs'}, not "
+                f"a similarity score"
+            ),
+            "factKind": "spec-drift",
+            "factIds": [],
+            "evidence": [{
+                "file": file,
+                "line": line,
+                "subject": str(d.get("docSource") or "spec drift"),
+                "detail": actual or claim,
+                "fragment": claim,
+            }],
+        })
+    return out
+
+
+# ── the lifecycle / composition feeds (#3368) ───────────────────────────
+
+
+def _template_edge_cases(message_lifecycle: dict | None) -> int:
+    """Edge cases the producer marked ``derivedFrom=template``. (#3313)"""
+    return sum(
+        1 for e in _as_rows(message_lifecycle, "edgeCases")
+        if str(e.get("derivedFrom") or "").strip().lower() == "template"
+    )
+
+
+def message_lifecycle_leads(message_lifecycle: dict | None) -> list[dict]:
+    """Message-lifecycle edge cases as cross-chain / reentrancy leads. (#3368)
+
+    Each edge case already carries its transition sequence, the safety invariant
+    it breaks and a replay class, which is a finished lead. It reached a lane only
+    if the agent chose to pull ``audit://message-lifecycle.json``.
+
+    Edge cases marked ``derivedFrom=template`` are NOT briefed: the producer sets
+    that when no lifecycle state could be extracted from the target, so those
+    describe the generic verify/commit/clear machine rather than this contract
+    (#3313). Briefing them would be the exact failure this module exists to
+    avoid, a lead about state the target does not have. The count is reported in
+    the summary notes instead of being silently dropped.
+
+    ``unreachableStates`` ride along: a lifecycle state no message can enter is a
+    modelling or wiring bug in the channel, and it belongs to the same lane.
+    """
+    out: list[dict] = []
+    channel = (message_lifecycle or {}).get("channel")
+    channel_id = (
+        str(channel.get("channelId") or "") if isinstance(channel, dict) else ""
+    )
+    cases = [
+        e for e in _as_rows(message_lifecycle, "edgeCases")
+        if str(e.get("derivedFrom") or "").strip().lower() != "template"
+    ]
+    for case in cases[:_MAX_LEADS_PER_FEED]:
+        cid = str(case.get("id") or "")
+        title = str(case.get("title") or "").strip()
+        if not title:
+            continue
+        invariant = str(case.get("safetyInvariant") or "")
+        sequence = " then ".join(
+            str(s) for s in (case.get("transitionSequence") or [])[:6]
+        )
+        for lane in ("cross-chain", "reentrancy-composition"):
+            out.append({
+                "lane": lane,
+                "leadId": f"L-msg-{cid or title[:16]}-{lane}",
+                "question": (
+                    f"Walk this message-lifecycle edge case on the real code: "
+                    f"{title}. Sequence: {sequence or 'not recorded'}. Does "
+                    f"{invariant or 'the exactly-once guarantee'} still hold?"
+                ),
+                "why": (
+                    f"replay class {case.get('replayClass') or 'unclassified'}; "
+                    f"failure mode: {case.get('failureMode') or 'not recorded'}. "
+                    f"Derived from this target's own lifecycle states, so the "
+                    f"sequence is reachable rather than illustrative."
+                ),
+                "factKind": "message-lifecycle-edge-case",
+                "factIds": [cid] if cid else [],
+                "evidence": [{
+                    "file": channel_id,
+                    "line": 0,
+                    "subject": title,
+                    "detail": invariant or str(case.get("failureMode") or ""),
+                    "fragment": sequence or title,
+                }],
+            })
+
+    unreachable = [
+        str(s) for s in ((message_lifecycle or {}).get("unreachableStates") or [])
+        if isinstance(s, str) and s
+    ]
+    if unreachable:
+        out.append({
+            "lane": "cross-chain",
+            "leadId": "L-msg-unreachable",
+            "question": (
+                "These lifecycle states cannot be entered from the entry state: "
+                + ", ".join(unreachable[:8])
+                + ". Find out whether the transition is missing, mis-guarded, or "
+                "the state is dead code."
+            ),
+            "why": (
+                "reachability over the declared transition graph, so a state no "
+                "message can reach is a wiring or modelling defect rather than an "
+                "unused feature"
+            ),
+            "factKind": "message-lifecycle-unreachable",
+            "factIds": unreachable[:8],
+            "evidence": [{
+                "file": "", "line": 0,
+                "subject": "unreachable lifecycle state(s)",
+                "detail": ", ".join(unreachable[:8]),
+                "fragment": ", ".join(unreachable[:3]),
+            }],
+        })
+    return out
+
+
+def oapp_misuse_leads(oapp_misuse: dict | None) -> list[dict]:
+    """OApp integration-misuse scenarios as cross-chain leads. (#3368)
+
+    Each scenario names the hook, the protocol assumption it violates and what
+    breaks on each side of the integration. That is the cross-chain lane's
+    question about a hostile integrator, already written down.
+    """
+    out: list[dict] = []
+    for s in _as_rows(oapp_misuse, "scenarios")[:_MAX_LEADS_PER_FEED]:
+        sid = str(s.get("id") or "")
+        title = str(s.get("title") or "").strip()
+        if not title:
+            continue
+        hook = str(s.get("targetHook") or "")
+        assumption = str(s.get("violatedAssumption") or "").strip() or "not recorded"
+        out.append({
+            "lane": "cross-chain",
+            "leadId": f"L-oapp-{sid or title[:16]}",
+            "question": (
+                f"Assume the integrating OApp is hostile: {title}. Reaching "
+                f"{hook or 'the integration surface'}, does the protocol still "
+                f"hold when the assumption \"{assumption}\" is false?"
+            ),
+            "why": (
+                f"{s.get('category') or 'integration'} misuse, severity "
+                f"{s.get('severity') or 'unrated'}. Protocol side: "
+                f"{s.get('protocolConsequence') or 'not recorded'}. OApp side: "
+                f"{s.get('oappConsequence') or 'not recorded'}."
+            ),
+            "factKind": "oapp-integration-misuse",
+            "factIds": [sid] if sid else [],
+            "evidence": [{
+                "file": str(s.get("targetHook") or ""),
+                "line": 0,
+                "subject": title,
+                "detail": str(s.get("violatedAssumption") or ""),
+                "fragment": ", ".join(
+                    str(p) for p in (s.get("preconditions") or [])[:3]
+                ) or title,
+            }],
+        })
+    return out
+
+
+def config_interaction_leads(config_interactions: dict | None) -> list[dict]:
+    """Config-interaction scenarios and era transitions as business-logic leads.
+
+    A configuration precedence graph decides which module actually handles a
+    message; a transition between config eras decides what happens to the
+    messages already in flight. Both are protocol-logic questions, and both were
+    computed and left unread. (#3368)
+    """
+    out: list[dict] = []
+    for s in _as_rows(config_interactions, "scenarios")[:_MAX_LEADS_PER_FEED]:
+        sid = str(s.get("id") or "")
+        title = str(s.get("title") or "").strip()
+        if not title:
+            continue
+        check = str(s.get("invariantTest") or "").strip() or "the intended precedence"
+        out.append({
+            "lane": "business-logic",
+            "leadId": f"L-config-{sid or title[:16]}",
+            "question": (
+                f"Resolve the configuration for this scenario by hand: {title}. "
+                f"{s.get('description') or ''} Which module actually handles the "
+                f"message, and does {check} hold?"
+            ),
+            "why": (
+                f"{s.get('category') or 'config'} interaction, severity "
+                f"{s.get('severity') or 'unrated'}; failure mode: "
+                f"{s.get('failureMode') or 'not recorded'}. Config precedence is "
+                f"protocol logic, not deployment trivia."
+            ),
+            "factKind": "config-interaction",
+            "factIds": [sid] if sid else [],
+            "evidence": [{
+                "file": ", ".join(
+                    str(m) for m in (s.get("affectedModules") or [])[:3]
+                ),
+                "line": 0,
+                "subject": title,
+                "detail": str(s.get("failureMode") or s.get("description") or ""),
+                "fragment": ", ".join(
+                    str(p) for p in (s.get("preconditions") or [])[:3]
+                ) or title,
+            }],
+        })
+
+    for t in _as_rows(
+        config_interactions, "suspiciousTransitions",
+    )[:_MAX_LEADS_PER_FEED]:
+        tid = str(t.get("id") or "")
+        surface = str(t.get("changedSurface") or "")
+        risk = str(t.get("risk") or "").strip()
+        if not (surface or risk):
+            continue
+        out.append({
+            "lane": "business-logic",
+            "leadId": f"L-config-era-{tid or surface[:16]}",
+            "question": (
+                f"A config change to {surface or 'this surface'} moves the "
+                f"protocol from era {t.get('fromEra') or '?'} to "
+                f"{t.get('toEra') or '?'}. What happens to the messages already "
+                f"in flight when it lands?"
+            ),
+            "why": (
+                f"{risk or 'unsafe config transition'}; in-flight impact: "
+                f"{t.get('inFlightImpact') or 'not recorded'}"
+                + ("" if t.get("mitigatedByGrace") else
+                   ". No grace period was recorded, so the change is immediate.")
+            ),
+            "factKind": "config-era-transition",
+            "factIds": [tid] if tid else [],
+            "evidence": [{
+                "file": surface,
+                "line": 0,
+                "subject": f"{t.get('fromEra') or '?'} to {t.get('toEra') or '?'}",
+                "detail": str(t.get("inFlightImpact") or risk),
+                "fragment": surface or risk,
+            }],
+        })
+    return out
+
+
+def lifecycle_review_leads(lifecycle_review: dict | None) -> list[dict]:
+    """Lifecycle-state review items as business-logic leads. (#3368)
+
+    The producer already ranks each state by hazard and writes the invariant and
+    a reviewer prompt; nothing read them.
+
+    #3368 asks for these to reach "business-logic + state-machine lanes". This
+    repo has no separate state-machine specialist, and routing to a lane no
+    subagent answers to would recreate the computed-and-discarded defect one level
+    down. So they go to ``business-logic``, whose brief already names
+    state-machine errors, and the lead says so rather than dropping the
+    distinction (the #3317 unowned-hazard rule).
+    """
+    out: list[dict] = []
+    for item in _as_rows(lifecycle_review, "items")[:_MAX_LEADS_PER_FEED]:
+        state = str(item.get("state") or "").strip()
+        if not state:
+            continue
+        hazard = str(item.get("hazard") or "")
+        invariant = str(item.get("invariant") or "")
+        prompt = str(item.get("reviewerPrompt") or "")
+        claim = invariant or (
+            "a caller or asset that enters this state can always leave it"
+        )
+        out.append({
+            "lane": "business-logic",
+            "leadId": f"L-lifecycle-{item.get('id') or state[:16]}",
+            "question": prompt or f"In state '{state}', confirm: {claim}",
+            "why": (
+                f"{hazard or 'lifecycle'} hazard, severity "
+                f"{item.get('severity') or 'unrated'}. This is the state-machine "
+                f"lens; there is no separate state-machine lane, so business-logic "
+                f"owns it."
+            ),
+            "factKind": "lifecycle-state",
+            "factIds": [str(item.get("id") or "")] if item.get("id") else [],
+            "evidence": [{
+                "file": (list(item.get("files") or []) or [""])[0],
+                "line": 0,
+                "subject": state,
+                "detail": invariant or prompt,
+                "fragment": (
+                    f"enter: {', '.join(item.get('entryFunctions') or []) or 'none'}"
+                    f"; exit: "
+                    f"{', '.join(item.get('exitFunctions') or []) or 'none'}"
+                ),
+            }],
+        })
+    return out
+
+
+# ── the negative-space feed (#3370) ─────────────────────────────────────
+
+
+#: missing-mechanism template → the lane that owns the absent mechanism.
+_NEGATIVE_SPACE_LANE: dict[str, str] = {
+    "sink-no-drain": "accounting",
+    "lock-never-cleared": "business-logic",
+    "write-only-mapping": "business-logic",
+}
+
+
+def value_flow_completeness_leads(completeness: dict | None) -> list[dict]:
+    """Missing-mechanism entries as review leads. (#3370)
+
+    Every entry in ``value-flow-completeness.json`` IS a candidate finding: a
+    value sink with no drain, a lock set but never cleared, a mapping written but
+    never read. The defect is the *absence* of a mechanism, so there is no code
+    for a lane to stumble over, which is exactly why it has to be handed to one.
+    It was resource-only, reaching a reviewer only if the agent chose to pull it.
+
+    ``intentSuppressed`` entries are skipped: ``expected-policies`` marked those a
+    deliberate sink (a burn, a permanent donation), and the producer already
+    separates them. A run whose ``status`` is not ``run`` contributes nothing,
+    because an analysis that did not decide is not an analysis that found
+    nothing.
+    """
+    if str((completeness or {}).get("status") or "").strip().lower() != "run":
+        return []
+    out: list[dict] = []
+    rows = [
+        f for f in _as_rows(completeness, "findings")
+        if not f.get("intentSuppressed")
+    ]
+    for f in rows[:_MAX_LEADS_PER_FEED]:
+        node = str(f.get("node") or "").strip()
+        if not node:
+            continue
+        template = str(f.get("template") or "")
+        lane = _NEGATIVE_SPACE_LANE.get(template, "business-logic")
+        inflows = [str(x) for x in (f.get("inflows") or [])][:4]
+        outflows = [str(x) for x in (f.get("outflows") or [])][:4]
+        out.append({
+            "lane": lane,
+            "leadId": f"L-negspace-{f.get('id') or node[:16]}",
+            "question": (
+                f"`{node}` is credited by {', '.join(inflows) or 'nothing found'} "
+                f"and drained by {', '.join(outflows) or 'nothing found'}. Decide "
+                f"whether the missing mechanism ({template or 'gap'}) is "
+                f"deliberate, and if it is not, what is stranded."
+            ),
+            "why": (
+                "a missing-mechanism candidate, so there is no wrong line to read: "
+                "the defect is that no function does the thing. Confidence "
+                f"{f.get('confidence') or 'low'}, and the producer's own "
+                f"rationale is: {f.get('rationale') or 'not recorded'}"
+            ),
+            "factKind": "missing-mechanism",
+            "factIds": [str(f.get("id") or "")] if f.get("id") else [],
+            "evidence": [{
+                "file": str(f.get("file") or ""),
+                "line": int(f.get("line") or 0),
+                "subject": f"{f.get('contract') or ''}.{node}".strip("."),
+                "detail": str(f.get("rationale") or template),
+                "fragment": f"{template}: {node}",
+            }],
+        })
+    return out

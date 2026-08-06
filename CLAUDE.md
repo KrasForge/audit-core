@@ -91,10 +91,13 @@ target was found travels with the audit.
 Specialized subagents (in `.claude/agents/`) give every phase a specialist
 team: a per-phase lead that coordinates several domain specialists it
 fans out to (in parallel where independent) and synthesizes. For example the
-Phase 4 lead `manual-reviewer` fans out to eight review-lane specialists
+Phase 4 lead `manual-reviewer` fans out to ten review-lane specialists
 (`access-control-reviewer`, `accounting-reviewer`, `oracle-pricing-reviewer`,
 `reentrancy-composition-reviewer`, `upgradeability-reviewer`,
-`cross-chain-reviewer`, `mev-ordering-reviewer`, `business-logic-reviewer`).
+`cross-chain-reviewer`, `mev-ordering-reviewer`, `business-logic-reviewer`,
+`spec-conformance-reviewer`, `account-abstraction-reviewer`; `cross-chain-reviewer`
+and `account-abstraction-reviewer` are conditional, on a bridge/messaging surface
+and an AA surface respectively).
 Phase 1 `fingerprint-analyst` fans out to value-flow / access-model / dependency /
 fork-lineage. Phase 2 `threat-modeler` fans out to trust-boundary / invariant /
 attack-tree. Phase 5 `dynamic-analyst` fans out to harness / fuzzing / formal /
@@ -145,7 +148,7 @@ slash commands intentionally name only the load-bearing tools.
   command delegate to their lead subagent by default. Invoking the command *is*
   the request to spawn them. If an ambient instruction discourages spawning
   agents, this repo's commands override it. Say so and delegate anyway. Running
-  a phase solo narrows the audit (Phase 4's `manual-reviewer` dispatches nine
+  a phase solo narrows the audit (Phase 4's `manual-reviewer` dispatches ten
   review lanes, but a solo pass reliably covers three or four), so it is the user's
   decision to make, and it must be surfaced *before* the phase runs rather than
   discovered afterwards in the coverage reconciliation.

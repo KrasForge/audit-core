@@ -60,7 +60,7 @@ fan out to their specialists. Nested subagents require Claude Code v2.1.172+.
 | 1 | `fingerprint-analyst` to value-flow / access-model / dependency / fork-lineage |
 | 2 | `threat-modeler` to trust-boundary-mapper / invariant-deriver / attack-tree-builder |
 | 3 | `triage-analyst` to threat-xref-prioritizer |
-| 4 | `manual-reviewer` to **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
+| 4 | `manual-reviewer` to **10 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic, spec-conformance, account-abstraction |
 | 5 | `dynamic-analyst` to invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
 | 6 | `exploit-dev` to poc-author / exploit-chain-composer / economic-viability-modeler |
 | 7 | `severity-analyst` to dedup-dispute-analyst |

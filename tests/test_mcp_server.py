@@ -188,6 +188,8 @@ def test_all_tools_registered() -> None:
         # cluster landed. The count assertion below is what catches a tool the
         # list forgot, which only works if the list is corrected rather than the
         # count.
+        # A union merge kept the tool and dropped its name from this list, so
+        # `len(tools) == len(expected)` was one short from the day #3371 landed.
         "reference_differential",
         "metamorphic",
         "scenario_seeds",
@@ -303,6 +305,11 @@ def test_artifact_map_completeness() -> None:
     # ONE count assertion, at the end. Two merges each left their own behind, so
     # the test asserted 114 and then 113 over the same dict -- the second was
     # dead the moment the first passed, and either could go stale unnoticed.
+    # ONE count assertion, at the end. Three separate merges each left their
+    # own behind — 113, 114, 119, 121, 122 — and every one after the first was
+    # dead the moment the first passed, so any of them could go stale without
+    # CI noticing, and a stranded one mid-list stopped the membership checks
+    # below it from running at all.
     assert len(_ARTIFACT_MAP) == 124
 
 
@@ -903,7 +910,8 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 124
+        # Against the live map, not a second hardcoded copy of the same number.
+        assert len(data["artifacts"]) == len(_ARTIFACT_MAP)
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

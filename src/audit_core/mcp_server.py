@@ -3700,9 +3700,9 @@ async def lane_briefing(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
         recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
-        # Eight producers that computed the right thing and were read by
+        # Fourteen producers that computed the right thing and were read by
         # nothing; the briefing is where each becomes a lane lead.
-        # (#3316-#3319, #3324, #3377, #3378, #3391)
+        # (#3316-#3319, #3324, #3368, #3370, #3377, #3378, #3391, #3396)
         surface_sweep=_upstream(o, "p4_manual_review", "surface-sweep.json") or None,
         async_composition=_upstream(
             o, "p4_manual_review", "async-composition.json",
@@ -3725,6 +3725,24 @@ async def lane_briefing(
         ) or None,
         read_only_reentrancy=_upstream(
             o, "p1_fingerprinting", "read-only-reentrancy.json",
+        ) or None,
+        # Four more that were available in the resource map and enforced
+        # nowhere, plus the negative-space one whose entries are already
+        # candidate findings. (#3368, #3370)
+        message_lifecycle=_upstream(
+            o, "p2_threat_modeling", "message-lifecycle.json",
+        ) or None,
+        oapp_misuse=_upstream(
+            o, "p2_threat_modeling", "oapp-integration-misuse.json",
+        ) or None,
+        config_interactions=_upstream(
+            o, "p2_threat_modeling", "config-interactions.json",
+        ) or None,
+        lifecycle_review=_upstream(
+            o, "p4_manual_review", "lifecycle-review.json",
+        ) or None,
+        value_flow_completeness=_upstream(
+            o, "p1_fingerprinting", "value-flow-completeness.json",
         ) or None,
         output_dir=p4,
     )
@@ -5124,11 +5142,16 @@ async def exploit_prep(
     # p2→p6: a design-level counterexample is the outline of a PoC (#2088, wired
     # by #3362). Empty on every run without a model checker installed.
     dmc = _upstream(o, "p2_threat_modeling", "design-model-check.json")
+    # p5→p6: a two-instance cross-chain break reaches the candidate stream
+    # attributed to the Sigma-invariant it broke, not as an anonymous property
+    # failure. (#3370)
+    tih = _upstream(o, "p5_dynamic_analysis", "two-instance-harness.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
         review_candidates=rc or None, suspicious_sites=ss or None,
         design_model_check=dmc or None,
+        two_instance_harness=tih or None,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 

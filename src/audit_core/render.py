@@ -3186,6 +3186,47 @@ def _render_fork_testing(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_two_instance_harness(d: dict) -> str:
+    """Render two-instance-harness.json. (#3370)
+
+    Its p5 siblings `fork-testing` and `gas-dos` were rendered from the start;
+    this one was not, so the only cross-chain harness in the pipeline never
+    appeared in a report and a reader had to open the raw JSON to learn whether
+    it was scaffolded, wired, or not applicable. `status` and `wiringTodos` lead,
+    because "scaffolded" is not "run" and the whole point of the manifest is
+    keeping those apart.
+    """
+    parts: list[str] = [_h1("Two-Instance Cross-Chain Harness")]
+    status = d.get("status", "")
+    todos = d.get("wiringTodos", []) or []
+    asserted = d.get("assertedInvariants", []) or []
+    parts.append(
+        f"**Status:** {status or 'unknown'} | "
+        f"**Instances:** {d.get('srcInstance', '')} / {d.get('dstInstance', '')} | "
+        f"**Asserted invariants:** {len(asserted)} | "
+        f"**Wiring gaps:** {len(todos)}"
+    )
+    if d.get("skippedReason"):
+        parts.append(f"**Not scaffolded:** {d['skippedReason']}")
+    if d.get("scaffoldPath"):
+        parts.append(f"**Scaffold:** {_code(d['scaffoldPath'])}")
+    adversary = d.get("relayerAdversary", []) or []
+    if adversary:
+        parts.append(f"**Relayer adversary:** {', '.join(str(a) for a in adversary)}")
+    if asserted:
+        parts.append(_h2(f"Asserted cross-instance invariants ({len(asserted)})"))
+        parts.extend(f"- {_code(str(i))}" for i in asserted)
+    if todos:
+        parts.append(_h2(f"Wiring gaps ({len(todos)})"))
+        parts.append(
+            "Scaffolded is not verified: each gap below is a part of the harness "
+            "that could not be derived and is not asserting anything yet."
+        )
+        parts.extend(f"- {t}" for t in todos)
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Phase 6
 # ---------------------------------------------------------------------------
@@ -6043,6 +6084,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "gas-dos.json": _render_gas_dos,
     "incentive-simulation.json": _render_incentive_sim,
     "fork-testing.json": _render_fork_testing,
+    "two-instance-harness.json": _render_two_instance_harness,
     # Phase 6
     "exploit-prep.json": _render_exploit_prep,
     "exploit-validation.json": _render_exploit_validation,
