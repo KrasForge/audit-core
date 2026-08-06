@@ -34,6 +34,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _primary_contract,
     extract_entry_points,
     invariants_from_artefacts,
+    p4_verdicts,
 )
 from audit_core.runner import run
 
@@ -245,6 +246,7 @@ def generate_annotations(
     contract: str,
     state_vars: list[str] | None = None,
     source_text: str = "",
+    verdicts: object = None,
 ) -> dict:
     """Derive a manifest of Scribble annotations from the discovered invariants.
 
@@ -317,6 +319,23 @@ def generate_annotations(
                     f"{', '.join(unbound)}, which {contract} does not declare "
                     f"and Solidity does not provide. Bind them (or rewrite "
                     f"against members that exist) and re-run."
+                ),
+            })
+            todo += 1
+            continue
+        refuted = verdicts.refuted_by(inv.id) if verdicts is not None else ""
+        if refuted:
+            # p4 already checked this property and recorded that it does NOT
+            # hold, so arming it instruments a known counterexample. (#3429)
+            annotations.append({
+                "kind": "todo",
+                "target": contract,
+                "id": inv.id,
+                "expr": "",
+                "text": (
+                    f"// p4: REFUTED by {refuted} - '{inv.id}' was hand-checked "
+                    f"and does not hold, so the assertion below is expected to "
+                    f"fire. Not armed; uncomment only to reproduce it."
                 ),
             })
             todo += 1
@@ -534,6 +553,8 @@ def run_scribble(
     *,
     invariants: list[Invariant] | None = None,
     invariants_data: dict | None = None,
+    manual_findings: dict | None = None,
+    untested_invariants: dict | None = None,
     target_name: str | None = None,
     seed_library: bool = True,
     output_dir: Path | None = None,
@@ -541,6 +562,9 @@ def run_scribble(
     timeout: int = 1800,
 ) -> dict:
     """Derive Scribble annotations, render an annotated source, and arm it.
+
+    *manual_findings* / *untested_invariants* are the p4 artefacts; a property
+    p4 already recorded as NOT holding is left unarmed and tagged. (#3429)
 
     Picks the busiest in-scope contract, derives contract/function/state-var
     Scribble annotations from the supplied invariants (seeded with protocol-type
@@ -574,7 +598,9 @@ def run_scribble(
         invs = _augment_with_library(invs, text)
 
     state_vars = extract_state_vars(text)
-    manifest = generate_annotations(invs, eps, contract, state_vars, text)
+    verdicts = p4_verdicts(manual_findings, untested_invariants)
+    manifest = generate_annotations(
+        invs, eps, contract, state_vars, text, verdicts)
     annotated = render_annotated_source(text, manifest)
     rel = write_annotated_source(repo, contract, annotated, path)
 

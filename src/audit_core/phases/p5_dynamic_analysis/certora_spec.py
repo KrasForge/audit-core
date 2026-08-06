@@ -32,6 +32,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _augment_with_library,
     _contract_body,
     _ident,
+    p4_verdicts,
     _primary_contract,
     extract_entry_points,
     invariants_from_artefacts,
@@ -158,6 +159,7 @@ def unbound_identifiers(expr: str, declared: set[str]) -> list[str]:
 
 def _spec_block(
     inv: Invariant, seen: set[str], declared: set[str] | None = None,
+    verdicts: object = None,
 ) -> tuple[list[str], bool]:
     """Render one invariant as a CVL block. Returns ``(lines, encoded)``.
 
@@ -184,6 +186,21 @@ def _spec_block(
 
     desc = _cvl_safe(inv.description)
     expr = _cvl_safe(_cvl_expression(inv.expression))
+    # A property the p4 lane already hand-checked and recorded as NOT holding is
+    # not a proof obligation: submitting it burns prover budget re-deciding a
+    # decided question and returns a "violation" the audit already knows about.
+    # (#3429)
+    refuted = verdicts.refuted_by(inv.id) if verdicts is not None else ""
+    if expr and refuted:
+        return [
+            f"// p4: REFUTED by {_cvl_safe(refuted)} - {desc or _cvl_safe(inv.id)}",
+            "// The manual lane already checked this property and recorded that",
+            "// it does NOT hold, so a counterexample here is expected rather",
+            "// than news. Left out of the proof obligations deliberately;",
+            "// uncomment only to reproduce the known counterexample.",
+            f"// invariant {ident}()",
+            f"//     {expr};",
+        ], False
     # `declared is not None`, not `declared` — an EMPTY methods block is exactly
     # the case where no method call can bind, and skipping the check there is
     # how an unbindable rule shipped in the first place.
@@ -318,6 +335,7 @@ def generate_cvl_spec(
     contract: str,
     entry_points: list[EntryPoint] | None = None,
     source_text: str = "",
+    verdicts: object = None,
 ) -> str:
     """Emit a ``<Contract>.spec`` CVL scaffold from the discovered invariants.
 
@@ -359,7 +377,7 @@ def generate_cvl_spec(
     encoded = 0
     for inv in invariants:
         lines.append("")
-        block, is_encoded = _spec_block(inv, seen, declared_names)
+        block, is_encoded = _spec_block(inv, seen, declared_names, verdicts)
         lines += block
         encoded += int(is_encoded)
     lines.append("")
@@ -868,6 +886,7 @@ def write_certora_scaffold(
     invariants: list[Invariant],
     solc_version: str = "",
     source_text: str = "",
+    verdicts: object = None,
 ) -> dict:
     """Write ``<Contract>.spec`` and ``<Contract>.conf`` under ``certora/``.
 
@@ -882,7 +901,8 @@ def write_certora_scaffold(
     (repo / _SPEC_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / _CONF_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / spec_rel).write_text(
-        generate_cvl_spec(invariants, contract, entry_points, source_text))
+        generate_cvl_spec(invariants, contract, entry_points, source_text,
+                          verdicts))
     conf = generate_certora_conf(
         repo, contract, solc_version, source_rel=source_rel, spec_rel=spec_rel)
     (repo / conf_rel).write_text(json.dumps(conf, indent=2) + "\n")
@@ -907,6 +927,8 @@ def run_certora(
     invariants: list[Invariant] | None = None,
     invariants_data: dict | None = None,
     fingerprint: dict | None = None,
+    manual_findings: dict | None = None,
+    untested_invariants: dict | None = None,
     target_name: str | None = None,
     seed_library: bool = True,
     output_dir: Path | None = None,
@@ -914,6 +936,10 @@ def run_certora(
     timeout: int = 1800,
 ) -> dict:
     """Generate the CVL spec + conf and run the Certora Prover over them.
+
+    *manual_findings* / *untested_invariants* are the p4 artefacts. A property
+    the manual lane already recorded as NOT holding is left out of the proof
+    obligations, tagged with the finding that refuted it. (#3429)
 
     Picks the busiest in-scope contract, writes ``<Contract>.spec`` and
     ``<Contract>.conf`` under ``certora/`` from the supplied invariants (seeded
@@ -946,8 +972,13 @@ def run_certora(
         invs = _augment_with_library(invs, text)
 
     solc_version = _solc_from_fingerprint(fingerprint)
+    verdicts = p4_verdicts(manual_findings, untested_invariants)
     manifest = write_certora_scaffold(
-        repo, contract, path, eps, invs, solc_version, source_text=text)
+        repo, contract, path, eps, invs, solc_version, source_text=text,
+        verdicts=verdicts)
+    refuted = [i.id for i in invs if verdicts.refuted_by(i.id)]
+    if refuted:
+        result["refutedByPhase4"] = refuted
     result["contract"] = contract
     result["generatedFiles"] = manifest["generatedFiles"]
     result["specPath"] = manifest["specPath"]

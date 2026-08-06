@@ -5013,8 +5013,14 @@ async def certora_prep(
     p5 = o / "p5_dynamic_analysis"
     inv = _formal_invariants(o)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    # p4 verdicts: a property the manual lane already recorded as NOT
+    # holding is not a proof obligation. (#3429)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    ui = _upstream(o, "p4_manual_review", "untested-invariants.json")
     result = run_certora(
-        r, invariants_data=inv or None, fingerprint=fp or None,
+        r, invariants_data=inv or None,
+        manual_findings=mf or None,
+        untested_invariants=ui or None, fingerprint=fp or None,
         # certoraRun's console output (report URL + rule verdicts) under `raw/`,
         # so the skippedReason's "inspect the Certora report" is actionable.
         # (#2340)
@@ -5051,8 +5057,14 @@ async def scribble_arm(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     inv = _formal_invariants(o)
+    # p4 verdicts: a property the manual lane already recorded as
+    # NOT holding is not a proof obligation. (#3429)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    ui = _upstream(o, "p4_manual_review", "untested-invariants.json")
     result = run_scribble(
-        r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
+        r, invariants_data=inv or None,
+        manual_findings=mf or None,
+        untested_invariants=ui or None, target_name=target, skip_tools=skip_tools,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)

@@ -5108,10 +5108,20 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
         None,
         "fingerprint.json",
     )
+    # p4 verdicts: a property the manual lane already recorded as NOT holding
+    # is not a proof obligation. (#3429)
+    p4_dir = output_dir / "p4_manual_review"
+    manual_findings = _load_json(
+        None, p4_dir / "findings.json", None, "findings.json")
+    untested = _load_json(
+        None, p4_dir / "untested-invariants.json", None,
+        "untested-invariants.json")
     result = run_certora(
         repo,
         invariants_data=invariants_data or None,
         fingerprint=fingerprint or None,
+        manual_findings=manual_findings or None,
+        untested_invariants=untested or None,
         target_name=args.target,
         # Persist certoraRun's console output (it carries the report URL) under
         # `raw/`; the skippedReason points at it. (#2340)
@@ -5146,9 +5156,19 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     invariants_data = _load_formal_invariants(
         args.invariants, output_dir, "scribble-arm",
     )
+    # p4 verdicts: a property the manual lane already recorded as NOT holding
+    # is not a proof obligation. (#3429)
+    p4_dir = output_dir / "p4_manual_review"
+    manual_findings = _load_json(
+        None, p4_dir / "findings.json", None, "findings.json")
+    untested = _load_json(
+        None, p4_dir / "untested-invariants.json", None,
+        "untested-invariants.json")
     result = run_scribble(
         repo,
         invariants_data=invariants_data or None,
+        manual_findings=manual_findings or None,
+        untested_invariants=untested or None,
         target_name=args.target,
         skip_tools=args.skip_tools,
     )

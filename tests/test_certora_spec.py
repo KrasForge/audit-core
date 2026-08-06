@@ -898,3 +898,74 @@ class TestAnUnbindableRuleIsNeverEmitted:
                                      mutability="view", return_types=("uint256",))])
         assert "invariant INV_1()" in spec
         assert "UNBINDABLE" not in spec
+
+
+# ── #3429: a decided property is not a proof obligation ─────────────────────
+
+
+class TestPhase4VerdictsReachTheSpec:
+    """`INV_035` (`weights(0) * ibRatio() >= 1e36`) had been hand-checked and
+    recorded as NOT holding — the known rounding property, bounded at under one
+    base unit per leg per transaction, explicitly refuted as a "free mint". It
+    was re-submitted to the prover as something to prove, so a reachable prover
+    would have burned budget re-deciding a decided question and returned a
+    violation the audit already knew about.
+    """
+
+    FINDINGS = {"findings": [{
+        "id": "F-012", "severity": "Low",
+        "title": "INV-035 rounding does not permit a free mint",
+        "description": "INV-035 does not hold: bounded at <1 base unit per leg.",
+    }]}
+
+    def _verdicts(self, findings=None, untested=None):
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            p4_verdicts,
+        )
+
+        return p4_verdicts(findings, untested)
+
+    def test_a_refuted_invariant_is_recognised(self):
+        v = self._verdicts(self.FINDINGS)
+        assert v.refuted_by("INV-035") == "F-012"
+        assert v.refuted_by("INV-001") == ""
+
+    def test_an_absent_p4_leaves_everything_provable(self):
+        v = self._verdicts(None, None)
+        assert v.refuted_by("INV-035") == ""
+
+    def test_the_refuted_rule_is_not_emitted(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-035", description="weights times ratio",
+                       expression="target.ibRatio() >= 1")],
+            "Basket",
+            entry_points=[EntryPoint(name="ibRatio", param_types=(),
+                                     mutability="view", return_types=("uint256",))],
+            verdicts=self._verdicts(self.FINDINGS))
+        assert "p4: REFUTED by F-012" in spec
+        live = [ln for ln in spec.splitlines()
+                if ln.strip().startswith("invariant ")]
+        assert live == []
+
+    def test_an_unadjudicated_rule_still_ships(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-001", description="ratio positive",
+                       expression="target.ibRatio() > 0")],
+            "Basket",
+            entry_points=[EntryPoint(name="ibRatio", param_types=(),
+                                     mutability="view", return_types=("uint256",))],
+            verdicts=self._verdicts(self.FINDINGS))
+        assert "invariant INV_001()" in spec
+        assert "REFUTED" not in spec
+
+    def test_the_scribble_lane_agrees(self):
+        from audit_core.phases.p5_dynamic_analysis import scribble_instrument as si
+
+        man = si.generate_annotations(
+            [Invariant("INV-035", "ibRatio > 0", "d")],
+            [], "Basket", ["ibRatio"],
+            "contract Basket { uint256 public ibRatio; }",
+            self._verdicts(self.FINDINGS))
+        assert man["annotations"][0]["kind"] == "todo"
+        assert "p4: REFUTED by F-012" in man["annotations"][0]["text"]
+        assert man["count"] == 0

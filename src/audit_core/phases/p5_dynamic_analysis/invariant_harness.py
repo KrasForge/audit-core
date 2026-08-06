@@ -2192,6 +2192,60 @@ def _looks_checkable(text: str) -> bool:
     return depth == 0
 
 
+@dataclass(frozen=True, slots=True)
+class P4Verdicts:
+    """What Phase 4 already decided about the stated properties. (#3429)
+
+    Nothing in the p2 to p5 path carried a p4 verdict, so a property the manual
+    lane had hand-checked and recorded as NOT holding was re-submitted to a
+    prover as a proof obligation. On the reported target that was ``INV_035``
+    (``weights(0) * ibRatio() >= 1e36``), explicitly refuted as a "free mint"
+    and bounded at under one base unit per leg per transaction: had the prover
+    been reachable it would have burned budget re-deciding a decided question
+    and produced a "violation" the audit already knew about.
+    """
+
+    #: ``(finding id, searchable text)`` for every recorded p4 finding.
+    findings: tuple[tuple[str, str], ...] = ()
+    #: Property names Phase 5 already proved, carried back by p4.
+    proven: frozenset[str] = frozenset()
+
+    def refuted_by(self, inv_id: str) -> str:
+        """The p4 finding id that refutes *inv_id*, or ``""``.
+
+        The link is the invariant's **id**, which p4 quotes verbatim when a
+        finding is about a stated property. Matching on description would be
+        fuzzy, and a wrong exclusion silently drops a real proof obligation — so
+        this errs towards leaving a property in.
+        """
+        needle = (inv_id or "").strip()
+        if not needle:
+            return ""
+        for finding_id, blob in self.findings:
+            if needle in blob:
+                return finding_id or "a p4 finding"
+        return ""
+
+
+def p4_verdicts(findings: dict | None, untested: dict | None) -> P4Verdicts:
+    """Read the p4 verdicts out of findings.json / untested-invariants.json."""
+    proven = {
+        str(e["property"]).strip()
+        for e in ((untested or {}).get("provenProperties") or [])
+        if isinstance(e, dict) and str(e.get("property") or "").strip()
+    }
+    rows: list[tuple[str, str]] = []
+    for f in ((findings or {}).get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        rows.append((
+            str(f.get("id") or ""),
+            " ".join(str(f.get(k) or "")
+                     for k in ("title", "description", "hypothesis")),
+        ))
+    return P4Verdicts(findings=tuple(rows), proven=frozenset(proven))
+
+
 def invariants_from_artefacts(data: dict) -> list[Invariant]:
     """Map an invariants.json artefact to :class:`Invariant` objects."""
     invs: list[Invariant] = []
