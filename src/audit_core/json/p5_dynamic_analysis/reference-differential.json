@@ -1,0 +1,35 @@
+{
+  "status": "scaffolded",
+  "targetContract": "",
+  "fragment": [
+    {
+      "name": "",
+      "paramTypes": [],
+      "returnType": "",
+      "mathScore": 0,
+      "rationale": ""
+    }
+  ],
+  "outOfFragment": [],
+  "suite": "",
+  "referenceStub": "",
+  "vectorsCaptured": 0,
+  "referenceResults": 0,
+  "divergences": [
+    {
+      "function": "",
+      "args": [],
+      "onchain": 0,
+      "reference": 0,
+      "delta": 0,
+      "direction": "",
+      "credits": "",
+      "favoursCaller": false,
+      "note": "",
+      "pocSeed": ""
+    }
+  ],
+  "pocSeeds": [],
+  "campaign": {},
+  "skippedReason": ""
+}

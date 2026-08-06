@@ -9,5 +9,8 @@
   "contradictions": 0,
   "contingent": 0,
   "unparsed": 0,
+  "assumptionEntailed": 0,
+  "assumptionRefuted": 0,
+  "interfaceContracts": 0,
   "notes": ""
 }

@@ -115,11 +115,18 @@ class TestDischargeGate:
         assert p["kind"] == "ordering"
         assert p["source"] == "invariant-synthesis"
 
-    def test_without_samples_relational_cannot_be_decided(self):
-        """The interval domain is non-relational: two top cells cannot be
-        ordered, so the honest outcome is no promotion, not a guess."""
+    def test_without_samples_the_zone_lane_still_orders_two_top_cells(self):
+        # This used to assert no promotion, because Houdini's only domain was
+        # non-relational and two ⊤ cells cannot be ordered by independent ranges.
+        # The zone lane (#3356) holds `totalDebt - totalAssets <= 0` directly, so
+        # a transition that writes neither cell provably preserves it and the
+        # candidate is decided rather than handed to the fuzz lane unproven.
+        # Without samples there is still no initial state, so this is
+        # inductiveness and not invariance, which the verdict has to keep saying.
         r = self._run(self.SEED_REL, {"poke": ["unrelated"]}, samples=[])
-        assert r["promoted"] == []
+        assert [p["predicate"] for p in r["promoted"]] == ["totalDebt <= totalAssets"]
+        assert r["verdicts"][0]["domain"] == "zone"
+        assert "inductive" in r["verdicts"][0]["reason"]
 
 
 class TestTransitionsFromWrites:

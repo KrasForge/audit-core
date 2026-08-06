@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 238 subcommands (238 core +
+The complete `audit-core` command surface: 249 subcommands (249 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -157,6 +157,9 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 |---|---|---|
 | `trust-boundaries` | `tb` | Identify trust boundaries, writes `threat-model.json` |
 | `attack-scenarios` | `ascn` | Enumerate minimal attack-tree cut sets via clingo, writes `attack-scenarios.json` |
+| `mitigation-cutset` | `cutset` | Smallest guard set that breaks every enumerated attack path, ranked by paths severed, writes `mitigation-cutset.json` |
+| `privilege-minimization` | `least-privilege` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius, writes `privilege-minimization.json` |
+| `review-allocation` | `ralloc` | Allocate a reviewer-hour budget across the review queue, maximising risk-weighted coverage, writes `review-allocation.json` (`--budget-hours`) |
 | `boundary-analysis` | `ba` | Cross-boundary trust paths, missing validation, writes `threat-model.json` |
 | `environment-audit` | `ea` | Deployment config, compiler/optimizer, infra assumptions, writes `threat-model.json` |
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…), writes `threat-model.json` |
@@ -175,6 +178,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis, writes `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator, writes `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis, writes `state-machine-analysis.json` |
+| `design-model-check` | `dmc` | Design-level model checking: extract the TLA+/Quint transition system with an adversary, check the temporal properties through the quint/apalache-mc/tlc seam, and emit the keyless AG(EF exit) reachability verdict, writes `design-model-check.json` |
 | `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations, writes `expected-policies.json` |
 | `message-catalog` | `msgcat` | Typed cross-chain message edges (from srcFn to payload to dstHandler) + delivery semantics, writes `message-catalog.json` |
 | `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness), writes `cross-instance-invariants.json` |
@@ -250,8 +254,11 @@ counterexamples. See [phases › p5](phases.md).
 | `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds, writes `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results, writes `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `derive-invariants` | none | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
+| `temporal-invariants` | `tinv` | Lower the design-level temporal properties onto the code (ground assertion / bounded-horizon aggregate / review), writes `temporal-invariants.json` |
 | `consolidate-invariants` | none | Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set, writes `invariants-consolidated.json` |
-| `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
+| `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json`. Reads `interface-contracts.json`, so a call with a callee guarantee is modelled by that guarantee instead of an unconstrained fresh real |
+| `interface-contracts` | `ifc` | Pair every recorded assumption with the callee guarantee that would make it hold, discharge the internal ones and surface the rest as residual trust assumptions, writes `interface-contracts.json` |
+| `bridge-contracts` | `brc` | Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees, writes `bridge-interface-contracts.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
@@ -262,6 +269,11 @@ counterexamples. See [phases › p5](phases.md).
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json` |
+| `reference-differential` | `refdiff` | **Reference-implementation** differential: the target's arithmetic re-implemented independently in exact Python and diffed over the same fuzzed inputs, so the oracle is the other implementation and no invariant is needed (`--run` to execute), writes `reference-differential.json` |
+| `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json`. Replays the `scenario-seeds` sequences when they exist |
+| `scenario-seeds` | `seeds` | Compile the p2 attack scenarios into ordered fuzz **seed sequences** and write the deterministic replay suite; a scenario that cannot be lowered is reported with its reason, writes `scenario-seeds.json` |
+| `metamorphic` | `meta` | Metamorphic relations: split-equivalence, order-independence, replay-idempotence (`--relation` to narrow). **Opt-in** via `--enable`: off until each one's false-positive rate is measured across the corpus, writes `metamorphic.json` |
+| `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json`. Takes `bridge-interface-contracts.json`'s mismatches as named witness scenarios |
 | `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json` |
 | `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus, writes `metamorphic.json` |
 
@@ -391,13 +403,14 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 70 source-level detectors are the `*-scan` producers that fold
+The 72 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
-60 of them** in one zero-false-positive sweep; run an individual one only for a
+63 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
 `process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
-`spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept out of the
-curated aggregate so `scan-all` stays zero-FP. Under MCP phase gating they split into four
+`spec-conformance-scan`, `conservation-scan`, `effect-scan`, `taint-scan`,
+`interval-scan`) are kept out of the curated aggregate so `scan-all` stays
+zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
@@ -424,7 +437,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 **Storage, EVM semantics & compiler:**
 `storage-scan`, `slot-alias-scan`, `encoding-scan`, `transient-scan`,
-`selfdestruct-scan`,
+`blob-scan`, `selfdestruct-scan`,
 `context-hazard-scan`, `pragma-scan`, `unicode-scan`, `randomness-scan`,
 `vrf-scan`, `signature-scan`, `vyper-scan`
 
@@ -435,7 +448,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 `spec-conformance-scan`
 
 **Token / vault / permit standards:**
-`erc20-scan`, `erc3009-scan`, `token-scan`, `token-standard-scan`,
+`erc20-scan`, `erc3009-scan`, `erc777-scan`, `token-scan`, `token-standard-scan`,
 `nft-scan`, `vault-scan`, `async-vault-scan`, `permit-scan`, `xerc20-scan`
 
 **Account abstraction & smart accounts:**

@@ -80,7 +80,11 @@ class _Join:
 # exits non-zero and gates CI. They are excluded from the join rather than
 # guessed at: an id-space this check cannot resolve yields no signal, not a
 # false alarm. (#2377)
-_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge")
+# ``2m`` joins them with the same shape: a design-level model-check
+# counterexample (#3362) carries the violated temporal property as its
+# ``sourceId``, because there is no p4 finding behind it -- the bug was found
+# in the protocol model before anybody read the code.
+_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge", "2m")
 
 
 # The finding threaded down the pipeline: manual review → exploitation →
@@ -117,6 +121,39 @@ _JOINS: tuple[_Join, ...] = (
         "remediation→report",
         "p9_remediation/remediation.json", "fixes", "findingId",
         "p8_reporting/report.json", "findings", "id",
+    ),
+    # The three p2 optimizers (#3376/#3377/#3378). Each consumer lists EVERY
+    # producer item, not only the interesting ones — every enumerated path, every
+    # analysed role, every queued locus — so a healthy run resolves 100% and the
+    # dead-output check stays quiet. A consumer that listed only its excesses
+    # would report the tightly-scoped roles as unread output, training the reader
+    # to ignore the one check whose job is catching a real broken join.
+    _Join(
+        "mitigation→attack-scenarios",
+        "p2_threat_modeling/mitigation-cutset.json", "pathCoverage", "scenarioId",
+        "p2_threat_modeling/attack-scenarios.json", "scenarios", "id",
+    ),
+    _Join(
+        "privilege→actors",
+        "p2_threat_modeling/privilege-minimization.json", "roles", "role",
+        "p1_fingerprinting/actors.json", "actors", "name",
+    ),
+    _Join(
+        "review-allocation→review-queue",
+        "p2_threat_modeling/review-allocation.json", "allocations", "entryPoint",
+        "p2_threat_modeling/threat-model.json", "reviewQueue", "entryPoint",
+    ),
+    # Not a finding hop: the p5 discharge→harness gate (#3369). `invariant_suite`
+    # records one decision per candidate it gated, carrying the discharge verdict
+    # id it matched, so this join is what proves the verdicts were actually
+    # consumed rather than merely published on the resource map. A verdict no
+    # decision names shows up as a dead output, which is the exact shape the
+    # un-enforced hand-off took before the gate existed.
+    _Join(
+        "discharge→harness",
+        "p5_dynamic_analysis/invariant-suite.json",
+        "dischargeGate.decisions", "verdictId",
+        "p5_dynamic_analysis/invariant-discharge.json", "verdicts", "id",
     ),
     # The monitor-lowering track (#3367). The compiler emits a config for every
     # pattern it can rebuild and reports the rest in `unlowered`, so a healthy
@@ -203,7 +240,16 @@ def _collect_ids(data: object, list_field: str, id_field: str,
     """
     if not isinstance(data, dict):
         return []
-    items = data.get(list_field)
+    # A dotted path ("dischargeGate.decisions") walks into a nested block. Every
+    # join used to name a top-level list, which forced any artefact wanting to be
+    # join-checked to hoist its id list to the root even when the natural shape is
+    # a summary block holding it — and a hoisted duplicate is one more thing that
+    # can disagree with the block it was copied from. (#3369)
+    items: object = data
+    for part in list_field.split("."):
+        if not isinstance(items, dict):
+            return []
+        items = items.get(part)
     if not isinstance(items, list):
         return []
     out: list[str] = []

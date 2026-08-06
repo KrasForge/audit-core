@@ -21,10 +21,16 @@ that steer the rest of the audit. Consumes the Phase-1 fingerprint.
    `assumption_liveness_analysis`, then the world model `message_catalog` →
    `cross_instance_invariants` for a multi-instance target), complex state machines
    (`state_machine_analysis`), then `scenario_harness_generator`.
-4. **Give every invariant a machine-checkable `expression`** —
+4. `design_model_check` — the design-level model check over what steps 2 and 3
+   produced: the transition system, the temporal properties, and the
+   fairness-independent `AG(EF exit)` reachability verdict. The reachability half
+   needs no binary, so it answers on every machine; the checker half degrades with
+   a reason when quint / apalache-mc / tlc are absent. Its counterexamples seed
+   Phase 6 and its held invariants seed Phase 5 (through `temporal_invariants`).
+5. **Give every invariant a machine-checkable `expression`** —
    `invariant_expressions_prepare` emits one task per invariant that carries only
    prose; write the Solidity and feed it back with `invariant_expressions_apply`.
-5. Delegate to the **`threat-modeler`** lead; `/threat-model` drives this flow.
+6. Delegate to the **`threat-modeler`** lead; `/threat-model` drives this flow.
 
 ## An invariant without an `expression` is never checked
 

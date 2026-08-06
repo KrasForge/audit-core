@@ -1137,3 +1137,86 @@ def test_non_empty_result_clears_a_stale_coverage_note() -> None:
     fp = {"fingerprintCoverage": {"abiFingerprints": "no deployed bytecode"}}
     record_fingerprint_coverage(fp, "abiFingerprints", [object()], {"chains": []})
     assert fp["fingerprintCoverage"] == {}
+
+
+# ── solidity-code-metrics (#3382) ────────────────────────────────────────────
+
+_METRICS_REPORT = """
+| Type | File   | Logic Contracts | Interfaces | Lines | nLines | nSLOC | Comment Lines | Complex. Score | Capabilities |
+| ---- | ------ | --------------- | ---------- | ----- | ------ | ----- | ------------- | -------------- | ------------ |
+| 📝 | A.sol | 1 | **** | 2 | 2 | 2 | **** | 4 | **** |
+| 📝 | **Totals** | **3** | **1** | **210**  | **200** | **150** | **40** | **97** | **** |
+"""
+
+
+def test_metrics_totals_row_is_parsed() -> None:
+    # The tool emits MARKDOWN, not JSON: its whole option set is --help,
+    # --verbose, --html, --scope-file. The p1 path passed `--json` (an unknown
+    # option the tool warns about and ignores) and then json.loads'd the report,
+    # so the complexity metrics were empty on every run. (#3382)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    got = parse_solidity_metrics(_METRICS_REPORT)
+    assert got == {
+        "logicContracts": 3, "interfaces": 1, "lines": 210, "nLines": 200,
+        "nSLOC": 150, "commentLines": 40, "complexityScore": 97,
+    }
+
+
+def test_an_unmeasured_cell_is_omitted_not_zeroed() -> None:
+    # The tool renders a blank cell as `****`. "the tool reported no interfaces"
+    # and "this contract has zero interfaces" are different facts, and only the
+    # second is a measurement.
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    report = _METRICS_REPORT.replace("| **1** | **210**", "| **** | **210**")
+    got = parse_solidity_metrics(report)
+    assert "interfaces" not in got
+    assert got["logicContracts"] == 3
+
+
+def test_a_report_without_a_totals_row_yields_nothing() -> None:
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        parse_solidity_metrics,
+    )
+
+    assert parse_solidity_metrics("") == {}
+    assert parse_solidity_metrics("no table here") == {}
+
+
+# ── one generic line counter per run (#3392) ─────────────────────────────────
+
+def test_cloc_does_not_run_when_tokei_answered(tmp_path: Path, monkeypatch) -> None:
+    # tokei and cloc answer the same question. This ran cloc whenever tokei's
+    # count came back 0 — which happens with tokei present and working, whenever
+    # the sources land under another language key — so two subprocesses ran for
+    # one fact. A zero from a tool that RAN is a measurement. (#3392)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    calls: list[str] = []
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: (calls.append("tokei"), {})[1] or {"inner": {}})
+    monkeypatch.setattr(ss, "_run_cloc", lambda root, lang="Solidity": calls.append("cloc"))
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A { uint256 x; }\n")
+    ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert "tokei" in calls
+    assert "cloc" not in calls, "cloc ran alongside tokei for the same fact"
+
+
+def test_cloc_runs_when_tokei_did_not_answer(tmp_path: Path, monkeypatch) -> None:
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    calls: list[str] = []
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: calls.append("tokei"))
+    monkeypatch.setattr(ss, "_run_cloc",
+                        lambda root, lang="Solidity": calls.append("cloc"))
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "A.sol").write_text("contract A { uint256 x; }\n")
+    ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert calls == ["tokei", "cloc"]

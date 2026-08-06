@@ -36,6 +36,7 @@ Engine and helpers:
 
 * :class:`TaintEngine`     - build once from ``sources``, query many times.
 * :func:`parse_functions`  - the raw source model.
+* :func:`external_calls`   - the call sites that hand control to another contract.
 * :func:`reaches`          - one-shot ``reaches(sources, src, sink) -> list[TaintPath]``.
 
 Detectors that want a boolean can use ``bool(reaches(...))``; detectors that
@@ -110,6 +111,25 @@ _MEMBER_CALL_ALT_RE = re.compile(
     r"[a-z_]\w*\s*\.\s*([a-z_]\w*)\s*(?:\{[^}]*\})?\s*\(")
 
 
+def external_calls(text: str) -> tuple[str, ...]:
+    """The external-call sites in *text*, deduplicated and in source order.
+
+    The list form of :func:`_is_external_call`, for a caller that has to *name*
+    the calls rather than only know they exist — the ICE loop reports a function
+    out of its closed fragment and has to say which call opened it (#3357).
+    Sharing the filter is the point: a caller that re-ran the raw regex would
+    count ``amount.toUint128()`` as an external call and quietly shrink the
+    fragment on a contract that never calls out.
+    """
+    out: dict[str, None] = {}
+    for m in _EXTERNAL_CALL_RE.finditer(text):
+        mc = _MEMBER_CALL_ALT_RE.fullmatch(m.group(0))
+        if mc is not None and mc.group(1) in _LIB_MEMBER_METHODS:
+            continue  # internal library call, not a sink
+        out.setdefault(" ".join(m.group(0).split()).rstrip("({").strip(), None)
+    return tuple(out)
+
+
 def _is_external_call(stmt: str) -> bool:
     """Whether *stmt* makes an external call.
 
@@ -118,12 +138,7 @@ def _is_external_call(stmt: str) -> bool:
     member call is external *unless* its method is a known internal ``using for``
     library helper (``x.add(y)`` / ``amount.toUint128()``). (#1856)
     """
-    for m in _EXTERNAL_CALL_RE.finditer(stmt):
-        mc = _MEMBER_CALL_ALT_RE.fullmatch(m.group(0))
-        if mc is not None and mc.group(1) in _LIB_MEMBER_METHODS:
-            continue  # internal library call, not a sink
-        return True
-    return False
+    return bool(external_calls(stmt))
 
 
 @dataclass(frozen=True)
@@ -953,6 +968,49 @@ def reaches_any(
 ) -> bool:
     """Boolean form of :func:`reaches` — does *any* path exist?"""
     return bool(reaches(sources, source, sink, max_depth=max_depth, first_only=True))
+
+
+def state_writes_by_function(
+    sources: list[tuple[str, str]],
+) -> dict[str, list[str]]:
+    """Which contract state cells each function writes — the transition model.
+
+    Houdini (``logic/absint/houdini``) refuses to run without transitions,
+    because every candidate is vacuously inductive under an empty transition
+    model, and ``invariant_render.transitions_from_writes`` turns exactly this
+    mapping into one havoc transition per state-changing function. Nothing in the
+    pipeline produced the mapping, so ``derive_invariants`` could never promote a
+    mined seed to an assertion however many samples it was given. The def-use
+    model this layer already builds answers it: an assignment whose left-hand
+    base names a contract-level state variable is a write to that cell. (#3353)
+
+    Heuristic in the same way the rest of this layer is, and deliberately COARSE
+    in the safe direction: a cell that is written becomes ⊤ in the abstraction, so
+    over-reporting a write weakens a candidate (it must hold however the cell
+    moves) while under-reporting one would promote a candidate the code can
+    break. What is not seen is what the statement model does not surface —
+    ``delete x``, ``x++``, and a write performed inside inline assembly.
+
+    Functions are keyed by NAME, and two contracts in the same tree may each
+    declare ``deposit``. Their writes are unioned rather than kept apart: the
+    model has no contract dimension, and merging over-approximates (more cells
+    havoced) where splitting would silently drop one contract's writes.
+    """
+    engine = TaintEngine(sources)
+    out: dict[str, set[str]] = {}
+    for fn in engine.functions():
+        state = engine.state_vars(fn.file)
+        if not state:
+            continue
+        written = {
+            name
+            for names, _rhs in _assignments(fn.body)
+            for name in names
+            if name in state
+        }
+        if written:
+            out.setdefault(fn.name, set()).update(written)
+    return {fn: sorted(cells) for fn, cells in sorted(out.items())}
 
 
 def scan_repo_functions(repo: Path) -> list[Function]:

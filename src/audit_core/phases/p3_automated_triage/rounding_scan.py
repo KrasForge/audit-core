@@ -236,6 +236,18 @@ def _flag(credits: Credits, direction: Direction) -> str:
     return ""
 
 
+def caller_favourable(credits: Credits, direction: Direction) -> str:
+    """Public form of :func:`_flag`, for callers outside the source scan (#3371).
+
+    The reference-implementation differential learns a rounding direction by
+    COMPARING against an exact reference rather than by reading the source, and
+    it has to report who that direction favours in the same words this scan does.
+    Re-deriving the caller-favourable rule there would give two answers to one
+    question the first time either side is edited.
+    """
+    return _flag(credits, direction)
+
+
 def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
     """Return the caller-favourable rounding sites in a source.
 

@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **239 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **250 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -36,7 +36,7 @@ whole surface and are documented in full in the [tool surface](tool-surface.md).
 
 Every tool is tagged into a group by the `Phase N` marker in its docstring:
 one group per phase (`p0`..`p10`), an always-on `core` group of cross-phase
-utilities, and (because Phase 3 alone owns 70 source-level scanners) four
+utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 **`p3-scan:*` sub-groups** that bucket those scanners by vulnerability domain so
 `p3` itself stays a small orchestration set.
 
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 70 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 239-tool surface |
+| `set_phase("all")` | Restore the full 250-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -182,7 +182,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 | `value_flow_completeness` | 1.2.4: Negative-space value-flow analysis: what should move but cannot |
 
-### `p2`: Threat modeling (23)
+### `p2`: Threat modeling (27)
 
 `p2_threat_modeling/`: trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -191,6 +191,9 @@ risk-prioritised review lanes that drive the rest of the audit.
 |---|---|
 | `trust_boundaries` | 2.1.1: External calls, privilege, oracles, assembly |
 | `attack_scenarios` | 2.1: Enumerate minimal attack-tree cut sets via clingo (search + optimization) |
+| `mitigation_cutset` | 2.12: Minimal mitigation cut-set over the enumerated attack paths (the remediation dual of the attack tree) |
+| `privilege_minimization` | 2.13: Least-privilege minimization over the role/capability model |
+| `review_allocation` | 2.14: Allocate a finite review budget across the review queue (`budget_hours`) |
 | `boundary_analysis` | 2.1.2: Cross-boundary trust paths and risk surfaces |
 | `environment_audit` | 2.1.3: Deployment config, compiler, and infra risks |
 | `threat_tooling` | 2.1.4: Risk clusters, hypotheses, attack trees |
@@ -207,17 +210,18 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `assumption_liveness_analysis` | 2.9: Weird-condition scenarios, operational failures, recovery friction |
 | `scenario_harness_generator` | 2.10: Create test harnesses from prior threat-modeling artifacts |
 | `state_machine_analysis` | 2.11: Extract state enums, transitions, guards; detect lifecycle risks |
+| `design_model_check` | 2.13: Design-level model checking: extract the transition system with an adversary, check the temporal properties (quint/apalache-mc/tlc), emit the keyless AG(EF exit) reachability verdict, hand counterexamples to p6 and model-verified invariants to p5 (`design-model-check.json`) |
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (16 + 70 scanners)
+### `p3`: Automated triage (16 + 72 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
-lists the orchestration tools; the 70 source-level scanner tools are gated into
+lists the orchestration tools; the 72 source-level scanner tools are gated into
 the four `p3-scan:*` sub-groups below.
 
 | Tool | What it does |
@@ -239,10 +243,10 @@ the four `p3-scan:*` sub-groups below.
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
 
-#### The `p3-scan:*` scanner sub-groups (70)
+#### The `p3-scan:*` scanner sub-groups (72)
 
 Each scanner is a `*_scan` producer that folds into `static-analysis.json`;
-`scan_all` runs 61 of them at once. They are bucketed by domain so you can opt into
+`scan_all` runs 63 of them at once. They are bucketed by domain so you can opt into
 a targeted re-run (`set_phase("p3-scan:aa")`) without the other 59 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md). The names below are the handles.
@@ -260,8 +264,9 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `stuck_value_scan`,
 `taint_scan`, `unicode_scan`, `validation_scan`, `vrf_scan`.
 
-**`p3-scan:erc`** (12) covers token / vault / permit / signature standards:
-`async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`, `nft_scan`,
+**`p3-scan:erc`** (13) covers token / vault / permit / signature standards:
+`async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`,
+`erc777_scan`, `nft_scan`,
 `permit_scan`, `signature_scan`, `tba_scan`, `token_scan`,
 `token_standard_scan`, `vault_scan`, `xerc20_scan`.
 
@@ -269,8 +274,9 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `aa_ext_scan`, `aa_scan`, `account_compat_scan`, `account_sig_scan`,
 `eip7702_scan`, `modular_account_scan`, `safe_module_scan`.
 
-**`p3-scan:crypto`** (11) covers precompiles / ZK / hooks / cross-chain / restaking:
-`attested_settlement_scan`, `checkpoint_scan`, `code_hygiene_scan`,
+**`p3-scan:crypto`** (12) covers precompiles / ZK / hooks / cross-chain / restaking
+plus the EVM-opcode-semantics passes:
+`attested_settlement_scan`, `blob_scan`, `checkpoint_scan`, `code_hygiene_scan`,
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
@@ -298,7 +304,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (18)
+### `p5`: Dynamic analysis (23)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -309,8 +315,11 @@ no-ops with a `skippedReason` when its binary is absent.
 | `test_prep` | 5A: Existing-suite analysis, invariant discovery, differential scaffolds |
 | `test_workspace` | 5B: Handler scaffolds, fuzz campaigns, adversarial mocks |
 | `derive_invariants` | 5: Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
+| `temporal_invariants` | 5: Lower the design-level temporal properties onto the code, reusing the modelcheck property vocabulary (`temporal-invariants.json`) |
 | `consolidate_invariants` | 5: Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set (`invariants-consolidated.json`) |
-| `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
+| `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation). A call term with a callee guarantee from `interface-contracts.json` is modelled by that guarantee instead of an unconstrained fresh real, and the verdict says which trust assumption it rests on |
+| `interface_contracts` | 5: Pair every recorded assumption with the callee guarantee it needs; discharge internal callees, surface external ones as residual trust assumptions (`interface-contracts.json`) |
+| `bridge_contracts` | 5: Frame the cross-chain bridge interface as an assume-guarantee pair and report each destination assumption the source never guarantees (`bridge-interface-contracts.json`) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
 | `halmos_check` | 5B: Generate and run Halmos symbolic property tests |
 | `certora_prep` | 5B: Scaffold a Certora CVL spec + conf and run the prover |
@@ -322,6 +331,11 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10: Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
+| `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed |
+| `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks, replaying the `scenario_seeds` sequences when they exist |
+| `metamorphic` | 5B.6: Metamorphic relations: split-equivalence (f(a+b) vs f(a);f(b)), order-independence (independent ops commute), replay-idempotence (a consumed op replayed is a no-op) |
+| `scenario_seeds` | 5B.8: Compile the p2 attack scenarios into ordered fuzz seed sequences; a scenario that cannot be lowered is reported, not dropped |
+| `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness, carrying `bridge-interface-contracts.json`'s mismatches as named witness scenarios |
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
 | `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
@@ -418,7 +432,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`239 MCP tools` / `238 CLI subcommands` headline numbers. See the
+`250 MCP tools` / `249 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

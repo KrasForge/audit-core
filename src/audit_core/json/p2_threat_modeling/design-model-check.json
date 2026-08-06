@@ -1,0 +1,19 @@
+{
+  "status": "run",
+  "skippedReason": "",
+  "checker": "",
+  "model": {},
+  "modelSources": {},
+  "specs": {},
+  "properties": [],
+  "results": [],
+  "scenarios": [],
+  "reachability": [],
+  "permanentLockLeads": [],
+  "reachabilityCorroboration": [],
+  "pocSeeds": [],
+  "verifiedInvariants": [],
+  "violatedInvariants": [],
+  "summary": {},
+  "notes": ""
+}

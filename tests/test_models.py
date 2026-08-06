@@ -42,10 +42,13 @@ def test_every_artefact_to_dict_matches_asdict() -> None:
     # +1: SurfaceSweep, #1968; +1: InvariantDerivation, #1986;
     # +2: Correlation/TaintScan, #2018; +1: OptimalExploitChains, #2011;
     # +1: EconomicOptimum, #2012; +1: AttackScenarios, #2013;
-    # +1: InvariantDischarge, #2014;
-    # +2: MonitorPatterns/CompiledMonitors, the monitor-lowering track wired
-    # in #3367).
-    assert len(subclasses) == 120
+    # +1: InvariantDischarge, #2014; +1: ReferenceDifferential, #3371;
+    # +2: DesignModelCheck/TemporalInvariants, #3362 + #3355;
+    # +2 from the p2 optimizer and p5 sample-supplier clusters;
+    # +2: InterfaceContracts/BridgeInterfaceContracts, #3364 + #3366;
+    # +2: MonitorPatterns/CompiledMonitors, the monitor-lowering track
+    # wired in #3367).
+    assert len(subclasses) == 128
     for cls in subclasses:
         inst = cls()
         assert inst.to_dict() == dataclasses.asdict(inst)

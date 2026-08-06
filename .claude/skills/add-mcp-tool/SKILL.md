@@ -120,6 +120,15 @@ URI (not the full JSON). Full JSON is one `set_verbosity("full")` away.
   `PYTHONPATH=src python .claude/skills/_generate_phase_checklists.py` and commit
   the updated `.claude/skills/pN-*/checklist.md`, or `tests/test_phase_checklists.py`
   fails.
+- And the phase-order gate's committed surface — **regenerate that too**:
+  `PYTHONPATH=src python scripts/gen_phase_surface.py`, or
+  `tests/test_phase_surface.py` fails. It is a separate generated file from the
+  checklists (`src/audit_core/phase_surface.py`), and it is the one that is easy
+  to miss because nothing else points at it.
+- Three more literal counts move with the surface and each has its own guard:
+  `docs/phases/pN-*.md`'s "The pN surface is **N tools**" claim
+  (`tests/test_pN_docs_review.py`), and — if you added an `_Artefact` model —
+  the class count in `tests/test_models.py` and in `docs/artifacts.md`.
 
 ### 7. Gate
 

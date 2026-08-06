@@ -8,5 +8,7 @@
   "candidateHarnesses": [],
   "machineCheckableCount": 0,
   "descriptiveCount": 0,
-  "notes": ""
+  "notes": "",
+  "sampleProvenance": {},
+  "priorityFuzzTargets": []
 }
