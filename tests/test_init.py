@@ -54,9 +54,11 @@ from audit_core.models import (
     InterfaceContracts,
     InvariantDerivation,
     InvariantDischarge,
+    InvariantKillRate,
     Invariants,
     InvariantSuite,
     KnownExploitReport,
+    LaneShardMerge,
     LifecycleReview,
     MessageCatalog,
     MessageLifecycleReport,
@@ -238,6 +240,12 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p5_dynamic_analysis", "temporal-invariants.json"): TemporalInvariants,
     ("p5_dynamic_analysis", "invariant-suite.json"): InvariantSuite,
     ("p5_dynamic_analysis", "invariant-discharge.json"): InvariantDischarge,
+    # The kill-rate of the *generated* invariants (#3372) and the single-writer
+    # shard merge (#3330). Both ship a template so `validate._check_template_shapes`
+    # and `doctor._check_contracts`, which walk the template directory, can
+    # contract-check them rather than passing a structurally broken artefact.
+    ("p5_dynamic_analysis", "invariant-kill-rate.json"): InvariantKillRate,
+    ("p4_manual_review", "lane-shard-merge.json"): LaneShardMerge,
     ("p5_dynamic_analysis", "two-instance-harness.json"): TwoInstanceHarness,
     ("p5_dynamic_analysis", "interface-contracts.json"): InterfaceContracts,
     ("p5_dynamic_analysis", "bridge-interface-contracts.json"):

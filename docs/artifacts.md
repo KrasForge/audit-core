@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 131 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 133 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -612,6 +612,13 @@ entrypoint's reachable effects unreviewed.
 | `suspicious-sites.json` | `SuspiciousSites` | `sites` (`SuspiciousSite`), not-yet-confirmed loci to revisit |
 | `exploit-candidates.json` | `ReviewExploitCandidates` | `candidates` (`ReviewExploitCandidate`), promoted for p6 PoC work |
 | `untested-invariants.json` | `UntestedInvariants` | `invariants` (`UntestedInvariant`), handed to p5 dynamic testing |
+| `lane-shard-merge.json` | `LaneShardMerge` | what the single-writer merge folded back in from the per-lane shards, plus any shard it could **not** read |
+
+> The four recorders above write the shared artefact directly when the lanes run
+> on one host (`artifact_lock` serialises them, #3300). When the lanes run in
+> separate containers that lock does nothing, so each lane records into
+> `lane-shards/<lane>.<writer>.json` and `merge-lane-shards` folds them in once,
+> allocating every id there (#3330).
 
 ---
 
@@ -748,6 +755,7 @@ Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
 | File | Class | Purpose (key fields) |
 |---|---|---|
 | `mutation-results.json` | `MutationResults` | `mutants`/`survivors`, `killed`/`survived`, `mutationScore`, `byFile` |
+| `invariant-kill-rate.json` | `InvariantKillRate` | `invariantKillRate`, `perMutant`/`perInvariant`/`perMethod`, `unkilled`, `dischargeCrossCheck`, `gate` |
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
 | `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |

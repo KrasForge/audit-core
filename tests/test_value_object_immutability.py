@@ -14,6 +14,7 @@ import dataclasses
 
 import pytest
 
+from audit_core.filelock import StoreLocking
 from audit_core.logic.absint.houdini import Effect
 from audit_core.logic.absint.ice import Example, IceResult, IceRun
 from audit_core.logic.absint.invariant_synth import (
@@ -64,10 +65,12 @@ from audit_core.phases.p3_automated_triage.taint_constraints import (
     Site,
 )
 from audit_core.phases.p3_automated_triage.taint_datalog import TaintFlow
+from audit_core.phases.p4_manual_review.finding_shards import LaneShard, ShardRecord
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     DischargeDecision,
     DischargeGate,
 )
+from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import HarnessProperty
 from audit_core.phases.p5_dynamic_analysis.invariant_samples import (
     SampleProvenance,
     SampleSet,
@@ -86,6 +89,7 @@ from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
     UnloweredScenario,
 )
 from audit_core.phases.p5_dynamic_analysis.temporal_invariants import Accessors
+from audit_core.toolchain_arch import InstallOutcome
 
 # The registry of migrated value objects. Grow this list as more dataclasses are
 # audited and frozen (per #2046); do not remove an entry.
@@ -182,6 +186,18 @@ VALUE_OBJECTS = [
     ResidualTrustAssumption,
     CalleeGuarantee,
     BridgeAGPair,
+    # Environment/observation records read by the Phase-0 pre-flight (#3328).
+    # An install verdict that could be edited after the probe observed it would
+    # let a reason string drift from the thing that established it.
+    StoreLocking,
+    InstallOutcome,
+    # The p4 shard records (#3330). A shard is the unit two writers must never
+    # share; mutating one in place after it is read is the aliasing shape the
+    # whole design exists to remove.
+    ShardRecord,
+    LaneShard,
+    # One compiled invariant under mutation scoring (#3372).
+    HarnessProperty,
 ]
 
 

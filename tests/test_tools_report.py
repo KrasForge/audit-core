@@ -127,7 +127,14 @@ class TestProbe:
         assert not any(r["available"] for r in results)
 
     def test_record_shape(self):
-        with patch("audit_core.tools_report.which", return_value=False):
+        # `load_install_outcomes` is pinned empty rather than left to read the
+        # real `~/.local/state/audit-core/toolchain-install.json`: a missing tool
+        # gains `unavailableReason`/`archUnavailable` when the installer recorded
+        # a reason for it (#3328), so on a developer machine that has actually
+        # run the installer this exact-key assertion would depend on machine
+        # state instead of on the code.
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.toolchain_arch.load_install_outcomes", return_value={}):
             r = probe_tools()[0]
         assert set(r) == {
             "name", "binary", "category", "phases", "available", "install",

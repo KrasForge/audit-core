@@ -23,6 +23,14 @@ class ToolSpec:
     category: str  # README-aligned category
     phases: tuple[str, ...]  # pipeline phases that invoke it (p0..p9)
     install: str = ""  # one-line install hint (empty = no scripted path / proprietary)
+    #: One line saying what the tool *does*. The registry could say how to
+    #: install a tool but not what it was for, so that sentence lived only in
+    #: `docs/external-tools.md` — where it was hand-maintained beside
+    #: hand-maintained tables that drifted from this registry in every
+    #: direction at once (wrong category counts, wrong phase columns, six tools
+    #: never listed at all). Keeping the role beside the registration is what
+    #: lets the doc be generated from here instead of typed twice. (#3383)
+    role: str = ""
     #: Importable module name for a tool consumed as a *library* rather than a
     #: subprocess. When set, availability is an import probe and ``binary`` is
     #: only a display/registry key. EVMole is the case that forced this: it
@@ -259,17 +267,23 @@ TOOLS: list[ToolSpec] = [
     # classic model-comprehension aids, and `set_phase("p2")` surfaced none of
     # the tools that most help build a threat model. The detectors stay p1/p3/p4.
     ToolSpec("Slither", "slither", "Static analysis", ("p1", "p2", "p3", "p4"),
-             install=f"pipx install slither-analyzer   (or {_INSTALLER})"),
+             install=f"pipx install slither-analyzer   (or {_INSTALLER})",
+             role="The workhorse Solidity static-analysis detector suite + printers"),
     ToolSpec("Aderyn", "aderyn", "Static analysis", ("p3",),
-             install=f"cargo install aderyn   (or {_INSTALLER})"),
+             install=f"cargo install aderyn   (or {_INSTALLER})",
+             role="Rust-based Solidity AST static analyzer"),
     ToolSpec("Wake", "wake", "Static analysis", ("p2", "p3"),
-             install=f"pipx install eth-wake   (or {_INSTALLER})"),
+             install=f"pipx install eth-wake   (or {_INSTALLER})",
+             role="Python framework static detectors and printers"),
     ToolSpec("Solhint", "solhint", "Static analysis", ("p3",),
-             install=f"npm install -g solhint   (or {_INSTALLER})"),
+             install=f"npm install -g solhint   (or {_INSTALLER})",
+             role="Solidity linter (style + security rules)"),
     ToolSpec("Mythril", "myth", "Static analysis", ("p3",),
-             install=f"pipx install mythril   (or {_INSTALLER})"),
+             install=f"pipx install mythril   (or {_INSTALLER})",
+             role="Symbolic-execution bug finder over EVM bytecode"),
     ToolSpec("Semgrep", "semgrep", "Static analysis", ("p3",),
-             install=f"pipx install semgrep   (or {_INSTALLER})"),
+             install=f"pipx install semgrep   (or {_INSTALLER})",
+             role="Pattern-based static analysis (custom Solidity rules)"),
     # 4naly3er ships no `bin` entry — package.json exposes only the `yarn
     # analyze` script — so the old `git clone && yarn` hint installed the repo
     # and still left the PATH probe unsatisfiable. The recipe has to build the
@@ -278,14 +292,19 @@ TOOLS: list[ToolSpec] = [
     # its scope list. `npm install` is used over `yarn` since ts-node is a
     # regular dependency, so no extra package manager is required.
     ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
-             install=f"{_INSTALLER}   (clone + npm install + a launcher script)"),
+             install=f"{_INSTALLER}   (clone + npm install + a launcher script)",
+             role="Gas + QA/security report generator (needs a launcher: no `bin` entry, writes `report.md`)"),
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
-             install="go install github.com/byterocket/c4udit@latest"),
+             install="go install github.com/byterocket/c4udit@latest",
+             role="Fast gas/QA detector (Code4rena-style)"),
     ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
-             install="cargo install --git https://github.com/nascentxyz/pyrometer"),
-    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",)),  # proprietary
+             install="cargo install --git https://github.com/nascentxyz/pyrometer",
+             role="Data-flow / value-range analysis for Solidity"),
+    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",),
+             role="AI-assisted vulnerability detection"),  # proprietary
     ToolSpec("CodeQL", "codeql", "Static analysis", ("p3",),
-             install="download from github.com/github/codeql-cli-binaries"),
+             install="download from github.com/github/codeql-cli-binaries",
+             role="Semantic code-query engine (data-flow queries)"),
     # ── Bytecode ─────────────────────────────────────────────────────────
     #
     # The whole category recovers selectors, ABIs, CFGs and pseudocode *from
@@ -297,21 +316,24 @@ TOOLS: list[ToolSpec] = [
     # unchanged. (#3393)
     ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})",
-             applies_when="bytecode-only"),
+             applies_when="bytecode-only",
+             role="EVM bytecode decompiler / analysis toolkit"),
     # EVMole ships *bindings*, never an executable: the npm/PyPI/crates packages
     # are all libraries (`cargo install evmole` errors "has no binaries"). The
     # old `npm install -g evmole` hint could therefore never satisfy a PATH
     # probe, so audit-core consumes it as a Python library instead.
     ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
              install="pip install evmole", module="evmole",
-             applies_when="bytecode-only"),
+             applies_when="bytecode-only",
+             role="Function-selector and ABI extraction from bytecode"),
     # `evm_cfg_builder.__main__` imports `pkg_resources` at module scope, which
     # setuptools>=81 no longer ships, so a plain install lands a binary that
     # dies on every invocation. The pin is part of the install, not an extra.
     ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
              install=("pipx install evm-cfg-builder && pipx inject evm-cfg-builder "
                       f"'setuptools<81'   (or {_INSTALLER})"),
-             applies_when="bytecode-only"),
+             applies_when="bytecode-only",
+             role="Control-flow-graph recovery from bytecode"),
     # No PyPI/npm package and the GitHub releases carry no assets, but the repo
     # commits a prebuilt artifact/EtherSolve.jar that runs on a modern JDK.
     # Building from source is not viable (gradle 6.3 + Java 8).
@@ -321,7 +343,8 @@ TOOLS: list[ToolSpec] = [
                       "&& printf '#!/bin/sh\\nexec java -jar $HOME/.local/lib/"
                       "ethersolve/EtherSolve.jar \"$@\"\\n' > ~/.local/bin/ethersolve "
                       "&& chmod +x ~/.local/bin/ethersolve"),
-             applies_when="bytecode-only"),
+             applies_when="bytecode-only",
+             role="CFG + opcode-level bytecode analysis"),
     # Ethpector and Erever were retired from this registry (both upstreams
     # stopped; heimdall covers the decompile, and erever's disassembly fed
     # nothing downstream). They are named alongside these four wherever the
@@ -329,9 +352,11 @@ TOOLS: list[ToolSpec] = [
     # reader to conclude the gating missed two tools.
     # ── Visualization ────────────────────────────────────────────────────
     ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1", "p2"),
-             install=f"npm install -g sol2uml   (or {_INSTALLER})"),
+             install=f"npm install -g sol2uml   (or {_INSTALLER})",
+             role="UML class diagrams from Solidity source"),
     ToolSpec("Surya", "surya", "Visualization", ("p1", "p2", "p3"),
-             install=f"npm install -g surya   (or {_INSTALLER})"),
+             install=f"npm install -g surya   (or {_INSTALLER})",
+             role="Call graphs, inheritance graphs, function summaries"),
     # Solgraph was removed with the rest of the dead engines: unmaintained since
     # 1.0.2 (npm, 2022-12-04) and its shipped `dist/bin.js` calls a
     # `commander.version()` that stopped being a function in commander 7, so it
@@ -341,7 +366,8 @@ TOOLS: list[ToolSpec] = [
     # `which` can never satisfy it and the liveness probe has nothing to run —
     # it could only ever report ✗ with no way to fix it.
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
-             install=""),  # not on PyPI; the GitHub repo ships no pyproject.toml
+             install="",
+             role="Sequence diagrams from Solidity call flows"),  # not on PyPI; the GitHub repo ships no pyproject.toml
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
     # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
     # `forge build`, but the p0 tag was missing — so the pre-flight filed
@@ -359,24 +385,32 @@ TOOLS: list[ToolSpec] = [
     # check was running degraded. (#2469)
     ToolSpec("Foundry (forge)", "forge", "Dynamic",
              ("p0", "p1", "p3", "p4", "p5", "p6"),
-             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
+             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})",
+             role="Compile / test / invariant-fuzz / fork harness, the runtime backbone"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
-             install=_INSTALLER),
+             install=_INSTALLER,
+             role="Property-based fuzzer"),
     # `sim_harness`'s posture-B gate requires anvil alongside forge; without a
     # ToolSpec it was never surfaced as a missing p5 dependency and the lane
     # silently never validated. Ships with Foundry. (#2323)
     ToolSpec("Anvil", "anvil", "Dynamic", ("p5", "p6"),
-             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
+             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})",
+             role="Local EVM / mainnet-fork node behind the posture-B fork harness"),
     ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5"),
-             install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})"),
+             install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})",
+             role="Parallelized, coverage-guided fuzzer"),
     ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",),
-             install="pipx install fuzz-utils"),
+             install="pipx install fuzz-utils",
+             role="Generate Foundry unit tests from fuzzer corpora"),
     ToolSpec("ityfuzz", "ityfuzz", "Dynamic", ("p2",),
-             install="curl -L https://ity.fuzz.land/ | bash && ityfuzzup"),
+             install="curl -L https://ity.fuzz.land/ | bash && ityfuzzup",
+             role="Snapshot-based hybrid (concolic) fuzzer"),
     ToolSpec("slither-prop", "slither-prop", "Dynamic", ("p5",),
-             install="pipx install slither-analyzer"),
+             install="pipx install slither-analyzer",
+             role="Auto-generate ERC property tests for Echidna"),
     ToolSpec("Ape", "ape", "Dynamic", ("p5",),
-             install="pipx install eth-ape"),
+             install="pipx install eth-ape",
+             role="Python smart-contract testing / dev framework"),
     # InvCon+, InvSol and Trace2Inv were removed: all three are academic research
     # code with no install path, so they could only ever report ✗ unactionably.
     # Their technique — Daikon-style dynamic invariant mining over real
@@ -385,30 +419,36 @@ TOOLS: list[ToolSpec] = [
     # sources), so the capability is owned rather than shelled out to.
     # ── Formal verification ──────────────────────────────────────────────
     ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5"),
-             install=f"pipx install halmos   (or {_INSTALLER})"),
+             install=f"pipx install halmos   (or {_INSTALLER})",
+             role="Symbolic-execution bounded prover over Foundry tests"),
     # p2 as well as p5 (#3380): a CVL spec is *authored* against the trust
     # boundaries and invariants p2 derives, and surfacing the prover only at p5
     # put spec authoring after the phase that produces what the spec says.
     ToolSpec("Certora", "certoraRun", "Formal verification", ("p2", "p5"),
-             install="pipx install certora-cli   (needs CERTORAKEY)"),
+             install="pipx install certora-cli   (needs CERTORAKEY)",
+             role="Commercial formal verification (CVL specs)"),
     # p5 too: `manual_dynamic_analysis` drives kontrol alongside the other
     # formal backends, not only p2's `threat_tooling`.
     ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2", "p5"),
-             install="kup install kontrol"),
+             install="kup install kontrol",
+             role="K/KEVM symbolic testing of Foundry tests"),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",),
-             install="cargo install --locked kani-verifier && cargo kani setup"),
+             install="cargo install --locked kani-verifier && cargo kani setup",
+             role="Rust model checker (CBMC-backed) for Rust/Wasm packs"),
     # p5 too: `scribble_arm` is a Phase-5 MCP tool that invokes this binary, but
     # the tag omitted p5 — so the p5 checklist never listed it and the phase's
     # completeness contract never prompted the auditor to install it. (#2325)
     ToolSpec("Scribble", "scribble", "Formal verification", ("p2", "p5"),
-             install="npm install -g eth-scribble"),
+             install="npm install -g eth-scribble",
+             role="Spec-annotation to runtime-assertion instrumentation"),
     # `solc-select use` is deliberately absent: since #3313 `smtcheck` picks the
     # newest *cached* compiler the target's own pragmas admit and ignores which
     # one PATH points at, so what matters is that the pinned version is
     # installed, not that it is selected. One pinned 0.8.26 does not cover a
     # `pragma solidity 0.8.7` target.
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
-             install="pipx install solc-select && solc-select install <the version the target's pragma pins>"),
+             install="pipx install solc-select && solc-select install <the version the target's pragma pins>",
+             role="solc's built-in SMT-based model checker"),
     # The design-level model checkers. `modelcheck.driver` picks the first of the
     # three that answers `which`, so any one of them satisfies the phase; they are
     # listed separately because the install paths are unrelated. Registered with
@@ -416,28 +456,33 @@ TOOLS: list[ToolSpec] = [
     # nothing in the pipeline could invoke them, so `/doctor` had no reason to
     # ask and the auditor had no way to learn the p2 checker step was dark.
     ToolSpec("Quint", "quint", "Formal verification", ("p2",),
-             install="npm install -g @informalsystems/quint"),
+             install="npm install -g @informalsystems/quint",
+             role="Design-level temporal model checker (`design-model-check`)"),
     ToolSpec("Apalache", "apalache-mc", "Formal verification", ("p2",),
              install="download from github.com/apalache-mc/apalache/releases",
-             liveness=("version",)),
+             liveness=("version",),
+             role="Symbolic TLA+ model checker (`design-model-check`)"),
     # The install hint deliberately carries no backticks: the generated phase
     # checklist wraps the whole hint in a code span, so a nested backtick closes
     # it early and the rest of the line renders as prose.
     ToolSpec("TLC", "tlc", "Formal verification", ("p2",),
              install="download tla2tools.jar from github.com/tlaplus/tlaplus/releases "
                      "and wrap it in a tlc launcher script on PATH",
-             liveness=()),
+             liveness=(),
+             role="Explicit-state TLA+ model checker (`design-model-check`)"),
     # ── Metrics ──────────────────────────────────────────────────────────
     # The generic line counter. tokei is the PRIMARY: one invocation answers for
     # every language, where cloc is invoked per-language. (#3392)
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
-             install="cargo install tokei"),
+             install="cargo install tokei",
+             role="Fast lines-of-code counter (the primary; one pass, every language)"),
     # FALLBACK-ONLY. cloc answers the same question as tokei, so p1 runs it only
     # when tokei is absent, never in addition — two counters for one fact is two
     # subprocesses buying nothing. Installing neither is fine: the surface scan
     # falls through to its native counter and still produces its artefact.
     ToolSpec("cloc", "cloc", "Metrics", ("p1",),
-             install="npm install -g cloc   (fallback for tokei)"),
+             install="npm install -g cloc   (fallback for tokei)",
+             role="Lines-of-code counter, the fallback used only when tokei is absent"),
     # ONE tool, two phases (#3382). There used to be two entries sharing this
     # install hint but declaring different binaries, `solidity-metrics` for p1
     # and `solidity-code-metrics` for p2. The npm package's `bin` map is
@@ -448,7 +493,8 @@ TOOLS: list[ToolSpec] = [
     # artefact was empty and nothing said why.
     ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics",
              ("p1", "p2"),
-             install="npm install -g solidity-code-metrics"),
+             install="npm install -g solidity-code-metrics",
+             role="Solidity complexity / nSLOC report"),
     # ── Threat modeling ──────────────────────────────────────────────────
     # Generic enterprise threat-modeling tools (Threagile/Threatspec/STRIDE-GPT)
     # and the Horus research tool were removed: STRIDE/DFD models map poorly to
@@ -457,14 +503,16 @@ TOOLS: list[ToolSpec] = [
     # reasoning. SC-appropriate threat modeling is the p2 modules plus the
     # comprehension aids cross-tagged from p1/p3 (Slither printers, Surya, …).
     ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
-             install="pipx install slither-analyzer   (slither-check-erc)"),
+             install="pipx install slither-analyzer   (slither-check-erc)",
+             role="Formal ERC-20 compliance verifier (Slither-based)"),
     # ── Coverage / mutation / dependencies ───────────────────────────────
     # p5 too: `mutation_testing._ENGINES` lists gambit as a mutation engine with
     # a p5 invocation, but the p3-only tag kept it off the p5 checklist — so an
     # auditor following the phase contract never installed a mutation engine and
     # `mutation_test` silently stayed at status `planned`. (#2324)
     ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3", "p5"),
-             install="cargo install --git https://github.com/Certora/gambit"),
+             install="cargo install --git https://github.com/Certora/gambit",
+             role="Solidity mutation generator (Certora)"),
     # `run_mutation_testing`'s own notes tell the user to "Install vertigo /
     # gambit / universalmutator to score the suite", but none of the three had a
     # ToolSpec, so the instruction was unfollowable through /doctor or the p5
@@ -477,27 +525,34 @@ TOOLS: list[ToolSpec] = [
     # released 2021-01-31) is no longer offered: the install hint points at the
     # maintained fork, which supersedes it in place.
     ToolSpec("Vertigo-rs", "vertigo", "Coverage / mutation", ("p5",),
-             install="pipx install git+https://github.com/RareSkills/vertigo-rs"),
+             install="pipx install git+https://github.com/RareSkills/vertigo-rs",
+             role="Solidity mutation-testing engine (mutate + re-run the suite)"),
     ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
-             install="pipx install universalmutator"),
+             install="pipx install universalmutator",
+             role="Language-agnostic regexp-driven mutant generator"),
     # p3 too: `coverage_analysis` reads tarpaulin coverage, not only p1's
     # `test_scan` / `environment_setup`.
     ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1", "p3"),
-             install="cargo install cargo-tarpaulin"),
+             install="cargo install cargo-tarpaulin",
+             role="Rust code-coverage (pack targets)"),
     ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4"),
-             install="cargo install cargo-audit"),
+             install="cargo install cargo-audit",
+             role="RustSec advisory scan of Cargo dependencies"),
     ToolSpec("osv-scanner", "osv-scanner", "Dependencies", ("p4",),
-             install="go install github.com/google/osv-scanner/cmd/osv-scanner@latest"),
+             install="go install github.com/google/osv-scanner/cmd/osv-scanner@latest",
+             role="OSV vulnerability scan of dependencies"),
     # p0 too: "is the source I audited what is actually deployed?" is Phase 0's
     # ground-truth question, and diffyscan is the tool that answers it — but it
     # was tagged p1 only (where it serves similarity / fork lineage), so the p0
     # pre-flight never listed it and the generated p0 checklist never named it.
     # `provenance_check` now drives it beside its own byte-level diff. (#3395)
     ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p0", "p1"),
-             install="pipx install git+https://github.com/lidofinance/diffyscan"),
+             install="pipx install git+https://github.com/lidofinance/diffyscan",
+             role="Compare deployed bytecode against source / verified code"),
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
     ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9"),
-             install="curl -L https://foundry.paradigm.xyz | bash && foundryup"),
+             install="curl -L https://foundry.paradigm.xyz | bash && foundryup",
+             role="Foundry's EVM RPC / ABI / encoding swiss-army CLI"),
     # Hardhat had no ToolSpec at all, so the binary every Hardhat lane shells
     # out to was invisible to `tools_report` and to every generated checklist:
     # p0 `provenance_check` (`npx hardhat compile`), p1 `environment_setup` /
@@ -506,7 +561,8 @@ TOOLS: list[ToolSpec] = [
     # container without Node therefore reconciled those phases as complete
     # while the build/coverage lanes silently no-oped. (#3104)
     ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
-             install="install Node.js 18+, npx ships with npm"),
+             install="install Node.js 18+, npx ships with npm",
+             role="Hardhat compile / test / coverage driver (Node)"),
     # `npm` had no ToolSpec either, so the binary three lanes shell out to was
     # invisible to the same surfaces: p1 `dependency_scan` and p4
     # `check_dependency_cves` both run `npm audit`, and p3
@@ -515,32 +571,99 @@ TOOLS: list[ToolSpec] = [
     # reconciled those lanes as complete while they silently no-oped — a missing
     # dependency-CVE scan reading as "no CVEs". (#2469)
     ToolSpec("npm", "npm", "Toolchain", ("p1", "p3", "p4"),
-             install="install Node.js 18+, npm ships with Node.js"),
+             install="install Node.js 18+, npm ships with Node.js",
+             role="Node package manager behind `npm audit` and the WhatsABI runner"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
-             install="cargo install bulloak"),
+             install="cargo install bulloak",
+             role="Branching-Tree-Technique test scaffolder"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
-             install="cargo install git-cliff"),
+             install="cargo install git-cliff",
+             role="Changelog / commit-history generation"),
     ToolSpec("cargo", "cargo", "Toolchain", ("p0", "p1", "p3", "p5"),
-             install="curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"),
+             install="curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+             role="Rust build / test driver (pack targets)"),
     ToolSpec("cargo-call-stack", "cargo-call-stack", "Toolchain", ("p1", "p3"),
-             install="cargo install cargo-call-stack"),
+             install="cargo install cargo-call-stack",
+             role="Static stack-usage / call-graph analysis (Rust)"),
     ToolSpec("cargo-fuzz", "cargo-fuzz", "Toolchain", ("p5",),
-             install="cargo install cargo-fuzz"),
+             install="cargo install cargo-fuzz",
+             role="libFuzzer-based Rust fuzzing"),
     ToolSpec("Scarb (Cairo)", "scarb", "Toolchain", ("p1",),
-             install="curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh"),
+             install="curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh",
+             role="Cairo package manager / build"),
     ToolSpec("snforge (Starknet)", "snforge", "Toolchain", ("p5",),
-             install="curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup"),
+             install="curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup",
+             role="Starknet Foundry test runner"),
     ToolSpec("Soroban CLI", "soroban", "Toolchain", ("p1", "p2"),
-             install="cargo install --locked soroban-cli"),
+             install="cargo install --locked soroban-cli",
+             role="Soroban contract build / inspect"),
     ToolSpec("Stellar CLI", "stellar", "Toolchain", ("p0", "p1"),
-             install="cargo install --locked stellar-cli"),
+             install="cargo install --locked stellar-cli",
+             role="Stellar / Soroban CLI"),
     ToolSpec("Aptos CLI (Move)", "aptos", "Toolchain", ("p1",),
-             install="curl -fsSL https://aptos.dev/scripts/install_cli.py | python3"),
+             install="curl -fsSL https://aptos.dev/scripts/install_cli.py | python3",
+             role="Move build / test (Aptos)"),
     ToolSpec("cargo-contract (ink!)", "cargo-contract", "Toolchain", ("p1",),
-             install="cargo install --force --locked cargo-contract"),
+             install="cargo install --force --locked cargo-contract",
+             role="ink! contract build tooling"),
     ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",),
-             install="cargo install cosmwasm-check"),
+             install="cargo install cosmwasm-check",
+             role="Validate CosmWasm Wasm artifacts"),
 ]
+
+
+#: Per-category retirement notes. These used to live only in
+#: `docs/external-tools.md` as hand-written blockquotes duplicating the `#`
+#: comments beside the removals above, which is how the doc could keep a
+#: "Solgraph was removed" note while its own category header still counted a
+#: tool that no longer existed. The doc is generated from here now, so the note
+#: and the removal it explains cannot drift apart. (#3383)
+CATEGORY_NOTES: dict[str, str] = {
+    "Visualization": (
+        "Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary. "
+        "Solgraph was removed: unmaintained since 2022 and it crashes at module "
+        "load on any current Node, so no install could make it run."
+    ),
+    "Dynamic": (
+        "InvCon+, InvSol and Trace2Inv were removed: academic research code with "
+        "no install path. Their technique, Daikon-style dynamic invariant mining "
+        "over real transaction histories, is implemented in-tree instead "
+        "(`logic/absint/invariant_synth`), so the capability is owned, not "
+        "shelled out."
+    ),
+    "Formal verification": (
+        "The three model checkers are alternatives, not a set: `modelcheck.driver` "
+        "picks the first that answers `which`, so installing any one of them "
+        "lights up the Phase-2 checker step. With none installed "
+        "`design-model-check` still writes the model, the temporal properties and "
+        "the AG(EF exit) reachability verdicts, and records why the checker did "
+        "not run."
+    ),
+    "Threat modeling": (
+        "Generic threat-modeling tools (Threagile, Threatspec, STRIDE-GPT) and the "
+        "Horus research tool were removed: STRIDE/DFD models map poorly to DeFi "
+        "bug classes, none is an invokable PATH binary, and STRIDE-GPT duplicated "
+        "the driving agent's own reasoning. SC-appropriate threat modeling is the "
+        "in-tree p2 modules plus the comprehension aids (Slither printers, Surya, "
+        "sol2uml)."
+    ),
+}
+
+#: Display headings for the categories whose registry key is terser than the
+#: doc's own section title.
+CATEGORY_HEADINGS: dict[str, str] = {
+    "Dynamic": "Dynamic / fuzzing",
+    "Toolchain": "Toolchain: EVM + non-EVM packs",
+}
+
+
+def categories() -> list[str]:
+    """Registry categories in first-registered order (the doc's section order)."""
+    seen: list[str] = []
+    for t in TOOLS:
+        if t.category not in seen:
+            seen.append(t.category)
+    return seen
 
 
 def probe_tools(
@@ -561,8 +684,18 @@ def probe_tools(
     are always emitted, and ``applicability`` is ``undetermined`` for a
     conditional tool when no target was supplied — the report never answers a
     question it did not look at.
+
+    A *missing* tool additionally carries whatever the toolchain installer
+    observed for it (``unavailableReason``, plus ``archUnavailable`` when the
+    reason is that this architecture has no build). A bare ✗ conflates "never
+    requested", "install failed" and "no build exists for this machine", and
+    only the last of the three is un-fixable by re-running the installer —
+    which is exactly the distinction an ARM host needs and never had. (#3328)
     """
+    from audit_core.toolchain_arch import load_install_outcomes
+
     registry = TOOLS if tools is None else tools
+    outcomes = load_install_outcomes()
     results = []
     for t in registry:
         available = _importable(t.module) if t.module else bool(which(t.binary))
@@ -580,6 +713,13 @@ def probe_tools(
             "applicability": verdict,
             "applicabilityReason": reason,
         }
+        outcome = outcomes.get(t.binary)
+        # Only a *gap* is attributed. A tool that is on PATH needs no excuse,
+        # and a stale "failed" record beside a working binary would read as a
+        # problem that no longer exists.
+        if not available and outcome is not None and outcome.reason:
+            row["unavailableReason"] = outcome.reason
+            row["archUnavailable"] = outcome.arch_attributable
         results.append(row)
 
     if not deep:
@@ -663,6 +803,7 @@ def report_dict(
 ) -> dict:
     """Structured report for ``--json`` / MCP consumption."""
     from audit_core.kernel import kernel_info
+    from audit_core.toolchain_arch import current_platform
 
     results = probe_tools(tools, deep=deep, target=target)
     available = sum(1 for r in results if r["available"])
@@ -671,6 +812,13 @@ def report_dict(
         "phaseSummary": _phase_summary(results),
         "available": available,
         "total": len(results),
+        # Which (os, machine) pair the ✗ marks were measured on. Release-binary
+        # tools are published per pair, so a report read without it cannot tell
+        # a fixable gap from an architecture that has no build. (#3328)
+        "platform": current_platform(),
+        "archUnavailable": [
+            r["binary"] for r in results if r.get("archUnavailable")
+        ],
         # Target-side applicability (#3393). ``target`` is null when the report
         # was built without a repo, which is what makes an ``undetermined``
         # verdict readable as "not looked at" rather than "not applicable".
@@ -699,8 +847,14 @@ def format_report(
     target: TargetFacts | None = None,
 ) -> str:
     """Human-readable ✓/✗ table, grouped by category *and* by phase."""
+    from audit_core.toolchain_arch import current_platform
+
     results = probe_tools(tools, deep=deep, target=target)
     lines: list[str] = []
+    # Name the platform up front: the ✗ marks below are per (os, machine), and
+    # the reader has to know which one they were measured on. (#3328)
+    lines.append(f"Platform: {current_platform()}")
+    lines.append("")
 
     # Detailed table, grouped by category (each tool listed once).
     categories: list[str] = []
@@ -720,14 +874,22 @@ def format_report(
             # in their head while reconciling. (#3393)
             if r.get("appliesWhen"):
                 lines.append(f"      only when: {r['appliesWhen']}")
+            # Why it is missing, when the installer observed a reason. (#3328)
+            if not r["available"] and r.get("unavailableReason"):
+                lines.append(f"      unavailable: {r['unavailableReason']}")
             if r.get("applicability") == NOT_APPLICABLE:
                 lines.append(f"      {r['applicabilityReason']}")
             # For a missing tool, show the one-line install hint so the report is
             # actionable — "how to install what's degraded", not just "what's degraded".
-            # A tool the target does not need is not a gap, so it gets no hint:
-            # telling an auditor to install a decompiler for a repo that ships
-            # source is the noise this gating removes.
-            elif not r["available"] and r.get("install"):
+            # Two gates on it, for the same reason from opposite directions: a
+            # tool the target does not need is not a gap (telling an auditor to
+            # install a decompiler for a repo that ships source is the noise the
+            # applicability gating removes, #3393), and an arch-attributable gap
+            # is a gap the hint CANNOT close — telling an aarch64 reader to
+            # re-run an installer that has no asset to fetch is the bare ✗ all
+            # over again (#3328).
+            elif (not r["available"] and r.get("install")
+                    and not r.get("archUnavailable")):
                 lines.append(f"      install: {r['install']}")
         lines.append("")
 
@@ -762,6 +924,18 @@ def format_report(
     if n_a:
         lines.append(
             f"{n_a} tool(s) reconciled N/A for this target (see 'only when' above)",
+        )
+
+    # Call the arch-attributable gaps out separately. They are the subset the
+    # pre-flight's report -> install -> re-verify loop can never close, so
+    # leaving them mixed into the ✗ column sends the auditor round that loop
+    # forever. (#3328)
+    arch_gaps = [r for r in results if r.get("archUnavailable")]
+    if arch_gaps:
+        lines.append(
+            f"No build for {current_platform()}: "
+            + ", ".join(r["binary"] for r in arch_gaps)
+            + " (re-running the installer cannot fix these)"
         )
 
     # Optional native kernel presence (#2053), mirroring the binary probes.

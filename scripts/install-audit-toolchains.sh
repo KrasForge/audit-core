@@ -25,6 +25,14 @@
 # (e.g. a restricted network policy) is reported, not fatal — install what you
 # can and the rest stays gracefully degraded. Re-run after fixing network/PATH.
 #
+# Architecture-aware (#3328): the script detects `uname -s`/`uname -m` and every
+# prebuilt release asset it downloads names THIS machine's architecture, so an
+# aarch64 host never gets an x86_64 binary that cannot exec. It also writes a
+# per-tool install record (default
+# $XDG_STATE_HOME/audit-core/toolchain-install.json, overridable with
+# AUDIT_CORE_TOOLCHAIN_REPORT) so `audit-core tools` can tell "absent" from
+# "absent because this architecture has no build".
+#
 # Usage:
 #   bash scripts/install-audit-toolchains.sh              # everything below
 #   bash scripts/install-audit-toolchains.sh --pip-only   # just Python (pip) tools
@@ -45,33 +53,137 @@ skip() { printf '  \033[33m•\033[0m %s\n' "$1"; }
 warn() { printf '  \033[31m✗\033[0m %s\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# ── Architecture detection (#3328) ───────────────────────────────────────────
+# There was no `uname` anywhere in this script and the echidna asset URL was a
+# hardcoded `-linux-x86_64` tarball. On an aarch64 host (Hetzner CAX, Oracle
+# Ampere, AWS Graviton) that fetches nothing usable — and because every wrapper
+# no-ops with a `skippedReason` when its binary is absent, nothing failed
+# loudly. `scan_all` still returned, p5 still emitted results, and Echidna
+# simply never ran: a quietly weaker audit, which is worse than a broken one.
+uname_s="$(uname -s 2>/dev/null || echo unknown)"
+uname_m="$(uname -m 2>/dev/null || echo unknown)"
+case "$uname_s" in
+  Linux)  OSK=linux ;;
+  Darwin) OSK=darwin ;;
+  *)      OSK="$(printf '%s' "$uname_s" | tr '[:upper:]' '[:lower:]')" ;;
+esac
+# arm64 and aarch64 are the same silicon under two spellings, as are amd64 and
+# x86_64; anything else is passed through rather than guessed at.
+case "$uname_m" in
+  x86_64|amd64|x64)  ARCH=x86_64 ;;
+  aarch64|arm64)     ARCH=aarch64 ;;
+  *)                 ARCH="$uname_m" ;;
+esac
+PLATFORM="$OSK-$ARCH"
+
+# ── Install record (#3328) ───────────────────────────────────────────────────
+# `audit-core tools` shows a bare ✗ for every absent binary, which conflates
+# three worlds: never requested, install attempted and failed, and no build
+# exists for this machine. Only the last is un-fixable by re-running this
+# script, so the pre-flight has to be able to tell it apart. This script is the
+# only thing that ever *observes* which one applies, so it writes down what it
+# saw and `audit_core.toolchain_arch` reads it back. Nothing is asserted: a
+# "no build for this arch" verdict means every arch-specific asset URL was
+# probed and github answered 404 to all of them.
+RECORD_PATH="${AUDIT_CORE_TOOLCHAIN_REPORT:-${XDG_STATE_HOME:-$HOME/.local/state}/audit-core/toolchain-install.json}"
+RECORD_ROWS=""
+
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | tr -d '\000-\037'; }
+
+# record <binary> <status> [reason]
+# status: present | installed | failed | skipped | no-build-for-arch
+record() {
+  RECORD_ROWS="${RECORD_ROWS}${RECORD_ROWS:+,}
+    {\"binary\": \"$(json_escape "$1")\", \"status\": \"$(json_escape "$2")\", \"reason\": \"$(json_escape "${3:-}")\", \"platform\": \"$PLATFORM\"}"
+}
+
+write_record() {
+  local dir
+  dir="$(dirname "$RECORD_PATH")"
+  mkdir -p "$dir" 2>/dev/null || { skip "could not write the install record to $RECORD_PATH"; return 0; }
+  # Best-effort like everything else here: a record we cannot write costs a
+  # reason string in `audit-core tools`, never an install.
+  printf '{\n  "platform": "%s",\n  "os": "%s",\n  "arch": "%s",\n  "tools": [%s\n  ]\n}\n' \
+    "$PLATFORM" "$OSK" "$ARCH" "$RECORD_ROWS" > "$RECORD_PATH" 2>/dev/null \
+    || skip "could not write the install record to $RECORD_PATH"
+}
+
+# Fetch the first release asset that exists. $1 = destination file, the rest are
+# candidate URLs tried in order. EVERY candidate must name THIS machine's
+# architecture: falling back to another arch's asset is what produced a binary
+# that could not exec.
+#   0 = downloaded, 2 = github answered but no candidate exists (no build for
+#   this platform), 1 = github unreachable (proxy / network policy).
+fetch_release_asset() {
+  local dest="$1"; shift
+  local url rc answered=1
+  for url in "$@"; do
+    [ -n "$url" ] || continue
+    # `&&`, not `if`: an `if` whose condition is false and which has no `else`
+    # exits 0, so reading `$?` after it reported success for every 404 and the
+    # arch verdict could never fire.
+    curl -fsSL "$url" -o "$dest" 2>/dev/null && return 0
+    rc=$?
+    # curl exit 22 = the server answered with an HTTP >= 400. That means github
+    # is reachable and the asset is simply not published, which is the verdict
+    # worth recording; anything else is a transport failure and must not be
+    # reported as "no build for this arch".
+    [ "$rc" = 22 ] && answered=0
+  done
+  [ "$answered" = 0 ] && return 2
+  return 1
+}
+
+# The tag of a repo's latest github release, via the /releases/latest redirect,
+# so no API token is needed. Empty when the redirect cannot be resolved.
+gh_latest_tag() {
+  curl -fsSLI -o /dev/null -w '%{url_effective}' \
+    "https://github.com/$1/releases/latest" 2>/dev/null | sed -n 's#.*/tag/##p'
+}
+
+# The first writable directory to drop a downloaded binary into. A container
+# running as root gets /usr/local/bin exactly as before; an unprivileged host
+# used to fail the `tar -C /usr/local/bin` and report "release unreachable",
+# blaming the network for a permission problem. (#3328)
+writable_bindir() {
+  local d
+  for d in /usr/local/bin "$HOME/.local/bin"; do
+    mkdir -p "$d" 2>/dev/null
+    [ -w "$d" ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
 # Install a Python-based CLI tool. Prefer pipx (isolated), fall back to pip into
 # the current environment. $1 = binary probed on PATH, $2 = pip/pipx package.
 py_cli() {
   local bin="$1" pkg="$2"
-  if have "$bin"; then ok "$bin already on PATH"; return 0; fi
+  if have "$bin"; then ok "$bin already on PATH"; record "$bin" present ""; return 0; fi
   if have pipx && pipx install "$pkg" >/dev/null 2>&1; then
-    ok "installed $pkg (pipx)"; return 0
+    ok "installed $pkg (pipx)"; record "$bin" installed ""; return 0
   fi
   if python -m pip install --quiet "$pkg" >/dev/null 2>&1; then
-    ok "installed $pkg (pip)"; return 0
+    ok "installed $pkg (pip)"; record "$bin" installed ""; return 0
   fi
   warn "failed to install $pkg (network policy? pip/pipx present?) — $bin stays degraded"
+  record "$bin" failed "pipx/pip install of $pkg failed (network policy? pip/pipx present?)"
   return 1
 }
 
 # Install a global npm CLI tool. $1 = binary probed on PATH, $2 = npm package.
 npm_cli() {
   local bin="$1" pkg="$2"
-  if have "$bin"; then ok "$bin already on PATH"; return 0; fi
+  if have "$bin"; then ok "$bin already on PATH"; record "$bin" present ""; return 0; fi
   if have npm && npm install -g "$pkg" >/dev/null 2>&1; then
-    ok "installed $pkg (npm)"; return 0
+    ok "installed $pkg (npm)"; record "$bin" installed ""; return 0
   fi
   warn "$bin not installed (npm present?) — $bin stays degraded"
+  record "$bin" failed "npm install -g $pkg failed (is npm present?)"
   return 1
 }
 
 echo "== audit-core optional toolchains =="
+echo "   platform: $PLATFORM  (uname -s '$uname_s', uname -m '$uname_m')"
 
 # 1. Static analysis (Phase 1/3/4) --------------------------------------------
 # The automated-triage workhorses. Each is import-/PATH-guarded; missing ones
@@ -82,9 +194,15 @@ py_cli myth    mythril            # doubles as the symbolic-execution engine (Fo
 py_cli semgrep semgrep
 py_cli wake    eth-wake
 npm_cli solhint solhint
-if have aderyn; then ok "aderyn already on PATH"
-elif have cargo && cargo install aderyn >/dev/null 2>&1; then ok "installed aderyn (cargo)"
-else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degraded"; fi
+# cargo builds from source, so it serves every architecture rustc does — an
+# aarch64 host gets aderyn, just slower. Nothing arch-specific to select here.
+if have aderyn; then ok "aderyn already on PATH"; record aderyn present ""
+elif have cargo && cargo install aderyn >/dev/null 2>&1; then
+  ok "installed aderyn (cargo)"; record aderyn installed ""
+else
+  skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degraded"
+  record aderyn skipped "cargo absent or \`cargo install aderyn\` failed"
+fi
 
 # 4naly3er ships no `bin` entry (package.json exposes only `yarn analyze`) and
 # writes its markdown to ./report.md instead of stdout, so cloning it is not
@@ -92,7 +210,7 @@ else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degrad
 # executable and the missing stdout. npm is used over yarn because ts-node is a
 # regular dependency; --legacy-peer-deps is required because the pinned eslint
 # plugins do not resolve under npm's stricter peer rules.
-if have 4naly3er; then ok "4naly3er already on PATH"
+if have 4naly3er; then ok "4naly3er already on PATH"; record 4naly3er present ""
 elif have npm && have git; then
   a3_home="$HOME/.local/lib/4naly3er"
   [ -d "$a3_home/.git" ] || git clone --depth 1 https://github.com/Picodes/4naly3er "$a3_home" >/dev/null 2>&1
@@ -109,11 +227,14 @@ cat report.md
 A3EOF
     chmod +x "$HOME/.local/bin/4naly3er"
     ok "installed 4naly3er (git + npm + launcher)"
+    record 4naly3er installed ""
   else
     warn "4naly3er deps failed to install — gas/QA report stays degraded"
+    record 4naly3er failed "npm install in \$HOME/.local/lib/4naly3er failed"
   fi
 else
   skip "4naly3er skipped (needs npm + git)"
+  record 4naly3er skipped "needs npm + git, one of which is absent"
 fi
 
 # 2. Formal / symbolic (Phase 2/5) --------------------------------------------
@@ -145,7 +266,7 @@ if [ "$mode" != "analysis" ]; then
   fi
 fi
 
-if [ "$mode" = "pip-only" ]; then echo "done (--pip-only)"; exit 0; fi
+if [ "$mode" = "pip-only" ]; then write_record; echo "done (--pip-only)"; exit 0; fi
 
 # 4. Fuzzing — Foundry (forge / anvil / cast) ---------------------------------
 # Two acquisition paths, tried in order:
@@ -160,13 +281,17 @@ if [ "$mode" = "pip-only" ]; then echo "done (--pip-only)"; exit 0; fi
 # host is blocked, forge cannot build or run and dynamic analysis stays degraded
 # regardless of which acquisition path succeeds. See docs/external-tools.md
 # ("Required network hosts").
+# foundryup selects its own asset from `uname`, and the cargo fallback builds
+# from source, so both paths already serve aarch64. Only the outcome is recorded.
 echo "[foundry] forge/anvil/cast (compile + invariant fuzz + fork harness)"
 if have forge; then
   ok "forge already on PATH"
+  record forge present ""; record anvil present ""; record cast present ""
 elif curl -fsSL https://foundry.paradigm.xyz | bash >/dev/null 2>&1 \
      && { export PATH="$HOME/.foundry/bin:$PATH"; have foundryup; } \
      && foundryup >/dev/null 2>&1 && have forge; then
   ok "installed foundry via foundryup (add \$HOME/.foundry/bin to PATH)"
+  record forge installed ""; record anvil installed ""; record cast installed ""
 elif have cargo; then
   skip "foundryup unreachable — trying source build (git clone + cargo)"
   tmp="$(mktemp -d)"
@@ -175,38 +300,77 @@ elif have cargo; then
      && cargo install --path "$tmp/foundry/crates/anvil" --locked >/dev/null 2>&1 \
      && cargo install --path "$tmp/foundry/crates/cast" --locked >/dev/null 2>&1; then
     ok "built + installed forge/anvil/cast from source"
+    record forge installed ""; record anvil installed ""; record cast installed ""
   else
     warn "foundry source build failed (rustc >= 1.95? solc host binaries.soliditylang.org reachable?)"
+    record forge failed "foundryup unreachable and the cargo source build failed (rustc >= 1.95? binaries.soliditylang.org reachable?)"
   fi
   rm -rf "$tmp"
 else
   warn "foundry unreachable: foundryup blocked and cargo absent (install Rust to build from source)"
+  record forge failed "foundry.paradigm.xyz unreachable and cargo is absent, so neither acquisition path is available"
 fi
 
 # 5. Fuzzing — Echidna (release binary) ---------------------------------------
+# The ONLY prebuilt release binary this script downloads itself, and therefore
+# the only place an x86_64 assumption could be baked in — which it was. Echidna
+# names its assets `echidna-<version>-<machine>-<os>.tar.gz` (and, in older
+# releases, `echidna-<os>-<machine>.tar.gz`), so both candidates below carry
+# THIS machine's architecture and neither can hand an aarch64 host an x86_64
+# binary. When every candidate 404s the verdict is "no build published for this
+# platform" and it is recorded as such, which is the one gap re-running this
+# script can never close. (#3328)
 echo "[release] echidna (property/economic fuzzing)"
 if have echidna; then
   ok "echidna already on PATH"
+  record echidna present ""
 else
-  url="https://github.com/crytic/echidna/releases/latest/download/echidna-linux-x86_64.tar.gz"
-  if curl -fsSL "$url" -o /tmp/echidna.tgz 2>/dev/null \
-     && tar -xzf /tmp/echidna.tgz -C /usr/local/bin echidna 2>/dev/null; then
-    ok "installed echidna"
-  else
-    warn "echidna release unreachable (github releases blocked?) — see crytic/echidna"
-  fi
+  ech_tag="$(gh_latest_tag crytic/echidna)"
+  ech_ver="${ech_tag#v}"
+  ech_urls=""
+  [ -n "$ech_ver" ] && ech_urls="https://github.com/crytic/echidna/releases/download/${ech_tag}/echidna-${ech_ver}-${ARCH}-${OSK}.tar.gz"
+  ech_urls="$ech_urls https://github.com/crytic/echidna/releases/latest/download/echidna-${OSK}-${ARCH}.tar.gz"
+  # shellcheck disable=SC2086 — the candidate list is intentionally word-split.
+  fetch_release_asset /tmp/echidna.tgz $ech_urls
+  case "$?" in
+    0)
+      ech_bin="$(writable_bindir)"
+      if [ -n "$ech_bin" ] && tar -xzf /tmp/echidna.tgz -C "$ech_bin" echidna 2>/dev/null; then
+        ok "installed echidna ($PLATFORM) to $ech_bin"
+        record echidna installed ""
+      else
+        # Separated from the download failure on purpose: this used to report
+        # "release unreachable (github releases blocked?)", blaming the network
+        # for a directory it could not write to.
+        warn "echidna downloaded but could not be unpacked into a writable bin dir"
+        record echidna failed "downloaded the $PLATFORM asset but no writable bin dir (/usr/local/bin, \$HOME/.local/bin)"
+      fi
+      ;;
+    2)
+      warn "echidna: no $PLATFORM release asset published (see crytic/echidna releases)"
+      record echidna no-build-for-arch "no $PLATFORM release asset published; probed $ech_urls"
+      ;;
+    *)
+      warn "echidna release unreachable (github releases blocked?) — see crytic/echidna"
+      record echidna failed "github releases unreachable (network policy?)"
+      ;;
+  esac
   rm -f /tmp/echidna.tgz
 fi
 
 # 6. Fuzzing — Medusa (go install / release) ----------------------------------
 echo "[go] medusa (coverage-guided invariant fuzzing)"
+# `go install` compiles for the host's own GOARCH, so this path is arch-neutral.
 if have medusa; then
   ok "medusa already on PATH"
+  record medusa present ""
 elif have go && go install github.com/crytic/medusa@latest >/dev/null 2>&1 \
      && { export PATH="$(go env GOPATH)/bin:$PATH"; have medusa; }; then
   ok "installed medusa (go install; add \$(go env GOPATH)/bin to PATH)"
+  record medusa installed ""
 else
   warn "medusa not installed (go toolchain present?) — see crytic/medusa releases"
+  record medusa failed "go toolchain absent or \`go install github.com/crytic/medusa@latest\` failed"
 fi
 
 # 7. Bytecode (Phase 1/3) -----------------------------------------------------
@@ -215,14 +379,19 @@ fi
 echo "[bytecode] evm-cfg-builder (pip) + evmole (npm) + heimdall"
 py_cli  evm-cfg-builder evm-cfg-builder
 npm_cli evmole          evmole
+# bifrost picks its own asset from `uname`, so heimdall needs no arch handling
+# here; it either has a build for this platform or its own installer says so.
 if have heimdall; then
   ok "heimdall already on PATH"
+  record heimdall present ""
 elif curl -fsSL https://get.heimdall.rs | bash >/dev/null 2>&1 \
      && { export PATH="$HOME/.bifrost/bin:$PATH"; have bifrost; } \
      && bifrost >/dev/null 2>&1 && have heimdall; then
   ok "installed heimdall via bifrost (add \$HOME/.bifrost/bin to PATH)"
+  record heimdall installed ""
 else
   warn "heimdall not installed (get.heimdall.rs reachable?) — bytecode decompile stays degraded"
+  record heimdall failed "get.heimdall.rs unreachable, or bifrost published no $PLATFORM build"
 fi
 
 # 7b. Mutation engine (Phase 5) -----------------------------------------------
@@ -247,32 +416,42 @@ else
   echo "[npm] snarkjs (zk-provenance ceremony verify)"
   if have snarkjs; then
     ok "snarkjs already on PATH ($(snarkjs --version 2>/dev/null | head -1))"
+    record snarkjs present ""
   elif have npm; then
-    if npm install -g snarkjs >/dev/null 2>&1; then ok "installed snarkjs"; else warn "npm install -g snarkjs failed"; fi
+    if npm install -g snarkjs >/dev/null 2>&1; then
+      ok "installed snarkjs"; record snarkjs installed ""
+    else
+      warn "npm install -g snarkjs failed"; record snarkjs failed "npm install -g snarkjs failed"
+    fi
   else
     warn "npm not found — install Node.js to get snarkjs"
+    record snarkjs skipped "npm is absent (install Node.js 18+)"
   fi
 
   # 10. circom (cargo build from source) — zk-provenance ----------------------
   echo "[cargo] circom (zk-provenance VK regeneration)"
   if have circom; then
     ok "circom already on PATH"
+    record circom present ""
   elif have cargo; then
     tmp="$(mktemp -d)"
     if git clone --depth 1 https://github.com/iden3/circom.git "$tmp/circom" >/dev/null 2>&1 \
        && cargo install --path "$tmp/circom/circom" >/dev/null 2>&1; then
       ok "built + installed circom"
+      record circom installed ""
     else
       warn "circom build failed (github reachable? cargo present?)"
+      record circom failed "git clone or the cargo source build of circom failed"
     fi
     rm -rf "$tmp"
   else
     warn "cargo not found — install Rust to build circom"
+    record circom skipped "cargo is absent (install Rust to build circom from source)"
   fi
 fi
 
 echo
-echo "Summary (PATH now):"
+echo "Summary (PATH now, $PLATFORM):"
 for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
          halmos:bin forge:bin anvil:bin echidna:bin medusa:bin \
          evm-cfg-builder:bin evmole:bin \
@@ -289,4 +468,7 @@ if [ "$mode" != "analysis" ]; then
     have "$t" && ok "$t" || skip "$t — gated path stays degraded"
   done
 fi
+write_record
 echo "audit-core degrades gracefully for anything still missing — re-run tools_report / '/doctor' to confirm."
+echo "Per-tool install verdicts (incl. any 'no build for $PLATFORM') recorded in $RECORD_PATH;"
+echo "'audit-core tools' reads them so an architecture gap is not shown as a plain ✗."

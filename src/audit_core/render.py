@@ -3007,6 +3007,98 @@ def _render_test_results(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_invariant_kill_rate(d: dict) -> str:
+    """Render invariant-kill-rate.json — the DERIVATION layer's score. (#3372)
+
+    An unmeasured run is rendered as unmeasured, never as 0%: "our invariants
+    killed nothing" and "we never ran them" are opposite conclusions and the
+    same empty artefact would otherwise carry both.
+    """
+    parts: list[str] = [_h1("Generated-Invariant Mutation Kill-Rate")]
+    status = d.get("status", "planned")
+    rate = d.get("invariantKillRate")
+    if status == "run" and rate is not None:
+        parts.append(
+            f"**Kill-rate:** {rate:.1%} "
+            f"({d.get('mutantsKilled', 0)}/{d.get('mutantsScored', 0)} mutants) | "
+            f"**Invariants scored:** {d.get('invariantsScored', 0)}"
+            f" of {d.get('invariantsPlanned', 0)} | "
+            f"**Driver:** {d.get('driver') or 'none'}"
+        )
+    else:
+        parts.append(
+            f"**Status:** {status}. Kill-rate **UNMEASURED**, not zero. "
+            f"Plan: {d.get('mutantsPlanned', 0)} mutant(s), "
+            f"{d.get('invariantsPlanned', 0)} generated invariant(s) that would run."
+        )
+        if d.get("skippedReason"):
+            parts.append(f"> Skipped: {d['skippedReason']}")
+
+    methods = _as_list(d.get("perMethod"))
+    if methods:
+        parts.append(_h2("By derivation method (the gate number)"))
+        parts.append(_table(
+            ["Method", "Invariants", "Mutants killed", "Kill-rate"],
+            [[
+                m.get("method", ""), str(m.get("invariants", 0)),
+                str(m.get("mutantsKilled", 0)),
+                "unmeasured" if m.get("killRate") is None
+                else f"{m['killRate']:.1%}",
+            ] for m in methods],
+        ))
+    gate = d.get("gate") or {}
+    if gate.get("methodsUnmeasured"):
+        parts.append(
+            "> Unmeasured method(s): "
+            + ", ".join(gate["methodsUnmeasured"])
+            + ". " + str(gate.get("rule", ""))
+        )
+
+    divergences = [c for c in _as_list(d.get("dischargeCrossCheck"))
+                   if c.get("divergence")]
+    if divergences:
+        parts.append(_h2(f"Discharge cross-check divergences ({len(divergences)})"))
+        parts.append(
+            "Mutation score is an independent confirmation of the discharge "
+            "verdict, so a disagreement is a bug in one of the two passes. "
+            "Which one is not decidable from here."
+        )
+        for c in divergences:
+            parts.append(
+                f"- **{c.get('invariantId', '')}** ({c.get('verdict', '')}, "
+                f"{c.get('mutantsKilled', 0)} kill(s)): {c.get('note', '')}"
+            )
+
+    unkilled = _as_list(d.get("unkilled"))
+    if unkilled:
+        parts.append(_h2(f"Mutants no invariant killed ({len(unkilled)})"))
+        parts.append(
+            "Each is a coverage gap in the **derivation**, not in the target's "
+            "tests: a lead to add a family or a manual invariant."
+        )
+        parts.append(_table(
+            ["Mutant", "File:line", "Operator", "Snippet"],
+            [[
+                m.get("mutantId", ""),
+                f"{m.get('file', '')}:{m.get('line', 0)}",
+                m.get("operator", ""), (m.get("snippet") or "")[:70],
+            ] for m in unkilled[:40]],
+        ))
+
+    excluded = _as_list(d.get("excludedInvariants"))
+    if excluded:
+        parts.append(_h2(f"Invariants excluded from scoring ({len(excluded)})"))
+        for e in excluded:
+            parts.append(
+                f"- `{e.get('function', '')}` ({e.get('id', '')}): "
+                f"{e.get('reason', '')}"
+            )
+    if d.get("notes"):
+        parts.append(_h2("Notes"))
+        parts.append(str(d["notes"]))
+    return "\n".join(parts)
+
+
 def _render_mutation_results(d: dict) -> str:
     parts: list[str] = [_h1("Mutation Testing")]
 
@@ -4445,6 +4537,54 @@ def _render_lane_convergence(d: dict) -> str:
                 f"{(c.get('title') or '')[:80]} "
                 f"(lane: {', '.join(_as_list(c.get('foundByLanes')))})"
             )
+    return "\n".join(parts)
+
+
+def _render_lane_shard_merge(d: dict) -> str:
+    """Render lane-shard-merge.json — what the single writer folded back in.
+
+    The unreadable shards are rendered first, above the counts. A shard that did
+    not merge is a lane's whole output missing from findings.json, and a thinner
+    findings.json reads as a cleaner audit unless something says otherwise.
+    (#3330)
+    """
+    parts: list[str] = [_h1("Lane-Shard Merge")]
+    status = d.get("status") or ""
+    parts.append(
+        f"**Status:** {status} | **Records merged:** {d.get('merged', 0)} "
+        f"(findings {d.get('findings', 0)}, sites {d.get('sites', 0)}, "
+        f"candidates {d.get('candidates', 0)}, "
+        f"invariants {d.get('invariants', 0)}) | "
+        f"**Shards:** {len(_as_list(d.get('shards')))}"
+    )
+    unreadable = _as_list(d.get("unreadableShards"))
+    if unreadable:
+        parts.append(_h2(f"NOT merged: unreadable shards ({len(unreadable)})"))
+        parts.append(
+            "Each of these is one lane's records missing from this run. Recover "
+            "the file or re-run that lane before reading the finding count."
+        )
+        for path in unreadable:
+            parts.append(f"- `{path}`")
+    errors = _as_list(d.get("errors"))
+    if errors:
+        parts.append(_h2(f"Records that failed to replay ({len(errors)})"))
+        for err in errors:
+            parts.append(f"- {err}")
+    shards = _as_list(d.get("shards"))
+    if shards:
+        parts.append(_h2("Merged shards"))
+        parts.append(_table(
+            ["Lane", "Writer", "Findings", "Sites", "Candidates", "Invariants"],
+            [[
+                s.get("lane", ""), s.get("writer", ""),
+                str(s.get("findings", 0)), str(s.get("sites", 0)),
+                str(s.get("candidates", 0)), str(s.get("invariants", 0)),
+            ] for s in shards],
+        ))
+    if d.get("notes"):
+        parts.append(_h2("Notes"))
+        parts.append(str(d.get("notes")))
     return "\n".join(parts)
 
 
@@ -6059,6 +6199,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "business-logic-review.json": _render_business_logic_review,
     "lane-briefing.json": _render_lane_briefing,
     "lane-convergence.json": _render_lane_convergence,
+    "lane-shard-merge.json": _render_lane_shard_merge,
     "differential-harness.json": _render_differential_harness,
     "reference-differential.json": _render_reference_differential,
     "metamorphic.json": _render_metamorphic,
@@ -6081,6 +6222,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
+    "invariant-kill-rate.json": _render_invariant_kill_rate,
     "gas-dos.json": _render_gas_dos,
     "incentive-simulation.json": _render_incentive_sim,
     "fork-testing.json": _render_fork_testing,

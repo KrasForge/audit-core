@@ -29,6 +29,17 @@ network mounts) or a platform without ``fcntl``/``msvcrt`` degrades to *no*
 serialisation rather than failing the record — a lost update is bad, refusing to
 record the auditor's finding at all is worse.  :func:`lock_supported` reports
 which of the two is in force so a caller (or a test) can tell them apart.
+
+**``flock`` is a per-HOST kernel primitive.**  It serialises writers on one
+machine and does nothing at all for writers in separate containers against a
+network-backed volume, which is where distributed p4 fan-out would run.
+:func:`lock_supported` cannot express that — it answers "is there a primitive?",
+and a distributed caller that read ``True`` as "my writers are serialised" would
+get silent lost updates in the exact phase that produces the findings.
+:func:`store_locking` is the successor that can say so: it *probes* the store
+(rather than the interpreter) and takes a ``writers`` scope, so asking about
+cross-host writers gets an honest "this store cannot serialise writers" with the
+reason, and the caller shards per writer instead of racing. (#3330)
 """
 
 from __future__ import annotations
@@ -37,6 +48,7 @@ import contextlib
 import os
 import threading
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 try:  # POSIX
@@ -65,6 +77,115 @@ def lock_supported() -> bool:
     pretence that the critical section is protected.
     """
     return _HAVE_FCNTL or _HAVE_MSVCRT
+
+
+#: Writer scopes :func:`store_locking` can be asked about.  ``"host"`` is "the
+#: writers on this machine" (what ``flock`` covers); ``"any"`` is "every writer
+#: that can reach this store", which includes other containers sharing the
+#: volume and which no advisory file lock has ever covered.
+SCOPE_HOST = "host"
+SCOPE_ANY = "any"
+
+
+@dataclass(frozen=True, slots=True)
+class StoreLocking:
+    """Whether a store can serialise the writers a caller cares about.
+
+    ``serialises`` False is never a soft signal: it means a read-modify-write on
+    this artefact **will** lose records under concurrency, so the caller must
+    give each writer its own path and merge once, not retry or hope.
+    """
+
+    serialises: bool
+    mechanism: str = "none"   # flock | msvcrt | none
+    scope: str = SCOPE_HOST
+    reason: str = ""          # why not, when `serialises` is False
+
+
+def store_locking(
+    path: str | Path, *, writers: str = SCOPE_HOST,
+) -> StoreLocking:
+    """Probe whether *path*'s store serialises *writers*.
+
+    ``writers=SCOPE_ANY`` is answered without probing anything, because the
+    answer cannot depend on the filesystem: ``flock``/``msvcrt`` bind to a
+    kernel on one host, so writers in other containers are not serialised by
+    them **even when the probe succeeds**.  A caller that fans out across
+    containers gets a hard False with the reason, and shards.
+
+    ``writers=SCOPE_HOST`` probes the actual store rather than the interpreter.
+    :func:`lock_supported` answers "does Python have ``fcntl``?", which is true
+    on every Linux box including the ones whose NFS mount silently refuses
+    ``flock`` — so it could never see the case it was written to describe.  The
+    probe takes a **non-blocking** exclusive lock: contention (``BlockingIOError``)
+    counts as *success*, since another writer holding the lock is proof the
+    mechanism works; any other ``OSError`` is the filesystem saying it cannot.
+    """
+    if writers == SCOPE_ANY:
+        return StoreLocking(
+            serialises=False,
+            mechanism="flock" if _HAVE_FCNTL else ("msvcrt" if _HAVE_MSVCRT else "none"),
+            scope=SCOPE_ANY,
+            reason=(
+                "advisory file locks bind to one kernel, so writers on other "
+                "hosts or in other containers are not serialised by them at all. "
+                "Give each writer its own path and merge once."
+            ),
+        )
+
+    if not lock_supported():
+        return StoreLocking(
+            serialises=False, mechanism="none", scope=SCOPE_HOST,
+            reason=("this interpreter has no fcntl/msvcrt locking primitive, so "
+                    "artifact_lock is a no-op and concurrent writers are not "
+                    "serialised"),
+        )
+
+    lock_file = lock_path_for(path)
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        return StoreLocking(
+            serialises=False, mechanism="none", scope=SCOPE_HOST,
+            reason=f"cannot open the lock file {lock_file} ({exc})",
+        )
+    try:
+        if _HAVE_FCNTL:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Someone else holds it right now. That is the mechanism
+                # working, not failing — and BlockingIOError subclasses OSError,
+                # so it has to be caught before the generic branch below.
+                return StoreLocking(True, "flock", SCOPE_HOST)
+            except OSError as exc:
+                return StoreLocking(
+                    serialises=False, mechanism="none", scope=SCOPE_HOST,
+                    reason=(f"the filesystem holding {lock_file.parent} does not "
+                            f"support flock ({exc})"),
+                )
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return StoreLocking(True, "flock", SCOPE_HOST)
+        try:  # pragma: no cover - Windows
+            msvcrt.locking(  # type: ignore[attr-defined]
+                fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        except OSError as exc:  # pragma: no cover - Windows
+            # msvcrt cannot distinguish contention from unsupported, so a busy
+            # lock reads as unsupported here. Over-reporting "shard it" is the
+            # safe direction: sharding is correct either way.
+            return StoreLocking(
+                serialises=False, mechanism="none", scope=SCOPE_HOST,
+                reason=f"msvcrt could not lock {lock_file} ({exc})",
+            )
+        msvcrt.locking(  # type: ignore[attr-defined] # pragma: no cover - Windows
+            fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        return StoreLocking(True, "msvcrt", SCOPE_HOST)  # pragma: no cover
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def lock_path_for(path: str | Path) -> Path:

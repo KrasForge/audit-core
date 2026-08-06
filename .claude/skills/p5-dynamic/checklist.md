@@ -4,7 +4,7 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (23)
+## MCP tools (24)
 
 - [ ] `bridge_contracts` — Phase 5 — Frame the cross-chain bridge interface as an assume-guarantee pair.
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
@@ -18,6 +18,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
 - [ ] `interface_contracts` — Phase 5 — Pair every recorded assumption with the callee guarantee it needs.
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
+- [ ] `invariant_kill_rate` — Phase 5.10b — Mutation kill-rate of the GENERATED invariants.
 - [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split / order / replay).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.

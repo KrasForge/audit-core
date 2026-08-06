@@ -1,0 +1,13 @@
+{
+  "status": "no-shards",
+  "shards": [],
+  "merged": 0,
+  "findings": 0,
+  "sites": 0,
+  "candidates": 0,
+  "invariants": 0,
+  "unreadableShards": [],
+  "errors": [],
+  "degraded": false,
+  "notes": ""
+}

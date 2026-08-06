@@ -5220,6 +5220,54 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     _emit(tr_path, fold_into_test_results(existing_tr or None, result))
 
 
+def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        DEFAULT_MAX_MUTANTS,
+        run_invariant_kill_rate,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    # Path overrides go to the stamp too, not only to the loads: a run pointed
+    # at a mutation plan somewhere else is not missing that input, and stamping
+    # it "incomplete" would make the honest flag mean nothing.
+    overrides = {
+        "mutation": args.mutation,
+        "suite": args.suite,
+        "consolidated": args.consolidated,
+    }
+    result = run_invariant_kill_rate(
+        repo,
+        mutation=_load_json(
+            args.mutation, p5_dir / "mutation-results.json", None,
+            "mutation-results.json") or None,
+        suite=_load_json(
+            args.suite, p5_dir / "invariant-suite.json", None,
+            "invariant-suite.json") or None,
+        consolidated=_load_json(
+            args.consolidated, p5_dir / "invariants-consolidated.json", None,
+            "invariants-consolidated.json") or None,
+        derivation=_load_json(
+            None, p5_dir / "invariant-derivation.json", None,
+            "invariant-derivation.json") or None,
+        discharge=_load_json(
+            None, p5_dir / "invariant-discharge.json", None,
+            "invariant-discharge.json") or None,
+        max_mutants=(
+            args.max_mutants if args.max_mutants is not None
+            else DEFAULT_MAX_MUTANTS
+        ),
+        skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "invariant-kill-rate.json",
+          _stamped("invariant_kill_rate", output_dir, result.to_dict(),
+                   overrides=overrides),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
         fold_into_test_results,
@@ -6902,6 +6950,19 @@ def _cmd_lane_convergence(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_merge_lane_shards(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.finding_shards import merge_lane_shards
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = merge_lane_shards(p4, clear=not getattr(args, "keep_shards", False))
+    _emit(p4 / "lane-shard-merge.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.semi_automated_review import (
         run_semi_automated_review,
@@ -7008,6 +7069,54 @@ def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> No
             path.with_suffix(".md").write_text(md + "\n")
 
 
+def _shard_lane(p4: Path, args: argparse.Namespace) -> str:
+    """The lane to shard this record under, decided **once** per invocation.
+
+    Resolved here and handed to the recorder rather than letting the recorder
+    decide again, so the shell and the recorder cannot reach opposite
+    conclusions about whether the shared artefact was written — which is what
+    decides whether `_emit_persisted` is allowed to read it back. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import shard_route
+
+    return shard_route(p4, getattr(args, "lane_shard", "") or "")
+
+
+def _emit_recorded(
+    path: Path, result: dict, *, lane: str, markdown: bool = False,
+) -> None:
+    """Print a recorder's result, reading the artefact back only if one was written.
+
+    A sharded record never touched ``path``, so ``_emit_persisted``'s fallback
+    would *create* the shared artefact out of shard rows that carry no allocated
+    id — and the merge would then record them a second time.
+
+    The shard is printed alongside because the caller needs the **shard-local
+    key** of the record it just wrote: that is its only handle for a later
+    `promote-candidate`, since the global `F-00N` does not exist until
+    `merge-lane-shards` allocates it. (#3330)
+    """
+    if lane:
+        from audit_core.phases.p4_manual_review.finding_shards import (
+            read_shard,
+            shard_path,
+            shard_to_dict,
+        )
+
+        p = shard_path(path.parent, lane)
+        shard = read_shard(p)
+        print(json.dumps({
+            "sharded": True,
+            "laneShard": lane,
+            "shardPath": str(p),
+            "mergeWith": "merge-lane-shards",
+            "shard": shard_to_dict(shard) if shard is not None else {},
+            "record": result,
+        }, indent=2))
+        return
+    _emit_persisted(path, result, markdown=markdown)
+
+
 def _cmd_add_finding(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.manual_findings import add_finding
 
@@ -7016,8 +7125,10 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_finding(
         p4,
+        lane_shard=lane_shard,
         lane=args.lane,
         status=args.status,
         severity=args.severity,
@@ -7033,8 +7144,8 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         needsFormal=args.needs_formal,
         finding_id=args.finding_id,
     )
-    _emit_persisted(p4 / "findings.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "findings.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
@@ -7047,8 +7158,10 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_suspicious_site(
         p4,
+        lane_shard=lane_shard,
         file=args.file,
         function=args.function,
         reason=args.reason,
@@ -7057,8 +7170,8 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         hypothesis=args.hypothesis,
         riskCluster=args.risk_cluster,
     )
-    _emit_persisted(p4 / "suspicious-sites.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "suspicious-sites.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_promote_candidate(args: argparse.Namespace) -> None:
@@ -7071,8 +7184,10 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = promote_to_exploit_candidate(
         p4,
+        lane_shard=lane_shard,
         findingId=args.finding_id,
         lane=args.lane,
         title=args.title,
@@ -7080,8 +7195,8 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
     )
-    _emit_persisted(p4 / "exploit-candidates.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
@@ -7094,15 +7209,17 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p4 = output_dir / "p4_manual_review"
+    lane_shard = _shard_lane(p4, args)
     result = add_untested_invariant(
         p4,
+        lane_shard=lane_shard,
         description=args.description,
         category=args.category,
         source=args.source,
         invariant_id=args.invariant_id,
     )
-    _emit_persisted(p4 / "untested-invariants.json", result.to_dict(),
-                    markdown=getattr(args, "markdown", False))
+    _emit_recorded(p4 / "untested-invariants.json", result.to_dict(), lane=lane_shard,
+                   markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -10370,6 +10487,41 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_mt.set_defaults(func=_cmd_mutation_test)
 
+    # ── 5.10b invariant-kill-rate ────────────────────────────────────
+    p_ikr = sub.add_parser(
+        "invariant-kill-rate",
+        aliases=["ikr"],
+        help="Phase 5.10b: how many seeded mutants the GENERATED invariants "
+             "kill (the derivation layer's score, not the suite's). Writes "
+             "invariant-kill-rate.json",
+    )
+    p_ikr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ikr.add_argument("--mutation", type=Path, default=None,
+                       help="mutation-results.json (the mutant plan to score against)")
+    p_ikr.add_argument("--suite", type=Path, default=None,
+                       help="invariant-suite.json (the compiled harness)")
+    p_ikr.add_argument("--consolidated", type=Path, default=None,
+                       help="invariants-consolidated.json (for method attribution)")
+    p_ikr.add_argument(
+        "--max-mutants", type=int, default=None, dest="max_mutants",
+        help="How many mutants to execute against the invariant harness. Each "
+             "is a full `forge test`, so the default samples; 0 runs the whole "
+             "plan (default: 60)",
+    )
+    p_ikr.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not run forge; emit the plan and which invariants WOULD run",
+    )
+    p_ikr.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
+    p_ikr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ikr.set_defaults(func=_cmd_invariant_kill_rate)
+
     # ── 5.11 gas-dos-test ────────────────────────────────────────────
     p_gdt = sub.add_parser(
         "gas-dos-test",
@@ -11450,6 +11602,26 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_lc.set_defaults(func=_cmd_lane_convergence)
 
+    # ── 4.18 merge-lane-shards ───────────────────────────────────────
+    p_mls = sub.add_parser(
+        "merge-lane-shards",
+        aliases=["mshards"],
+        help="Phase 4.18: fold every per-lane shard into the shared p4 "
+             "artefacts as the single writer. Writes lane-shard-merge.json",
+    )
+    p_mls.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mls.add_argument(
+        "--keep-shards", dest="keep_shards", action="store_true",
+        help="Do not delete a shard after merging it (default: delete, so a "
+             "second merge is a no-op rather than a double-record)",
+    )
+    p_mls.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_mls.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mls.set_defaults(func=_cmd_merge_lane_shards)
+
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(
         "add-finding",
@@ -11495,6 +11667,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_af.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_af.set_defaults(func=_cmd_add_finding)
 
     # ── 4C add-suspicious-site ───────────────────────────────────────
@@ -11519,6 +11699,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_ss.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_ss.set_defaults(func=_cmd_add_suspicious_site)
 
     # ── 4C promote-candidate ─────────────────────────────────────────
@@ -11542,6 +11730,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    p_pc.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
+    )
     p_pc.set_defaults(func=_cmd_promote_candidate)
 
     # ── 4C add-untested-invariant ────────────────────────────────────
@@ -11562,6 +11758,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ui.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ui.add_argument(
+        "--lane-shard", type=str, default="", dest="lane_shard",
+        help="Record into this LANE's own shard instead of the shared "
+             "artefact, then fold every shard in once with "
+             "`merge-lane-shards`. Use when the review lanes run in "
+             "separate containers: the artefact lock is per-host, so it "
+             "does not serialise them and records would be lost silently",
     )
     p_ui.set_defaults(func=_cmd_add_untested_invariant)
 

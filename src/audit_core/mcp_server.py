@@ -3784,6 +3784,57 @@ async def lane_convergence(
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
+def _shard_lane(p4: Path, lane_shard: str) -> str:
+    """The lane to shard this record under, decided **once** per call.
+
+    Resolved here and passed down rather than letting the recorder decide
+    again, so the tool and the recorder cannot disagree about whether the
+    shared artefact was written — which is what decides whether
+    `_notify_persisted` may read it back. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import shard_route
+
+    return shard_route(p4, lane_shard or "")
+
+
+async def _recorded(
+    path: Path, result: dict, lane_shard: str, ctx: Context | None,
+) -> dict:
+    """Return a recorder's result, reading the artefact back only if one exists.
+
+    A sharded record never touched *path*, so `_notify_persisted`'s fallback
+    would **create** the shared artefact out of shard rows that carry no
+    allocated id, and `merge_lane_shards` would then record them a second time.
+    The shard answer names the lane and the merge step instead.
+
+    The shard itself rides along because the caller needs the **shard-local
+    key** (`localId`) of the record it just wrote: that is the only handle it
+    has for a later `promote_to_exploit_candidate`, since the global `F-00N`
+    does not exist until the merge allocates it. Returning the typed collection
+    alone would have left a lane with no way to refer to its own finding. (#3330)
+    """
+    if not lane_shard:
+        return await _notify_persisted(path, result, ctx)
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        read_shard,
+        shard_path,
+        shard_to_dict,
+    )
+
+    p = shard_path(path.parent, lane_shard)
+    shard = read_shard(p)
+    return {
+        "sharded": True,
+        "laneShard": lane_shard,
+        "shardPath": str(p),
+        "mergeWith": "merge_lane_shards",
+        # The record you just wrote is the last entry; its `localId` is what a
+        # promotion in this lane must reference.
+        "shard": shard_to_dict(shard) if shard is not None else {},
+        "record": result,
+    }
+
+
 async def _notify_persisted(path: Path, fallback: dict, ctx: Context | None) -> dict:
     """Return + notify with the artifact **as `manual_findings._save` wrote it**.
 
@@ -3826,6 +3877,7 @@ async def add_finding(
     needsFuzz: bool | None = None,
     needsFormal: bool | None = None,
     finding_id: str = "",
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3837,6 +3889,12 @@ async def add_finding(
     Re-calling it for the same finding updates in place and overlays **only the
     fields you pass** — omit a field and its stored value survives, rather than
     being reset to a default. (#2351)
+
+    `lane_shard` records into that lane's own shard instead of the shared
+    artefact, for lanes running in separate containers: the artefact lock is a
+    per-host primitive, so it does not serialise them and appends would be lost
+    silently. Fold every shard in afterwards with `merge_lane_shards`, which is
+    where the ids are allocated. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_finding as _add_finding,
@@ -3844,8 +3902,10 @@ async def add_finding(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_finding(
         p4,
+        lane_shard=lane_shard,
         lane=lane,
         status=status,
         severity=severity,
@@ -3861,7 +3921,8 @@ async def add_finding(
         needsFormal=needsFormal,
         finding_id=finding_id,
     )
-    return await _notify_persisted(p4 / "findings.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "findings.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3874,6 +3935,7 @@ async def add_suspicious_site(
     severity: str | None = None,
     hypothesis: str | None = None,
     riskCluster: str | None = None,
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3881,6 +3943,9 @@ async def add_suspicious_site(
 
     Use when a code location is flagged but not yet a confirmed finding.
     These feed into Phase 5 fuzz and formal-verification targets.
+
+    `lane_shard` records into that lane's own shard for a distributed fan-out;
+    see `add_finding`. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_suspicious_site as _add_suspicious_site,
@@ -3888,8 +3953,10 @@ async def add_suspicious_site(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_suspicious_site(
         p4,
+        lane_shard=lane_shard,
         file=file,
         function=function,
         reason=reason,
@@ -3898,7 +3965,8 @@ async def add_suspicious_site(
         hypothesis=hypothesis,
         riskCluster=riskCluster,
     )
-    return await _notify_persisted(p4 / "suspicious-sites.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "suspicious-sites.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3910,12 +3978,18 @@ async def promote_to_exploit_candidate(
     attackPath: str,
     lane: str | None = None,
     readyForPoc: bool | None = None,
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 
     Marks a finding as ready for Phase 6 PoC construction.
+
+    Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
+    finding the same lane recorded: the global id does not exist until
+    `merge_lane_shards` allocates it, so promoting by a guessed `F-00N` would
+    point the candidate at whichever bug landed on that number. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         promote_to_exploit_candidate as _promote,
@@ -3923,8 +3997,10 @@ async def promote_to_exploit_candidate(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _promote(
         p4,
+        lane_shard=lane_shard,
         findingId=findingId,
         lane=lane,
         title=title,
@@ -3932,7 +4008,8 @@ async def promote_to_exploit_candidate(
         attackPath=attackPath,
         readyForPoc=readyForPoc,
     )
-    return await _notify_persisted(p4 / "exploit-candidates.json", result.to_dict(), ctx)
+    return await _recorded(
+        p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)
 
 
 @mcp.tool()
@@ -3942,6 +4019,7 @@ async def add_untested_invariant(
     category: str | None = None,
     source: str | None = None,
     invariant_id: str = "",
+    lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -3949,6 +4027,9 @@ async def add_untested_invariant(
 
     Invariants identified during review that were never tested.
     Hands off to Phase 5 for invariant discovery and fuzzing.
+
+    `lane_shard` records into that lane's own shard for a distributed fan-out;
+    see `add_finding`. (#3330)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_untested_invariant as _add_untested,
@@ -3956,16 +4037,46 @@ async def add_untested_invariant(
 
     _, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
+    lane_shard = _shard_lane(p4, lane_shard)
     result = _add_untested(
         p4,
+        lane_shard=lane_shard,
         description=description,
         category=category,
         source=source,
         invariant_id=invariant_id,
     )
-    return await _notify_persisted(
-        p4 / "untested-invariants.json", result.to_dict(), ctx,
+    return await _recorded(
+        p4 / "untested-invariants.json", result.to_dict(), lane_shard, ctx)
+
+
+@mcp.tool()
+async def merge_lane_shards(
+    repo: str,
+    keep_shards: bool = False,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.18 — Fold every per-lane shard into the shared p4 artefacts.
+
+    Run this **once, after the review lanes join**. It is the single writer: it
+    replays every shard through the ordinary recorders, so ids are allocated
+    here and only here, and a promotion that referenced a shard-local key is
+    rewritten to the id its finding actually got.
+
+    Needed because the artefact lock is a per-host primitive. Lanes in separate
+    containers are not serialised by it, and their read-modify-write appends
+    would drop findings silently, in the exact phase that produces them. (#3330)
+    """
+    from audit_core.phases.p4_manual_review.finding_shards import (
+        merge_lane_shards as _merge,
     )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _merge(p4, clear=not keep_shards)
+    return await _write_and_return(
+        p4 / "lane-shard-merge.json", result.to_dict(), ctx)
 
 
 # ── Phase 5 Tools ──────────────────────────────────────────────────────
@@ -4939,6 +5050,60 @@ async def mutation_test(
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
     return await _write_and_return(p5 / "test-results.json", tr, ctx)
+
+
+@mcp.tool()
+async def invariant_kill_rate(
+    repo: str,
+    output_dir: str | None = None,
+    max_mutants: int = 60,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5.10b — Mutation kill-rate of the GENERATED invariants.
+
+    `mutation_test` scores the **target's test suite**. This scores
+    **audit-core's own derived invariants**: it drives the same mutant plan
+    against the compiled invariant harness and reports which invariants kill
+    each mutant, an aggregate kill-rate, and a per-derivation-method breakdown.
+
+    Unlike corpus recall (#3305) it needs no labelled ground truth, so it is
+    measurable on any target at all. A mutant no invariant kills is a coverage
+    gap in the **derivation** — a lead to add a family or a manual invariant —
+    not a gap in the target's tests.
+
+    Cross-checks `invariant_discharge`: a candidate discharge calls a tautology
+    must kill zero mutants, and a divergence in either direction is flagged as a
+    bug in one of the two passes. `gate` names which derivation methods carry a
+    measured kill-rate, mirroring the #3304 false-positive-rate rule.
+
+    Offline-first: with no forge, no compiled harness or no mutants, the plan
+    and the invariants that WOULD run are still emitted and the score stays null
+    (unmeasured, never zero). Writes p5_dynamic_analysis/invariant-kill-rate.json.
+    (#3372)
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+        run_invariant_kill_rate,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_invariant_kill_rate(
+        r,
+        mutation=_upstream(o, "p5_dynamic_analysis", "mutation-results.json") or None,
+        suite=_upstream(o, "p5_dynamic_analysis", "invariant-suite.json") or None,
+        consolidated=_upstream(
+            o, "p5_dynamic_analysis", "invariants-consolidated.json") or None,
+        derivation=_upstream(
+            o, "p5_dynamic_analysis", "invariant-derivation.json") or None,
+        discharge=_upstream(
+            o, "p5_dynamic_analysis", "invariant-discharge.json") or None,
+        max_mutants=max_mutants,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p5 / "invariant-kill-rate.json",
+        _stamped("invariant_kill_rate", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6908,6 +7073,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "suspicious-sites.json": ("p4_manual_review", "Suspicious sites: not yet confirmed, manual triage"),
     "exploit-candidates.json": ("p4_manual_review", "Exploit candidates: ready for Phase 6 PoC construction"),
     "untested-invariants.json": ("p4_manual_review", "Untested invariants: need dynamic testing in Phase 5"),
+    "lane-shard-merge.json": ("p4_manual_review", "What the single-writer merge folded back in from the per-lane shards, and any shard it could NOT read (#3330)"),
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
     "two-instance-harness.json": ("p5_dynamic_analysis", "Two-instance adversarial cross-chain harness scaffold: 2 instances + a controllable relayer asserting the Σ cross-instance invariants (#1977)"),
@@ -6915,6 +7081,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "bridge-interface-contracts.json": ("p5_dynamic_analysis", "Bridge interface as an assume-guarantee pair: each destination assumption paired with the source guarantee that should cover it, and the mismatches handed to the two-instance harness (#3366)"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
+    "invariant-kill-rate.json": ("p5_dynamic_analysis", "Mutation kill-rate of the GENERATED invariants: the derivation layer's score, not the suite's (#3372)"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
     "incentive-simulation.json": ("p5_dynamic_analysis", "Incentive / agent-strategy simulation (class 22): surfaced strategies"),
     "fork-testing.json": ("p5_dynamic_analysis", "Fork testing: bound addresses, scenarios, harness"),

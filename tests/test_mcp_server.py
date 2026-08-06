@@ -190,6 +190,8 @@ def test_all_tools_registered() -> None:
         # count.
         # A union merge kept the tool and dropped its name from this list, so
         # `len(tools) == len(expected)` was one short from the day #3371 landed.
+        # Registered by #3371 and never added here, so the registry carried a
+        # tool this list did not know about and the length check failed.
         "reference_differential",
         "metamorphic",
         "scenario_seeds",
@@ -200,6 +202,7 @@ def test_all_tools_registered() -> None:
         "smtcheck",
         "formal_verify",
         "mutation_test",
+        "invariant_kill_rate",
         "gas_dos_test",
         "incentive_sim",
         "fork_test",
@@ -208,6 +211,7 @@ def test_all_tools_registered() -> None:
         "business_logic_review",
         "lane_briefing",
         "lane_convergence",
+        "merge_lane_shards",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",
@@ -310,7 +314,13 @@ def test_artifact_map_completeness() -> None:
     # dead the moment the first passed, so any of them could go stale without
     # CI noticing, and a stranded one mid-list stopped the membership checks
     # below it from running at all.
-    assert len(_ARTIFACT_MAP) == 124
+    # The p4 single-writer shard merge (#3330) and the p5 kill-rate of the
+    # generated invariants (#3372). Both are declared here so their `audit://`
+    # URI resolves: terse mode is this repo's default, so an artefact absent
+    # from the map is one whose finding-level detail is unreachable over MCP.
+    assert "lane-shard-merge.json" in _ARTIFACT_MAP
+    assert "invariant-kill-rate.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 126
 
 
 def test_read_artifact_unknown() -> None:

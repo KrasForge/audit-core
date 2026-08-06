@@ -37,9 +37,11 @@ Mutation operators applied by the static planner:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from audit_core import runner
@@ -460,6 +462,40 @@ def _forge_suite_is_green(repo: Path) -> tuple[bool, str]:
     return False, reason
 
 
+@contextlib.contextmanager
+def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
+    """Patch *mut*'s single source line for the duration of the block.
+
+    Yields False when the plan and the file disagree (the source moved under
+    us) — the mutant cannot be applied faithfully, and scoring it anyway would
+    invent a verdict. The source is restored in a ``finally`` so an interrupt
+    cannot leave the target modified: a mutated contract left behind would
+    corrupt every later phase of the audit.
+
+    Extracted from the campaign loop so `invariant_kill_rate` drives the same
+    mutants the same way. Two implementations of "patch, run, restore" is one
+    too many when the second one's whole job is to be comparable to the first.
+    (#3372)
+    """
+    path = repo / mut.file
+    try:
+        original = path.read_text()
+    except OSError:
+        yield False
+        return
+    lines = original.splitlines(keepends=True)
+    idx = mut.line - 1
+    if not (0 <= idx < len(lines)) or mut.original not in lines[idx]:
+        yield False
+        return
+    try:
+        lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
+        path.write_text("".join(lines))
+        yield True
+    finally:
+        path.write_text(original)
+
+
 def _run_foundry_campaign(
     repo: Path, mutants: list[Mutant], max_mutants: int,
 ) -> tuple[dict[str, str], str]:
@@ -499,21 +535,12 @@ def _run_foundry_campaign(
                 f"{executed} mutant(s)"
             )
             break
-        path = repo / mut.file
-        try:
-            original = path.read_text()
-        except OSError:
-            continue
-        lines = original.splitlines(keepends=True)
-        idx = mut.line - 1
-        if not (0 <= idx < len(lines)) or mut.original not in lines[idx]:
-            # The plan and the file disagree (the source moved under us), so this
-            # mutant cannot be applied faithfully. Skipping it is correct;
-            # silently scoring it would not be.
-            continue
-        try:
-            lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
-            path.write_text("".join(lines))
+        with applied_mutant(repo, mut) as ok:
+            if not ok:
+                # The plan and the file disagree (the source moved under us), so
+                # this mutant cannot be applied faithfully. Skipping it is
+                # correct; silently scoring it would not be.
+                continue
             proc = runner.run(
                 _forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
             rc = getattr(proc, "returncode", 1)
@@ -522,10 +549,6 @@ def _run_foundry_campaign(
             else:
                 verdicts[mut.id] = "killed" if rc != 0 else "survived"
             executed += 1
-        finally:
-            # Restore unconditionally: leaving a mutated contract behind would
-            # corrupt every later phase of the audit.
-            path.write_text(original)
 
     note = (
         f"executed {executed} of {len(mutants)} planned mutant(s) against the "

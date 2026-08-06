@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **253 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **255 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-239 tools is far more than any one phase needs. Three controls keep an
+249 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 72 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 253-tool surface |
+| `set_phase("all")` | Restore the full 255-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -283,7 +283,7 @@ plus the EVM-opcode-semantics passes:
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4`: Manual review (14)
+### `p4`: Manual review (15)
 
 `p4_manual_review/`: the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -306,8 +306,9 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
+| `merge_lane_shards` | 4.18: Fold every per-lane shard into the shared p4 artefacts as the single writer |
 
-### `p5`: Dynamic analysis (23)
+### `p5`: Dynamic analysis (24)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -332,6 +333,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `incentive_sim` | 5D: Incentive / agent-strategy simulation (bug class 22) |
 | `fork_test` | 5.2: Fork testing |
 | `mutation_test` | 5.10: Mutation testing: measure test-suite adequacy |
+| `invariant_kill_rate` | 5.10b: Mutation kill-rate of the generated invariants (the derivation layer's score) |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
 | `reference_differential` | 5.11: Reference-implementation differential: the target's math re-implemented in exact Python and diffed; the oracle is the other implementation, so no invariant is needed |
@@ -435,7 +437,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`253 MCP tools` / `252 CLI subcommands` headline numbers. See the
+`255 MCP tools` / `254 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
