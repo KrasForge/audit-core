@@ -85,9 +85,20 @@ def phase_output_dir(output_dir: Path, phase: str) -> Path:
 #                that reads it inherits the stamp. ``validate`` fails on a
 #                surviving stamp, so a degraded run can never be reported as
 #                clean.
+# GATE_NONE  — the spec exists to declare the data flow (#3307) and nothing
+#              else: the producer is correct on any subset of its inputs and
+#              already reports which ones reached it inside its own artifact.
+#              Added because `differential_harness` has no load-bearing input
+#              to gate on. Its two matrix homes are ALTERNATIVES (either
+#              satisfies the routing), which `Artifact.required` cannot express
+#              — marking one required would stamp a perfectly routed run that
+#              happened to use the other as incomplete. Declaring GATE_DEGRADE
+#              with nothing required is worse than either: the stamp is
+#              unreachable, so the spec looks gated and is not.
 GATE_REFUSE = "refuse"
 GATE_DEGRADE = "degrade"
-GATE_MODES: frozenset[str] = frozenset({GATE_REFUSE, GATE_DEGRADE})
+GATE_NONE = "none"
+GATE_MODES: frozenset[str] = frozenset({GATE_REFUSE, GATE_DEGRADE, GATE_NONE})
 
 # Key under which a producer records that it ran on an incomplete upstream.
 INCOMPLETE_KEY = "incomplete"
@@ -235,6 +246,12 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # the artifact itself — `matrixSource` names which artifact answered and
     # `summary.routedByMatrix` is False for the blind fallback, so "no matrix
     # reached us" is legible without a degrade stamp. (#3391)
+    #
+    # That makes it GATE_NONE rather than the default GATE_DEGRADE: the two
+    # matrix homes are alternatives, so no single input is load-bearing, and a
+    # GATE_DEGRADE spec with nothing required has an unreachable stamp. The
+    # "one of these two satisfies it" case the alternatives really want is
+    # tracked separately.
     "differential_harness": PhaseInputSpec(
         key="differential_harness",
         output_phase="p5_dynamic_analysis",
@@ -254,7 +271,7 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("seeds", "p5_dynamic_analysis", "scenario-seeds.json",
                      produced_by="scenario-seeds"),
         ),
-        gate=GATE_DEGRADE,
+        gate=GATE_NONE,
     ),
     # Phase 8C — report writing. Declared for the reason #3307 exists: an
     # artifact with no declared consumer can go vacuous for months with nothing
@@ -455,8 +472,14 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_derive_invariants",
         mcp_tool="derive_invariants",
         artifacts=(
+            # The one load-bearing input, so the degrade gate can actually fire.
+            # Derivation reads contract-feature facts to RANK candidates against
+            # what the target is; with no fingerprint it still emits a list, but
+            # a generic one, and that is exactly the "partial map, still useful,
+            # must say so" case GATE_DEGRADE exists for. Left optional, the spec
+            # declared a gate whose stamp no run could ever reach.
             Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
-                     produced_by="surface-scan"),
+                     required=True, produced_by="surface-scan"),
             Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
                      produced_by="value-flow-scan"),
             Artifact("scope", "p0_scoping", "scope.json",

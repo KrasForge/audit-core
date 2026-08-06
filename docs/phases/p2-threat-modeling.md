@@ -97,7 +97,7 @@ missed. `threat_outputs` consolidates everything into the final `threat-model.js
 
 ## Tools
 
-The p2 surface is 26 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
+The p2 surface is 27 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
 the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most producers
 **fold into a shared `threat-model.json`**.
 
