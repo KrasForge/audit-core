@@ -31,21 +31,47 @@ it.
 Nothing here guesses. A candidate the domain cannot express, a transition whose
 post-image cannot be computed, an abstract state that collapses to ⊥, and a run
 with no transition abstraction at all all yield ``unknown``: a filter that could
-not run must never read as a discharged pool. The only domain contact points are
-:meth:`Candidate.check` / :meth:`Candidate.assume`, so the affine (#3098), zone
-(#3099) and octagon (#3351) domains slot in without touching the loop — the
-octagon's unit-coefficient sum shape (``a + b <= c``) is the one addition the
-representable fragment has needed, since a sum of two ranges is a range and the
-interval domain decides it outright.
+not run must never read as a discharged pool.
+
+**The check runs in a relational domain, not only in intervals (#3356).** The
+algorithm above is domain-agnostic; only the abstract cell type and the
+post-image transfer ever were interval-specific. Intervals are *non-relational* —
+they bound each variable alone — and the dominant accounting candidate
+(``userShares <= totalShares``, ``withdrawn <= deposited``,
+``totalSupply == Σ balances``) is preserved by a transition precisely *because*
+of a relation an interval store cannot hold. Such a candidate could therefore
+never be certified and went to the fuzz lane unproven, which is the opposite of
+the intended triage. Two generalisations fix that:
+
+- a **lane** (:mod:`~audit_core.logic.absint.relational`) is one domain the check
+  runs in. The pool is checked in every applicable lane and a candidate holds
+  when *any* sound over-approximation proves it: intervals stay the fallback,
+  zone (#3099) certifies pairwise ordering, Karr (#3098) certifies conservation,
+  the octagon (#3351) certifies sum bounds. Selection is by candidate shape.
+- a transition may carry a structured :class:`Effect` model beside its interval
+  ``post`` callable. ``forget`` / ``assign`` / ``assign-const`` / ``shift`` is the
+  intersection of what all four domains apply exactly, so one written transition
+  drives every lane. A transition with no effect model leaves the relational
+  lanes at ⊤ (sound, and decides nothing) rather than being guessed at.
+
+The unit-coefficient sum shape (``a + b <= c``) is representable in the
+comparison fragment because a sum of two ranges is a range; the affine equality
+(``a + 2*b == c``) is not, and :func:`parse_affine_candidate` gives it its own
+reading so Karr can decide it exactly instead of the pool losing it to the
+parser.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
+from typing import Protocol
 
 from audit_core.logic.absint.interval import Interval, IntervalDomain
+from audit_core.logic.absint.karr import parse_affine
 
 #: An abstract state: one abstract value per named storage cell. A cell that is
 #: absent from the store is ⊤ (nothing is known about it), never ⊥.
@@ -64,8 +90,9 @@ UNDECIDED = "undecided"
 _NO_TRANSITIONS = (
     "no transition abstraction supplied, so inductiveness was never checked")
 _UNPARSED = (
-    "not expressible in the interval domain. The domain's inability to read a "
-    "candidate says nothing about its truth")
+    "not expressible in the interval domain, and not readable as an affine "
+    "equality either. The domain's inability to read a candidate says nothing "
+    "about its truth")
 
 # Longest-first: `<=` must win over `<` at the same index.
 _OPS = ("<=", ">=", "==", "<", ">")
@@ -113,9 +140,9 @@ def _cell(store: Store, name: str, dom: IntervalDomain) -> Interval:
 
 @dataclass(frozen=True, slots=True)
 class Candidate:
-    """A candidate invariant parsed into the interval domain.
+    """A candidate invariant parsed into one of the two representable readings.
 
-    Only the comparison fragment is representable: ``var op var`` and
+    The **comparison** reading is the interval fragment: ``var op var`` and
     ``var op literal`` over ``<= >= == < >``, plus a unit-coefficient **sum** on
     the left under an inequality (``a + b <= c``). Everything else is withheld by
     :func:`parse_candidate` rather than approximated.
@@ -124,6 +151,15 @@ class Candidate:
     perfectly well — a sum of two ranges is a range — and without it every
     derived sum bound would land ``unknown`` for want of a parser rather than for
     want of a decision, which would make the three-way split a formality.
+
+    The **affine** reading (:attr:`terms` non-empty, from
+    :func:`parse_affine_candidate`) is ``Σ cᵢ·vᵢ == d`` — the conservation shape
+    ``totalSupply == balanceA + balanceB``, which the comparison grammar rejects
+    outright because it puts a sum under ``==``. Karr (#3098) decides it exactly,
+    so before #3356 the pool lost the single most audit-relevant candidate class
+    to the *parser* rather than to a domain that had looked at it. The interval
+    lane can still evaluate it — the range of ``Σ cᵢ·vᵢ`` against a point — which
+    is imprecise but never wrong, and keeps the fallback total.
     """
 
     id: str
@@ -135,12 +171,28 @@ class Candidate:
     constant: int = 0
     #: The remaining summands of the left-hand side; empty for ``var op …``.
     addends: tuple[str, ...] = ()
+    #: ``((name, coefficient), …)`` of the affine reading ``Σ cᵢ·vᵢ == constant``.
+    #: Empty for every comparison candidate, which is what discriminates the two.
+    terms: tuple[tuple[str, int], ...] = ()
+
+    @property
+    def is_affine(self) -> bool:
+        """Whether this is the ``Σ cᵢ·vᵢ == d`` reading rather than a comparison."""
+        return bool(self.terms)
 
     def summands(self) -> tuple[str, ...]:
-        """Every term of the left-hand side, in written order."""
+        """Every term of the left-hand side, in written order.
+
+        Comparison-only by design. An affine candidate answers ``("",)`` here,
+        which every consumer that binds summands to getters (``render_predicate``)
+        already treats as unbindable — so the affine reading fails closed rather
+        than being rendered as if its coefficients were all 1.
+        """
         return (self.left, *self.addends)
 
     def variables(self) -> tuple[str, ...]:
+        if self.terms:
+            return tuple(name for name, _ in self.terms)
         names = self.summands()
         return names if self.right_is_const else (*names, self.right)
 
@@ -170,8 +222,28 @@ class Candidate:
                  else _cell(store, self.right, dom))
         return left, right
 
+    def _affine_range(self, store: Store, dom: IntervalDomain) -> Interval:
+        """The range of ``Σ cᵢ·vᵢ`` — a negative coefficient swaps the endpoints."""
+        lo = hi = 0
+        for name, coeff in self.terms:
+            cell = _cell(store, name, dom)
+            if cell.is_empty:
+                return dom.bottom()
+            if coeff >= 0:
+                lo += coeff * cell.lo
+                hi += coeff * cell.hi
+            else:
+                lo += coeff * cell.hi
+                hi += coeff * cell.lo
+        return Interval(lo, hi)
+
     def check(self, store: Store, dom: IntervalDomain) -> str:
         """``holds`` / ``violated`` / ``undecided`` for *store*."""
+        if self.terms:
+            total = self._affine_range(store, dom)
+            if total.is_empty:
+                return UNDECIDED  # a ⊥ cell says unreachable, not proven
+            return self._decide(total, dom.const(self.constant))
         left, right = self._operands(store, dom)
         if left.is_empty or right.is_empty:
             # A ⊥ cell means the abstract state is unreachable, under which every
@@ -217,6 +289,9 @@ class Candidate:
         is checked against is the one where every survivor already holds, which
         is where the mutual formulation gets its strength.
         """
+        if self.terms:
+            self._assume_affine(store, dom)
+            return
         if self.addends:
             self._assume_sum(store, dom)
             return
@@ -276,6 +351,47 @@ class Candidate:
                 store[self.right] = Interval(
                     right.lo, min(right.hi, ceiling if op == ">=" else ceiling - 1))
 
+    def _assume_affine(self, store: dict[str, Interval], dom: IntervalDomain) -> None:
+        """Refine *store* with the states ``Σ cᵢ·vᵢ == d`` admits (#3356).
+
+        Each variable is solved for against what the others' extremes leave it:
+        ``cⱼ·vⱼ == d - Σ_{i≠j} cᵢ·vᵢ``, and the right-hand side's range gives
+        ``vⱼ``'s. The bounds are rounded *inward* — ceil on the low side, floor on
+        the high — which is valid because a storage cell is an integer, and which
+        is what turns ``a + b == 100 ∧ b <= 40`` into ``a >= 60`` rather than
+        leaving it at ``a >= 60.0`` and losing the tightening to a float.
+        ⊥ operands leave the store alone: an unreachable state says nothing.
+        """
+        cells = {name: _cell(store, name, dom) for name, _ in self.terms}
+        if any(cell.is_empty for cell in cells.values()):
+            return
+        lo = hi = 0
+        for name, coeff in self.terms:
+            cell = cells[name]
+            if coeff >= 0:
+                lo += coeff * cell.lo
+                hi += coeff * cell.hi
+            else:
+                lo += coeff * cell.hi
+                hi += coeff * cell.lo
+        for name, coeff in self.terms:
+            if coeff == 0:
+                continue
+            cell = cells[name]
+            own_lo = coeff * (cell.lo if coeff > 0 else cell.hi)
+            own_hi = coeff * (cell.hi if coeff > 0 else cell.lo)
+            # What the equality leaves for `coeff * name`, given the rest.
+            rest_lo, rest_hi = lo - own_lo, hi - own_hi
+            share_lo = self.constant - rest_hi
+            share_hi = self.constant - rest_lo
+            if coeff > 0:
+                bound_lo = math.ceil(Fraction(share_lo, coeff))
+                bound_hi = math.floor(Fraction(share_hi, coeff))
+            else:
+                bound_lo = math.ceil(Fraction(share_hi, coeff))
+                bound_hi = math.floor(Fraction(share_lo, coeff))
+            store[name] = Interval(max(cell.lo, bound_lo), min(cell.hi, bound_hi))
+
 
 def parse_candidate(expression: str, *, id: str = "") -> Candidate | None:
     """Parse a candidate into the interval fragment, or None when it does not fit.
@@ -319,12 +435,190 @@ def _split(expression: str) -> tuple[str, str, str] | None:
     return None
 
 
+#: A zero-arg getter call, normalised away before the affine grammar sees it.
+#: ``karr.parse_affine`` rejects any parenthesis outright, so ``totalSupply()``
+#: would fail the affine reading for punctuation rather than for shape.
+_CALL_RE = re.compile(r"\(\s*\)")
+
+
+def _affine_side(text: str) -> tuple[dict[str, Fraction], Fraction] | None:
+    """One side of an equality as ``(terms, constant)``; None when not affine.
+
+    ``parse_affine`` reports None for a bare literal (it parses no *term*), so a
+    numeric side is handled here — ``totalSupply == 0`` is a perfectly good
+    conservation statement and losing it to that asymmetry would be silly.
+    """
+    stripped = _CALL_RE.sub("", str(text or "")).strip()
+    if not stripped:
+        return None
+    parsed = parse_affine(stripped)
+    if parsed is not None:
+        return parsed
+    if _INT_RE.match(stripped):
+        return {}, Fraction(int(stripped))
+    return None
+
+
+def parse_affine_candidate(expression: str, *, id: str = "") -> Candidate | None:
+    """Parse a candidate into the affine reading ``Σ cᵢ·vᵢ == d``, or None (#3356).
+
+    This is the conservation shape — ``totalSupply == balanceA + balanceB``,
+    ``totalIdle + totalDebt == totalAssets`` — that :func:`parse_candidate`
+    rejects by design: it puts a sum under ``==``, and reading that in the
+    interval domain alone would swap Karr's exact decision for a much weaker one.
+    Karr (#3098) decides it exactly, so with a Karr lane in the pool the shape is
+    worth parsing rather than dropping.
+
+    Only *integer* coefficients are accepted. A rational one (``a == b / 2``
+    arriving as ``1/2·b``) has no integer storage reading, and rounding it would
+    make the domain decide a relation the auditor did not write.
+    """
+    text = str(expression or "")
+    if text.count("==") != 1:
+        return None
+    left_side, right_side = text.split("==")
+    left, right = _affine_side(left_side), _affine_side(right_side)
+    # BOTH sides must parse. Treating an unreadable side as zero would rewrite
+    # `totalIdle == totalAssets / 2` into `totalIdle == 0` — a different, false
+    # relation, and exactly the guess `karr.parse_affine` refuses to make.
+    if left is None or right is None:
+        return None
+    left_terms, left_const = left
+    right_terms, right_const = right
+    combined: dict[str, Fraction] = {}
+    for name, coeff in left_terms.items():
+        combined[_normalize(name)] = combined.get(_normalize(name), Fraction(0)) + coeff
+    for name, coeff in right_terms.items():
+        combined[_normalize(name)] = combined.get(_normalize(name), Fraction(0)) - coeff
+    terms = {name: coeff for name, coeff in combined.items() if coeff != 0}
+    constant = right_const - left_const
+    if not terms:
+        return None  # `a == a`: no variable survives, so there is nothing to check
+    if any(coeff.denominator != 1 for coeff in terms.values()):
+        return None
+    if constant.denominator != 1:
+        return None
+    return Candidate(
+        id=id, expression=text.strip(), left="", op="==", right="",
+        right_is_const=True, constant=int(constant),
+        terms=tuple(sorted((name, int(coeff)) for name, coeff in terms.items())))
+
+
+#: Effect kinds. The vocabulary is deliberately the *intersection* of what
+#: :class:`IntervalDomain`, ``ZoneDomain``, ``OctagonDomain`` and ``KarrDomain``
+#: all apply exactly, so one written transition model drives every lane rather
+#: than each domain needing its own. (#3356)
+FORGET = "forget"
+ASSIGN_CONST = "assign-const"
+ASSIGN = "assign"
+SHIFT = "shift"
+
+
+@dataclass(frozen=True, slots=True)
+class Effect:
+    """One primitive storage update, in the vocabulary every domain implements.
+
+    - ``forget`` — ``target`` becomes ⊤ (an unmodelled write).
+    - ``assign-const`` — ``target := value``.
+    - ``assign`` — ``target := source + value``.
+    - ``shift`` — ``target := target + value``.
+
+    Arithmetic is exact over ℤ, which is the reading Solidity's *checked*
+    arithmetic gives: an execution that would leave ``uint<bits>`` reverts, so it
+    contributes no post-state. An ``unchecked`` block that can wrap is therefore
+    outside this vocabulary and must be modelled as a :data:`FORGET`, exactly as
+    an opaque write is. That obligation sits with whoever writes the model,
+    because only they know which arithmetic was unchecked.
+    """
+
+    kind: str
+    target: str
+    source: str = ""
+    value: int = 0
+
+
 @dataclass(frozen=True, slots=True)
 class Transition:
-    """One abstract transition: a named function's post-image over the store."""
+    """One abstract transition: a named function's post-image over the store.
+
+    ``post`` is the interval post-image and is what the interval lane reads.
+    ``effects``, when present, is the *same* transition written in the primitive
+    vocabulary above, and is what the relational lanes read (#3356) — they cannot
+    run an interval-typed callable. ``None`` means no structured model, under
+    which a relational lane sits at ⊤ and decides nothing; that is sound and it
+    is why an existing caller that only has a callable loses nothing.
+
+    A hand-built transition whose ``post`` and ``effects`` describe *different*
+    updates is caller error and nothing here can detect it. Build one with
+    :func:`havoc_transition` or :func:`update_transition` and both halves come
+    from a single description.
+
+    ``external_calls`` names the calls that make this transition relation **not
+    closed** (#3357). Reentrancy means an opaque call can re-enter before the
+    function finishes, so no effect list describes what actually happened; a
+    consumer that needs a closed transition — the ICE loop — reads this and
+    reports the function out-of-fragment instead of proving an invariant of the
+    abstraction and calling it an invariant of the contract. Houdini itself does
+    not read it: a havoc over the written cells is sound whether or not the call
+    is opaque.
+    """
 
     name: str
     post: Callable[[Store], Store]
+    effects: tuple[Effect, ...] | None = None
+    external_calls: tuple[str, ...] = ()
+
+
+def forget(target: str) -> Effect:
+    """``target`` becomes ⊤ — the unmodelled write."""
+    return Effect(FORGET, _normalize(target))
+
+
+def assign_const(target: str, value: int) -> Effect:
+    """``target := value``."""
+    return Effect(ASSIGN_CONST, _normalize(target), value=int(value))
+
+
+def assign(target: str, source: str, offset: int = 0) -> Effect:
+    """``target := source + offset``."""
+    return Effect(ASSIGN, _normalize(target), source=_normalize(source),
+                  value=int(offset))
+
+
+def shift(target: str, delta: int) -> Effect:
+    """``target := target + delta``."""
+    return Effect(SHIFT, _normalize(target), value=int(delta))
+
+
+def apply_effects(
+    store: Store, effects: Sequence[Effect], dom: IntervalDomain,
+) -> dict[str, Interval]:
+    """*effects* applied to an interval store, in order (#3356).
+
+    An absent cell is ⊤, so a shift of one stays ⊤ and an assignment from one
+    makes the target ⊤: the update is modelled, the operand simply is not known.
+    Dropping the cell rather than writing a bound derived from ⊤ is what keeps
+    "nothing is known about this" distinct from "this is anywhere in range".
+    """
+    out = dict(store)
+    for effect in effects:
+        if effect.kind == FORGET:
+            out.pop(effect.target, None)
+        elif effect.kind == ASSIGN_CONST:
+            out[effect.target] = dom.const(effect.value)
+        elif effect.kind == ASSIGN:
+            source = out.get(effect.source)
+            if source is None:
+                out.pop(effect.target, None)
+            else:
+                out[effect.target] = Interval(
+                    source.lo + effect.value, source.hi + effect.value)
+        elif effect.kind == SHIFT:
+            current = out.get(effect.target)
+            if current is not None:
+                out[effect.target] = Interval(
+                    current.lo + effect.value, current.hi + effect.value)
+    return out
 
 
 def havoc_transition(name: str, writes: Iterable[str]) -> Transition:
@@ -334,16 +628,45 @@ def havoc_transition(name: str, writes: Iterable[str]) -> Transition:
     the filter is useful before the storage-transition relation (#3096) lands: a
     candidate over cells no function writes is inductive, and one over a written
     cell stays in the fuzz queue rather than being guessed either way.
+
+    The same write set also goes out as a :data:`FORGET` effect per cell, so the
+    relational lanes forget exactly what the interval store drops (#3356). Before
+    that the havoc reached the relational lanes as "no model at all", and every
+    ordering candidate over an unwritten cell stayed ``unknown`` even though a
+    zone could see straight through the havoc.
     """
-    written = frozenset(_normalize(w) for w in writes)
+    cells = tuple(dict.fromkeys(_normalize(w) for w in writes))
+    written = frozenset(cells)
     return Transition(
         name=name,
-        post=lambda store: {k: v for k, v in store.items() if k not in written})
+        post=lambda store: {k: v for k, v in store.items() if k not in written},
+        effects=tuple(Effect(FORGET, cell) for cell in cells))
+
+
+def update_transition(name: str, effects: Sequence[Effect]) -> Transition:
+    """A transition written once, in the vocabulary every lane reads (#3356).
+
+    Both halves come from the same effect list, so the interval post-image and
+    the relational post-image cannot drift apart.
+    """
+    model = tuple(effects)
+    dom = IntervalDomain()
+    return Transition(
+        name=name,
+        post=lambda store: apply_effects(store, model, dom),
+        effects=model)
 
 
 @dataclass(frozen=True, slots=True)
 class Verdict:
-    """Where one candidate landed, and why."""
+    """Where one candidate landed, and why.
+
+    ``domain`` names the lane that decided it (#3356). A proven candidate that
+    only the zone lane could certify and one the interval store settled outright
+    are both ``proven``, and a reader deciding whether to trust the verdict needs
+    to know which — an over-approximating relational domain is a different kind
+    of evidence from a range check.
+    """
 
     id: str
     expression: str
@@ -351,6 +674,7 @@ class Verdict:
     reason: str
     transition: str = ""
     counterexample: dict[str, str] = field(default_factory=dict)
+    domain: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -360,6 +684,7 @@ class Verdict:
             "reason": self.reason,
             "transition": self.transition,
             "counterexample": dict(self.counterexample),
+            "domain": self.domain,
         }
 
 
@@ -374,6 +699,10 @@ class HoudiniResult:
     skipped_reason: str = ""
     initiation_checked: bool = False
     degraded: tuple[str, ...] = ()
+    #: The domains the check actually ran in (#3356). A pool that reached only
+    #: the interval lane and one a zone certified are different results, and
+    #: without this the artifact could not tell them apart.
+    domains: tuple[str, ...] = ()
 
     def _of(self, verdict: str) -> tuple[Verdict, ...]:
         return tuple(v for v in self.verdicts if v.verdict == verdict)
@@ -404,6 +733,8 @@ class HoudiniResult:
             f"{len(self.proven)} proven inductive (dropped from the harness), "
             f"{len(self.refuted)} refuted with an abstract counterexample, "
             f"{len(self.unknown)} unknown (the fuzz queue)")
+        if self.domains:
+            note += f"; domains: {', '.join(self.domains)}"
         if not self.initiation_checked:
             note += ("; initiation not checked (no initial state supplied), so "
                      "'proven' means inductive, not established from deployment")
@@ -423,6 +754,7 @@ class HoudiniResult:
             "rounds": self.rounds,
             "transitions": self.transitions,
             "initiationChecked": self.initiation_checked,
+            "domains": list(self.domains),
             "fuzzQueue": list(self.fuzz_queue),
             "verdicts": [v.to_dict() for v in self.verdicts],
             "notes": self.notes,
@@ -454,28 +786,167 @@ def _witness(c: Candidate, store: Store, dom: IntervalDomain) -> dict[str, str]:
     return {name: str(_cell(store, name, dom)) for name in c.variables()}
 
 
-def _assume_all(
+# ── Lanes: the domains the inductiveness check runs in (#3356) ───────────────
+
+
+class Lane(Protocol):
+    """One abstract domain the Houdini loop runs its check in.
+
+    The loop is domain-agnostic; a lane is the whole of what is not. Every lane
+    over-approximates the *same* concrete state set — the states satisfying the
+    initial abstraction and every live candidate — so a candidate that ``HOLDS``
+    in any one lane holds on all of them, and lanes combine by taking the first
+    decision rather than by needing a reduced product.
+
+    A lane never raises. A candidate it cannot express is reported through
+    :meth:`expresses` and skipped; a transition it cannot read is answered ⊤,
+    which decides nothing rather than deciding wrongly.
+    """
+
+    #: Short, stable identifier written into :attr:`Verdict.domain`.
+    name: str
+
+    def initial(self, init: Store | None) -> object:
+        """The abstract state before any candidate is assumed."""
+
+    def expresses(self, c: Candidate) -> bool:
+        """Whether this domain can represent *c* at all."""
+
+    def assume(self, state: object, c: Candidate) -> object:
+        """*state* refined by *c* holding; unchanged when it cannot be read."""
+
+    def check(self, state: object, c: Candidate) -> str:
+        """``holds`` / ``violated`` / ``undecided`` for *c* in *state*."""
+
+    def post(self, state: object, t: Transition) -> tuple[object, bool]:
+        """*t*'s post-image, and whether the lane could actually evaluate it.
+
+        ``False`` means the lane fell back to a sound but contentless state. It
+        is not an error — the interval lane is the one that reads an opaque
+        ``post`` callable, and a relational lane with no effect model legitimately
+        knows nothing. Only a transition *no* lane could evaluate is degraded.
+        """
+
+    def witness(self, state: object, c: Candidate) -> dict[str, str]:
+        """The abstract counterexample state, restricted to *c*'s cells."""
+
+
+class IntervalLane:
+    """The non-relational fallback: one range per cell (#2103).
+
+    Total — it expresses every parsed candidate, including the affine reading,
+    which is what keeps the lane set from ever being empty. It is also the only
+    lane that reads :attr:`Transition.post`, so a caller with nothing but an
+    opaque callable still gets exactly the filter it had before #3356.
+    """
+
+    name = "interval"
+
+    def __init__(self, domain: IntervalDomain | None = None) -> None:
+        self.domain = domain or IntervalDomain()
+
+    def initial(self, init: Store | None) -> dict[str, Interval]:
+        return dict(init) if init is not None else {}
+
+    def expresses(self, c: Candidate) -> bool:
+        return True
+
+    def assume(self, state: dict[str, Interval], c: Candidate) -> dict[str, Interval]:
+        # Copied rather than refined in place: the caller compares the state
+        # before and after a reduction pass to detect the fixpoint, and mutating
+        # the argument would make every pass compare equal to itself.
+        out = dict(state)
+        c.assume(out, self.domain)
+        return out
+
+    def check(self, state: dict[str, Interval], c: Candidate) -> str:
+        return c.check(state, self.domain)
+
+    def post(self, state: dict[str, Interval],
+             t: Transition) -> tuple[dict[str, Interval], bool]:
+        return _post_image(t, state)
+
+    def witness(self, state: dict[str, Interval], c: Candidate) -> dict[str, str]:
+        return _witness(c, state, self.domain)
+
+
+def default_lanes(
+    candidates: Sequence[Candidate],
+    *,
+    domain: IntervalDomain | None = None,
+) -> list[Lane]:
+    """The lanes to run *candidates* in: intervals plus whatever their shape needs.
+
+    Selection lives in :mod:`~audit_core.logic.absint.relational`, which imports
+    the zone / octagon / Karr domains. Importing it here at module scope would
+    close a cycle (the octagon imports this module), so it is pulled in on use;
+    an environment where it cannot be imported falls back to the interval lane
+    alone rather than taking the filter down.
+    """
+    interval = IntervalLane(domain)
+    try:
+        from audit_core.logic.absint.relational import select_lanes
+    except ImportError:  # pragma: no cover - defensive; both modules ship together
+        return [interval]
+    return [interval, *select_lanes(candidates, domain=interval.domain)]
+
+
+def _lane_pre(
+    lane: Lane,
     cands: Sequence[Candidate],
     live: set[int],
-    dom: IntervalDomain,
     init: Store | None,
-) -> dict[str, Interval]:
-    """The pre-state in which every live candidate holds."""
-    store: dict[str, Interval] = dict(init) if init is not None else {}
+) -> object:
+    """*lane*'s pre-state: the one in which every live candidate holds."""
+    state = lane.initial(init)
     for _ in range(_MAX_REDUCTION_PASSES):
-        before = dict(store)
+        before = state
         for k in sorted(live):
-            cands[k].assume(store, dom)
-        if store == before:
+            if lane.expresses(cands[k]):
+                state = lane.assume(state, cands[k])
+        if state == before:
             break
-    return store
+    return state
+
+
+def _decide(lanes: Sequence[Lane], states: Sequence[object], c: Candidate) -> tuple[str, str]:
+    """The pool-wide outcome for *c*, and the lane that reached it.
+
+    ``holds`` from any lane wins outright: every lane over-approximates the same
+    concrete states, so one proof is a proof. ``violated`` is only reported when
+    no lane could prove it, which keeps a domain that merely lost precision from
+    outvoting one that decided.
+    """
+    refuting = ""
+    for lane, state in zip(lanes, states, strict=False):
+        if not lane.expresses(c):
+            continue
+        outcome = lane.check(state, c)
+        if outcome == HOLDS:
+            return HOLDS, lane.name
+        if outcome == VIOLATED and not refuting:
+            refuting = lane.name
+    return (VIOLATED, refuting) if refuting else (UNDECIDED, "")
+
+
+def _lane_posts(
+    lanes: Sequence[Lane], pres: Sequence[object], t: Transition,
+) -> tuple[list[object], bool]:
+    """Every lane's post-image of *t*, and whether *any* lane evaluated it."""
+    posts: list[object] = []
+    evaluated = False
+    for lane, pre in zip(lanes, pres, strict=False):
+        state, ok = lane.post(pre, t)
+        evaluated = evaluated or ok
+        posts.append(state)
+    return posts, evaluated
 
 
 def _diagnose(
     c: Candidate,
     trans: Sequence[Transition],
-    final_pre: Store,
-    dom: IntervalDomain,
+    lanes: Sequence[Lane],
+    finals: Sequence[object],
 ) -> Verdict:
     """Why a dropped candidate did not survive, judged against the final survivors.
 
@@ -483,22 +954,25 @@ def _diagnose(
     a candidate dropped early was measured against assumptions that later
     disappeared, so an early failure is not evidence of anything.
     """
-    pre = dict(final_pre)
-    c.assume(pre, dom)
+    pres = [lane.assume(state, c) if lane.expresses(c) else state
+            for lane, state in zip(lanes, finals, strict=False)]
     undecided = ""
     unevaluated = ""
     for t in trans:
-        post, ok = _post_image(t, pre)
-        if not ok and not unevaluated:
+        posts, evaluated = _lane_posts(lanes, pres, t)
+        if not evaluated and not unevaluated:
             unevaluated = t.name
-        outcome = c.check(post, dom)
+        outcome, who = _decide(lanes, posts, c)
         if outcome == VIOLATED:
+            index = next(i for i, lane in enumerate(lanes) if lane.name == who)
             return Verdict(
                 id=c.id, expression=c.expression, verdict=REFUTED,
                 reason=(f"the abstract post-image of {t.name} escapes the candidate; "
                         "an over-approximation cannot witness a concrete state, so "
                         "this is a p6 lead to confirm dynamically, not a finding"),
-                transition=t.name, counterexample=_witness(c, post, dom))
+                transition=t.name,
+                counterexample=lanes[index].witness(posts[index], c),
+                domain=who)
         if outcome == UNDECIDED and not undecided:
             undecided = t.name
     if unevaluated:
@@ -506,8 +980,21 @@ def _diagnose(
                   "evaluated, so preservation was never checked")
     else:
         reason = (f"the interval domain cannot decide preservation across "
-                  f"{undecided or 'the supplied transitions'}")
+                  f"{undecided or 'the supplied transitions'}"
+                  f"{_also_tried(lanes)}")
     return Verdict(id=c.id, expression=c.expression, verdict=UNKNOWN, reason=reason)
+
+
+def _also_tried(lanes: Sequence[Lane]) -> str:
+    """The relational lanes that also failed to decide, for the unknown reason.
+
+    Naming them is the difference between "the cheap domain could not do it" and
+    "every domain we have could not do it": only the second is a real handover to
+    the fuzz lane, and a reader cannot tell them apart from a bare interval
+    verdict. (#3356)
+    """
+    others = [lane.name for lane in lanes if lane.name != IntervalLane.name]
+    return f", and neither can {', '.join(others)}" if others else ""
 
 
 def houdini(
@@ -516,6 +1003,7 @@ def houdini(
     *,
     domain: IntervalDomain | None = None,
     init: Store | None = None,
+    lanes: Sequence[Lane] | None = None,
 ) -> HoudiniResult:
     """Drop every conjunct that is not inductive until the rest are mutually so.
 
@@ -524,6 +1012,11 @@ def houdini(
     it would be unsound — so it leaves the pool before the loop starts. Without
     an *init* the survivors are inductive, not proven from deployment, and
     :attr:`HoudiniResult.notes` says exactly that.
+
+    *lanes* selects the domains the check runs in (#3356); the default is
+    intervals plus whatever the candidates' shape calls for. Passing an explicit
+    list is how a caller pins the domain — ``[IntervalLane()]`` reproduces the
+    pre-#3356 filter exactly.
     """
     dom = domain or IntervalDomain()
     cands = list(candidates)
@@ -537,16 +1030,20 @@ def houdini(
                            for c in cands),
             status="skipped", skipped_reason=_NO_TRANSITIONS,
             initiation_checked=init is not None)
+    active = list(lanes) if lanes is not None else default_lanes(cands, domain=dom)
 
     fixed: dict[int, Verdict] = {}
     live = set(range(len(cands)))
     if init is not None:
+        starts = [lane.initial(init) for lane in active]
         for k in sorted(live):
             c = cands[k]
-            outcome = c.check(init, dom)
+            outcome, who = _decide(active, starts, c)
             if outcome == HOLDS:
                 continue
             live.discard(k)
+            index = next((i for i, lane in enumerate(active) if lane.name == who),
+                         0)
             fixed[k] = Verdict(
                 id=c.id, expression=c.expression,
                 verdict=REFUTED if outcome == VIOLATED else UNKNOWN,
@@ -554,26 +1051,39 @@ def houdini(
                         "invariant of this protocol at all" if outcome == VIOLATED
                         else "the candidate cannot be established in the initial "
                              "state, so it cannot be assumed"),
-                transition="<init>", counterexample=_witness(c, init, dom))
+                transition="<init>",
+                counterexample=active[index].witness(starts[index], c),
+                domain=who)
 
     rounds = 0
     degraded: set[str] = set()
+    proving: dict[int, set[str]] = {}
     while True:
         rounds += 1
-        pre = _assume_all(cands, live, dom, init)
-        posts: list[dict[str, Interval]] = []
+        pres = [_lane_pre(lane, cands, live, init) for lane in active]
+        posts: list[list[object]] = []
         for t in trans:
-            post, ok = _post_image(t, pre)
-            if not ok:
+            per_lane, evaluated = _lane_posts(active, pres, t)
+            if not evaluated:
                 degraded.add(t.name)
-            posts.append(post)
-        falsified = {k for k in live
-                     if any(cands[k].check(p, dom) != HOLDS for p in posts)}
+            posts.append(per_lane)
+        falsified: set[int] = set()
+        proving = {}
+        for k in live:
+            who: set[str] = set()
+            for per_lane in posts:
+                outcome, lane_name = _decide(active, per_lane, cands[k])
+                if outcome != HOLDS:
+                    falsified.add(k)
+                    break
+                who.add(lane_name)
+            else:
+                proving[k] = who
         if not falsified:
             break
         live -= falsified
 
-    final_pre = _assume_all(cands, live, dom, init)
+    finals = [_lane_pre(lane, cands, live, init) for lane in active]
     verdicts: list[Verdict] = []
     for k, c in enumerate(cands):
         if k in fixed:
@@ -582,12 +1092,14 @@ def houdini(
             verdicts.append(Verdict(
                 id=c.id, expression=c.expression, verdict=PROVEN,
                 reason=(f"inductive relative to the {len(live)} mutually inductive "
-                        "survivor(s), so no harness needed")))
+                        "survivor(s), so no harness needed"),
+                domain=", ".join(sorted(proving.get(k, ())))))
         else:
-            verdicts.append(_diagnose(c, trans, final_pre, dom))
+            verdicts.append(_diagnose(c, trans, active, finals))
     return HoudiniResult(
         verdicts=tuple(verdicts), rounds=rounds, transitions=len(trans),
-        initiation_checked=init is not None, degraded=tuple(sorted(degraded)))
+        initiation_checked=init is not None, degraded=tuple(sorted(degraded)),
+        domains=tuple(lane.name for lane in active))
 
 
 def filter_candidates(
@@ -596,6 +1108,7 @@ def filter_candidates(
     *,
     domain: IntervalDomain | None = None,
     init: Store | None = None,
+    lanes: Sequence[Lane] | None = None,
 ) -> HoudiniResult:
     """Split a raw candidate-invariant pool three ways (#3093).
 
@@ -605,6 +1118,12 @@ def filter_candidates(
     so the pool can be filtered whatever produced it. A candidate the domain
     cannot parse is ``unknown``, never proven, and input order is preserved so
     the caller can zip the verdicts back onto its own records.
+
+    A candidate the comparison grammar rejects gets a second reading as an affine
+    equality (#3356) before it is written off. ``totalSupply == balanceA +
+    balanceB`` is the shape a conservation bug breaks, and it used to land
+    ``unknown`` for want of a parser rather than for want of a domain that could
+    decide it.
     """
     parsed: list[Candidate] = []
     unparsed: list[Verdict] = []
@@ -615,13 +1134,15 @@ def filter_candidates(
                    or entry.get("predicate") or "").strip()
         ident = str(entry.get("id") or "") or f"cand-{i + 1}"
         cand = parse_candidate(text, id=ident) if text else None
+        if cand is None and text:
+            cand = parse_affine_candidate(text, id=ident)
         if cand is None:
             unparsed.append(Verdict(ident, text, UNKNOWN, _UNPARSED))
             order.append((False, len(unparsed) - 1))
         else:
             parsed.append(cand)
             order.append((True, len(parsed) - 1))
-    result = houdini(parsed, transitions, domain=domain, init=init)
+    result = houdini(parsed, transitions, domain=domain, init=init, lanes=lanes)
     merged = tuple(result.verdicts[i] if was_parsed else unparsed[i]
                    for was_parsed, i in order)
     return replace(result, verdicts=merged)

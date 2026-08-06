@@ -603,6 +603,62 @@ def pack_from_custody(
         variables=tuple(ordered[:capped]), dropped=tuple(dropped), limit=capped)
 
 
+def pack_from_slice(
+    cone: Mapping | Sequence[str] | None,
+    *,
+    observed: Iterable[str] = (),
+    limit: int = MAX_PACK_VARIABLES,
+) -> VariablePack:
+    """The octagon's variable pack, from a backward slice's dependency cone (#3360).
+
+    :func:`pack_from_custody` packs the *ledgers* value flows through. That is a
+    good seed set and a poor pack: the other half of an accounting relation is
+    frequently a supply counter or a config knob that custody ranks last or drops
+    entirely, and it is exactly the cell the sum bound has to relate. A backward
+    slice answers the question a pack actually asks — which variables can
+    *influence* the target — and hands them back ordered by def-use distance, so
+    a cap keeps the nearest influences rather than an arbitrary prefix.
+
+    *cone* is the block
+    :meth:`~audit_core.phases.p3_automated_triage.backward_slice.BackwardSlice.to_dict`
+    emits, or a bare sequence of names in pack order. Reading the artifact shape
+    rather than importing the slicer keeps this module free of a p3 dependency,
+    the same way :func:`pack_from_custody` reads ``value-flow.json``.
+
+    The slice is a scoping heuristic and never a soundness boundary (#3360). A
+    pack built from it can be *short* — a dependency through assembly the model
+    cannot follow is simply not in it — which costs derived candidates and
+    nothing else. Nothing here may read "outside the pack" as "cannot affect".
+    """
+    # A malformed artifact must degrade, not raise: this block is read from disk.
+    if isinstance(cone, Mapping):
+        raw = cone.get("pack")
+        names = list(raw) if isinstance(raw, (list, tuple)) else []
+    elif isinstance(cone, (list, tuple)):
+        names = list(cone)
+    else:
+        names = []
+    ordered = list(dict.fromkeys(
+        str(name).strip() for name in names if str(name).strip()))
+
+    dropped: list[str] = []
+    watched = {str(name) for name in observed}
+    if watched:
+        kept: list[str] = []
+        for name in ordered:
+            if name in watched:
+                kept.append(name)
+            else:
+                dropped.append(f"{name} (no observed value in the samples)")
+        ordered = kept
+
+    capped = max(0, min(limit, MAX_PACK_VARIABLES))
+    for name in ordered[capped:]:
+        dropped.append(f"{name} (over the {capped}-slot pack cap)")
+    return VariablePack(
+        variables=tuple(ordered[:capped]), dropped=tuple(dropped), limit=capped)
+
+
 # ── Seeds: the derived sum bounds, as candidates ─────────────────────────────
 
 

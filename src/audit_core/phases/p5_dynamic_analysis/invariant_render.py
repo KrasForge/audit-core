@@ -415,7 +415,12 @@ def discharge_and_render(
 
     return {
         "promoted": promoted,
-        "verdicts": ([{**v.to_dict(), "domain": "interval"}
+        # The domain is the verdict's own since #3356 — Houdini now runs a zone /
+        # octagon / Karr lane beside the interval one, and stamping "interval"
+        # over the top would credit the fallback with a proof only a relational
+        # domain could make. "interval" stays the default for a verdict that
+        # predates the field.
+        "verdicts": ([{**v.to_dict(), "domain": v.domain or "interval"}
                       for v in result.verdicts] + affine_verdicts),
         "status": result.status,
         "skippedReason": result.skipped_reason,

@@ -314,6 +314,7 @@ def _octagon_sum_bounds(
     state_samples: list[dict] | None,
     value_flow: dict | None,
     writes_by_function: dict[str, list[str]] | None,
+    sources: list[tuple[str, str]] | None = None,
 ):
     """The octagon's sum-bound derivation over the p1 custody pack, or None (#3351).
 
@@ -324,6 +325,14 @@ def _octagon_sum_bounds(
     cells the samples actually carry: the octagon is O((2n)^3) and is only ever
     instantiated over the value-bearing slots, never over a whole contract.
 
+    When custody cannot fill a pack — no ``value-flow.json``, or only one ledger
+    the samples actually carry — the derivation used to stop there, because
+    custody was the only pack supplier there was. A **backward slice** (#3360) is
+    the better one: it walks the def-use relation backwards from a ledger and
+    returns the storage cells that *influence* it, ordered by distance, which is
+    what a pack was always supposed to be. It is a scoping heuristic, so a short
+    cone costs derived candidates and nothing else.
+
     None means the derivation could not run — no samples, or no packed slot to
     relate — which is not the same as a run that derived nothing.
     """
@@ -331,14 +340,116 @@ def _octagon_sum_bounds(
 
     if not state_samples:
         return None
+    observed = {name for sample in state_samples for name in sample}
     custody = value_flow.get("valueCustody") if isinstance(value_flow, dict) else None
-    pack = pack_from_custody(
-        custody,
-        observed={name for sample in state_samples for name in sample},
-    )
+    pack = pack_from_custody(custody, observed=observed)
+    if len(pack.variables) < 2 and sources:
+        pack = _sliced_pack(pack, sources, observed) or pack
     if len(pack.variables) < 2:
         return None
     return mine_sum_bounds(state_samples, pack, writes_by_function or None)
+
+
+#: Slice seeds one derivation will try before giving up. A slice is cheap next to
+#: an octagon closure but it is not free, and a target with fifty logged cells
+#: must not turn into fifty def-use walks.
+_MAX_SLICE_SEEDS = 5
+
+
+def _sliced_pack(pack, sources: list[tuple[str, str]], observed: set[str]):
+    """A pack from the dependency cone of a seed cell, or None (#3360).
+
+    Seeds are tried in confidence order: the ledgers custody did name (packed
+    first, then the ones the observed samples dropped), then the observed cells
+    themselves so a target with no ``value-flow.json`` at all still gets a pack.
+    The first cone that yields two storage cells wins, because two is the minimum
+    a sum bound can relate; a shorter one is no better than what custody gave and
+    is discarded rather than substituted.
+    """
+    from audit_core.logic.absint.octagon import MAX_PACK_VARIABLES, pack_from_slice
+    from audit_core.phases.p3_automated_triage.backward_slice import slice_sources
+
+    seeds = [name for name in (*pack.variables,
+                               *(d.split(" (")[0] for d in pack.dropped),
+                               *sorted(observed)) if name]
+    for seed in list(dict.fromkeys(seeds))[:_MAX_SLICE_SEEDS]:
+        cone = slice_sources(sources, seed)
+        if cone.status != "run":
+            continue
+        sliced = pack_from_slice(cone.to_dict(), observed=observed,
+                                 limit=MAX_PACK_VARIABLES)
+        if len(sliced.variables) >= 2:
+            return sliced
+    return None
+
+
+def _closed_fragment(transitions, sources: list[tuple[str, str]] | None):
+    """Each transition tagged with what opens its transition relation (#3357).
+
+    ICE is only honest over the **closed fragment**: reentrancy means a function
+    that calls out has no transition relation an effect list can describe, so an
+    invariant learned over its abstraction is an invariant of the abstraction.
+    ``transitions_from_writes`` builds a havoc per function and says nothing about
+    external calls, so handing that straight to ICE would let a call-abstracted
+    function pass as closed and a strengthening come back "verified" on a model
+    that never modelled the call.
+
+    A function with no parsed body is out-of-fragment too. Its relation is not
+    modelled at all, and "we could not read it" must not read as "it does
+    nothing" — which is what an untagged havoc would have meant.
+    """
+    from dataclasses import replace as _replace
+
+    from audit_core.phases.p3_automated_triage.taint import TaintEngine, external_calls
+
+    engine = TaintEngine(list(sources or []))
+    out = []
+    for transition in transitions:
+        fn = engine.function(transition.name)
+        if fn is None:
+            opens: tuple[str, ...] = ("no parsed body, so nothing models it",)
+        else:
+            # `taint.external_calls` and not the raw regex: a `using for` library
+            # helper (`amount.toUint128()`) matches the call shape and hands
+            # control to nobody, so re-running the regex here would shrink the
+            # closed fragment on a contract that never calls out.
+            opens = external_calls(fn.body)[:3]
+        out.append(_replace(transition, external_calls=opens))
+    return out
+
+
+def _ice_strengthening(
+    seeds: list[dict],
+    state_samples: list[dict] | None,
+    writes_by_function: dict[str, list[str]] | None,
+    sources: list[tuple[str, str]] | None,
+    *,
+    ordered: bool = False,
+):
+    """The inductive strengthening ICE learned for the pool, or None (#3357).
+
+    Houdini can only return the strongest inductive *subset* of what it is given;
+    the property an auditor cares about usually needs a conjunct nothing in the
+    pool proposed, and it therefore sat in ``unknown`` however good the filter
+    got. This is the generator half. It needs three things the pipeline already
+    has — observed states (positives and, through the transition model,
+    implication pairs), a write model, and the sources that say which functions
+    are in the closed fragment — and it returns nothing when any is missing,
+    because a loop with no grounded positive state learns the sample set rather
+    than the protocol.
+    """
+    from audit_core.logic.absint.ice import examples_from_pipeline, strengthen_unknown
+    from audit_core.phases.p5_dynamic_analysis.invariant_render import (
+        transitions_from_writes,
+    )
+
+    if not seeds or not state_samples or not writes_by_function:
+        return None
+    transitions = _closed_fragment(
+        transitions_from_writes(writes_by_function), sources)
+    examples = examples_from_pipeline(
+        state_samples=state_samples, ordered=ordered, transitions=transitions)
+    return strengthen_unknown(seeds, transitions, examples)
 
 
 def _suffix(note: str) -> str:
@@ -393,7 +504,8 @@ def run_invariant_derivation(
         if state_samples else []
     if state_samples:
         sources_used.append("invariant-synthesis")
-    octagon_run = _octagon_sum_bounds(state_samples, value_flow, writes_by_function)
+    octagon_run = _octagon_sum_bounds(
+        state_samples, value_flow, writes_by_function, sources)
     if octagon_run is not None and "octagon" not in sources_used:
         # Recorded whenever the derivation RAN, not only when it found something:
         # "the octagon ran and derived nothing" must not read like it never ran.
@@ -424,6 +536,19 @@ def run_invariant_derivation(
     # exactly the previous behaviour — every seed descriptive-only. (#3268)
     all_seeds = synthesized + (
         octagon_run.discharged_seeds() if octagon_run else []) + list(seeds or [])
+    # ICE (#3357) runs BEFORE the gate, not after it: its whole output is a
+    # strengthening for a property the gate would otherwise leave unknown, so it
+    # has to be in the pool the gate reads rather than a report about it.
+    ice_run = _ice_strengthening(
+        all_seeds, state_samples, writes_by_function, sources,
+        ordered=ordered_samples)
+    if ice_run is not None:
+        all_seeds = all_seeds + ice_run.seeds()
+        if "ice" not in sources_used:
+            # Recorded whenever the pass RAN. "ICE ran and converged on nothing"
+            # must not read like it never ran, which is the same rule the octagon
+            # and the synthesizer follow.
+            sources_used.append("ice")
     promoted_by_predicate: dict[str, str] = {}
     discharge: dict = {}
     if all_seeds and writes_by_function:
