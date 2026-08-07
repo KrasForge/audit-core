@@ -78,7 +78,9 @@ See [docs/claude-code.md](docs/claude-code.md) for the full command + subagent s
 
 ## Output
 
-All artifacts land under `audit-output/p{N}_{phase}/` as `.json` (plus rendered `.md`).
+All artifacts land under `<repo>-audit-output/p{N}_{phase}/` as `.json` (plus rendered
+`.md`) — beside the target repo, not inside it, so a source walk of the target cannot
+reach audit-core's own output. `--output-dir` overrides it.
 Later phases consume earlier artifacts, so the pipeline is resumable and inspectable at
 every step. The typed data model lives in
 [`src/audit_core/models.py`](src/audit_core/models.py); the per-phase artifact map is in

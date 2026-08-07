@@ -1925,3 +1925,105 @@ contract Vault {
         t = next(t for t in sm.transitions if t.function == "pause")
         assert "onlyActive" in t.modifierGuard
         assert t.fromState == "Active"
+
+
+# ── audit-core's own output is not target source (#3509) ───────────────────
+
+class TestTheOutputTreeIsNotIngested:
+    """p1's output became p2's input by accident: three of six machines were
+    attributed to a flattened file audit-core had written itself, so every
+    machine was double-counted and the flattened ones were labelled with the
+    FIRST contract in the flattened file."""
+
+    def _collect(self, repo):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _collect_sol_files,
+        )
+        return sorted(str(p.relative_to(repo)) for p in _collect_sol_files(repo))
+
+    def test_a_flattened_artifact_is_not_source(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Swivel.sol").write_text("contract Swivel {}\n")
+        flat = (tmp_path / "audit-output" / "p1_fingerprinting"
+                / "visualizations" / "flattened")
+        flat.mkdir(parents=True)
+        (flat / "gost_test_swivel_Swivel.flat.sol").write_text("contract Erc20 {}\n")
+        assert self._collect(tmp_path) == ["src/Swivel.sol"]
+
+    def test_the_generated_build_copy_is_not_source(self, tmp_path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "build").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("contract A {}\n")
+        (tmp_path / "build" / "A.sol").write_text("contract A {}\n")
+        assert self._collect(tmp_path) == ["src/A.sol"]
+
+
+class TestAViewFunctionIsNotATransition:
+    """`balancesOf` and `validOrderHash` are both `view` -- they write nothing
+    and cannot be a transition at all. Four of the eighteen risks emitted on an
+    835-nSLOC target were this shape, at severity high. (#3509)"""
+
+    def _risks(self, machines):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _analyze_access_control,
+        )
+        return _analyze_access_control(machines)
+
+    def _machine(self, **kw):
+        from audit_core.models import StateMachine, StateMachineTransition
+        return StateMachine(
+            contract="VaultTracker", enumMembers=["open", "done"],
+            transitions=[StateMachineTransition(
+                fromState="open", toState="done", function="balancesOf", **kw)],
+        )
+
+    def test_a_precondition_edge_is_not_reported(self):
+        # An entry guard READS the state variable; it is a precondition on the
+        # edge, not the edge.
+        assert self._risks([self._machine(kind="precondition")]) == []
+
+    def test_a_view_function_is_not_reported(self):
+        assert self._risks([self._machine(mutability="view")]) == []
+        assert self._risks([self._machine(mutability="pure")]) == []
+
+    def test_a_real_unguarded_write_is_still_reported(self):
+        risks = self._risks([self._machine()])
+        assert [r.category for r in risks] == ["no-access-control"]
+        assert risks[0].severity == "high"
+
+    def test_the_shape_promotion_marks_its_entry_guards(self):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _machines_from_shapes,
+        )
+        machines = _machines_from_shapes([{
+            "states": ["active", "matured"],
+            "stateVariable": "matured",
+            "contract": "VaultTracker",
+            "shape": "boolean-flag",
+            "entryGuards": ["balancesOf"],
+            "completingWrites": ["matureVault"],
+        }])
+        by_fn = {t.function: t for t in machines[0].transitions}
+        assert by_fn["balancesOf"].kind == "precondition"
+        assert by_fn["matureVault"].kind == ""
+        assert [r.function for r in self._risks(machines)] == ["matureVault"]
+
+    def test_the_enum_path_records_mutability(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _extract_transitions,
+        )
+        src = (
+            "contract C {\n"
+            "    enum S { Open, Done }\n"
+            "    S public state;\n"
+            "    function peek() external view returns (uint256) {\n"
+            "        S s = state;\n"
+            "        state = S.Done;\n"
+            "        return 1;\n"
+            "    }\n"
+            "}\n"
+        )
+        sol = tmp_path / "C.sol"
+        sol.write_text(src)
+        rows = _extract_transitions([sol], tmp_path, {"state"}, {"S"})
+        assert rows and rows[0]["mutability"] == "view"

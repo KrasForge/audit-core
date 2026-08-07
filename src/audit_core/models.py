@@ -7516,6 +7516,16 @@ class StateMachineTransition:
     accessRole: str = ""
     file: str = ""
     line: int = 0
+    #: ``"precondition"`` when this edge was promoted from a function that only
+    #: READS the state variable (an entry guard), not one that writes it. Such a
+    #: function cannot be a transition, so the A4 no-access-control pass must not
+    #: report it: `balancesOf` and `validOrderHash` are both `view`, and four of
+    #: eighteen emitted risks on one target were this shape at severity high.
+    #: (#3509)
+    kind: str = ""
+    #: The declared state mutability of the function, when it could be read
+    #: (``"view"`` / ``"pure"`` / ``""``). A `view` function writes nothing.
+    mutability: str = ""
 
 
 @dataclass

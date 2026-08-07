@@ -48,8 +48,24 @@ def _log(msg: str) -> None:
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
 
+#: Directory names audit-core writes into. A source walk that reaches one of
+#: them makes an earlier phase's output this phase's input: three of the six
+#: machines produced on one target were attributed to
+#: `audit-output/p1_fingerprinting/visualizations/flattened/…Swivel.flat.sol`,
+#: a file audit-core had written itself. Every machine was double-counted, and
+#: the flattened ones were labelled with the FIRST contract in the flattened
+#: file, so a reader got Swivel's lifecycle under a token's name. The default
+#: output tree now lives outside the repo (#3509), which removes the class; this
+#: filter still covers an explicitly in-repo `--output-dir` and any run started
+#: before the move. `build` is the generated-copy case from #3498.
+_GENERATED_DIRS = frozenset({
+    "audit-output", "flattened", "build", "out", "artifacts", "cache",
+    "typechain", "typechain-types", "coverage", "broadcast",
+})
+
+
 def _collect_sol_files(repo: Path) -> list[Path]:
-    """Collect *.sol files, excluding tests, deps, scripts."""
+    """Collect *.sol files, excluding tests, deps, scripts and generated trees."""
     all_sol = list(repo.rglob("*.sol"))
     dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
     test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
@@ -57,6 +73,8 @@ def _collect_sol_files(repo: Path) -> list[Path]:
     out: list[Path] = []
     for f in all_sol:
         parts = f.relative_to(repo).parts
+        if any(p.lower() in _GENERATED_DIRS for p in parts[:-1]):
+            continue
         if any(f.is_relative_to(d) for d in dep_dirs):
             continue
         if any(f.is_relative_to(d) for d in test_dirs):
@@ -139,6 +157,11 @@ _RE_ACCESS_MODIFIER = re.compile(
     r"\b(onlyOwner|onlyAdmin|onlyRole|onlyGovernance|onlyKeeper|onlyOperator|onlyGuardian|onlyMinter|auth)\b",
     re.MULTILINE,
 )
+
+#: The declared state mutability in a function header. A `view`/`pure` function
+#: writes nothing, so it cannot be a state transition and cannot be an unguarded
+#: one. (#3509)
+_RE_VIEW_MUTABILITY = re.compile(r"\b(view|pure)\b")
 
 # Deploy-time functions (constructor + initializers) run once at construction and
 # are not externally-callable state transitions afterward (initializers are
@@ -451,6 +474,12 @@ def _extract_transitions(
                     break
 
             has_access = bool(_RE_ACCESS_MODIFIER.search(func_header)) if func_header else False
+            # A `view`/`pure` function writes nothing, so it cannot be a
+            # transition however the assignment was matched. (#3509)
+            mutability = ""
+            if func_header:
+                mut = _RE_VIEW_MUTABILITY.search(func_header)
+                mutability = mut.group(1) if mut else ""
             has_ext_call = _has_external_call(func_body) if func_body else False
             has_ts = bool(_RE_BLOCK_TIMESTAMP.search(func_body)) if func_body else False
 
@@ -464,6 +493,7 @@ def _extract_transitions(
                 "file": rel,
                 "line": line_no,
                 "hasAccessControl": has_access,
+                "mutability": mutability,
                 "hasExternalCall": has_ext_call,
                 "hasTimestamp": has_ts,
             })
@@ -731,6 +761,7 @@ def _assemble_machines(
                 guard=guard_str,
                 modifierGuard=mod_guard,
                 accessRole="restricted" if t.get("hasAccessControl") else "",
+                mutability=str(t.get("mutability") or ""),
                 file=t["file"],
                 line=t["line"],
             ))
@@ -883,6 +914,13 @@ def _analyze_access_control(machines: list[StateMachine]) -> list[StateMachineRi
         for t in sm.transitions:
             # Constructors/initializers run once at deploy — not an A4 target.
             if _is_deploy_time_function(t.function):
+                continue
+            # A function that writes nothing cannot be a transition, so it
+            # cannot be an unguarded one. Two shapes reach here: an entry guard
+            # promoted from a non-enum lifecycle (it READS the state variable),
+            # and a `view`/`pure` declaration. On an 835-nSLOC target four of
+            # eighteen emitted risks were this, at severity high. (#3509)
+            if t.kind == "precondition" or t.mutability in ("view", "pure"):
                 continue
             if not t.accessRole:
                 risks.append(StateMachineRisk(
@@ -1309,10 +1347,17 @@ def _machines_from_shapes(shapes: list) -> list[StateMachine]:
         # A shape with a guard but no recorded completing write is still a
         # machine — it is a machine with no exit, which is exactly the shape
         # worth reporting.
+        # An entry guard READS the state variable; it is a precondition on the
+        # edge, not the edge. Marking it as such is what keeps the A4
+        # no-access-control pass off `view` functions: on one target `balancesOf`
+        # and `validOrderHash` -- both `view`, both writing nothing -- were
+        # reported as unguarded state transitions at severity high, four of the
+        # eighteen risks emitted. (#3509)
         transitions += [
             StateMachineTransition(
                 fromState="", toState=entry, function=str(fn),
                 guard=f"requires {s['stateVariable']}", file=str(s.get("file") or ""),
+                kind="precondition",
             )
             for fn in (s.get("entryGuards") or [])
             if str(fn) and str(fn) not in {t.function for t in transitions}

@@ -31,7 +31,7 @@ Common flags:
 
 | Flag | Scope | Effect |
 |---|---|---|
-| `--output-dir DIR` | most subcommands | Where artifacts land (default `<repo>/audit-output`) |
+| `--output-dir DIR` | most subcommands | Where artifacts land (default `<repo>-audit-output`, beside the repo) |
 | `--skip-tools` | tool-wrapping subcommands | Skip external-binary invocations; emit the artifact with a `skippedReason` |
 | `--markdown` / `--md` | global (pre-subcommand) | Also write a human-readable `.md` next to each JSON artifact |
 | `--config PATH` | global (pre-subcommand) | Load `.audit-core.toml` defaults (default: `./.audit-core.toml` if present) |

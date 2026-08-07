@@ -33,8 +33,10 @@ mcp = FastMCP(
     ),
 )
 
-DEFAULT_OUTPUT_DIR = "audit-output"
-
+from audit_core.output_location import (  # noqa: E402
+    DEFAULT_OUTPUT_DIR,
+    default_output_dir,
+)
 
 # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -56,8 +58,24 @@ def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
     r = Path(repo).resolve()
     if not r.is_dir():
         raise RepoNotFound(f"repo is not a directory: {r}")
-    o = Path(output_dir).resolve() if output_dir else r / _configured_output_dir(r)
+    o = (
+        Path(output_dir).resolve() if output_dir
+        else _default_output_root(r)
+    )
     return r, o
+
+
+def _default_output_root(repo: Path) -> Path:
+    """Where this repo's artifacts go when the caller named no directory.
+
+    A configured ``output-dir`` is the operator's own decision and stays
+    repo-relative; only the built-in default moves outside the repo, so no
+    producer that walks the target can reach audit-core's own output. (#3509)
+    """
+    configured = _configured_output_dir(repo)
+    if configured != DEFAULT_OUTPUT_DIR:
+        return (repo / configured).resolve()
+    return default_output_dir(repo).resolve()
 
 
 def _configured_output_dir(repo: Path) -> str:

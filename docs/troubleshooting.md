@@ -305,17 +305,25 @@ validate                         # (MCP) same schema + cross-phase integrity che
 **Symptom.** You look for `audit-output/` in your current directory and it is not
 there.
 
-**Cause.** The default output dir is **`audit-output/` inside the target repo**,
-not your cwd. The MCP server in `.mcp.json` is launched with
-`--output-dir audit-output` relative to the target.
+**Cause.** The default output dir is **`<repo>-audit-output/`, a sibling of the
+target repo** — not your cwd, and not inside the target either. It moved out of
+the repo in #3509: `state_machine_analysis` was walking the repo for sources,
+reaching `audit-output/…/flattened/*.sol` that an earlier phase had written, and
+reporting p1's own output as target state machines. Outside the repo, no
+producer can reach it however it walks. The MCP server in `.mcp.json` is
+launched with an explicit `--output-dir audit-output` relative to the target,
+which still wins.
 
-**Fix.** Look in the target, or relocate output explicitly:
+**Fix.** Look beside the target, or relocate output explicitly:
 
 ```bash
-ls ./target/audit-output/                        # default location
+ls ./target-audit-output/                        # default location
 audit-core scope-recon ./target --output-dir /abs/path/out   # CLI: relocate
 # MCP: pass --output-dir when launching audit-core-mcp
 ```
+
+An in-repo `audit-output/` that already holds a run keeps being used, so an
+audit in progress does not relocate under you.
 
 Output tree (one directory per phase): `p0_scoping/`, `p1_fingerprinting/`,
 `p2_threat_modeling/`, `p3_automated_triage/`, `p4_manual_review/`,

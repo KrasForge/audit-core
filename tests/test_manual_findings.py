@@ -16,6 +16,7 @@ from audit_core.models import (
     UntestedInvariant,
     UntestedInvariants,
 )
+from audit_core.output_location import default_output_dir
 from audit_core.phases.p4_manual_review.manual_findings import (
     add_finding,
     add_suspicious_site,
@@ -272,7 +273,8 @@ def test_add_finding_mcp_tool(tmp_path: Path) -> None:
     data = json.loads(result[0].text)
     assert len(data["findings"]) == 1
     assert data["findings"][0]["id"] == "F-001"
-    assert (tmp_path / "audit-output" / "p4_manual_review" / "findings.json").exists()
+    assert (default_output_dir(tmp_path) / "p4_manual_review"
+            / "findings.json").exists()
 
 
 def test_add_suspicious_site_mcp_tool(tmp_path: Path) -> None:
@@ -290,7 +292,8 @@ def test_add_suspicious_site_mcp_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert len(data["sites"]) == 1
-    assert (tmp_path / "audit-output" / "p4_manual_review" / "suspicious-sites.json").exists()
+    assert (default_output_dir(tmp_path) / "p4_manual_review"
+            / "suspicious-sites.json").exists()
 
 
 def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
@@ -309,7 +312,8 @@ def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert len(data["candidates"]) == 1
-    assert (tmp_path / "audit-output" / "p4_manual_review" / "exploit-candidates.json").exists()
+    assert (default_output_dir(tmp_path) / "p4_manual_review"
+            / "exploit-candidates.json").exists()
 
 
 def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
@@ -326,7 +330,8 @@ def test_add_untested_invariant_mcp_tool(tmp_path: Path) -> None:
     data = json.loads(result[0].text)
     assert len(data["invariants"]) == 1
     assert data["invariants"][0]["id"] == "UI-001"
-    assert (tmp_path / "audit-output" / "p4_manual_review" / "untested-invariants.json").exists()
+    assert (default_output_dir(tmp_path) / "p4_manual_review"
+            / "untested-invariants.json").exists()
 
 
 # ── #1082: corrupt findings.json must not silently overwrite ──────────────

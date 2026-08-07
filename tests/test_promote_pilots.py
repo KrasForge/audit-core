@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 from audit_core.models import Correlation, TaintScan
+from audit_core.output_location import default_output_dir
 from audit_core.phases.p3_automated_triage.correlation_rules import run_correlation
 from audit_core.phases.p3_automated_triage.taint_datalog import run_taint_scan
 
@@ -107,7 +108,8 @@ def test_taint_scan_tool_writes_artifact(tmp_path: Path) -> None:
 
     asyncio.run(mcp.call_tool("taint_scan", {
         "repo": str(tmp_path), "skip_tools": True}))
-    out = tmp_path / "audit-output" / "p3_automated_triage" / "taint.json"
+    out = (default_output_dir(tmp_path) / "p3_automated_triage"
+           / "taint.json")
     assert out.exists()
     data = json.loads(out.read_text())
     assert data["status"] == "skipped"

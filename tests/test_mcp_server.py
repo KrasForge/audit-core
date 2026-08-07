@@ -17,6 +17,7 @@ from audit_core.mcp_server import (
     mcp,
     read_artifact,
 )
+from audit_core.output_location import default_output_dir
 
 
 def _write(path: Path, content: str) -> None:
@@ -32,7 +33,9 @@ def test_resolve_defaults(tmp_path: Path) -> None:
     repo.mkdir()
     r, o = _resolve(str(repo), None)
     assert r == repo
-    assert o == repo / "audit-output"
+    # The default now lives OUTSIDE the repo, so no producer that walks the
+    # target can reach audit-core's own output. (#3509)
+    assert o == default_output_dir(repo)
 
 
 def test_resolve_custom_output(tmp_path: Path) -> None:
@@ -411,7 +414,7 @@ def test_scope_recon_tool(tmp_path: Path) -> None:
     assert data["target"]["framework"] == "foundry"
     assert len(data["inScope"]) >= 1
     # Also wrote to disk
-    out_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    out_path = default_output_dir(tmp_path) / "p0_scoping" / "scope.json"
     assert out_path.exists()
 
 
@@ -490,7 +493,7 @@ def test_severity_prep_tool_runs_with_corpus(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert "findings" in data
-    assert (tmp_path / "audit-output" / "p7_severity_triage"
+    assert (default_output_dir(tmp_path) / "p7_severity_triage"
             / "severity-prep.json").exists()
 
 
@@ -512,7 +515,8 @@ contract V {
     loop.close()
     data = json.loads(result[0].text)
     assert len(data["transferSites"]) >= 1
-    out_path = tmp_path / "audit-output" / "p4_manual_review" / "review-prep.json"
+    out_path = (default_output_dir(tmp_path) / "p4_manual_review"
+                / "review-prep.json")
     assert out_path.exists()
 
 
@@ -527,7 +531,8 @@ def test_review_workspace_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert isinstance(data, dict)
-    out_path = tmp_path / "audit-output" / "p4_manual_review" / "review-workspace.json"
+    out_path = (default_output_dir(tmp_path) / "p4_manual_review"
+                / "review-workspace.json")
     assert out_path.exists()
 
 
@@ -668,7 +673,7 @@ def test_coverage_dashboard_tool_writes(tmp_path: Path) -> None:
     # upstream artefacts and writes coverage.json.
     data = _call_tool("coverage_dashboard", {"repo": str(tmp_path)})
     assert isinstance(data, dict)
-    out_path = tmp_path / "audit-output" / "p8_reporting" / "coverage.json"
+    out_path = default_output_dir(tmp_path) / "p8_reporting" / "coverage.json"
     assert out_path.exists()
 
 
@@ -683,7 +688,7 @@ def test_reaudit_delta_tool_writes(tmp_path: Path) -> None:
     assert isinstance(data, dict)
     assert "scope" in data
     out_path = (
-        tmp_path / "audit-output" / "p10_monitoring" / "reaudit-delta.json"
+        default_output_dir(tmp_path) / "p10_monitoring" / "reaudit-delta.json"
     )
     assert out_path.exists()
 

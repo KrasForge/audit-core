@@ -221,17 +221,24 @@ finding-level detail.
 
 ## Output location
 
-All artifacts land under `audit-output/` (in the target repo by default,
-not the current working directory), one typed-JSON (plus rendered `.md`)
+All artifacts land under one directory, one typed-JSON (plus rendered `.md`)
 subdirectory per phase (`p0_scoping/`, `p1_fingerprinting/`, …,
 `p10_monitoring/`).
+
+By default that directory is `<repo>-audit-output/` — a **sibling** of the
+target repo, not a directory inside it and not the current working directory.
+It sits outside the repo so a producer that walks the target for sources cannot
+reach audit-core's own artifacts: `state_machine_analysis` used to ingest the
+flattened `.sol` files p1 had written and report them as target state machines
+(#3509). An in-repo `audit-output/` that already holds a run keeps being used,
+so an audit in progress does not relocate.
 
 Override the base directory with `--output-dir`:
 
 - **MCP:** `audit-core-mcp --output-dir <dir>` (the shipped configs pass
   `audit-output` / `${workspaceFolder}/audit-output`).
 - **CLI:** the phase subcommands take the target repo path and default their
-  output to `<target>/audit-output/`.
+  output to `<target>-audit-output/`.
 
 Later phases consume earlier artifacts, so read the artifact after each step.
 The full artifact map is in [phases.md](phases.md).

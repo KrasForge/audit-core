@@ -203,7 +203,10 @@ slash commands intentionally name only the load-bearing tools.
 All output lands under `audit-output/p{N}_{phase}/` as `.json`, plus a rendered
 `.md`. Later phases consume earlier artifacts, so read the artifact after each
 tool call before you decide the next step. The default output dir is
-`audit-output/` in the target repo, not the cwd.
+`<repo>-audit-output/`, a **sibling** of the target repo rather than a
+directory inside it, so no producer that walks the target can reach
+audit-core's own artifacts (#3509). `--output-dir` still wins, and an
+in-repo `audit-output/` that already holds a run keeps being used.
 
 ## Report prose: the `ste-plain-writing` skill
 
