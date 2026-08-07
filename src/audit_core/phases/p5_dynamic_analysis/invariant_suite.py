@@ -612,6 +612,36 @@ def named_types(props: Sequence[Property], target_type: str = "") -> list[str]:
     return sorted(out)
 
 
+def _cross_pragma_ids(
+    props: Sequence[Property], unimportable: Mapping[str, str], pragma: str,
+) -> dict[str, str]:
+    """``{property id: reason}`` for properties naming an unimportable type.
+
+    Separated from the compile-isolation search on purpose. That search bisects
+    over *properties*, and a cross-pragma import is emitted for the union of
+    whatever properties survive -- so every subset fails identically and the
+    search converges on "no subset compiles" after spending its whole build
+    budget. Deciding it up front, from the pragmas, costs no builds. (#3484)
+    """
+    out: dict[str, str] = {}
+    for p in props:
+        named = {
+            m.group(1) for m in _NAMED_TYPE_RE.finditer(p.expression)
+        } & set(unimportable)
+        if named:
+            detail = ", ".join(
+                f"{n} (pragma {unimportable[n] or 'unstated'})"
+                for n in sorted(named)
+            )
+            out[p.id] = (
+                f"references {detail}, and no declaration of it compiles under "
+                f"the harness pragma {pragma}. Importing it would fail the whole "
+                f"compilation unit with 'Found incompatible versions', taking "
+                f"every other property with it"
+            )
+    return out
+
+
 def _doc(p: Property) -> str:
     text = " ".join(p.description.split())[:150]
     return f"    // [{p.evidence}] {p.id}: {text}"
@@ -1116,23 +1146,94 @@ _SKIP_DIRS = frozenset({"node_modules", "lib", "out", "artifacts", "cache",
                         "audit-output", ".git", "forge-out"})
 
 
-def find_type_source(repo: Path, type_name: str) -> Path | None:
-    """The ``.sol`` file declaring *type_name*, or ``None``."""
-    if not type_name:
+def find_type_source(
+    repo: Path, type_name: str, *, pragma: str = "",
+) -> Path | None:
+    """The ``.sol`` file declaring *type_name*, or ``None``.
+
+    When *pragma* is the harness's own pragma, a declaration the harness can
+    actually compile against wins over one it cannot. A type is routinely
+    declared twice -- the concrete contract and an interface -- and on a tree
+    that spans pragmas those two differ in exactly the way that matters: the
+    Tempus AMM is ``pragma 0.7.6`` while ``ITempusAMM`` is
+    ``pragma >=0.7.6 <0.9.0``, written that way precisely so a 0.8.x consumer
+    can import it.
+
+    Taking whichever ``os.walk`` reached first therefore decided, by directory
+    order, whether the whole harness compiled. It did not: solc rejected the
+    unit with ``Found incompatible versions``, no subset could fix it (the
+    import is emitted regardless of which properties are kept), and 19 encoded
+    properties were deleted. (#3484)
+    """
+    matches = _declaring_files(repo, type_name)
+    if not matches:
         return None
+    if pragma:
+        compatible = [p for p in matches if pragma_compatible(pragma, source_pragma(p))]
+        if compatible:
+            return compatible[0]
+    return matches[0]
+
+
+def _declaring_files(repo: Path, type_name: str) -> list[Path]:
+    """Every ``.sol`` under *repo* declaring *type_name*, in walk order."""
+    if not type_name:
+        return []
     pattern = re.compile(_DECL_RE_TMPL.format(re.escape(type_name)), re.MULTILINE)
+    out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-        for name in filenames:
+        for name in sorted(filenames):
             if not name.endswith(".sol"):
                 continue
             path = Path(dirpath) / name
             try:
                 if pattern.search(path.read_text(encoding="utf-8", errors="replace")):
-                    return path
+                    out.append(path)
             except OSError:
                 continue
-    return None
+    return out
+
+
+def source_pragma(path: Path) -> str:
+    """The ``pragma solidity`` expression of *path*, or ``""``. (#3484)"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = _PRAGMA_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+def pragma_compatible(harness: str, source: str) -> bool:
+    """Whether a file pinned to *source* can join a unit pinned to *harness*.
+
+    Approximated as "some concrete version satisfies both", which is what solc
+    itself requires of a compilation unit. An unstated *source* constrains
+    nothing and is compatible with everything -- the same reading
+    ``smtchecker`` applies, and the safe direction: treating an unparsed pragma
+    as incompatible would drop properties over a regex miss.
+    """
+    if not harness or not source:
+        return True
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
+        _CLAUSE_RE,
+        _allowed_by_all,
+    )
+
+    specs = [harness, source]
+    candidates = {
+        (int(c[1]), int(c[2]), int(c[3] or 0))
+        for spec in specs for c in _CLAUSE_RE.findall(spec)
+    }
+    if not candidates:
+        return True
+    return any(_allowed_by_all(specs, v) for v in candidates)
+
+
+#: `pragma solidity <expr>;` — the harness has to agree with every file it
+#: imports, so the expression is what decides whether an import is emittable.
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 
 
 def relative_import(from_dir: Path, source: Path) -> str:
@@ -1542,7 +1643,13 @@ def _isolate_compiling_subset(
 
 
 def _compile_failed(
-    result: InvariantSuite, error: str, rejected: Mapping[str, str], log,  # noqa: ANN001
+    result: InvariantSuite,
+    error: str,
+    rejected: Mapping[str, str],
+    log,  # noqa: ANN001
+    *,
+    sources: Mapping[str, str] | None = None,
+    output_dir: Path | None = None,
 ) -> InvariantSuite:
     """The artefact when not one property survived the compile check."""
     result.status = "compile-failed"
@@ -1554,19 +1661,64 @@ def _compile_failed(
     # read as routine for exactly as long as the count lived only in `encoded`,
     # so state it in its own field and say the number out loud. (#3348)
     result.lostProperties = len(rejected) or result.encoded
+    # `encoded` reported 0 while the prose said 19 were encoded and lost,
+    # because the result object reaching here is the one built with EVERY
+    # property excluded. A structured counter that contradicts the note is
+    # worse than either alone: a reconciliation reading the fields concludes
+    # there was nothing to encode. (#3484)
+    result.encoded = result.lostProperties
+    result.quarantinePath = str(
+        _quarantine(sources or {}, error, output_dir),
+    ) if sources and output_dir else ""
+    recovery = (
+        f" The harness was preserved at {result.quarantinePath} with the build "
+        f"error beside it, so the encoded properties can be repaired by hand "
+        f"instead of re-derived." if result.quarantinePath else ""
+    )
     lost = (
         f"{result.lostProperties} property/properties encoded into real "
-        f"assertions and were LOST. " if result.lostProperties else ""
+        f"assertions and were LOST from the runnable suite. "
+        if result.lostProperties else ""
     )
     result.notes = (
         f"{lost}No subset of the generated harness compiled, so it was removed "
         f"rather than left in the target's test tree, where a build error breaks "
         f"every other test in the workspace. This is a generator failure, not a "
-        f"verdict about the target: nothing was checked. Build error: {error}"
+        f"verdict about the target: nothing was checked.{recovery} "
+        f"Build error: {error}"
     )
-    log(PHASE, f"LOST {result.lostProperties} encoded property/properties: "
-               f"harness removed, no subset compiled: {error}")
+    log(PHASE, f"LOST {result.lostProperties} encoded property/properties from "
+               f"the runnable suite: no subset compiled: {error}")
     return result
+
+
+#: Where a harness that encoded real properties but did not compile is kept.
+#: Under the audit output rather than the target's test tree: taking it OUT of
+#: the tree is right (a build error breaks every other test in the workspace),
+#: deleting it is not. 19 encoded properties is the bulk of a phase-5 campaign
+#: and they were written nowhere before being unlinked, so they could not be
+#: recovered or hand-repaired. (#3484)
+QUARANTINE_DIR = "generated/invariant-suite.rejected"
+
+
+def _quarantine(
+    sources: Mapping[str, str], error: str, output_dir: Path,
+) -> Path:
+    """Preserve a non-compiling harness plus its build error. (#3484)"""
+    dest = Path(output_dir) / QUARANTINE_DIR
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, text in sources.items():
+        with contextlib.suppress(OSError):
+            (dest / name).write_text(text, encoding="utf-8")
+    with contextlib.suppress(OSError):
+        (dest / "BUILD-ERROR.txt").write_text(
+            "This harness encoded real properties and did not compile, so it "
+            "was removed from the target's test tree and kept here.\n"
+            "It is NOT a verdict about the target: nothing was checked.\n\n"
+            f"{error}\n",
+            encoding="utf-8",
+        )
+    return dest
 
 
 def run_invariant_suite(
@@ -1611,7 +1763,7 @@ def run_invariant_suite(
                 or infer_target_from_members(repo, props))
     target_import = ""
     if inferred:
-        source = find_type_source(repo, inferred)
+        source = find_type_source(repo, inferred, pragma=pragma)
         if source is not None:
             target_import = relative_import(dest, source)
 
@@ -1619,17 +1771,33 @@ def run_invariant_suite(
     # Every non-target type a multi-contract property casts to has to be in
     # scope, or the expression binds and then dies at "Identifier not found".
     extra_imports: list[tuple[str, str]] = []
+    # A type whose every declaration is pinned outside the harness's own pragma
+    # cannot be imported at all: solc rejects the unit with "Found incompatible
+    # versions" and the failure is not per-property, so no subset search can
+    # recover from it. Dropping the properties that need such a type turns a
+    # whole-suite loss into a handful of recorded skips. (#3484)
+    unimportable: dict[str, str] = {}
     for name in named_types(props, inferred):
-        source = find_type_source(repo, name)
-        if source is not None:
-            path = relative_import(dest, source)
-            # The TYPE travels with the path so the emitted import can be named,
-            # which is what stops a bare import re-exporting the target's own
-            # `console` alongside forge-std's. (#3422)
-            if path and path != target_import and not any(
-                e[1] == path for e in extra_imports
-            ):
-                extra_imports.append((name, path))
+        source = find_type_source(repo, name, pragma=pragma)
+        if source is None:
+            continue
+        found = source_pragma(source)
+        if not pragma_compatible(pragma, found):
+            unimportable[name] = found
+            continue
+        path = relative_import(dest, source)
+        # The TYPE travels with the path so the emitted import can be named,
+        # which is what stops a bare import re-exporting the target's own
+        # `console` alongside forge-std's. (#3422)
+        if path and path != target_import and not any(
+            e[1] == path for e in extra_imports
+        ):
+            extra_imports.append((name, path))
+    cross_pragma = _cross_pragma_ids(props, unimportable, pragma) if unimportable else {}
+    if cross_pragma:
+        log(PHASE, f"{len(cross_pragma)} property/properties reference a type "
+                   f"no declaration of which compiles under pragma {pragma}: "
+                   + ", ".join(sorted(unimportable)))
 
     # Type the free names from the callees' own signatures rather than from
     # their spelling: `MasterDeployer(md).setBarFee(fee)` says what `fee` is.
@@ -1642,12 +1810,18 @@ def run_invariant_suite(
         resolve_return_types(repo, expressions, target_type=inferred))
 
     def _make(exclude: frozenset[str]) -> tuple[InvariantSuite, dict[str, str]]:
-        return build(
+        suite, srcs = build(
             consolidated, target_type=inferred, pragma=pragma,
             target_import=target_import, std_invariant=has_std_invariant(repo),
-            members=members, extra_imports=extra_imports, exclude_ids=exclude,
+            members=members, extra_imports=extra_imports,
+            exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
         )
+        suite.skipped = list(suite.skipped) + [
+            {"id": pid, "reason": f"dropped: {why}", "evidence": ""}
+            for pid, why in sorted(cross_pragma.items())
+        ]
+        return suite, srcs
 
     result, sources = _make(frozenset())
     if not sources:
@@ -1659,6 +1833,10 @@ def run_invariant_suite(
     written = _write_sources(dest, sources)
     result.testDir = str(dest)
     log(PHASE, f"wrote {len(sources)} harness file(s) to {dest}")
+    # Kept for the quarantine: the isolation search rebuilds `sources` many
+    # times and ends holding the LAST attempt, which on total failure is the
+    # empty one. The full encoded harness is what a human needs to repair.
+    encoded_sources = dict(sources)
 
     if verify:
         ok, error = verify_build(repo)
@@ -1677,7 +1855,10 @@ def run_invariant_suite(
             )
             if not sources:
                 _remove(written, dest)
-                return _compile_failed(result, error, rejected, log)
+                return _compile_failed(
+                    result, error, rejected, log,
+                    sources=encoded_sources, output_dir=output_dir,
+                )
             result.testDir = str(dest)
             result.buildVerified = True
             result.lostProperties = len(rejected)

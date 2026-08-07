@@ -2938,6 +2938,13 @@ class InvariantSuite(_Artefact):
     #: routine: the properties were sound and a hardcoded forge-std import was
     #: the only thing wrong. (#3348)
     lostProperties: int = 0
+    #: Where a non-compiling harness was preserved. "Lost" used to mean
+    #: unlinked: 19 encoded properties were written nowhere before deletion, so
+    #: they could not be repaired or even read. Taking the harness out of the
+    #: target's test tree is right -- a build error there breaks every other
+    #: test in the workspace -- but it belongs under the audit output with its
+    #: build error, not in the bin. (#3484)
+    quarantinePath: str = ""
     #: What ``invariant-discharge.json`` decided about the candidate pool:
     #: ``{status, skippedReason, considered, droppedCount, prioritisedCount,
     #: decisions[]}``. Discharge already classified every machine-checkable

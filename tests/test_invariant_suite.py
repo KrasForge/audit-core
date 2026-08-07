@@ -8,6 +8,8 @@ all when nothing can be asserted.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
     Property,
     build,
@@ -670,3 +672,135 @@ class TestImportsAreNamed:
             if line.strip().startswith("import ") and " from " not in line
         ]
         assert globals_reexported == []
+
+
+class TestEncodedWorkIsPreservedNotDeleted:
+    """#3484 — 19 encoded properties were unlinked and could not be recovered.
+
+    Removing the harness from the target's own test tree is right: a build
+    error there breaks every other test in the workspace. Deleting it is not —
+    the generated Solidity was written nowhere else, so the properties could
+    not be repaired by hand, only re-derived.
+    """
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, out):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+        monkeypatch.setattr(mod, "verify_build",
+                            lambda repo: (False, "Error (8961): boom"))
+        return run_invariant_suite(
+            tmp_path, _art([MULTI, SCENARIO]), target_type="Pool",
+            test_dir=tmp_path / "t", output_dir=out)
+
+    def test_the_harness_is_quarantined_with_its_build_error(
+        self, tmp_path, monkeypatch,
+    ):
+        out = tmp_path / "audit-output" / "p5_dynamic_analysis"
+        result = self._run(tmp_path, monkeypatch, out)
+
+        assert result.status == "compile-failed"
+        quarantine = Path(result.quarantinePath)
+        assert quarantine.is_dir()
+        sol = list(quarantine.glob("*.sol"))
+        assert sol, "the encoded harness must survive somewhere"
+        # The real assertions, not an empty shell: this is what a human repairs.
+        assert any("INV_" in p.read_text() for p in sol)
+        assert "Error (8961): boom" in (quarantine / "BUILD-ERROR.txt").read_text()
+        # And still out of the target's test tree, which is why it was removed.
+        assert not list((tmp_path / "t").glob("*.sol"))
+
+    def test_the_counter_agrees_with_the_prose(self, tmp_path, monkeypatch):
+        # `encoded: 0` against a note saying "19 encoded ... and were LOST" is
+        # worse than either alone: a reconciliation reading the structured
+        # fields concludes there was nothing to encode.
+        out = tmp_path / "audit-output" / "p5_dynamic_analysis"
+        result = self._run(tmp_path, monkeypatch, out)
+        assert result.lostProperties >= 1
+        assert result.encoded == result.lostProperties
+        assert result.quarantinePath in result.notes
+
+    def test_no_output_dir_still_removes_but_says_nothing_it_cannot_back_up(
+        self, tmp_path, monkeypatch,
+    ):
+        result = self._run(tmp_path, monkeypatch, None)
+        assert result.quarantinePath == ""
+        assert "preserved at" not in result.notes
+
+
+class TestACrossPragmaTypeSkipsItsPropertyNotTheSuite:
+    """#3484 — one un-importable type failed the whole compilation unit.
+
+    A type declared only outside the harness's pragma cannot be imported at
+    all: solc rejects the unit with `Found incompatible versions`. That failure
+    is not per-property — the import is emitted for the union of whatever
+    properties survive — so the bisection search fails every subset identically,
+    spends its whole build budget, and concludes "no subset compiles".
+    """
+
+    @staticmethod
+    def _tree(tmp_path):
+        src = tmp_path / "contracts"
+        src.mkdir(parents=True)
+        (src / "Pool.sol").write_text(
+            "pragma solidity 0.8.6;\ncontract Pool { "
+            "function totalSupply() public view returns (uint256) {} }\n")
+        # Concrete AMM pinned to the older minor, plus the interface written
+        # `>=0.7.6 <0.9.0` precisely so a 0.8.x consumer can import it.
+        (src / "Amm.sol").write_text(
+            "pragma solidity 0.7.6;\ncontract Amm { "
+            "function reserve() public view returns (uint256) {} }\n")
+        (src / "IAmm.sol").write_text(
+            "pragma solidity >=0.7.6 <0.9.0;\ninterface IAmm { "
+            "function reserve() external view returns (uint256); }\n")
+        return tmp_path
+
+    def test_the_wider_interface_is_preferred_over_the_pinned_contract(
+        self, tmp_path,
+    ):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            find_type_source,
+        )
+
+        repo = self._tree(tmp_path)
+        # Same type name declared by both; only the spread one is importable.
+        (repo / "contracts" / "Amm.sol").write_text(
+            "pragma solidity 0.7.6;\ninterface IAmm { "
+            "function reserve() external view returns (uint256); }\n")
+        chosen = find_type_source(repo, "IAmm", pragma="^0.8.0")
+        assert chosen is not None and chosen.name == "IAmm.sol"
+
+    def test_pragma_compatibility_is_can_one_version_satisfy_both(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            pragma_compatible,
+        )
+
+        assert pragma_compatible("^0.8.0", ">=0.7.6 <0.9.0")
+        assert pragma_compatible("^0.8.0", "0.8.6")
+        assert not pragma_compatible("^0.8.0", "0.7.6")
+        # An unparsed or absent pragma constrains nothing: dropping a property
+        # over a regex miss is the wrong direction.
+        assert pragma_compatible("^0.8.0", "")
+        assert pragma_compatible("", "0.7.6")
+
+    def test_the_property_is_skipped_with_the_reason_not_silently_lost(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+
+        repo = self._tree(tmp_path)
+        (repo / "contracts" / "IAmm.sol").unlink()  # only the 0.7.6 one remains
+        monkeypatch.setattr(mod, "verify_build", lambda r: (True, ""))
+        cross = dict(MULTI)
+        cross["id"] = "INV-777"
+        cross["expression"] = "Amm(amm).reserve() > 0"
+        result = run_invariant_suite(
+            repo, _art([CHECKABLE, cross]), target_type="Pool",
+            test_dir=repo / "t")
+
+        skipped = [s for s in result.skipped if s["id"] == "INV-777"]
+        assert skipped, "the cross-pragma property must be recorded, not dropped"
+        reason = skipped[0]["reason"]
+        assert "Amm" in reason and "0.7.6" in reason
+        assert "Found incompatible versions" in reason
+        # The rest of the suite survives — that is the whole point.
+        assert result.status != "compile-failed"
