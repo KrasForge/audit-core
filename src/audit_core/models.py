@@ -4554,6 +4554,13 @@ class CompilationResult:
     scaffoldPath: str = ""
     compiled: bool = False
     errors: str = ""
+    #: compiled | failed | unknown. `compiled` is a boolean and so cannot say
+    #: "the build never produced a verdict for this scaffold". A build killed by
+    #: its own timeout recorded `compiled: false` with `errors: "forge killed by
+    #: signal 15"`, which reached triage as the only `discard` on the run -- for
+    #: a PoC that compiles and passes when run on its own. A non-compile signal
+    #: must never demote a candidate. (#3438)
+    status: str = "unknown"
 
 
 @dataclass
@@ -4615,6 +4622,16 @@ class FindingEconomics:
     capitalRequired: str = ""
     repeatable: bool = False
     scalesWithTVL: bool = False
+    #: Whether the three booleans above were MEASURED. They are booleans, so an
+    #: unresolved screen serialised as `profitable: false` -- a positive claim of
+    #: non-profitability derived from an unknown, sitting in the same object as
+    #: `capitalRequired: "unknown"`, which reports the unknown correctly. On the
+    #: run that motivated this, all 100 findings read `profitable: false` and at
+    #: least 14 were PoC-measured drains. False here means the booleans are
+    #: defaults and carry no verdict. (#3439)
+    determined: bool = False
+    #: What decided them, when something did (e.g. `incentive-screen`).
+    source: str = ""
     notes: str = ""
 
 
@@ -4623,6 +4640,11 @@ class ValidatedFinding:
     id: str = ""
     title: str = ""
     status: str = "proven"
+    #: The severity of the p4 finding this candidate traces back to, joined on
+    #: `sourceId`. The records carried no severity at all, so p7 severity-prep
+    #: had nothing to key off and the whole ladder had to be rebuilt from
+    #: scratch, even though every finding's source already had one. (#3439)
+    severity: str = ""
     classification: str = ""
     rootCause: str = ""
     impact: str = ""
@@ -4689,8 +4711,24 @@ class ExploitChain:
 
 
 @dataclass
+class ExcludedChainNode:
+    """A finding held out of the chain pool, and why. (#3440)"""
+
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass
 class ExploitChains(_Artefact):
     chains: list[ExploitChain] = field(default_factory=list)
+    #: Findings held OUT of the chain pool, with the reason. Enabler selection
+    #: had no relevance filter, so refuted findings and informational register
+    #: entries were stapled onto real extractors purely for sharing a code
+    #: token -- turning a one-step critical drain into a six-step epic and
+    #: burying the one genuinely compositional finding among 49 padded ones.
+    #: Recorded rather than silently dropped. (#3440)
+    excludedNodes: list[ExcludedChainNode] = field(default_factory=list)
     notes: str = ""
 
 
