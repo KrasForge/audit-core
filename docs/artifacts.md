@@ -809,7 +809,7 @@ Multi-step chains where findings combine into larger impact.
 
 | Field | Type | Notes |
 |---|---|---|
-| `chains` | `list[ExploitChain]` | Composed attack paths |
+| `chains` | `list[ExploitChain]` | Composed attack paths. Each carries `linkage` (how many transitions were verified / assumed / unconstrained), `escalated` and `severityBasis` — a chain whose linkage is entirely unconstrained is machine-readably an unverified concatenation, not a chain verdict (#3607) |
 
 ### `optimal-exploit-chains.json`: `OptimalExploitChains`
 Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011): search + optimization over capability-transforming findings, pruning low-signal concatenations. No-ops (`status: skipped`) when clingo is absent.
@@ -828,6 +828,7 @@ The capital-feasible attack portfolio maximising net profit (#2012): a clingo kn
 |---|---|---|
 | `selectedAttacks` | `list[EconomicOptimumEntry]` | The profit-maximal portfolio |
 | `totalNetProfitUsd` | `float` | Combined net profit |
+| `determined` / `valueSource` | `bool` / `str` | Whether the total rests on anything measured. With every selected ledger row `confidence: low` and `default`-sourced, `status` is `undetermined` and no total is emitted (#3606) |
 | `capitalUsedUsd` / `capitalBudgetUsd` | `float` | Upfront capital used vs budget |
 | `attacksConsidered` | `int` | Ledger rows the solver saw |
 
@@ -850,8 +851,9 @@ Ranked, sized multi-step flash-loan/oracle/reentrancy paths with net profit.
 
 | Field | Type | Notes |
 |---|---|---|
-| `paths` | `list[EconomicAttackPath]` | Each: `steps`, `grossProfitUsd`/`netProfitUsd`, `optimalSizeUsd`, `profitable`, `severity`, `poc` |
-| `profitableCount` / `maxSeverity` | `int` / `str` | Roll-up |
+| `paths` | `list[EconomicAttackPath]` | Each: `steps`, `grossProfitUsd`/`netProfitUsd`, `optimalSizeUsd`, `profitable`, `determined`, `severity`, `poc` |
+| `pathsReachingSink` | `int` | Structural: how many paths reached a sink, whatever the profit verdict |
+| `profitableCount` / `maxSeverity` | `int` / `str` | Roll-up over the DETERMINED paths only. With every sizing input a parametric default the dollar fields are suppressed rather than emitted (#3606) |
 | `patternsConsidered` / `coverageLimitations` | `list[str]` | Search coverage |
 
 ### `profitability-ledger.json`: `ProfitabilityLedger`

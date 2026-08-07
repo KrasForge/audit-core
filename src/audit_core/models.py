@@ -4971,6 +4971,17 @@ class ExploitChain:
     #: capability validity, returned 0 chains from the same 70 findings.
     #: (#3490)
     linkage: dict = field(default_factory=dict)
+    #: Whether the chain's severity is a CHAIN verdict or an inherited member
+    #: grade. #3490's guard holds an entirely-unconstrained chain at max member
+    #: severity, correctly — but `combinedSeverity` stayed a plain severity
+    #: string, so 46 chains read "high" and the only disclaimer lived inside a
+    #: free-text `rationale` no structured consumer parses. p7 is the intended
+    #: reader of exactly this field. (#3607)
+    escalated: bool = False
+    #: How `combinedSeverity` was arrived at: `capability-to-impact`,
+    #: `enabler-unlocks-extractor`, `max-member-severity`,
+    #: `max-member-severity (linkage unverified)`. (#3607)
+    severityBasis: str = ""
 
 
 @dataclass
@@ -5455,6 +5466,12 @@ class EconomicAttackPath(_Artefact):
     netProfitUsd: float = 0.0
     optimalSizeUsd: float = 0.0
     profitable: bool = False
+    #: Whether the dollar fields rest on anything measured. #3313's gate wrote
+    #: "profit is UNDETERMINED" into the container's `notes` and touched none of
+    #: the per-path numbers, so each path still shipped `profitable: true` and a
+    #: `netProfitUsd` up to `99946.0` from four parametric defaults. Prose is not
+    #: a field a consumer reads. (#3606)
+    determined: bool = True
     severity: str = "info"
     confidence: str = "low"
     crossRefs: list[str] = field(default_factory=list)
@@ -5479,6 +5496,10 @@ class EconomicAttackPaths(_Artefact):
     """
 
     paths: list[EconomicAttackPath] = field(default_factory=list)
+    #: How many paths REACHED A SINK. Named separately from `profitableCount`
+    #: because the two diverge exactly when nothing was measured: reaching a
+    #: sink is a structural fact, profit is a claim about money. (#3606)
+    pathsReachingSink: int = 0
     profitableCount: int = 0
     maxSeverity: str = "info"
     unit: str = "USD"
@@ -5512,9 +5533,17 @@ class EconomicOptimum(_Artefact):
     capital constraint. No-ops (status ``skipped``) when clingo is absent.
     """
 
-    status: str = "run"                            # run | skipped
+    status: str = "run"                    # run | skipped | undetermined
     solver: str = "clingo"
     skippedReason: str = ""
+    #: Whether `totalNetProfitUsd` rests on anything measured. The ledger row it
+    #: is computed from carries its own `confidence` and `inputs.<name>Source`,
+    #: and this tool read neither — so a `$3,000` default became a `$2,970`
+    #: headline with the shape of a measurement, and there was no field in which
+    #: a consumer could tell the difference without parsing prose. Mirrors
+    #: `ValidatedFinding.economics`'s `determined` / `source` pair. (#3606)
+    determined: bool = True
+    valueSource: str = ""                  # measured | default | mixed
     selectedAttacks: list[EconomicOptimumEntry] = field(default_factory=list)
     totalNetProfitUsd: float = 0.0
     capitalUsedUsd: float = 0.0

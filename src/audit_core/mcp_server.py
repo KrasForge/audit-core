@@ -307,6 +307,31 @@ def _nested_digest(value: dict) -> dict:
     return out
 
 
+#: Row fields that carry an OUTCOME rather than a label. Checked in order, so a
+#: row with both `verdict` and `status` is summarised by its verdict.
+_OUTCOME_KEYS = ("verdict", "status", "result")
+
+
+def _verdict_distribution(rows: list) -> dict[str, int]:
+    """``{outcome: count}`` for a list of verdict-bearing rows, else ``{}``.
+
+    Only when EVERY row is a dict carrying the same outcome field: a partial
+    match would report a distribution over a subset and read as one over the
+    whole list, which is the mistake this exists to fix. (#3605)
+    """
+    if not rows or not all(isinstance(r, dict) for r in rows):
+        return {}
+    for key in _OUTCOME_KEYS:
+        if not all(isinstance(r.get(key), str) and r.get(key) for r in rows):
+            continue
+        counts: dict[str, int] = {}
+        for r in rows:
+            value = str(r[key])
+            counts[value] = counts.get(value, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {}
+
+
 def _digest(data: object) -> object:
     """A compact summary of an artifact: scalars kept, lists → counts, nested
     dicts → key count. Adds a ``_findingsTotal`` roll-up for the
@@ -323,6 +348,13 @@ def _digest(data: object) -> object:
     for k, v in data.items():
         if isinstance(v, list):
             out[k] = len(v)
+            # A row count is not an outcome. `validatedCandidates: 131` reads as
+            # "131 validated" when the content is `investigate 131, discard 0`,
+            # and `pocRuns: 131` reads as 131 tests run when every row is
+            # `not-implemented, testsExecuted: 0`. Both are list lengths. (#3605)
+            dist = _verdict_distribution(v)
+            if dist:
+                out[f"{k}ByOutcome"] = dist
         elif isinstance(v, dict):
             out[k] = _nested_digest(v)
         elif isinstance(v, str):
