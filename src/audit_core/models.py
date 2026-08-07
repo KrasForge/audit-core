@@ -1468,6 +1468,17 @@ class CoverageAnalysis:
     untestedCriticalPaths: list[str] = field(default_factory=list)
     untestedPrivilegedFunctions: list[str] = field(default_factory=list)
     adversarialTestsExist: bool = False
+    #: Which producer measured this: ``forge``, ``hardhat``, or both when the
+    #: two were reconciled. Two producers write this same block and neither used
+    #: to say which one won, so an ordering-dependent result was indistinguishable
+    #: from a considered one. (#3469)
+    source: str = ""
+    #: Why this is not a measurement, when it is not. It lived only in the raw
+    #: analysis text, so `attack-surface.json` carried a fully-populated
+    #: zero-coverage list with nothing marking it unmeasured. (#3468)
+    degraded: str = ""
+    #: How two producers' results were combined, when both ran. (#3469)
+    reconciliation: str = ""
 
 
 @dataclass
@@ -5349,6 +5360,10 @@ class InvariantExpressionApplyResult(_Artefact):
     #: What this apply step consumed, keyed by invariant id, so "proposed is not
     #: confirmed" stays auditable from the artefact alone.
     proposals: dict = field(default_factory=dict)
+    #: Invariants this step RECORDED rather than filled -- ones the automated
+    #: extractor never emitted. Kept separate from `applied` so "the reasoning
+    #: layer found this, not spec_reconstruction" is visible in the receipt. (#3472)
+    inserted: list = field(default_factory=list)
 
 
 # ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
@@ -6862,6 +6877,12 @@ class MessageLifecycleReport(_Artefact):
     unreachableStates: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
+    #: ``run`` | ``not-applicable``. A single-chain target has no message
+    #: lifecycle, and synthesising one from the default template produced a
+    #: 12-state machine and a CRITICAL risk summary for a protocol with no
+    #: messaging surface at all. (#3471)
+    status: str = "run"
+    skippedReason: str = ""
 
 
 # ── Phase 2.7: Config Interaction Analysis ─────────────────────────────
@@ -7069,6 +7090,12 @@ class OAppIntegrationReport(_Artefact):
     validationErrors: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
+    #: ``run`` | ``not-applicable``. A target with no OApp surface and no named
+    #: protocol has nothing to misuse; generating scenarios from the default
+    #: surfaces reported a high-severity finding "detected" on a single-chain
+    #: protocol. (#3471)
+    status: str = "run"
+    skippedReason: str = ""
 
 
 # ── Cross-Chain Code Scan Results ────────────────────────────────────

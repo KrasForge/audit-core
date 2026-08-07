@@ -19,13 +19,20 @@ from pathlib import Path
 
 from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
+    _is_zero_coverage,
     check_adversarial_tests,
     classify_low_branch,
     classify_zero_coverage,
     find_untested_critical_paths,
     find_untested_privileged_functions,
 )
-from audit_core.runner import log, sandboxed_argv, save_raw, which
+from audit_core.runner import (
+    invalidate_build_info,
+    log,
+    sandboxed_argv,
+    save_raw,
+    which,
+)
 from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "1.5.2"
@@ -337,6 +344,37 @@ def _mtime(path: Path) -> int | None:
         return None
 
 
+#: What a Hardhat/Truffle suite is written in. Solidity is included because a
+#: Foundry-style `.t.sol` under `test/` is still a test this project brought.
+_HARDHAT_TEST_SUFFIXES = (".js", ".ts", ".mjs", ".cjs", ".sol")
+
+
+def hardhat_test_files(repo: Path) -> list[str]:
+    """Repo-relative test files a Hardhat run has to work with. (#3468)
+
+    The sibling of :func:`forge_coverage.forge_test_files`: the Hardhat suite
+    lives in JS/TS, so counting `.sol` alone would call every Hardhat project
+    untested.
+    """
+    root = Path(repo)
+    seen: list[str] = []
+    for base in (root / "test", root / "tests"):
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in _HARDHAT_TEST_SUFFIXES:
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if "node_modules" in rel or "audit-core" in rel:
+                continue
+            if rel not in seen:
+                seen.append(rel)
+    return seen
+
+
 def run_hardhat_coverage(
     repo: Path,
     scope: dict,
@@ -372,6 +410,23 @@ def run_hardhat_coverage(
         # behind — can be told apart from one this run wrote. (#3065)
         pre_mtime = _mtime(json_path)
         result = _run_hardhat_coverage(repo, timeout=900)
+        # Whatever the outcome, the build cache is now describing INSTRUMENTED
+        # sources: solidity-coverage rewrites every `.sol` in place, compiles,
+        # and restores the originals, so `artifacts/` survives with source maps
+        # for text that is no longer on disk -- and NEWER than the sources, so
+        # every mtime freshness check reads it as maximally current. p1 runs
+        # coverage and p3 runs slither, so on the ordinary pipeline order
+        # slither died with `InvalidCompilation: ... falls outside the cached
+        # source` and contributed 0 findings while 73 other detectors reported
+        # normally. Invalidated unconditionally: a run that failed part-way
+        # through instrumentation leaves the same wrong artifacts. (#3474)
+        dropped = invalidate_build_info(repo)
+        if dropped:
+            _log(
+                f"dropped {', '.join(dropped)}: the build cache now describes "
+                f"coverage-instrumented sources, so the next slither run must "
+                f"recompile"
+            )
         save_raw(output_dir, "hardhat-coverage-stdout", result.stdout)
         if result.stderr:
             save_raw(output_dir, "hardhat-coverage-stderr", result.stderr)
@@ -444,6 +499,21 @@ def run_hardhat_coverage(
         degraded = gate.reason
         _log(gate.reason)
 
+    # The mirror of #3468: solidity-coverage on a project with no test file
+    # also exits 0 and reports every contract at 0%. Same rule -- a run that
+    # collected no test measured nothing, however well-formed its report is.
+    # Both halves required, for the reasons the forge sibling documents.
+    test_files = hardhat_test_files(repo)
+    all_zero = bool(records) and all(_is_zero_coverage(r) for r in records)
+    if all_zero and not test_files and not degraded:
+        degraded = (
+            f"no test file under test/ or tests/: hardhat coverage "
+            f"instrumented {len(records)} contract(s) and ran no test, so "
+            f"every 0% it reported is UNMEASURED, not measured zero"
+        )
+        _log(degraded)
+        records = []
+
     # Classify (reuse forge_coverage classifiers)
     zero_cov = classify_zero_coverage(records)
     low_branch = classify_low_branch(records)
@@ -470,6 +540,8 @@ def run_hardhat_coverage(
         untestedCriticalPaths=untested_critical,
         untestedPrivilegedFunctions=untested_privileged,
         adversarialTestsExist=adversarial,
+        source="hardhat",
+        degraded=degraded or "",
     )
 
     # Save raw summary. An empty result whose cause is a tool that could not run

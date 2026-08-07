@@ -1233,6 +1233,15 @@ def _extract_invariants(
         state = str(ls.get("state") or "") if isinstance(ls, dict) else ""
         entries = _as_str_list(ls.get("entryFunctions")) if isinstance(ls, dict) else []
         exits = _as_str_list(ls.get("exitFunctions")) if isinstance(ls, dict) else []
+        # A state with neither an entry nor an exit is not a machine with two
+        # missing edges -- it is a state for which NO transition was recovered,
+        # so there is nothing here to state an invariant about. The rendered
+        # form said so out loud ("entered via [unknown] and exited via [none]")
+        # and was emitted anyway; the upstream Q13 gate (#3470) stops the
+        # dispatch-tag source of these, and this stops any other producer
+        # feeding the same empty shape through. (#3470)
+        if not entries and not exits:
+            continue
         if state:
             entries_str = ", ".join(entries[:3]) if entries else "unknown"
             exits_str = ", ".join(exits[:3]) if exits else "none"

@@ -13,7 +13,10 @@
     "lowBranchCoverage": [],
     "untestedCriticalPaths": [],
     "untestedPrivilegedFunctions": [],
-    "adversarialTestsExist": false
+    "adversarialTestsExist": false,
+    "source": "",
+    "degraded": "",
+    "reconciliation": ""
   },
   "questionsAnswered": 0,
   "gaps": [],

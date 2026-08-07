@@ -34,7 +34,10 @@ from audit_core.models import (
     InvariantExpressionTask,
     InvariantExpressionTasks,
 )
-from audit_core.phases.p2_threat_modeling.invariant_shapes import invariant_records
+from audit_core.phases.p2_threat_modeling.invariant_shapes import (
+    INVARIANT_CATEGORIES,
+    invariant_records,
+)
 from audit_core.runner import log
 
 PHASE = "2E-invariant-expressions"
@@ -163,17 +166,81 @@ def _normalise(proposals: object) -> dict[str, dict]:
     return out
 
 
+def _insert_record(invariants: object, fields: dict, inv_id: str) -> dict | None:
+    """Append a new invariant record into *invariants*, in its own shape.
+
+    Returns the record, or ``None`` when the payload is too thin to be one.
+    Appends into the category list `spec_reconstruction` writes, so the
+    category-keyed structure `threat_outputs` reads survives the write-back —
+    the same reason `_rows` hands back the caller's own dicts. (#3472)
+    """
+    statement = str(
+        fields.get("statement") or fields.get("description") or ""
+    ).strip()
+    expression = str(fields.get("expression") or "").strip()
+    if not statement or not expression:
+        return None
+    category = str(fields.get("category") or "").strip().lower()
+    if category not in INVARIANT_CATEGORIES:
+        category = "accounting"
+
+    record = {
+        "id": inv_id,
+        "description": statement,
+        "category": category,
+        "related": [str(x) for x in (fields.get("related") or [])],
+        "expression": expression,
+        "expressionLang": str(fields.get("expressionLang") or "solidity"),
+        # Kept distinguishable from the extractor's own output on purpose: an
+        # auditor-derived property and a spec-reconstructed one carry different
+        # weight when a later phase decides what to trust.
+        "source": "auditor-derived",
+    }
+    if isinstance(invariants, dict):
+        group = invariants.get(category)
+        if not isinstance(group, list):
+            group = []
+            invariants[category] = group
+        group.append(record)
+    elif isinstance(invariants, list):
+        invariants.append(record)
+    else:
+        return None
+    return record
+
+
 def apply_invariant_expressions(
     invariants: dict,
     proposals: object,
     *,
+    replace: bool = False,
     output_dir: Path | None = None,
 ) -> dict:
     """Apply proposed expressions onto ``invariants.json`` (posture-B *apply*).
 
-    Never overwrites an expression already present: one the auditor wrote is the
-    accountable version. An empty proposed expression is skipped rather than
-    written, so "the agent had nothing to say" cannot erase a real one.
+    Three behaviours, in the order they are checked:
+
+    **Insert.** An id `spec_reconstruction` never emitted is recorded as a new
+    invariant when the payload carries what a record needs (a statement and an
+    expression; ``category`` and ``related`` optional), marked
+    ``source: auditor-derived``. This used to be a flat ``"unknown invariant
+    id"`` skip, which capped the recordable invariant set at whatever the
+    *automated* extractor happened to find. On the reported engagement the
+    reasoning layer derived 29 encodable invariants -- three of them mapping
+    onto confirmed high-severity bugs, one needing no fixture at all -- and not
+    one could be written down, while 12 of the extractor's 31 were dispatch-tag
+    noise. The extractor is the weaker of the two; capping the strong one to it
+    inverts the pipeline. (#3472)
+
+    **Overwrite.** Off by default: an expression the auditor wrote is the
+    accountable version. *replace* (or ``replace: true`` on the proposal) turns
+    it on for a correction, and the prior expression is recorded in the receipt
+    rather than dropped -- an expression known to be wrong could otherwise only
+    be fixed by hand-editing ``invariants.json``.
+
+    **Fill.** The original behaviour, unchanged. An empty proposed expression is
+    skipped rather than written, so "the agent had nothing to say" cannot erase
+    a real one.
     """
     rows = _rows(invariants)
     by_id = {str(r.get("id") or ""): r for r in rows if r.get("id")}
@@ -189,12 +256,28 @@ def apply_invariant_expressions(
 
     applied: list[dict] = []
     skipped: list[dict] = []
+    inserted: list[dict] = []
     for inv_id, fields in props.items():
         row = by_id.get(inv_id)
         if row is None:
+            record = _insert_record(invariants, fields, inv_id)
+            if record is not None:
+                inserted.append({
+                    "invariantId": inv_id,
+                    "category": record["category"],
+                    "expression": record["expression"],
+                })
+                applied.append({
+                    "invariantId": inv_id, "expression": record["expression"],
+                })
+                continue
             skipped.append({
                 "invariantId": inv_id,
-                "reason": empty_reason if not by_id else "unknown invariant id",
+                "reason": empty_reason if not by_id else (
+                    "unknown invariant id, and the payload cannot be recorded "
+                    "as a new one: a new invariant needs both a statement "
+                    "(statement/description) and an expression"
+                ),
             })
             continue
         expr = str(fields.get("expression") or "").strip()
@@ -205,23 +288,42 @@ def apply_invariant_expressions(
                           + (f": {fields['notes']}" if fields.get("notes") else ""),
             })
             continue
-        if str(row.get("expression") or "").strip():
-            skipped.append({"invariantId": inv_id,
-                            "reason": "expression already set by auditor"})
+        existing = str(row.get("expression") or "").strip()
+        if existing:
+            if not (replace or bool(fields.get("replace"))):
+                skipped.append({
+                    "invariantId": inv_id,
+                    "reason": (
+                        "expression already set by auditor; pass replace=true "
+                        "to correct it"
+                    ),
+                })
+                continue
+            row["expression"] = expr
+            row["expressionLang"] = str(fields.get("expressionLang") or "solidity")
+            applied.append({
+                "invariantId": inv_id,
+                "expression": expr,
+                # Recorded, not dropped: a replace is a decision someone has to
+                # be able to review.
+                "previousExpression": existing,
+            })
             continue
         row["expression"] = expr
         row["expressionLang"] = str(fields.get("expressionLang") or "solidity")
         applied.append({"invariantId": inv_id, "expression": expr})
 
     notes = (
-        f"applied {len(applied)} invariant expression(s); {len(skipped)} skipped. "
+        f"applied {len(applied)} invariant expression(s)"
+        + (f" ({len(inserted)} newly recorded)" if inserted else "")
+        + f"; {len(skipped)} skipped. "
         f"Phase 5 compiles each and drops the ones that do not build, so this "
         f"count is what was proposed, not what will be asserted."
     )
     _log(notes)
     result = InvariantExpressionApplyResult(
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
-        proposals=dict(props),
+        proposals=dict(props), inserted=inserted,
     )
     if output_dir is not None:
         out = output_dir / "invariant-expression-apply.json"

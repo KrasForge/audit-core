@@ -1095,12 +1095,27 @@ def test_null_lifecycle_functions_degrade_to_defaults() -> None:
     # An explicit `null` (not an absent key) is what a hand-written or
     # LLM-produced attack-surface.json emits for "none"; `.get(k, [])` does not
     # cover it, so the phase must coerce rather than raise. (#2517)
+    #
+    # Since #3470 the coerced result is also *skipped*: a state with neither an
+    # entry nor an exit is one for which no transition was recovered at all, so
+    # there is no invariant to state about it. The coercion still has to happen
+    # -- without it this raises rather than skipping.
     surface = {"lifecycle": [
         {"state": "Closed", "entryFunctions": None, "exitFunctions": None},
     ]}
     inv = _extract_invariants({}, {}, {}, {}, attack_surface=surface)
+    assert not [i for i in inv.lifecycle if i.id == "lc-sm-closed"]
+
+
+def test_a_state_with_one_edge_is_still_an_invariant() -> None:
+    # The #3470 skip is for states with NO transition at all; one recovered
+    # edge is a real (if partial) machine and still states a property.
+    surface = {"lifecycle": [
+        {"state": "Closed", "entryFunctions": ["close"], "exitFunctions": None},
+    ]}
+    inv = _extract_invariants({}, {}, {}, {}, attack_surface=surface)
     sm = next(i for i in inv.lifecycle if i.id == "lc-sm-closed")
-    assert "unknown" in sm.description and "none" in sm.description
+    assert "close" in sm.description and "none" in sm.description
     # No exits → still recognised as a terminal state.
     assert any(i.id == "lc-terminal-closed" for i in inv.lifecycle)
 

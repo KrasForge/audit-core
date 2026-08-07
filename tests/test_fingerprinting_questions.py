@@ -715,6 +715,7 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     run_fingerprinting_questions,
     scan_rs_text,
     scan_text,
+    stored_enum_types,
 )
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -1468,6 +1469,7 @@ class TestRunFingerprintingQuestions:
         """Full DeFi protocol with async, timing, encoding, errors."""
         _write_sol(tmp_path, "Pool.sol", """
             enum PoolState { Active, Paused, Deprecated }
+            PoolState public poolState;
             function initialize(address admin) external initializer {}
             function pause() external onlyOwner {}
             function requestWithdraw(uint256 amount) external {}
@@ -2039,8 +2041,10 @@ class TestLifecycleEntryFunctions1766:
     paths — for enum-derived and Emergency/Migration states. (#1766)"""
 
     def test_enum_state_has_no_path_entry_functions(self, tmp_path):
+        # Stored, per the #3470 gate; the test is about entryFunctions.
         f = _write_sol(tmp_path, "Pool.sol", """
             enum Status { Open, Closed, Settled }
+            contract Pool { Status public status; }
         """)
         scans = [_scan_file(f, "src/Pool.sol")]
         states = build_lifecycle(scans)
@@ -2276,12 +2280,16 @@ class TestEnumMemberParsing2827:
         # ("// accepting bids", "no fills yet\n        Settled") and the real
         # member `Settled` never appeared — Phase 2 then queued a review item
         # literally named `lifecycle:// accepting bids`. (#2827)
+        # `Status status;` because #3470 gates Q13 on the enum being STORED --
+        # a bare enum declaration is a dispatch tag as far as this pass can
+        # tell. The test is about the comment comma, not about the gate.
         f = _write_sol(tmp_path, "Book.sol", """
             enum OrderType { Buy, Sell }
             enum Status {
                 Open,     // accepting bids, no fills yet
                 Settled
             }
+            contract Book { Status public status; }
         """)
         scan = _scan_file(f, "src/Book.sol")
         assert scan.state_enums == [
@@ -2922,3 +2930,86 @@ class TestAttackSurfaceEntryFunctions:
         assert "_internal()" not in fns
         # names, never paths (#1766)
         assert not any("/" in f or f.endswith(".sol") for f in fns)
+
+
+# ── #3470 — a dispatch tag is not a lifecycle ─────────────────────────────
+
+
+class TestOnlyStoredEnumsAreLifecycles:
+    """Q13 captured every enum declaration. On a Balancer-derived AMM that made
+    `JoinKind` / `ExitKind` / `SwapKind` -- discriminators decoded out of a
+    `userData` blob to pick a code path -- into lifecycle states, and
+    spec_reconstruction turned each into an invariant constraining no state
+    variable. 12 of the target's 31 invariants were that noise."""
+
+    BALANCER = """
+    library StablePoolUserDataHelpers {
+        enum JoinKind { INIT, EXACT_TOKENS_IN_FOR_BPT_OUT }
+        enum ExitKind { EXACT_BPT_IN_FOR_TOKENS_OUT, BPT_IN_FOR_EXACT_TOKENS_OUT }
+        enum SwapKind { GIVEN_IN, GIVEN_OUT }
+        function joinKind(bytes memory self) internal pure returns (JoinKind) {
+            JoinKind kind = abi.decode(self, (JoinKind));
+            return kind;
+        }
+        function onSwap(SwapKind kind, uint256 amt) internal pure returns (uint256) {
+            if (kind == SwapKind.GIVEN_IN) { return amt; }
+            return amt;
+        }
+    }
+    """
+
+    AUCTION = """
+    contract Auction {
+        enum Phase { Open, Settled }
+        Phase public phase;
+        function settle() external { phase = Phase.Settled; }
+    }
+    """
+
+    STRUCT_FIELD = """
+    contract Escrow {
+        enum Status { Pending, Released }
+        struct Deal { Status status; uint256 amount; }
+        mapping(uint256 => Deal) public deals;
+    }
+    """
+
+    def test_a_decode_target_is_not_stored(self):
+        assert stored_enum_types(
+            self.BALANCER, ["JoinKind", "ExitKind", "SwapKind"]) == []
+
+    def test_a_state_variable_is_stored(self):
+        assert stored_enum_types(self.AUCTION, ["Phase"]) == ["Phase"]
+
+    def test_a_struct_field_is_stored(self):
+        # The struct is the state; the enum lives between transactions.
+        assert stored_enum_types(self.STRUCT_FIELD, ["Status"]) == ["Status"]
+
+    def test_an_enum_named_only_in_a_comment_is_not_stored(self):
+        src = "contract C {\n // Phase phase; would be nice\n}\n"
+        assert stored_enum_types(src, ["Phase"]) == []
+
+    def test_the_lifecycle_drops_the_dispatch_tags(self, tmp_path):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Helpers.sol").write_text(self.BALANCER)
+        (repo / "contracts" / "Auction.sol").write_text(self.AUCTION)
+        scans = [_scan_file(p, str(p.relative_to(repo))) for p in
+                 sorted((repo / "contracts").glob("*.sol"))]
+        states = [s.state for s in build_lifecycle(scans)]
+        assert "Phase.Settled" in states
+        assert not [s for s in states if s.startswith(
+            ("JoinKind", "ExitKind", "SwapKind"))]
+
+    def test_an_enum_stored_in_another_file_still_counts(self, tmp_path):
+        # Declared in a library, stored by the contract that imports it -- the
+        # routine layout, and why the stored set is taken across all scans.
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Types.sol").write_text(
+            "library Types { enum Phase { Open, Settled } }\n")
+        (repo / "contracts" / "Auction.sol").write_text(
+            "contract Auction { Phase public phase; }\n")
+        scans = [_scan_file(p, str(p.relative_to(repo))) for p in
+                 sorted((repo / "contracts").glob("*.sol"))]
+        assert "Phase.Settled" in [s.state for s in build_lifecycle(scans)]

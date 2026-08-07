@@ -469,11 +469,16 @@ class TestFalsePositiveControl:
 
 
 class TestPartialInputs:
-    def test_empty_input_no_crash(self):
+    def test_empty_input_is_not_applicable(self):
+        # Was "defaults loaded". Loading the default 12-state lifecycle for a
+        # caller that asserted nothing is how a single-chain target with no
+        # bridge and no messaging got a CRITICAL risk summary. (#3471)
         report = analyze_message_lifecycle(MessageLifecycleInput())
         assert isinstance(report, MessageLifecycleReport)
-        assert len(report.states) > 0  # defaults loaded
-        assert len(report.transitions) > 0
+        assert report.status == "not-applicable"
+        assert "no cross-chain message surface" in report.skippedReason
+        assert report.states == [] and report.transitions == []
+        assert report.edgeCases == [] and report.riskSummary == ""
 
     def test_only_channel_no_crash(self):
         inp = MessageLifecycleInput(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import fields
 from pathlib import Path
 
 from audit_core.models import (
@@ -122,6 +123,28 @@ _DEFAULT_SURFACES: list[IntegrationSurface] = [
         callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
     ),
 ]
+
+
+#: Every ``has*`` flag on ``OAppIntegrationInput``. Read off the dataclass so a
+#: new flag counts as evidence without a second edit here.
+def _feature_flags(inp: OAppIntegrationInput) -> bool:
+    return any(
+        bool(getattr(inp, f.name, False))
+        for f in fields(inp) if f.name.startswith("has")
+    )
+
+
+def _has_any_evidence(inp: OAppIntegrationInput) -> bool:
+    """Whether the caller asserted anything at all about a cross-chain
+    integration. See the gate in :func:`analyze_oapp_integration_misuse`. (#3471)
+    """
+    return bool(
+        inp.surfaces
+        or (inp.protocol or "").strip()
+        or inp.annotations
+        or (inp.notes or "").strip()
+        or _feature_flags(inp)
+    )
 
 
 def _is_synthetic(surface: IntegrationSurface) -> bool:
@@ -625,17 +648,28 @@ def _value_conservation_invariants(inp: OAppIntegrationInput) -> list[ProtocolAs
 
 
 def compute_risk_summary(scenarios: list[MisuseScenario]) -> str:
+    """The one-line risk verdict.
+
+    "detected" is a claim of fact, and these are template scenarios generated
+    from a surface inventory -- they are hypotheses to check, which is what the
+    sibling message-lifecycle summary already says of its own output. The word
+    mattered: "high: 1 high-severity OApp misuse scenario(s) detected" read as a
+    finding about a protocol that has no cross-chain surface. (#3471)
+    """
     if not scenarios:
-        return "low: no OApp integration misuse scenarios detected"
+        return "low: no OApp integration misuse scenario applies"
     severities = [s.severity.lower() for s in scenarios]
+    hypotheses = "Severities are hypotheses to check, not confirmed findings."
     if "critical" in severities:
         n = severities.count("critical")
-        return f"critical: {n} critical OApp misuse scenario(s) detected"
+        return (f"critical: {n} critical OApp misuse scenario(s) "
+                f"hypothesised. {hypotheses}")
     if "high" in severities:
         n = severities.count("high")
-        return f"high: {n} high-severity OApp misuse scenario(s) detected"
+        return (f"high: {n} high-severity OApp misuse scenario(s) "
+                f"hypothesised. {hypotheses}")
     n = len(scenarios)
-    return f"medium: {n} OApp misuse scenario(s) detected"
+    return f"medium: {n} OApp misuse scenario(s) hypothesised. {hypotheses}"
 
 
 # ── Validation ───────────────────────────────────────────────────────
@@ -798,6 +832,33 @@ def analyze_oapp_integration_misuse(
 
     # Validate
     errors = _validate_input(inp)
+
+    # The caller asserted NOTHING about a cross-chain integration -- no
+    # surface, no protocol, no feature flag, no annotation, no note -- so there
+    # is nothing here to misuse. Falling through to `_DEFAULT_SURFACES` reported
+    # "high: 1 high-severity OApp misuse scenario(s) detected" -- the word
+    # "detected", a claim of fact -- about a single-chain protocol with no
+    # LayerZero, no messaging and no bridge. #2529 stopped ONE generator firing
+    # on the placeholder; the gate belongs before any of them run.
+    #
+    # Deliberately "no evidence at all" rather than "no surface": a caller that
+    # sets `hasDecimalConversion` HAS told us there is a cross-chain conversion
+    # to reason about, and the scenario it drives is about the target. (#3471)
+    if not _has_any_evidence(inp):
+        reason = (
+            "nothing was supplied about a cross-chain integration: no OApp "
+            "surface, no protocol, no feature flag and no annotation. "
+            "Scenarios generated from the default surfaces would describe the "
+            "template, not this contract"
+        )
+        _log(f"not applicable: {reason}")
+        return OAppIntegrationReport(
+            status="not-applicable",
+            skippedReason=reason,
+            riskSummary="",
+            validationErrors=errors,
+            notes=inp.notes,
+        )
 
     # Resolve surfaces: user-supplied + protocol registry + defaults
     surfaces = list(inp.surfaces)

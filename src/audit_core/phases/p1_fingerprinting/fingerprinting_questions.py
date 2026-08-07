@@ -46,6 +46,7 @@ from audit_core.models import (
     LivenessDependency,
     TimingDependency,
 )
+from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, save_raw
 
 PHASE = "1.4"
@@ -420,6 +421,93 @@ _ENUM_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _ENUM_MEMBER = re.compile(r"^[A-Za-z_]\w*$")
 
 
+# Q13 — a function's signature, from `function` through the `)` of its return
+# list or its opening brace. An enum named in here is a parameter or a return
+# type, not stored state.
+_FN_HEADER = re.compile(r"\bfunction\b[^{;]*", re.DOTALL)
+# Q13 — a declaration that ends a statement: `Status public status;` or
+# `Status s = Status.Open;`. Anchored on the terminator so a parameter list
+# (`(JoinKind kind)`) and a cast (`JoinKind(raw)`) cannot match. The type must
+# start uppercase, which is Solidity's convention for a user-defined type and
+# excludes `uint256` / `address` / `bytes32` without an exhaustive builtin list.
+_STORED_DECL = re.compile(
+    r"\b([A-Z][\w$]*)\s+"
+    r"(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+|override\s+)*"
+    r"[A-Za-z_$][\w$]*\s*(?:=|;)"
+)
+
+
+def _function_spans(code: str) -> list[tuple[int, int]]:
+    """Header+body spans of every function in *code* (comments already blanked)."""
+    spans: list[tuple[int, int]] = []
+    for fm in _FN_HEADER.finditer(code):
+        brace = code.find("{", fm.end() - 1)
+        semi = code.find(";", fm.end() - 1)
+        # The header itself (parameters + returns), plus the body when there is
+        # one -- a local is not state either.
+        end = fm.end()
+        if brace != -1 and (semi == -1 or brace < semi):
+            end = _matching_brace(code, brace)
+        spans.append((fm.start(), end))
+    return spans
+
+
+def stored_type_names(text: str) -> list[str]:
+    """User-defined type names *text* declares in a STORED position. (#3470)
+
+    A contract-level variable or a struct field. Deliberately not filtered to
+    enums here: an enum is routinely declared in a library and stored by the
+    contract that imports it, so the file that knows the name is not the file
+    that knows it is state. :func:`build_lifecycle` intersects this across every
+    scan against the enum names actually declared anywhere in the target.
+    """
+    code = strip_noncode(text)
+    spans = _function_spans(code)
+    out: list[str] = []
+    for m in _STORED_DECL.finditer(code):
+        if any(s <= m.start() < e for s, e in spans):
+            continue
+        name = m.group(1)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def stored_enum_types(text: str, enum_types: list[str]) -> list[str]:
+    """Which of *enum_types* this source actually STORES. (#3470)
+
+    Q13 captured every enum declaration as a lifecycle candidate (#947 widened
+    it deliberately, to reach Phase/Round/Epoch machines that are not named
+    State/Status). But an ABI **dispatch tag** is also an enum, and on a
+    Balancer-derived AMM `JoinKind` / `ExitKind` / `SwapKind` are discriminators
+    decoded out of a `userData` blob to pick a code path -- never stored, never
+    transitioned. Q13 emitted one lifecycle state per tag, `spec_reconstruction`
+    turned each into an invariant that constrains no state variable, and 12 of
+    the target's 31 invariants were unencodable noise that `gen_invariants`
+    could never encode.
+
+    The discriminator is storage. A lifecycle state has to live somewhere
+    between transactions, so the enum must back a contract-level variable or a
+    struct field. Function parameters, return types and locals are excluded:
+    those are exactly the dispatch-tag shape.
+    """
+    stored = set(stored_type_names(text))
+    return [name for name in enum_types if name in stored]
+
+
+def _matching_brace(text: str, open_idx: int) -> int:
+    """Index just past the `}` closing the brace at *open_idx*."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(text)
+
+
 def _enum_members(body: str) -> list[str]:
     """Return the identifier members of an enum body, comments removed. (#2827)"""
     cleaned = _ENUM_COMMENT.sub("", body)
@@ -772,6 +860,12 @@ class _FileScan:
     # Enum *type* names declared in the file, so 14.3 can key its assignment /
     # guard patterns off the real types rather than literal State/Status. (#2815)
     state_enum_types: list[str] = field(default_factory=list)
+    # User-defined type names this file declares in a STORED position (a
+    # contract-level variable or a struct field). Not filtered to enums here:
+    # an enum is routinely declared in a library and stored by the contract
+    # that imports it, so the file that knows the name is not the file that
+    # knows it is state. `build_lifecycle` intersects across all scans. (#3470)
+    stored_types: list[str] = field(default_factory=list)
     # Q14
     has_timestamp: bool = False
     has_block_number: bool = False
@@ -925,6 +1019,9 @@ def scan_text(text: str, rel: str) -> _FileScan:
         result.state_enums.extend(
             f"{enum_name}.{member}" for member in _enum_members(m.group(2))
         )
+    # What this file stores. Q13 gates on the union across every scan, so a
+    # dispatch tag never becomes a lifecycle state. (#3470)
+    result.stored_types = stored_type_names(text)
 
     # Q14: Timing
     result.has_timestamp = bool(TIMING_TIMESTAMP.search(text))
@@ -1682,9 +1779,21 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
     # State enums found. entryFunctions is a *function-name* field, so an enum
     # value (which has no scanned entry function) leaves it empty rather than
     # mislabelling the file paths where the enum appears as functions. (#1766)
+    #
+    # Only enums that are STORED somewhere in the target. The set is taken
+    # across every scan rather than per file, because an enum is routinely
+    # declared in a library and stored by the contract that imports it. An enum
+    # nobody stores is a dispatch tag, and emitting a lifecycle state per tag is
+    # how "Terminal state 'SwapKind.GIVEN_IN' has no exit transitions" reached
+    # invariants.json about an argument value. (#3470)
+    stored: set[str] = set()
+    for s in scans:
+        stored.update(s.stored_types)
     enum_files: dict[str, list[str]] = {}
     for s in scans:
         for st in s.state_enums:
+            if st.split(".", 1)[0] not in stored:
+                continue
             enum_files.setdefault(st, []).append(s.path)
     for st_name in enum_files:
         states.append(LifecycleState(

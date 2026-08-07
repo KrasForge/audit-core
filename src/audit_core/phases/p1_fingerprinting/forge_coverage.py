@@ -13,10 +13,19 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import CoverageAnalysis, CoverageBranchEntry, SuiteCoverage
-from audit_core.runner import SANDBOX_VAR, log, run, save_raw, which
+from audit_core.runner import (
+    SANDBOX_VAR,
+    foundry_test_dir,
+    invalidate_build_info,
+    log,
+    run,
+    save_raw,
+    which,
+)
 from audit_core.untrusted import BuildGate, untrusted_build_gate
 
 PHASE = "1.5.1"
@@ -504,6 +513,161 @@ def _mtime(path: Path) -> int | None:
         return None
 
 
+# ── reconciling two producers over one artifact block (#3469) ──────────────
+
+
+def _as_coverage_dict(value: object) -> dict:
+    """A ``testCoverage`` block as a plain dict, whatever shape it arrives in."""
+    if isinstance(value, CoverageAnalysis):
+        return asdict(value)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _rows(block: dict, key: str) -> list:
+    value = block.get(key)
+    return list(value) if isinstance(value, list) else []
+
+
+def _branch_key(entry: object) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("contract") or "")
+    return str(getattr(entry, "contract", "") or "")
+
+
+def merge_test_coverage(
+    existing: object, incoming: CoverageAnalysis, source: str,
+) -> dict:
+    """Reconcile a new coverage result with whatever is already on disk.
+
+    ``forge_coverage`` and ``hardhat_coverage`` both own the ``testCoverage``
+    block of ``attack-surface.json`` and both used to assign it outright, so the
+    result was whichever ran last. On a Hardhat project carrying a Foundry
+    side-harness that meant forge's no-tests reading (17 zero-coverage
+    contracts) silently replaced hardhat's correct one (13, all interfaces), and
+    re-running hardhat flipped it back. p2 ``review_planning`` reads
+    ``untestedCriticalPaths``, so a whole review allocation could turn on
+    ordering. (#3469)
+
+    The rules, in order:
+
+    1. A degraded result never overwrites a real measurement. It is refused and
+       the refusal is recorded, so "forge could not measure" does not erase what
+       hardhat measured.
+    2. A real measurement always replaces a degraded one.
+    3. Two real measurements are **intersected**: a file counts as
+       zero-coverage only if every producer that could see it says so. Union
+       would let a producer that cannot see a file assert it is untested, which
+       is the bug in a different costume.
+    """
+    incoming_block = asdict(incoming)
+    incoming_block["source"] = source
+    prior = _as_coverage_dict(existing)
+    prior_source = str(prior.get("source") or "")
+
+    # Nothing meaningful on disk: an absent block, or one no producer claimed.
+    if not prior or not prior_source or prior_source == source:
+        return incoming_block
+
+    prior_degraded = bool(str(prior.get("degraded") or "").strip())
+    new_degraded = bool(str(incoming_block.get("degraded") or "").strip())
+
+    if new_degraded and not prior_degraded:
+        kept = dict(prior)
+        kept["reconciliation"] = (
+            f"kept the {prior_source} measurement; {source} ran but measured "
+            f"nothing ({incoming_block['degraded']})"
+        )
+        return kept
+    if prior_degraded and not new_degraded:
+        incoming_block["reconciliation"] = (
+            f"replaced a degraded {prior_source} result "
+            f"({prior.get('degraded')})"
+        )
+        return incoming_block
+    if prior_degraded and new_degraded:
+        incoming_block["reconciliation"] = (
+            f"both producers degraded; {prior_source} said "
+            f"{prior.get('degraded')!r}"
+        )
+        return incoming_block
+
+    # Two real measurements. Intersect the "this is untested" claims.
+    def _keep(key: str) -> list[str]:
+        mine = [str(x) for x in _rows(incoming_block, key)]
+        theirs = {str(x) for x in _rows(prior, key)}
+        return [x for x in mine if x in theirs]
+
+    prior_branch = {_branch_key(e) for e in _rows(prior, "lowBranchCoverage")}
+    merged = dict(incoming_block)
+    merged["zeroCoverage"] = _keep("zeroCoverage")
+    merged["untestedCriticalPaths"] = _keep("untestedCriticalPaths")
+    merged["untestedPrivilegedFunctions"] = _keep("untestedPrivilegedFunctions")
+    merged["lowBranchCoverage"] = [
+        e for e in _rows(incoming_block, "lowBranchCoverage")
+        if _branch_key(e) in prior_branch
+    ]
+    # A test suite either has adversarial tests or it does not; one producer
+    # finding them is enough.
+    merged["adversarialTestsExist"] = bool(
+        incoming_block.get("adversarialTestsExist")
+        or prior.get("adversarialTestsExist")
+    )
+    merged["source"] = "+".join(sorted({prior_source, source}))
+    dropped = len(_rows(incoming_block, "zeroCoverage")) - len(merged["zeroCoverage"])
+    merged["reconciliation"] = (
+        f"intersected the {prior_source} and {source} measurements: a file is "
+        f"reported untested only where both agree"
+        + (f". {dropped} {source} zero-coverage claim(s) the {prior_source} run "
+           f"contradicted were dropped" if dropped else "")
+    )
+    return merged
+
+
+#: A Solidity file `forge test` will collect. Foundry matches on the contract
+#: containing `test*` functions rather than the filename, but every real suite
+#: uses one of these conventions, and this is a "did the project bring ANY
+#: tests" question, not a collection oracle.
+_FORGE_TEST_SUFFIXES = (".t.sol", ".test.sol")
+
+
+def forge_test_files(repo: Path) -> list[str]:
+    """Repo-relative Solidity test files `forge coverage` has to work with.
+
+    `forge coverage` on a project with no `.sol` tests exits 0 and writes a
+    complete, well-formed LCOV listing every contract at 0%. Nothing in the
+    result distinguishes that from a thoroughly-untested project, so the run
+    was reported as a measurement: 17 zero-coverage contracts and 13 untested
+    critical paths on a target whose real (TypeScript) suite references the
+    core contract from 21 test files. Zero tests is UNKNOWN coverage, not zero.
+    (#3468)
+
+    Excludes audit-core's own generated harnesses: a scaffold this framework
+    wrote is not evidence the project tests itself.
+    """
+    root = Path(repo)
+    try:
+        test_root = foundry_test_dir(root)
+    except (OSError, ValueError):
+        test_root = root / "test"
+    seen: list[str] = []
+    for base in (test_root, root / "test", root / "tests"):
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.sol")):
+            name = path.name.lower()
+            if not name.endswith(_FORGE_TEST_SUFFIXES):
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if "audit-core" in rel or "/lib/" in f"/{rel}":
+                continue
+            if rel not in seen:
+                seen.append(rel)
+    return seen
+
+
 def run_forge_coverage(
     repo: Path,
     scope: dict,
@@ -553,6 +717,21 @@ def run_forge_coverage(
                 ["forge", "coverage", "--report", "lcov"],
                 cwd=repo,
                 timeout=600,
+            )
+        # `forge coverage` does not rewrite sources the way solidity-coverage
+        # does, so it cannot produce the "source map falls outside the cached
+        # source" failure directly. It is invalidated for the other half of the
+        # same problem: a coverage build is compiled under different settings
+        # than `forge build`, and `current_build_info_platform` picks the
+        # NEWEST build info across frameworks -- so on a Hardhat project
+        # carrying a Foundry side-harness (the reported target's exact shape)
+        # this run makes `out/build-info` the newest and points slither at a
+        # Foundry build of a Hardhat project. (#3474)
+        dropped = invalidate_build_info(repo)
+        if dropped:
+            _log(
+                f"dropped {', '.join(dropped)}: a coverage build is not a "
+                f"normal build, so the next slither run must recompile"
             )
         # Keep the LCOV run's own output. It used to be discarded entirely, so
         # an environmental failure — no egress to fetch the pragma-matching
@@ -615,6 +794,36 @@ def run_forge_coverage(
         degraded = gate.reason
         _log(gate.reason)
 
+    # A run that collected no test cannot have measured anything, however
+    # well-formed its report is. The existing "coverage is UNKNOWN" guards below
+    # key on `degraded` (the command failed) or on `not records` (nothing
+    # parsed), and a no-tests run satisfies neither: forge exits 0 and the LCOV
+    # parses cleanly into a full set of records that are all 0%. (#3468)
+    #
+    # Both halves are required. "No test file where I looked" alone is not
+    # enough -- a suite can live somewhere this does not know to look, and if it
+    # ran, some record will be non-zero and the measurement is real. "Everything
+    # is 0%" alone is not enough either: it is exactly what a genuinely
+    # untested project looks like. Together they are the reported shape, and
+    # nothing else produces it.
+    test_files = forge_test_files(repo)
+    all_zero = bool(records) and all(_is_zero_coverage(r) for r in records)
+    if all_zero and not test_files and not degraded:
+        rel_dir = "test/"
+        with contextlib.suppress(OSError, ValueError):
+            rel_dir = foundry_test_dir(repo).relative_to(Path(repo)).as_posix() + "/"
+        degraded = (
+            f"no Solidity test file under {rel_dir}: forge coverage compiled "
+            f"{len(records)} contract(s) and ran no test, so every 0% it "
+            f"reported is UNMEASURED, not measured zero"
+        )
+        _log(degraded)
+        # Drop the records rather than classify them. A populated
+        # `zeroCoverage` is what `find_untested_critical_paths` and p2
+        # `review_planning` amplify into "path has no test coverage" across
+        # every core contract.
+        records = []
+
     # Classify coverage
     zero_cov = classify_zero_coverage(records)
     low_branch = classify_low_branch(records)
@@ -641,6 +850,10 @@ def run_forge_coverage(
         untestedCriticalPaths=untested_critical,
         untestedPrivilegedFunctions=untested_privileged,
         adversarialTestsExist=adversarial,
+        source="forge",
+        # The degradation used to live only in the raw analysis text, so the
+        # artifact a consumer reads carried no marker at all. (#3468)
+        degraded=degraded or "",
     )
 
     # Save raw summary. An empty result whose cause is a tool that could not run
