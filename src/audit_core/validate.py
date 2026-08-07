@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
 
+from audit_core.exploit_chaining import canonical_severity
 from audit_core.init import PHASE_DIRS
 
 
@@ -378,14 +379,14 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     # (`_check_findings_invariants`) but was wired only into the pack subtree
     # path, and `_check_template_shapes` compares these arrays at the JSON
     # *category* level only, so elements were never inspected. (#2470)
-    issues += _check_p4_ledger(
+    issues += _check_findings_ledger(
         art("p4_manual_review", "findings.json"),
         "p4_manual_review/findings.json", "findings", locator="id",
         blank_severity="error",
         blank_message="empty id: p6/p7/p8 reference a finding by its id",
         check_line=True,
     )
-    issues += _check_p4_ledger(
+    issues += _check_findings_ledger(
         art("p4_manual_review", "suspicious-sites.json"),
         "p4_manual_review/suspicious-sites.json", "sites", locator="file",
         # A site is allowed to be located by `function`/`reason` alone (that is
@@ -394,7 +395,7 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
         blank_severity="warning",
         blank_message="empty file: a site with no location cannot be tested",
     )
-    issues += _check_p4_ledger(
+    issues += _check_findings_ledger(
         art("p4_manual_review", "exploit-candidates.json"),
         "p4_manual_review/exploit-candidates.json", "candidates",
         locator="findingId",
@@ -403,6 +404,17 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
         blank_severity="warning",
         blank_message="empty findingId: the candidate cannot be traced back "
                       "to its finding",
+    )
+    # The graded ledger. `validate` never opened `p7_severity_triage/` at all,
+    # so the artefact p8, the SARIF export, `doctor` and the p9 fix set all
+    # consume was the only findings ledger with no element-level check. (#3447)
+    issues += _check_findings_ledger(
+        art("p7_severity_triage", "triaged-findings.json"),
+        "p7_severity_triage/triaged-findings.json", "findings", locator="id",
+        blank_severity="error",
+        blank_message="empty id: p8, the SARIF export and p9 all reference a "
+                      "triaged finding by its id",
+        check_final_severity=True,
     )
 
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
@@ -455,7 +467,7 @@ _ANALYZER_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
 _REPORT_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
 
 
-def _check_p4_ledger(
+def _check_findings_ledger(
     data: object,
     rel: str,
     key: str,
@@ -464,14 +476,24 @@ def _check_p4_ledger(
     blank_severity: str,
     blank_message: str,
     check_line: bool = False,
+    check_final_severity: bool = False,
 ) -> list[ValidationIssue]:
-    """Element-level invariants for one hand-appended Phase-4 ledger array.
+    """Element-level invariants for one hand-appended findings ledger array.
 
     The 4C recorders load-and-append *raw* rows and hand-editing these files is
     the norm, so a corrupt element survives every later ``add_*`` and travels on
     into p6/p7/p8. Shared by findings / suspicious-sites / exploit-candidates so
     the three ledgers stay checked identically. An absent or ``null`` array is
     the legitimate "nothing recorded yet" case, not a violation. (#2470)
+
+    Also applied to ``p7_severity_triage/triaged-findings.json``, which was the
+    one findings ledger in the pipeline with no element-level check at all --
+    `validate` never opened `p7_severity_triage/`. That is where the severity
+    ladder is DECIDED, and six consumers read it: p8 report prep, the SARIF
+    export, `doctor`'s two joins, the p9 fix set. A `severity: "undetermined"`
+    that errors in a p4 row travelled one phase and became invisible.
+    ``check_final_severity`` adds the p7-only rule the p4 form cannot have.
+    (#3447)
     """
     issues: list[ValidationIssue] = []
     if not isinstance(data, dict):
@@ -499,12 +521,46 @@ def _check_p4_ledger(
 
         # An unset severity is the recorder's default — the auditor simply has
         # not graded it yet — so only a *filled* one is held to the ladder.
-        sev = str(row.get("severity") or "").strip().lower()
+        raw_sev = str(row.get("severity") or "").strip()
+        sev = canonical_severity(raw_sev)
         if sev and sev not in _REPORT_SEVERITIES:
             issues.append(ValidationIssue(
                 "error", rel, f"{where}.severity",
                 f"invalid severity {row['severity']!r}",
             ))
+        # A label that needed folding is ACCEPTED and reported. The check
+        # lowercased before comparing, so mixed case was invisible by
+        # construction, and `_REPORT_SEVERITIES` listed `info` and
+        # `informational` as two separate valid members — so the validator
+        # certified a nine-spelling file rather than catching it, and p7's
+        # ladder then rejected one of the two spellings outright. (#3450)
+        elif sev and raw_sev != sev:
+            issues.append(ValidationIssue(
+                "warning", rel, f"{where}.severity",
+                f"severity {raw_sev!r} recorded; the canonical spelling of this "
+                f"tier is {sev!r}. Two spellings of one tier become two rows "
+                f"downstream, and `info` is off the phase-7 ladder entirely",
+            ))
+
+        # p7 only: `finalSeverity` is what every downstream consumer resolves
+        # to, so an off-ladder value there is as bad as an off-ladder
+        # `severity` -- and worse, it is the value that wins. (#3447)
+        if check_final_severity:
+            raw_final = str(row.get("finalSeverity") or "").strip()
+            final = canonical_severity(raw_final)
+            if final and final not in _REPORT_SEVERITIES:
+                issues.append(ValidationIssue(
+                    "error", rel, f"{where}.finalSeverity",
+                    f"invalid finalSeverity {row['finalSeverity']!r}",
+                ))
+            elif final and sev and final != sev:
+                issues.append(ValidationIssue(
+                    "warning", rel, f"{where}.finalSeverity",
+                    f"finalSeverity {raw_final!r} contradicts severity "
+                    f"{raw_sev!r}. Consumers that read `severity` directly get "
+                    f"the pre-calibration grade; re-run "
+                    f"severity-decisions-apply so the record carries one answer",
+                ))
 
         line = row.get("line")
         if check_line and line is not None and (

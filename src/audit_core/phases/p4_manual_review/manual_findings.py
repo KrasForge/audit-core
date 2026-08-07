@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
+from audit_core.exploit_chaining import canonical_severity
 from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
@@ -468,7 +469,13 @@ def _add_finding_locked(
         # A brand-new finding defaults to "open"; a re-touch that does not
         # mention status leaves the stored value alone. (#2351)
         "status": status if status is not None else ("open" if idx is None else None),
-        "severity": severity,
+        # Folded to one spelling per tier ON WRITE, which is the only place it
+        # can be fixed once. 83 findings reached p7 in nine spellings of five
+        # tiers (`Low`/`low`, `Informational`/`informational`/`info`), `validate`
+        # certified every one of them, and p7's ladder then rejected `info`
+        # outright -- so four findings graded at the lowest VALID tier were
+        # handled like the non-payable `qa`/`invalid` labels. (#3450)
+        "severity": canonical_severity(severity) if severity is not None else None,
         "title": title,
         "file": file,
         "line": line,

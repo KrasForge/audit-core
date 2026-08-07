@@ -14,6 +14,8 @@ from audit_core.models import (
 )
 from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
     _impact_enum,
+    _ladder_rank,
+    _norm_sev,
     apply_edge_case_adjustments,
     apply_platform_overrides,
     apply_sherlock_loss_floor,
@@ -1747,3 +1749,31 @@ class TestRecordKindSeparatesFindingsFromBookkeeping:
         ])
         assert len(tf.findings) == 3
         assert [f.id for f in tf.realFindings] == ["CAND-001"]
+
+
+class TestInfoIsInformational:
+    """#3449 — `_norm_sev` only lowercased, so `info` survived beside
+    `informational` as a second bucket, and `info` is off the ladder entirely."""
+
+    def test_the_alias_folds(self):
+        assert _norm_sev("info") == "informational"
+        assert _norm_sev("Informational") == "informational"
+        assert _norm_sev("INFO") == "informational"
+
+    def test_it_is_now_on_the_ladder(self):
+        # `_ladder_rank("info")` was None, which put four findings graded at the
+        # lowest VALID tier in the same class as `qa` and `invalid`: they could
+        # not satisfy the chain-escalation rule and any `max` over ranks dropped
+        # them.
+        assert _ladder_rank("info") == _ladder_rank("informational") == 0
+
+    def test_the_deliberately_offladder_labels_stay_off(self):
+        # `qa` (Code4rena/CodeHawks) and `invalid` (Sherlock) are below the
+        # reporting bar, not aliases of a tier. (#2213, #2217)
+        assert _ladder_rank("qa") is None
+        assert _ladder_rank("invalid") is None
+        assert _ladder_rank("undetermined") is None
+
+    def test_the_ordinary_tiers_are_unchanged(self):
+        assert _ladder_rank("critical") > _ladder_rank("high")
+        assert _ladder_rank("low") > _ladder_rank("informational")
