@@ -52,6 +52,14 @@ _PLATFORM_HOSTS: tuple[tuple[str, str], ...] = tuple(
             ("codehawks.com", "codehawks"),
             ("cantina.xyz", "cantina"),
             ("code4rena.com", "code4rena"),
+            # Code4rena's contest pages -- every contest of the 2021-2023 era,
+            # and the host C4 still redirects from -- live on `code423n4.com`.
+            # Its absence made `detect_platform` return "" for a C4 engagement,
+            # which is not a cosmetic blank: the slug picks the p7 severity
+            # rubric, so `_rubric_code4rena` never ran and the final grades came
+            # out on audit-core's internal ladder, reporting 9 Critical and 7
+            # Low -- two tiers Code4rena does not have. (#3441)
+            ("code423n4.com", "code4rena"),
             ("sherlock.xyz", "sherlock"),
             ("immunefi.com", "immunefi"),
             ("hackenproof.com", "hackenproof"),
@@ -138,24 +146,52 @@ def normalize_repo_url(url: str) -> str:
     return url.rstrip("/")
 
 
+#: Names a caller may pass to ``--platform``, mapped to the slug the p7 rubric
+#: engine keys on. Mirrors p7's own ``_PLATFORM_ALIASES`` so ``c4`` works in
+#: both places. (#3441)
+PLATFORM_ALIASES: dict[str, str] = {
+    "code4rena": "code4rena", "c4": "code4rena", "code423n4": "code4rena",
+    "cantina": "cantina",
+    "codehawks": "codehawks", "cyfrin": "codehawks",
+    "sherlock": "sherlock",
+    "immunefi": "immunefi",
+    "hackenproof": "hackenproof",
+    "hats": "hats",
+    "secure3": "secure3",
+    "private": "private",
+}
+
+
+def normalise_platform(raw: str) -> str:
+    """A caller-supplied platform name as a rubric slug, or ``""``. (#3441)"""
+    key = _as_str(raw).lower().replace(" ", "").replace("-", "")
+    return PLATFORM_ALIASES.get(key, "")
+
+
 def build_engagement_source(
-    competition_url: str, repo_url: str = "",
+    competition_url: str, repo_url: str = "", platform: str = "",
 ) -> EngagementSource:
     """Build the ``EngagementSource`` model from the two links.
 
     ``competition_url`` is the entry point (recorded verbatim, credentials
     scrubbed); ``repo_url`` is optional ("if available") and canonicalised.
+    ``platform`` overrides host detection: when detection misses there was no
+    way to set the slug at all short of hand-editing scope.json, and nothing in
+    the run said to -- p7 logged `platform ''` at INFO and graded every finding
+    against no rubric anyway. (#3441)
     """
     comp = redact(_as_str(competition_url))
+    override = normalise_platform(platform)
     return EngagementSource(
         competitionUrl=comp,
-        platform=detect_platform(comp),
+        platform=override or detect_platform(comp),
         repositoryUrl=normalize_repo_url(repo_url),
     )
 
 
 def record_engagement_source(
     scope: dict | None, competition_url: str, repo_url: str = "",
+    platform: str = "",
 ) -> dict:
     """Merge a ``source`` block into a (possibly empty) scope dict.
 
@@ -166,7 +202,7 @@ def record_engagement_source(
     to its nested ``engagement`` / ``target`` blocks, is left untouched.
     """
     scope = dict(scope) if isinstance(scope, dict) else {}
-    src = build_engagement_source(competition_url, repo_url)
+    src = build_engagement_source(competition_url, repo_url, platform)
 
     # Merge the source block field-by-field rather than replacing it wholesale.
     # The documented two-step workflow — record the competition link first, then
@@ -223,6 +259,7 @@ def run_engagement_source(
     competition_url: str,
     repo_url: str = "",
     *,
+    platform: str = "",
     output_dir: Path | None = None,
 ) -> dict:
     """Phase 0.0 entry point — record the engagement source into ``scope``.
@@ -239,7 +276,8 @@ def run_engagement_source(
             "engagement_source needs at least a competition URL or a repo URL",
         )
     _log("recording engagement source (bounty competition link and repo link)")
-    merged = record_engagement_source(scope, competition_url, repo_url)
+    merged = record_engagement_source(
+        scope, competition_url, repo_url, platform)
     source = merged.get("source", {})
     _log(
         f"competition={source.get('competitionUrl') or '(none)'} "
