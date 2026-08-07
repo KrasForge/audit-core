@@ -309,7 +309,11 @@ class TestInjection:
             source_text=HARDWIRED, execute=False,
         )
         assert result["generated"] is False
-        assert "hard-wires its token" in result["skippedReason"]
+        # The reason states what was CHECKED, not a fact about the target: the
+        # old wording asserted "no external function takes an asset/token
+        # address" about a contract with two of them in one signature. (#3527)
+        assert "could not determine" in result["skippedReason"]
+        assert "UNDECIDED" in result["skippedReason"]
         assert result["summary"]["verdict"].startswith("not run")
 
     def test_finds_the_public_ledger(self) -> None:

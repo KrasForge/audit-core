@@ -53,7 +53,7 @@ from dataclasses import asdict, dataclass
 from itertools import product
 from pathlib import Path
 
-from audit_core.dyn_dedupe import dedupe_dynamic_results
+from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.models import (
     ActionStep,
     DynamicAnalysisResults,
@@ -808,6 +808,17 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
                    f"{s.get('adversarialPayoff')} (delta {s.get('profitDelta')}); "
                    f"{s.get('assumption', '')}"))))
     data["testRuns"] = runs
+    # A tool that decided nothing must leave a NAMED trace, and `degraded`
+    # must follow: zero runs is by definition a degraded result, and
+    # `testRuns: 0` beside `degraded: false` is the one shape the p5 skill says
+    # must never read as clean. (#3528, #3529)
+    if not (result.get("testRuns") or result.get("violations")
+            or result.get("provenProperties") or result.get("strategies")):
+        return record_undecided(
+            data, "incentive-simulation",
+            str(result.get("skippedReason") or result.get("notes")
+                or "no property was checked"),
+            lane="adversarial")
     # Idempotent: folding the same run twice (halmos_check then
     # formal_verify, or a re-run while tuning) must not duplicate a
     # violation or a proven property. (#2254, #2295)

@@ -526,9 +526,10 @@ class TestFoundryCampaign:
             stdout = stderr = ""
 
         monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Red())
-        verdicts, note = mt._run_foundry_campaign(tmp_path, [self._mut()], 10)
+        verdicts, note, _ = mt._run_foundry_campaign(tmp_path, [self._mut()], 10)
         assert verdicts == {}
-        assert "not green" in note
+        assert "not usable" in note
+        assert "red suite every mutant reads as killed" in note
 
     def test_generated_harnesses_are_excluded_from_the_baseline(self):
         """p5 regression properties and p6 PoCs are SUPPOSED to fail, so leaving
@@ -586,7 +587,7 @@ class TestFoundryCampaign:
         monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Green())
         muts = [self._mut(id=f"M{i:04d}", file="src/V.sol", line=1)
                 for i in range(10)]
-        _, note = mt._run_foundry_campaign(tmp_path, muts, 3)
+        _, note, _ = mt._run_foundry_campaign(tmp_path, muts, 3)
         assert "SAMPLED" in note
         assert "max_mutants=0" in note
 

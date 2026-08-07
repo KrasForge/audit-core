@@ -4128,6 +4128,13 @@ class MutationResults(_Artefact):
     timeout: int = 0
     uncovered: int = 0
     mutationScore: float | None = None
+    #: How many tests the *unmutated* baseline `forge test` actually executed.
+    #: ``0`` is refused before any mutant is scored — every run would "pass",
+    #: every mutant would read as surviving, and the campaign would report a 0%
+    #: kill rate that measured nothing. ``None`` means the count could not be
+    #: read from forge's output, which is a caveat on the score, not a zero.
+    #: (#3530)
+    baselineTestsExecuted: int | None = None
     mutants: list[Mutant] = field(default_factory=list)
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
@@ -4216,6 +4223,11 @@ class InvariantKillRate(_Artefact):
     mutantsPlanned: int = 0
     mutantsScored: int = 0
     mutantsKilled: int = 0
+    #: How many harness tests the *unmutated* baseline run executed. A campaign
+    #: whose baseline executed nothing scores every mutant as surviving, which
+    #: reads as a 0% kill rate rather than as the empty run it is, so the count
+    #: travels with the score. (#3530)
+    baselineTestsExecuted: int = 0
     #: killed / scored. ``None`` when nothing was executed — the difference
     #: between "our invariants kill 0%" and "we never measured".
     invariantKillRate: float | None = None

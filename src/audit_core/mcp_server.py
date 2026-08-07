@@ -4910,6 +4910,10 @@ async def consolidate_invariants(
         # source text is what the structural family is instantiated against.
         "findings": _upstream(o, "p4_manual_review", "findings.json"),
         "source_text": "\n".join(t for _p, t in gather_sources(r)),
+        # Defence in depth for #3506: the apply RECEIPT carries the expressions
+        # even when the write-back to invariants.json regressed. (#3526)
+        "invariant_expression_apply": _upstream(
+            o, "p2_threat_modeling", "invariant-expression-apply.json"),
     }
     result = run_consolidate_invariants(r, sources, output_dir=p5)
     return await _write_and_return(

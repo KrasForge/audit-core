@@ -4911,6 +4911,13 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
             None, output_dir / "p4_manual_review" / "findings.json", None,
             "findings.json"),
         "source_text": "\n".join(t for _p, t in gather_sources(repo)),
+        # Defence in depth for #3506: the apply RECEIPT carries the expressions
+        # even when the write-back to invariants.json regressed. Two independent
+        # failures had to line up, and each is silent alone. (#3526)
+        "invariant_expression_apply": _load_json(
+            None,
+            output_dir / "p2_threat_modeling" / "invariant-expression-apply.json",
+            None, "invariant-expression-apply.json"),
     }
     result = run_consolidate_invariants(repo, sources, output_dir=p5_dir)
     _emit(p5_dir / "invariants-consolidated.json", result.to_dict(), markdown=True)

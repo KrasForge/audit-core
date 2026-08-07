@@ -165,6 +165,73 @@ def _entries(data: object, key: str) -> list[dict]:
     return [e for e in got if isinstance(e, dict)] if isinstance(got, list) else []
 
 
+def merge_expression_receipt(data: object, receipt: object) -> dict:
+    """p2 ``invariants.json`` with the apply RECEIPT's expressions folded in.
+
+    Defence in depth for #3506, which is the same failure this module's own
+    docstring records ("983 invariants carried 2 expressions, so Phase 5 encoded
+    0 of 2705 properties"). On one target p2 authored 67 compilable expressions,
+    `apply_invariant_expressions` reported `applied: 67, inserted: 67`, and they
+    landed only in `invariant-expression-apply.json` -- so `consolidate` saw 1
+    of 59 machine-checkable and `formal_verify` said "0 of 59 carried a
+    machine-checkable expression". Technically true, causally wrong: the
+    expressions were on disk, in the same directory, written by the tool whose
+    job is to author them. Read by hand and encoded they produced 99 executable
+    properties, 99 decided.
+
+    Two independent failures had to line up, and each is silent alone. #3506
+    fixes the write; this fixes the read, so the properties survive the next
+    time the write regresses. The receipt is authoritative for `expression`;
+    `invariants.json` is authoritative for everything else. (#3526)
+    """
+    if not isinstance(data, dict):
+        data = {}
+    by_id = _receipt_expressions(receipt)
+    if not by_id:
+        return dict(data)
+    out = dict(data)
+    for family in ("accounting", "authorization", "lifecycle", "economic"):
+        rows = out.get(family)
+        if not isinstance(rows, list):
+            continue
+        merged = []
+        for row in rows:
+            if not isinstance(row, dict):
+                merged.append(row)
+                continue
+            row = dict(row)
+            expr = by_id.get(_text(row.get("id")))
+            if expr and not _text(row.get("expression")):
+                row["expression"] = expr
+            merged.append(row)
+        out[family] = merged
+    return out
+
+
+def _receipt_expressions(receipt: object) -> dict[str, str]:
+    """``{invariantId: expression}`` from an apply receipt. Never raises."""
+    if not isinstance(receipt, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in ("applied", "inserted"):
+        for row in receipt.get(key) or []:
+            if not isinstance(row, dict):
+                continue
+            inv_id = _text(row.get("invariantId"))
+            expr = _text(row.get("expression"))
+            if inv_id and expr:
+                out.setdefault(inv_id, expr)
+    proposals = receipt.get("proposals")
+    if isinstance(proposals, dict):
+        for inv_id, fields in proposals.items():
+            if not isinstance(fields, dict):
+                continue
+            expr = _text(fields.get("expression"))
+            if expr:
+                out.setdefault(_text(inv_id), expr)
+    return out
+
+
 def from_p2_invariants(data: object) -> list[Candidate]:
     """p2 ``invariants.json`` — family-keyed lists, so there is no ``invariants`` key."""
     out: list[Candidate] = []
@@ -522,7 +589,11 @@ def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
         sources.get("findings"), str(sources.get("source_text") or ""))
     candidates += from_p6_violated(sources.get("validated_findings"))
     candidates += from_p4_untested(sources.get("untested_invariants"))
-    candidates += from_p2_invariants(sources.get("invariants"))
+    # The receipt's expressions are merged over the p2 records BEFORE the
+    # candidates are built, so a write-back that regressed does not cost the
+    # whole generated-suite lane. (#3506, #3526)
+    candidates += from_p2_invariants(merge_expression_receipt(
+        sources.get("invariants"), sources.get("invariant_expression_apply")))
     candidates += from_p5_derivation(sources.get("invariant_derivation"))
     candidates += from_temporal_invariants(sources.get("temporal_invariants"))
 
