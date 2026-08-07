@@ -26,7 +26,13 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     find_untested_critical_paths,
     find_untested_privileged_functions,
 )
-from audit_core.runner import log, sandboxed_argv, save_raw, which
+from audit_core.runner import (
+    invalidate_build_info,
+    log,
+    sandboxed_argv,
+    save_raw,
+    which,
+)
 from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "1.5.2"
@@ -404,6 +410,23 @@ def run_hardhat_coverage(
         # behind — can be told apart from one this run wrote. (#3065)
         pre_mtime = _mtime(json_path)
         result = _run_hardhat_coverage(repo, timeout=900)
+        # Whatever the outcome, the build cache is now describing INSTRUMENTED
+        # sources: solidity-coverage rewrites every `.sol` in place, compiles,
+        # and restores the originals, so `artifacts/` survives with source maps
+        # for text that is no longer on disk -- and NEWER than the sources, so
+        # every mtime freshness check reads it as maximally current. p1 runs
+        # coverage and p3 runs slither, so on the ordinary pipeline order
+        # slither died with `InvalidCompilation: ... falls outside the cached
+        # source` and contributed 0 findings while 73 other detectors reported
+        # normally. Invalidated unconditionally: a run that failed part-way
+        # through instrumentation leaves the same wrong artifacts. (#3474)
+        dropped = invalidate_build_info(repo)
+        if dropped:
+            _log(
+                f"dropped {', '.join(dropped)}: the build cache now describes "
+                f"coverage-instrumented sources, so the next slither run must "
+                f"recompile"
+            )
         save_raw(output_dir, "hardhat-coverage-stdout", result.stdout)
         if result.stderr:
             save_raw(output_dir, "hardhat-coverage-stderr", result.stderr)

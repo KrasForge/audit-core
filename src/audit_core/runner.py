@@ -694,6 +694,46 @@ _MTIME_SKIP_DIRS = frozenset({
 SLITHER_FORCE_COMPILE_VAR = "AUDIT_CORE_SLITHER_FORCE_COMPILE"
 
 
+def invalidate_build_info(repo: Path | str) -> list[str]:
+    """Delete *repo*'s build-info so the next slither run recompiles. (#3474)
+
+    A coverage run is the one build whose staleness mtimes cannot express.
+    ``solidity-coverage`` instruments every ``.sol`` in place, compiles, then
+    restores the originals -- so what survives is an ``artifacts/`` + ``cache/``
+    whose source maps describe the *instrumented* text, which is longer than
+    what is now on disk. The artifacts are NEWER than the sources, so
+    :func:`current_build_info_platform` reads them as maximally fresh, passes
+    ``--ignore-compile``, and crytic-compile hands slither an offset past the
+    end of the real file::
+
+        InvalidCompilation: Source map for 'contracts/ITempusPool.sol' falls
+        outside the cached source.
+
+    p1 runs coverage and p3 runs slither, so this is the ordinary pipeline
+    order: on the reported target slither contributed 0 of the phase's findings
+    while 73 other detectors reported normally, and only a `degradedTools` row
+    distinguished it from a clean pass.
+
+    Deleting the build info rather than setting a force-compile env var,
+    because the wrong artifacts are wrong for every consumer and every later
+    process, not only for the slither call that happens to look next.
+
+    Returns the directories removed, for the caller to log.
+    """
+    repo = Path(repo)
+    removed: list[str] = []
+    for directory in _BUILD_INFO_DIRS:
+        target = repo / directory
+        if not target.is_dir():
+            continue
+        try:
+            shutil.rmtree(target)
+        except OSError:
+            continue
+        removed.append(directory)
+    return removed
+
+
 def _newest_mtime(paths: Iterable[Path]) -> float:
     """Newest mtime among *paths*, or ``0.0`` when there are none/unreadable."""
     newest = 0.0
@@ -1084,13 +1124,30 @@ def run_slither_json(
     keeps stdout, stderr *and* the JSON, so a parse regression can still be
     diagnosed after the fact. (#3311)
     """
-    with tempfile.TemporaryDirectory(prefix="audit-core-slither-") as tmp:
-        report = Path(tmp) / "slither.json"
-        result = run(cmd + ["--json", str(report)], cwd=repo, timeout=timeout)
-        try:
-            raw_json = report.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            raw_json = ""
+    result, raw_json = _slither_once(cmd, repo, timeout)
+
+    # A stale-cache failure is recoverable, and the message says so precisely.
+    # `invalidate_build_info` stops audit-core's OWN coverage runs poisoning the
+    # cache (#3474), but a target can arrive with one already poisoned -- the
+    # operator ran `npx hardhat coverage` before handing it over, or a previous
+    # audit-core version left it. Retrying blind would be wrong; retrying on
+    # this exact signature is not, because it names the cause.
+    # `getattr`, not `result.returncode`: `run` is monkeypatched in several
+    # callers' tests with a stand-in that carries only the streams, and a
+    # recovery path must never be the thing that raises.
+    if getattr(result, "returncode", 0) != 0 and _is_stale_cache_failure(result):
+        dropped = invalidate_build_info(repo)
+        log("slither", (
+            f"build cache describes sources that are no longer on disk "
+            f"(dropped {', '.join(dropped) or 'nothing'}); recompiling and "
+            f"retrying once"
+        ))
+        # Without the flags the freshness check produced, so the retry compiles.
+        retry = [a for a in cmd if a not in ("--ignore-compile",)]
+        retry = _drop_force_framework(retry)
+        result, raw_json = _slither_once(retry, repo, timeout)
+        cmd = retry
+
     save_raw(output_dir, raw_name, "\n".join((
         result.stdout or "",
         "--- stderr ---",
@@ -1099,6 +1156,54 @@ def run_slither_json(
         raw_json,
     )))
     return result, raw_json
+
+
+def _slither_once(
+    cmd: list[str], repo: Path, timeout: int,
+) -> tuple[subprocess.CompletedProcess, str]:
+    with tempfile.TemporaryDirectory(prefix="audit-core-slither-") as tmp:
+        report = Path(tmp) / "slither.json"
+        result = run(cmd + ["--json", str(report)], cwd=repo, timeout=timeout)
+        try:
+            raw_json = report.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_json = ""
+    return result, raw_json
+
+
+#: crytic-compile's own wording when a cached source map outruns the file it
+#: claims to describe. Matched on the message rather than the exception type
+#: because it reaches us as subprocess output, not as a Python exception.
+_STALE_CACHE_RE = re.compile(
+    r"falls outside the cached source|InvalidCompilation", re.IGNORECASE)
+
+
+def _is_stale_cache_failure(result: object) -> bool:
+    """Whether a slither run died because its build cache is stale. (#3474)"""
+    blob = " ".join(
+        str(getattr(result, stream, "") or "") for stream in ("stdout", "stderr")
+    )
+    return bool(_STALE_CACHE_RE.search(blob))
+
+
+def _drop_force_framework(cmd: list[str]) -> list[str]:
+    """*cmd* without ``--compile-force-framework <name>``.
+
+    It only ever rides along with ``--ignore-compile`` (see
+    :func:`slither_compile_flags`), so dropping one without the other would pin
+    the retry to a framework chosen for a build that no longer exists.
+    """
+    out: list[str] = []
+    skip = False
+    for arg in cmd:
+        if skip:
+            skip = False
+            continue
+        if arg == "--compile-force-framework":
+            skip = True
+            continue
+        out.append(arg)
+    return out
 
 
 # ── diagnosing a failed run that said nothing (#3311) ───────────────────────

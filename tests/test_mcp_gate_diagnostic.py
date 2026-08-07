@@ -208,10 +208,34 @@ class TestPerSessionPhase:
         self._call("set_phase", {"phase": "p3"}, a)
         self._call("set_phase", {"phase": "p5"}, b)
 
-        # `scan_all` is p3 — absent from the shared registry, which now holds p5.
-        assert "scan_all" not in m.mcp._tool_manager._tools
-        # …yet A is entitled to it, so it dispatches from the snapshot.
+        # Since #3473 the registry is the UNION, so A's p3 tool is still
+        # ADVERTISED after B moves -- B can no longer make A read "this phase
+        # exposes no tools" and skip the work.
+        assert "scan_all" in m.mcp._tool_manager._tools
+        # …and A is entitled to it, so the call goes through.
         self._call("scan_all", {"repo": "/tmp"}, a)
+
+    def test_the_union_does_not_widen_what_a_session_may_call(self) -> None:
+        """Over-advertising is only safe because enforcement is unchanged: B's
+        p5 tool is now in A's listing, and A still cannot call it. (#3473)"""
+        a, b = _FakeCtx(_FakeSession("A")), _FakeCtx(_FakeSession("B"))
+        self._call("set_phase", {"phase": "p3"}, a)
+        self._call("set_phase", {"phase": "p5"}, b)
+
+        assert "certora_prep" in m.mcp._tool_manager._tools   # advertised…
+        with pytest.raises(ToolError) as exc:                  # …but refused
+            self._call("certora_prep", {"repo": "/tmp"}, a)
+        assert "gated out of the active phase" in str(exc.value)
+
+    def test_a_session_is_never_advertised_less_than_its_own_phase(self) -> None:
+        # The property that matters: whatever any other session does, every
+        # tool in my phase stays in the listing I am served.
+        a = _FakeCtx(_FakeSession("A"))
+        self._call("set_phase", {"phase": "p3"}, a)
+        mine = set(m.mcp._tool_manager._tools)
+        for phase in ("p5", "p8", "p0"):
+            self._call("set_phase", {"phase": phase}, _FakeCtx(_FakeSession(phase)))
+            assert mine <= set(m.mcp._tool_manager._tools)
 
     def test_a_tool_outside_the_callers_own_phase_is_still_refused(self) -> None:
         a = _FakeCtx(_FakeSession("A"))
@@ -243,10 +267,13 @@ class TestPerSessionPhase:
         result = self._call("set_phase", {"phase": "p5"}, b)
 
         assert result["otherSessionPhases"], "divergence must be surfaced"
-        warning = result["warning"]
-        # Honest about which half is fixed.
-        assert "judged against" in warning
-        assert "one shared registry" in warning
+        note = result["note"]
+        # Since #3473 the listing is the union, so the honest statement is that
+        # this call cannot narrow another session's surface -- not a warning
+        # that it just did.
+        assert "union of every session" in note
+        assert "cannot narrow" in note
+        assert "warning" not in result
 
     def test_no_warning_when_every_session_agrees(self) -> None:
         a, b = _FakeCtx(_FakeSession("A")), _FakeCtx(_FakeSession("B"))
@@ -305,7 +332,10 @@ class TestPerSessionPhase:
         self._call("set_phase", {"phase": "p9"}, b)
         seen = self._call("list_tool_groups", {}, a)
         assert seen["activeGroups"] == ["p3"], "A must be told it is on p3"
-        assert seen["advertisedGroups"] == ["p9"], "and that the listing is p9"
+        # The listing is the UNION since #3473, so A's own p3 tools are still
+        # advertised -- which is the whole point: A can never be told its phase
+        # is empty because B moved.
+        assert seen["advertisedGroups"] == ["p3", "p9"]
         assert "note" in seen
 
     def test_list_tool_groups_is_quiet_when_the_listing_agrees(self) -> None:

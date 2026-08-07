@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,11 +21,16 @@ from audit_core.runner import (
     SANDBOX_REFUSED_RC,
     SANDBOX_VAR,
     SKIP_TOOLS_REASON,
+    _drop_force_framework,
     _group_timeout_binary,
+    _is_stale_cache_failure,
     child_env,
+    invalidate_build_info,
     result_skip_reason,
     run,
+    run_slither_json,
     save_raw,
+    slither_compile_flags,
     tool_envelope,
     tool_skip_reason,
     which,
@@ -548,3 +554,116 @@ def test_save_raw_writes_utf8_bytes_regardless_of_locale(tmp_path: Path):
 
     raw = (tmp_path / "raw" / "doc-recon.txt").read_bytes()
     assert raw == "README — em dash".encode()
+
+
+# ── #3474 — a coverage run poisons the build cache ────────────────────────
+
+
+class TestBuildCacheInvalidation:
+    """solidity-coverage instruments every `.sol` in place, compiles, and
+    restores the originals, so `artifacts/` survives describing text that is no
+    longer on disk -- and NEWER than the sources, so every mtime freshness check
+    reads it as maximally current. p1 runs coverage and p3 runs slither, so on
+    the ordinary pipeline order slither died with `InvalidCompilation` and
+    contributed 0 findings while 73 other detectors reported normally."""
+
+    def _built(self, tmp_path):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text("contract A {}")
+        for d in ("artifacts/build-info", "out/build-info"):
+            (repo / d).mkdir(parents=True)
+            (repo / d / "x.json").write_text("{}")
+        return repo
+
+    def test_it_removes_every_platforms_build_info(self, tmp_path):
+        repo = self._built(tmp_path)
+        assert set(invalidate_build_info(repo)) == {
+            "artifacts/build-info", "out/build-info"}
+        assert not (repo / "artifacts" / "build-info").exists()
+        assert not (repo / "out" / "build-info").exists()
+
+    def test_a_repo_with_no_build_info_is_a_no_op(self, tmp_path):
+        repo = tmp_path / "bare"
+        repo.mkdir()
+        assert invalidate_build_info(repo) == []
+
+    def test_slither_stops_trusting_the_dropped_cache(self, tmp_path):
+        # The point of dropping it: `--ignore-compile` is withheld, so the next
+        # run recompiles from the sources actually on disk.
+        repo = self._built(tmp_path)
+        # Artifacts newer than sources: the poisoned-cache shape exactly.
+        os.utime(repo / "artifacts" / "build-info" / "x.json", (2 ** 31, 2 ** 31))
+        invalidate_build_info(repo)
+        assert "--ignore-compile" not in slither_compile_flags(repo)
+
+
+class TestSlitherRecoversFromAStaleCache:
+    """A target can arrive with a cache someone else poisoned, so the retry is
+    keyed on crytic-compile's own wording rather than on a blind re-run."""
+
+    STALE = (
+        "Traceback (most recent call last):\n"
+        "crytic_compile.platform.exceptions.InvalidCompilation: Source map for "
+        "'contracts/ITempusPool.sol' falls outside the cached source."
+    )
+
+    def test_the_signature_is_recognised(self):
+        assert _is_stale_cache_failure(
+            SimpleNamespace(returncode=1, stdout="", stderr=self.STALE))
+
+    def test_an_unrelated_failure_is_not(self):
+        assert not _is_stale_cache_failure(
+            SimpleNamespace(returncode=1, stdout="", stderr="solc not found"))
+
+    def test_the_retry_drops_the_flags_that_trusted_the_cache(self):
+        cmd = ["slither", ".", "--skip-clean", "--ignore-compile",
+               "--compile-force-framework", "hardhat", "--no-fail"]
+        out = _drop_force_framework([a for a in cmd if a != "--ignore-compile"])
+        assert out == ["slither", ".", "--skip-clean", "--no-fail"]
+
+    def test_it_retries_once_and_the_second_run_wins(self, tmp_path, monkeypatch):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text("contract A {}")
+        (repo / "artifacts" / "build-info").mkdir(parents=True)
+        (repo / "artifacts" / "build-info" / "x.json").write_text("{}")
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    returncode=1, stdout="", stderr=TestSlitherRecoversFromAStaleCache.STALE)
+            report = Path(cmd[cmd.index("--json") + 1])
+            report.write_text('{"success": true, "results": {}}')
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr("audit_core.runner.run", fake_run)
+        result, raw = run_slither_json(
+            ["slither", ".", "--ignore-compile",
+             "--compile-force-framework", "hardhat"],
+            repo, output_dir=None, raw_name="slither-full")
+
+        assert len(calls) == 2
+        assert "--ignore-compile" not in calls[1]
+        assert "--compile-force-framework" not in calls[1]
+        assert result.returncode == 0
+        assert "success" in raw
+        # The poisoned cache is gone, not merely bypassed for one call.
+        assert not (repo / "artifacts" / "build-info").exists()
+
+    def test_an_unrelated_failure_is_not_retried(self, tmp_path, monkeypatch):
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return SimpleNamespace(returncode=127, stdout="", stderr="not found")
+
+        monkeypatch.setattr("audit_core.runner.run", fake_run)
+        run_slither_json(["slither", "."], repo, output_dir=None,
+                         raw_name="slither-full")
+        assert len(calls) == 1

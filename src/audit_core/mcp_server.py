@@ -8535,9 +8535,10 @@ def list_tool_groups(ctx: Context | None = None) -> dict:
             sorted(_active_groups) if _active_groups else "all"
         )
         out["note"] = (
-            "another session narrowed the shared tools/list registry. Your calls "
-            "are judged against activeGroups, so a tool missing from the listing "
-            "is still callable if it is in your phase"
+            "tools/list is served from one shared registry, so it advertises "
+            "the UNION of every session's phase (#3473). Your calls are judged "
+            "against activeGroups, so a tool in the listing that is outside "
+            "your phase is refused; nothing in your phase is ever missing"
         )
     return out
 
@@ -8572,13 +8573,18 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     prev_groups = _groups_for_session(key)
     previous = sorted(prev_groups) if prev_groups else None
     _active_groups_by_session[key] = requested
-    # The *listing* moves, because `tools/list` is served from a single registry
-    # FastMCP does not partition per session, so this is last-writer-wins by
-    # construction. What must NOT move is the startup default `_default_groups`:
-    # it is what a session that never called `set_phase` is enforced against, and
-    # moving it here is what let one shell's phase refuse another shell's calls.
+    # The listing becomes the UNION of every session's phase, not this caller's.
+    # `tools/list` is served from a single registry FastMCP does not partition
+    # per session, and assigning `requested` here made it last-writer-wins: a
+    # concurrent phase lead's advertised surface was replaced out from under it.
+    # Enforcement stays per-session, so over-advertising costs nothing while
+    # under-advertising makes an agent skip a phase it was told is empty. (#3473)
+    #
+    # What must NOT move is the startup default `_default_groups`: it is what a
+    # session that never called `set_phase` is enforced against, and moving it
+    # here is what let one shell's phase refuse another shell's calls.
     # Enforcement reads `_groups_for_session`, never this. (#3301, #3348)
-    _active_groups = requested
+    _active_groups = _advertised_groups()
     _apply_gating()
     if ctx is not None:
         try:
@@ -8586,15 +8592,24 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
         except Exception:  # noqa: BLE001 — best-effort; static gating still applied
             pass
     result: dict[str, object] = {
-        "activeGroups": sorted(_active_groups) if _active_groups else "all",
+        # THIS session's phase, which is what its calls are judged against --
+        # not the shared listing, which is now a union over every session and
+        # would overstate what this session may call. (#3348, #3473)
+        "activeGroups": sorted(requested) if requested else "all",
         "visibleToolCount": len(mcp._tool_manager._tools),
     }
     if previous is not None and sorted(requested or ()) != previous:
+        # This session's OWN previous phase. It used to be able to name another
+        # session's, because the shared state it read was last-writer-wins.
         result["replacedActiveGroups"] = previous
-    # Enforcement is per-session, but ``tools/list`` is not — so if another
-    # session is on a different phase, the *listing* it sees just changed while
-    # its calls keep being judged against its own phase. Say exactly that rather
-    # than either hiding it or overstating it as full isolation. (#3301)
+    if sorted(_active_groups or ()) != sorted(requested or ()):
+        result["advertisedGroups"] = (
+            sorted(_active_groups) if _active_groups else "all"
+        )
+    # Enforcement is per-session, and since #3473 the listing no longer belongs
+    # to one session either -- it is the union. A concurrent session's surface
+    # is therefore never narrowed by this call, only widened, so say that
+    # rather than warning about a displacement that no longer happens. (#3301)
     others = {
         k: sorted(g) if g else "all"
         for k, g in _active_groups_by_session.items()
@@ -8602,11 +8617,12 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     }
     if others:
         result["otherSessionPhases"] = others
-        result["warning"] = (
+        result["note"] = (
             f"{len(others)} other session(s) are on a different phase "
-            f"{list(others.values())}. Their *calls* are still judged against "
-            f"their own phase, but tools/list is served from one shared registry, "
-            f"so the surface they are advertised has changed"
+            f"{list(others.values())}. tools/list is served from one shared "
+            f"registry, so it advertises the union of every session's phase; "
+            f"their calls stay judged against their own phase, and this call "
+            f"cannot narrow what they are advertised"
         )
     return result
 
@@ -8699,6 +8715,40 @@ def _groups_for_session(key: str) -> set[str] | None:
     if key in _active_groups_by_session:
         return _active_groups_by_session[key]
     return _default_groups
+
+
+def _advertised_groups() -> set[str] | None:
+    """The groups the shared ``tools/list`` should advertise. (#3473)
+
+    The **union** of every session's phase, not the last writer's. FastMCP does
+    not partition ``tools/list`` per session, so `set_phase` used to assign the
+    caller's phase to the shared registry outright: a `triage-analyst` subagent
+    mid-p3 had its advertised surface replaced by the main session's p2, and the
+    only trace was a ``replacedActiveGroups`` field only the caller ever sees.
+    Under ``/audit``, which fans out to concurrent phase leads by design, that is
+    the normal case rather than an edge case.
+
+    Union because the two directions of error are not symmetric. Over-advertising
+    is recoverable: enforcement is per-session and still refuses a call outside
+    the caller's own phase, so the worst case is a tool listed that this session
+    may not use. Under-advertising is not: a client that re-reads ``tools/list``
+    after a ``tools/list_changed`` it did not cause sees another phase's tools,
+    reads "this phase exposes no tools", and skips real work while reporting the
+    phase complete -- the exact end state #2440 fixed for typo'd selectors,
+    reached through a different door.
+
+    ``None`` (advertise everything) when any session is ungated, since that is
+    the union too.
+    """
+    seen = list(_active_groups_by_session.values())
+    if not seen:
+        return _default_groups
+    if any(g is None or not g for g in seen):
+        return None
+    union: set[str] = set()
+    for groups in seen:
+        union |= groups or set()
+    return union or None
 
 
 def _known_groups() -> set[str]:
@@ -8877,22 +8927,19 @@ def _install_gated_call_diagnostic() -> None:
         if gate is not None:
             raise ToolError(gate.message())
 
-        if tm.get_tool(name) is not None:
-            # Advertised in the live registry, so it must be callable. Refusing a
-            # tool that `tools/list` offers would be incoherent, and checking the
-            # phase here instead made this stricter than the registry: callers
-            # that set `_active_groups` directly (without `_apply_gating`) left a
-            # narrow phase over a full registry, and a perfectly visible tool
-            # started erroring. The registry is the authority on visibility; the
-            # phase only decides what to do when a tool is *absent* from it.
-            result = await original(
-                name, arguments, context=context, convert_result=convert_result)
-            _record_phase_run(name, arguments, result)
-            return result
-
-        # Absent from the live registry: either this session's phase excludes it
-        # (a real gating refusal) or another session narrowed the shared registry
-        # while this session is still entitled to it.
+        # THIS SESSION'S phase decides, and the registry only decides where to
+        # dispatch from. The order used to be the other way round -- present in
+        # the live registry meant callable, on the reasoning that "refusing a
+        # tool `tools/list` offers would be incoherent". That held only while
+        # the registry was one session's phase. Since #3473 it is the UNION of
+        # every session's, so registry-as-permission would let a p3 session call
+        # a p5 tool purely because a concurrent agent selected p5 -- silently
+        # widening every session's surface to the union, which is exactly the
+        # cost that made the union safe to adopt in the first place.
+        #
+        # The #3301 concern this replaces was about `_active_groups`, the shared
+        # listing state; `_groups_for_session` never reads it, so a caller that
+        # sets `_active_groups` directly still cannot narrow anyone's calls.
         key = _session_key(context)
         groups = _groups_for_session(key)
         permitted = (
@@ -8900,11 +8947,25 @@ def _install_gated_call_diagnostic() -> None:
             else mcp_phases.active_tool_names(_GROUP_MAP, groups)
         )
         if name in permitted:
-            # Dispatch from the snapshot so cross-session interference cannot
-            # deny a call this session is entitled to make.
-            result = await _ALL_TOOLS[name].run(
-                arguments, context=context, convert_result=convert_result,
-            )
+            if tm.get_tool(name) is not None:
+                result = await original(
+                    name, arguments, context=context,
+                    convert_result=convert_result)
+            else:
+                # Entitled but not advertised (a startup `--phase` narrower than
+                # this session's). Dispatch from the snapshot so cross-session
+                # state cannot deny a call this session may make.
+                result = await _ALL_TOOLS[name].run(
+                    arguments, context=context, convert_result=convert_result,
+                )
+            _record_phase_run(name, arguments, result)
+            return result
+        # Not permitted. A tool absent from `_ALL_TOOLS` entirely is not a
+        # gating question at all -- hand it back to the original dispatcher so
+        # an unknown name still reports as unknown.
+        if name not in _ALL_TOOLS:
+            result = await original(
+                name, arguments, context=context, convert_result=convert_result)
             _record_phase_run(name, arguments, result)
             return result
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))

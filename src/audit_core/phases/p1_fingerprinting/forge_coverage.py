@@ -20,6 +20,7 @@ from audit_core.models import CoverageAnalysis, CoverageBranchEntry, SuiteCovera
 from audit_core.runner import (
     SANDBOX_VAR,
     foundry_test_dir,
+    invalidate_build_info,
     log,
     run,
     save_raw,
@@ -716,6 +717,21 @@ def run_forge_coverage(
                 ["forge", "coverage", "--report", "lcov"],
                 cwd=repo,
                 timeout=600,
+            )
+        # `forge coverage` does not rewrite sources the way solidity-coverage
+        # does, so it cannot produce the "source map falls outside the cached
+        # source" failure directly. It is invalidated for the other half of the
+        # same problem: a coverage build is compiled under different settings
+        # than `forge build`, and `current_build_info_platform` picks the
+        # NEWEST build info across frameworks -- so on a Hardhat project
+        # carrying a Foundry side-harness (the reported target's exact shape)
+        # this run makes `out/build-info` the newest and points slither at a
+        # Foundry build of a Hardhat project. (#3474)
+        dropped = invalidate_build_info(repo)
+        if dropped:
+            _log(
+                f"dropped {', '.join(dropped)}: a coverage build is not a "
+                f"normal build, so the next slither run must recompile"
             )
         # Keep the LCOV run's own output. It used to be discarded entirely, so
         # an environmental failure — no egress to fetch the pragma-matching
