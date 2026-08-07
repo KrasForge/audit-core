@@ -114,6 +114,54 @@ class UnloweredScenario:
         return {"id": self.id, "title": self.title, "reason": self.reason}
 
 
+#: Steps every generated scenario opens with. They describe the fixture, not a
+#: call on the target, so counting them as "unmatched function names" made every
+#: unlowered scenario look like a near-miss when it was never a candidate. The
+#: `unmatched` list is the operator's evidence, so it has to carry real names.
+#: (#3599)
+_BOILERPLATE_STEP_RE = re.compile(
+    r"^\s*(?:deploy|initiali[sz]e|configure|set\s?up|arrange|given|assume|fund|"
+    r"mint\s+test|warp|roll)\b",
+    re.IGNORECASE,
+)
+
+
+def is_boilerplate_step(step: str) -> bool:
+    """Whether *step* describes the fixture rather than a call. Pure. (#3599)"""
+    return bool(_BOILERPLATE_STEP_RE.match(str(step or "")))
+
+
+def _steps_from_calls(
+    scenario: dict, driven: frozenset[str], sigs: Mapping[str, str],
+) -> tuple[list[SeedStep], list[str]]:
+    """``(steps, functions the handler does not drive)`` from ``calls``. Pure.
+
+    The machine-readable channel p2 now emits alongside the prose (#3599). It is
+    authoritative when present: matching English against an ABI is the thing
+    that will keep drifting, and it drifted all the way to 0 of 62.
+    """
+    rows = scenario.get("calls")
+    if not isinstance(rows, list):
+        return [], []
+    steps: list[SeedStep] = []
+    undriven: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        fn = str(row.get("function") or "").strip()
+        if not fn:
+            continue
+        if fn not in driven:
+            undriven.append(fn)
+            continue
+        steps.append(SeedStep(
+            function=fn,
+            fromStep=str(row.get("fromStep") or f"{fn}()")[:120],
+            signature=sigs.get(fn, ""),
+        ))
+    return steps, undriven
+
+
 def _candidate_function(step: str, known: frozenset[str]) -> str:
     """The driven function a prose step names, or ``""``.
 
@@ -160,29 +208,45 @@ def lower_scenario(
                    "lower a sequence against",
         )
 
-    steps: list[SeedStep] = []
+    # The machine-readable channel wins outright when p2 supplied one. (#3599)
+    steps, undriven = _steps_from_calls(scenario, driven, sigs)
     prose = [
         *(str(s) for s in (scenario.get("setupSteps") or [])),
         *(str(s) for s in (scenario.get("actionSteps") or [])),
     ]
     unmatched: list[str] = []
-    for step in prose:
-        fn = _candidate_function(step, driven)
-        if fn:
-            steps.append(SeedStep(
-                function=fn, fromStep=step[:120], signature=sigs.get(fn, ""),
-            ))
-        elif step.strip():
-            unmatched.append(step[:60])
+    if not steps:
+        for step in prose:
+            fn = _candidate_function(step, driven)
+            if fn:
+                steps.append(SeedStep(
+                    function=fn, fromStep=step[:120], signature=sigs.get(fn, ""),
+                ))
+            elif step.strip() and not is_boilerplate_step(step):
+                unmatched.append(step[:60])
 
     if not steps:
-        return UnloweredScenario(
-            id=sid, title=title,
-            reason=(
-                "no step names a function the handler drives"
-                + (f" (unmatched: {'; '.join(unmatched[:3])})" if unmatched else "")
-            ),
-        )
+        if undriven:
+            reason = (
+                f"the scenario names {len(undriven)} call(s) the handler does "
+                f"not drive: {', '.join(sorted(set(undriven))[:5])}"
+            )
+        elif unmatched:
+            reason = (
+                "no step names a function the handler drives (unmatched: "
+                + "; ".join(unmatched[:3]) + ")"
+            )
+        else:
+            # Every step was fixture boilerplate and p2 supplied no `calls`, so
+            # there was never a candidate. That is a producer-side gap, and
+            # saying so is what distinguishes it from a target with no
+            # lowerable behaviour. (#3599)
+            reason = (
+                "the scenario carries no `calls` and every prose step describes "
+                "the fixture rather than a call on the target, so there was "
+                "nothing to lower"
+            )
+        return UnloweredScenario(id=sid, title=title, reason=reason)
     return SeedSequence(
         id=sid, title=title,
         category=str(scenario.get("category") or ""),
@@ -214,6 +278,7 @@ def compile_seeds(
     replayable = sum(
         1 for s in seeds if all(step.signature for step in s.steps)
     )
+    uniform = _uniform_failure(rows, unlowered)
     return {
         "seeds": [s.to_dict() for s in seeds],
         # Reported, never silently dropped — the failure mode that made the
@@ -230,14 +295,38 @@ def compile_seeds(
             # differential harness. One that cannot is still a valid handler
             # sequence, so the two counts are reported separately.
             "abiReplayable": replayable,
+            # A uniform failure is a different claim from N individual ones: it
+            # says the INTERFACE is wrong, not that the target is unusual. 62
+            # identical reasons read as 62 near-misses. (#3599)
+            "uniformFailure": uniform,
             "note": (
                 "no scenarios to compile: run scenario_harness_generator first"
                 if not rows else
                 f"{len(seeds)} of {len(rows)} scenario(s) lowered to a runnable "
                 f"sequence; {len(unlowered)} could not be, each with a reason"
+                + (f". {uniform}" if uniform else "")
             ),
         },
     }
+
+
+def _uniform_failure(
+    rows: list[dict], unlowered: list[UnloweredScenario],
+) -> str:
+    """A roll-up when EVERY scenario failed the same way, else ``""``. (#3599)"""
+    if not rows or len(unlowered) != len(rows) or len(rows) < 2:
+        return ""
+    # Compare the reason's leading clause: the parenthetical names the specific
+    # unmatched steps and differs per scenario, the clause before it is the
+    # shared cause.
+    heads = {u.reason.split(" (")[0].strip() for u in unlowered}
+    if len(heads) != 1:
+        return ""
+    return (
+        f"{len(rows)} of {len(rows)} failed for the same reason "
+        f"({heads.pop()}), which points at the producer/consumer contract "
+        f"rather than at this target"
+    )
 
 
 #: The suite file name. The *directory* follows foundry.toml's `test` key rather

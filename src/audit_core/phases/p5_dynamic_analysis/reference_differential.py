@@ -521,6 +521,104 @@ def select_target(
     return best or ("", "", "")
 
 
+def concrete_contract_names(
+    sources: Sequence[tuple[str, str]],
+) -> list[str]:
+    """Every concrete contract in scope, sorted. Pure. (#3595)"""
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _concrete_contracts,
+    )
+
+    names: set[str] = set()
+    for _path, text in sources:
+        names.update(_concrete_contracts(text))
+    return sorted(names)
+
+
+def _evidence_candidate(
+    sources: Sequence[tuple[str, str]],
+) -> tuple[str, list[MathFragment], list[dict]]:
+    """The best contract to hand a reader when selection picked nothing. (#3595)
+
+    ``select_target`` only returns a contract that HAS a fragment, so the
+    no-target path had nothing to report and shipped ``outOfFragment: []`` —
+    throwing away the per-function exclusion reasons that are this lane's best
+    output. Ranked by fragment score first, then by how many functions were
+    analysed at all, so a codebase with no fragment anywhere still yields the
+    contract whose exclusions are worth reading.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _concrete_contracts,
+    )
+
+    best: tuple[str, list[MathFragment], list[dict]] = ("", [], [])
+    best_key = (-1, -1)
+    for _path, text in sources:
+        for contract in _concrete_contracts(text):
+            fragment, outside = select_math_functions(text, contract)
+            key = (sum(f.mathScore for f in fragment), len(outside))
+            if key > best_key:
+                best_key, best = key, (contract, fragment, outside)
+    return best
+
+
+def _no_target_result(
+    sources: Sequence[tuple[str, str]], target_name: str,
+) -> ReferenceDifferential:
+    """The ``no-target`` artefact, with a reason about the right thing. (#3595)
+
+    An unmatched ``target`` argument used to return the CODEBASE-wide claim
+    "no in-scope contract exposes a side-effect-free numeric function". That is
+    a statement about every file in the tree, and on the reported target it was
+    false — the tool's own selector, run with no name, found a fragment on
+    ``DutchAuctionLiquidator`` in the same call. The fact actually established
+    was about the requested name. A wrong reason forecloses the follow-up,
+    because the operator reads it as "this lane is N/A here" and moves on.
+    """
+    names = concrete_contract_names(sources)
+    contract, fragment, outside = _evidence_candidate(sources)
+    evidence = [dict(row, contract=contract) for row in outside]
+    if target_name and target_name not in names:
+        alt = (
+            f"; the unfiltered selector does find a cross-checkable fragment on "
+            f"{contract}, so this lane is NOT N/A for this codebase"
+            if fragment else
+            f"; the unfiltered selector finds no fragment either, and the "
+            f"exclusion reasons for {contract} are recorded below"
+            if contract else "")
+        return ReferenceDifferential(
+            status="no-target",
+            requestedTarget=target_name,
+            outOfFragment=evidence,
+            skippedReason=(
+                f"requested contract '{target_name}' was not found among the "
+                f"{len(names)} concrete contract(s) in scope, so nothing was "
+                f"selected{alt}"),
+            notes=(
+                "nothing was compared. This is a fact about the REQUESTED NAME, "
+                "not about the codebase: re-run without a target, or with a "
+                "name the tree declares"))
+    if target_name:
+        return ReferenceDifferential(
+            status="no-target",
+            requestedTarget=target_name,
+            targetContract=target_name,
+            outOfFragment=evidence,
+            skippedReason=(
+                f"requested contract '{target_name}' is in scope but exposes no "
+                f"side-effect-free numeric function to cross-check, so there is "
+                f"nothing an independent reference could be an oracle for"),
+            notes="nothing was compared; this is 'not applicable', not 'clean'")
+    return ReferenceDifferential(
+        status="no-target",
+        outOfFragment=evidence,
+        skippedReason=(
+            "no in-scope contract exposes a side-effect-free numeric "
+            "function to cross-check, so there is nothing an independent "
+            "reference could be an oracle for"),
+        notes="nothing was compared; this is 'not applicable', not 'clean'")
+
+
 def run_reference_differential(
     repo: Path,
     sources: Sequence[tuple[str, str]],
@@ -550,13 +648,7 @@ def run_reference_differential(
     repo = Path(repo)
     path, contract, text = select_target(sources, target_name)
     if not contract:
-        return ReferenceDifferential(
-            status="no-target",
-            skippedReason=(
-                "no in-scope contract exposes a side-effect-free numeric "
-                "function to cross-check, so there is nothing an independent "
-                "reference could be an oracle for"),
-            notes="nothing was compared; this is 'not applicable', not 'clean'")
+        return _no_target_result(sources, target_name)
 
     fragment, outside = select_math_functions(text, contract)
     pragma = _pragma_for(text)
@@ -618,6 +710,7 @@ def run_reference_differential(
     if not reference:
         return ReferenceDifferential(
             status="scaffolded",
+            requestedTarget=target_name,
             targetContract=contract,
             fragment=list(fragment),
             outOfFragment=outside,
@@ -639,6 +732,7 @@ def run_reference_differential(
     divergences = diff_vectors(onchain, reference)
     return ReferenceDifferential(
         status="run",
+        requestedTarget=target_name,
         targetContract=contract,
         fragment=list(fragment),
         outOfFragment=outside,

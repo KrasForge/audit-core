@@ -94,12 +94,22 @@ def _call_tool(
     engine: str,
     output_dir: Path | None,
     skip_tools: bool,
+    target_name: str = "",
 ) -> dict:
     """Invoke a single tool's ``run_*`` with the arguments it expects.
 
     smtcheck takes ``engine`` and no invariants; the other three take the shared
     invariants. Bare-name calls resolve through module globals so a monkeypatched
     ``run_*`` is honoured.
+
+    *target_name* reaches the two tools that select a contract. It used to not:
+    ``run_certora`` and ``run_scribble`` both accept ``target_name`` and both
+    were called without it, so each fell back to "the busiest in-scope contract"
+    — and there was no argument any caller could have passed to change that,
+    because ``run_formal_verify`` had no target parameter either. Prepping
+    ``MochiVault`` with ``certora_prep`` and then running ``formal_verify``
+    verified ``MochiEngine`` instead, leaving the prepared spec on disk beside a
+    different contract's, both looking like outputs of the same run. (#3602)
     """
     if name == "halmos":
         # This module IS the Certora-first policy: reaching here means it has
@@ -112,11 +122,13 @@ def _call_tool(
         )
     if name == "certora":
         return run_certora(
-            repo, invariants=invariants, output_dir=output_dir, skip_tools=skip_tools,
+            repo, invariants=invariants, output_dir=output_dir,
+            skip_tools=skip_tools, target_name=target_name or None,
         )
     if name == "scribble":
         return run_scribble(
-            repo, invariants=invariants, output_dir=output_dir, skip_tools=skip_tools,
+            repo, invariants=invariants, output_dir=output_dir,
+            skip_tools=skip_tools, target_name=target_name or None,
         )
     if name == "smtcheck":
         # Same reasoning as halmos above: this module already made the call.
@@ -290,6 +302,7 @@ def run_formal_verify(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fallback: bool = True,
+    target_name: str = "",
 ) -> dict:
     """Run the selected EVM formal tools and merge their results into one verdict.
 
@@ -303,7 +316,9 @@ def run_formal_verify(
     Pass ``fallback=False`` to suppress the escalation, or name halmos in
     *tools* to run it outright. *tools* is a case-insensitive name filter
     (``halmos``, ``certora``, ``scribble``, ``smtcheck``); smtcheck receives
-    *engine* instead of invariants.
+    *engine* instead of invariants. *target_name* names the contract certora and
+    scribble verify; left empty each falls back to the busiest in-scope contract
+    and says so in its ``contractSelection``. (#3602)
     Each tool's result is folded into ``test-results.json`` via that tool's own
     ``fold_into_test_results`` and a merged ``formal-verification.json`` summary is
     written under ``<output_dir>/p5_dynamic_analysis/`` (when *output_dir* is set).
@@ -340,6 +355,7 @@ def run_formal_verify(
                 name, repo,
                 invariants=invs, engine=engine,
                 output_dir=p5_dir, skip_tools=skip_tools,
+                target_name=target_name,
             )
         except Exception as exc:  # a broken engine must not fail the whole run
             return {
@@ -381,7 +397,7 @@ def run_formal_verify(
         all_violations.extend(violations)
         if result.get("available"):
             available.append(name)
-        tool_rows.append({
+        row = {
             "tool": result.get("tool", name),
             "available": bool(result.get("available")),
             "ran": bool(result.get("ran")),
@@ -389,7 +405,15 @@ def run_formal_verify(
             "skippedReason": str(result.get("skippedReason") or ""),
             "violationCount": len(violations),
             "provenCount": len(proven),
-        })
+        }
+        # WHICH contract a tool verified, and why that one. The summary used to
+        # carry only tool/available/ran/ok/counts, so a substituted target was
+        # invisible in `formal-verification.json` even though `run_certora`
+        # already recorded `contract`. (#3602)
+        for key in ("contract", "contractSelection", "skipReasonKind"):
+            if result.get(key):
+                row[key] = str(result[key])
+        tool_rows.append(row)
 
     proven_merged = _dedupe_proven(all_proven)
     violations_merged = _dedupe_violations(all_violations)

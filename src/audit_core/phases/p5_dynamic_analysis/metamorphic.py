@@ -101,7 +101,7 @@ from __future__ import annotations
 import json
 import re
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1121,12 +1121,82 @@ _CORPUS_EVIDENCE: dict[str, str] = {
 }
 
 
+#: The structural precondition each family selects on, in the words a reader
+#: needs when it matched nothing. #3303 made the precondition the whole point
+#: ("a relation that fires on correct code is worse than no relation"), so when
+#: it matches nothing the reason is the one thing worth recording — and it was
+#: the one thing not recorded. (#3598)
+_PRECONDITION: dict[str, str] = {
+    "split-equivalence": (
+        "an externally callable function taking an amount parameter that flows "
+        "to a ledger write"
+    ),
+    "order-independence": (
+        "an externally callable function crediting a msg.sender-keyed ledger "
+        "from an amount parameter"
+    ),
+    "replay-idempotence": (
+        "an externally callable function carrying a consume-once marker (a "
+        "nonce, a used/processed flag, or a transition into a terminal state) "
+        "plus a readable ledger"
+    ),
+}
+
+
+def family_candidate_counts(
+    source_text: str,
+    *,
+    state_machine: dict | None = None,
+    families: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """How many candidates each selected family's precondition matched. Pure.
+
+    Separate from :func:`derive_relations` because "the precondition matched
+    nothing" and "it matched and everything was filtered" are different facts
+    that both render as ``relationCount: 0``. (#3598)
+    """
+    chosen = _selected(families)
+    out: dict[str, int] = {}
+    if "split-equivalence" in chosen:
+        out["split-equivalence"] = len(find_split_candidates(source_text)[0])
+    if "order-independence" in chosen:
+        out["order-independence"] = len(find_order_candidates(source_text)[0])
+    if "replay-idempotence" in chosen:
+        out["replay-idempotence"] = len(
+            find_replay_candidates(source_text, state_machine)[0])
+    return out
+
+
+def _not_selected_reason(
+    name: str, *, derived: bool, relations: int, rejected: int,
+    candidates: int | None,
+) -> str:
+    """Why *name* contributed no relation, or ``""`` when it contributed one."""
+    if relations:
+        return ""
+    if not derived:
+        return "not derived: this family was not among the selected families"
+    precondition = _PRECONDITION.get(name, "its structural precondition")
+    if rejected:
+        return (
+            f"the precondition matched {rejected} candidate(s) and all were "
+            f"rejected; see rejected[] for the per-candidate reason"
+        )
+    if candidates:
+        return (
+            f"the precondition matched {candidates} candidate(s), none of which "
+            f"reached a relation or a recorded rejection"
+        )
+    return f"no function in the source matched {precondition}"
+
+
 def applicability_report(
     relations: list[MetamorphicRelation],
     rejections: list[Rejection],
     *,
     enabled: bool = False,
     families: Sequence[str] | None = None,
+    candidate_counts: Mapping[str, int] | None = None,
 ) -> dict:
     """What was derived, what was refused, and what is still unmeasured.
 
@@ -1140,16 +1210,26 @@ def applicability_report(
     theirs. (#3358, #3359)
     """
     chosen = _selected(families)
-    by_family = {
-        name: {
-            "relationCount": sum(1 for r in relations if r.relation == name),
-            "rejectedCount": sum(1 for x in rejections if x.relation == name),
+    counts = dict(candidate_counts or {})
+    by_family: dict[str, dict] = {}
+    for name in RELATIONS:
+        n_rel = sum(1 for r in relations if r.relation == name)
+        n_rej = sum(1 for x in rejections if x.relation == name)
+        by_family[name] = {
+            "relationCount": n_rel,
+            "rejectedCount": n_rej,
             "derived": name in chosen,
             "enabledByDefault": name in ENABLED_BY_DEFAULT,
             "corpusEvidence": _CORPUS_EVIDENCE.get(name, ""),
+            "precondition": _PRECONDITION.get(name, ""),
+            # `derived: true, relationCount: 0, rejectedCount: 0` said the pass
+            # ran and nothing reached either outcome, with no field saying why.
+            # (#3598)
+            "notSelectedReason": _not_selected_reason(
+                name, derived=name in chosen, relations=n_rel, rejected=n_rej,
+                candidates=counts.get(name),
+            ),
         }
-        for name in RELATIONS
-    }
     return {
         "relationFamilies": list(chosen),
         "enabled": enabled,
@@ -1597,6 +1677,8 @@ def run_metamorphic_harness(
     )
     report = applicability_report(
         relations, rejections, enabled=enabled, families=chosen,
+        candidate_counts=family_candidate_counts(
+            source_text or "", state_machine=state_machine, families=chosen),
     )
     report["generated"] = False
     report["suite"] = ""

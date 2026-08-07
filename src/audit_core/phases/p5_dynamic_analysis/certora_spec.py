@@ -272,15 +272,80 @@ def _spec_block(
     ], False
 
 
-def _cvl_return_clause(ep: EntryPoint) -> str:
-    """Render a getter's ``returns (...)`` clause from its parsed ABI types.
+#: A Solidity type CVL names with the same token. `bytes`/`string` and a
+#: trailing array suffix are included: CVL accepts them in a `methods` entry.
+_CVL_PRIMITIVE_RE = re.compile(
+    r"^(?:u?int\d*|address|bool|bytes\d*|string)(?:\[\s*\d*\s*\])*$")
+#: `enum Status { … }` anywhere in the verified file — including inside another
+#: contract in the same file, which is where Mochi declares its.
+_ENUM_DECL_RE = re.compile(r"\benum\s+(\w+)\s*\{")
+#: Data-location keywords a return/param type may carry; CVL takes the bare type.
+_LOCATION_RE = re.compile(r"\b(?:memory|calldata|storage|payable)\b")
 
-    Falls back to ``uint256`` only when the source carried no explicit returns
-    clause (so the declaration stays well-formed); an ``address``/``bool`` getter
-    is now declared with its real type instead of the old hardcoded ``uint256``.
+
+def declared_enums(source_text: str) -> frozenset[str]:
+    """Enum type names *source_text* declares. Pure. (#3600)"""
+    if not isinstance(source_text, str):
+        return frozenset()
+    return frozenset(_ENUM_DECL_RE.findall(source_text))
+
+
+def cvl_type(sol_type: object, enums: frozenset[str] | set[str] = frozenset()) -> str:
+    """The CVL spelling of a Solidity type, or ``""`` when there is none. (#3600)
+
+    CVL's type namespace is not Solidity's: it knows the value types and the
+    array/dynamic types, and nothing a contract declares. An enum is the one
+    non-primitive with a total mapping — Solidity encodes it as its underlying
+    type, ``uint8`` by default, which is exactly what the ABI carries and what a
+    hand-written spec declares. Everything else (a struct, a contract or
+    interface handle, a user-defined value type) has no CVL spelling here, and
+    the caller must DROP the method rather than emit a name the typechecker
+    cannot resolve.
+
+    That distinction is load-bearing because a ``methods`` block does not fail
+    per-entry: one unresolvable type fails the block, the block fails the file,
+    and the file's every hand-authored rule goes with it. On the reported target
+    a single ``returns (Status)`` cost all 883 lines and all 12 rules.
     """
-    types = ep.return_types or ("uint256",)
-    return f"returns ({', '.join(types)})"
+    if not isinstance(sol_type, str):
+        return ""
+    text = _LOCATION_RE.sub(" ", sol_type)
+    text = re.sub(r"\s+", "", text)
+    if not text:
+        return ""
+    if _CVL_PRIMITIVE_RE.match(text):
+        return text
+    base, _, suffix = text.partition("[")
+    if base in enums:
+        # Solidity's default enum underlying type. A `uint8` array stays an
+        # array, so the suffix is carried through unchanged.
+        return "uint8" + (f"[{suffix}" if suffix else "")
+    return ""
+
+
+def _cvl_signature(
+    ep: EntryPoint, enums: frozenset[str] | set[str] = frozenset(),
+) -> tuple[str, str, str]:
+    """``(params, returns_clause, rejected_type)`` for a ``methods`` entry.
+
+    *rejected_type* is non-empty when some param or return type has no CVL
+    spelling, in which case the caller drops the method. (#3600)
+    """
+    params: list[str] = []
+    for t in ep.param_types:
+        mapped = cvl_type(t, enums)
+        if not mapped:
+            return "", "", str(t)
+        params.append(mapped)
+    # No explicit returns clause in the source: keep the old `uint256` fallback,
+    # which the `// TODO: confirm return type` note already flags.
+    rets: list[str] = []
+    for t in ep.return_types or ("uint256",):
+        mapped = cvl_type(t, enums)
+        if not mapped:
+            return "", "", str(t)
+        rets.append(mapped)
+    return ", ".join(params), f"returns ({', '.join(rets)})", ""
 
 
 #: A public state variable whose compiler-generated getter takes NO argument:
@@ -303,7 +368,10 @@ _PUBLIC_VAR_RE = re.compile(
 _CVL_VALUE_TYPES = re.compile(r"^(?:u?int\d*|address|bool|bytes\d+)$")
 
 
-def _public_state_getters(source_text: str, contract: str) -> list[EntryPoint]:
+def _public_state_getters(
+    source_text: str, contract: str,
+    enums: frozenset[str] | set[str] = frozenset(),
+) -> list[EntryPoint]:
     """Zero-arg getters generated for the target's public state variables. (#2249)
 
     ``_methods_block`` was built only from ``extract_entry_points``, which parses
@@ -324,8 +392,15 @@ def _public_state_getters(source_text: str, contract: str) -> list[EntryPoint]:
     for m in _PUBLIC_VAR_RE.finditer(body):
         sol_type = m.group("type").replace(" ", "")
         name = m.group("name")
-        if name in seen or not _CVL_VALUE_TYPES.match(sol_type):
+        if name in seen:
             continue
+        # An enum-typed public variable generates a getter like any other, and
+        # its CVL type is the enum's underlying `uint8`. It used to be dropped
+        # here along with the struct/mapping cases. (#3600)
+        if not _CVL_VALUE_TYPES.match(sol_type):
+            if sol_type not in enums:
+                continue
+            sol_type = "uint8"
         seen.add(name)
         out.append(EntryPoint(
             name=name, param_types=(), mutability="view",
@@ -333,25 +408,54 @@ def _public_state_getters(source_text: str, contract: str) -> list[EntryPoint]:
     return out
 
 
-def _methods_block(entry_points: list[EntryPoint]) -> list[str]:
-    """Declare view/pure getters so invariants can call them.
+def _methods_block(
+    entry_points: list[EntryPoint],
+    enums: frozenset[str] | set[str] = frozenset(),
+) -> tuple[list[str], set[str]]:
+    """``(lines, declared)`` — the CVL ``methods`` block and the names in it.
 
     Zero-arg *and* arg-taking getters are declared with their real return
     types. ``pure`` getters are provably env-independent and marked ``envfree``.
     ``view`` getters are marked ``envfree`` too (invariant expressions call them
     bare, which requires it) but flagged with a TODO since a view function may
     read ``block.*``/``msg.*``; drop ``envfree`` there if it does.
+
+    Every type is gated through :func:`cvl_type` first, and a getter carrying a
+    type CVL cannot name is DROPPED with an in-band comment rather than declared
+    verbatim. The block is all-or-nothing to the typechecker, so one
+    ``returns (Status)`` used to fail the whole file — 883 lines and 12
+    hand-authored rules on the reported target, from one entry. Dropping the
+    method costs only the rules that call it, which are then correctly refused
+    as UNBINDABLE. The returned *declared* set is what feeds that check, so a
+    dropped method is never treated as available. (#3600)
     """
     getters = [ep for ep in entry_points if ep.mutability in ("view", "pure")]
     if not getters:
-        return []
+        return [], set()
     lines = ["methods {"]
+    declared: set[str] = set()
+    dropped = 0
     for ep in getters:
-        params = ", ".join(ep.param_types)
+        params, returns, rejected = _cvl_signature(ep, enums)
+        if rejected:
+            dropped += 1
+            lines.append(
+                f"    // DROPPED {ep.name}: '{_cvl_safe(rejected)}' has no CVL "
+                f"type. Declaring it verbatim fails the methods block, and a"
+            )
+            lines.append(
+                "    // failed methods block fails EVERY rule in this file. "
+                "Add a CVL"
+            )
+            lines.append(
+                "    // summary (or a struct/interface binding) and re-declare "
+                "it by hand."
+            )
+            continue
         decl = (
-            f"    function {ep.name}({params}) external "
-            f"{_cvl_return_clause(ep)} envfree;"
+            f"    function {ep.name}({params}) external {returns} envfree;"
         )
+        declared.add(ep.name)
         notes = []
         if not ep.return_types:
             notes.append("confirm return type")
@@ -361,7 +465,13 @@ def _methods_block(entry_points: list[EntryPoint]) -> list[str]:
             decl += "  // TODO: " + "; ".join(notes)
         lines.append(decl)
     lines.append("}")
-    return lines
+    if dropped:
+        lines.append(
+            f"// audit-core: {dropped} getter(s) were dropped from the methods "
+            f"block above because a parameter or return type is not expressible "
+            f"in CVL. Rules calling them are emitted commented out."
+        )
+    return lines, declared
 
 
 def generate_cvl_spec(
@@ -384,11 +494,12 @@ def generate_cvl_spec(
     # invariants overwhelmingly reference, but `extract_entry_points` only parses
     # explicit `function` declarations — so they were never declared `envfree`
     # and the Prover rejected the whole spec. (#2249)
+    enums = declared_enums(source_text)
     eps = list(entry_points or [])
-    declared = {ep.name for ep in eps}
+    seen_names = {ep.name for ep in eps}
     eps += [
-        g for g in _public_state_getters(source_text, contract)
-        if g.name not in declared
+        g for g in _public_state_getters(source_text, contract, enums)
+        if g.name not in seen_names
     ]
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
@@ -399,14 +510,14 @@ def generate_cvl_spec(
         "// OUT. Do not 'complete' one with a tautology: the prover discharges it",
         "// and reports a PASS, which counts an unwritten property as proven.",
     ]
-    methods = _methods_block(eps)
+    methods, declared_names = _methods_block(eps, enums)
     if methods:
         lines.append("")
         lines += methods
 
     # Every name the spec itself declares. A rule may reference these and the
-    # CVL builtins, and nothing else. (#3428)
-    declared_names = {ep.name for ep in eps}
+    # CVL builtins, and nothing else (#3428) — and a getter DROPPED for an
+    # un-nameable type is not declared, so it is correctly absent here (#3600).
     seen: set[str] = set()
     encoded = 0
     for inv in invariants:
@@ -702,6 +813,17 @@ def _certora_packages(repo: Path) -> list[str]:
 
 
 # -- run integration ---------------------------------------------------------
+
+#: The report link certoraRun prints once the cloud prover accepts the job.
+_REPORT_URL_RE = re.compile(r"https://\S*prover\.certora\.com/\S+")
+#: `run()` returns this instead of raising when it kills a child on timeout.
+_TIMEOUT_RC = 124
+
+
+def _report_url(text: str) -> str:
+    """The Certora report URL in *text*, or ``""``. Pure. (#3601)"""
+    m = _REPORT_URL_RE.search(text or "")
+    return m.group(0).rstrip(".,);'\"") if m else ""
 
 _STATUS_PASS = ("SUCCESS", "SUCCEEDED", "PASSED", "VERIFIED", "PASS")
 _STATUS_FAIL = ("VIOLATED", "FAILED", "FAIL")
@@ -1031,7 +1153,10 @@ def run_certora(
     seed_library: bool = True,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-    timeout: int = 1800,
+    # Raised from 1800s with `--wait_for_results`: the budget now has to cover
+    # the prover deciding every rule, not just the cloud accepting the job.
+    # (#3601)
+    timeout: int = 5400,
 ) -> dict:
     """Generate the CVL spec + conf and run the Certora Prover over them.
 
@@ -1059,11 +1184,25 @@ def run_certora(
 
     selected = _select_target(gather_sources(repo), target_name)
     if selected is None:
-        result["skippedReason"] = "no suitable target contract found"
+        # Naming the requested contract keeps a target-argument miss from
+        # reading as a codebase-wide "nothing here to verify". (#3602, #3595)
+        result["skippedReason"] = (
+            f"requested contract '{target_name}' exposes no state-changing "
+            f"entry point, or is not declared anywhere in scope"
+            if target_name else "no suitable target contract found")
+        result["skipReasonKind"] = "no-target"
         return result
 
     path, text, eps = selected
     contract = _primary_contract(text, Path(path).stem)
+    # A caller that named nothing gets the busiest contract, which is a fine
+    # default and a terrible surprise: `certora_prep(target="MochiVault")`
+    # followed by `formal_verify()` prepped one spec and verified another, and
+    # the artefact recorded only the contract, never that it had been chosen
+    # rather than requested. (#3602)
+    result["contractSelection"] = (
+        f"requested target {target_name}" if target_name else
+        "busiest in-scope contract (no target requested)")
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
@@ -1113,13 +1252,27 @@ def run_certora(
     # declaring it the child never saw it, so the precondition passed and the
     # prover then failed to authenticate — a "ran and proved nothing" that is
     # indistinguishable from a genuine inconclusive result. (#3333)
+    # `--wait_for_results all` is what makes the verdicts reachable at all.
+    # Without it certoraRun returns as soon as the CLOUD PROVER ACCEPTS the job,
+    # printing a report URL; the per-rule verdicts are produced afterwards, in
+    # the cloud. So `proc.stdout` could not contain them and `.certora_internal`
+    # had not been written either — the prover computed verdicts this process
+    # never retrieved, and `ran: True` with zero proven properties is
+    # indistinguishable from a genuine inconclusive. Every guard around the
+    # parser (#2293, #1139, #1813) is downstream of a stream that had nothing in
+    # it. (#3601)
     proc = run(
-        ["certoraRun", manifest["confPath"]],
+        ["certoraRun", manifest["confPath"], "--wait_for_results", "all"],
         cwd=repo,
         timeout=timeout,
         env_passthrough=PROVER_ENV,
     )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    # The report URL is the ONLY way to recover a submitted-but-unretrieved run,
+    # so it is lifted out of the raw console log onto the result. (#3601)
+    report_url = _report_url(out)
+    if report_url:
+        result["reportUrl"] = report_url
     # certoraRun's console output carries the report URL and the rule verdicts;
     # `output_dir` existed purely for interface parity, so the only copy was
     # discarded after parsing and the "inspect the Certora report" instruction
@@ -1174,6 +1327,18 @@ def run_certora(
         result["skippedReason"] = (
             "certoraRun exited 0 but emitted no parseable rule verdicts; "
             "not treating as clean (inspect the Certora report" + saved + ")")
+    elif proc.returncode == _TIMEOUT_RC and not recognised:
+        # Distinct from "exited and emitted nothing": the job was very likely
+        # accepted and is still being decided in the cloud, so the report URL is
+        # the recovery path rather than a re-run. Waiting for real verdicts made
+        # `timeout` the TOTAL prover budget rather than a submission budget, so
+        # this branch is now reachable on a healthy run. (#3601)
+        where = f"; the report is at {report_url}" if report_url else (
+            "; no report URL was printed, so the job may not have been accepted")
+        result["skippedReason"] = (
+            f"certoraRun was killed after {timeout}s while waiting for the "
+            f"prover, so NO verdict was retrieved: this is UNDECIDED, not "
+            f"verified{where}{saved}")
     elif proc.returncode != 0 and not recognised:
         # A non-zero exit with nothing parseable had NO branch at all, so the
         # run returned an empty result with an empty `skippedReason` — a prover

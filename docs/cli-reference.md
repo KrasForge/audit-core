@@ -269,7 +269,7 @@ counterexamples. See [phases › p5](phases.md).
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
 | `scribble-arm` | none | Derive Scribble annotations + run `scribble --arm` |
-| `formal-verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
+| `formal-verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--target`, `--engine`) |
 | `mutation-test` | `mt` | Mutation testing (test-suite adequacy), writes `mutation-results.json` (`--max-per-file`) |
 | `invariant-kill-rate` | `ikr` | How many seeded mutants the **generated invariants** kill (the derivation layer's score), writes `invariant-kill-rate.json` (`--max-mutants`, `--skip-tools`) |
 | `gas-dos-test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |

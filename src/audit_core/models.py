@@ -2899,6 +2899,10 @@ class ReferenceDifferential(_Artefact):
 
     status: str = "scaffolded"        # run | scaffolded | no-target
     targetContract: str = ""
+    #: The contract the caller ASKED for, echoed however selection resolved. An
+    #: unmatched name used to leave `targetContract: ""` and a codebase-wide
+    #: N/A, so the mistake was unrecoverable from the artefact alone. (#3595)
+    requestedTarget: str = ""
     fragment: list[MathFragment] = field(default_factory=list)
     #: Functions deliberately not cross-checked, each with the reason — a
     #: side-effecting function is not something a pure reference can be an
@@ -3926,6 +3930,20 @@ class DynamicAnalysisResults(_Artefact):
     # violations/provenProperties set caused by a skipped runner from a genuinely
     # clean run, so p6/p8 do not read absence as a positive result. (#1279)
     degraded: bool = False
+    #: ``[{tool, reason}]`` — why each lane decided nothing, when one did not.
+    #:
+    #: This used to be an ad-hoc flat `skippedReason` STRING that
+    #: `record_undecided` wrote onto the shared `test-results.json`. Eleven
+    #: producers fold into that document and every one of them returns the
+    #: MERGED dict, so a certora skip was copied forward and returned verbatim
+    #: as `incentive_sim`'s, `fork_test`'s and `gas_dos_test`'s own — none of
+    #: which invokes Certora. And because no schema owned the key, the next
+    #: `test_results` run rebuilt the document and erased it, along with
+    #: `degraded`. So the field did two opposite wrong things in one run: it
+    #: leaked to three tools that never earned it, then vanished from the
+    #: artefact where it was true. A list keyed by tool cannot be mistaken for
+    #: the caller's own. (#3597, #3562)
+    undecidedLanes: list[dict] = field(default_factory=list)
 
 
 # ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
@@ -7672,6 +7690,14 @@ class HarnessScenario:
     setupSteps: list[str] = field(default_factory=list)
     actionSteps: list[str] = field(default_factory=list)
     assertionSteps: list[str] = field(default_factory=list)
+    #: The machine-readable half of ``actionSteps``: ``{contract, function,
+    #: args, fromStep}`` rows a lowerer can consume without parsing English.
+    #: p5's ``scenario_seeds`` matched the prose against the handler's driven
+    #: ABI names, and every scenario opens with `Deploy …` / `Initialize …` /
+    #: `Configure state to violate: …` — so the two shapes never intersected and
+    #: the lowering rate was 0 by construction on any target. The prose stays
+    #: for humans; this is what the lowerer reads. (#3599)
+    calls: list[dict] = field(default_factory=list)
     preConditions: list[str] = field(default_factory=list)
     postConditions: list[str] = field(default_factory=list)
     sourcePhase: str = ""

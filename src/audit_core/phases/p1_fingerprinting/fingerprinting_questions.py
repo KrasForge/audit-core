@@ -1844,7 +1844,16 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
     init_files = [s.path for s in scans if s.has_init]
     if init_files:
         states.append(LifecycleState(
-            state="Uninitialized -> Initialized",
+            # `Uninitialized -> Initialized` is a TRANSITION written into the
+            # state field, and every consumer downstream reads this list as
+            # states. p2 built `lc-sm-uninitialized--> -ini` and
+            # `lc-terminal-uninitialized--> -ini` out of it, and the terminal
+            # one then shipped a description about a state machine beside an
+            # unrelated `debtIndex() >= 1e18` expression. The state a target is
+            # actually in after `initialize()` is `Initialized`, and it having
+            # an entry and no exit is exactly the terminal-state claim worth
+            # making. (#3604)
+            state="Initialized",
             entryFunctions=["initialize()"],
             files=_unique(init_files),
         ))

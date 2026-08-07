@@ -90,7 +90,10 @@ _RACE_BODIES: dict[str, str] = {
         uint256 honest = {honest};               // hold / do nothing
         uint256 shortOnly = {honest};            // unrealised, no cascade
         uint256 shortThenTrigger = {adversarial}; // short -> trigger-liquidation
-        assertGe(shortOnly, 0);
+        assertGe(shortOnly, 0,
+            "placeholder: the unrealised leg is non-negative by type, so this "
+            "claims nothing. It keeps `shortOnly` referenced until the fork "
+            "wiring above replaces these three constants with measured PnL");
         // Honest is dominant iff the ordered two-step race yields no excess profit.
         assertLe(shortThenTrigger, honest,
             "22.5 reflexive-collateral reproduces: short -> trigger-liquidation");
@@ -302,6 +305,81 @@ def _contract_name(sid: str) -> str:
     return f"{camel or 'Strategy'}Race"
 
 
+#: A call into the bundled base class, with its top-level argument count.
+_SHIM_CALL_RE = re.compile(r"\b(assert[A-Za-z]+)\s*\(")
+
+#: `function assertGe(uint256 a, uint256 b, string memory err)` in the shim.
+_SHIM_DECL_RE = re.compile(r"\bfunction\s+(assert[A-Za-z]+)\s*\(([^)]*)\)")
+
+
+def _top_level_args(text: str, open_paren: int) -> int:
+    """How many top-level arguments the call starting at *open_paren* takes."""
+    depth, count, seen = 0, 1, False
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return count if seen else 0
+        elif ch == "," and depth == 1:
+            count += 1
+        elif depth == 1 and not ch.isspace():
+            seen = True
+        i += 1
+    return count if seen else 0
+
+
+def shim_assertion_arities(shim: str) -> dict[str, set[int]]:
+    """``name -> the argument counts the shim declares``. Pure. (#3593)"""
+    out: dict[str, set[int]] = {}
+    for m in _SHIM_DECL_RE.finditer(shim or ""):
+        params = [a for a in m.group(2).split(",") if a.strip()]
+        out.setdefault(m.group(1), set()).add(len(params))
+    return out
+
+
+def unsupported_assertions(source: str, shim: str) -> list[str]:
+    """Calls in *source* the bundled *shim* cannot satisfy. Pure. (#3593)
+
+    Decidable at generation time, because the generator ships `AuditCoreTest.sol`
+    itself. It emitted a TWO-argument `assertGe` against a shim that declares
+    only the three-argument form, and one generated line took down `forge build`
+    AND `forge coverage` for the whole target — the auditor's own suites and the
+    p5 invariant harnesses included. The expensive part is not the broken
+    harness: it is that the error names a file nobody was working on, in a
+    directory the auditor did not create.
+
+    #3423 was the same tool breaking the same target's build with a different
+    construct. The fix landed on that construct rather than on the invariant,
+    which is what this checks. (#3593, #3423)
+    """
+    arities = shim_assertion_arities(shim)
+    if not arities:
+        return []
+    # Count arguments over the CODE, not the text. Every assertion here carries
+    # a human-readable failure message, and those messages contain commas — so
+    # counting raw commas made a well-formed three-argument `assertGe(a, 0,
+    # "…, so this …")` read as four and quarantined a harness that compiles.
+    # `strip_noncode` is length-preserving, so offsets still line up.
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    code = strip_noncode(source or "")
+    bad: list[str] = []
+    for m in _SHIM_CALL_RE.finditer(code):
+        name = m.group(1)
+        allowed = arities.get(name)
+        if allowed is None:
+            continue  # not one the shim owns — forge-std may declare it
+        n = _top_level_args(code, m.end() - 1)
+        if n not in allowed:
+            call = f"{name}/{n}"
+            if call not in bad:
+                bad.append(call)
+    return bad
+
 def _write_sim_harness(
     strategy: dict, repo: Path, output_dir: Path, target: str,
 ) -> str:
@@ -356,6 +434,24 @@ def _write_sim_harness(
     )
     if needs_shim(pragma):
         (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+    # A harness that cannot compile is QUARANTINED, never left in the target's
+    # live test tree. `differential_harness` and `invariant_suite` both already
+    # do this in this same phase; this generator did not, so one bad line broke
+    # the whole target's build. (#3593)
+    bad = unsupported_assertions(content, shim_source(pragma))
+    if bad:
+        rejected = harness_file.with_suffix(
+            ".t.sol.quarantined-does-not-compile")
+        rejected.write_text(
+            f"// QUARANTINED: this harness calls {', '.join(bad)}, which the "
+            f"bundled AuditCoreTest.sol does not declare, so it would break "
+            f"`forge build` for the WHOLE target, the auditor's own suites and "
+            f"the p5 invariant harnesses included. Kept here so the work is "
+            f"recoverable. It is NOT a verdict about the target: nothing was "
+            f"checked. (#3593)\n" + content)
+        harness_file.unlink(missing_ok=True)
+        log(PHASE, f"quarantined sim-harness (bad arity {bad}): {rejected}")
+        return ""
     harness_file.write_text(content)
     log(PHASE, f"wrote sim-harness scaffold: {harness_file}")
     return rel_path

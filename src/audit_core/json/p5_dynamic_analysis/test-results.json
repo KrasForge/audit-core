@@ -34,5 +34,6 @@
   "mutationSummary": null,
   "gasDosSummary": null,
   "forkSummary": null,
-  "degraded": false
+  "degraded": false,
+  "undecidedLanes": []
 }

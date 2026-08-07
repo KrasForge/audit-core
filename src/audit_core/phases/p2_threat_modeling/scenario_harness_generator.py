@@ -446,6 +446,15 @@ def _gen_from_state_machine(
                 setupSteps=setup,
                 actionSteps=action,
                 assertionSteps=assertion,
+                # The one generator that holds a real function name rather than
+                # prose about one. Handing it over machine-readably is what lets
+                # p5 lower the scenario without matching English against an ABI.
+                # (#3599)
+                calls=(
+                    [{"contract": contract, "function": func, "args": [],
+                      "fromStep": action[0]}]
+                    if func and func != "unknown" else []
+                ),
                 sourcePhase="state-machine-analysis",
                 sourceArtifact=f"risk-{idx}",
                 framework=inp.framework,
