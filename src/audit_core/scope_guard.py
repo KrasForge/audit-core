@@ -37,6 +37,18 @@ __all__ = ["SCOPE_VIOLATIONS_KEY", "out_of_scope_references", "stamp_scope_viola
 #: Where the violations land on the artifact.
 SCOPE_VIOLATIONS_KEY = "scopeViolations"
 
+#: Keys whose value IS the exclusion list, in whatever artifact mirrors it.
+#: Walking into one reports every entry against the glob it was derived from:
+#: `intake` copies `scope.outOfScope` into `questionnaire.outOfScope[]`, and the
+#: guard then flagged all 20 entries as violations of themselves, which is 20
+#: guaranteed false positives on any repo with a `node_modules/` exclusion. A
+#: violation is an IN-SCOPE artifact pointing at an excluded path; the exclusion
+#: list is the declaration, not a breach of it. The tell was the `at:` field —
+#: the location of a real violation can never be the out-of-scope list. (#3551)
+_EXCLUSION_LIST_KEYS = frozenset({
+    "outOfScope", "out_of_scope", "excluded", "excludedFiles", "exclusions",
+})
+
 #: How many to record. The point is to surface the wiring bug, not to mirror the
 #: artifact; a run with 40 of 40 tasks wrong is obvious from the first handful
 #: plus the count.
@@ -69,7 +81,9 @@ def _walk(node: object, at: str, excluded: list[str], hits: list[dict]) -> None:
         return
     if isinstance(node, dict):
         for key, value in node.items():
-            if key == SCOPE_VIOLATIONS_KEY:
+            # …and never into the exclusion list itself, wherever an artifact
+            # mirrors it. (#3551)
+            if key == SCOPE_VIOLATIONS_KEY or key in _EXCLUSION_LIST_KEYS:
                 continue
             _walk(value, f"{at}.{key}" if at else str(key), excluded, hits)
         return

@@ -183,6 +183,23 @@ def find_lockfiles(repo: Path) -> list[str]:
     return found
 
 
+def _sbom_roots(repo: Path) -> list[Path]:
+    """Every project directory the SBOM probes, shallowest first. (#3549)
+
+    The repo root is always included, even when it carries no build config of
+    its own: a `.gitmodules` or a bare `remappings.txt` lives there in layouts
+    that put the npm projects one level down, and dropping the root would trade
+    one blind spot for another.
+    """
+    from audit_core.phases.p0_scoping.scope_recon import project_roots
+
+    try:
+        found = project_roots(repo)
+    except OSError:
+        return [repo]
+    return [repo] + [r for r in found if r != repo]
+
+
 # ── remapping resolution ────────────────────────────────────────────────────
 
 def parse_remappings(repo: Path) -> list[Remapping]:
@@ -1016,55 +1033,104 @@ def run_sbom(
     sbom = Sbom()
     notes: list[str] = []
 
-    sbom.lockfiles = find_lockfiles(repo)
+    # Every probe below used to be anchored at the repo root, so a workspace
+    # that puts its projects one directory down returned a completely empty
+    # SBOM with no skippedReason and no degraded flag — while `scope_recon` on
+    # the SAME repo reported 31 npm dependencies from those same package.json
+    # files. Two Phase-0 artefacts contradicting each other, and nothing
+    # flagging it. Same bug class as #3406, which fixed `detect_framework` and
+    # left this behind. (#3549)
+    roots = _sbom_roots(repo)
+    sbom.projectsScanned = [
+        str(r.relative_to(repo)) or "." for r in roots
+    ] if roots != [repo] else []
+
+    for root in roots:
+        sbom.lockfiles += [
+            n for n in find_lockfiles(root) if n not in sbom.lockfiles]
+        sbom.remappings += parse_remappings(root)
+
+        direct, npm_unpinned = parse_package_json(root)
+        npm_transitive, lock_notes = _resolve_lock_versions(root, direct)
+        alt_transitive, alt_notes = _resolve_alt_lockfiles(
+            root, find_lockfiles(root), direct)
+        sbom.directDependencies += direct
+        sbom.transitiveDependencies += [*npm_transitive, *alt_transitive]
+        sbom.unpinned.extend(npm_unpinned)
+        notes.extend(lock_notes)
+        notes.extend(alt_notes)
+        if any(u.reason == _UNPARSEABLE_MANIFEST for u in npm_unpinned):
+            notes.append(
+                f"package.json under {root.name} is present but could not be "
+                f"parsed. The direct-dependency list is UNKNOWN, not empty.")
+
+    sbom.directDependencies = _dedup_pins(sbom.directDependencies)
+    sbom.transitiveDependencies = _dedup_pins(sbom.transitiveDependencies)
+
     if not sbom.lockfiles:
         sbom.unpinned.append(UnpinnedDep(
             name="(repository)", declared="",
             reason="no-lockfile", source="repo"))
         notes.append("No lockfile present, so dependencies float and the build "
                      "is non-reproducible.")
-
-    sbom.remappings = parse_remappings(repo)
-
-    direct, npm_unpinned = parse_package_json(repo)
-    npm_transitive, lock_notes = _resolve_lock_versions(repo, direct)
-    alt_transitive, alt_notes = _resolve_alt_lockfiles(
-        repo, sbom.lockfiles, direct)
-    sbom.directDependencies = direct
-    sbom.transitiveDependencies = _dedup_pins(
-        [*npm_transitive, *alt_transitive])
-    sbom.unpinned.extend(npm_unpinned)
-    notes.extend(lock_notes)
-    notes.extend(alt_notes)
-    if any(u.reason == _UNPARSEABLE_MANIFEST for u in npm_unpinned):
-        notes.append("package.json is present but could not be parsed. The "
-                     "direct-dependency list is UNKNOWN, not empty.")
-
+    if len(roots) > 1:
+        notes.append(
+            f"Read {len(roots)} project(s): "
+            f"{', '.join(sbom.projectsScanned)}. Dependencies and compilers are "
+            f"the union across them.")
     sub_pins, sub_unpinned = parse_submodules(repo, output_dir=output_dir)
     sbom.submodules = sub_pins
     sbom.unpinned.extend(sub_unpinned)
     _apply_provenance(sbom, provenance)
 
-    sbom.compiler, sbom.compilerPinned = detect_compiler(repo)
-    if sbom.compiler and not sbom.compilerPinned:
-        sbom.unpinned.append(UnpinnedDep(
-            name="solc", declared=sbom.compiler,
-            reason="unpinned-compiler", source="pragma"))
-    # Cross-reference the exact compiler version against the known-bugs list.
-    for version, bugs in _SOLC_KNOWN_BUGS.items():
-        if sbom.compilerPinned and sbom.compiler == version:
-            sbom.compilerKnownBugs.extend(bugs)
-            for bug in bugs:
-                sbom.advisoriesMatched.append(AdvisoryMatch(
-                    dependency="solc", version=version,
-                    advisory=bug, severity="medium",
-                    note="solc known-bugs list"))
+    # One compiler per project. `compiler` keeps the shallowest for the callers
+    # that read a single string, and the known-bug cross-reference runs over ALL
+    # of them: a target pinned to a buggy solc passing silently because a
+    # sibling project shadowed it is the exact failure the check exists to
+    # stop, and with `compiler == ""` it could not run at all. (#3549)
+    per_project: list[tuple[str, str, bool]] = []
+    for root in roots:
+        version, pinned = detect_compiler(root)
+        if version:
+            per_project.append(
+                (str(root.relative_to(repo)) or ".", version, pinned))
+    if per_project:
+        sbom.compiler, sbom.compilerPinned = per_project[0][1], per_project[0][2]
+    if len({(v, p) for _r, v, p in per_project}) > 1:
+        sbom.compilersByProject = [
+            f"{rel}: {v}{'' if pinned else ' (unpinned)'}"
+            for rel, v, pinned in per_project
+        ]
+        # A workspace is only as pinned as its loosest member.
+        sbom.compilerPinned = all(p for _r, _v, p in per_project)
+    for rel, version, pinned in per_project:
+        if not pinned:
+            sbom.unpinned.append(UnpinnedDep(
+                name="solc", declared=version,
+                reason="unpinned-compiler", source=f"pragma ({rel})"))
+    seen_bug_versions: set[str] = set()
+    for rel, version, pinned in per_project:
+        if not pinned or version in seen_bug_versions:
+            continue
+        seen_bug_versions.add(version)
+        # The project is named only when there is more than one, so the note a
+        # single-project target has always carried is unchanged.
+        note = ("solc known-bugs list" if len(per_project) < 2
+                else f"solc known-bugs list ({rel})")
+        for bug in _SOLC_KNOWN_BUGS.get(version, ()):
+            sbom.compilerKnownBugs.append(bug)
+            sbom.advisoriesMatched.append(AdvisoryMatch(
+                dependency="solc", version=version,
+                advisory=bug, severity="medium", note=note))
 
     # PUSH0 is a *range* hazard, not a single version: solc >= 0.8.20 emits the
     # PUSH0 opcode by default (evmVersion shanghai/cancun), which reverts on
     # chains lacking the Shanghai upgrade. Flag unless the build pins a
     # pre-Shanghai evmVersion or every scoped target chain supports PUSH0.
-    if sbom.compilerPinned and _emits_push0_by_default(sbom.compiler):
+    push0_versions = sorted(
+        {v for _r, v, p in per_project if p and _emits_push0_by_default(v)}
+    )
+    if push0_versions:
         mitigated = _detect_evm_version(repo) in _PRE_PUSH0_EVM_VERSIONS
         pre_shanghai, all_targets_safe = _classify_targets(scope)
         if not mitigated and not all_targets_safe:

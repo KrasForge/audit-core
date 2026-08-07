@@ -336,6 +336,16 @@ class Provenance(_Artefact):
     vendoredDeps: list[VendoredDep] = field(default_factory=list)
     generatedFiles: list[str] = field(default_factory=list)
     buildReproducible: bool = False
+    #: Why the build verdict is what it is, distinct from the boolean the same
+    #: way ``deployedBytecodeStatus`` is: "compiles" | "failed" | "not-attempted"
+    #: | "not-verified". `buildReproducible: false` on a target whose
+    #: dependencies were simply never installed read to a reviewer, and into the
+    #: report, as "the pinned source does not build" — a real integrity signal
+    #: it is not. "Dependencies are not installed" and "the pinned source does
+    #: not compile" are different facts with opposite implications, and one
+    #: boolean plus one unattributed note conflated them. Defaults to
+    #: "not-verified", the safe default the sibling fields follow. (#3553)
+    buildStatus: str = "not-verified"
     deployedBytecodeMatch: bool = False
     # Four-state provenance of the bytecode check, distinct from the boolean
     # (True only after a real byte-level diff agreed): "matched" | "mismatch" |
@@ -568,6 +578,16 @@ class Sbom(_Artefact):
     submodules: list[DependencyPin] = field(default_factory=list)
     compiler: str = ""  # pinned solc version, if resolvable
     compilerPinned: bool = False
+    #: Every distinct compiler across a workspace, as ``["projects/a: 0.8.7"]``.
+    #: A monorepo has one per sub-project (0.8.7 / 0.8.7 / 0.8.6 on one target),
+    #: and a single ``compiler`` string cannot say that. Known-bug and PUSH0
+    #: cross-referencing runs over ALL of them, since the whole point of the
+    #: check is that a target pinned to a buggy solc must not pass silently.
+    #: Empty on a single-project layout, where ``compiler`` says it all. (#3549)
+    compilersByProject: list[str] = field(default_factory=list)
+    #: The project roots the SBOM actually read. Empty means the repo root, and
+    #: a probe that found nothing says so rather than reporting no dependencies.
+    projectsScanned: list[str] = field(default_factory=list)
     compilerKnownBugs: list[str] = field(default_factory=list)
     unpinned: list[UnpinnedDep] = field(default_factory=list)
     advisoriesMatched: list[AdvisoryMatch] = field(default_factory=list)

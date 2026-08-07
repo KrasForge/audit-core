@@ -357,6 +357,68 @@ def detect_generated_files(repo: Path) -> list[str]:
 # ── build reproducibility ───────────────────────────────────────────────────
 
 
+#: What an installed dependency tree looks like, per framework. Absent, a build
+#: could not have succeeded whatever the source quality, so attempting one and
+#: reporting "build failed to compile" states an integrity problem that is not
+#: there. (#3553)
+_DEPENDENCY_DIRS: dict[str, tuple[str, ...]] = {
+    "hardhat": ("node_modules",),
+    "truffle": ("node_modules",),
+    "foundry": ("lib", "node_modules"),
+}
+
+
+def dependencies_installed(
+    build_root: Path, framework: str, repo: Path | None = None,
+) -> tuple[bool, str]:
+    """Whether *build_root* has its dependencies on disk. Pure-ish. (#3553)
+
+    Returns ``(installed, reason)``. ``installed`` is True when the framework
+    declares no dependency directory we know how to check, so an unknown
+    toolchain is never blocked from building — this gate only fires on positive
+    evidence that the tree is missing.
+
+    A Foundry project satisfies the check with either `lib/` or `node_modules/`,
+    since both install paths are in use, and a project that declares no
+    dependencies at all has nothing to be missing.
+    """
+    names = _DEPENDENCY_DIRS.get(framework, ())
+    if not names:
+        return True, ""
+    if any((build_root / n).is_dir() for n in names):
+        return True, ""
+    # No manifest means no declared dependencies, so nothing is missing.
+    manifests = ("package.json", "foundry.toml", ".gitmodules")
+    if not any((build_root / m).is_file() for m in manifests):
+        return True, ""
+    where = build_root.name if repo is None or build_root != repo else "the repo root"
+    return False, (
+        f"dependencies are not installed (no {'/'.join(names)} under {where}), "
+        f"so the build was NOT ATTEMPTED. This is UNKNOWN about whether the "
+        f"pinned source compiles. It is not evidence that it does not. Install "
+        f"the dependencies and run this phase again to get a verdict"
+    )
+
+
+def build_status(notes: str) -> str:
+    """The four-state build verdict behind the boolean. Pure. (#3553)
+
+    ``buildReproducible`` is False for four different reasons and #1670 fixed it
+    so it can never be True on compile-success alone — which means the boolean
+    carries no information at all about WHY. A reader, and the report, took
+    `false` to mean the pinned source does not build. Derived from the note the
+    outcome already produced, so the two can never disagree.
+    """
+    text = (notes or "").lower()
+    if "failed to compile" in text:
+        return "failed"
+    if "not attempted" in text:
+        return "not-attempted"
+    if "compiles" in text:
+        return "compiles"
+    return "not-verified"
+
+
 def _build_outcome(label: str, rc: int, timeout: int) -> tuple[bool, str]:
     """Map a build process exit code to ``(reproducible, notes)``.
 
@@ -406,6 +468,13 @@ def check_build_reproducible(
     from audit_core.phases.p0_scoping.scope_recon import find_project_root
 
     build_root = find_project_root(repo)[0]
+
+    # Attribute the cause BEFORE attempting: a build that could not have
+    # succeeded regardless of source quality must not be reported as a compile
+    # failure. (#3553)
+    installed, missing = dependencies_installed(build_root, framework, repo)
+    if not installed:
+        return False, f"build not verified: {missing}"
 
     if framework == "foundry" and which("forge"):
         _log("verifying build compiles with forge build")
@@ -1092,9 +1161,11 @@ def run_provenance_check(
         repo, framework, skip_tools=skip_tools,
     )
     prov.buildReproducible = reproducible
+    prov.buildStatus = build_status(build_notes)
     if build_notes:
         prov.notes = (prov.notes + "\n" + build_notes).strip()
-    _log(f"build reproducible: {reproducible} ({build_notes})")
+    _log(f"build reproducible: {reproducible} / {prov.buildStatus} "
+         f"({build_notes})")
 
     # ── deployed bytecode verification ──────────────────────────────────
     #

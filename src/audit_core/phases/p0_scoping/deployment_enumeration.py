@@ -199,7 +199,32 @@ _PROXY_HINTS: list[tuple[str, re.Pattern[str]]] = [
 
 _FACTORY_HINT = re.compile(
     r"function\s+(?:create|deploy|clone)\w*\s*\(|new\s+\w+\s*\{|"
-    r"emit\s+\w*(?:Deployed|Created)\b|Clones\.")
+    r"emit\s+\w*(?:Deployed|Created)\b|Clones\.|"
+    # The raw-EVM deploy path. A CREATE2 deployer whose CONSTRUCTOR returns
+    # runtime code declares no `function create…`, constructs no `new X{}` and
+    # emits no `…Deployed` event, so every pattern above missed it — and on a
+    # beacon-proxy protocol that is the contract which mints every proxy. The
+    # artefact named four factories, one of them a pure interface, and omitted
+    # the real deployer. (#3552)
+    r"\bcreate2\s*\(|\bcreate\s*\(\s*0|"
+    r"type\s*\(\s*\w+\s*\)\s*\.\s*creationCode|Create2\s*\.\s*deploy")
+
+#: A file that declares only interfaces. `function createVault(...) external;`
+#: in an `interface` matches the factory hint above, but an interface has no
+#: deploy path — it is a description of someone else's. `_CONTRACT_DECL` covers
+#: only `contract`/`library`, so such a file contributed zero declarations and
+#: was listed under its own filename. (#3552)
+_INTERFACE_DECL = re.compile(r"\binterface\s+(\w+)")
+
+
+def is_deployable_source(text: str) -> bool:
+    """Whether *text* declares something that can actually deploy. Pure. (#3552)
+
+    False for a file whose only declarations are interfaces. An abstract
+    contract still counts: it carries a body, and a factory is routinely
+    declared abstract and inherited.
+    """
+    return bool(_CONTRACT_DECL.search(text or ""))
 
 _FACTORY_EVENT = re.compile(
     r"event\s+(\w*(?:Deployed|Created)\s*\([^)]*\))")
@@ -263,12 +288,57 @@ def _resolve_scope_files(repo: Path, scope: dict) -> list[Path]:
     return files
 
 
+#: A state variable holding the beacon a proxy set points at.
+_BEACON_VAR = re.compile(
+    r"^\s*(?:address|I?[A-Z]\w*Beacon\w*|UpgradeableBeacon)\s+"
+    r"(?:public|internal|private|immutable|constant|\s)*"
+    r"(?P<name>\w*[Bb]eacon\w*)\s*[;=]",
+    re.MULTILINE,
+)
+
+#: …and the implementation/template it serves.
+_IMPL_VAR = re.compile(
+    r"^\s*(?:address|I?[A-Z]\w*)\s+"
+    r"(?:public|internal|private|immutable|constant|\s)*"
+    r"(?P<name>\w*(?:[Tt]emplate|[Ii]mplementation|[Ll]ogic|[Mm]aster)\w*)"
+    r"\s*[;=]",
+    re.MULTILINE,
+)
+
+
+def static_proxy_pairs(text: str, source: str) -> list[ProxyImplPair]:
+    """Beacon → implementation edges readable from source alone. Pure. (#3552)
+
+    ``proxyImplementationPairs`` was produced only by on-chain probing, so an
+    offline run on a protocol that is *entirely* beacon-proxied reported ``[]``
+    — which reads as "no proxy/implementation relationship exists" rather than
+    "nothing was probed". A contract holding both a beacon reference and the
+    template it serves states that edge in its own declarations, and no RPC is
+    needed to read it.
+
+    Names, not addresses: offline there are no addresses, and ``source`` says
+    so. Emitting an empty ``proxy`` would be worse than emitting the identifier
+    a reviewer can grep for.
+    """
+    beacons = [m.group("name") for m in _BEACON_VAR.finditer(text or "")]
+    impls = [m.group("name") for m in _IMPL_VAR.finditer(text or "")]
+    if not beacons or not impls:
+        return []
+    return [
+        ProxyImplPair(
+            proxy=beacons[0], implementation=impls[0],
+            proxyType="beacon", source=f"source:{source}",
+        )
+    ]
+
+
 def _scan_factory_sources(
     repo: Path, scope: dict,
-) -> tuple[list[str], list[_SourceFactory]]:
+) -> tuple[list[str], list[_SourceFactory], list[ProxyImplPair]]:
     """Scan in-scope source for proxy shapes and factory declarations."""
     proxy_types: set[str] = set()
     factories: list[_SourceFactory] = []
+    static_pairs: list[ProxyImplPair] = []
     for p in _resolve_scope_files(repo, scope):
         if not p.is_file():
             continue
@@ -279,7 +349,8 @@ def _scan_factory_sources(
         for ptype, pat in _PROXY_HINTS:
             if pat.search(text):
                 proxy_types.add(ptype)
-        if _FACTORY_HINT.search(text):
+        static_pairs.extend(static_proxy_pairs(text, p.name))
+        if _FACTORY_HINT.search(text) and is_deployable_source(text):
             event = _FACTORY_EVENT.search(text)
             entry = FactoryEntry(
                 address="",
@@ -298,12 +369,12 @@ def _scan_factory_sources(
             if len(decls) == 1:
                 names.update(decls)
             factories.append(_SourceFactory(entry=entry, names=names))
-    return sorted(proxy_types), factories
+    return sorted(proxy_types), factories, static_pairs
 
 
 def detect_source_shapes(repo: Path, scope: dict) -> tuple[list[str], list[FactoryEntry]]:
     """Scan in-scope source for proxy shapes and factory declarations."""
-    proxy_types, found = _scan_factory_sources(repo, scope)
+    proxy_types, found, _pairs = _scan_factory_sources(repo, scope)
     return proxy_types, [f.entry for f in found]
 
 
@@ -978,13 +1049,24 @@ def run_deployment_set(
                 address=low, kind="unknown", source="intake",
                 label=label, chain=chain_name))
 
-    proxy_types, found_factories = _scan_factory_sources(repo, scope)
+    proxy_types, found_factories, static_pairs = _scan_factory_sources(
+        repo, scope)
     # Join each source-detected factory to its deployed instance so it carries a
     # real address — without it every entry had address="" and child enumeration
     # was skipped for all of them. (#2579)
     _correlate_factory_addresses(found_factories, instances)
     factories = [f.entry for f in found_factories]
     dset.factories = factories
+    # The statically-derivable proxy/implementation edges, set before the
+    # on-chain probe so an OFFLINE run on a beacon-proxied protocol no longer
+    # reports `[]` — which reads as 'no proxy/implementation relationship
+    # exists' rather than 'nothing was probed'. An on-chain probe overwrites
+    # them below, since a measured address beats an identifier. (#3552)
+    dset.proxyImplementationPairs = static_pairs
+    if static_pairs:
+        notes.append(
+            f'{len(static_pairs)} proxy/implementation edge(s) read from '
+            f'source without an RPC')
     if proxy_types:
         notes.append(f"source proxy shapes: {', '.join(proxy_types)}")
 
