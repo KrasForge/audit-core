@@ -38,6 +38,26 @@ exit-liquidity runway. This raises the *candidate strategy* handed to the 4.5
 lane from an abstract payoff toward an explicit run; it is additive metadata and
 never changes whether a strategy surfaces (still ``profitDelta > 0``).
 
+**Where the phase boundary falls.** #3547 asked whether this belongs in p5 at
+all, since what it answers is a design question about incentive structure and
+those answers are only useful *before* the p4 lanes are routed. The tool stays
+in p5, because the split the issue proposed as its best-fitting option is the
+one already built: **p2 enumerates the incentive surfaces and p5 exercises
+them**, the same enumerate-then-drive relationship p2's invariants have with
+p5's fuzz campaign. ``_activates`` routes on three signals, and only one of them
+is p5's own: a class-22 row flagged by the p2 threat model, a p1 fingerprint
+category, or a p1 value-flow marker. What the issue was actually looking at was
+a run where ALL THREE were empty and the tool reported zeros anyway (#3529,
+since fixed).
+
+So each strategy records ``activatedBy`` — which of the three enumerated it —
+and the artefact reports whether p2 contributed at all. A run whose strategies
+were all activated by category or value-flow alone is one where the threat model
+enumerated no economic surface, and that is a **p2 gap to close**, not a p5
+result: the templates that fired are the ones the protocol's *type* suggests,
+not the ones its *design* exhibits. Naming it is what lets a reader act on it
+rather than read a category-level guess as a design finding. (#3547)
+
 5D *surfaces candidate strategies; it does not prove severity* — every hit is
 handed to the 4.5 economic / game-theoretic review lane (and, where it needs
 on-chain economics, the 6.3 incentive-to-exploit check) for confirmation. The
@@ -638,13 +658,70 @@ def _signals(
     return s, evidenced
 
 
+#: The three routes that can put a template into the search, in the order they
+#: are reported. ``threat-model`` is the p2 enumeration; the other two are p1
+#: recon. Ordered strongest-evidence first, so a template enumerated by p2 says
+#: so even when its category also happens to match.
+ACTIVATION_ROUTES: tuple[str, ...] = ("threat-model", "category", "value-flow")
+
+
+def activation_routes(
+    tmpl: _Template, protocol_type: str, flagged: set[str], vf_text: str,
+) -> list[str]:
+    """Which signals enumerated *tmpl*, strongest first. Pure. (#3547)
+
+    ``threat-model`` means a p2 class-22 row named this bug class: the design
+    itself exhibits the surface. ``category`` and ``value-flow`` are p1 recon —
+    the protocol's *type* suggests the surface, which is a weaker claim and the
+    one a reader must not mistake for the first.
+    """
+    routes: list[str] = []
+    if tmpl.bug_class in flagged:
+        routes.append("threat-model")
+    if any(cat in protocol_type for cat in tmpl.categories):
+        routes.append("category")
+    if any(m in vf_text for m in tmpl.markers):
+        routes.append("value-flow")
+    return routes
+
+
 def _activates(
     tmpl: _Template, protocol_type: str, flagged: set[str], vf_text: str,
 ) -> bool:
+    return bool(activation_routes(tmpl, protocol_type, flagged, vf_text))
+
+
+def enumeration_note(enumerated_by: dict[str, int], evaluated: int) -> str:
+    """The one sentence that says whether p2 enumerated anything. Pure. (#3547)
+
+    p2 enumerates the incentive surfaces and p5 exercises them. When every
+    evaluated template got in on the p1 recon routes alone, the threat model
+    named no economic surface, so what surfaced is what the protocol's TYPE
+    suggests rather than what its DESIGN exhibits. That is a p2 gap to close
+    before the 4.5 lane is routed, and it has to be stated: a category-level
+    guess and a design finding look identical in the artefact otherwise.
+    """
+    if not evaluated:
+        return (
+            "No template was enumerated, so nothing was exercised. p2 flags the "
+            "economic surfaces this lane runs against; an empty threat model, "
+            "fingerprint category and value-flow leaves it nothing to route on."
+        )
+    from_p2 = enumerated_by.get("threat-model", 0)
+    routes = ", ".join(
+        f"{r}: {n}" for r, n in enumerated_by.items() if n)
+    if from_p2:
+        return (
+            f"Enumeration ({routes}): {from_p2} of {evaluated} evaluated "
+            "templates were named by a p2 class-22 row, so the design itself "
+            "exhibits those surfaces. The rest were routed on p1 recon."
+        )
     return (
-        any(cat in protocol_type for cat in tmpl.categories)
-        or tmpl.bug_class in flagged
-        or any(m in vf_text for m in tmpl.markers)
+        f"Enumeration ({routes}): the p2 threat model named NO class-22 row, so "
+        f"all {evaluated} evaluated templates were routed on the p1 protocol "
+        "category or value-flow alone. These are surfaces the protocol's type "
+        "suggests, not ones its design was shown to exhibit. Close that p2 gap "
+        "before routing the 4.5 economic lane."
     )
 
 
@@ -683,9 +760,15 @@ def run_incentive_simulation(
     strategies: list[IncentiveStrategy] = []
     evaluated = 0
     default_assumption_rows = 0
+    # Which enumeration route put each EVALUATED template into the search — the
+    # p2-enumerates / p5-exercises split made legible. (#3547)
+    enumerated_by: dict[str, int] = dict.fromkeys(ACTIVATION_ROUTES, 0)
     for tmpl in _TEMPLATES:
-        if not _activates(tmpl, protocol_type, flagged, vf_text):
+        routes = activation_routes(tmpl, protocol_type, flagged, vf_text)
+        if not routes:
             continue
+        for r in routes:
+            enumerated_by[r] += 1
         evaluated += 1
         honest, adversarial, seq = tmpl.simulate(signals, horizon)
         delta = adversarial - honest
@@ -719,7 +802,8 @@ def run_incentive_simulation(
             parameters={k: round(signals[k], 4) for k in tmpl.param_keys},
             fidelityModel=fidelity,
             assumption=tmpl.assumption,
-            rationale=tmpl.rationale, confidence=confidence))
+            rationale=tmpl.rationale, confidence=confidence,
+            activatedBy=routes))
 
     # Keyed on the presence of an upstream artefact OBJECT, not on whether the
     # class-22 search had anything to search WITH — so a fingerprint carrying no
@@ -764,9 +848,11 @@ def run_incentive_simulation(
             "strategies rest on default assumptions. No economic signal was "
             "supplied for those rows.)"
         )
+    notes += " " + enumeration_note(enumerated_by, evaluated)
     result = IncentiveSimResults(
         status=status, protocolType=protocol_type or "unknown",
-        templatesEvaluated=evaluated, strategies=strategies, notes=notes).to_dict()
+        templatesEvaluated=evaluated, strategies=strategies,
+        enumeratedBy=dict(enumerated_by), notes=notes).to_dict()
 
     # Postures B + C: when an output_dir is threaded through, scaffold a runnable
     # Foundry economic-race harness for each surfaced strategy (posture C) and,

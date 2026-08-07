@@ -761,7 +761,7 @@ Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
 | `invariant-kill-rate.json` | `InvariantKillRate` | `invariantKillRate`, `perMutant`/`perInvariant`/`perMethod`, `unkilled`, `dischargeCrossCheck`, `gate` |
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
-| `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
+| `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated`, `enumeratedBy` (which route enumerated each template, #3547) |
 
 ### Cross-instance artifacts
 
