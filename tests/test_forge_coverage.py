@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +15,7 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     classify_zero_coverage,
     find_untested_critical_paths,
     find_untested_privileged_functions,
+    merge_test_coverage,
     parse_forge_coverage,
     parse_lcov_to_records,
     records_to_test_coverage,
@@ -1237,3 +1240,146 @@ class TestBranchlessAggregate:
         cov, _zero, _low = records_to_test_coverage(records)
         assert cov.branchPercent == -1.0
         assert cov.linePercent == 90.0
+
+
+# ── #3468 — a run that collected no test measured nothing ─────────────────
+
+
+class TestZeroTestsIsUnknownNotZero:
+    """`forge coverage` on a project with no `.sol` tests exits 0 and writes a
+    complete LCOV listing every contract at 0%. Nothing in the result marked it
+    unmeasured, so 17 zero-coverage contracts and 13 untested critical paths
+    were reported for a target whose real (TypeScript) suite references the core
+    contract from 21 files."""
+
+    LCOV = (
+        "SF:contracts/Vault.sol\nLF:40\nLH:0\nBRF:8\nBRH:0\nFNF:6\nFNH:0\nend_of_record\n"
+        "SF:contracts/Controller.sol\nLF:20\nLH:0\nBRF:4\nBRH:0\nFNF:3\nFNH:0\nend_of_record\n"
+    )
+    COVERED = (
+        "SF:contracts/Vault.sol\nLF:40\nLH:38\nBRF:8\nBRH:7\nFNF:6\nFNH:6\nend_of_record\n"
+        "SF:contracts/Controller.sol\nLF:20\nLH:0\nBRF:4\nBRH:0\nFNF:3\nFNH:0\nend_of_record\n"
+    )
+
+    def _run(self, tmp_path, monkeypatch, lcov, tests=()):
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        for rel in tests:
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("contract T {}\n")
+        (repo / "lcov.info").write_text(lcov)
+
+        monkeypatch.setattr(fc, "which", lambda _: "/usr/bin/forge")
+        monkeypatch.setattr(fc, "run", lambda *a, **kw: SimpleNamespace(
+            returncode=0, stdout="", stderr=""))
+        monkeypatch.setattr(fc, "untrusted_build_gate", lambda: SimpleNamespace(
+            allowed=True, isolated=False, reason=""))
+        attack_surface = {"attackSurface": [
+            {"target": "contracts/Vault.sol", "priority": "high"},
+            {"target": "contracts/Controller.sol", "priority": "high"},
+        ]}
+        return fc.run_forge_coverage(
+            repo, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors={})
+
+    def test_all_zero_with_no_tests_is_degraded(self, tmp_path, monkeypatch):
+        r = self._run(tmp_path, monkeypatch, self.LCOV)
+        assert "UNMEASURED" in r.degraded
+        assert "no Solidity test file" in r.degraded
+
+    def test_the_fabricated_zeros_do_not_reach_the_consumer(
+            self, tmp_path, monkeypatch):
+        # p2 review_planning reads untestedCriticalPaths; a populated list here
+        # is what ranked every core contract untested.
+        r = self._run(tmp_path, monkeypatch, self.LCOV)
+        assert r.zeroCoverage == []
+        assert r.untestedCriticalPaths == []
+        assert r.untestedPrivilegedFunctions == []
+
+    def test_a_real_suite_still_measures(self, tmp_path, monkeypatch):
+        r = self._run(tmp_path, monkeypatch, self.LCOV,
+                      tests=("test/Vault.t.sol",))
+        assert r.degraded == ""
+        assert "contracts/Vault.sol" in r.zeroCoverage
+
+    def test_tests_elsewhere_are_proven_by_a_non_zero_record(
+            self, tmp_path, monkeypatch):
+        # No test file where we look, but something covered Vault -- so a suite
+        # ran, and the measurement is real. "Nothing found where I looked" is
+        # not on its own evidence that nothing ran.
+        r = self._run(tmp_path, monkeypatch, self.COVERED)
+        assert r.degraded == ""
+        assert r.zeroCoverage == ["contracts/Controller.sol"]
+
+    def test_audit_cores_own_harness_is_not_the_projects_test(
+            self, tmp_path, monkeypatch):
+        r = self._run(tmp_path, monkeypatch, self.LCOV,
+                      tests=("test/audit-core/Invariants.t.sol",))
+        assert "UNMEASURED" in r.degraded
+
+
+# ── #3469 — two producers, one artifact block ─────────────────────────────
+
+
+class TestCoverageProducersDoNotClobber:
+    """forge_coverage and hardhat_coverage both own `testCoverage`. Last writer
+    won, so forge's no-tests reading (17 zero-coverage) replaced hardhat's
+    correct one (13), and re-running hardhat flipped it back."""
+
+    def _analysis(self, zero, *, degraded="", source=""):
+        return CoverageAnalysis(
+            zeroCoverage=list(zero),
+            untestedCriticalPaths=[f"{f}: high-priority target" for f in zero],
+            degraded=degraded, source=source)
+
+    def test_a_first_write_is_taken_whole(self):
+        out = merge_test_coverage(None, self._analysis(["a.sol"]), "forge")
+        assert out["zeroCoverage"] == ["a.sol"]
+        assert out["source"] == "forge"
+
+    def test_a_degraded_result_never_erases_a_measurement(self):
+        prior = asdict(self._analysis(["a.sol"], source="hardhat"))
+        out = merge_test_coverage(
+            prior, self._analysis(["a.sol", "b.sol", "c.sol"],
+                                  degraded="ran no test"), "forge")
+        assert out["zeroCoverage"] == ["a.sol"]
+        assert out["source"] == "hardhat"
+        assert "forge ran but measured nothing" in out["reconciliation"]
+
+    def test_a_measurement_replaces_a_degraded_result(self):
+        prior = asdict(self._analysis(
+            ["a.sol", "b.sol"], source="forge", degraded="ran no test"))
+        out = merge_test_coverage(prior, self._analysis(["a.sol"]), "hardhat")
+        assert out["zeroCoverage"] == ["a.sol"]
+        assert out["source"] == "hardhat"
+        assert "replaced a degraded forge result" in out["reconciliation"]
+
+    def test_two_measurements_are_intersected_not_replaced(self):
+        # A file is untested only where both agree. Union would let a producer
+        # that cannot see a file assert it is untested -- the same bug again.
+        prior = asdict(self._analysis(["a.sol", "b.sol"], source="hardhat"))
+        out = merge_test_coverage(
+            prior, self._analysis(["b.sol", "c.sol"]), "forge")
+        assert out["zeroCoverage"] == ["b.sol"]
+        assert out["untestedCriticalPaths"] == ["b.sol: high-priority target"]
+        assert out["source"] == "forge+hardhat"
+        assert "only where both agree" in out["reconciliation"]
+
+    def test_a_re_run_of_the_same_producer_replaces_itself(self):
+        prior = asdict(self._analysis(["a.sol", "b.sol"], source="forge"))
+        out = merge_test_coverage(prior, self._analysis(["a.sol"]), "forge")
+        assert out["zeroCoverage"] == ["a.sol"]
+
+    def test_adversarial_tests_survive_from_either_producer(self):
+        prior = asdict(CoverageAnalysis(
+            adversarialTestsExist=True, source="hardhat"))
+        out = merge_test_coverage(prior, CoverageAnalysis(), "forge")
+        assert out["adversarialTestsExist"] is True
+
+    def test_a_malformed_prior_block_does_not_crash(self):
+        for bad in (None, {}, [], "nope", {"source": None}):
+            assert merge_test_coverage(
+                bad, self._analysis(["a.sol"]), "forge")["source"] == "forge"

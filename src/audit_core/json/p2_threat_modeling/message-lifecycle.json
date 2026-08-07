@@ -16,5 +16,7 @@
   "validationErrors": [],
   "unreachableStates": [],
   "riskSummary": "",
-  "notes": ""
+  "notes": "",
+  "status": "run",
+  "skippedReason": ""
 }

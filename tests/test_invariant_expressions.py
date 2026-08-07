@@ -119,7 +119,11 @@ class TestApplyNeverDestroysAnAuthoredExpression:
         out = apply_invariant_expressions(
             _art([dict(PROSE)]),
             [{"invariantId": "INV-999", "expression": "target.f()"}])
-        assert out["skipped"][0]["reason"] == "unknown invariant id"
+        # The reason names the insert path since #3472: an unknown id is now a
+        # recordable NEW invariant when the payload carries a statement, so the
+        # skip has to say what was missing rather than only that it did not join.
+        assert out["skipped"][0]["reason"].startswith("unknown invariant id")
+        assert "needs both a statement" in out["skipped"][0]["reason"]
 
     def test_apply_writes_the_updated_invariants_back(self, tmp_path):
         """The point is that invariants.json now carries expressions."""
@@ -273,3 +277,109 @@ def test_every_gated_key_is_registered() -> None:
             r"""_gate_phase\(\s*["']([A-Za-z_]+)["']""", source))
     assert gated, "the gate-key scan found nothing; the call shape changed"
     assert gated <= set(PHASE_INPUTS), sorted(gated - set(PHASE_INPUTS))
+
+
+# ── #3472 — the reasoning layer must be able to record what it derived ────
+
+
+class TestANewInvariantCanBeRecorded:
+    """apply was join-only against spec_reconstruction, so the recordable
+    invariant set was capped at whatever the automated extractor found. On the
+    reported engagement the reasoning layer derived 29 encodable invariants --
+    three mapping onto confirmed high-severity bugs -- and not one could be
+    written down, while 12 of the extractor's 31 were dispatch-tag noise."""
+
+    def _artifact(self):
+        return {"accounting": [
+            {"id": "acc-supply", "description": "supply is conserved",
+             "category": "accounting", "expression": ""},
+        ]}
+
+    def test_a_derived_invariant_is_inserted(self):
+        inv = self._artifact()
+        res = apply_invariant_expressions(inv, [{
+            "invariantId": "INV-07",
+            "statement": "the encoder and decoder round-trip",
+            "expression": "keccak256(abi.encode(a)) == keccak256(raw)",
+            "category": "accounting",
+        }])
+        assert res["appliedCount"] == 1
+        assert res["inserted"][0]["invariantId"] == "INV-07"
+        rec = [r for r in inv["accounting"] if r["id"] == "INV-07"][0]
+        assert rec["expression"].startswith("keccak256")
+        assert rec["source"] == "auditor-derived"
+
+    def test_it_lands_in_the_category_it_names(self):
+        inv = self._artifact()
+        apply_invariant_expressions(inv, [{
+            "invariantId": "INV-08", "statement": "only owner may sweep",
+            "expression": "vm.expectRevert(); target.sweep();",
+            "category": "authorization",
+        }])
+        assert [r["id"] for r in inv["authorization"]] == ["INV-08"]
+        # The category-keyed structure threat_outputs reads must survive.
+        assert [r["id"] for r in inv["accounting"]] == ["acc-supply"]
+
+    def test_an_unknown_category_falls_back_rather_than_vanishing(self):
+        inv = self._artifact()
+        apply_invariant_expressions(inv, [{
+            "invariantId": "INV-09", "statement": "s", "expression": "e",
+            "category": "not-a-category",
+        }])
+        assert "INV-09" in [r["id"] for r in inv["accounting"]]
+
+    def test_a_payload_too_thin_to_be_a_record_is_still_skipped(self):
+        inv = self._artifact()
+        res = apply_invariant_expressions(
+            inv, [{"invariantId": "INV-10", "expression": "e"}])
+        assert res["appliedCount"] == 0
+        assert "needs both a statement" in res["skipped"][0]["reason"]
+
+    def test_the_existing_fill_path_is_unchanged(self):
+        inv = self._artifact()
+        res = apply_invariant_expressions(
+            inv, [{"invariantId": "acc-supply", "expression": "a == b"}])
+        assert res["appliedCount"] == 1
+        assert res["inserted"] == []
+        assert inv["accounting"][0]["expression"] == "a == b"
+
+
+class TestAWrongExpressionCanBeCorrected:
+    """The no-clobber default is right, but it also meant an expression the
+    auditor knows is wrong could only be fixed by hand-editing the artifact."""
+
+    def _written(self):
+        return {"accounting": [
+            {"id": "acc-supply", "description": "d", "category": "accounting",
+             "expression": "Concrete(target).f()"},
+        ]}
+
+    def test_no_clobber_is_still_the_default(self):
+        inv = self._written()
+        res = apply_invariant_expressions(
+            inv, [{"invariantId": "acc-supply", "expression": "better()"}])
+        assert res["appliedCount"] == 0
+        assert "replace=true" in res["skipped"][0]["reason"]
+        assert inv["accounting"][0]["expression"] == "Concrete(target).f()"
+
+    def test_replace_corrects_it_and_keeps_the_prior(self):
+        inv = self._written()
+        res = apply_invariant_expressions(
+            inv, [{"invariantId": "acc-supply", "expression": "better()"}],
+            replace=True)
+        assert inv["accounting"][0]["expression"] == "better()"
+        assert res["applied"][0]["previousExpression"] == "Concrete(target).f()"
+
+    def test_per_proposal_replace_also_works(self):
+        inv = self._written()
+        apply_invariant_expressions(inv, [{
+            "invariantId": "acc-supply", "expression": "better()",
+            "replace": True}])
+        assert inv["accounting"][0]["expression"] == "better()"
+
+    def test_an_empty_expression_never_erases_even_with_replace(self):
+        inv = self._written()
+        res = apply_invariant_expressions(
+            inv, [{"invariantId": "acc-supply", "expression": ""}], replace=True)
+        assert res["appliedCount"] == 0
+        assert inv["accounting"][0]["expression"] == "Concrete(target).f()"

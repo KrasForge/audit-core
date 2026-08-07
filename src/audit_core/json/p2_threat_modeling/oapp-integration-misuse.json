@@ -5,5 +5,7 @@
   "assumptions": [],
   "validationErrors": [],
   "riskSummary": "",
-  "notes": ""
+  "notes": "",
+  "status": "run",
+  "skippedReason": ""
 }

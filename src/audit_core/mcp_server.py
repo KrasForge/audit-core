@@ -1301,8 +1301,17 @@ async def forge_coverage(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     result = run_forge_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
+    # Both coverage producers own this block, so it is RECONCILED rather than
+    # assigned: a degraded result never erases a real measurement, and two real
+    # ones are intersected. Same rule on the CLI path. (#3469)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        merge_test_coverage,
+    )
+
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
-    existing_atk["testCoverage"] = asdict(result)
+    existing_atk["testCoverage"] = merge_test_coverage(
+        existing_atk.get("testCoverage"), result, "forge",
+    )
     return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
@@ -1325,8 +1334,17 @@ async def hardhat_coverage(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     result = run_hardhat_coverage(r, scope, fp, atk, actors, output_dir=p1, skip_tools=skip_tools)
+    # Both coverage producers own this block, so it is RECONCILED rather than
+    # assigned: a degraded result never erases a real measurement, and two real
+    # ones are intersected. Same rule on the CLI path. (#3469)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        merge_test_coverage,
+    )
+
     existing_atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
-    existing_atk["testCoverage"] = asdict(result)
+    existing_atk["testCoverage"] = merge_test_coverage(
+        existing_atk.get("testCoverage"), result, "hardhat",
+    )
     return await _write_and_return(p1 / "attack-surface.json", existing_atk, ctx)
 
 
@@ -5910,15 +5928,26 @@ async def apply_invariant_expressions(
     repo: str,
     proposals: list,
     output_dir: str | None = None,
+    replace: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 2E — apply your proposed invariant expressions (MCP apply step).
 
-    Writes ``expression`` onto the matching invariants.json records, never
-    overwriting one already present. *proposals* is a list of
-    ``{"invariantId": "...", "expression": "...", "expressionLang": "solidity"}``.
-    An empty expression is skipped, not written, so having nothing to say cannot
-    erase a real one. Phase 5 compiles each and drops what does not build.
+    Writes ``expression`` onto the matching invariants.json records. *proposals*
+    is a list of ``{"invariantId": "...", "expression": "...",
+    "expressionLang": "solidity"}``. An empty expression is skipped, not
+    written, so having nothing to say cannot erase a real one. Phase 5 compiles
+    each and drops what does not build.
+
+    An id ``spec_reconstruction`` never emitted is RECORDED as a new invariant
+    when the proposal also carries a ``statement`` (and optionally ``category``
+    and ``related``), marked ``source: auditor-derived``. Without that the
+    recordable invariant set was capped at whatever the automated extractor
+    found, which is the weaker of the two. (#3472)
+
+    *replace* allows correcting an expression already present; off by default,
+    because the one the auditor wrote is the accountable version. The prior
+    expression is recorded in the receipt rather than dropped.
     """
     from audit_core.phases.p2_threat_modeling.invariant_expressions import (
         apply_invariant_expressions as _apply_ie,
@@ -5929,7 +5958,7 @@ async def apply_invariant_expressions(
         return gated
     p2 = o / "p2_threat_modeling"
     invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
-    result = _apply_ie(invariants, proposals, output_dir=p2)
+    result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2)
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
     )

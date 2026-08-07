@@ -702,6 +702,13 @@ class TestJSONPathNormalisation:
         p = repo / "coverage" / "coverage-final.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(cov))
+        # A test file, because these fixtures are about a project that DOES test
+        # itself and leaves a contract uncovered. Without one, an all-zero report
+        # is the #3468 shape -- unmeasured, not measured zero -- and the records
+        # are correctly dropped before classification.
+        tdir = repo / "test"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "Vault.test.js").write_text("describe('Vault', () => {});\n")
         return p
 
     def test_absolute_key_becomes_repo_relative(self, tmp_path):

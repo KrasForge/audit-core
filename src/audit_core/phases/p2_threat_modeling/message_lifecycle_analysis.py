@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
+    ChannelDescriptor,
     EdgeCaseScenario,
     MessageLifecycleInput,
     MessageLifecycleReport,
@@ -843,6 +845,33 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
 #  Main entry point
 # ---------------------------------------------------------------------------
 
+def _channel_is_empty(channel: ChannelDescriptor) -> bool:
+    return not any(
+        bool(getattr(channel, f.name, None)) for f in dataclass_fields(channel)
+    )
+
+
+def _has_any_evidence(
+    inp: MessageLifecycleInput, config_surfaces: list[str],
+) -> bool:
+    """Whether anything at all asserts this target has a message protocol.
+
+    See the gate in :func:`analyze_message_lifecycle`. (#3471)
+    """
+    return bool(
+        inp.packetFields
+        or inp.states
+        or inp.transitions
+        or inp.replayClasses
+        or (inp.nonceSemantics or "").strip()
+        or (inp.guidSemantics or "").strip()
+        or (inp.payloadHashSemantics or "").strip()
+        or (inp.notes or "").strip()
+        or config_surfaces
+        or not _channel_is_empty(inp.channel)
+    )
+
+
 def analyze_message_lifecycle(
     inp: MessageLifecycleInput,
     *,
@@ -877,6 +906,34 @@ def analyze_message_lifecycle(
     # Resolve states and transitions: user-provided > protocol registry > defaults
     states = list(inp.states) if inp.states else []
     transitions = list(inp.transitions) if inp.transitions else []
+
+    # No message protocol here at all. #3313 marked template-derived edge cases
+    # and warned in the log, but the artefact still carried 12 states, 7 edge
+    # cases and "Heuristic risk: CRITICAL" for a single-chain target with no
+    # bridge and no messaging -- while its own sibling tools said so plainly
+    # ("no cross-chain message patterns found", "target spans 0 instance(s)").
+    #
+    # `packetFields` is the tell the issue names: a message lifecycle with no
+    # packet fields describes no packet. But the gate is deliberately "the
+    # caller asserted NOTHING" rather than "no packet fields": a caller that
+    # sets `payloadHashSemantics`, or names a channel version, or hands over
+    # scanned config surfaces, HAS told us there is a message protocol here,
+    # and the scenarios that follow are about the target. (#3471)
+    if not _has_any_evidence(inp, surfaces):
+        reason = (
+            "the target has no cross-chain message surface: no packet fields, "
+            "no lifecycle states, no channel, no message semantics and no "
+            "scanned config surface. A lifecycle synthesised from the default "
+            "template would describe the template, not this contract"
+        )
+        _log(f"not applicable: {reason}")
+        return MessageLifecycleReport(
+            channel=inp.channel,
+            status="not-applicable",
+            skippedReason=reason,
+            riskSummary="",
+            notes=inp.notes,
+        )
 
     # Where the lifecycle came from decides what the edge cases are evidence
     # ABOUT. Falling back to the default states silently made every edge case a

@@ -1754,3 +1754,49 @@ class TestUnguardedReceiveFunctionName:
         for b in bugs:
             assert b.function == "onMessageReceived"
             assert b.function in b.snippet
+
+
+# ── #3471 — a bare abi.decode is not a cross-chain bug ────────────────────
+
+
+class TestUnsafeDecodeNeedsACrossDomainSink:
+    """On a single-chain Balancer-derived AMM the scan flagged six `abi.decode`
+    calls in a `userData` helper -- local calldata structs, no bridge, no
+    messaging -- as eight `medium` cross-chain bug candidates."""
+
+    LOCAL = """
+    library TempusAMMUserDataHelpers {
+        function joinKind(bytes memory self) internal pure returns (uint8) {
+            return abi.decode(self, (uint8));
+        }
+        function amountsIn(bytes memory self) internal pure returns (uint256[] memory) {
+            (, uint256[] memory amounts) = abi.decode(self, (uint8, uint256[]));
+            return amounts;
+        }
+    }
+    """
+
+    BRIDGED = """
+    contract Receiver {
+        function lzReceive(uint16 srcChain, bytes memory payload) external {
+            (address to, uint256 amt) = abi.decode(payload, (address, uint256));
+            balances[to] += amt;
+        }
+    }
+    """
+
+    def _scan(self, tmp_path, name, src):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / name).write_text(src)
+        return scan_cross_chain_code(repo)
+
+    def test_a_local_calldata_decode_is_not_flagged(self, tmp_path):
+        report = self._scan(tmp_path, "TempusAMMUserDataHelpers.sol", self.LOCAL)
+        assert not [b for b in report.bugCandidates
+                    if b.category == "unsafe-decode"]
+
+    def test_a_decode_beside_a_receive_sink_is_still_flagged(self, tmp_path):
+        report = self._scan(tmp_path, "Receiver.sol", self.BRIDGED)
+        assert [b for b in report.bugCandidates
+                if b.category == "unsafe-decode"]

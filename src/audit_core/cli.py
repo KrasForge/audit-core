@@ -2510,8 +2510,12 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
         skip_tools=args.skip_tools,
     )
 
-    # Update attack-surface.json with testCoverage
-    from dataclasses import asdict
+    # Update attack-surface.json with testCoverage. Both coverage producers own
+    # this block, so it is RECONCILED rather than assigned: a degraded result
+    # never erases a real measurement, and two real ones are intersected. (#3469)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        merge_test_coverage,
+    )
 
     as_path = fp_dir / "attack-surface.json"
     as_data = {}
@@ -2520,7 +2524,9 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
             as_data = json.loads(as_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    as_data["testCoverage"] = asdict(result)
+    as_data["testCoverage"] = merge_test_coverage(
+        as_data.get("testCoverage"), result, "hardhat",
+    )
     as_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
@@ -2576,8 +2582,12 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
         skip_tools=args.skip_tools,
     )
 
-    # Update attack-surface.json with testCoverage
-    from dataclasses import asdict
+    # Update attack-surface.json with testCoverage. Both coverage producers own
+    # this block, so it is RECONCILED rather than assigned: a degraded result
+    # never erases a real measurement, and two real ones are intersected. (#3469)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        merge_test_coverage,
+    )
 
     as_path = fp_dir / "attack-surface.json"
     as_data = {}
@@ -2586,7 +2596,9 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
             as_data = json.loads(as_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    as_data["testCoverage"] = asdict(result)
+    as_data["testCoverage"] = merge_test_coverage(
+        as_data.get("testCoverage"), result, "forge",
+    )
     as_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(as_path, as_data, markdown=getattr(args, "markdown", False))
 
@@ -6157,7 +6169,8 @@ def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
                             "invariants.json")
     proposals = _load_required_json(args.proposals, "invariant expressions")
     result = apply_invariant_expressions(
-        invariants or {}, proposals or [], output_dir=p2_dir)
+        invariants or {}, proposals or [],
+        replace=bool(getattr(args, "replace", False)), output_dir=p2_dir)
     _emit(p2_dir / "invariant-expression-apply.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -11414,12 +11427,20 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_iea = sub.add_parser(
         "invariant-expressions-apply", aliases=["iea"],
         help="Phase 2E: apply proposed expressions into invariants.json "
-             "(never clobbers one the auditor wrote)",
+             "(records new auditor-derived ones; never clobbers an existing "
+             "expression unless --replace)",
     )
     p_iea.add_argument("repo", type=Path, help="Path to the target repository")
     p_iea.add_argument("--proposals", type=Path, required=True,
-                       help="JSON file of expressions (list of {invariantId, expression})")
+                       help="JSON file of expressions (list of {invariantId, expression}); "
+                            "add `statement` to record an invariant "
+                            "spec-reconstruction never emitted")
     p_iea.add_argument("--invariants", type=Path, default=None)
+    p_iea.add_argument(
+        "--replace", action="store_true", dest="replace",
+        help="overwrite an expression already present (the prior one is kept "
+             "in the receipt); off by default, since the auditor's is the "
+             "accountable version")
     p_iea.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_iea.add_argument(
         "--allow-incomplete-upstream", action="store_true",

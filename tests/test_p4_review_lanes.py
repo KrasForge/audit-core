@@ -648,8 +648,15 @@ def test_lifecycle_enum_states_from_build_lifecycle_survive(tmp_path):
         build_lifecycle,
     )
 
+    # `Status public status;` because #3470 gates the p1 producer on the enum
+    # being STORED -- a bare enum declaration is a dispatch tag as far as that
+    # pass can tell. #2370's point is untouched: an enum-derived state carries
+    # no entry/exit and must still survive into the p4 lane, which is what the
+    # assertions below check.
     sol = tmp_path / "Escrow.sol"
-    sol.write_text("contract Escrow { enum Status { Created, Funded, Settled } }")
+    sol.write_text(
+        "contract Escrow { enum Status { Created, Funded, Settled }"
+        " Status public status; }")
     lifecycle = [asdict(s) for s in build_lifecycle([_scan_file(sol, tmp_path)])]
     assert lifecycle, "producer must emit the enum states"
     res = run_lifecycle_review({"lifecycle": lifecycle})

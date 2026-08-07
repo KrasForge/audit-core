@@ -595,12 +595,23 @@ class TestOutputArtefacts:
 
 
 class TestPartialInputs:
-    def test_empty_input_no_crash(self):
+    def test_empty_input_is_not_applicable(self):
+        # Was "riskSummary is truthy" and "default surfaces are loaded". On a
+        # single-chain target that produced "high: 1 high-severity OApp misuse
+        # scenario(s) detected" -- a claim of fact about a surface that does
+        # not exist. (#3471)
         report = analyze_oapp_integration_misuse(OAppIntegrationInput())
-        assert report.riskSummary
+        assert report.status == "not-applicable"
+        assert "no OApp surface" in report.skippedReason
+        assert report.surfaces == [] and report.scenarios == []
+        assert report.riskSummary == ""
 
-    def test_empty_input_gets_default_surfaces(self):
-        report = analyze_oapp_integration_misuse(OAppIntegrationInput())
+    def test_one_feature_flag_is_enough_evidence_to_run(self):
+        # The gate is "asserted nothing at all", not "supplied no surface": a
+        # caller setting a feature flag HAS told us there is something here.
+        report = analyze_oapp_integration_misuse(
+            OAppIntegrationInput(hasDecimalConversion=True))
+        assert report.status == "run"
         assert len(report.surfaces) >= 1
 
     def test_protocol_only_gets_hooks(self):

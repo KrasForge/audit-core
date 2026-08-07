@@ -1000,10 +1000,24 @@ def _detect_unsafe_decode(
     """
     bugs: list[CrossChainBugCandidate] = []
 
+    # A decode is only a CROSS-CHAIN decode if this contract is on a cross-domain
+    # path. Gating on the decode alone flagged six `abi.decode` calls in a
+    # Balancer `userData` helper -- local calldata structs on a single-chain AMM
+    # with no bridge, no messaging and no LayerZero -- as eight `medium`
+    # cross-chain bug candidates. `send`/`receive` are the sink patterns the same
+    # scan already classifies, so the evidence was on hand and unused. (#3471)
+    cross_domain_contracts: set[str] = {
+        h.contract for h in msg_hits if h.pattern in ("send", "receive")
+    }
     decode_contracts: set[str] = set()
     for h in msg_hits:
-        if h.pattern == "decode":
+        if h.pattern == "decode" and h.contract in cross_domain_contracts:
             decode_contracts.add(h.contract)
+    if not decode_contracts:
+        _log(
+            "no abi.decode sits in a contract that also sends or receives a "
+            "cross-domain message, so no unsafe-decode candidate applies"
+        )
 
     for fpath in files:
         if fpath.stem not in decode_contracts:
