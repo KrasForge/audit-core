@@ -861,7 +861,10 @@ class TestTriagedModels:
     def test_triaged_findings_empty(self):
         tf = TriagedFindings()
         d = tf.to_dict()
-        assert d == {"findings": []}
+        # `mergeWarnings` carries the orphan and duplicate diagnoses on the
+        # artefact itself. They used to exist only as a line in a downstream
+        # tool's output, which is easy to miss and does not travel. (#3534)
+        assert d == {"findings": [], "mergeWarnings": []}
 
     def test_to_dict_round_trip(self):
         tf = TriagedFindings(findings=[

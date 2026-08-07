@@ -5926,12 +5926,28 @@ class TriagedFinding:
     #: renders test-harness paths as gradeable findings.
     #:
     #: Only ``finding`` may be counted, graded or reported. (#3348)
-    recordKind: str = "finding"   # finding | property-violation | scaffold-artifact
+    #:
+    #: ``property-held`` and ``duplicate`` were added by #3534. A p5 property
+    #: that HELD is not a finding at all — all 44 ``DYN-*`` rows on one run came
+    #: through as ``property-violation`` at a default Medium, including one that
+    #: survived 16,384 calls with 0 reverts, so the better the dynamic suite the
+    #: more noise it produced. ``duplicate`` marks a record another record
+    #: already covers at the same locus with the same root cause; it is marked
+    #: rather than dropped, because losing a real finding is not recoverable.
+    recordKind: str = "finding"
+    # finding | property-violation | property-held | scaffold-artifact | duplicate
+    #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
+    duplicateOf: str = ""
 
 
 @dataclass
 class TriagedFindings(_Artefact):
     findings: list[TriagedFinding] = field(default_factory=list)
+    #: Merge-time warnings on the artefact itself: orphan records that appear in
+    #: no 7A/7B artefact, and the duplicate clusters that were collapsed. The
+    #: orphan diagnosis existed only as a line in a downstream tool's output,
+    #: which is easy to miss and easy to lose. (#3534)
+    mergeWarnings: list[str] = field(default_factory=list)
 
     @property
     def realFindings(self) -> list[TriagedFinding]:

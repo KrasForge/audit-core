@@ -309,6 +309,48 @@ _SCAFFOLD_RE = re.compile(
 )
 
 
+#: Words a property record uses to say it HELD. A property that held is not a
+#: finding: it is the opposite of one. (#3534)
+_HELD_WORDS = frozenset({
+    "pass", "passed", "held", "holds", "proven", "proved", "verified",
+    "not-violated", "no-violation", "satisfied", "ok", "green",
+})
+
+#: …and to say it was VIOLATED.
+_VIOLATED_WORDS = frozenset({
+    "fail", "failed", "violated", "violation", "broken", "counterexample",
+    "falsified", "red",
+})
+
+
+def property_held(rec: dict) -> bool:
+    """Whether a p5 property record says the property HELD. Pure. (#3534)
+
+    The polarity was never read. Every ``DYN-*`` row arrived as
+    ``property-violation`` at a default Medium severity, so
+    ``invariant_notional_conservation`` — which survived 256 runs at depth 64,
+    16,384 calls, 0 reverts, and sits in the regression set — became a Medium
+    finding. That makes a good dynamic suite a false-positive generator.
+
+    Positive evidence only. An ambiguous record stays a violation, because this
+    module's rule is that over-reporting one row is recoverable and losing a
+    real finding is not.
+    """
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("violated") is False:
+        return True
+    for key in ("result", "status", "outcome", "verdict"):
+        word = str(rec.get(key) or "").strip().lower()
+        if word in _VIOLATED_WORDS:
+            return False
+        if word in _HELD_WORDS:
+            return True
+    if rec.get("proven") is True or rec.get("provenProperty") is True:
+        return True
+    return False
+
+
 def _record_kind(rec: dict) -> str:
     """What *rec* actually is: a defect, a property violation, or bookkeeping.
 
@@ -331,7 +373,7 @@ def _record_kind(rec: dict) -> str:
         return explicit
     if _PROPERTY_ID_RE.match(src) or _PROPERTY_ID_RE.match(
             str(rec.get("id") or "")):
-        return "property-violation"
+        return "property-held" if property_held(rec) else "property-violation"
     # A title that is only a path/filename names an artefact, not a defect. A
     # real finding title is prose, so require the whole title to be the path.
     if title and " " not in title and _SCAFFOLD_RE.search(title):
@@ -439,7 +481,6 @@ def assign_severity(
         fid = vf.get("id", "") or vf.get("candidateId", "")
         title = vf.get("title", "")
         kind = _record_kind(vf)
-        kind_counts[kind] = kind_counts.get(kind, 0) + 1
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
 
@@ -460,6 +501,14 @@ def assign_severity(
         # ``severity`` (unchanged behaviour). (#1960)
         prior = prior_sev.get(vf.get("sourceId", "")) or prior_sev.get(fid, "")
         severity = prior or heuristic
+
+        # A record that is not a defect carries NO severity band. The default
+        # "Medium" above is a fallback for a finding whose signals were thin,
+        # and applying it to a property that HELD, or to a generated harness
+        # path, is what let a passing invariant land in the severity artefact
+        # as a Medium. Blank, not "info": the grade does not apply. (#3534)
+        if kind in ("property-held", "scaffold-artifact"):
+            severity = heuristic = ""
 
         # Confidence: prefer the calibrated band (#1301) that compounds
         # detection × validation × economics; fall back to the coarse 7A.3
@@ -536,6 +585,10 @@ def assign_severity(
 
         triaged.append(tf)
 
+    mark_duplicates(triaged, records)
+    for tf in triaged:
+        kind_counts[tf.recordKind] = kind_counts.get(tf.recordKind, 0) + 1
+
     # Say the breakdown out loud. "148 records" is the number a reader will
     # otherwise quote, and only the `finding` count is a finding count. (#3348)
     real = kind_counts.get("finding", 0)
@@ -547,6 +600,93 @@ def assign_severity(
     else:
         _log(f"assigned severity to {len(triaged)} findings")
     return triaged
+
+
+def dedupe_key(rec: dict) -> str:
+    """What makes two records the same bug: file + function + classification.
+
+    Duplicates in an audit are findings that share a **mechanism and a locus**,
+    and lane specialists routinely write the same bug up in quite different
+    language — which is exactly why it needs detecting. This is
+    ``dedup.locus_fingerprint``, the key #1305/#3451 already settled: both
+    halves of the locus are required, so a locus-less record is never collapsed
+    into anything and a file alone cannot fold a Low into a Critical. (#3534)
+    """
+    from audit_core.dedup import locus_fingerprint
+
+    return locus_fingerprint(rec) if isinstance(rec, dict) else ""
+
+
+def mark_duplicates(
+    triaged: list[TriagedFinding], records: list[dict],
+) -> list[str]:
+    """Mark, never drop, records another record already covers. (#3534)
+
+    Three id namespaces merge here — ``CAND-*`` from p6, ``F-*`` from p4,
+    ``DYN-*`` from p5 — and #3301 deduped the p4/p6 pair by ``sourceId``. What
+    it cannot catch is two *different* p4 findings that are the same bug: on one
+    run 12 such clusters had to be collapsed by hand and the undeduped total was
+    122 against a true 37, so every severity band was inflated.
+
+    The later record is marked ``duplicate`` with ``duplicateOf`` pointing at the
+    first. Marked rather than removed: a wrong collapse would delete a real
+    finding, and that is not recoverable, while a wrongly-marked duplicate is
+    one field away from being read back.
+    """
+    first: dict[str, str] = {}
+    notes: list[str] = []
+    for tf, rec in zip(triaged, records, strict=False):
+        if tf.recordKind != "finding":
+            continue
+        key = dedupe_key(rec)
+        if not key:
+            continue
+        if key in first:
+            tf.recordKind = "duplicate"
+            tf.duplicateOf = first[key]
+            notes.append(
+                f"{tf.id} duplicates {first[key]}: same file, function and "
+                f"classification ({key}). Marked, not dropped"
+            )
+            continue
+        first[key] = tf.id
+    if notes:
+        _log(f"collapsed {len(notes)} duplicate record(s) on (locus, root cause)")
+    return notes
+
+
+def orphan_warnings(
+    triaged: list[TriagedFinding], severity_prep: dict, severity_calibration: dict,
+) -> list[str]:
+    """Records that appear in no 7A/7B artefact, as a warning on THIS artefact.
+
+    ``prepare_severity_decisions`` already diagnoses this correctly ("53 of them
+    appear only in triaged-findings.json"), and that note being a line in a
+    downstream tool's output is the whole problem: it is easy to miss and it
+    does not travel with the artefact the report is built from. (#3534)
+    """
+    known = {
+        str(r.get("findingId") or r.get("id") or "")
+        for src in (severity_prep, severity_calibration)
+        for key in ("findings", "prepared", "calibrations", "records")
+        for r in (src or {}).get(key) or []
+        if isinstance(r, dict)
+    }
+    known.discard("")
+    if not known:
+        return []
+    orphans = [
+        f.id for f in triaged
+        if f.recordKind == "finding" and f.id and f.id not in known
+    ]
+    if not orphans:
+        return []
+    return [
+        f"{len(orphans)} record(s) appear only here, in no 7A prep or 7B "
+        f"calibration artefact, so their severity rests on the fallback "
+        f"heuristic alone: {', '.join(orphans[:20])}"
+        + (f" (+{len(orphans) - 20} more)" if len(orphans) > 20 else "")
+    ]
 
 
 # ── 7C.2  Assumption Validation ──────────────────────────────────────────
@@ -1155,7 +1295,12 @@ def run_manual_severity_judgment(
     _log("── 7C.5 Edge-Case Re-Grading ──")
     apply_edge_case_adjustments(triaged, severity_calibration)
 
-    result = TriagedFindings(findings=triaged)
+    warnings = [
+        f"{f.id} duplicates {f.duplicateOf}"
+        for f in triaged if f.recordKind == "duplicate"
+    ]
+    warnings += orphan_warnings(triaged, severity_prep, severity_calibration)
+    result = TriagedFindings(findings=triaged, mergeWarnings=warnings)
 
     if output_dir:
         save_raw(
@@ -1164,7 +1309,10 @@ def run_manual_severity_judgment(
             json.dumps(result.to_dict(), indent=2),
         )
 
+    real = len(result.realFindings)
     _log(
-        f"triaged-findings assembled: {len(triaged)} findings"
+        f"triaged-findings assembled: {len(triaged)} record(s), {real} of them "
+        f"FINDINGS. Quote {real}"
+        + (f"; {len(warnings)} merge warning(s) on the artefact" if warnings else "")
     )
     return result
