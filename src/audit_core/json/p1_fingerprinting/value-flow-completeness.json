@@ -4,5 +4,7 @@
   "findingCount": 0,
   "findings": [],
   "suppressed": [],
+  "coverageLimitation": "",
+  "nodeFunnel": {},
   "notes": ""
 }

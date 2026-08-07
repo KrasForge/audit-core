@@ -152,17 +152,24 @@ class ContractSlots:
     contract: str = ""
     file: str = ""
     accesses: tuple[SlotExpr, ...] = ()
+    #: Base contracts whose own state could not be read (import unavailable), so
+    #: this layout starts at the wrong slot. `unresolved: 0` has to mean "every
+    #: access was resolved", never "every access I chose to look at". (#3559)
+    unresolvedBases: tuple[str, ...] = ()
 
     @property
     def opaque(self) -> tuple[SlotExpr, ...]:
         return tuple(a for a in self.accesses if a.kind == OPAQUE)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "contract": self.contract,
             "file": self.file,
             "accesses": [a.to_dict() for a in self.accesses],
         }
+        if self.unresolvedBases:
+            out["unresolvedBases"] = list(self.unresolvedBases)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,14 +384,116 @@ def _reduce_slot(expr: str, owner: str, declared: dict[str, tuple[int, int]],
     return opaque_slot(owner, expr, file=path, line=line)
 
 
-def contract_slots(path: str, raw: str) -> list[ContractSlots]:
-    """Every contract in one source file, as its symbolic storage accesses. Pure."""
+#: `contract Derived is Base, Other {` — the inheritance list, in declaration
+#: order. Solidity lays storage out base-first in exactly that order, so the
+#: list needs no reversal to prepend.
+_INHERITS_RE = re.compile(
+    r"\b(?:abstract\s+)?contract\s+(\w+)\s+is\s+([^{;]+)")
+
+#: A base name in an inheritance list, dropping any constructor arguments.
+_BASE_NAME_RE = re.compile(r"\b([A-Z]\w*)\b")
+
+#: Bases whose own state we never see, resolved past. `Context` and friends
+#: declare nothing; a base we cannot find is recorded as a limitation instead.
+_INHERIT_DEPTH_CAP = 6
+
+
+def contract_index(
+    sources: list[tuple[str, str]] | None,
+) -> dict[str, tuple[list[str], str]]:
+    """``contract name -> (base names, body)`` across every source. (#3559)"""
+    out: dict[str, tuple[list[str], str]] = {}
+    for entry in (sources or ()):
+        try:
+            _path, raw = entry
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(raw, str):
+            continue
+        text = strip_noncode(raw)
+        for m in _CONTRACT_RE.finditer(text):
+            name = m.group(2)
+            brace = text.find("{", m.end() - 1)
+            if brace == -1:
+                continue
+            end_ = _brace_end(text, brace)
+            header = text[m.start():brace]
+            out.setdefault(name, (_bases_in(header, name), text[brace:end_ + 1]))
+    return out
+
+
+def _bases_in(header: str, name: str) -> list[str]:
+    """Base contracts from a `contract X is A, B(…)` header, in layout order.
+
+    Solidity lays storage out base-first in declaration order, so the list is
+    prepended as-is. Constructor arguments in the header are dropped by taking
+    only the part before the first `(` of each entry.
+    """
+    m = _INHERITS_RE.search(header)
+    if not m or m.group(1) != name:
+        return []
+    bases: list[str] = []
+    for part in m.group(2).split(","):
+        head = part.split("(", 1)[0].strip()
+        if head and head != name and re.fullmatch(r"\w+", head):
+            bases.append(head)
+    return bases
+
+
+def inherited_layout(
+    name: str, index: dict[str, tuple[list[str], str]],
+) -> tuple[list[Var], list[str]]:
+    """*name*'s storage layout with base-contract state prepended.
+
+    Returns ``(layout, unresolvedBases)``. `declared_layout` walked one
+    contract's own body alone — no `is Base` resolution, no import graph — so on
+    the Mochi target `MochiVault.asset` was reported at slot 0 offset 0 when it
+    actually sits at slot 0 **offset 2**, behind `Initializable`'s `_initialized`
+    and `_initializing`. Those two are exactly what makes that packed slot
+    interesting: this is a beacon proxy, one `updateTemplate` re-implements every
+    vault at once, and a resized variable in slot 0 clobbers `_initialized` and
+    reopens `initialize()` on every live vault simultaneously.
+
+    A base that cannot be resolved is RETURNED, never silently skipped — a
+    shorter list with `unresolved: 0` is worse than a `coverageLimitation`,
+    because the reader's next action is to stop looking. (#3559)
+    """
+    unresolved: list[str] = []
+    seen: set[str] = set()
+
+    def _collect(cname: str, depth: int) -> list[Var]:
+        if depth > _INHERIT_DEPTH_CAP or cname in seen:
+            return []
+        seen.add(cname)
+        bases, body = index.get(cname, ([], ""))
+        out: list[Var] = []
+        for base in bases:
+            if base in index:
+                out += _collect(base, depth + 1)
+            elif base not in unresolved:
+                unresolved.append(base)
+        return out + declared_layout(body)
+
+    return _collect(name, 0), unresolved
+
+
+def contract_slots(
+    path: str, raw: str,
+    index: dict[str, tuple[list[str], str]] | None = None,
+) -> list[ContractSlots]:
+    """Every contract in one source file, as its symbolic storage accesses. Pure.
+
+    *index* is the cross-file `contract_index`. When supplied, inherited base
+    state is prepended so packing and slot numbering match solc's; without it
+    the contract's own declarations are used, as before. (#3559)
+    """
     if not isinstance(raw, str) or not raw.strip():
         return []
     text = strip_noncode(raw)
     namespaces = _namespace_accesses(raw, path, _struct_spans(raw))
     claimed: set[int] = set()
     out: list[ContractSlots] = []
+    unresolved_bases: list[str] = []
     for m in _CONTRACT_RE.finditer(text):
         brace = text.find("{", m.end() - 1)
         if brace == -1:
@@ -396,12 +505,22 @@ def contract_slots(path: str, raw: str) -> list[ContractSlots]:
         # assembly names it, and for a mapping or a dynamic array that number is
         # the hash preimage rather than the address of any element.
         declared: dict[str, tuple[int, int]] = {}
-        layout = declared_layout(body)
+        # With the cross-file index, base state is prepended so `asset` lands at
+        # its real (slot, offset) rather than at the first slot of the derived
+        # contract's own declarations. (#3559)
+        if index and m.group(2) in index:
+            layout, missing = inherited_layout(m.group(2), index)
+            for base in missing:
+                if base not in unresolved_bases:
+                    unresolved_bases.append(base)
+        else:
+            layout = declared_layout(body)
         for var, assigned in zip(layout, compute_slots(layout), strict=True):
             at = body.find(f" {var.name}")
             accesses.append(_declared_expr(
                 assigned.name, var.type, assigned.slot, assigned.span, path,
-                line_of(text, brace + at if at != -1 else brace)))
+                line_of(text, brace + at if at != -1 else brace),
+                assigned.offset))
             declared[var.name] = (assigned.slot, assigned.span)
         # The annotation's offset indexes `text` and `raw` identically, so a
         # namespace belongs to whichever contract body brackets it. Attributing
@@ -411,8 +530,10 @@ def contract_slots(path: str, raw: str) -> list[ContractSlots]:
         claimed.update(id(ns) for ns in owned)
         accesses.extend(owned)
         accesses.extend(_assembly_accesses(body, path, declared))
-        out.append(ContractSlots(contract=m.group(2), file=path,
-                                 accesses=tuple(accesses)))
+        out.append(ContractSlots(
+            contract=m.group(2), file=path, accesses=tuple(accesses),
+            unresolvedBases=tuple(unresolved_bases)))
+        unresolved_bases = []
     # A namespaced struct declared at file scope belongs to no contract body.
     # Dropping it would lose exactly the storage a fully namespaced target keeps
     # its state in, so it becomes a file-level row rather than nothing.
@@ -424,14 +545,15 @@ def contract_slots(path: str, raw: str) -> list[ContractSlots]:
 
 
 def _declared_expr(name: str, typ: str, slot: int, span: int, path: str,
-                   line: int) -> SlotExpr:
+                   line: int, offset: int = 0) -> SlotExpr:
     """A declared variable's symbolic address, by what its type makes it."""
     t = " ".join(str(typ or "").split())
     if t.startswith("mapping"):
         return mapping_slot(name, str(slot), "key", file=path, line=line)
     if _DYN_ARRAY_RE.search(t):
         return array_slot(name, str(slot), file=path, line=line)
-    return constant_slot(name, slot, span=span, file=path, line=line)
+    return constant_slot(name, slot, span=span, offset=offset, file=path,
+                         line=line)
 
 
 def build_slot_map(sources: list[tuple[str, str]] | None) -> SlotMap:
@@ -441,12 +563,13 @@ def build_slot_map(sources: list[tuple[str, str]] | None) -> SlotMap:
         entries = list(sources or [])
     except TypeError:
         entries = []
+    index = contract_index(entries)
     for entry in entries:
         try:
             path, raw = entry
         except (TypeError, ValueError):
             continue
-        rows.extend(contract_slots(str(path), raw))
+        rows.extend(contract_slots(str(path), raw, index))
     if not rows:
         return SlotMap(
             status="skipped",

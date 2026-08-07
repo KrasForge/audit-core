@@ -2,5 +2,6 @@
   "actors": [],
   "trustBoundaries": [],
   "authModel": "",
-  "missingAuthFunctions": []
+  "missingAuthFunctions": [],
+  "coverageLimitation": ""
 }

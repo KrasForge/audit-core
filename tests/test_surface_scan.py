@@ -1136,7 +1136,11 @@ def test_non_empty_result_clears_a_stale_coverage_note() -> None:
 
     fp = {"fingerprintCoverage": {"abiFingerprints": "no deployed bytecode"}}
     record_fingerprint_coverage(fp, "abiFingerprints", [object()], {"chains": []})
-    assert fp["fingerprintCoverage"] == {}
+    # The excuse is gone, and `stamped` records that the producer reported — so
+    # a bare `{}` can only mean the stamp never ran, which is what a caller
+    # bypassing the CLI/MCP wrapper layer used to produce. (#3566)
+    assert "abiFingerprints" not in fp["fingerprintCoverage"]
+    assert fp["fingerprintCoverage"]["stamped"] == ["abiFingerprints"]
 
 
 # ── solidity-code-metrics (#3382) ────────────────────────────────────────────

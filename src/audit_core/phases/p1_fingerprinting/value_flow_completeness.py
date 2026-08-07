@@ -142,6 +142,85 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+#: `address[] memory path = new address[](2);` — a memory array whose length is a
+#: literal, so every index into it is decidable at read time.
+_FIXED_MEM_ARRAY_RE = re.compile(
+    r"\b\w[\w.\[\]]*\s+memory\s+(\w+)\s*=\s*new\s+[\w.]+\s*\[\s*\]\s*\(\s*(\d+)\s*\)")
+
+#: A write to a literal index of that array.
+_LITERAL_INDEX_WRITE_RE = re.compile(r"\b(\w+)\s*\[\s*(\d+)\s*\]\s*=")
+
+
+def constant_oob_writes(text: str) -> list[tuple[str, int, int, int]]:
+    """``(array, length, index, offset)`` for provably out-of-bounds writes. Pure.
+
+    A drain that exists in source but reverts on every call is not a drain, and
+    the negative-space rules cannot see that: `has_drain` holds because the
+    function is *there*. On the Mochi target `ReferralFeePoolV0` allocates
+    `new address[](2)` and then writes `path[2]`, so its only payout path panics
+    with `Panic(0x32)` every time and the pool is a one-way accumulator of every
+    referral fee the protocol ever takes. That is precisely the shape
+    `sink_no_drain` exists to catch.
+
+    Decidable with no analysis: both the length and the index are literals in the
+    same body. Anything computed is left alone, so this cannot fire on code whose
+    bounds depend on runtime state.
+    """
+    out: list[tuple[str, int, int, int]] = []
+    code = strip_noncode(text or "")
+    lengths: dict[str, int] = {}
+    for m in _FIXED_MEM_ARRAY_RE.finditer(code):
+        lengths[m.group(1)] = int(m.group(2))
+    if not lengths:
+        return out
+    for m in _LITERAL_INDEX_WRITE_RE.finditer(code):
+        name, idx = m.group(1), int(m.group(2))
+        length = lengths.get(name)
+        if length is not None and idx >= length:
+            out.append((name, length, idx, m.start()))
+    return out
+
+
+#: What this pass structurally cannot reach — stamped on EVERY run, not only the
+#: vacuous ones.
+#:
+#: `status: "run"` + `findingCount: 0` + `suppressed: 0` are three affirmative
+#: signals, and they were emitted by a pass that queries THREE of the eleven
+#: heads `negative_space.dl` declares, over `uintN` state variables only. The two
+#: honest degradation paths fire only when the analysis is EMPTY; as soon as one
+#: node survives, the note became the affirmative one. On the Mochi target that
+#: read as "no missing-mechanism bugs" over a tree with at least 15 by hand —
+#: including `ReferralFeePoolV0`, whose only drain writes `path[2]` on a
+#: `new address[](2)`, so every call reverts `Panic(0x32)` and the pool is a
+#: one-way accumulator of every referral fee the protocol takes. That is exactly
+#: the shape `sink_no_drain` exists to catch, and it is invisible because the
+#: drain EXISTS in source; it just cannot execute.
+#:
+#: `suppressed: 0` does not mean "nothing was filtered" either. It counts one
+#: thing: nodes an `expected-policies.json` clause declared an intentional burn.
+#: Nodes with no `+=` inflow, survey nodes failing the value-name filter,
+#: rate/index accumulators, negated locks, scope-excluded files, public
+#: mappings, and anything cleared by the corpus-wide egress backstop are all
+#: dropped and counted nowhere. (#3560)
+COVERAGE_LIMITATION = (
+    "Three of the eleven negative-space rules are queried: sink-no-drain, "
+    "lock-never-cleared, write-only-mapping (plus suppressed-sink). "
+    "read-never-written, unguarded-sink, oracle-no-staleness and "
+    "unpausable-mutation are declared in the ruleset but no facts are fed to "
+    "them, so they can never fire. A node is a `uintN` state variable with an "
+    "explicit visibility keyword, a `mapping(... => uintN)`, or a `bool` on the "
+    "lock word list: arrays, structs, enums, locals, `address`/`bytes` state and "
+    "raw `balanceOf(address(this))` custody are all out of scope. Out-of-bounds "
+    "writes, unconditional reverts and partial accounting (one `-=` anywhere in "
+    "the corpus asserts outflow, so no rule compares the credit-site set against "
+    "the debit-site set) are not modelled. A drain that exists in source but "
+    "cannot execute still counts as a drain. `findingCount: 0` therefore means "
+    "'these three rules found nothing', NOT 'no missing-mechanism bugs'. "
+    "`suppressed` counts only policy-declared intentional burns, never the "
+    "wider set of nodes dropped before the rules ran; see `nodeFunnel`"
+)
+
+
 #: Shapes that evidence custody held OUTSIDE the contract's own storage — the
 #: token balance is the ledger. Ordered most to least specific.
 _EXTERNAL_CUSTODY_RE: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -459,6 +538,9 @@ def run_value_flow_completeness(
     # again. (#3199)
     nodes_seen: set[str] = set()
     seen_keys: set[str] = set()
+    #: Every candidate declaration considered, before the inflow/name filters.
+    #: Reported as `nodeFunnel` so the drop is legible. (#3560)
+    declarations_seen: set[str] = set()
 
     # The three #1980 templates are now *decided* by the declarative negative-space
     # ruleset (#1990/#2018): fact extraction and the rich finding construction
@@ -491,6 +573,7 @@ def run_value_flow_completeness(
             if key in seen_keys:
                 continue
             seen_keys.add(key)
+            declarations_seen.add(key)
 
             inflow_fns: list[str] = []
             for fpath, _ftext, bodies in parsed:
@@ -543,6 +626,7 @@ def run_value_flow_completeness(
                 continue
             if _NEGATED_LOCK_RE.search(name):
                 continue  # one-way ``unlocked``/``unpaused`` switch, not a lock
+            declarations_seen.add(f"{path}::{name}")
             nodes_seen.add(f"{path}::{name}")
             n = re.escape(name)
             idx = r"(?:\[[^\]]*\])*"
@@ -562,6 +646,7 @@ def run_value_flow_completeness(
             name = m.group(1)
             if _ACCUMULATOR_RE.search(name):
                 continue
+            declarations_seen.add(f"{path}::{name}")
             nodes_seen.add(f"{path}::{name}")
             if _writes_mapping(corpus, name):
                 engine.add_fact("writes", ("corpus", name))
@@ -649,6 +734,32 @@ def run_value_flow_completeness(
             ),
         ))
 
+    # ── template 4 emission: a drain that cannot execute is not a drain ──
+    # The three rules above all reason about whether a mechanism EXISTS. This one
+    # asks whether the one that exists can run. `has_drain` held on the Mochi
+    # referral pool because the payout function was there; every call to it
+    # reverted `Panic(0x32)`. (#3560)
+    for oob_path, oob_text in sources:
+        for arr, arr_len, arr_idx, at in constant_oob_writes(oob_text):
+            findings.append(NegativeSpaceFinding(
+                template="unreachable-drain",
+                node=arr,
+                contract=_contract_at(oob_text, at),
+                file=oob_path,
+                line=_line_of(oob_text, at),
+                severity="high",
+                confidence="high",
+                rationale=(
+                    f"'{arr}' is allocated with length {arr_len} and then "
+                    f"written at index {arr_idx}, so every call to this function "
+                    f"reverts with Panic(0x32) (array out of bounds). Both the "
+                    f"length and the index are literals in the same body, so "
+                    f"this is decidable without analysis. A payout path that "
+                    f"cannot execute is not a payout path: whatever this "
+                    f"function was meant to drain is permanently locked."
+                ),
+            ))
+
     # "0 gaps across 0 nodes" is not a clean result — it is the absence of one.
     # Every template here reasons about INTERNAL accounting state: a sink with no
     # drain, a lock never cleared, a write-only mapping. A contract that keeps no
@@ -658,7 +769,9 @@ def run_value_flow_completeness(
     # shape appeared on a bridge custodying every bridged asset on Ethereum,
     # where solvency lives in `balanceOf(address(this))` and there is no ledger
     # by design. The reader most needs to know that here, not least. (#3311)
-    if not nodes_seen:
+    # `findings` can be non-empty with no nodes: the unreachable-drain
+    # template reads function bodies, not the value-node set. (#3560)
+    if not nodes_seen and not findings:
         custody = _external_custody_evidence(sources)
         why = (
             "this contract keeps no internal accounting state in scope; its "
@@ -676,6 +789,11 @@ def run_value_flow_completeness(
             status="undecided",
             nodesAnalyzed=0,
             findingCount=0,
+            coverageLimitation=COVERAGE_LIMITATION,
+            nodeFunnel={
+                "declarationsSeen": len(declarations_seen),
+                "nodesKept": 0,
+            },
             notes=note,
         ), output_dir)
 
@@ -683,7 +801,9 @@ def run_value_flow_completeness(
         f"{len(findings)} negative-space gap(s) across {len(nodes_seen)} value "
         f"node(s); {len(suppressed)} suppressed as intentional per policy"
         if findings or suppressed else
-        f"no negative-space gaps found across {len(nodes_seen)} value node(s)"
+        f"{len(findings)} of the three queried templates fired across "
+        f"{len(nodes_seen)} value node(s). Read `coverageLimitation` before "
+        f"treating this as clean"
     )
     _log(note)
     return _emit(ValueFlowCompleteness(
@@ -692,5 +812,10 @@ def run_value_flow_completeness(
         findingCount=len(findings),
         findings=findings,
         suppressed=suppressed,
+        coverageLimitation=COVERAGE_LIMITATION,
+        nodeFunnel={
+            "declarationsSeen": len(declarations_seen),
+            "nodesKept": len(nodes_seen),
+        },
         notes=note,
     ), output_dir)

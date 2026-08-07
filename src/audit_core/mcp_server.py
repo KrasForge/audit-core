@@ -260,10 +260,50 @@ def _load_findings(path: Path) -> list[dict]:
 _terse: bool = False
 
 
+#: The repo's four names for "this is not a measurement". A nested dict that
+#: carries one is summarised WITH it rather than collapsed to a key count.
+#:
+#: #3468 gave `CoverageAnalysis` a `degraded` string because an empty
+#: `zeroCoverage` was being read as "clean", and #3469 added `reconciliation` so
+#: two producers merging into one artifact could say how. Both landed on disk.
+#: Neither reached the caller: `forge_coverage` and `hardhat_coverage` both
+#: merge into `attack-surface.json` and hand the whole merged dict to the
+#: writer, so the only key either one moves is the nested `testCoverage` — which
+#: collapsed to a constant `{"keys": 8}`. The two tools returned byte-identical
+#: digests on every repo in every state, including "forge measured nothing and
+#: hardhat measured everything". Terse mode is the DEFAULT in this repo, so the
+#: digest is what actually gets read, and the trap both issues closed was open
+#: again one layer up. (#3562)
+#: ``source`` joins them: it is not a degradation, but it is the one field that
+#: distinguishes WHICH producer wrote the block, and dropping it is what let two
+#: tools return the same bytes. (#3469, #3562)
+_DEGRADATION_KEYS: tuple[str, ...] = (
+    "degraded", "skippedReason", "coverageLimitation", "error", "reconciliation",
+    "source",
+)
+
+
+def _nested_digest(value: dict) -> dict:
+    """Summarise a nested dict: its key count, plus any degradation string it
+    carries. Pure. (#3562)"""
+    out: dict = {"keys": len(value)}
+    for k in _DEGRADATION_KEYS:
+        v = value.get(k)
+        if isinstance(v, str) and v:
+            out[k] = v if len(v) <= 200 else v[:197] + "..."
+        elif v is True:
+            out[k] = True
+    return out
+
+
 def _digest(data: object) -> object:
     """A compact summary of an artifact: scalars kept, lists → counts, nested
     dicts → key count. Adds a ``_findingsTotal`` roll-up for the
-    static-analysis.json shape (findings live under ``runs[].findings``)."""
+    static-analysis.json shape (findings live under ``runs[].findings``).
+
+    A nested dict additionally keeps any non-empty degradation string, so a
+    digest can never read the same for "measured everything" and "measured
+    nothing". (#3562)"""
     if isinstance(data, list):
         return {"count": len(data)}
     if not isinstance(data, dict):
@@ -273,7 +313,7 @@ def _digest(data: object) -> object:
         if isinstance(v, list):
             out[k] = len(v)
         elif isinstance(v, dict):
-            out[k] = {"keys": len(v)}
+            out[k] = _nested_digest(v)
         elif isinstance(v, str):
             out[k] = v if len(v) <= 200 else v[:197] + "..."
         else:
@@ -1062,6 +1102,7 @@ async def fork_delta(
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         boost_files_from_artefacts,
+        gather_provenance_docs,
         gather_sources,
         run_fork_delta,
     )
@@ -1074,6 +1115,7 @@ async def fork_delta(
     artefact = run_fork_delta(
         gather_sources(r), boost_files_from_artefacts(o),
         engagement_date=_engagement_date(scope),
+        docs=gather_provenance_docs(r),
     )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
 

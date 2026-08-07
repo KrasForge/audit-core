@@ -443,6 +443,68 @@ def _cap_matches(
     return ranked[:cap], len(matches) - cap
 
 
+#: Path segments that mark a build artefact as vendored dependency output.
+#:
+#: `_find_solidity_sources` already refuses to walk `lib/` (#2879). The artefact
+#: layer never got the same treatment, and a Foundry `out/` holds an artefact for
+#: EVERYTHING compiled — so `lib/forge-std` (`console`, `stdJson`, `stdMath`,
+#: `stdStorage`) and OpenZeppelin (`Address`, `Math`, `Strings`) all entered the
+#: clone registry as first-party contracts. The run then reported OpenZeppelin's
+#: `Address` as an in-scope contract with clone relations, which is not a
+#: statement about the audited code at all. (#3558)
+_VENDORED_SOURCE_SEGMENTS = ("lib/", "node_modules/", "dependencies/", "test/")
+
+
+def _artefact_source_path(data: dict) -> str:
+    """The `.sol` path an artefact was compiled from, or ``""``. Pure. (#3558)"""
+    if not isinstance(data, dict):
+        return ""
+    ast = data.get("ast")
+    if isinstance(ast, dict):
+        p = ast.get("absolutePath")
+        if isinstance(p, str) and p:
+            return p
+    meta = data.get("metadata")
+    if isinstance(meta, dict):
+        settings = meta.get("settings")
+        if isinstance(settings, dict):
+            target = settings.get("compilationTarget")
+            if isinstance(target, dict) and target:
+                first = next(iter(target), "")
+                if isinstance(first, str):
+                    return first
+    # Hardhat's `hh-sol-artifact-1` shape.
+    p = data.get("sourceName")
+    return p if isinstance(p, str) else ""
+
+
+def is_vendored_artefact(data: dict) -> bool:
+    """True when a build artefact came from a vendored tree. Pure. (#3558)
+
+    Decided from the source path the artefact carries. An artefact that names no
+    source path is kept: dropping the whole registry on an unrecognised toolchain
+    is the worse error, and it is the shape `_collect_artefacts` already guards
+    against (#3109).
+    """
+    src = _artefact_source_path(data)
+    if not src:
+        return False
+    norm = "/" + src.replace("\\", "/").lstrip("./")
+    return any(f"/{seg}" in norm for seg in _VENDORED_SOURCE_SEGMENTS)
+
+
+#: Below this, a "deployed bytecode" is a non-functional stub, not code.
+#:
+#: An internal-only library's DEPLOYED bytecode is a ~50-byte revert stub, and
+#: `_extract_bytecode_from_data` prefers `deployedBytecode` over `bytecode`. So
+#: after metadata normalisation every pure library compared equal to every other
+#: pure library, and 21 mutually unrelated contracts — `Address` ↔ `Float` ↔
+#: `Math` ↔ `Rlp` ↔ `MerklePatriciaVerifier` — clustered into one "clone" blob
+#: at a flat 0.95. 426 of 464 pairs on that run were that one score. A ~50-byte
+#: stub is not evidence of anything. (#3558)
+_MIN_CLONE_CODE_SIZE = 64
+
+
 def _build_local_registry(
     repo: Path,
 ) -> list[dict]:
@@ -468,6 +530,8 @@ def _build_local_registry(
             try:
                 data = json.loads(art.read_text())
             except (json.JSONDecodeError, OSError):
+                continue
+            if is_vendored_artefact(data):
                 continue
             bc = _extract_bytecode_from_data(data)
             if not bc:
@@ -588,8 +652,19 @@ def _compare_to_registry(
     # Build the target selector set once (not once per registry entry).
     target_sel_set = set(target_selectors)
 
+    # Self-exclusion keyed on the artefact PATH let 27 of 41 entries report a
+    # contract as a clone of itself: `_dedupe_registry` folds two entries only
+    # when contract name, normHash AND selector set all agree, so any route by
+    # which one contract reaches the registry under two non-identical labels
+    # survived as a pair. Exclude by contract identity too. (#2883, #3558)
+    exclude_contract = next(
+        (e.get("contract", "") for e in registry
+         if e["label"] == exclude_label), "")
+
     for entry in registry:
         if entry["label"] == exclude_label:
+            continue
+        if exclude_contract and entry.get("contract") == exclude_contract:
             continue
 
         # Exact bytecode match
@@ -603,8 +678,14 @@ def _compare_to_registry(
             ))
             continue
 
-        # Normalised bytecode match (metadata-stripped)
-        if target_norm_hash and entry["normHash"] == target_norm_hash:
+        # Normalised bytecode match (metadata-stripped). Skipped below the stub
+        # floor: two internal-only libraries agree there because neither has
+        # deployed code, not because one is a clone of the other. (#3558)
+        if (
+            target_norm_hash
+            and entry["normHash"] == target_norm_hash
+            and entry.get("codeSize", 0) >= _MIN_CLONE_CODE_SIZE
+        ):
             similar_to.append(SimilarityMatch(
                 name=entry["label"],
                 matchType="normalised-bytecode",
@@ -632,6 +713,18 @@ def _compare_to_registry(
                     similarity=round(overlap, 4),
                     source=entry["source"],
                 ))
+
+    # The selector-overlap branch never touched `clone_of`, yet emission is
+    # gated only on `if similar_to` — so 14 of 41 entries were emitted with an
+    # empty `cloneOf`, and `SimilarityFingerprint` names the SUBJECT contract
+    # nowhere but free-text `notes`. A selector-overlap relation therefore had
+    # neither side readable from a structured field. That unreadable set is
+    # exactly where the Mochi answer lived: the two genuine ~99% clone pairs
+    # (`UniswapV2CSSR` ↔ `SushiswapV2CSSR`, and their LP adapters) matched at
+    # selector-overlap 1.0 with `cloneOf: ""`. Fall back to the strongest
+    # match, so the headline field always names the other side. (#3558)
+    if not clone_of and similar_to:
+        clone_of = max(similar_to, key=lambda m: m.similarity).name
 
     return clone_of, similar_to
 
@@ -1078,6 +1171,7 @@ def run_similarity_fingerprint(
                 # list is capped, so nothing is hidden. (#2886)
                 note += f" (similarTo capped: {dropped} member(s) not listed)"
             sf = SimilarityFingerprint(notes=note)
+            sf.contract = Path(primary).stem
             sf.cloneOf = primary
             sf.similarTo = matches
             sf.confidenceScore = 1.0
@@ -1237,6 +1331,7 @@ def run_similarity_fingerprint(
                 note_bits.append(skip_note)
 
             sf = SimilarityFingerprint(notes="; ".join(note_bits))
+            sf.contract = entry["contract"]
             sf.bytecodeHash = entry["bytecodeHash"]
             sf.codeSize = entry["codeSize"]
             sf.source = entry["source"]

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix, ErcConformance
 from audit_core.phases.p1_fingerprinting.permit_semantics import enforces_deadline
+from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log
 
 PHASE = "1-erc"
@@ -104,13 +105,59 @@ def _declares_standard(source: str, token_re: str) -> bool:
     )
 
 
+#: The standard's own members, DECLARED rather than merely called.
+#:
+#: Detection stays deliberately loose — #3233 relies on that, and withholds the
+#: *conformance diff* downstream instead. What was NOT gated is the compliance
+#: CHECKS: the candidate trigger is two identifier hits, so a contract that
+#: merely *calls* an NFT — a marketplace, an escrow, `DutchAuctionLiquidator` on
+#: the Mochi target — qualified on `ownerOf` + `safeTransferFrom` and then
+#: collected ERC-721 findings for functions it never claimed to implement.
+#: `implements_standard` is the gate the check dispatcher applies. A `public`
+#: state variable counts: `uint256 public totalSupply` IS the declaration, via
+#: its auto-getter. (#3566, #3233)
+_ERC_IMPL_SIGNALS: dict[str, re.Pattern[str]] = {
+    "ERC-20": re.compile(
+        r"\b(?:function|public)\s+(?:totalSupply|balanceOf|allowance|transfer"
+        r"|transferFrom)\b"),
+    "ERC-721": re.compile(
+        r"\b(?:function|public)\s+(?:ownerOf|safeTransferFrom|getApproved"
+        r"|setApprovalForAll|tokenURI)\b"),
+    "ERC-1155": re.compile(
+        r"\b(?:function|public)\s+(?:balanceOfBatch|safeBatchTransferFrom|uri)\b"),
+    "ERC-4626": re.compile(
+        r"\b(?:function|public)\s+(?:convertToShares|convertToAssets"
+        r"|previewDeposit|totalAssets|maxDeposit)\b"),
+    "ERC-2612": re.compile(
+        r"\b(?:function|public)\s+(?:permit|DOMAIN_SEPARATOR|nonces)\b"),
+    "ERC-4337": re.compile(
+        r"\bfunction\s+(?:validateUserOp|validatePaymasterUserOp)\b"),
+}
+
+
+def implements_standard(standard: str, source_text: str) -> bool:
+    """True when the source DECLARES the standard, not merely calls it. (#3566)"""
+    code = strip_noncode(source_text or "", strings=False)
+    token = _ERC_BASE_TOKENS.get(standard)
+    if token and _declares_standard(code, token):
+        return True
+    impl = _ERC_IMPL_SIGNALS.get(standard)
+    return impl is None or bool(impl.search(code))
+
+
 def detect_standards(source_text: str) -> list[str]:
-    """Return list of ERC standard names detected in the source."""
+    """Return list of ERC standard names detected in the source.
+
+    Comments are stripped first: `ERC721` written in a doc block is a mention,
+    not an implementation, and the raw-text scan counted it. (#3566)
+    """
+    source_text = strip_noncode(source_text or "", strings=False)
     detected: list[str] = []
     for standard, patterns in _ERC_PATTERNS.items():
         hits = sum(1 for p in patterns if p.search(source_text))
         token = _ERC_BASE_TOKENS.get(standard)
-        if token and _declares_standard(source_text, token):
+        declares = bool(token and _declares_standard(source_text, token))
+        if declares:
             hits = max(hits, _MIN_MATCHES_FOR_STANDARD)     # (#2661)
         if hits >= _MIN_MATCHES_FOR_STANDARD:
             detected.append(standard)
@@ -798,7 +845,14 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
         detail="supportsInterface found" if has_supports
                else "No ERC-165 supportsInterface, so wallets/marketplaces "
                     "cannot detect ERC-721 support" + inherit_note,
-        severity="" if has_supports else "medium",
+        # `status` softened `fail` to `warning` for an inheriting contract while
+        # `severity` kept keying off `has_supports` alone, so `MochiNFT` — which
+        # gets ERC-165 through `ERC721Enumerable`'s standard OpenZeppelin chain
+        # — still emitted MEDIUM. A medium "missing supportsInterface" on a
+        # contract that plainly has it via inheritance is the kind of finding
+        # that costs credibility on the whole ERC-compliance section if it
+        # reaches a client report. Severity follows status. (#3566)
+        severity="" if has_supports or inherits else "medium",
     ))
 
     # safeTransferFrom MUST invoke the onERC721Received receiver hook.
@@ -1175,7 +1229,10 @@ def run_erc_compliance(
 
         for std in standards:
             checker = _CHECK_DISPATCHERS.get(std)
-            if checker:
+            # A caller of the standard is not a candidate for its compliance
+            # checks — detection stays loose on purpose (#3233), the CHECKS do
+            # not. (#3566)
+            if checker and implements_standard(std, text):
                 checks = checker(text, contract_name)
                 all_checks.extend(checks)
 

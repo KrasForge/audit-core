@@ -12,7 +12,10 @@
   },
   "compiler": {
     "versions": [],
-    "optimizer": { "enabled": false, "runs": 0 },
+    "optimizer": {
+      "enabled": false,
+      "runs": 0
+    },
     "viaIR": false
   },
   "upgradeModel": "",
@@ -38,7 +41,9 @@
     "untestedPaths": [],
     "bulloakTreeFiles": 0,
     "bulloakMissingBranches": [],
-    "formalSpecs": []
+    "formalSpecs": [],
+    "testsByFramework": {},
+    "coverageLimitation": ""
   },
   "metadataFingerprints": [],
   "selectorFingerprints": [],

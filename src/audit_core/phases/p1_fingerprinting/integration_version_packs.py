@@ -90,6 +90,21 @@ _PACKS: list[dict] = [
             {
                 "trigger": r"\.getReserves\s*\(",
                 "guard": r"\btwap\b|\bobserve\b|\bconsult\b",
+                # The proof is usually one frame up, not in the body that calls
+                # `getReserves()`. A contract that maintains a cumulative-price
+                # accumulator, or verifies a signed/Merkle/ZK price proof, is not
+                # reading spot — and the two Mochi CSSR sites, which ARE the
+                # correct half of that protocol's pricing, got the identical
+                # `high` verdict as four genuinely naive LP-adapter spot reads.
+                # An auditor who checks the first, finds it proof-backed, and
+                # concludes the rule is noisy will dismiss the four real ones
+                # with it. (#3566)
+                "fileGuard": (
+                    r"\bprice[01]CumulativeLast\b|\bobservations?\b"
+                    r"|\bobservationCardinality\b|\bblockTimestampLast\b"
+                    r"|\bverifyProof\b|\bMerkleP\w*Verifier\b"
+                    r"|\bBlockVerifier\b|\bgetStateRoot\b"
+                ),
                 "hazard": "getReserves() used as a price source",
                 "requiredGuard": "time-weighted price / independent oracle",
                 "risk": "high",
@@ -361,6 +376,9 @@ def scan_integrations_and_hazards(
                 # Guards match case-insensitively so a check written against
                 # ``POOL_MANAGER``/``Morpho`` is not read as unguarded. (#2902)
                 guard_re = re.compile(hz["guard"], re.IGNORECASE)
+                file_guard_re = (
+                    re.compile(hz["fileGuard"], re.IGNORECASE)
+                    if hz.get("fileGuard") else None)
                 for tm in trigger.finditer(cleaned):
                     # A ``function <name>`` trigger that lands on a bodiless
                     # interface/abstract declaration (``function foo(...) external;``)
@@ -398,10 +416,30 @@ def scan_integrations_and_hazards(
                     # not downgrade an unguarded callback critical→low. (#898)
                     body = _enclosing_function_body(cleaned, tm.start())
                     guard_found = bool(guard_re.search(body))
-                    risk = "low" if guard_found else hz["risk"]
+                    # A file-scope guard is weaker evidence than an in-body one,
+                    # so it downgrades rather than clearing: the reserve read may
+                    # still be the spot half of a contract that also keeps an
+                    # accumulator. `medium` says "separate these by hand", which
+                    # is the honest verdict; `high` said they are the same
+                    # finding. (#3566)
+                    file_guard = bool(
+                        not guard_found and file_guard_re
+                        and file_guard_re.search(cleaned))
+                    risk = (
+                        "low" if guard_found
+                        else "medium" if file_guard and hz["risk"] == "high"
+                        else hz["risk"])
                     note = hz["note"]
                     if guard_found:
                         note = f"{note} (mitigating guard present)"
+                    elif file_guard:
+                        note = (
+                            f"{note}. This contract also maintains "
+                            f"cumulative-price / proof-verification state, so "
+                            f"this read may be one endpoint of a proof-backed "
+                            f"TWAP rather than a spot price. Downgraded from "
+                            f"{hz['risk']}: confirm which it is"
+                        )
                     hazard = IntegrationHazard(
                         protocol=pack["protocol"],
                         version=pack["version"],

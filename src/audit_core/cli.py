@@ -1505,6 +1505,7 @@ def _cmd_value_flow_completeness(args: argparse.Namespace) -> None:
 def _cmd_fork_delta(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         boost_files_from_artefacts,
+        gather_provenance_docs,
         gather_sources,
         run_fork_delta,
     )
@@ -1528,7 +1529,8 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
         repo / "scope.json", "scope.json",
     ) or {}
     artefact = run_fork_delta(
-        sources, boost, engagement_date=_engagement_date(scope))
+        sources, boost, engagement_date=_engagement_date(scope),
+        docs=gather_provenance_docs(repo))
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))

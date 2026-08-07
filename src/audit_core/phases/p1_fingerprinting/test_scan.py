@@ -137,19 +137,84 @@ def _scan_test_file(fpath: Path, rel: str) -> _TestFileScan:
 # ── test file discovery ────────────────────────────────────────────────────
 
 
+#: Directory names that hold a suite, in any project of the tree.
+_TEST_DIR_NAMES = ("test", "tests", "t", "spec")
+
+#: Directory names that hold contracts a Foundry `*.t.sol` can sit beside.
+_SRC_DIR_NAMES = ("src", "contracts")
+
+#: How deep to look for a sub-project. `projects/mochi-core/test` is depth 2;
+#: `packages/*/…` the same. Bounded so a huge tree is not walked exhaustively.
+_PROJECT_SCAN_DEPTH = 3
+
+#: Never descend into these looking for sub-projects — union of the two prune
+#: sets already used elsewhere in this module, so the Solidity and JS paths
+#: agree about what is vendored. (#3563)
+_WALK_SKIP_DIRS = frozenset({
+    "node_modules", "lib", "out", "cache", "artifacts", "coverage", "dist",
+    "build", "typechain", "typechain-types", "target", ".git", "venv",
+    "audit-core",
+})
+
+
+def _project_dirs(repo: Path) -> list[Path]:
+    """Every directory that could host a test suite: *repo* and its sub-projects.
+
+    Discovery was anchored at the repo root, so a 3-project Hardhat monorepo
+    reported only whatever sat at the root — on the Mochi target that was the
+    audit harness's own smoke test, and the protocol's 20 real `it()` cases in
+    `projects/*/test/*.ts` counted as 0. "20 cases exist and none can execute"
+    and "the protocol is untested" are different signals with different
+    remediation. (#3563)
+    """
+    found = [repo]
+    level = [repo]
+    for _ in range(_PROJECT_SCAN_DEPTH):
+        children: list[Path] = []
+        for parent in level:
+            try:
+                entries = sorted(p for p in parent.iterdir() if p.is_dir())
+            except OSError:
+                continue
+            children += [
+                p for p in entries
+                if p.name.lower() not in _WALK_SKIP_DIRS
+                and not p.name.startswith(".")
+                and p.name not in _TEST_DIR_NAMES
+            ]
+        found += [
+            d for d in children
+            if any((d / n).is_dir() for n in (*_TEST_DIR_NAMES, *_SRC_DIR_NAMES))
+        ]
+        level = children
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for d in found:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
 def _find_test_files(repo: Path) -> list[Path]:
-    """Collect Solidity test files from common test directories."""
+    """Collect Solidity test files from every project's test directories.
+
+    Vendored trees are pruned here the way `_find_js_test_files` already prunes
+    them: a submodule under `test/` used to inflate `testCount`,
+    `adversarialTestsExist` and `categoriesTested`. (#3563)
+    """
     files: list[Path] = []
-    for name in ("test", "tests", "t", "spec"):
-        d = repo / name
-        if d.is_dir():
-            files.extend(d.rglob("*.sol"))
-    # Also pick up *.t.sol files in src/ and contracts/ (Foundry convention)
-    for name in ("src", "contracts"):
-        d = repo / name
-        if d.is_dir():
-            files.extend(d.rglob("*.t.sol"))
-    return sorted(set(files))
+    for root in _project_dirs(repo):
+        for name in _TEST_DIR_NAMES:
+            d = root / name
+            if d.is_dir():
+                files.extend(d.rglob("*.sol"))
+        # Also pick up *.t.sol files in src/ and contracts/ (Foundry convention)
+        for name in _SRC_DIR_NAMES:
+            d = root / name
+            if d.is_dir():
+                files.extend(d.rglob("*.t.sol"))
+    return sorted({f for f in files if not _is_vendored(f, repo)})
 
 
 # ── JS/TS (Hardhat / Truffle) test discovery ───────────────────────────────
@@ -201,17 +266,18 @@ def _find_js_test_files(repo: Path) -> list[Path]:
     (`it(`/`test(`), so a helper file that holds no test case contributes zero.
     """
     files: list[Path] = []
-    for name in ("test", "tests", "t", "spec"):
-        d = repo / name
-        if not d.is_dir():
-            continue
-        for ext in _JS_TEST_SUFFIXES:
-            for f in d.rglob(f"*{ext}"):
-                if not f.is_file() or f.name.endswith(".d.ts"):
-                    continue
-                if any(p in _JS_PRUNE_DIRS for p in f.relative_to(repo).parts):
-                    continue
-                files.append(f)
+    for root in _project_dirs(repo):
+        for name in _TEST_DIR_NAMES:
+            d = root / name
+            if not d.is_dir():
+                continue
+            for ext in _JS_TEST_SUFFIXES:
+                for f in d.rglob(f"*{ext}"):
+                    if not f.is_file() or f.name.endswith(".d.ts"):
+                        continue
+                    if any(p in _JS_PRUNE_DIRS for p in f.relative_to(repo).parts):
+                        continue
+                    files.append(f)
     return sorted(set(files))
 
 
@@ -727,10 +793,22 @@ def run_test_scan(
             return fpath.name
 
     scans: list[_TestFileScan] = []
+    sol_scans: list[_TestFileScan] = []
+    js_scans: list[_TestFileScan] = []
     for fpath in test_files:
-        scans.append(_scan_test_file(fpath, _rel(fpath)))
+        sol_scans.append(_scan_test_file(fpath, _rel(fpath)))
     for fpath in js_test_files:
-        scans.append(_scan_js_test_file(fpath, _rel(fpath)))
+        js_scans.append(_scan_js_test_file(fpath, _rel(fpath)))
+    scans = [*sol_scans, *js_scans]
+    # Per-language counts, so "1 Foundry smoke test" and "20 Hardhat cases" are
+    # not one scalar. Only a language that contributed a file is listed, so an
+    # absent suite reads as absent rather than as a measured zero. (#3563)
+    tests_by_framework = {
+        k: v for k, v in (
+            ("solidity", sum(len(s.test_names) for s in sol_scans)),
+            ("js", sum(len(s.test_names) for s in js_scans)),
+        ) if v or (k == "solidity" and test_files) or (k == "js" and js_test_files)
+    }
 
     # ── aggregate ───────────────────────────────────────────────────────
     total_tests = sum(len(s.test_names) for s in scans)
@@ -780,6 +858,15 @@ def run_test_scan(
     # ── forge coverage ──────────────────────────────────────────────────
     cov = SuiteCoverage()
     zero_cov: list[str] = []
+    cov_limitation = ""
+    if skip_tools:
+        cov_limitation = "coverage not measured: tool runs were skipped"
+    elif not which("forge"):
+        cov_limitation = (
+            "coverage not measured: `forge` is not on PATH. A Hardhat-only "
+            "project needs `hardhat_coverage`. Zero here is UNKNOWN, not zero "
+            "coverage"
+        )
     if not skip_tools and which("forge"):
         # Primary: LCOV structured output
         _log("running forge coverage --report lcov")
@@ -811,7 +898,7 @@ def run_test_scan(
                     f"branches={cov.branchPercent}%"
                 )
     else:
-        _log("skipping forge coverage")
+        _log(f"skipping forge coverage: {cov_limitation}")
 
     # ── bulloak .tree check ─────────────────────────────────────────────
     tree_files = _find_tree_files(repo)
@@ -854,6 +941,17 @@ def run_test_scan(
         bulloakTreeFiles=len(tree_files),
         bulloakMissingBranches=bulloak_missing,
         formalSpecs=formal_specs,
+        testsByFramework=tests_by_framework,
+        coverageLimitation=(
+            # "tests exist and cannot run" is not "no tests exist": the first
+            # says install the dependencies and read the sponsor's own
+            # assertions, the second says write tests. (#3563)
+            cov_limitation + (
+                f" ({total_tests} test case(s) were counted statically, so the "
+                "suite exists whether or not it can execute)"
+                if cov_limitation and total_tests else ""
+            )
+        ),
     )
 
     _log(

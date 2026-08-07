@@ -1032,9 +1032,92 @@ def review_order(scored: list[ScoredHunk]) -> list[str]:
 # -- orchestrator ------------------------------------------------------------
 
 
+#: A GitHub repo URL in a provenance comment or a README.
+#:
+#: Every URL the module could use came from a SHIPPED descriptor, and there are
+#: four of those, so `upstreamsChecked: 4` is a constant across all inputs — not
+#: a measurement. Meanwhile the Mochi tree named three upstreams in plain text:
+#: `// fetched from https://github.com/Uniswap/uniswap-v2-periphery/…` at the
+#: top of `UniswapV2Library.sol`, a `raw.githubusercontent.com` URL in
+#: `UQ112x112.sol`, and Keydonix named outright in the README. The
+#: highest-priority lead on that target was a sponsor-admitted divergence from a
+#: forked upstream, and the detector had that upstream's URL in the tree it was
+#: scanning. `_code_only` blanks comments before anything runs, so the one place
+#: the answer was written down is the one place the module could not look.
+#:
+#: Self-declared provenance is the cheapest, highest-precision signal available:
+#: developers write it voluntarily, in a stable format, at the top of the file.
+#: (#3565)
+_UPSTREAM_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:github\.com|raw\.githubusercontent\.com)/"
+    r"([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)",
+)
+
+#: Repos that are the audit toolchain or a package registry, not an upstream the
+#: target forked. A dependency import URL is provenance for the DEPENDENCY, and
+#: `dependency_scan` owns that.
+_UPSTREAM_URL_SKIP_OWNERS = frozenset({
+    "foundry-rs", "ethereum", "npm", "nodejs", "microsoft",
+})
+
+
+def self_declared_upstreams(sources: list[tuple[str, str]]) -> list[dict]:
+    """GitHub upstreams the target names in its own comments. Pure. (#3565)
+
+    Reads the RAW text, before `_code_only` blanks comments — that ordering is
+    the whole defect. One entry per distinct ``owner/repo``, carrying every file
+    that declares it, so a reader sees the claim and where it was made.
+    """
+    by_repo: dict[str, dict] = {}
+    for path, text in sources or ():
+        if not isinstance(text, str):
+            continue
+        for m in _UPSTREAM_URL_RE.finditer(text):
+            owner, repo = m.group(1), m.group(2)
+            if owner.lower() in _UPSTREAM_URL_SKIP_OWNERS:
+                continue
+            repo = repo.removesuffix(".git")
+            key = f"{owner}/{repo}"
+            entry = by_repo.setdefault(
+                key, {"repo": key, "url": f"https://github.com/{key}",
+                      "declaredIn": []})
+            if path not in entry["declaredIn"]:
+                entry["declaredIn"].append(path)
+    return [by_repo[k] for k in sorted(by_repo)]
+
+
+#: Where a project writes down what it forked, outside the source.
+_DOC_NAMES = ("README.md", "README", "readme.md", "ARCHITECTURE.md")
+_DOC_DIRS = ("docs", "doc")
+_DOC_MAX = 40
+
+
+def gather_provenance_docs(repo: Path) -> list[tuple[str, str]]:
+    """The README and `docs/` prose, as ``(relpath, text)``. (#3565)
+
+    Read for self-declared upstreams only — never for matching, which stays over
+    the source. On the Mochi target the README named Keydonix as the CSSR
+    upstream outright.
+    """
+    repo = Path(repo)
+    out: list[tuple[str, str]] = []
+    paths: list[Path] = [repo / n for n in _DOC_NAMES]
+    for d in _DOC_DIRS:
+        if (repo / d).is_dir():
+            paths += sorted((repo / d).rglob("*.md"))[:_DOC_MAX]
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
 def run_fork_delta(
     sources: list[tuple[str, str]], boost_files: frozenset[str] = frozenset(),
-    *, engagement_date: str = "",
+    *, engagement_date: str = "", docs: list[tuple[str, str]] | None = None,
 ) -> dict:
     """Assemble the ``fork-delta.json`` artefact for a set of source files.
 
@@ -1110,6 +1193,7 @@ def run_fork_delta(
     # corpus that was actually consulted and how many files were eligible to
     # match, so a corpus miss is legible as a corpus miss. (#3311)
     corpus_size = len(fork_base_index())
+    declared = self_declared_upstreams([*sources, *(docs or ())])
     result = {
         "forks": forks,
         "reviewOrder": review_order(scored_all),
@@ -1117,7 +1201,11 @@ def run_fork_delta(
         "upstreams": resolved_upstreams(
             sorted({(f["forkBase"], f["version"]) for f in forks})
         ),
+        # `upstreamsChecked` counts the registry, which is the same four
+        # descriptors on every target — constant across all inputs, so not a
+        # measurement of this repo. `selfDeclaredUpstreams` is. (#3565)
         "upstreamsChecked": corpus_size,
+        "selfDeclaredUpstreams": declared,
         "candidatesConsidered": considered,
     }
     if not forks:
@@ -1131,6 +1219,17 @@ def run_fork_delta(
             "(interface or purely abstract) or exposes no selector. Nothing was "
             "compared against the registry. UNKNOWN, not clean"
         )
+        if declared:
+            # A four-entry curated registry will never cover a real contest
+            # field, and the target already told us. Point at the lead rather
+            # than closing on "no match". (#3565)
+            named = ", ".join(str(d["repo"]) for d in declared[:5])
+            more = " and others" if len(declared) > 5 else ""
+            result["coverageLimitation"] = str(result["coverageLimitation"]) + (
+                f". The tree names {len(declared)} upstream(s) itself: "
+                f"{named}{more}. None of them is in the registry. Diff against "
+                f"those by hand"
+            )
     elif undiffed:
         # `reviewOrder` is the field a consumer skims, and an empty one reads as
         # "nothing to review here". Say plainly that the queue is empty because

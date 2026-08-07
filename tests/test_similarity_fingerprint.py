@@ -430,10 +430,16 @@ class TestCompareToRegistry:
             ["transfer(address,uint256)", "balanceOf(address)", "approve(address,uint256)"],
             registry,
         )
-        assert clone == ""
         assert len(similar) == 1
         assert similar[0].matchType == "selector-overlap"
         assert similar[0].similarity > 0.0
+        # A selector-overlap relation names the other side too. The branch used
+        # to leave `cloneOf` empty while still emitting the entry, and
+        # `SimilarityFingerprint` names the subject nowhere but free-text notes
+        # — so 14 of 41 entries on the Mochi run were relations with neither
+        # side readable, and the two genuine ~99% clone pairs were among
+        # them. (#3558)
+        assert clone == "Token"
 
     def test_no_match(self):
         registry = [
@@ -681,7 +687,10 @@ class TestRunSimilarityFingerprint:
 
     def test_metadata_stripped_clones(self, tmp_path):
         """Same code with different metadata → normalised match."""
-        code = "608060405260" * 5
+        # Long enough to clear `_MIN_CLONE_CODE_SIZE`: below that floor a
+        # matching normHash is two library stubs agreeing because neither has
+        # deployed code, not a clone. (#3558)
+        code = "608060405260" * 30
         meta1 = "a2646970667358" + "aa" * 3 + "000a"
         meta2 = "a2646970667358" + "bb" * 3 + "000a"
         _make_foundry_artifact(tmp_path, "Token", code + meta1)
