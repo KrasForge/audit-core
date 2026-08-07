@@ -682,3 +682,67 @@ class TestAffectedCodeIsInlined:
         md = immunefi_report(_bad(affectedCode="src/Vault.sol:11-14"), repo=vault_repo)
         assert "**Affected code**" in md
         assert "msg.sender.call{value: amount}" in md
+
+
+from pathlib import Path as _Path  # noqa: E402
+
+from audit_core.phases.p8_reporting.immunefi_reports import (  # noqa: E402
+    affected_code_readable,
+    source_roots,
+)
+from audit_core.phases.p8_reporting.immunefi_reports import (
+    write_immunefi_reports as _write_reports,
+)
+
+
+class TestNestedProjectSourcesResolve:
+    """#3455 — p4 records paths relative to the PROJECT, so a nested layout made
+    every locus unresolvable: 46 reports carried a "could not be read"
+    placeholder and 33 were still marked ready to submit."""
+
+    def _repo(self, tmp_path):
+        # `<repo>/contracts/` holds the project; findings say `contracts/X.sol`.
+        src = tmp_path / "contracts" / "contracts"
+        src.mkdir(parents=True)
+        (src / "Basket.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract Basket {\n    function mint() external {}\n}\n")
+        return tmp_path
+
+    def test_the_nested_project_root_is_found(self, tmp_path):
+        repo = self._repo(tmp_path)
+        roots = source_roots(repo)
+        assert affected_code_readable(
+            {"affectedCode": "contracts/Basket.sol:2"}, roots)
+
+    def test_an_unresolvable_locus_is_reported(self, tmp_path):
+        roots = source_roots(tmp_path)
+        assert not affected_code_readable(
+            {"affectedCode": "contracts/Nope.sol:2"}, roots)
+
+    def test_no_workspace_means_no_verdict(self):
+        # With no repo there is nothing to resolve against, so nothing can be
+        # concluded -- a fixture must not be blocked for it.
+        assert affected_code_readable({"affectedCode": "x.sol:1"}, source_roots(None))
+
+    def test_an_unreadable_locus_blocks_ready(self, tmp_path):
+        finding = {
+            "id": "C-01", "severity": "critical", "title": "drain",
+            "affectedCode": "contracts/Nope.sol:2",
+            "poc": "function test_x() public { vm.prank(a); t.drain(); assertGt(x, y); }",
+            "impact": "all funds", "attackScenario": "anyone calls drain",
+            "recommendation": "add a check",
+            "description": "a\nb\nc\nd\ne\n" * 20,
+        }
+        res = _write_reports({"findings": [finding]}, tmp_path, repo=tmp_path)
+        assert res["affectedCodeUnread"] == 1
+        assert res["ready"] == 0
+        assert any("could not be read" in r
+                   for e in res["excludedDetail"] for r in e["reasons"])
+
+    def test_an_explicit_source_root_wins(self, tmp_path):
+        repo = self._repo(tmp_path)
+        roots = source_roots(repo)
+        assert roots[0] == _Path(repo) / "."
+        # The scope's declared root is tried first when present.
+        scoped = source_roots(repo, {"target": {"projectRoot": "contracts"}})
+        assert scoped[0] == _Path(repo) / "contracts"
