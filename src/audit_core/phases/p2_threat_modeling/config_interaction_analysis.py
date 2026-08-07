@@ -586,9 +586,37 @@ def detect_suspicious_transitions(
 # ── Risk scoring ─────────────────────────────────────────────────────
 
 
-def compute_risk_summary(scenarios: list[ConfigScenario]) -> str:
-    """Return a one-line risk summary based on scenario severities."""
+def compute_risk_summary(
+    scenarios: list[ConfigScenario], surfaces: list | None = None,
+) -> str:
+    """Return a one-line risk summary based on scenario severities.
+
+    ``low`` is reserved for "surfaces were found and assessed as low", never for
+    "nothing was found". With zero config surfaces the tool has no basis for a
+    verdict, and an affirmative low-risk verdict is a CLAIM where a
+    `skippedReason` is an admission: the first removes the surface from review,
+    the second sends someone to look. On one target it reported
+    "no dangerous config interactions detected" for a protocol with three
+    admin-settable surfaces, one of them the textbook in-flight-safety violation
+    this tool's own description covers — a fee that is not part of the signed
+    order typehash, so an admin retroactively rewrites the economics of every
+    already-signed, not-yet-filled order. Detecting 0 surfaces on a non-trivial
+    protocol is itself the signal that the input was bad. (#3510)
+    """
+    if surfaces is not None and not surfaces:
+        return (
+            "unknown: no config surface was identified, so no verdict was "
+            "reached. This is NOT 'no dangerous config interactions': the "
+            "analysis had nothing to assess. Check that the upstream p1 "
+            "control-plane / actor artefacts are populated (an empty "
+            "control-plane scan is the usual cause) and re-run"
+        )
     if not scenarios:
+        if surfaces:
+            return (
+                f"low: {len(surfaces)} config surface(s) found and assessed; no "
+                f"dangerous interaction among them"
+            )
         return "low: no dangerous config interactions detected"
     severities = [s.severity.lower() for s in scenarios]
     if "critical" in severities:
@@ -825,8 +853,17 @@ def analyze_config_interactions(
     # Detect suspicious transitions
     suspicious = detect_suspicious_transitions(inp.surfaces, inp.eras, inp.annotations)
 
-    # Risk summary
-    risk = compute_risk_summary(scenarios)
+    # Risk summary. Passed the surfaces, so "nothing found" cannot be reported
+    # as "found nothing dangerous". (#3510)
+    risk = compute_risk_summary(scenarios, inp.surfaces)
+
+    notes = inp.notes
+    if not inp.surfaces:
+        empty = (
+            "no config surface was supplied, so every field below is empty by "
+            "construction rather than by measurement. UNKNOWN, not clean."
+        )
+        notes = f"{notes} {empty}".strip() if notes else empty
 
     report = ConfigInteractionReport(
         surfaces=inp.surfaces,
@@ -837,7 +874,7 @@ def analyze_config_interactions(
         suspiciousTransitions=suspicious,
         validationErrors=errors,
         riskSummary=risk,
-        notes=inp.notes,
+        notes=notes,
     )
 
     # Write artefacts

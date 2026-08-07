@@ -117,3 +117,86 @@ class TestShell:
     def test_malformed_input_does_not_crash(self) -> None:
         for bad in (None, [], [("x.sol", None)], [("x.sol", "")]):
             assert build_monotonicity(bad).status == "skipped"
+
+
+# ── a bare exact pragma is not pre-0.8 (#3508) ─────────────────────────────
+
+class TestTheBarePragmaIsReadCorrectly:
+    """`pragma solidity 0.8.4;` -- exact, no caret -- is the dominant spelling in
+    2021-era contest snapshots. The comparator was REQUIRED, so it matched
+    nothing and `checked_arithmetic` fell through to its unchecked default,
+    skipping all 19 contracts with "pragma <0.8 without SafeMath". Both halves
+    of that reason were false. (#3508)"""
+
+    def test_the_reported_pragma(self):
+        assert checked_arithmetic("pragma solidity 0.8.4;") is True
+
+    def test_the_boundary(self):
+        for text, expected in (
+            ("pragma solidity 0.8.4;", True),
+            ("pragma solidity ^0.8.4;", True),
+            ("pragma solidity =0.8.13;", True),
+            ("pragma solidity >=0.8.0 <0.9.0;", True),
+            ("pragma solidity 0.7.6;", False),
+            ("pragma solidity ^0.7.6;", False),
+            ("pragma solidity >=0.7.0 <0.9.0;", False),
+            ("// no pragma at all", False),
+        ):
+            assert checked_arithmetic(text) is expected, text
+
+    def test_the_lowest_pragma_in_the_file_decides(self):
+        # A file admitting 0.7 compiles under 0.7, where an addition wraps.
+        assert checked_arithmetic(
+            "pragma solidity 0.8.4;\npragma solidity 0.7.6;") is False
+
+
+_MATURED_CHECKPOINT = """\
+pragma solidity 0.8.4;
+contract VaultTracker {
+    uint256 public exchangeRate;
+    function addNotional(uint256 a) external { exchangeRate += a; }
+}
+"""
+
+
+class TestACheckedTargetIsNotSkipped:
+    def test_the_contract_is_analysed(self):
+        result = build_monotonicity([("VaultTracker.sol", _MATURED_CHECKPOINT)])
+        assert result.status == "run"
+        assert result.wrappingArithmetic == []
+        assert result.candidates, "a checked 0.8 target must yield candidates"
+
+    def test_a_pre_08_target_is_still_withheld(self):
+        result = build_monotonicity([
+            ("V.sol", _MATURED_CHECKPOINT.replace("0.8.4", "0.7.6")),
+        ])
+        assert result.wrappingArithmetic == ["VaultTracker"]
+
+
+class TestSkippingEveryContractIsNotACleanRun:
+    """Reporting `status: "run"` with every count at zero is indistinguishable
+    from "this target has no monotonic variables". Had the artifact said
+    "detected pragma <0.8", the misdetection would have been obvious. (#3508)"""
+
+    def _all_skipped(self):
+        return build_monotonicity([
+            ("V.sol", _MATURED_CHECKPOINT.replace("0.8.4", "0.7.6")),
+        ])
+
+    def test_the_status_is_not_run(self):
+        assert self._all_skipped().status == "skipped"
+
+    def test_the_reason_counts_the_causes(self):
+        reason = self._all_skipped().skippedReason
+        assert "all 1 parsed contract(s) were skipped" in reason
+        assert "UNKNOWN about the target's monotonicity" in reason
+
+    def test_the_reason_names_the_pragma_reading(self):
+        # The half that would have made the misdetection obvious immediately.
+        reason = self._all_skipped().skippedReason
+        assert "read as PRE-0.8 from their pragma" in reason
+
+    def test_a_decided_contract_keeps_the_status_run(self):
+        result = build_monotonicity([("V.sol", _MATURED_CHECKPOINT)])
+        assert result.status == "run"
+        assert result.skippedReason == ""

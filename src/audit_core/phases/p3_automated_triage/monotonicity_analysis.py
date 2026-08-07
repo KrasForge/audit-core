@@ -48,10 +48,19 @@ from audit_core.runner import log
 
 PHASE = "3.2.7"
 
-#: A pragma whose lower bound is 0.8 or later. Below that an addition wraps
-#: silently, and a direction that holds only until an overflow is not a
-#: direction. `^0.8` and `>=0.8.x` both qualify; a bare `>=0.7` does not.
-_CHECKED_RE = re.compile(r"pragma\s+solidity[^;]*?(?:\^|>=|=)\s*0\.(\d+)")
+#: The version in a pragma, with any comparator in front of it optional.
+#:
+#: The comparator used to be REQUIRED (`(?:\^|>=|=)`), so a bare exact
+#: `pragma solidity 0.8.4;` — the dominant spelling in 2021-era contest
+#: snapshots, and what every in-scope file of one target declared — matched
+#: nothing, `checked_arithmetic` fell through to its unchecked default, and all
+#: 19 contracts were skipped with "pragma <0.8 without SafeMath". Both halves of
+#: that reason were false. The pass excluded itself from a target whose confirmed
+#: High is a checked-arithmetic monotonicity violation: a matured-branch
+#: checkpoint that must stay bounded by `maturityRate`, is not, and therefore
+#: underflows permanently under 0.8. (#3508)
+_CHECKED_RE = re.compile(
+    r"pragma\s+solidity[^;]*?(?:[\^~><=]+\s*)?(\d+)\.(\d+)")
 
 
 def _log(msg: str) -> None:
@@ -64,9 +73,18 @@ def checked_arithmetic(text: str) -> bool:
     Conservative in the direction that matters: an unreadable or absent pragma
     reads as UNCHECKED, so the domain skips rather than reporting directions
     that an overflow would break.
+
+    The LOWEST version any pragma in the file admits decides it: a range
+    `>=0.7.0 <0.9.0` compiles under 0.7, where an addition wraps.
     """
-    minor = [int(m.group(1)) for m in _CHECKED_RE.finditer(text or "")]
-    return bool(minor) and min(minor) >= 8
+    versions = [
+        (int(m.group(1)), int(m.group(2)))
+        for m in _CHECKED_RE.finditer(text or "")
+    ]
+    if not versions:
+        return False
+    major, minor = min(versions)
+    return major > 0 or minor >= 8
 
 
 def build_monotonicity(sources: list[tuple[str, str]] | None) -> Monotonicity:
@@ -118,7 +136,15 @@ def build_monotonicity(sources: list[tuple[str, str]] | None) -> Monotonicity:
 
     decided = [c for c in contracts if c.status == "run"]
     return Monotonicity(
-        status="run",
+        # Skipping EVERY contract is a total self-exclusion, and reporting it as
+        # `run` with all counts at zero is indistinguishable from "this target
+        # has no monotonic variables". Had the artefact said "detected pragma
+        # <0.8" out loud, the pragma misdetection above would have been obvious
+        # immediately, so this is the more valuable half of #3508: it converts a
+        # silent wrong answer into a loud one, for that bug and for whatever
+        # else trips the same path.
+        status="run" if decided else "skipped",
+        skippedReason="" if decided else _all_skipped_reason(contracts),
         contractsAnalyzed=len(contracts),
         contracts=contracts,
         candidates=[c for row in decided for c in row.candidates],
@@ -133,6 +159,27 @@ def build_monotonicity(sources: list[tuple[str, str]] | None) -> Monotonicity:
             "candidate, because 'nothing writes it' is also the shape an "
             "incomplete function list takes"
         ),
+    )
+
+
+def _all_skipped_reason(contracts: list[ContractMonotonicity]) -> str:
+    """Why not one of *contracts* was decided, with the reasons counted. (#3508)"""
+    tally: dict[str, int] = {}
+    for c in contracts:
+        reason = (c.skippedReason or "no reason recorded").strip()
+        tally[reason] = tally.get(reason, 0) + 1
+    ranked = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
+    detail = "; ".join(f"{count} contract(s): {reason}" for reason, count in ranked)
+    unchecked = sum(1 for c in contracts if not c.checkedArithmetic)
+    pragma_note = (
+        f" {unchecked} of {len(contracts)} were read as PRE-0.8 from their "
+        f"pragma; check that reading before accepting the result."
+        if unchecked else ""
+    )
+    return (
+        f"all {len(contracts)} parsed contract(s) were skipped, so no direction "
+        f"was decided anywhere. {detail}.{pragma_note} This is UNKNOWN about "
+        f"the target's monotonicity, not a target with none"
     )
 
 

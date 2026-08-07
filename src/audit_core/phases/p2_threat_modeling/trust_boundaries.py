@@ -97,9 +97,18 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
                 ))
                 break
 
-    # Auth model → user ↔ protocol boundary
-    auth_model = actors.get("authModel", "")
-    if auth_model:
+    # Auth model → user ↔ protocol boundary.
+    #
+    # "none detected" is not an auth model, it is the absence of a reading, and
+    # emitting a boundary whose whole crossing data is `Auth model: none
+    # detected` — with empty assumptions and empty validation — puts a row in the
+    # list that carries no information at all. On the reported target that row
+    # and one fabricated governance boundary were the entire output for a
+    # protocol with two distinct admin roles and `onlyAdmin`/`onlySwivel` on 23
+    # call sites. A boundary with nothing in it is worse than no boundary: it
+    # makes the list look considered. (#3511)
+    auth_model = str(actors.get("authModel", "") or "")
+    if auth_model and not _is_undetected(auth_model):
         results.append(TrustBoundary(
             name="User to protocol accounting",
             crossingData=f"Auth model: {auth_model}",
@@ -107,6 +116,14 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
         ))
 
     return results
+
+
+#: What a p1 producer writes when it read nothing, as opposed to a real answer.
+_UNDETECTED = ("none detected", "unknown", "not detected", "none", "")
+
+
+def _is_undetected(value: str) -> bool:
+    return value.strip().lower() in _UNDETECTED
 
 
 def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
@@ -471,6 +488,39 @@ def _dedup_boundaries(boundaries: list[TrustBoundary]) -> list[TrustBoundary]:
     return [merged[name] for name in order]
 
 
+def _empty_upstream_note(
+    actors: dict, fingerprint: dict, attack_surface: dict,
+) -> str:
+    """Say the boundary set was derived from nothing, when it was. (#3511)
+
+    Every boundary here is derived from a p1 artefact. When those artefacts are
+    empty the enumeration is empty by construction, and the correct output is
+    "UNKNOWN" plus the name of the producer to re-run — not a short list that
+    reads as the target's whole trust surface. On the reported target the p1
+    control-plane data had been zeroed by the `test/`-path classifier (#3499),
+    which is exactly why `authModel` came back "none detected" on a codebase
+    with `onlyAdmin`/`onlySwivel` on 23 call sites.
+    """
+    auth = str((actors or {}).get("authModel", "") or "")
+    empty = []
+    if not (actors or {}).get("actors"):
+        empty.append("actors.json:actors (control_plane_scan)")
+    if _is_undetected(auth):
+        empty.append(f"actors.json:authModel={auth or 'absent'!r} "
+                     f"(control_plane_scan)")
+    if not (fingerprint or {}).get("scope", {}).get("sourceContracts"):
+        empty.append("fingerprint.json:scope.sourceContracts (surface_scan)")
+    if not empty:
+        return ""
+    return (
+        "DEGRADED: the trust-boundary enumeration is derived entirely from p1 "
+        "artefacts, and these came back empty: " + "; ".join(empty) + ". The "
+        "boundaries listed are whatever survived that, NOT the target's trust "
+        "surface. Re-run the named producers and check p1 was not zeroed by a "
+        "scope misclassification (#3499). UNKNOWN, not clean."
+    )
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_trust_boundaries(
@@ -520,6 +570,10 @@ def run_trust_boundaries(
     _log(f"identified {len(boundaries)} trust boundaries")
 
     result = ThreatModel(trustBoundaries=boundaries)
+    limitation = _empty_upstream_note(actors, fingerprint, attack_surface)
+    if limitation:
+        _log(limitation)
+        result.notes = limitation
 
     # Preserve existing fields. ``externalStateDependencies`` is owned by 2.1.3
     # (environment_audit) and only ever populated there; omitting it here meant

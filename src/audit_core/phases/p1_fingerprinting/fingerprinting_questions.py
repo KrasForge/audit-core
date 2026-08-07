@@ -361,6 +361,25 @@ ASYNC_GOVERNANCE = re.compile(
     r"|proposalDeadline|votingDelay|votingPeriod|queueTransaction)\b",
     re.MULTILINE,
 )
+#: Tokens that mean on-chain governance and nothing else. Any one is enough.
+_GOVERNANCE_STRONG = frozenset({
+    "timelockController", "proposalDeadline", "votingDelay", "votingPeriod",
+    "queueTransaction",
+})
+
+#: The Governor lifecycle verbs. Each is an ordinary word on its own, so at
+#: least two distinct ones must co-occur before this is governance. (#3511)
+_GOVERNANCE_WEAK = frozenset({"propose", "queue", "execute", "cancel"})
+
+
+def _is_governance(tokens: list[str]) -> bool:
+    """Whether the matched tokens are evidence of a governance surface. (#3511)"""
+    found = set(tokens)
+    if found & _GOVERNANCE_STRONG:
+        return True
+    return len(found & _GOVERNANCE_WEAK) >= 2
+
+
 ASYNC_VESTING = re.compile(
     r"\b(vesting|vestingSchedule|cliff|linearRelease|vestingDuration"
     r"|releasable|vestedAmount|vestingPeriod)\b",
@@ -987,6 +1006,17 @@ def scan_text(text: str, rel: str) -> _FileScan:
         t = m.group(1)
         if t not in result.async_governance:
             result.async_governance.append(t)
+    # Every token in the governance pattern except the five below is an ordinary
+    # verb: `cancel` on an order book, `execute` on a router, `queue` on a
+    # withdrawal queue, `propose` on a two-party agreement. One of them alone
+    # fabricated a "governance-proposal" async boundary for a protocol with no
+    # governance surface at all -- no proposals, no voting, no timelock, no
+    # governor -- and `trust_boundaries` and `threat_tooling` both inherited it.
+    # A fabricated boundary is worse than a missing one: it makes the output look
+    # populated and architectural, and invites the reader to trust the list.
+    # (#3511, the same discipline as #3313)
+    if not _is_governance(result.async_governance):
+        result.async_governance.clear()
     for m in ASYNC_VESTING.finditer(text):
         t = m.group(1)
         if t not in result.async_vesting:

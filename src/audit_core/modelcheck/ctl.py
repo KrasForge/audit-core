@@ -211,6 +211,25 @@ class EscapeVerdict:
         return d
 
 
+#: What every verdict in this module is, and is not, decided over. (#3512)
+#:
+#: The model is a graph over state NAMES. It has no balance term, no arithmetic
+#: and no revert semantics, so a transition that exists in the graph is modelled
+#: as taken even when it always reverts. On one target the real permanent lock
+#: was not a missing edge — the edge exists and is taken, and the transition
+#: underflows under checked arithmetic and reverts forever, bricking the market.
+#: A revert-based lock is invisible to a name graph by construction. That is a
+#: fine limitation to have; issuing an unqualified `escapable: true` beside it is
+#: not, because that reads as evidence AGAINST a permanent-lock finding.
+MODEL_SCOPE_CAVEAT = (
+    "decided over the CONTROL GRAPH only: a transition present in the graph is "
+    "modelled as taken, so a transition that always reverts (an arithmetic "
+    "underflow, a require that can never pass) is invisible here. This model "
+    "carries no balance term and no arithmetic, so it cannot decide value "
+    "recovery -- only whether an exit-named state is reachable"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ReachabilityReport:
     """The ``AG(EF target)`` verdict for one property over one machine."""
@@ -224,6 +243,9 @@ class ReachabilityReport:
     verdicts: tuple[EscapeVerdict, ...] = ()
     status: str = "run"             # run | skipped
     skipped_reason: str = ""
+    #: Terminal states left OUT of the lock set only because their name reads as
+    #: a completion. Not decided either way. (#3512)
+    undecided_terminals: tuple[str, ...] = ()
 
     def permanent_locks(self) -> tuple[EscapeVerdict, ...]:
         return tuple(v for v in self.verdicts if not v.escapable)
@@ -243,9 +265,24 @@ class ReachabilityReport:
             "targets": list(self.targets),
             "verdicts": [v.to_dict() for v in self.verdicts],
             "permanentLocks": [v.state for v in self.permanent_locks()],
+            # Every verdict here is control-graph reachability. `decides` names
+            # what was actually established, so `funds_recoverable` is never
+            # read as a statement about funds. (#3512)
+            "decides": "exit_state_reachable_in_control_graph",
+            "modelScope": "control-graph",
+            "guardUnmodelled": True,
+            "scopeCaveat": MODEL_SCOPE_CAVEAT,
         }
         if self.skipped_reason:
             d["skippedReason"] = self.skipped_reason
+        if self.undecided_terminals:
+            d["undecidedTerminals"] = list(self.undecided_terminals)
+            d["undecidedReason"] = (
+                "these terminal states were left out of the lock set because "
+                "their NAME reads as a completion. Nothing verified that they "
+                "are one, and a trap whose name sounds like an outcome "
+                "('matured', 'settled') is exactly the shape this misses"
+            )
         return d
 
 
@@ -331,6 +368,15 @@ def check_no_permanent_lock(fsm: Fsm) -> ReachabilityReport:
         )
 
     locks = tuple(s for s in reachable if _lock_like(s))
+    # A terminal state kept out of the lock set ONLY because its name reads as a
+    # completion is not decided, it is assumed. Deciding a liveness question by
+    # state naming is how `matured` — the trap on one target, where the matured
+    # branch underflows and reverts forever — was excluded from examination with
+    # "every terminal state reads as a completion". Report them. (#3512)
+    undecided = tuple(
+        s for s in reachable
+        if s in fsm.declared_terminals and is_exit_name(s) and not is_lock_name(s)
+    )
     # The escape set is the complement of the lock set over the WHOLE machine,
     # not just the lock-named states. Computing it as "not lock-named" left a
     # terminal dead end in its own escape set, so a state you can enter and never
@@ -341,16 +387,24 @@ def check_no_permanent_lock(fsm: Fsm) -> ReachabilityReport:
         return ReachabilityReport(
             machine=fsm.name, property_name="no_permanent_lock", formula=formula,
             entry=fsm.entry, targets=escapes, status="skipped",
+            undecided_terminals=undecided,
             skipped_reason=(
                 "no reachable lock state in this machine: no state name reads "
                 "as a pause/freeze and every terminal state reads as a "
                 "completion, so there is nothing to quantify over"
+                + (
+                    f". {len(undecided)} terminal state(s) were classified as a "
+                    f"completion by NAME alone ({', '.join(undecided)}) and are "
+                    f"undecided, not cleared"
+                    if undecided else ""
+                )
             ),
         )
     if not escapes:
         return ReachabilityReport(
             machine=fsm.name, property_name="no_permanent_lock", formula=formula,
             entry=fsm.entry, sources=locks, status="skipped",
+            undecided_terminals=undecided,
             skipped_reason=(
                 "every state in this machine reads as a lock state, so the "
                 "escape set is empty and the query has no target"
@@ -360,6 +414,7 @@ def check_no_permanent_lock(fsm: Fsm) -> ReachabilityReport:
         machine=fsm.name, property_name="no_permanent_lock", formula=formula,
         entry=fsm.entry, sources=locks, targets=escapes,
         verdicts=escape_analysis(fsm, locks, escapes),
+        undecided_terminals=undecided,
     )
 
 
