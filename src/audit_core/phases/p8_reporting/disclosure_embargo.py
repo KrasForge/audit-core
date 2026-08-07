@@ -234,19 +234,38 @@ def run_disclosure_embargo(
         )
 
     contact = security_contact or "vendor security contact"
-    timeline = [
-        _entry(0, "report-delivered", "auditor to vendor",
-               "final report delivered under embargo"),
-        _entry(vendor_ack_days, "vendor-ack", contact,
-               "vendor acknowledges receipt and triages"),
-        _entry(fix_days, "fix-deployed", "vendor",
-               "fixes deployed and verified (Phase 9)"),
-        _entry(public_release_day, "public-release", pub_party,
-               "embargo elapses; report may be published"
-               + (f" (publication rights: {pub_rights})" if pub_rights else "")),
-    ]
-
-    parties = [p for p in (contact, "auditor", pub_party) if p]
+    plat_early = platform(policy)
+    if disclosure_mode(policy) == "contest":
+        # A contest has a fundamentally different disclosure model, and the
+        # coordinated default is not merely a wrong shape here: following a
+        # 90-day private embargo on a contest submission means missing the
+        # judging deadline, which is the only deadline that exists. Findings go
+        # to the platform's judging process rather than to a vendor security
+        # contact; the timeline IS the judging schedule; there is no vendor
+        # acknowledgement to wait on; and contest safe-harbor terms are the ones
+        # that protect the auditor. (#3541)
+        submit_to = f"{plat_early} judging" if plat_early else "platform judging"
+        timeline = [
+            _entry(0, "submitted", f"auditor to {submit_to}",
+                   "findings submitted to the contest before the deadline"),
+            _entry(public_release_day, "judging-complete", submit_to,
+                   "judging concludes and the platform publishes; publication "
+                   "follows the platform's schedule, not a negotiated embargo"),
+        ]
+        parties = [p for p in (submit_to, "auditor") if p]
+    else:
+        timeline = [
+            _entry(0, "report-delivered", "auditor to vendor",
+                   "final report delivered under embargo"),
+            _entry(vendor_ack_days, "vendor-ack", contact,
+                   "vendor acknowledges receipt and triages"),
+            _entry(fix_days, "fix-deployed", "vendor",
+                   "fixes deployed and verified (Phase 9)"),
+            _entry(public_release_day, "public-release", pub_party,
+                   "embargo elapses; report may be published"
+                   + (f" (publication rights: {pub_rights})" if pub_rights else "")),
+        ]
+        parties = [p for p in (contact, "auditor", pub_party) if p]
     parties = list(dict.fromkeys(parties))
 
     # Public-release gate.
@@ -279,7 +298,7 @@ def run_disclosure_embargo(
             f"{public_release.isoformat()} (release day {public_release_day}d)"
         )
 
-    plat = platform(policy)
+    plat = plat_early
     mode = disclosure_mode(policy)
     escalation = escalation_chain(policy)
     # Fold the escalation chain into the notified parties (contact first).

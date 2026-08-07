@@ -39,8 +39,16 @@ PHASE = "8C-proposals"
 #: supported way into the report. It was omitted here, so the documented
 #: prepare/apply path silently dropped it and the only way to correct a PoC was
 #: to hand-edit report.json. (#3274)
+#: ``rootCause`` is fillable for the same reason and a stronger one: it is a
+#: REQUIRED section of every per-finding write-up and the ONE author field with
+#: no upstream producer on a p4-sourced finding. Excluded here, the documented
+#: authoring path could not supply it at all — 26 root causes had to be injected
+#: straight into `triaged-findings.json` and `report_prep` re-run, which is the
+#: kind of out-of-band repair that makes a run unreproducible. Having no
+#: upstream producer is the argument FOR letting the authoring step write it:
+#: it is the only step that can. (#3540)
 _FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
-                   "recommendation", "poc")
+                   "recommendation", "poc", "rootCause")
 _SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
 
 _SCHEMA_HINT: dict[str, str] = {
@@ -49,6 +57,8 @@ _SCHEMA_HINT: dict[str, str] = {
     "description": "string: 1-2 paragraph narrative of the vulnerability",
     "attackScenario": "string: the step-by-step exploit path",
     "recommendation": "string: the concrete fix",
+    "rootCause": "string: the defect itself, not its symptom. Required in every "
+                 "write-up and authorable only here (#3540)",
     "executiveSummary": "string: (summary task) narrative of the engagement",
     "systemOverview": "string: (summary task) what the system does + trust model",
 }

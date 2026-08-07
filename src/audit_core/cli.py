@@ -235,8 +235,16 @@ def _json_list_arg(raw: str | None, label: str) -> list | None:
     return parsed
 
 
-def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
-    """Write JSON artifact to *path* and optionally a Markdown sibling."""
+def _emit(
+    path: Path, data: dict, *, markdown: bool = False, quiet: bool = False,
+) -> None:
+    """Write JSON artifact to *path* and optionally a Markdown sibling.
+
+    *quiet* writes the file without echoing it to stdout, for a command
+    that prints its own summary instead. Dumping a whole merged report to
+    stdout is a large useless payload to an agent and a screenful of noise
+    in a terminal. (#3540)
+    """
     # `degradedTools` is derived at the write rather than by any one producer:
     # ~70 of them fold into static-analysis.json and only one ever wrote the
     # summary, over its own runs, before the rest merged theirs in. (#3480)
@@ -265,7 +273,8 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))
-    print(json.dumps(data, indent=2))
+    if not quiet:
+        print(json.dumps(data, indent=2))
     if markdown:
         md = _render_md(path.name, data)
         if md:
@@ -6459,8 +6468,24 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
     )
-    _emit(p8_dir / "report-writeups-applied.json", result["apply"],
-          markdown=getattr(args, "markdown", False))
+    out_path = p8_dir / "report-writeups-applied.json"
+    apply_block = result["apply"]
+    if getattr(args, "json_out", False) or getattr(args, "markdown", False):
+        _emit(out_path, apply_block, markdown=getattr(args, "markdown", False))
+        return
+    # A summary, not the merged artefact. Printing the whole report to stdout is
+    # a large useless payload to an agent and a screenful of noise in a
+    # terminal, and every other prepare/apply pair emits a summary. `--json`
+    # keeps the full dump for anyone who was piping it. (#3540)
+    _emit(out_path, apply_block, markdown=False, quiet=True)
+    applied = apply_block.get("applied") or []
+    skipped = apply_block.get("skipped") or []
+    print(f"applied {len(applied)}, skipped {len(skipped)} -> {out_path}")
+    for row in skipped[:5]:
+        if isinstance(row, dict):
+            print(f"  skipped {row.get('id', '')}: {row.get('reason', '')}")
+    if len(skipped) > 5:
+        print(f"  … and {len(skipped) - 5} more (see {out_path})")
 
 
 def _cmd_rootcause_verdicts_prepare(args: argparse.Namespace) -> None:
@@ -6916,6 +6941,18 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _platform_from_scope(scope: dict | None) -> str:
+    """The competition platform p0 detected, from ``scope.source``. (#3541)
+
+    Empty when the engagement is a private one (no competition URL), which is
+    exactly when the coordinated-disclosure default is right.
+    """
+    source = (scope or {}).get("source")
+    if not isinstance(source, dict):
+        return ""
+    return str(source.get("platform") or "").strip().lower()
+
+
 def _cmd_disclosure(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.disclosure_embargo import (
         run_disclosure_embargo,
@@ -6943,7 +6980,20 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
     # Configurable disclosure policy (#1294): discover disclosure-policy.{json,
     # toml} at the repo root (or an explicit --disclosure-policy path); --platform
     # is a CLI override. Falls back to built-in defaults when absent.
-    overrides = {"platform": args.platform} if args.platform else None
+    # …and when neither is given, the platform p0 already DETECTED. #3541: a
+    # Code4rena contest got a 90-day coordinated private embargo with a
+    # vendor-acknowledgement window, and following it means missing the judging
+    # deadline. `engagement_source` writes the platform into `scope.json`'s
+    # `source` block precisely so provenance travels with the audit, and p7
+    # already selects its severity rubric from it. The same signal selects the
+    # disclosure policy.
+    detected = _platform_from_scope(
+        _load_json(None, p0_dir / "scope.json", None, "scope.json"))
+    chosen = args.platform or detected
+    overrides = {"platform": chosen} if chosen else None
+    if detected and not args.platform:
+        print(f"disclosure: platform '{detected}' read from scope.json "
+              f"(engagement_source)", file=sys.stderr)
     policy = load_disclosure_policy(repo, args.disclosure_policy, overrides)
     result = run_disclosure_embargo(
         triaged or None,
@@ -11684,6 +11734,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rwa.add_argument("--proposals", type=Path, required=True,
                        help="JSON file of report writeups (list keyed by finding id / 'summary')")
     p_rwa.add_argument("--report", type=Path, default=None)
+    p_rwa.add_argument(
+        "--json", dest="json_out", action="store_true",
+        help="Print the whole merged artifact instead of an applied/skipped "
+             "summary (#3540)")
     p_rwa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rwa.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")

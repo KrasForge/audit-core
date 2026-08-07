@@ -3968,6 +3968,27 @@ def _disclosure_summary(f: dict) -> str:
     return "; ".join(bits)
 
 
+def _live_titles(report: dict) -> dict[str, str]:
+    """``{finding id: the title the report body carries NOW}``. (#3538)
+
+    ``traceability`` snapshots each title at 8C.6. A title edited afterwards —
+    by ``apply_report_writeups``, or by hand — leaves the snapshot behind, so
+    one finding appears twice in the same document under two names; six rows
+    diverged that way on one run. The finding table is the authority on its own
+    titles, so resolve against it at render time and fall back to the snapshot
+    only for a row the body no longer carries.
+    """
+    out: dict[str, str] = {}
+    for f in report.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "")
+        title = str(f.get("title") or "")
+        if fid and title:
+            out[fid] = title
+    return out
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -4108,11 +4129,13 @@ def _render_report(d: dict) -> str:
 
     trace = d.get("traceability", [])
     if trace:
+        live = _live_titles(d)
         parts.append(_h2("Traceability"))
         parts.append(_table(
             ["Finding", "Source", "PoC", "Invariant / Monitor"],
             [[
-                f"{t.get('findingId', '')} {t.get('title', '')}".strip(),
+                f"{t.get('findingId', '')} "
+                f"{live.get(t.get('findingId', ''), t.get('title', ''))}".strip(),
                 " ".join(x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x),
                 t.get("pocFile", "") or t.get("pocCommand", ""),
                 t.get("invariantViolated", ""),
@@ -7000,11 +7023,13 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
             "<tr><th>Finding</th><th>Source</th><th>PoC</th>"
             "<th>Invariant / Monitor</th></tr>"
         ]
+        live = _live_titles(d)
         for t in trace:
             src = " ".join(
                 x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x
             )
-            label = f"{t.get('findingId', '')} {t.get('title', '')}".strip()
+            fid = t.get("findingId", "")
+            label = f"{fid} {live.get(fid, t.get('title', ''))}".strip()
             poc = t.get("pocFile", "") or t.get("pocCommand", "")
             rows.append(
                 "<tr>"

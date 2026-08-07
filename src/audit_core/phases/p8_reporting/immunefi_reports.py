@@ -948,6 +948,50 @@ def _bare_noun_is_gating(haystack: str, bare_rx: str) -> bool:
     return False
 
 
+#: Recorded actor metadata that means "no role required". These are the fields
+#: the p4 review lanes and p7 prep FILL, as opposed to the prose they write.
+_UNPRIVILEGED_MARKERS = frozenset({
+    "permissionless", "untrusted", "unprivileged", "anyone", "none",
+})
+
+#: …and that means a role IS required.
+_PRIVILEGED_MARKERS = frozenset({
+    "privileged", "trusted", "restricted-trusted", "admin", "owner",
+})
+
+
+def _recorded_access(finding: dict) -> str:
+    """``permissionless`` | ``privileged`` | ``""`` from RECORDED fields. (#3539)
+
+    p7 resolves an access level from the finding's actor metadata and stores it;
+    the p4 lanes record whether the locus is role-gated. Both are structured
+    statements about who can mount the attack, and both outrank a keyword hit in
+    free text — where "admin" appears precisely because the write-up is
+    explaining what the attacker does *not* need.
+    """
+    for key in ("access", "accessLevel", "privilegeFlag", "actorTrustLevel"):
+        value = _text(finding.get(key)).strip().lower()
+        if value in _UNPRIVILEGED_MARKERS:
+            return "permissionless"
+        if value in _PRIVILEGED_MARKERS:
+            return "privileged"
+    return ""
+
+
+def _poc_proves_permissionless(finding: dict) -> bool:
+    """Whether a PASSING PoC establishes the attack needs no role. (#3539)
+
+    Dispositive when it holds: the exploit ran, and nothing in the finding's
+    recorded metadata says the attacker held a role. A PoC that merely exists is
+    not enough — an unimplemented scaffold reverts by construction — so only a
+    ``verified`` run counts, which is the verdict 6B.2b produces.
+    """
+    poc = finding.get("poc")
+    if not isinstance(poc, dict) or not poc.get("verified"):
+        return False
+    return _recorded_access(finding) != "privileged"
+
+
 def _required_privilege(finding: dict) -> str:
     """Every role the recorded scenario says could mount the attack.
 
@@ -967,6 +1011,21 @@ def _required_privilege(finding: dict) -> str:
     explicit = _text(finding.get("requiredPrivilege") or finding.get("privilege"))
     if explicit:
         return explicit
+    # RECORDED metadata and a PASSING PoC both outrank the prose scan. The
+    # keyword heuristic fires on `admin` appearing anywhere in the write-up,
+    # which is guaranteed in any finding that discusses the trust model — so on
+    # one run four permissionless findings, including a Critical extracting 90%
+    # of the pool from a fresh address and a brick costing 1 wei, were annotated
+    # "the attacker must hold: owner / admin". That annotation is the single
+    # most common reason a submission is invalidated as trusted-admin, in the
+    # artefact whose whole purpose is submission: it advises against submitting
+    # valid Criticals. A PoC that executes from an unprivileged address settles
+    # the question and is already on disk. (#3539)
+    if _poc_proves_permissionless(finding):
+        return "none, permissionless"
+    recorded = _recorded_access(finding)
+    if recorded == "permissionless":
+        return "none, permissionless"
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
         _text(finding.get("description")), _text(finding.get("rootCause"))))

@@ -6186,7 +6186,8 @@ async def prepare_report_writeups(
 @mcp.tool()
 async def apply_report_writeups(
     repo: str,
-    proposals: list,
+    proposals: list | None = None,
+    proposals_path: str | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -6197,13 +6198,32 @@ async def apply_report_writeups(
     Requires an existing report.json (run report_write first). *proposals* is a
     list keyed by report finding id (and ``{"id": "summary", ...}`` for the
     executive summary).
+
+    **Pass `proposals_path` for a real payload.** Write-ups are the longest text
+    the pipeline produces — impact, root cause, PoC narrative and remediation per
+    finding — so a 38-proposal set is ~58 KB, which is normal size rather than an
+    outlier. Inlining that in one turn made this tool unusable for its own
+    primary use case; a path never crosses the turn boundary. When both are
+    given, the file wins. (#3540)
     """
+    import json as _json
+
     from audit_core.phases.p8_reporting.report_proposals import (
         apply_report_writeups as _apply_rw,
     )
 
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
+    if proposals_path:
+        path = Path(proposals_path)
+        if not path.is_absolute():
+            path = r / path
+        try:
+            proposals = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"error": f"could not read proposals_path {path}: {exc}"}
+    if proposals is None:
+        return {"error": "pass proposals (inline) or proposals_path (a file)"}
     report = _upstream(o, "p8_reporting", "report.json")
     result = _apply_rw(report, proposals, output_dir=p8, repo=r)
     return await _write_and_return(
@@ -6815,7 +6835,15 @@ async def disclosure(
     # embargo where the repo's policy said 7, no escalation chain and no
     # safe-harbor template — on the interface CLAUDE.md designates as primary.
     # (#2196, #1294, #1246)
-    overrides = {"platform": platform} if platform else None
+    # …and when no override is given, the platform p0 DETECTED from the
+    # competition URL. A Code4rena contest was getting the coordinated private
+    # 90-day default, and following that means missing the judging deadline —
+    # the only deadline a contest has. (#3541)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    detected = str(
+        ((scope or {}).get("source") or {}).get("platform") or "").strip().lower()
+    chosen = platform or detected
+    overrides = {"platform": chosen} if chosen else None
     policy = load_disclosure_policy(
         r, Path(disclosure_policy) if disclosure_policy else None, overrides,
     )

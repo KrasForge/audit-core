@@ -131,6 +131,47 @@ def build_traceability(
 # ── 8C.1  Executive Summary & System Overview ───────────────────────────
 
 
+def tools_from_ledger(output_dir: Path | str | None) -> tuple[list[str], list[str]]:
+    """``(tools that ran, limitation notes)`` from ``phase-ledger.json``. (#3538)
+
+    The report shipped with **no tools appendix at all** — ``meta.toolsUsed``,
+    ``meta.methodology``, ``meta.coverageLimitations`` and
+    ``provenance.toolsRun`` all empty — while ``report_validation`` passed 37/37
+    on completeness. The ledger held every fact needed (131 tools run, 5
+    degraded, 2 errored) and nothing read it. The facts were on disk the whole
+    time; this is the read.
+
+    A degraded or errored run becomes a limitation note rather than a silent
+    omission: "the tool ran" and "the tool ran and could not finish" are
+    different claims about coverage, and a report that states neither is making
+    the stronger one by default.
+    """
+    if output_dir is None:
+        return [], []
+    try:
+        from audit_core.phase_closure import load_ledger
+
+        data = load_ledger(Path(output_dir))
+    except (OSError, ValueError, ImportError):
+        return [], []
+    runs = data.get("runs") if isinstance(data, dict) else None
+    if not isinstance(runs, dict):
+        return [], []
+    ran: list[str] = []
+    impaired: dict[str, list[str]] = {}
+    for tool, entry in sorted(runs.items()):
+        status = str((entry or {}).get("status") or "") if isinstance(entry, dict) else ""
+        ran.append(str(tool))
+        if status and status != "ran":
+            impaired.setdefault(status, []).append(str(tool))
+    notes = [
+        f"{len(names)} tool(s) recorded as '{status}' rather than a clean run, "
+        f"so their absences are UNKNOWN, not clean: {', '.join(sorted(names))}"
+        for status, names in sorted(impaired.items())
+    ]
+    return ran, notes
+
+
 def _report_meta_from(meta_raw: dict) -> ReportMeta:
     """Rebuild :class:`ReportMeta` from the 8A artefact block, field-complete.
 
@@ -677,20 +718,79 @@ def _extract_informationals(
     This carries only the p6 **discarded** candidates — items the pipeline
     explicitly rejected, which have no report id — each with its discard reason,
     so a reader can see what was considered and dismissed and why.
+
+    Three subtractions, each of which shipped a defect in the deliverable (#3538):
+
+    - **A candidate that became a finding is not an informational**, whatever
+      the discard reason said at the time. Six findings that ARE in the report
+      were restated here as discarded "for insufficient confidence signals",
+      so the document contradicted itself about its own findings — asserting on
+      one page that M-06 is a confirmed Medium with a runnable PoC, and a few
+      pages later that it was dismissed. The contradicting text carried a
+      dismissive reason a client would reasonably act on.
+    - **A p5 property record is not a candidate finding.** 45 of 74
+      informationals were ``DYN-*`` test names, most of them properties that
+      PASSED — the same polarity/namespace confusion #3534 fixes upstream.
+    - **The discard reason does not belong in a client deliverable.**
+      "insufficient confidence signals" is internal triage vocabulary. Printed
+      next to work the audit confirmed, it actively misleads. A reader who needs
+      it can read ``validated-findings.json``.
     """
+    reported = _reported_keys(triaged_findings)
     informationals: list[str] = []
+    dropped = 0
 
     for d in validated_findings.get("discarded") or []:
-        if isinstance(d, dict):
-            title = d.get("title") or d.get("id") or ""
-            reason = d.get("reason") or d.get("discardReason") or ""
-            if title:
-                note = title
-                if reason:
-                    note += f": {reason}"
-                informationals.append(note)
+        if not isinstance(d, dict):
+            continue
+        title = str(d.get("title") or d.get("id") or "")
+        if not title:
+            continue
+        keys = {
+            str(d.get(k) or "").strip().lower()
+            for k in ("id", "sourceId", "title")
+        } - {""}
+        if keys & reported or _is_property_record(d):
+            dropped += 1
+            continue
+        informationals.append(title)
 
+    if dropped:
+        _log(f"filtered {dropped} informational(s): each is already a reported "
+             f"finding or a p5 property record, not a dismissed candidate")
     return informationals
+
+
+#: A p5 property row. It is a test name, not a candidate finding.
+_PROPERTY_ID_RE = re.compile(r"^(?:DYN|INV|PROP)-", re.I)
+
+
+def _is_property_record(rec: dict) -> bool:
+    """Whether *rec* is a p5 property row rather than a candidate. (#3538)"""
+    if str(rec.get("recordKind") or "").startswith("property"):
+        return True
+    return any(
+        _PROPERTY_ID_RE.match(str(rec.get(k) or ""))
+        for k in ("id", "sourceId")
+    )
+
+
+def _reported_keys(triaged_findings: dict) -> set[str]:
+    """Every id and title the report itself carries, lower-cased. (#3538)
+
+    Keyed on all three back-refs because p6 re-IDs a p4 finding as ``CAND-NNN``
+    while preserving the original as ``sourceId``, so the discarded row and the
+    reported row frequently agree on only one of them.
+    """
+    out: set[str] = set()
+    for f in (triaged_findings or {}).get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        for key in ("id", "sourceId", "title"):
+            value = str(f.get(key) or "").strip().lower()
+            if value:
+                out.add(value)
+    return out
 
 
 def _is_blank(v: object) -> bool:
@@ -823,9 +923,48 @@ def finalize_report_hygiene(
     Both passes are done by :func:`~audit_core.redact.redact_mapping`, whose
     ``RedactedMapping`` return type marks the report as outward-safe (#2048). A
     no-op on a clean, already-relative report.
+
+    Before either pass, every 64-hex literal in the target's in-scope source is
+    registered as PUBLIC. A ``bytes32`` typehash quoted from shipped source is
+    not a secret, and masking it destroyed a finding's whole evidence base: four
+    EIP-712 typehashes came out ``[REDACTED]`` across 28 files including
+    ``report.md``, leaving a write-up that asserted a difference between two
+    values it refused to show. Whatever the guard does mask is logged, so a
+    redaction that removes evidence is visible instead of silent. (#3537)
     """
+    from audit_core.redact import (
+        clear_redaction_log,
+        learn_public_constants,
+        redaction_log,
+    )
+
+    if repo:
+        try:
+            from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+            learned = learn_public_constants(gather_sources(Path(repo)))
+            if learned:
+                _log(f"registered {learned} in-scope source constant(s) as "
+                     f"public; they cannot be masked as secrets")
+        except OSError as exc:
+            _log(f"could not read in-scope source to learn public constants "
+                 f"({exc}); a bytes32 quoted away from its declaration may be "
+                 f"masked. Check the redaction log below")
+
+    clear_redaction_log()
     roots = [str(p) for p in (output_dir, repo) if p]
-    return redact_mapping(report, roots)
+    result = redact_mapping(report, roots)
+    masked = redaction_log()
+    if masked:
+        # Never silent. `report_validation` passed 37/37 over a deliverable
+        # whose central evidence had been masked out, and only a grep of the
+        # finished file caught it.
+        _log(f"REDACTED {len(masked)} value(s) from the report: "
+             + "; ".join(f"{m['rule']} near '{m['context'][-32:]}'"
+                         for m in masked[:5])
+             + (f" (+{len(masked) - 5} more)" if len(masked) > 5 else "")
+             + ". Check each is a real secret and not a finding's evidence")
+    return result
 
 
 def _carry_provenance(*upstreams: dict | None) -> RunProvenance:
@@ -903,6 +1042,25 @@ def run_manual_report_writing(
     meta, exec_summary, system_overview = compose_executive_summary(
         report_prep, triaged_findings, fingerprint, threat_model, findings,
     )
+
+    # The tools appendix. `phase-ledger.json` records every tool this run
+    # accounted for and the status of each, and nothing read it — so the
+    # deliverable shipped with no appendix while `report_validation` reported
+    # 37/37 complete. Only fills what 8A left empty, so a hand-authored list
+    # still wins. (#3538)
+    ledger_tools, ledger_notes = tools_from_ledger(output_dir)
+    if ledger_tools and not meta.toolsUsed:
+        meta.toolsUsed = ledger_tools
+    for note in ledger_notes:
+        if note not in meta.coverageLimitations:
+            meta.coverageLimitations.append(note)
+    if ledger_tools and not meta.methodology:
+        meta.methodology = (
+            f"audit-core 11-phase pipeline (p0 scoping through p10 monitoring). "
+            f"{len(ledger_tools)} tool(s) accounted for in phase-ledger.json"
+            + (f"; {len(ledger_notes)} coverage limitation(s) recorded below"
+               if ledger_notes else "")
+        )
 
     # 8C.3
     _log("── 8C.3 Platform-Specific Formatting ──")
