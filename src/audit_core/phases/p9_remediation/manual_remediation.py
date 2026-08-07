@@ -76,6 +76,18 @@ def _remediation_from_dict(d: dict) -> Remediation:
             k: v for k, v in sh.items()
             if k in ScannerHealth.__dataclass_fields__
         })
+    # 9A.6's fix ORDER. 9C rewrites remediation.json wholesale, and this block
+    # was not rehydrated — so `mitigationPriority` came back `[]` and its notes
+    # empty on every finalize, deleting what the previous phase computed. Same
+    # shape as the visualizations clobber (#3504): a later writer zeroing an
+    # earlier writer's output because it rebuilds the artefact from a subset of
+    # its own fields. (#3542)
+    priority = d.get("mitigationPriority")
+    if isinstance(priority, list):
+        rem.mitigationPriority = [p for p in priority if isinstance(p, dict)]
+    notes = d.get("mitigationPriorityNotes")
+    if isinstance(notes, str):
+        rem.mitigationPriorityNotes = notes
     return rem
 
 
@@ -247,8 +259,21 @@ def derive_statuses(
         poc = (fix.get("pocResult") or "").strip()
         poc = _LEGACY_POC_RESULT.get(poc, poc)
         regression = (fix.get("regressionResult") or "").strip()
-        poc_refutes = poc == "exploit-still-works"
-        regression_fails = regression == "fail"
+        # With NO FIX to verify, neither signal is a measurement. On a target
+        # with no fix branch — a completed contest, a snapshot, any pre-fix
+        # engagement — `remediation_check` honestly reported `no-fix-found` for
+        # all 37 findings and left `regressionResult` at its pessimistic
+        # default, and reading that default as a result produced "partial /
+        # reject / the regression suite fails after the fix" on every one. That
+        # asserts three things at once, all false: that a fix exists, that it
+        # was applied, and that it broke the tests. It is also the worst
+        # direction to be wrong in, since a client reading it goes looking for a
+        # regression they introduced. A pessimistic default in a
+        # boolean-shaped field is indistinguishable from a measured negative,
+        # which is the whole defect. (#3542)
+        unverifiable = fix_status == "no-fix-found"
+        poc_refutes = not unverifiable and poc == "exploit-still-works"
+        regression_fails = not unverifiable and regression == "fail"
 
         # status
         #

@@ -753,6 +753,23 @@ def run_semi_automated_remediation(
         if review.notes:
             result.regressionRiskNotes.append(f"{fid}: {review.notes}")
 
+    # A review that ASSESSED nothing is degraded, whether or not it had rows to
+    # iterate. `degraded = not fixes` catches only the missing-input case, so a
+    # run with 37 fixes and 37 per-finding notes each saying "nothing about this
+    # fix was assessed" came back `degraded: false`. A tool that assessed
+    # nothing is degraded by definition, and the count of rows is not the
+    # measure of that. (#3542)
+    assessed = sum(1 for r in result.reviews if r.classification != "unknown")
+    if result.reviews and not assessed:
+        result.degraded = True
+        gap = (
+            f"{len(result.reviews)} fix(es) were listed and NONE was assessed: "
+            f"no diff was available for any of them, so every classification is "
+            f"'unknown'. This is an unreviewed set, not a clean review"
+        )
+        result.notes = f"{result.notes}; {gap}" if result.notes else gap
+        _log(gap)
+
     if output_dir:
         save_raw(
             output_dir, "remediation-review-summary",
@@ -760,7 +777,7 @@ def run_semi_automated_remediation(
         )
 
     _log(
-        f"reviewed {len(result.reviews)} fixes, "
+        f"reviewed {len(result.reviews)} fixes ({assessed} actually assessed), "
         f"{len(result.incompleteFixes)} incomplete, "
         f"{len(result.regressionRiskNotes)} regression notes"
     )

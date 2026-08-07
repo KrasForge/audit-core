@@ -5078,6 +5078,16 @@ class AutofixPatch(_Artefact):
     filesPatched: int = 0
     rulesFired: list[str] = field(default_factory=list)
     unmatchedRules: list[UnmatchedRule] = field(default_factory=list)
+    #: A dependency the emitted rewrite needs and the target does not have. A
+    #: `safeTransfer` rewrite on a repo with no SafeERC20 anywhere does not
+    #: compile: `safeTransfer` is not a member of the declared token type. The
+    #: patch is still emitted, because the rewrite is the right shape, but it is
+    #: not applicable as written and must say so. (#3543)
+    dependencyGap: str = ""
+    #: not-attempted | pass | fail. An emitted patch that was never compiled is
+    #: a SUGGESTION, and presenting it as a fix is the claim this field exists to
+    #: stop. (#3543)
+    compiled: str = "not-attempted"
     notes: str = ""
 
 
@@ -6724,6 +6734,10 @@ class FixVerification:
     status: str = ""
     rootCauseAddressed: bool = False
     pocResult: str = ""
+    #: pass | fail | not-run. Tri-state on purpose: a boolean-shaped field with
+    #: a pessimistic default cannot be told apart from a measured negative, and
+    #: consuming one as the other reported "the regression suite fails after the
+    #: fix" on 37 findings that had no fix to regress. (#3542)
     regressionResult: str = ""
     storageLayoutSafe: bool = True
     notes: str = ""

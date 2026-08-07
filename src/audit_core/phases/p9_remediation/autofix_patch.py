@@ -54,7 +54,37 @@ RULE_TRIGGERS: dict[str, tuple[str, ...]] = {
                             "low-level call", "send("),
     "unsafe-to-safe-transfer": ("safeerc20", "safetransfer", "non-standard erc20",
                                 "return value", "silent failure"),
+    "unsafe-to-safe-transfer-from": ("safeerc20", "safetransfer", "transferfrom",
+                                     "non-standard erc20", "return value",
+                                     "silent failure"),
 }
+
+#: Rules whose rewrite calls a SafeERC20 member. Emitting one into a tree with no
+#: SafeERC20 produces a patch that cannot compile: `safeTransfer` is not a member
+#: of a bare `Erc20` interface. (#3543)
+_NEEDS_SAFEERC20 = frozenset({
+    "unsafe-to-safe-transfer", "unsafe-to-safe-transfer-from",
+})
+
+#: Evidence that SafeERC20 is reachable from this tree: an import of it, a
+#: `using … for` directive, or the library's own declaration vendored in.
+_SAFEERC20_RE = re.compile(
+    r"\bimport\b[^;]*SafeERC20|using\s+SafeERC20\s+for|library\s+SafeERC20\b",
+    re.IGNORECASE,
+)
+
+
+def safeerc20_available(sources: list[tuple[str, str]] | None) -> bool:
+    """Whether a SafeERC20 rewrite could compile against *sources*. Pure. (#3543)
+
+    The rewrite is the right shape and the dependency is the problem, so this
+    decides whether the emitted patch is applicable rather than whether the
+    rewrite is correct.
+    """
+    for _path, text in sources or []:
+        if isinstance(text, str) and _SAFEERC20_RE.search(text):
+            return True
+    return False
 
 #: The structural engines that would do this precisely. Absent, the pure-Python
 #: applier still produces the patch; which one ran is recorded either way.
@@ -181,6 +211,23 @@ def build_autofix_patch(
         )
         for rule in STDLIB if rule.id not in fired
     ]
+    # A rewrite that calls a library the target cannot reach does not compile,
+    # so say so on the artefact rather than shipping a patch that fails on
+    # apply. The rewrite itself stays: it is the right shape, and naming the
+    # missing piece is more useful to the auditor than declining. (#3543)
+    needs_safe = sorted(fired & _NEEDS_SAFEERC20)
+    gap = ""
+    if needs_safe and not safeerc20_available(sources):
+        gap = (
+            f"{', '.join(needs_safe)} rewrites call SafeERC20 members, and no "
+            f"import, `using … for` directive or vendored copy of SafeERC20 was "
+            f"found in the supplied sources. Applied as emitted this patch does "
+            f"NOT compile: safeTransfer/safeTransferFrom are not members of the "
+            f"declared token type. Add the dependency (or a minimal in-repo "
+            f"helper that checks the return value and asserts the token has "
+            f"code) before applying"
+        )
+
     return AutofixPatch(
         status="run",
         engine=engine or "pure-python",
@@ -189,6 +236,11 @@ def build_autofix_patch(
         filesPatched=len(patches),
         rulesFired=sorted(fired),
         unmatchedRules=unmatched,
+        dependencyGap=gap,
+        # Never compiled here: this function is pure and has no toolchain. The
+        # field exists so an uncompiled patch is labelled a suggestion instead
+        # of being presented as a fix. (#3543)
+        compiled="not-attempted",
         skippedReason=(
             "" if engine else
             f"neither {' nor '.join(ENGINES)} is installed, so the patch comes "
@@ -196,10 +248,13 @@ def build_autofix_patch(
             f"AST-precise; read the diff before applying"
         ),
         notes=(
-            "these patches are NOT applied. A structural rewrite is only sound "
-            "where the match is genuinely the bug, and a fix the audit applied "
-            "is a fix the audit cannot then verify independently. Review each "
-            "diff, apply it yourself, then re-run remediation-check"
+            "these patches are NOT applied and NOT compiled, so each is a "
+            "suggestion rather than a verified fix. A structural rewrite is "
+            "only sound where the match is genuinely the bug, and a fix the "
+            "audit applied is a fix the audit cannot then verify "
+            "independently. Review each diff, apply it yourself, then re-run "
+            "remediation-check"
+            + (f". DEPENDENCY GAP: {gap}" if gap else "")
         ),
     )
 

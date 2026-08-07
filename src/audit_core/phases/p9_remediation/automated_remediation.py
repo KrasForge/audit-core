@@ -535,8 +535,15 @@ def _verify_single_fix(
     return v
 
 
+#: The suite never ran. A THIRD state, deliberately: a boolean-shaped field with
+#: a pessimistic default is indistinguishable from a measured negative, and
+#: reading one as the other turned "there is no fix branch" into "the regression
+#: suite fails after the fix" on 37 findings. (#3542)
+REGRESSION_NOT_RUN = "not-run"
+
+
 def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
-    """Run the project's test suite once and return "pass"/"fail"/"".
+    """Run the project's test suite once: ``pass`` / ``fail`` / ``not-run``.
 
     This used to live inside `_verify_single_fix`, i.e. inside the per-finding
     loop — but the command takes no per-finding argument (no `--match-test`, no
@@ -547,7 +554,7 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
     `fixes[]`. Hoisted so it runs once and fans out. (#2232)
     """
     if skip_tools or not which("forge") or not (repo / "foundry.toml").exists():
-        return ""
+        return REGRESSION_NOT_RUN
     result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
     return "pass" if result.returncode == 0 else "fail"
 
