@@ -254,6 +254,17 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
             r"|(?<![A-Za-z0-9_])token"
             r")"
             r"(['\"]?\s*[=:]\s*)"
+            # NOT a `name::value` namespace label. `assume_guarantee` emits
+            # `component="token::{dimension}"` for every ERC20 trust dimension,
+            # which has the `token<sep><value>` shape the credential rule looks
+            # for -- so 26 of the 53 Residual Trust Assumptions component cells
+            # rendered as `token:[REDACTED]`, and because `report_write` runs
+            # the hygiene pass before writing, the label was destroyed in
+            # `report.json` too, not just in the deliverable. A first-party
+            # label audit-core generates on every EVM engagement is not a
+            # credential. `_DECL_TYPE_RE` already exempts the Solidity
+            # declaration form of the same false positive. (#3452, #3274)
+            r"(?!:)"
             r"(['\"]?)([^\s&'\"]{8,})",
         ),
         _mask_credential_value(4),

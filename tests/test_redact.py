@@ -559,3 +559,20 @@ class TestRenderPathRedacts:
         html = render_html("report.json", report)
         assert PRIVKEY not in html
         assert MASK in html
+
+
+class TestNamespaceLabelIsNotACredential:
+    """#3452 — `assume_guarantee` emits `token::<dimension>` for every ERC20
+    trust dimension, and the credential rule masked all of them."""
+
+    def test_the_double_colon_form_survives(self):
+        assert redact("token::feeOnTransfer") == "token::feeOnTransfer"
+        assert redact("token::rebasing") == "token::rebasing"
+
+    def test_it_survives_inside_a_table_cell(self):
+        row = "| RTA-002 | token::feeOnTransfer | bondForRebalance assumes ... |"
+        assert redact(row) == row
+
+    def test_a_real_credential_is_still_masked(self):
+        assert "[REDACTED]" in redact("token=ghp_abcdefghijklmnopqrst")
+        assert "[REDACTED]" in redact("api_key: sk-abcdefghijklmnop")
