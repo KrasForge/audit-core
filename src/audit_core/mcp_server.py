@@ -23,7 +23,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
 from audit_core import mcp_phases
-from audit_core.phase_inputs import load_phase_artifacts
+from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 
 mcp = FastMCP(
     "audit-core",
@@ -2854,6 +2854,7 @@ async def triage_output(
 ) -> dict:
     """Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue."""
     from audit_core.phases.p3_automated_triage.triage_output import (
+        run_phase3_synthesis,
         run_triage_output,
     )
 
@@ -2865,8 +2866,41 @@ async def triage_output(
         # beside it as a parallel opinion. (#3315)
         correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
         output_dir=p3)
-    return await _write_and_return(
-        p3 / "triage.json", _stamped("triage_output", o, result.to_dict()), ctx)
+    stamp = _stamped("triage_output", o, result.to_dict())
+    written = await _write_and_return(p3 / "triage.json", stamp, ctx)
+
+    # `phase3-synthesis.json` had no producer at all: `run_phase3_synthesis`
+    # was written, tested, fixed once (#2596) and called from nowhere, so p4's
+    # `review_workspace` recorded "upstream artifact absent: phase3_synthesis"
+    # on every run and p4C's proposal path was dead. `triage.json` is written
+    # first and this is best-effort after it, so a synthesis that raises cannot
+    # take down the artifact p4 actually cannot proceed without. (#3482)
+    synthesis = run_phase3_synthesis(
+        result.to_dict(),
+        _upstream(o, "p3_automated_triage", "static-analysis.json"),
+        _upstream(o, "p3_automated_triage", "known-exploit-matches.json"),
+        _upstream(o, "p3_automated_triage", "coverage-analysis.json"),
+        _upstream(o, "p2_threat_modeling", "threat-model.json"),
+        _upstream(o, "p2_threat_modeling", "invariants.json"),
+        _upstream(o, "p1_fingerprinting", "value-flow.json"),
+        graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json"),
+        output_dir=p3)
+    # The gate stamp is carried onto the synthesis too, which is what keeps
+    # this fix from being worse than the bug it closes: an unstamped synthesis
+    # built on absent upstreams ships `reviewPriorityQueue: []`,
+    # `review_workspace` stops degrading, and `prepare_finding_proposals` takes
+    # an empty queue as authoritative rather than saying it has none.
+    # `artifact_incompleteness` propagates the stamp into p4.
+    if INCOMPLETE_KEY in stamp:
+        synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
+    # `run_phase3_synthesis` persisted it already; re-write so the stamp lands,
+    # then run it through `_return_persisted` for the `.md` sibling and the
+    # `audit://` path registration. The digest returned to the caller stays
+    # `triage.json`'s -- that is this tool's declared output.
+    (p3 / "phase3-synthesis.json").write_text(
+        json.dumps(synthesis, indent=2) + "\n")
+    await _return_persisted(p3 / "phase3-synthesis.json", synthesis, ctx)
+    return written
 
 
 # ── uniform Phase-3.1 scan producers (table-driven) ─────────────────────────
@@ -3783,7 +3817,7 @@ async def lane_briefing(
             o, "p4_manual_review", "async-composition.json",
         ) or None,
         known_exploits=_upstream(
-            o, "p1_fingerprinting", "known-exploit-matches.json",
+            o, "p3_automated_triage", "known-exploit-matches.json",
         ) or None,
         adversary=_upstream(
             o, "p2_threat_modeling", "adversary-hypotheses.json",
@@ -7405,15 +7439,28 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "storage-layout-diff.json": ("p1_fingerprinting", "Storage-layout diff for upgrade safety"),
     "fork-delta.json": ("p1_fingerprinting", "Fork lineage: the modified code, ranked"),
     "zk-provenance.json": ("p1_fingerprinting", "ZK circuit / verifier provenance"),
-    "known-exploit-matches.json": ("p1_fingerprinting", "Matches against historical DeFi exploits"),
+    # p3, matching the producer. A registry row is what `audit://<name>` and
+    # `list_artifacts` resolve against, so a wrong phase here reports a file
+    # that exists as `exists: false` and makes the resource unreadable. (#3483)
+    "known-exploit-matches.json": ("p3_automated_triage", "Matches against historical DeFi exploits"),
     "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
     "mitigation-cutset.json": ("p2_threat_modeling", "Minimal mitigation cut-set: the smallest guard set that breaks every enumerated attack path, ranked by paths severed (#3376)"),
     "privilege-minimization.json": ("p2_threat_modeling", "Least privilege: capabilities a role holds that no code-enforced path requires, ranked by blast radius (#3377)"),
     "review-allocation.json": ("p2_threat_modeling", "Review-effort allocation: risk-weighted budget per lane/locus under a reviewer-hour budget (#3378)"),
     "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
-    "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
+    # Same break as `known-exploit-matches.json`, found by the sweep that issue
+    # prompted rather than reported: `correlate` writes p3 and every consumer
+    # reads p3, so only the registry disagreed. That confines the damage to the
+    # `audit://` resource and `list_artifacts`, which is why it went unnoticed --
+    # no consumer degraded, the file was simply unreachable by URI. (#3483)
+    "correlation.json": ("p3_automated_triage", "Findings correlated against the threat model"),
     "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
+    # Unregistered because it had no producer to register (#3482): the whole
+    # end-of-phase-3 consolidation -- the risk-ordered `reviewPriorityQueue`
+    # p4C takes its work-queue from -- was unreachable by URI as well as absent
+    # from disk.
+    "phase3-synthesis.json": ("p3_automated_triage", "End-of-phase-3 consolidation: the risk-ordered manual-review queue plus every cross-artifact correlation"),
     "solql.json": ("p3_automated_triage", "SolQL-lite declarative detector results over the AST fact schema, with why-provenance (#2067)"),
     "negative-space.json": ("p3_automated_triage", "The missing-mechanism family: a required mechanism is absent, derived by negation-as-failure (#2071)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),

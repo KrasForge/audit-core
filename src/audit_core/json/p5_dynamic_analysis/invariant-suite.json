@@ -19,5 +19,6 @@
   "buildError": "",
   "lostProperties": 0,
   "notes": "",
-  "dischargeGate": {}
+  "dischargeGate": {},
+  "quarantinePath": ""
 }

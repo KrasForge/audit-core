@@ -27,6 +27,11 @@ import shutil
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
+from audit_core.phases.p5_dynamic_analysis._sol_lower import (
+    balanced_group,
+    strip_self_casts,
+    unwrap_assertions,
+)
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
@@ -113,6 +118,51 @@ def _scribble_expression(expr: str) -> str:
     s = re.sub(r"\b(?:target|t)\.", "", s)
     s = re.sub(r"\btarget\b", "address(this)", s)
     return s.strip()
+
+
+def read_public_vars_directly(expr: str, public_vars: frozenset[str]) -> str:
+    """``totalSupply()`` → ``totalSupply``, ``balanceOf(a)`` → ``balanceOf[a]``.
+
+    Solidity synthesises a getter for a public state variable, so protocol
+    notation calls it -- but in-contract the variable itself is in scope and the
+    getter is not, giving ``TypeError: This expression is not callable``.
+    ``_uncallable_member`` already detected this exactly and turned it into a
+    TODO whose text told the reader to make this very substitution. Doing it is
+    strictly better than describing it, and essentially every ERC20 uses the
+    public-variable form. (#2273, #3486)
+    """
+    if not expr or not public_vars:
+        return expr
+    out = expr
+    for name in sorted(public_vars, key=len, reverse=True):
+        pattern = re.compile(rf"\b{re.escape(name)}\s*\(")
+        while True:
+            m = pattern.search(out)
+            if m is None:
+                break
+            inner, end = balanced_group(out, m.end() - 1)
+            if inner is None:
+                break
+            arg = inner.strip()
+            replacement = name if not arg else f"{name}[{arg}]"
+            out = out[:m.start()] + replacement + out[end:]
+    return out
+
+
+def lower_to_scribble(
+    expr: str, *, members: set[str], public_vars: frozenset[str],
+) -> str:
+    """The full Solidity-expression → scribble-body lowering. (#3486)
+
+    Four steps, in this order: resolve the harness handle, unwrap the assertion
+    statements into one boolean, drop casts back to the armed contract, and read
+    public state variables directly rather than through their synthesised
+    getter. Each was independently the reason an invariant became prose.
+    """
+    lowered = _scribble_expression(expr)
+    lowered = unwrap_assertions(lowered)
+    lowered = strip_self_casts(lowered, members)
+    return read_public_vars_directly(lowered, public_vars).strip()
 
 
 #: Identifiers Solidity provides inside a contract body. Anything else an
@@ -265,11 +315,23 @@ def generate_annotations(
     svars = set(state_vars or [])
     public_vars = _public_state_var_names(source_text)
 
+    declared = declared_member_names(source_text)
+    known = (
+        sc_names | svars | public_vars
+        | {ep.name for ep in entry_points} | declared
+    )
+
     annotations: list[dict] = []
     armed = 0
     todo = 0
     for inv in invariants:
-        expr = _scribble_expression(inv.expression)
+        # Lower into scribble's own language BEFORE judging bindability. The
+        # rejections below are all correct about the *lowered* form; run against
+        # the raw Solidity they rejected every invariant that carried a real
+        # assertion, which on the reported target was all 111. (#3486)
+        expr = lower_to_scribble(
+            inv.expression, members=known, public_vars=public_vars,
+        )
         # A rewritten member that names a public STATE VARIABLE is not callable
         # in-contract, so the armed source would not compile and the whole
         # scribble lane would produce nothing. Degrade that invariant to a TODO
@@ -304,11 +366,7 @@ def generate_annotations(
         # An expression naming something the contract does not have does not
         # compile once armed, and one such annotation stops scribble
         # instrumenting the file at all. (#3430)
-        unbound = unbound_in_contract(
-            expr,
-            sc_names | svars | public_vars
-            | {ep.name for ep in entry_points}
-            | declared_member_names(source_text))
+        unbound = unbound_in_contract(expr, known)
         if unbound:
             annotations.append({
                 "kind": "todo",
@@ -549,6 +607,37 @@ def _arm_test_run(contract: str, ok: bool, ran: bool, parsed: dict) -> dict:
     }
 
 
+def _nothing_armed(invs: list, manifest: dict) -> str:
+    """Why 0 annotations armed, naming the dominant reason. (#3348, #3486)
+
+    "None carried a machine-checkable expression" was the only explanation
+    offered, and on the reported target it was false: all 111 carried one. The
+    expressions were rejected during lowering, and which rejection dominated is
+    the difference between "derive better invariants" and "fix the translator".
+    """
+    reasons: dict[str, int] = {}
+    for note in manifest.get("annotations") or []:
+        text = str(note.get("text") or "")
+        if "does not declare" in text:
+            key = "name members the contract does not declare"
+        elif "public state variable" in text:
+            key = "read a public state variable as a call"
+        elif "REFUTED" in text:
+            key = "were refuted in p4 and are deliberately left unarmed"
+        else:
+            key = "carry no machine-checkable expression"
+        reasons[key] = reasons.get(key, 0) + 1
+    detail = "; ".join(
+        f"{n} {why}" for why, n in sorted(reasons.items(), key=lambda kv: -kv[1])
+    )
+    return (
+        f"0 of {len(invs)} invariant(s) armed an annotation, so no instrumented "
+        f"source was written: an unmodified copy under scribble/ would imply "
+        f"instrumentation that does not exist. This is UNDECIDED, not verified"
+        + (f". Breakdown: {detail}" if detail else "")
+    )
+
+
 def run_scribble(
     repo: Path,
     *,
@@ -602,11 +691,13 @@ def run_scribble(
     verdicts = p4_verdicts(manual_findings, untested_invariants)
     manifest = generate_annotations(
         invs, eps, contract, state_vars, text, verdicts)
-    annotated = render_annotated_source(text, manifest)
-    rel = write_annotated_source(repo, contract, annotated, path)
 
     result["contract"] = contract
     result["annotationCount"] = manifest["count"]
+    # Unambiguous name for the number a phase reconciliation asserts on:
+    # `annotationCount` reads like "how many entries are in the manifest",
+    # which includes the TODO notes that arm nothing. (#3486)
+    result["annotationsArmed"] = manifest["count"]
     result["todoCount"] = manifest["todoCount"]
     # The ratio, not just the numerator. "armed 1" reads as a small run; "1 of
     # 59" reads as the gap it is, and the gap was the finding. (#3430)
@@ -614,32 +705,41 @@ def run_scribble(
     result["derivedRatio"] = (
         f"{manifest['count']} of {len(manifest['invariants'])}")
     result["annotations"] = manifest["annotations"]
-    result["generatedFiles"] = [rel]
+
+    # An annotated copy is written only when something was actually armed. The
+    # tree was written unconditionally, so a run that armed 0 left
+    # `scribble/contracts/<Target>.sol` looking like an instrumented artifact
+    # while being byte-identical to the input once the TODO comments are
+    # stripped -- `diff <(grep -v TODO armed.sol) original.sol` was empty. A
+    # directory named `scribble/` implies instrumentation; producing one that
+    # asserts nothing is a claim, not an artifact. (#3486)
+    if manifest["count"]:
+        annotated = render_annotated_source(text, manifest)
+        result["generatedFiles"] = [
+            write_annotated_source(repo, contract, annotated, path),
+        ]
 
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
     if shutil.which("scribble") is None:
+        # Ordered before the nothing-armed check so an absent binary keeps
+        # naming itself: it is the one an operator can act on, and the two are
+        # independent failures.
         result["skippedReason"] = "scribble not found on PATH"
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
-
-    # No annotation was armed, so the instrumented source asserts nothing and a
-    # green scribble run would say only that unmodified code still compiles.
-    # (#3348)
     if manifest["count"] == 0:
-        result["skippedReason"] = (
-            f"0 of {len(invs)} invariant(s) armed an annotation (none carried a "
-            f"machine-checkable expression), so the instrumented source asserts "
-            f"nothing. This is UNDECIDED, not verified. Run "
-            f"`audit-core consolidate-invariants <repo>` first"
-        )
+        result["skippedReason"] = _nothing_armed(invs, manifest)
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
 
     result["available"] = True
-    proc = run(["scribble", "--arm", rel], cwd=repo, timeout=timeout)
+    proc = run(
+        ["scribble", "--arm", result["generatedFiles"][0]],
+        cwd=repo, timeout=timeout,
+    )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     parsed = parse_scribble_output(out)
     result["ran"] = True

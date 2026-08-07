@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import audit_core.phases.p7_severity_triage.severity_proposals as sp
 from audit_core.phases.p7_severity_triage.severity_proposals import (
     apply_severity_decisions,
     prepare_severity_decision_tasks,
@@ -239,3 +240,58 @@ class TestPrepareCoversWhatApplyCanAddress:
         res = prepare_severity_decision_tasks(self.PREP, self.CAL)
         assert {t["findingId"] for t in res["tasks"]} == {"CAND-001"}
         assert "only in" not in res["notes"]
+
+
+class TestACorrectionCanBeRecorded:
+    """#3491 — write-once justification, so a retraction could not be written.
+
+    The pipeline is explicitly designed so later phases refute earlier
+    conclusions — p4 has a refutation lane, p6 validates or retracts, p5
+    disputes properties the fuzzers thought held. On the reported run p6
+    corrected p7 in exactly the intended direction and the tool made recording
+    it impossible, so retracted prose ("zero capital", and a hedge conceding a
+    proven High might be QA) stayed on disk and flowed into the report.
+    """
+
+    @staticmethod
+    def _applied():
+        findings = {"findings": [{
+            "id": "F-009", "finalSeverity": "high",
+            "justification": "zero capital: the attacker only has to poll",
+        }]}
+        return findings
+
+    def test_a_re_apply_without_a_reason_is_reported_as_refused_not_a_no_op(self):
+        findings = self._applied()
+        res = sp.apply_severity_decisions(findings, {"F-009": {
+            "justification": "net theft of 10e18 against an honest baseline"}})
+        assert res["apply"]["appliedCount"] == 0
+        assert res["apply"]["refusedCount"] == 1
+        assert res["apply"]["skipped"][0]["refused"] is True
+        # `applied: 0, skipped: 1` used to read as "nothing needed changing".
+        assert "REFUSED" in res["apply"]["notes"]
+        assert "NOT written" in res["apply"]["skipped"][0]["reason"]
+        # And the retracted text is still there, which is the harm.
+        assert "zero capital" in findings["findings"][0]["justification"]
+
+    def test_a_correction_with_a_reason_lands_and_keeps_the_prior_text(self):
+        findings = self._applied()
+        res = sp.apply_severity_decisions(findings, {"F-009": {
+            "justification": "net theft of 10e18 against an honest baseline",
+            "correctionReason": "p6 chain test retracted the zero-capital claim",
+        }})
+        assert res["apply"]["appliedCount"] == 1 and res["apply"]["refusedCount"] == 0
+        record = findings["findings"][0]
+        assert record["justification"].startswith("net theft of 10e18")
+        # Provenance, not silent overwrite: the accountability the write-once
+        # guard exists for survives.
+        history = record["justificationHistory"]
+        assert history[0]["supersededText"].startswith("zero capital")
+        assert "p6 chain test" in history[0]["correctionReason"]
+
+    def test_a_first_write_is_unaffected(self):
+        findings = {"findings": [{"id": "F-001"}]}
+        res = sp.apply_severity_decisions(findings, {"F-001": {
+            "finalSeverity": "medium", "justification": "because"}})
+        assert res["apply"]["appliedCount"] == 1 and res["apply"]["refusedCount"] == 0
+        assert "justificationHistory" not in findings["findings"][0]

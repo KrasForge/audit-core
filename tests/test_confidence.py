@@ -12,6 +12,7 @@ detection → validation → economics:
 
 from __future__ import annotations
 
+import audit_core.confidence as conf
 from audit_core.confidence import (
     _DETECTION_BASE_MANUAL,
     _DETECTION_BASE_STATIC,
@@ -233,3 +234,59 @@ class TestBands:
         assert band_for(0.4) == "medium"
         assert band_for(0.39) == "low"
         assert band_for(0.0) == "low"
+
+
+class TestAnUnmeasuredEconomicsBlockIsNotAVerdict:
+    """#3492 — every finding scored `economic = 0.25` while its own note said
+    profitability was undetermined.
+
+    The heuristic inferred "assessed" from any adjacent content, including
+    `notes` — and `_build_economics` writes a note saying "these are defaults
+    and not a verdict" on exactly the runs where nothing was measured. So the
+    sentence disclaiming the verdict was the thing that made it count as one.
+    """
+
+    UNDETERMINED = {
+        "economics": {
+            "profitable": False, "determined": False,
+            "capitalRequired": "unknown",
+            "notes": ("profitability is undetermined (incentive screen said "
+                      "nothing), so the flags below are defaults and not a "
+                      "verdict"),
+        },
+    }
+
+    def test_it_is_unobserved_not_scored_unprofitable(self):
+        score, observed = conf._economic_score(self.UNDETERMINED)
+        assert observed is False and score == 0.0
+
+    def test_a_real_negative_verdict_still_scores(self):
+        score, observed = conf._economic_score({"economics": {
+            "profitable": False, "determined": True,
+            "capitalRequired": "10 ETH", "notes": "gas exceeds the take"}})
+        assert observed is True and 0.0 < score < 1.0
+
+    def test_a_uniform_constant_no_longer_caps_the_band(self):
+        # 0.25 across every finding is a constant, not a signal: it cannot
+        # discriminate, so it only subtracts. On the reported run all 47
+        # findings were capped at medium, one of them against a measured
+        # +1833 bps ROI.
+        finding = {
+            "sourcePhase": "4C", "detectors": ["a", "b"],
+            "poc": {"file": "t.sol", "command": "forge test"},
+            **self.UNDETERMINED,
+        }
+        with_note = conf.compute_confidence(finding, reproduced=True, p5_ran=True)
+        without = conf.compute_confidence(
+            {k: v for k, v in finding.items() if k != "economics"},
+            reproduced=True, p5_ran=True)
+        assert with_note.value == without.value
+        assert "economic=unobserved" in " ".join(with_note.rationale)
+
+    def test_destruction_drops_the_profit_axis_entirely(self):
+        # Zero attacker profit BY CONSTRUCTION; ranking it on profit penalises
+        # the finding for the shape of its impact.
+        score, observed = conf._economic_score({"economics": {
+            "profitable": False, "determined": True, "outcome": "destruction",
+            "capitalRequired": "1 wei", "notes": "100% of TVL frozen"}})
+        assert observed is False and score == 0.0

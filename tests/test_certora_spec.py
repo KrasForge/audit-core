@@ -969,3 +969,122 @@ class TestPhase4VerdictsReachTheSpec:
         assert man["annotations"][0]["kind"] == "todo"
         assert "p4: REFUTED by F-012" in man["annotations"][0]["text"]
         assert man["count"] == 0
+
+
+class TestSolidityIsLoweredIntoCvl:
+    """#3485 — a 999-line spec with 0 active rules and 248 commented out.
+
+    The generator's `UNBINDABLE INVARIANT` diagnosis was correct and its refusal
+    was correct: one rule that cannot typecheck takes every other rule in the
+    file with it. What was missing is that the expressions were **Solidity**,
+    and the output is **CVL**. Rejecting an untranslated input as a defective
+    one is what made a missing pass look like a data problem.
+    """
+
+    #: The reported shape: an assert statement over interface-cast reads with a
+    #: free `pool` address — valid Solidity-harness notation, not CVL.
+    REPORTED = (
+        "assert(ITempusPool(pool).totalFees() <= "
+        "ITempusPool(pool).maxDepositFee());"
+    )
+
+    def test_assert_statements_are_unwrapped_by_the_lowering(self):
+        assert cs._cvl_expression("assert(a > 0);") == "a > 0"
+        assert cs._cvl_expression(
+            "assert(a > 0); assert(b < 2);") == "(a > 0) && (b < 2)"
+
+    def test_a_cast_to_the_verified_contracts_own_interface_reduces(self):
+        declared = {"totalFees", "maxDepositFee"}
+        assert cs.bind_to_current_contract(
+            "ITempusPool(pool).totalFees() <= 1", declared,
+        ) == "totalFees() <= 1"
+
+    def test_a_cast_to_a_different_contract_is_left_unbindable(self):
+        # It genuinely is unbindable in CVL, and arming it would fail
+        # typechecking and take the whole file down.
+        assert cs.bind_to_current_contract(
+            "IOracle(feed).latestAnswer() > 0", {"totalFees"},
+        ) == "IOracle(feed).latestAnswer() > 0"
+
+    def test_the_reported_invariant_becomes_an_active_rule(self):
+        eps = [
+            EntryPoint("totalFees", (), "view", ("uint256",)),
+            EntryPoint("maxDepositFee", (), "view", ("uint256",)),
+        ]
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-006", description="fees within caps",
+                       expression=self.REPORTED)],
+            "TempusPool", entry_points=eps)
+        assert "UNBINDABLE INVARIANT" not in spec
+        live = [ln.strip() for ln in spec.splitlines()
+                if ln.strip() and not ln.strip().startswith("//")]
+        assert any(ln.startswith("invariant INV_006") for ln in live)
+        assert any("totalFees() <= maxDepositFee()" in ln for ln in live)
+        # And nothing live still names the Solidity-only handles.
+        assert not any("ITempusPool" in ln or "pool" in ln for ln in live)
+
+
+class TestTheConfNeverPinsSolcByBareName:
+    """#3485 defect 2 — `"solc": "solc"` resolves to solc-select's global default.
+
+    0.6.12 on the reported host, against a `pragma solidity 0.8.6` target, so
+    the Prover would not have compiled the file however good the spec was. A
+    present-but-wrong compiler is worse than an absent one: it fails at compile
+    time rather than at argument validation.
+    """
+
+    @staticmethod
+    def _repo(tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Pool.sol").write_text(
+            "pragma solidity 0.8.6;\ncontract Pool {}\n")
+        return repo
+
+    def test_the_pragma_supplies_the_version_when_the_fingerprint_does_not(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.runner as runner
+
+        repo = self._repo(tmp_path)
+        monkeypatch.setattr(
+            runner, "installed_solc_versions",
+            lambda: [(0, 8, 30), (0, 8, 6), (0, 6, 12)])
+        assert cs.solc_for_source(repo / "contracts" / "Pool.sol") == "0.8.6"
+
+    def test_the_conf_pins_the_pragma_version_not_a_bare_name(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.runner as runner
+
+        repo = self._repo(tmp_path)
+        monkeypatch.setattr(
+            runner, "installed_solc_versions",
+            lambda: [(0, 8, 30), (0, 8, 6), (0, 6, 12)])
+        monkeypatch.setattr(cs.shutil, "which", lambda name: f"/usr/bin/{name}")
+        conf = cs.generate_certora_conf(
+            repo, "Pool", source_rel="contracts/Pool.sol")
+        assert conf["solc"] == "solc8.6"
+
+    def test_with_no_version_anywhere_it_still_refuses_a_silent_bare_name(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.runner as runner
+
+        binary = tmp_path / "solc-0.8.30"
+        binary.write_text("#!/bin/sh\n")
+        monkeypatch.setattr(
+            runner, "installed_solc_versions", lambda: [(0, 8, 30)])
+        monkeypatch.setattr(runner, "local_solc_binary", lambda v: binary)
+        solc, note = cs._resolve_solc("")
+        assert solc == str(binary)
+        assert "bare 'solc'" in note and "global default" in note
+
+    def test_nothing_installed_says_so_rather_than_pretending(self, monkeypatch):
+        import audit_core.runner as runner
+
+        monkeypatch.setattr(runner, "installed_solc_versions", lambda: [])
+        monkeypatch.setattr(runner, "local_solc_binary", lambda v: None)
+        solc, note = cs._resolve_solc("")
+        assert solc == "solc"
+        assert "pin it before running certoraRun" in note

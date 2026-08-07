@@ -262,9 +262,16 @@ class TestRun:
     def test_graceful_without_binary(self, tmp_path, monkeypatch):
         repo = _repo(tmp_path)
         monkeypatch.setattr(si.shutil, "which", lambda name: None)
-        res = si.run_scribble(repo)
+        # An armable invariant, so this exercises the absent-binary path rather
+        # than the nothing-armed one. It used to pass with neither: the copy was
+        # written unconditionally, so 0 annotations still produced a
+        # `scribble/` tree. (#3486)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
         assert res["available"] is False and res["ran"] is False
         assert "not found" in res["skippedReason"]
+        # The annotated copy IS written here: arming needs the binary, deriving
+        # the annotation does not, and the file is what a reviewer reads.
         assert (repo / "scribble" / "src" / "Vault.sol").is_file()
 
     def test_arm_success_produces_instrumented_manifest(self, tmp_path, monkeypatch):
@@ -434,13 +441,18 @@ class TestAnchorsAreContractScoped2272:
 
 
 class TestPublicVariablesAreNotCalled2273:
-    def test_erc20_public_variable_shape_degrades_to_a_todo(self):
+    def test_erc20_public_variable_shape_is_rewritten_to_a_direct_read(self):
         # `_scribble_expression` strips the `target.` handle, so
         # `target.balanceOf(x)` becomes `balanceOf(x)` — a call. But a public
         # state variable is not callable in-contract, and the armed source fails
         # with `TypeError: This expression is not callable`. Since essentially
         # every ERC20 uses the public-variable form, the whole lane produced
         # nothing for the most common target shape. (#2273)
+        #
+        # #2273 detected this exactly and wrote a TODO telling the reader to
+        # substitute the direct read. Doing the substitution is strictly better
+        # than describing it, and it is what turns the commonest target shape
+        # from prose back into an armed annotation. (#3486)
         src = (
             "contract Token {\n"
             "    mapping(address => uint256) public balanceOf;\n"
@@ -452,10 +464,12 @@ class TestPublicVariablesAreNotCalled2273:
                        "target.balanceOf(address(0xA11CE)) <= target.totalSupply()",
                        "")],
             [], "Token", [], src)
-        kinds = {a["kind"] for a in manifest["annotations"]}
-        assert kinds == {"todo"}
-        assert "not callable" in manifest["annotations"][0]["text"]
-        assert "balanceOf" in manifest["annotations"][0]["text"]
+        assert {a["kind"] for a in manifest["annotations"]} == {"invariant"}
+        assert manifest["count"] == 1
+        # The mapping is indexed and the scalar is read bare — neither is called.
+        assert manifest["annotations"][0]["expr"] == (
+            "balanceOf[address(0xA11CE)] <= totalSupply")
+        assert "balanceOf(" not in manifest["annotations"][0]["text"]
 
     def test_real_getter_functions_are_still_armed(self):
         src = (
@@ -560,3 +574,104 @@ class TestUnbindableAnnotationsDegradeToTodo:
             target_name="Basket", seed_library=False, skip_tools=True)
         assert result["derivedRatio"] == "1 of 2"
         assert result["invariantsConsidered"] == 2
+
+
+class TestSolidityIsLoweredIntoScribblesOwnLanguage:
+    """#3486 — armed 0 of 111, and wrote a copy identical to the input.
+
+    Every TODO carried an `Expression:` clause holding a concrete, checkable
+    predicate. The work was done; it was in the wrong language, and nothing
+    bridged the two. INV-006 on the reported target was independently proved by
+    a hand-authored Certora spec, so the property was real and machine-checkable
+    — scribble simply never received it in a form it could arm.
+    """
+
+    #: The reported shape: an assert statement over interface-cast reads.
+    REPORTED = (
+        "assert(ITempusPool(pool).depositPercent() <= "
+        "ITempusPool(pool).maxDepositFee());"
+    )
+    POOL = (
+        "contract TempusPool {\n"
+        "    uint256 public depositPercent;\n"
+        "    uint256 public maxDepositFee;\n"
+        "}\n"
+    )
+
+    def test_the_reported_invariant_arms(self):
+        manifest = si.generate_annotations(
+            [Invariant("INV-006", self.REPORTED, "fee config within caps")],
+            [], "TempusPool", [], self.POOL)
+        assert manifest["count"] == 1 and manifest["todoCount"] == 0
+        ann = manifest["annotations"][0]
+        assert ann["expr"] == "depositPercent <= maxDepositFee"
+        assert ann["text"].startswith("/// #invariant")
+        assert "TODO" not in ann["text"]
+
+    def test_assert_statements_become_one_boolean(self):
+        # scribble evaluates one expression; a sequence holds iff all of them do.
+        assert si.unwrap_assertions("assert(a > 0);") == "a > 0"
+        assert si.unwrap_assertions(
+            "assert(a > 0); assert(b < 2);") == "(a > 0) && (b < 2)"
+
+    def test_a_string_that_is_not_a_pure_assert_sequence_is_left_alone(self):
+        # Dropping the unwrapped part would silently weaken the property.
+        mixed = "uint256 x = f(); assert(x > 0);"
+        assert si.unwrap_assertions(mixed) == mixed
+        assert si.unwrap_assertions("a > 0 && b < 2") == "a > 0 && b < 2"
+
+    def test_a_cast_to_a_foreign_contract_is_not_rewritten(self):
+        # Only a cast back to the armed contract's own members is redundant. A
+        # genuine external call stays put and is caught as unbindable, which is
+        # the correct verdict for it.
+        members = {"totalFees"}
+        assert si.strip_self_casts("IPool(p).totalFees()", members) == "totalFees()"
+        assert si.strip_self_casts(
+            "IOracle(o).latestAnswer()", members) == "IOracle(o).latestAnswer()"
+
+    def test_an_unbindable_expression_is_still_a_todo(self):
+        # The lowering must not paper over a genuinely unbindable property —
+        # arming one that names something the contract lacks stops scribble
+        # instrumenting the file at all. (#3430)
+        manifest = si.generate_annotations(
+            [Invariant("INV-9", "assert(IOracle(feed).latestAnswer() > 0);", "x")],
+            [], "TempusPool", [], self.POOL)
+        assert manifest["count"] == 0
+        assert "does not declare" in manifest["annotations"][0]["text"]
+
+
+class TestNoCopyWhenNothingArmed:
+    """#3486 — `scribble/contracts/X.sol` was a verbatim copy of the input.
+
+    `diff <(grep -v TODO armed.sol) original.sol` was empty on the reported run.
+    A directory named `scribble/` implies instrumentation; producing one that
+    asserts nothing is a claim, not an artifact.
+    """
+
+    def test_nothing_armed_writes_no_tree_and_says_why(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        res = si.run_scribble(
+            repo,
+            invariants=[Invariant("INV-1", "IOracle(feed).answer() > 0", "x")])
+
+        assert res["annotationsArmed"] == 0
+        assert res["generatedFiles"] == []
+        assert not (repo / "scribble").exists()
+        assert res["ran"] is False
+        assert "no instrumented source was written" in res["skippedReason"]
+        # Names the dominant rejection: "none carried a machine-checkable
+        # expression" was the only explanation offered, and it was false.
+        assert "does not declare" in res["skippedReason"] or (
+            "name members" in res["skippedReason"])
+
+    def test_annotations_armed_is_reported_for_reconciliation(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(si.shutil, "which", lambda name: None)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+        assert res["annotationsArmed"] == 1 == res["annotationCount"]

@@ -783,6 +783,7 @@ def build_briefing(
     vm_semantic_diff: dict | None = None,
     zk_provenance: dict | None = None,
     monotonicity: dict | None = None,
+    scope: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
@@ -819,6 +820,10 @@ def build_briefing(
     zk_leads = zk_provenance_leads(zk_provenance)
     mono_leads = monotonicity_leads(monotonicity)
     prior_leads, prior_appendix = known_exploit_leads(known_exploits)
+    # The prior audit's own FIXED findings, re-opened as "did the fix reach
+    # every site". Routed like any other lead, so a lane cannot tell where it
+    # came from. (#3493)
+    priorfix_leads = incomplete_fix_leads(scope)
 
     wired = [
         *surface_sweep_leads(surface_sweep),
@@ -838,6 +843,7 @@ def build_briefing(
         *zk_leads,
         *mono_leads,
         *prior_leads,
+        *priorfix_leads,
     ]
 
     by_lane = {entry["lane"]: entry for entry in lanes}
@@ -1058,6 +1064,7 @@ def run_lane_briefing(
         lifecycle_review=lifecycle_review,
         value_flow_completeness=value_flow_completeness,
         vm_semantic_diff=vm_semantic_diff,
+        scope=scope,
         zk_provenance=zk_provenance,
         monotonicity=monotonicity,
     )
@@ -1574,6 +1581,101 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
             }],
         })
     return leads, appendix
+
+
+#: Bug-class words in a prior finding's title, mapped to the lane that can
+#: re-check whether its fix actually landed everywhere the issue applied.
+#: Ordered, so a title matching two keywords resolves by the FIRST listed —
+#: the same shape `_lane_for` takes everywhere else in this module.
+_PRIOR_FIX_LANE: tuple[tuple[str, str], ...] = (
+    ("reentran", "reentrancy-composition"),
+    ("bridge", "cross-chain"), ("relay", "cross-chain"),
+    ("cross-chain", "cross-chain"),
+    ("front-run", "mev-ordering"), ("frontrun", "mev-ordering"),
+    ("sandwich", "mev-ordering"), ("slippage", "mev-ordering"),
+    ("deadline", "mev-ordering"),
+    ("oracle", "oracle-pricing"), ("price", "oracle-pricing"),
+    ("upgrade", "upgradeability"), ("proxy", "upgradeability"),
+    ("initializ", "upgradeability"), ("storage", "upgradeability"),
+    ("owner", "access-control"), ("access", "access-control"),
+    ("auth", "access-control"), ("privileg", "access-control"),
+    ("role", "access-control"),
+    ("round", "accounting"), ("precision", "accounting"),
+    ("mint", "accounting"), ("fee", "accounting"),
+    ("share", "accounting"), ("balance", "accounting"),
+)
+
+#: Statuses that mean the prior auditor's finding was addressed. Those are the
+#: ones worth re-checking; an acknowledged-and-unfixed issue is a known
+#: limitation the client already accepted, not a candidate regression.
+_FIXED_STATUSES = frozenset({"fixed", "mitigated"})
+
+
+def incomplete_fix_leads(scope: dict | None) -> list[dict]:
+    """Re-check each prior finding the last audit says it FIXED. (#3493)
+
+    The highest-value thing prior-audit data provides, and the part that is not
+    inferable from the code alone. A fix is applied by a human under time
+    pressure to the sites they happened to think of, so the interesting question
+    is not "does this bug still exist" but "did the fix reach everywhere the bug
+    did". On the target that prompted this, one prior Medium's balance-delta
+    remediation shipped to two of three adapters and the third still trusts the
+    requested amount; another added the recommended fee ceiling and never
+    bounded the ceiling itself; a third's second recommendation was never
+    implemented at all.
+
+    Each of those reads as an ordinary finding without the report, and as a
+    regression against a paid, published, fixed issue with it -- which is a
+    materially harder thing for a judge to wave away. Same for the
+    unimplemented-recommendation case, which converts a trusted-admin finding
+    into one that stands on the client's own prior commitment.
+
+    A lead, not a finding: it says where to look and why, and the reviewer
+    decides.
+    """
+    out: list[dict] = []
+    for issue in _as_rows(scope, "knownIssues"):
+        status = str(issue.get("status") or "").strip().lower()
+        if status not in _FIXED_STATUSES:
+            continue
+        issue_id = str(issue.get("id") or "").strip()
+        title = str(issue.get("title") or "").strip()
+        if not (issue_id or title):
+            continue
+        severity = str(issue.get("severity") or "").strip()
+        source = str(issue.get("source") or "")
+        note = str(issue.get("note") or "")
+        lane = _lane_for(title, _PRIOR_FIX_LANE, "business-logic")
+        label = issue_id or title[:40]
+        out.append({
+            "lane": lane,
+            "leadId": f"L-priorfix-{label}",
+            "question": (
+                f"A prior audit reported {label}"
+                + (f" ({severity})" if severity else "")
+                + f" -- \"{title}\" -- and it is recorded as {status}. Check "
+                f"that the fix reached EVERY site the issue applied to, not "
+                f"only the one the reporter named, and that any bound the fix "
+                f"introduced is itself bounded."
+            ),
+            "why": (
+                "an incomplete fix to a paid, published, acknowledged issue is "
+                "a regression rather than an ordinary finding, and a "
+                "recommendation the client accepted and did not implement "
+                "stands on their own prior commitment"
+                + (f". {note}" if note else "")
+            ),
+            "factKind": "prior-audit-fix",
+            "factIds": [issue_id] if issue_id else [],
+            "evidence": [{
+                "file": source,
+                "line": 0,
+                "subject": label,
+                "detail": f"prior finding recorded as {status}",
+                "fragment": title[:200],
+            }],
+        })
+    return out
 
 
 def adversary_hypothesis_leads(hypotheses: dict | None) -> list[dict]:

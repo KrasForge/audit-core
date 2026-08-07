@@ -26,6 +26,10 @@ import time
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
+from audit_core.phases.p5_dynamic_analysis._sol_lower import (
+    strip_self_casts,
+    unwrap_assertions,
+)
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
@@ -93,7 +97,29 @@ def _cvl_expression(expr: str) -> str:
     s = re.sub(r"\baddress\(\s*(?:target|t|this)\s*\)", "currentContract", s)
     s = re.sub(r"\b(?:target|t)\.", "", s)
     s = re.sub(r"\btarget\b", "currentContract", s)
-    return s.strip()
+    # The authored expressions are Solidity STATEMENTS -- `assert(a); assert(b);`
+    # -- because the same string has to drop into a Foundry harness. CVL wants
+    # one expression. Without this the whole spec was 999 lines carrying 0
+    # active rules, every real invariant discarded as unbindable. (#3485)
+    return unwrap_assertions(s).strip()
+
+
+def bind_to_current_contract(expr: str, declared: set[str]) -> str:
+    """``ITempusPool(pool).totalFees()`` → ``totalFees()``. (#3485)
+
+    Valid Solidity-harness notation, and not expressible in CVL without a
+    ``methods`` entry or a dispatcher -- so ``unbound_identifiers`` reported
+    ``ITempusPool`` and ``pool`` and the rule was correctly refused. The
+    diagnosis was right and the refusal was right; what was missing is that the
+    cast is to the verified contract's OWN interface, where CVL already
+    references the member bare.
+
+    Only rewritten when the ``methods`` block actually declares the member, so a
+    cast to a genuinely different contract is left alone and still refused --
+    that one really is unbindable, and arming it would fail typechecking and
+    take every other rule in the file with it.
+    """
+    return strip_self_casts(expr, declared)
 
 
 def _cvl_safe(fragment: object) -> str:
@@ -186,7 +212,14 @@ def _spec_block(
     seen.add(ident)
 
     desc = _cvl_safe(inv.description)
-    expr = _cvl_safe(_cvl_expression(inv.expression))
+    # Bind BEFORE the unbindable check, and against the same `declared` set that
+    # check consults, so a cast to the verified contract's own interface is
+    # reduced rather than refused. It was the dominant rejection: 248 rules
+    # commented out and 0 active, including the invariants covering the three
+    # highest-value findings on the reported target. (#3485)
+    expr = _cvl_safe(bind_to_current_contract(
+        _cvl_expression(inv.expression), declared or set(),
+    ))
     # A property the p4 lane already hand-checked and recorded as NOT holding is
     # not a proof obligation: submitting it burns prover budget re-deciding a
     # decided question and returns a "violation" the audit already knows about.
@@ -462,6 +495,46 @@ def _solc_from_fingerprint(fingerprint: dict | None) -> str:
     return ""
 
 
+def solc_for_source(source: Path) -> str:
+    """The newest installed solc *source*'s own pragma admits, or ``""``.
+
+    The fingerprint is the preferred source of the compiler version, but it is
+    optional and was absent on the reported run -- which is how the conf ended
+    up with a bare ``"solc"``. The verified file states its own requirement, and
+    the resolution machinery already exists for slither and mythril, so falling
+    back to the pragma costs nothing and is exact. (#3485)
+    """
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
+        pragma_allows,
+        pragma_of,
+    )
+    from audit_core.runner import installed_solc_versions
+
+    try:
+        spec = pragma_of(source.parent, source.name, source.read_text(
+            encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    if not spec:
+        return ""
+    for ver in sorted(installed_solc_versions(), reverse=True):
+        if pragma_allows(spec, ver):
+            return ".".join(str(part) for part in ver)
+    return ""
+
+
+def _newest_installed_solc() -> tuple[str, Path] | None:
+    """``(version, absolute path)`` of the newest solc-select artifact. (#3485)"""
+    from audit_core.runner import installed_solc_versions, local_solc_binary
+
+    for ver in sorted(installed_solc_versions(), reverse=True):
+        text = ".".join(str(part) for part in ver)
+        binary = local_solc_binary(text)
+        if binary is not None:
+            return text, binary
+    return None
+
+
 def generate_certora_conf(
     repo: Path,
     contract: str,
@@ -494,6 +567,11 @@ def generate_certora_conf(
         "msg": f"audit-core p5 Certora verification of {contract}",
         "rule_sanity": "basic",
     }
+    # The fingerprint version is preferred, but it is optional and was absent on
+    # the reported run. The verified file states its own requirement, so fall
+    # back to it rather than to a bare name. (#3485)
+    if not solc_version and source_rel:
+        solc_version = solc_for_source(Path(repo) / source_rel)
     solc, solc_note = _resolve_solc(solc_version)
     conf["solc"] = solc
     # Certora auto-discovers dependency prefixes from BOTH package.json and
@@ -532,7 +610,26 @@ def _resolve_solc(solc_version: str) -> tuple[str, str]:
     """
     name = _solc_binary(solc_version)
     if not name:
-        return "solc", ""
+        # NEVER a bare "solc". On PATH that resolves through solc-select to
+        # whatever the global default happens to be -- 0.6.12 on the reported
+        # host, against a `pragma solidity 0.8.6` target -- so the Prover would
+        # not have compiled the file regardless of how good the spec was. A
+        # present-but-wrong compiler is worse than an absent one: it fails at
+        # compile time rather than at argument validation. (#3485)
+        installed = _newest_installed_solc()
+        if installed:
+            return str(installed[1]), (
+                f"no compiler version was supplied, so the newest installed "
+                f"solc ({installed[0]}) was pinned by absolute path. A bare "
+                f"'solc' would resolve to whatever solc-select's global default "
+                f"is, which is unrelated to this target's pragma"
+            )
+        return "solc", (
+            "no compiler version was supplied and no solc-select artifact was "
+            "found, so the conf falls back to a bare 'solc'. That resolves to "
+            "solc-select's current global default, which is unrelated to this "
+            "target's pragma: pin it before running certoraRun"
+        )
     if shutil.which(name):
         return name, ""
     m = _SEMVER_RE.search(solc_version)
