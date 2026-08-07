@@ -112,8 +112,11 @@ def test_apply_summary_skips_when_fully_written():
     assert res["report"]["executiveSummary"] == "auditor wrote this"
     assert res["report"]["systemOverview"] == "auditor overview"
     assert res["apply"]["appliedCount"] == 0
-    assert res["apply"]["skipped"][0] == {
-        "id": "summary", "reason": "already written"}
+    # The reason names the fields and how to take the draft: it is the one skip
+    # that means the phase's headline deliverable was dropped, and it used to
+    # read as one row among forty-six. (#3453)
+    assert res["apply"]["skipped"][0]["id"] == "summary"
+    assert "already hand-authored" in res["apply"]["skipped"][0]["reason"]
 
 
 def test_apply_finding_skips_when_no_blank_fields():
@@ -185,3 +188,43 @@ def test_no_roots_is_a_no_op(tmp_path):
     report = {"findings": [{"id": "H-01", "title": "x"}]}
     res = apply_report_writeups(report, [{"id": "H-01", "description": "rc"}])
     assert res["apply"]["appliedCount"] == 1
+
+
+class TestTemplatedSummaryIsReplaceable:
+    """#3453 — `report_write` auto-composes a summary and apply only filled
+    blanks, so the agent-drafted executive summary could never land."""
+
+    REPORT = {
+        "executiveSummary": "Audit of X. Identified 46 finding(s): ...",
+        "systemOverview": "vault. Trust boundaries: admin to protocol",
+        "generatedSummaryFields": ["executiveSummary", "systemOverview"],
+        "findings": [],
+    }
+    DRAFT = [{"id": "summary",
+              "executiveSummary": "the agent's considered narrative",
+              "systemOverview": "the agent's considered overview"}]
+
+    def test_the_templated_value_is_replaced(self):
+        res = apply_report_writeups(dict(self.REPORT), self.DRAFT)
+        assert res["report"]["executiveSummary"] == "the agent's considered narrative"
+        assert res["apply"]["appliedCount"] == 1
+
+    def test_the_marker_is_cleared_once_replaced(self):
+        # So a second apply does not overwrite the prose that just landed.
+        res = apply_report_writeups(dict(self.REPORT), self.DRAFT)
+        assert res["report"]["generatedSummaryFields"] == []
+        again = apply_report_writeups(
+            res["report"], [{"id": "summary", "executiveSummary": "CLOBBER"}])
+        assert again["report"]["executiveSummary"] == "the agent's considered narrative"
+
+    def test_human_prose_is_still_protected(self):
+        human = {**self.REPORT, "generatedSummaryFields": []}
+        res = apply_report_writeups(human, self.DRAFT)
+        assert res["report"]["executiveSummary"].startswith("Audit of X")
+        assert res["apply"]["appliedCount"] == 0
+
+    def test_a_partially_hand_edited_summary_keeps_the_edited_half(self):
+        mixed = {**self.REPORT, "generatedSummaryFields": ["systemOverview"]}
+        res = apply_report_writeups(mixed, self.DRAFT)
+        assert res["report"]["executiveSummary"].startswith("Audit of X")
+        assert res["report"]["systemOverview"] == "the agent's considered overview"

@@ -1513,3 +1513,34 @@ def test_codehawks_and_hats_get_platform_notes():
         )
         assert fmt == f"markdown-{platform}"
         assert tag in findings[0].platformNotes
+
+
+class TestRenderedFindingsCountUp:
+    """#3456 — 8A numbers ids by (severity, confidence, title) while
+    `polish_findings` iterated the p7 arrival order, so a client report read
+    C-02, C-01, C-03, C-04."""
+
+    PREP = {"preFilled": [
+        {"assignedId": "C-02", "severity": "critical", "title": "b"},
+        {"assignedId": "C-01", "severity": "critical", "title": "a"},
+        {"assignedId": "H-03", "severity": "high", "title": "c"},
+        {"assignedId": "H-01", "severity": "high", "title": "d"},
+        {"assignedId": "M-02", "severity": "medium", "title": "e"},
+        {"assignedId": "M-01", "severity": "medium", "title": "f"},
+    ]}
+
+    def test_ids_ascend_within_each_tier(self):
+        got = [f.id for f in polish_findings(self.PREP, {})]
+        assert got == ["C-01", "C-02", "H-01", "H-03", "M-01", "M-02"]
+
+    def test_tiers_stay_in_ladder_order(self):
+        got = [f.severity.lower() for f in polish_findings(self.PREP, {})]
+        assert got == ["critical", "critical", "high", "high", "medium", "medium"]
+
+    def test_a_two_digit_id_sorts_numerically(self):
+        prep = {"preFilled": [
+            {"assignedId": "M-10", "severity": "medium", "title": "a"},
+            {"assignedId": "M-09", "severity": "medium", "title": "b"},
+            {"assignedId": "M-2", "severity": "medium", "title": "c"},
+        ]}
+        assert [f.id for f in polish_findings(prep, {})] == ["M-2", "M-09", "M-10"]
