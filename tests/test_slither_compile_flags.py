@@ -258,3 +258,65 @@ class TestEveryCallSiteIsWired:
             "slither command without slither_compile_flags(repo) — crytic-compile "
             "will run `hardhat clean --global` and wipe the solc cache"
         )
+
+
+class TestCryticEngineFlags:
+    """The echidna/medusa half of the same crytic-compile problem (#3433).
+
+    Its foundry backend builds with ``--skip <test dir>``, so the generated fuzz
+    harness (which lives in the test dir) is never compiled and the engine exits
+    ``contract "X" not found``; and it runs ``forge clean`` first, wiping the
+    build cache of the Foundry invariant campaign running in the same phase.
+    """
+
+    def test_a_foundry_target_gets_the_solc_backend(self, tmp_path):
+        from audit_core.runner import crytic_compile_args
+
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        assert crytic_compile_args(tmp_path)[:2] == [
+            "--compile-force-framework", "solc"]
+
+    def test_a_non_foundry_target_is_left_alone(self, tmp_path):
+        from audit_core.runner import crytic_compile_args
+
+        # On hardhat / plain solc neither failure mode exists, and overriding
+        # the backend would lose the project's remappings.
+        assert crytic_compile_args(tmp_path) == []
+
+    def test_the_medusa_form_carries_solc_args(self, tmp_path):
+        from audit_core.runner import CRYTIC_SOLC_ARGS, crytic_engine_flags
+
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        flags = crytic_engine_flags(tmp_path)
+        assert flags[-2:] == ["--solc-args", CRYTIC_SOLC_ARGS]
+
+    def test_the_echidna_form_wraps_them_for_its_own_cli(self, tmp_path):
+        from audit_core.runner import CRYTIC_SOLC_ARGS, echidna_compile_flags
+
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        flags = echidna_compile_flags(tmp_path)
+        # echidna owns --solc-args and forwards the rest via --crytic-args, so
+        # the medusa list cannot simply be appended.
+        assert flags[0] == "--crytic-args"
+        assert "--compile-force-framework solc" in flags[1]
+        assert flags[-2:] == ["--solc-args", CRYTIC_SOLC_ARGS]
+
+    def test_an_uninstalled_solc_version_is_not_selected(self, tmp_path):
+        from audit_core import runner
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsolc = "0.4.11"\n')
+        # `--solc-solcs-select` on a version nobody has fails the compile, which
+        # trades one dead engine for another.
+        assert runner.crytic_solc_version(tmp_path) != "0.4.11"
+
+    def test_an_installed_pin_is_selected(self, tmp_path, monkeypatch):
+        from audit_core import runner
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsolc = "0.8.7"\n')
+        monkeypatch.setattr(
+            runner, "installed_solc_versions", lambda: [(0, 8, 7)])
+        assert runner.crytic_solc_version(tmp_path) == "0.8.7"
+        monkeypatch.setattr(runner, "which", lambda n: n == "solc-select")
+        assert "--solc-solcs-select" in runner.crytic_compile_args(tmp_path)

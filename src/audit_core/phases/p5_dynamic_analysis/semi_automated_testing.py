@@ -33,7 +33,14 @@ from audit_core.models import (
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
-from audit_core.runner import log, save_raw, which
+from audit_core.runner import (
+    CRYTIC_COMPILE,
+    crytic_engine_flags,
+    echidna_compile_flags,
+    log,
+    save_raw,
+    which,
+)
 
 PHASE = "5B"
 
@@ -761,13 +768,36 @@ _DEFAULT_MEDUSA_CONFIG = {
         "testLimit": 50000,
         "callSequenceLength": 100,
         "corpusDirectory": "medusa-corpus",
-    }
+    },
+    # medusa compiles through crytic-compile and hands `args` to it verbatim.
+    # The block is written unconditionally so a reader can see WHICH compiler
+    # path the campaign takes; `configure_fuzz_campaigns` fills `args` when the
+    # target is a Foundry project, where the framework backend skips the test
+    # directory the harness lives in and `forge clean`s the sibling Foundry
+    # campaign's cache out from under it. (#3433)
+    "compilation": {
+        "platform": "crytic-compile",
+        "platformConfig": {"target": ".", "args": []},
+    },
 }
 
 # Basenames of the tool configs 5B.2 writes into ``output_dir``. 5B.5's
 # ``aggregate_results`` must not let the generic result scanner re-detect these
 # (medusa.json in particular) as campaign result files and miscount them. (#1810)
 _OWN_CONFIG_BASENAMES = frozenset({"echidna.yaml", "medusa.json"})
+
+
+def _relative_to(path: Path, repo: Path) -> str:
+    """*path* as a repo-relative POSIX string, or its absolute form. (#3433)
+
+    The campaign command is run from the repo root, so a config path outside the
+    tree (``--output-dir`` elsewhere) has to stay absolute rather than become a
+    relative path that resolves to nothing.
+    """
+    try:
+        return path.resolve().relative_to(Path(repo).resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(path)
 
 
 def _infer_campaign_config(
@@ -873,15 +903,34 @@ def configure_fuzz_campaigns(
         _log(f"configured {len(campaigns)} Soroban fuzz campaigns")
         return campaigns
 
+    # Both crytic engines need crytic-compile, which neither ships: on a stock
+    # install it lives inside the slither-analyzer venv only, so `which(...)`
+    # reports the engine ready and every campaign then dies at compile time
+    # with nothing recorded. Configure the campaign either way (the config and
+    # the command are still the deliverable) and name the missing piece. (#3433)
+    crytic_missing = "" if which(CRYTIC_COMPILE) else (
+        f"{CRYTIC_COMPILE} is not on PATH; echidna and medusa both shell out to "
+        f"it and neither ships it. Install it (pipx install crytic-compile) or "
+        f"expose the copy in the slither-analyzer venv, or this campaign will "
+        f"not compile"
+    )
+    # echidna takes the arguments on its CLI (`--crytic-args` / `--solc-args`);
+    # medusa hands `compilation.platformConfig.args` to crytic-compile verbatim,
+    # so the same override reaches each engine by a different route. (#3433)
+    echidna_flags = echidna_compile_flags(repo)
+    medusa_args = crytic_engine_flags(repo)
+
     # Echidna campaign
     if not skip_tools and which("echidna"):
         echidna_cfg = {**_DEFAULT_ECHIDNA_CONFIG, **inferred}
+        cfg_rel = ""
         if output_dir:
             cfg_path = output_dir / "echidna.yaml"
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             # Write as simple key-value (YAML-compatible)
             lines = [f"{k}: {json.dumps(v)}" for k, v in echidna_cfg.items()]
             cfg_path.write_text("\n".join(lines) + "\n")
+            cfg_rel = _relative_to(cfg_path, repo)
             _log(f"wrote echidna config: {cfg_path.name}")
 
         campaigns.append(
@@ -891,6 +940,12 @@ def configure_fuzz_campaigns(
                 targets=targets,
                 status="configured",
                 resultsPath="",
+                command=[
+                    "echidna", ".",
+                    *(["--config", cfg_rel] if cfg_rel else []),
+                    *echidna_flags,
+                ],
+                missingDependency=crytic_missing,
             )
         )
 
@@ -903,11 +958,15 @@ def configure_fuzz_campaigns(
         medusa_cfg = copy.deepcopy(_DEFAULT_MEDUSA_CONFIG)
         medusa_cfg["fuzzing"]["callSequenceLength"] = inferred.get("seqLen", 100)
         medusa_cfg["fuzzing"]["testLimit"] = inferred.get("testLimit", 50000)
+        if medusa_args:
+            medusa_cfg["compilation"]["platformConfig"]["args"] = list(medusa_args)
 
+        cfg_rel = ""
         if output_dir:
             cfg_path = output_dir / "medusa.json"
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
             cfg_path.write_text(json.dumps(medusa_cfg, indent=2) + "\n")
+            cfg_rel = _relative_to(cfg_path, repo)
             _log(f"wrote medusa config: {cfg_path.name}")
 
         campaigns.append(
@@ -917,6 +976,11 @@ def configure_fuzz_campaigns(
                 targets=targets,
                 status="configured",
                 resultsPath="",
+                command=[
+                    "medusa", "fuzz",
+                    *(["--config", cfg_rel] if cfg_rel else []),
+                ],
+                missingDependency=crytic_missing,
             )
         )
 

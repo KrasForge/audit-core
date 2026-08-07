@@ -45,8 +45,10 @@ from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     test_import,
 )
 from audit_core.runner import (
+    CRYTIC_COMPILE,
     audit_core_test_dir,
     audit_core_test_rel,
+    echidna_compile_flags,
     log,
     run,
     which,
@@ -427,8 +429,16 @@ def _run_and_validate(
             ["forge", "test", "--match-path", harness_rel, "-vv"],
             cwd=repo, timeout=timeout,
         )
-    elif which("echidna"):
-        proc = run(["echidna", harness_rel], cwd=repo, timeout=timeout)
+    elif which("echidna") and which(CRYTIC_COMPILE):
+        # echidna shells out to crytic-compile and ships none, so without it the
+        # run dies at compile time and its output parses as `unknown` — an
+        # absent dependency wearing the costume of an inconclusive campaign. The
+        # flags stop crytic-compile's foundry backend skipping the test dir the
+        # harness lives in, and stop its `forge clean` wiping the sibling
+        # Foundry campaign's cache. (#3433)
+        proc = run(
+            ["echidna", harness_rel, *echidna_compile_flags(repo)],
+            cwd=repo, timeout=timeout)
     else:
         return "unknown", True  # toolchain absent — candidate stands, no evidence
 

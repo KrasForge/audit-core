@@ -2,7 +2,7 @@
 
 <!-- BEGIN GENERATED: external-tools-intro (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
 
-`audit-core` orchestrates 61 industry analysis tools but bundles none of them.
+`audit-core` orchestrates 62 industry analysis tools but bundles none of them.
 Every wrapped binary is optional: the framework is offline-first and its own
 phases never require an external tool to be present. When a tool is missing
 the wrapping subcommand no-ops with a `skippedReason` and the run keeps going,
@@ -142,11 +142,12 @@ tool listed for several phases is reused across them.
 > Solgraph was removed: unmaintained since 2022 and it crashes at module load
 > on any current Node, so no install could make it run.
 
-### Dynamic / fuzzing (8)
+### Dynamic / fuzzing (9)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | Foundry (forge) | `forge` | 0, 1, 3, 4, 5, 6 | Compile / test / invariant-fuzz / fork harness, the runtime backbone |
+| crytic-compile | `crytic-compile` | 5 | Compiler driver echidna and medusa build the target with |
 | Echidna | `echidna` | 2, 5 | Property-based fuzzer |
 | Anvil | `anvil` | 5, 6 | Local EVM / mainnet-fork node behind the posture-B fork harness |
 | Medusa | `medusa` | 2, 5 | Parallelized, coverage-guided fuzzer |
@@ -238,7 +239,7 @@ tool listed for several phases is reused across them.
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
 
-**61 tools in all.** `audit-core tools` probes every one of them and reports
+**62 tools in all.** `audit-core tools` probes every one of them and reports
 the same categories, phases and counts; the two cannot disagree because both
 read `tools_report.py::TOOLS`.
 

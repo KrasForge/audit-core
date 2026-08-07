@@ -358,6 +358,36 @@ else
   rm -f /tmp/echidna.tgz
 fi
 
+# crytic-compile is what BOTH fuzz engines build the target with, and neither
+# ships it. `pipx install slither-analyzer` pulls it in as a dependency, but pipx
+# only exposes the package's own entry points — so the binary ends up inside
+# ~/.local/share/pipx/venvs/slither-analyzer/bin/ and never on PATH. echidna and
+# medusa then report ready and die at compile time, which is the failure this
+# whole block exists to prevent. Try a standalone install first (it is a
+# published package in its own right), then fall back to symlinking the copy the
+# slither venv already has. (#3433)
+echo "[compile] crytic-compile (the driver echidna/medusa build with)"
+if have crytic-compile; then
+  ok "crytic-compile already on PATH"
+  record crytic-compile present ""
+elif have pipx && pipx install crytic-compile >/dev/null 2>&1 && have crytic-compile; then
+  ok "installed crytic-compile (pipx)"
+  record crytic-compile installed ""
+else
+  cc_src="$HOME/.local/share/pipx/venvs/slither-analyzer/bin/crytic-compile"
+  cc_bin="$(writable_bindir)"
+  if [ -x "$cc_src" ] && [ -n "$cc_bin" ] && ln -sf "$cc_src" "$cc_bin/crytic-compile" 2>/dev/null; then
+    ok "exposed crytic-compile from the slither-analyzer venv at $cc_bin"
+    record crytic-compile installed ""
+  elif python -m pip install --quiet crytic-compile >/dev/null 2>&1 && have crytic-compile; then
+    ok "installed crytic-compile (pip)"
+    record crytic-compile installed ""
+  else
+    warn "crytic-compile not on PATH — echidna and medusa cannot compile anything"
+    record crytic-compile failed "pipx/pip install failed and no crytic-compile in the slither-analyzer venv to link"
+  fi
+fi
+
 # 6. Fuzzing — Medusa (go install / release) ----------------------------------
 echo "[go] medusa (coverage-guided invariant fuzzing)"
 # `go install` compiles for the host's own GOARCH, so this path is arch-neutral.
