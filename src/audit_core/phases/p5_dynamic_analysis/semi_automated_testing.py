@@ -22,6 +22,7 @@ import json
 import re
 import textwrap
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import (
     AdversarialMock,
@@ -763,7 +764,11 @@ _DEFAULT_ECHIDNA_CONFIG = {
     "shrinkLimit": 5000,
 }
 
-_DEFAULT_MEDUSA_CONFIG = {
+#: `dict[str, Any]` explicitly: the inferred type of this literal is
+#: `dict[str, dict[str, object]]`, which makes `cfg["fuzzing"]["testLimit"]`
+#: an assignment into `object`. The nesting is heterogeneous by
+#: construction -- it is a medusa config file.
+_DEFAULT_MEDUSA_CONFIG: dict[str, Any] = {
     "fuzzing": {
         "testLimit": 50000,
         "callSequenceLength": 100,

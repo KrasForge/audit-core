@@ -29,6 +29,7 @@ from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
+    P4Verdicts,
     _augment_with_library,
     _contract_body,
     _ident,
@@ -159,7 +160,7 @@ def unbound_identifiers(expr: str, declared: set[str]) -> list[str]:
 
 def _spec_block(
     inv: Invariant, seen: set[str], declared: set[str] | None = None,
-    verdicts: object = None,
+    verdicts: P4Verdicts | None = None,
 ) -> tuple[list[str], bool]:
     """Render one invariant as a CVL block. Returns ``(lines, encoded)``.
 
@@ -335,7 +336,7 @@ def generate_cvl_spec(
     contract: str,
     entry_points: list[EntryPoint] | None = None,
     source_text: str = "",
-    verdicts: object = None,
+    verdicts: P4Verdicts | None = None,
 ) -> str:
     """Emit a ``<Contract>.spec`` CVL scaffold from the discovered invariants.
 
@@ -886,7 +887,7 @@ def write_certora_scaffold(
     invariants: list[Invariant],
     solc_version: str = "",
     source_text: str = "",
-    verdicts: object = None,
+    verdicts: P4Verdicts | None = None,
 ) -> dict:
     """Write ``<Contract>.spec`` and ``<Contract>.conf`` under ``certora/``.
 

@@ -860,6 +860,11 @@ def _extra_import_lines(paths: Sequence[object]) -> str:
     Accepts ``(name, path)`` pairs; a bare path (an older caller) still emits
     an unnamed import rather than failing, but every caller in this module
     supplies the pair. (#3422)
+
+    ``Sequence[object]``, and so is every ``extra_imports`` parameter that feeds
+    it: the pair form arrived with #3422 while the signatures still said
+    ``Sequence[str]``, so the runtime was right and the annotation was a year
+    out of date.
     """
     out: list[str] = []
     for entry in paths:
@@ -874,7 +879,7 @@ def _extra_import_lines(paths: Sequence[object]) -> str:
 def render_foundry(
     props: Sequence[Property], target_type: str, pragma: str,
     *, target_import: str = "", std_invariant: bool = True,
-    extra_imports: Sequence[str] = (),
+    extra_imports: Sequence[object] = (),
 ) -> str:
     """The stateful Foundry baseline, abstract over the fixture's deployment."""
     body = "\n\n".join(_check_function(p) for p in props)
@@ -935,7 +940,7 @@ abstract contract ConsolidatedInvariants is {inherit} {{
 
 def render_echidna(
     props: Sequence[Property], target_type: str, pragma: str,
-    *, target_import: str = "", extra_imports: Sequence[str] = (),
+    *, target_import: str = "", extra_imports: Sequence[object] = (),
 ) -> str:
     """Property fuzzing: each predicate as an ``echidna_`` boolean."""
     handler_decl, handler_hook, handler_bind, handler_import = _handler_parts(props)
@@ -971,7 +976,7 @@ abstract contract EchidnaConsolidated {{
 
 def render_halmos(
     props: Sequence[Property], target_type: str, pragma: str,
-    *, target_import: str = "", extra_imports: Sequence[str] = (),
+    *, target_import: str = "", extra_imports: Sequence[object] = (),
 ) -> str:
     """Symbolic proof of the same predicates — the formal half of the lane."""
     handler_decl, handler_hook, handler_bind, handler_import = _handler_parts(props)
@@ -1027,7 +1032,7 @@ def _target_parts(
 
 def render_regression(
     props: Sequence[Property], target_type: str, pragma: str,
-    *, target_import: str = "", extra_imports: Sequence[str] = (),
+    *, target_import: str = "", extra_imports: Sequence[object] = (),
 ) -> str:
     """Properties a PoC already proved false: a fix-branch gate, not a hunt."""
     handler_decl, handler_hook, handler_bind, handler_import = _handler_parts(props)
@@ -1273,7 +1278,7 @@ def build(
     target_import: str = "",
     std_invariant: bool = True,
     members: Sequence[str] = (),
-    extra_imports: Sequence[str] = (),
+    extra_imports: Sequence[object] = (),
     exclude_ids: frozenset[str] = frozenset(),
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,

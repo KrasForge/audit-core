@@ -4180,8 +4180,8 @@ def _render_remediation(d: dict) -> str:
                   # Tri-state: None is "not assessed", and rendering it as
                   # "Yes" re-asserted the default the producer stopped
                   # claiming. (#3463)
-                  {True: "Yes", False: "No"}.get(
-                      r.get("storageLayoutSafe"), "not assessed"),
+                  ("not assessed" if r.get("storageLayoutSafe") is None
+                   else "Yes" if r.get("storageLayoutSafe") else "No"),
                   "Yes" if r.get("suspicious") else "No",
                   "Yes" if r.get("incompleteFix") else "No"] for r in reviews],
             ))
@@ -7035,7 +7035,7 @@ def render_html(
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    out = _redact(fn(data, theme=theme, view=view))
+    out = str(_redact(fn(data, theme=theme, view=view)))
     if view == "submission":
         out = _scrub_submission_ids(data, out)
     return out

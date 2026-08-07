@@ -30,6 +30,7 @@ from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
+    P4Verdicts,
     _augment_with_library,
     _primary_contract,
     extract_entry_points,
@@ -246,7 +247,7 @@ def generate_annotations(
     contract: str,
     state_vars: list[str] | None = None,
     source_text: str = "",
-    verdicts: object = None,
+    verdicts: P4Verdicts | None = None,
 ) -> dict:
     """Derive a manifest of Scribble annotations from the discovered invariants.
 
