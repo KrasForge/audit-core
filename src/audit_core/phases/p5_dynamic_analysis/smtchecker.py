@@ -705,7 +705,74 @@ def _suggested_version(specs: list[str]) -> str:
     for candidate in sorted(set(literals), reverse=True):
         if _allowed_by_all(specs, candidate):
             return ".".join(str(part) for part in candidate)
-    return ""
+    # No single version admits them all. That is not "nothing to suggest": the
+    # target simply needs more than one compiler, so name one per spec rather
+    # than dropping the fix hint entirely. A dual-pragma target with NEITHER
+    # compiler installed otherwise got "no installed solc satisfies the target
+    # pragmas (0.8.6, 0.7.6); newest installed is 0.5.17" and no way to act on
+    # it. (#3476)
+    if len(specs) < 2:
+        return ""
+    per_spec: list[str] = []
+    for spec in specs:
+        one = _suggested_version([spec])
+        if one and one not in per_spec:
+            per_spec.append(one)
+    return " ".join(per_spec) if len(per_spec) > 1 else ""
+
+
+def pragma_of(repo: Path, rel: str, text: str) -> str:
+    """The ``pragma solidity`` expression of one source, or ``""``. (#3476)"""
+    if not text:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            return ""
+    m = _PRAGMA_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+def pragma_groups(
+    repo: Path, sources: list[tuple[str, str]],
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """*sources* partitioned into sets one compiler can build. (#3476)
+
+    Solidity pragmas are **per file**, and compilation is naturally partitioned
+    by them -- every framework does this. Requiring one solc to satisfy every
+    pragma in the tree simultaneously made a dual-pragma project unanalysable:
+    on the reported target 31 files pin exactly ``0.8.6`` and 4 pin exactly
+    ``0.7.6``, the intersection is necessarily empty, and the run errored on all
+    40 while Hardhat compiled the same tree by using both compilers.
+
+    Grouped by the pragma *expression*, which is the cheap, exact partition: two
+    files sharing a spec string are certainly co-compilable. Files with no
+    pragma join the largest group, since they constrain nothing.
+
+    Returned largest-group-first, so a caller that can only afford one pass
+    analyses the most code.
+    """
+    by_spec: dict[str, list[tuple[str, str]]] = {}
+    unpinned: list[tuple[str, str]] = []
+    for rel, text in sources:
+        spec = pragma_of(repo, rel, text)
+        if spec:
+            by_spec.setdefault(spec, []).append((rel, text))
+        else:
+            unpinned.append((rel, text))
+    groups = sorted(by_spec.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    if unpinned:
+        if groups:
+            groups[0][1].extend(unpinned)
+        else:
+            groups = [("", unpinned)]
+    return groups
+
+
+def select_solc_for_specs(
+    specs: list[str],
+) -> tuple[Path | None, tuple[int, int, int], dict, str]:
+    """:func:`select_solc` over an explicit spec list. (#3476)"""
+    return _select_solc(specs)
 
 
 def select_solc(
@@ -732,9 +799,15 @@ def select_solc(
     ``solc-select install`` for a version the pragma admits, so the artefact says
     which compiler was missing rather than reporting the target as clean.
     """
+    return _select_solc(_pragma_specs(repo, sources))
+
+
+def _select_solc(
+    specs: list[str],
+) -> tuple[Path | None, tuple[int, int, int], dict, str]:
+    """The resolution itself, over an explicit spec list."""
     from audit_core.runner import installed_solc_versions, local_solc_binary
 
-    specs = _pragma_specs(repo, sources)
     installed = installed_solc_versions()
     allowed = [v for v in installed if _allowed_by_all(specs, v)]
 
@@ -765,11 +838,29 @@ def select_solc(
         return None, newest, {}, probe_failure or (
             "no installed solc the target pragma allows can run the model checker"
         )
-    need = _suggested_version(specs)
+    # Distinguish the two failures the old message conflated. "no installed
+    # solc satisfies the target pragmas ... newest installed is 0.8.30" reads as
+    # *install something newer*, and on the reported target BOTH required
+    # compilers (0.7.6 and 0.8.6) were already installed -- the pragmas were
+    # exact pins on two different minors, so no single compiler can ever satisfy
+    # them and the guidance sent the operator chasing a non-problem. (#3476)
+    per_spec_ok = [
+        spec for spec in specs
+        if any(pragma_allows(spec, v) for v in installed)
+    ]
+    if specs and len(per_spec_ok) == len(specs):
+        return None, newest, {}, (
+            f"no SINGLE solc can satisfy this target's pragmas "
+            f"({', '.join(specs)}) -- a compiler is installed for each of them "
+            f"individually, so nothing needs installing; the target needs "
+            f"per-pragma-group compilation"
+        )
+    missing = [spec for spec in specs if spec not in per_spec_ok]
+    need = _suggested_version(missing or specs)
     fix = f" (fix: solc-select install {need})" if need else ""
     return None, newest, {}, (
         f"no installed solc satisfies the target pragmas "
-        f"({', '.join(specs) or 'none found'}); newest installed is "
+        f"({', '.join(missing or specs) or 'none found'}); newest installed is "
         f"{'.'.join(str(part) for part in newest)}{fix}"
     )
 
@@ -850,6 +941,149 @@ def _to_test_runs(findings: list[dict], proven: list[str], engine: str) -> list[
     return runs
 
 
+def _run_pragma_groups(
+    repo: Path,
+    groups: list[tuple[str, list[tuple[str, str]]]],
+    result: dict,
+    *,
+    engine: str,
+    targets: list[str],
+    timeout: int,
+) -> dict | None:
+    """Model-check each pragma group with its own solc, merged. (#3476)
+
+    Returns the merged result, or ``None`` when not one group could be resolved
+    -- in which case the caller reports the original single-compiler reason.
+
+    Per group, because a Solidity pragma is a per-file constraint and the whole
+    tree only has to be co-compilable if you insist on one compiler. The
+    reported target has 31 files at exactly ``0.8.6`` and 4 at exactly
+    ``0.7.6``; both compilers were installed, and the run still reported "no
+    installed solc satisfies the target pragmas ... newest installed is 0.8.30",
+    which reads as *install something newer* and sends the operator chasing a
+    non-problem.
+    """
+    ran: list[str] = []
+    unresolved: list[str] = []
+    findings: list[dict] = []
+    proven: list[dict] = []
+    test_runs: list[dict] = []
+    violations: list[dict] = []
+    solcs: list[str] = []
+    any_ran = False
+
+    for spec, group_sources in groups:
+        solc_path, version, options, why = select_solc_for_specs([spec] if spec else [])
+        label = spec or "(no pragma)"
+        if solc_path is None:
+            unresolved.append(f"{label} ({len(group_sources)} file(s)): {why}")
+            continue
+        one = dict(result)
+        one["findings"] = []
+        one["violations"] = []
+        one["provenProperties"] = []
+        one["testRuns"] = []
+        one = _run_one_group(
+            repo, group_sources, one, solc=str(solc_path), version=version,
+            options=options, engine=engine, targets=targets, timeout=timeout,
+        )
+        solcs.append(".".join(str(part) for part in version))
+        if one.get("ran"):
+            any_ran = True
+            ran.append(f"{label} ({len(group_sources)} file(s))")
+            findings.extend(one.get("findings") or [])
+            violations.extend(one.get("violations") or [])
+            proven.extend(one.get("provenProperties") or [])
+            test_runs.extend(one.get("testRuns") or [])
+        else:
+            unresolved.append(
+                f"{label} ({len(group_sources)} file(s)): "
+                + (one.get("skippedReason") or "no verdict")
+            )
+
+    if not any_ran:
+        return None
+
+    result["available"] = True
+    result["ran"] = True
+    result["solc"] = ", ".join(sorted(set(solcs)))
+    result["findings"] = findings
+    result["violations"] = violations
+    result["provenProperties"] = proven
+    result["testRuns"] = test_runs
+    result["pragmaGroups"] = [
+        {"pragma": spec or "(no pragma)", "files": len(src)} for spec, src in groups
+    ]
+    result["ok"] = not findings and bool(findings or proven)
+    note = (
+        f"no single solc satisfies this target's pragmas, so it was compiled in "
+        f"{len(groups)} pragma group(s): {'; '.join(ran)} analysed"
+    )
+    if unresolved:
+        # The skipped set is recorded rather than silently absent: partial
+        # coverage that does not say what it missed is the failure this whole
+        # class of issue is about.
+        note += f". NOT analysed: {'; '.join(unresolved[:4])}"
+    result["coverageLimitation"] = note
+    if not findings and not proven:
+        result["skippedReason"] = note
+    return result
+
+
+def _run_one_group(
+    repo: Path,
+    sources: list[tuple[str, str]],
+    result: dict,
+    *,
+    solc: str,
+    version: tuple[int, int, int],
+    options: dict,
+    engine: str,
+    targets: list[str],
+    timeout: int,
+) -> dict:
+    """One ``solc --standard-json`` model-check over *sources*. (#3476)"""
+    result["solc"] = ".".join(str(part) for part in version)
+    can_prove = _PROVED_SAFE in options
+    if not can_prove:
+        result["provenSafeSupported"] = False
+    remappings = gather_remappings(repo)
+    stdin = json.dumps(build_standard_json(
+        sources, engine, targets, timeout,
+        remappings=remappings, options=options,
+    ))
+    wall = 900 if timeout <= 0 else max(900, timeout // 1000 + 120)
+    try:
+        proc = _run_solc(solc, stdin, repo, wall)
+    except subprocess.TimeoutExpired:
+        result["skippedReason"] = "solc SMTChecker timed out"
+        return result
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if _NO_SMT_RE.search(out):
+        result["skippedReason"] = "solc built without an SMT solver (no z3)"
+        return result
+    result["available"] = True
+    stdout_or_out = proc.stdout or out
+    if _has_solc_error(stdout_or_out):
+        detail = first_solc_error(stdout_or_out)
+        result["skippedReason"] = (
+            f"solc {result.get('solc') or ''} reported a compile error, so "
+            f"SMTChecker did not run and no property was proven: "
+            f"{detail or 'no diagnostic text'}"
+        ).replace("solc  ", "solc ")
+        return result
+    result["ran"] = True
+    parsed = parse_smtchecker_output(stdout_or_out)
+    findings = parsed["findings"]
+    proved_safe = parse_proven_safe(stdout_or_out)
+    proven = proven_targets(targets, findings, proved_safe)
+    result["findings"] = findings
+    result["violations"] = _to_violations(findings)
+    result["provenProperties"] = _to_proven(proven, engine)
+    result["testRuns"] = _to_test_runs(findings, proven, engine)
+    return result
+
+
 def run_smtchecker(
     repo: Path,
     *,
@@ -917,6 +1151,19 @@ def run_smtchecker(
         return result
     solc_path, version, options, why = select_solc(repo, sources)
     if solc_path is None:
+        # No SINGLE compiler covers the whole tree. That is routine rather than
+        # exceptional -- any project depending on a library pinned to an older
+        # minor has this shape, and exact pins on two minors make the
+        # intersection necessarily empty. Compile the groups separately, the way
+        # every framework does, instead of erroring on all 40 files. (#3476)
+        groups = pragma_groups(repo, sources)
+        if len(groups) > 1:
+            grouped = _run_pragma_groups(
+                repo, groups, result, engine=engine, targets=targets,
+                timeout=timeout,
+            )
+            if grouped is not None:
+                return grouped
         result["skippedReason"] = why
         return result
     solc = str(solc_path)

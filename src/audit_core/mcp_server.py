@@ -322,9 +322,32 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
 
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+    data = _finalise_static_analysis(path, data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return await _return_persisted(path, data, ctx)
+
+
+def _finalise_static_analysis(path: Path, data: dict) -> dict:
+    """Re-derive ``degradedTools`` whenever static-analysis.json is written.
+
+    Every one of the ~70 producers that folds into this artefact carries its own
+    `fold_into_static_analysis`, and only `standard_static_analyzers` ever wrote
+    the summary field -- over its own runs, before the others merged theirs in.
+    So the field named 1 of the 3 tools that errored, and a reader who trusted
+    it treated two crashed analyzers' zeros as coverage. Derived at the write,
+    which is the one place every producer passes through. (#3480)
+    """
+    if path.name != "static-analysis.json" or not isinstance(data, dict):
+        return data
+    from audit_core.phases.p3_automated_triage._sa_merge import (
+        drop_out_of_scope_findings,
+        recompute_degraded_tools,
+    )
+
+    # Scope first, then the summary: a tool whose findings were ALL out of scope
+    # must not still look like it contributed. (#3478, #3479, #3480)
+    return recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
 
 
 def _csv(value: str | None) -> list[str] | None:

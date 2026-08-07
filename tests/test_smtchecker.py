@@ -708,3 +708,175 @@ class TestP3Fold3313:
         )
         rows = [r for r in second["runs"] if r["tool"] == "smtchecker"]
         assert len(rows) == 1
+
+
+class TestDualPragmaTargetsCompileInGroups:
+    """#3476 — one solc for every pragma is not a requirement, it was a bug.
+
+    The reported target pins 31 files at exactly ``0.8.6`` and 4 at exactly
+    ``0.7.6``. The intersection of two exact pins is necessarily empty, so
+    ``select_solc`` could never resolve and the run reported all 40 files
+    unanalysed — while Hardhat built the same tree by invoking both compilers.
+    """
+
+    @staticmethod
+    def _dual(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        for name in ("A", "B", "C"):
+            (repo / "src" / f"{name}.sol").write_text(
+                f"pragma solidity 0.8.6;\ncontract {name} {{}}\n",
+            )
+        (repo / "src" / "Legacy.sol").write_text(
+            "pragma solidity 0.7.6;\ncontract Legacy {}\n",
+        )
+        return repo
+
+    @staticmethod
+    def _install(monkeypatch, versions):
+        import audit_core.runner as _runner
+
+        monkeypatch.setattr(smt.shutil, "which", lambda name: None)
+        monkeypatch.setattr(
+            _runner, "installed_solc_versions", lambda: sorted(versions, reverse=True),
+        )
+        monkeypatch.setattr(
+            _runner, "local_solc_binary", lambda v: Path(f"/opt/solc-{v}"),
+        )
+        monkeypatch.setattr(
+            smt, "probe_model_checker",
+            lambda binary: (dict(smt._FULL_OPTIONS), ""),
+        )
+
+    def test_pragma_groups_partition_by_spec_largest_first(self, tmp_path):
+        repo = self._dual(tmp_path)
+        sources = sorted(
+            (str(p.relative_to(repo)), p.read_text()) for p in repo.rglob("*.sol")
+        )
+        groups = smt.pragma_groups(repo, sources)
+        assert [(spec, len(files)) for spec, files in groups] == [
+            ("0.8.6", 3), ("0.7.6", 1),
+        ]
+
+    def test_unpinned_sources_join_the_largest_group(self, tmp_path):
+        repo = self._dual(tmp_path)
+        (repo / "src" / "NoPragma.sol").write_text("contract NoPragma {}\n")
+        sources = sorted(
+            (str(p.relative_to(repo)), p.read_text()) for p in repo.rglob("*.sol")
+        )
+        groups = smt.pragma_groups(repo, sources)
+        assert [(spec, len(files)) for spec, files in groups] == [
+            ("0.8.6", 4), ("0.7.6", 1),
+        ]
+
+    def test_diagnostic_does_not_ask_for_an_install_that_exists(
+        self, tmp_path, monkeypatch,
+    ):
+        # Both required compilers ARE installed. The old text — "no installed
+        # solc satisfies the target pragmas ... newest installed is 0.8.30" —
+        # reads as *install something newer* and sends the operator chasing a
+        # non-problem.
+        repo = self._dual(tmp_path)
+        self._install(monkeypatch, [(0, 8, 6), (0, 7, 6)])
+        sources = sorted(
+            (str(p.relative_to(repo)), p.read_text()) for p in repo.rglob("*.sol")
+        )
+        binary, _ver, _options, reason = smt.select_solc(repo, sources)
+        assert binary is None
+        assert "no SINGLE solc" in reason
+        assert "nothing needs installing" in reason
+        assert "solc-select install" not in reason
+
+    def test_missing_compiler_still_names_the_install(self, tmp_path, monkeypatch):
+        # The other half of the split: 0.7.6 is genuinely absent, so the
+        # actionable fix is still an install, and it must survive #3476.
+        repo = self._dual(tmp_path)
+        self._install(monkeypatch, [(0, 8, 6)])
+        sources = sorted(
+            (str(p.relative_to(repo)), p.read_text()) for p in repo.rglob("*.sol")
+        )
+        binary, _ver, _options, reason = smt.select_solc(repo, sources)
+        assert binary is None
+        assert "solc-select install 0.7.6" in reason
+
+    def test_each_group_is_analysed_with_its_own_compiler(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._dual(tmp_path)
+        self._install(monkeypatch, [(0, 8, 6), (0, 7, 6)])
+        seen: list[tuple[str, list[str]]] = []
+
+        class _Proc:
+            returncode = 0
+            stdout = FAIL_JSON
+            stderr = ""
+
+        def _fake_run(solc, stdin, cwd, timeout):
+            body = json.loads(stdin)
+            seen.append((solc, sorted(body["sources"])))
+            return _Proc()
+
+        monkeypatch.setattr(smt, "_run_solc", _fake_run)
+        res = smt.run_smtchecker(repo, respect_primary=False)
+
+        assert res["ran"] is True and res["available"] is True
+        assert dict(seen) == {
+            "/opt/solc-0.8.6": ["src/A.sol", "src/B.sol", "src/C.sol"],
+            "/opt/solc-0.7.6": ["src/Legacy.sol"],
+        }
+        assert res["pragmaGroups"] == [
+            {"pragma": "0.8.6", "files": 3}, {"pragma": "0.7.6", "files": 1},
+        ]
+        assert res["solc"] == "0.7.6, 0.8.6"
+        # Both groups' verdicts survive the merge rather than the last one winning.
+        assert len(res["violations"]) == 2
+        assert "2 pragma group(s)" in res["coverageLimitation"]
+
+    def test_a_group_with_no_compiler_is_recorded_not_dropped(
+        self, tmp_path, monkeypatch,
+    ):
+        # Partial coverage that does not say what it missed is the exact failure
+        # this issue class is about.
+        repo = self._dual(tmp_path)
+        self._install(monkeypatch, [(0, 8, 6)])
+
+        class _Proc:
+            returncode = 0
+            stdout = FAIL_JSON
+            stderr = ""
+
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        res = smt.run_smtchecker(repo, respect_primary=False)
+
+        assert res["ran"] is True
+        assert res["solc"] == "0.8.6"
+        assert "NOT analysed" in res["coverageLimitation"]
+        assert "0.7.6" in res["coverageLimitation"]
+
+    def test_no_group_resolves_keeps_the_single_compiler_reason(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._dual(tmp_path)
+        self._install(monkeypatch, [(0, 5, 17)])
+        res = smt.run_smtchecker(repo, respect_primary=False)
+        assert res["ran"] is False
+        assert "solc-select install" in res["skippedReason"]
+
+    def test_single_pragma_target_never_enters_the_group_path(
+        self, tmp_path, monkeypatch,
+    ):
+        # The fallback must not change behaviour for the ordinary case: a target
+        # one compiler covers still resolves through `select_solc`.
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = CLEAN_JSON
+            stderr = ""
+
+        _fake_solc(monkeypatch)
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        res = smt.run_smtchecker(repo, respect_primary=False)
+        assert res["ran"] is True
+        assert "pragmaGroups" not in res
+        assert res["solc"] == "0.8.30"

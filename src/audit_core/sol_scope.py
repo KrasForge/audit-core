@@ -78,8 +78,95 @@ def excluded_segment(rel: Path) -> str:
     readiness scan, which rglobbed straight into `contracts/node_modules/` and
     `contracts/lib/` -- honours the SAME exclusion rule rather than growing a
     third list. (#3461)
+
+    Covers the pipeline-generated trees and dot-directories too, so it is the
+    WHOLE rule `select_sol_sources` applies and not the directory-name half.
+    The gap mattered: p3's `custom_pattern_matching` re-scanned p1's own
+    flattened `.sol` copies under `audit-output/` and produced 708 duplicate
+    findings -- 21% of the phase's raw output -- anchored to paths that do not
+    exist in the repository. 556 of them came from one 7-line import-only shim,
+    because flattening had inlined the whole Balancer Vault into it. (#3478)
     """
+    for seg in rel.parts[:-1]:
+        if seg.lower() in _GENERATED_SEGMENTS or _is_dot_dir(seg):
+            return seg
     return _is_excluded_dir(rel)
+
+
+def analyzer_exclude_dirs() -> list[str]:
+    """Directory names to hand a whole-tree analyzer as an exclusion. (#3479)
+
+    Derived from the same sets :func:`select_sol_sources` applies, so slither's
+    ``--filter-paths``, semgrep's ``--exclude`` and aderyn's exclusion stop
+    being three hand-maintained lists with three different holes. They had
+    exactly that: slither filtered the mocks but not ``node_modules`` (185
+    findings), aderyn filtered nothing (60), semgrep filtered nothing (70 in
+    ``lib/forge-std``).
+
+    ``lib``/``libs`` are deliberately **absent**. They exclude only at the repo
+    root (Foundry's dependency root), and a bare name passed to ``--exclude``
+    matches at any depth -- which would drop a target's own
+    ``contracts/lib/LibAsset.sol``, the regression #3306 exists to prevent. The
+    flags are a cheap, safe over-approximation; :func:`out_of_scope_finding`
+    applies the exact rule afterwards, where the full path is in hand.
+
+    The dot-directories are named explicitly: the rule they follow is "any
+    segment starting with a dot", which a ``--exclude <name>`` flag cannot
+    express, so the common ones are listed and the rest are caught by the
+    post-filter.
+    """
+    return sorted(_EXCLUDED_SEGMENTS | _GENERATED_SEGMENTS | _ANALYZER_DOT_DIRS)
+
+
+#: Dot-directories worth naming in an analyzer's exclusion flag. `_is_dot_dir`
+#: states the general rule, but a flag takes names, not predicates.
+_ANALYZER_DOT_DIRS = frozenset({
+    ".git", ".github", ".certora_internal", ".venv", ".tox", ".mypy_cache",
+})
+
+
+def out_of_scope_finding(path: str) -> str:
+    """Why a finding at *path* is not about the target, or ``""``. (#3478, #3479)
+
+    The post-filter every analyzer's output passes through. The 64 native
+    `*_scan` detectors route through :func:`select_sol_sources` and were exactly
+    clean; the wrapped external analyzers each carry their own ad-hoc filtering
+    -- or none -- and contributed 461 findings from vendored dependencies,
+    out-of-scope mocks and the auditor's own forge-std harness. The per-tool
+    split was the tell: not one missing filter but N independently-maintained
+    ones, each with different holes (slither filtered mocks but not
+    `node_modules`; aderyn and semgrep filtered nothing).
+
+    Takes a bare path so it can be applied to a finding whose repo root is no
+    longer in hand -- which is the situation at the artefact write, the one
+    place every producer passes through.
+
+    Only findings that claim to be about **source** are filtered. An
+    engagement-level finding is deliberately anchored at the artefact that
+    evidences it (`process_defect_scan` points its readiness rows at
+    `audit-output/p0_scoping/intake.json`, #3290) so that every row carries a
+    non-empty `file` and answers "where did this claim come from?". Those live
+    under `audit-output/` by construction and are not contamination -- dropping
+    them would delete real findings to fix a reporting problem.
+    """
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    # Absolute or relative, POSIX or Windows: only the segments matter.
+    rel = Path(text.replace("\\", "/"))
+    if rel.is_absolute():
+        rel = Path(*rel.parts[1:])
+    if rel.suffix.lower() not in _SOURCE_SUFFIXES:
+        return ""
+    return excluded_segment(rel)
+
+
+#: Extensions a finding about *code* carries. Anything else is an artefact
+#: reference: engagement-level provenance, not a claim about a contract.
+_SOURCE_SUFFIXES = frozenset({
+    ".sol", ".vy", ".yul", ".rs", ".cairo", ".move", ".fc", ".tact", ".sw",
+    ".ak", ".huff",
+})
 
 
 def _is_excluded_dir(rel: Path) -> str:

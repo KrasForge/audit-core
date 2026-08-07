@@ -510,7 +510,19 @@ def run_semgrep_category(
 ) -> StaticAnalysisRun:
     """Run semgrep with a specific rule category directory."""
     config_path = rules_dir / "solidity" / category
-    cmd = ["semgrep", "--config", str(config_path), "--json", "."]
+    # `semgrep … .` walks the whole tree, and nothing told it what the tree
+    # contains. It re-scanned p1's own flattened `.sol` copies under
+    # `audit-output/` and produced 708 duplicate findings -- 21% of the phase's
+    # raw output -- anchored to paths that do not exist in the repository. 556
+    # came from one 7-line import-only shim, because flattening had inlined the
+    # whole Balancer Vault into it. Excluded from `sol_scope`, so this is not a
+    # fourth hand-maintained list. (#3478)
+    from audit_core.sol_scope import analyzer_exclude_dirs
+
+    cmd = ["semgrep", "--config", str(config_path), "--json"]
+    for directory in analyzer_exclude_dirs():
+        cmd += ["--exclude", directory]
+    cmd.append(".")
 
     _log(f"semgrep --config {config_path}")
     result = run(cmd, cwd=repo, env=semgrep_env())

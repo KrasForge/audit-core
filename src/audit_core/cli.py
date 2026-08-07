@@ -215,6 +215,17 @@ def _json_list_arg(raw: str | None, label: str) -> list | None:
 
 def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
     """Write JSON artifact to *path* and optionally a Markdown sibling."""
+    # `degradedTools` is derived at the write rather than by any one producer:
+    # ~70 of them fold into static-analysis.json and only one ever wrote the
+    # summary, over its own runs, before the rest merged theirs in. (#3480)
+    if path.name == "static-analysis.json" and isinstance(data, dict):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            drop_out_of_scope_findings,
+            recompute_degraded_tools,
+        )
+
+        # Scope first, then the summary. (#3478, #3479, #3480)
+        data = recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))
     print(json.dumps(data, indent=2))

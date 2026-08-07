@@ -143,16 +143,97 @@ def merge_into(existing: dict | None, incoming: dict) -> dict:
     restore the coverage an earlier failed one lost.
     """
     if not existing:
-        return dict(incoming)
+        return recompute_degraded_tools(drop_out_of_scope_findings(dict(incoming)))
     out = dict(existing)
     out["runs"] = merge_runs(existing.get("runs"), incoming.get("runs"))
     for key, value in incoming.items():
-        if key in ("runs", "degraded"):
+        if key in ("runs", "degraded", "degradedTools"):
             continue
         if value or key not in out:
             out[key] = value
     out["degraded"] = bool(existing.get("degraded")) or bool(incoming.get("degraded"))
-    return out
+    # Scope first, then the summary: a tool whose findings were ALL out of scope
+    # must not still look like it contributed. Applied at the merge as well as
+    # at the write, so an in-memory consumer sees the same set. Idempotent.
+    # (#3478, #3479, #3480)
+    return recompute_degraded_tools(drop_out_of_scope_findings(out))
+
+
+def drop_out_of_scope_findings(data: dict) -> dict:
+    """Remove findings about code that is not the target. (#3478, #3479)
+
+    Applied to the assembled artefact rather than to each analyzer, because the
+    analyzers are the problem: the 64 native `*_scan` detectors route through
+    `sol_scope` and were exactly clean, while the wrapped externals each carry
+    their own filtering -- or none -- with different holes. slither filtered the
+    mocks but not `node_modules` (185 findings); aderyn filtered nothing (60 in
+    `contracts/mocks/`); semgrep filtered nothing (70 in `lib/forge-std`);
+    `custom_pattern_matching` re-scanned p1's own flattened copies under
+    `audit-output/` (708). Together, 34% of one run's raw findings were about
+    code not under audit.
+
+    The count is recorded, not merely dropped: "we scanned only the target" is
+    then a checkable claim rather than an assumption, and a future analyzer that
+    reintroduces a leak shows up as a number rather than as silence.
+    """
+    from audit_core.sol_scope import out_of_scope_finding
+
+    dropped = 0
+    reasons: dict[str, int] = {}
+    for run in data.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        kept = []
+        for finding in run.get("findings") or []:
+            reason = (
+                out_of_scope_finding(finding.get("file", ""))
+                if isinstance(finding, dict) else ""
+            )
+            if reason:
+                dropped += 1
+                reasons[reason] = reasons.get(reason, 0) + 1
+                continue
+            kept.append(finding)
+        run["findings"] = kept
+    data["outOfScopeFindingsDropped"] = dropped
+    data["outOfScopeDropReasons"] = dict(sorted(reasons.items()))
+    return data
+
+
+def recompute_degraded_tools(data: dict) -> dict:
+    """Re-derive ``degradedTools`` from the FINAL merged ``runs``. (#3480)
+
+    ``degradedTools`` is the field a reader consults to learn what broke, and it
+    was written once by ``standard_static_analyzers`` over its own runs.
+    ``mythril_analysis``, ``smtcheck`` and the 64 ``*_scan`` producers merge
+    their rows in afterwards, so a tool that errored *after* that write appeared
+    only as one ``status: "error"`` row among 103 in ``runs[]``. On the reported
+    run the field listed 1 of the 3 tools that errored -- and a partial answer to
+    "what should I distrust" is worse than none, because it looks authoritative:
+    believing it meant treating mythril's and SMTChecker's zeros as coverage.
+
+    Derived rather than written, so no producer can be the one that forgets.
+    ``error`` and ``skipped`` are both kept and stay distinguishable by their
+    ``status``: an absent binary is a different thing from a crash, and only the
+    crash makes coverage UNKNOWN. ``coverageUnknownTools`` counts the crashes
+    alone, so a phase reconciliation can assert on it.
+    """
+    rows = [r for r in (data.get("runs") or []) if isinstance(r, dict)]
+    degraded_rows = [r for r in rows if str(r.get("status") or "ok") != "ok"]
+    data["degradedTools"] = [
+        {
+            "tool": str(r.get("tool") or ""),
+            "status": str(r.get("status") or ""),
+            "returnCode": int(r.get("returnCode") or 0),
+            "findings": len(r.get("findings") or []),
+            "reason": str(r.get("skippedReason") or r.get("error") or "").strip(),
+        }
+        for r in degraded_rows
+    ]
+    data["coverageUnknownTools"] = sum(
+        1 for r in degraded_rows if str(r.get("status") or "") == "error"
+    )
+    return data
 
 
 def annotate_changed_runs(
