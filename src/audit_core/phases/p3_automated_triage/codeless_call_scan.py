@@ -55,9 +55,25 @@ _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # (bool ok[, bytes ret]) = RECV.call{...}(ARG...) — a checked-style low-level
 # call whose first argument is an encoded function payload (abi.encode*) or a
 # bytes variable (an identifier), never an empty string literal.
+#: The receiver used to be a BARE IDENTIFIER, which excluded the detector's own
+#: canonical case. A low-level call on an interface-typed variable ALWAYS needs
+#: the explicit cast — `address(asset).call(...)`, `payable(x).call{value:…}(…)`
+#: — so every SafeERC20-style transfer primitive was invisible. On the Mochi
+#: target `CheapERC20` is what `MochiVault` moves all collateral with, and a
+#: call to a codeless address returns `success == true` with empty returndata,
+#: so `data.length == 0` short-circuits the require and the library reports a
+#: successful transfer while zero tokens moved. Swapping the cast for a bare
+#: identifier — changing nothing else — made the detector see both sites.
+#:
+#: A bare MEMBER-ACCESS receiver (`p.target.call(...)`) is deliberately still
+#: out: two contracts in the clean EVM precision corpus dispatch a governance
+#: proposal that way, and a `good` fixture that flags is a bug in the detector.
+#: The cast is the shape this issue is about. (#3580)
 _CALL_RE = re.compile(
     r"\(\s*bool\s+([A-Za-z_]\w*)\s*(?:,[^)]*)?\)\s*=\s*"
-    r"([A-Za-z_]\w*)\s*\.\s*(?:call|staticcall)\s*(?:\{[^}]*\})?\s*\(\s*"
+    r"(?:(?:address|payable)\s*\(\s*)?"
+    r"([A-Za-z_]\w*)"
+    r"\s*\)?\s*\.\s*(?:call|staticcall)\s*(?:\{[^}]*\})?\s*\(\s*"
     r"(abi\s*\.\s*encode\w*|[A-Za-z_]\w*)")
 
 

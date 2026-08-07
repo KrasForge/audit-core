@@ -69,6 +69,43 @@ _NEVER_PROMOTE_DETECTORS: frozenset[str] = frozenset({
     "reentrancy-events",
 })
 
+#: Detector-name substrings that mark a row as STYLE or GAS, whatever severity
+#: the emitting tool assigned it.
+#:
+#: `should_promote` is a nine-way OR and every one of its terms is a FILE-level
+#: or TEXT-level match — "this file is a top-risk contract", "this detector name
+#: shares text with a hypothesis". None says anything about whether THIS finding
+#: is a bug. With no class gate, once a file was interesting every nit in it
+#: became a confirmed lead: on the Mochi run 1823 rows were promoted in one
+#: pass, `suspicious` went to 0, and 847 of the 2322 confirmed leads were pure
+#: style/gas — 425 `use-natspec`, 143 `gas-custom-errors`, 98 `explicit-types`.
+#: 373 missing-NatSpec warnings were confirmed because they live in a file a p2
+#: hypothesis mentions.
+#:
+#: A 2322-item prioritised queue is not a queue. Phase 4 reads `confirmedLeads`
+#: to allocate manual-review effort, and promotion is the one triage decision
+#: nothing downstream can undo (#2595, in this file). `_NEVER_PROMOTE_DETECTORS`
+#: already exists for this purpose; it was keyed to two slither names, and the
+#: gas/style packs from solhint, semgrep, aderyn and code-hygiene matched
+#: nothing. Substrings, because those four tools spell the same class four
+#: ways. (#3583)
+_STYLE_GAS_MARKERS: tuple[str, ...] = (
+    "natspec", "custom-error", "custom_error", "explicit-type", "global-import",
+    "literal-instead-of-constant", "naming-convention", "ordering",
+    "no-unused-import", "no-empty-blocks", "func-visibility", "var-name",
+    "const-name", "contract-name", "event-name", "imports", "quotes",
+    "max-line-length", "no-console", "compiler-version", "avoid-low-level",
+    "gas-", "-gas", "performance", "optimization", "optimisation",
+    "code-hygiene", "style", "immutable-states", "constable-states",
+    "similar-names", "unused-state", "dead-code", "solc-version",
+)
+
+
+def is_style_or_gas(detector: str) -> bool:
+    """True when a detector name marks a style or gas row. Pure. (#3583)"""
+    name = str(detector or "").lower()
+    return any(m in name for m in _STYLE_GAS_MARKERS)
+
 
 def _in_scope_rs_files(repo, scope: dict) -> list[str]:
     """Return in-scope ``.rs`` file paths (relative to *repo*)."""
@@ -1041,6 +1078,12 @@ def run_cross_referencing(
         # if they match a risk cluster.  Emitting an event (or any benign
         # state change) after an external call is not an exploitable desync.
         if s.detector in _NEVER_PROMOTE_DETECTORS:
+            remaining_suspicious.append(s)
+            continue
+        # A style or gas row is never promoted by a FILE-level cross-reference.
+        # Only an explicit custom rule or a high-signal detector can lift one,
+        # and neither of those is a proximity match. (#3583)
+        if is_style_or_gas(s.detector) and s.detector not in _HIGH_SIGNAL_DETECTORS:
             remaining_suspicious.append(s)
             continue
 

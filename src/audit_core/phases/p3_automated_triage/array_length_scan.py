@@ -158,6 +158,61 @@ def _length_ties(body: str, arrays: set[str]) -> dict[str, str]:
     return {name: find(f"len:{name}") for name in arrays}
 
 
+#: `address[] memory path = new address[](2);` — a memory array whose length is
+#: an integer literal, so every literal index into it is decidable by folding.
+_LITERAL_ALLOC_RE = re.compile(
+    r"\b[\w.]+(?:\s*\[\s*\])*\s+memory\s+(\w+)\s*=\s*"
+    r"new\s+[\w.]+\s*\[\s*\]\s*\(\s*(\d+)\s*\)")
+
+#: `path[2] =` — a write at a literal index.
+_LITERAL_INDEX_WRITE_RE = re.compile(r"\b(\w+)\s*\[\s*(\d+)\s*\]\s*=(?!=)")
+
+#: `path = something` — a reassignment that invalidates the folded length.
+_REASSIGN_RE = re.compile(r"\b(\w+)\s*=(?!=)")
+
+
+def constant_index_out_of_bounds(
+    body: str,
+) -> list[tuple[str, int, int, int]]:
+    """``(array, length, index, offset)`` for decidable OOB writes. Pure. (#3582)
+
+    Two literals compared — no dataflow, no loop analysis, no cross-function
+    reasoning — and it is a class no detector owned. `array_length_scan`'s
+    charter is co-indexed dynamic-array PARAMETERS iterated in a loop, and all
+    three of its gates fail on this shape: no array parameters, no loop, and
+    `_INDEX_RE` accepts only an identifier index because a constant index is not
+    co-indexing. So this is a new shape here, not a relaxation of those gates.
+
+    On the Mochi target `ReferralFeePoolV0.claimRewardAsMochi` allocates
+    `new address[](2)` and writes `path[2]`, which reverts `Panic(0x32)`
+    unconditionally. It is the only function that pays referral rewards out of
+    that pool, so every fee ever accrued is permanently unrecoverable while
+    `addReward` keeps crediting. Solidity does not constant-fold memory-array
+    bounds at compile time, and the function is untested.
+    """
+    out: list[tuple[str, int, int, int]] = []
+    lengths: dict[str, tuple[int, int]] = {}
+    for m in _LITERAL_ALLOC_RE.finditer(body or ""):
+        lengths[m.group(1)] = (int(m.group(2)), m.end())
+    if not lengths:
+        return out
+    for m in _LITERAL_INDEX_WRITE_RE.finditer(body):
+        name, idx = m.group(1), int(m.group(2))
+        entry = lengths.get(name)
+        if entry is None:
+            continue
+        length, alloc_end = entry
+        if m.start() < alloc_end or idx < length:
+            continue
+        # A reassignment between the allocation and the index makes the folded
+        # length unsound, so say nothing rather than guess.
+        between = body[alloc_end:m.start()]
+        if any(r.group(1) == name for r in _REASSIGN_RE.finditer(between)):
+            continue
+        out.append((name, length, idx, m.start()))
+    return out
+
+
 def find_array_length_issues(
     sources: list[tuple[str, str]],
 ) -> list[ArrayLengthIssue]:
@@ -166,6 +221,18 @@ def find_array_length_issues(
     for path, raw in sources:
         text = strip_noncode(raw)
         for f in _functions(text):
+            for name, length, idx, at in constant_index_out_of_bounds(f.body):
+                issues.append(ArrayLengthIssue(
+                    "constant-index-out-of-bounds", path,
+                    f.line + f.body.count("\n", 0, at),
+                    f"{name}[{idx}]",
+                    f"'{name}' is allocated with length {length} in "
+                    f"{f.name}(...) and then written at index {idx}, so every "
+                    f"call reverts with Panic(0x32). Both the length and the "
+                    f"index are literals in the same body, so this is decidable "
+                    f"without analysis: whatever this function was meant to do "
+                    f"it can never do. A guaranteed revert on a value-moving "
+                    f"path is a permanent lock, not a style issue"))
             arrays = set(_ARRAY_PARAM_RE.findall(f.params))
             if len(arrays) < 2:
                 continue  # need at least two arrays to mismatch
@@ -228,7 +295,12 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
     out: list[StaticAnalysisFinding] = []
     for issue in find_array_length_issues(sources):
         out.append(StaticAnalysisFinding(
-            detector=issue.shape, severity="medium", file=issue.file,
+            detector=issue.shape,
+            # A guaranteed revert on a value-moving path is a permanent fund
+            # lock, not a batch-griefing risk. (#3582)
+            severity=("high" if issue.shape == "constant-index-out-of-bounds"
+                      else "medium"),
+            file=issue.file,
             line=issue.line, description=f"[{_TAG}] {issue.rationale}",
             confidence="medium"))
     return out

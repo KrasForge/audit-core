@@ -29,6 +29,9 @@ from audit_core.models import (
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _normalize_severity,
 )
+from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    mythril_execution_timeout as _mythril_execution_timeout,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "3.1.3"
@@ -279,7 +282,10 @@ def run_mythril_bytecode(
 
         cmd = [
             "myth", "analyze", "--bin-runtime", bc,
-            "--execution-timeout", "300",
+            # Always inside the subprocess kill timer, so mythril self-
+            # terminates and serialises a partial report rather than being
+            # SIGTERMed with nothing to show. (#3584)
+            "--execution-timeout", str(_mythril_execution_timeout(timeout_per_target)),
             "--solver-timeout", "60",
             "-o", "json",
         ]

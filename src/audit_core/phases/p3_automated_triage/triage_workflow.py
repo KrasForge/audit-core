@@ -397,10 +397,44 @@ def _match_fp_rule(finding: dict) -> str | None:
     return None
 
 
+#: Phase directories audit-core writes its own artefacts into.
+_AUDIT_ARTEFACT_SEGMENTS = tuple(
+    f"p{n}_" for n in range(11)
+) + ("audit-output/",)
+
+
+def _is_audit_artefact(path: str) -> bool:
+    """True when *path* names an audit-core artefact, not target source. (#3586)"""
+    p = str(path or "").replace("\\", "/")
+    if not p.endswith(".json"):
+        return False
+    return any(seg in p for seg in _AUDIT_ARTEFACT_SEGMENTS)
+
+
 def _is_informational(finding: dict) -> bool:
-    """Check if a finding is informational/optimization severity."""
+    """Check if a finding is informational/optimization severity.
+
+    Keyed on the severity STRING alone, this dismissed slither's
+    `naming-convention` (which it labels `informational`) and parked solhint's
+    `use-natspec` (which it labels `Low`) as suspicious — the same class, two
+    tools, two outcomes, decided by the emitting tool's severity vocabulary
+    rather than by what the row is. 425 `use-natspec` warnings then reached
+    Phase 3.2.2 as suspicious and were promoted to confirmed leads. The
+    DETECTOR NAME is what says which class a row belongs to. (#3583)
+    """
+    from audit_core.phases.p3_automated_triage.cross_referencing import (
+        is_style_or_gas,
+    )
+
     sev = finding.get("severity", "").lower().strip()
-    return sev in ("informational", "info", "optimization")
+    if sev in ("informational", "info", "optimization"):
+        return True
+    # A style/gas row is informational whatever the tool called it — but never
+    # override a tool that called it High or Critical, which would be a real
+    # claim this heuristic has no standing to dismiss.
+    if sev in ("high", "critical", "medium"):
+        return False
+    return is_style_or_gas(str(finding.get("detector") or ""))
 
 
 # ── risk cluster matching ──────────────────────────────────────────────────
@@ -708,8 +742,14 @@ def run_triage_workflow(
             suspicious.append(item)
             susp_severity_rank[id(item)] = sev_rank
 
-        # Track extra review targets — files not on existing review queue
-        if file_path and not _matches_review_queue(file_path, rq_files):
+        # Track extra review targets — files not on existing review queue.
+        # An audit-core ARTEFACT is never something a reviewer opens: the
+        # process-defect rows anchor at `<output>/p0_scoping/intake.json` to
+        # answer "where did this claim come from?" (#3290), and that anchor was
+        # being promoted into a review target. On the Mochi run it was one of
+        # only two entries in the list. (#3586)
+        if (file_path and not _matches_review_queue(file_path, rq_files)
+                and not _is_audit_artefact(file_path)):
             extra_targets.add(file_path)
 
     # Build extra review target entries

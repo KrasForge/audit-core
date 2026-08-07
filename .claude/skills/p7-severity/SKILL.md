@@ -29,3 +29,21 @@ Calibrate **every** confirmed finding — none left un-triaged. See [`checklist.
 for the exhaustive p7 tool list. Use the platform rubric in force (from p0 scope) and the p6
 economic evidence; record the impact × likelihood rationale per finding. Full playbook:
 [`../../../docs/phases.md`](../../../docs/phases.md).
+
+## Phases run in order
+
+One phase at a time, and each finishes before the next begins. The phase-order
+gate enforces this at the tool boundary, but only against *skipping* a phase —
+it has no notion of a phase being IN PROGRESS in another session, so nothing
+stops a later phase opening alongside a running one. Do not recommend or start a
+later phase "in parallel" with this one; the parallelism this pipeline wants is
+fanning out lanes and specialists WITHIN a phase.
+
+The cost is not theoretical. A p6 that starts before p5 finishes does not fail:
+`exploit_prep` declares p5's `test-results.json` with `gate: "degrade"`, so it
+self-stamps `degraded`, `degraded` is accounted for, and the phase closes on a
+run that never saw p5's counterexamples.
+
+And a waiver is never the way past a phase that has not finished. It is for a
+tool that does not apply to this target. Waiving another session's open tools
+closes out its in-flight work, and it is not told. (#3590)

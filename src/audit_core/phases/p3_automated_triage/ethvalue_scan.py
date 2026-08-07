@@ -45,9 +45,21 @@ _FALLBACK_PAYABLE_RE = re.compile(
 # *named* `call(x)` (a single, non-value arg) from masquerading as egress, while
 # `(?<![.\w])` still skips a member `.call` and the `staticcall`/`delegatecall`
 # opcodes, none of which are a bare value-forwarding `call`.
+# `.transfer(` / `.send(` are ambiguous between `address payable` and `IERC20`,
+# and the bare textual match resolved the ambiguity in the direction that
+# SUPPRESSES findings. Every DeFi contract that holds tokens has an ERC-20
+# `.transfer(` somewhere, so `locked-ether` could only ever fire on a contract
+# that touches no tokens at all — and `ethvalue_scan` is the only net for this
+# class, since no detector models the contract's raw ETH balance as a value node.
+#
+# Arity is the discriminator, and it is exact: `payable(x).transfer(amount)` and
+# `x.send(amount)` take ONE argument; `token.transfer(to, amount)` takes TWO.
+# The argument body admits one level of nesting (`address(this).balance`) while
+# refusing a comma at the TOP level, so `token.transfer(to, amt)` never reads as
+# an ETH send. (#3581)
 _ETH_OUT_RE = re.compile(
-    r"\.\s*transfer\s*\("
-    r"|\.\s*send\s*\("
+    r"\.\s*transfer\s*\(\s*(?:[^,()]|\([^()]*\))*\)"
+    r"|\.\s*send\s*\(\s*(?:[^,()]|\([^()]*\))*\)"
     r"|\.\s*call\s*\{[^}]*value"
     r"|selfdestruct\s*\("
     r"|(?<![.\w])call(?:code)?\s*\(\s*[^,]+,\s*[^,]+,(?!\s*0[\s,)])"

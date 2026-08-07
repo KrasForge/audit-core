@@ -99,6 +99,38 @@ RUN_SCOPED: dict[str, tuple[str, str]] = {
     "smtcheck": ("p3_automated_triage/static-analysis.json", "smtchecker"),
 }
 
+#: Producer → the ``runs[].tool`` names it OWNS, for the aggregate passes that
+#: share one artefact: ``{producer: (artefact, (tool, …))}``.
+#:
+#: :data:`COVERAGE_CRITICAL` maps all four p3 aggregates to the SAME file and
+#: reads the SAME file-level `degraded` boolean, so once any producer set it,
+#: every one of the four that ran AFTERWARDS was recorded ERRORED regardless of
+#: its own outcome. The order-dependence proves it: on the Mochi run `scan_all`
+#: ran at 20:28 and is `ran`; `standard_static_analyzers` ran at 20:31 and set
+#: `degraded: true`; `custom_pattern_matching` (289 findings) and
+#: `mythril_analysis` ran after and are `errored`. Same tool, same target, same
+#: outcome, different verdict depending on when it ran.
+#:
+#: `ERRORED` is deliberately outside `ACCOUNTED`, so p3 reported `expected 92 ·
+#: accounted 85 · open 7` on a run where ~85 of 92 tools succeeded — and an
+#: uninformative gate gets waived by habit. The mechanism to fix it already
+#: existed for `smtcheck` (#3313), applied to one tool of four. (#3585)
+RUN_OWNED: dict[str, tuple[str, tuple[str, ...]]] = {
+    "standard_static_analyzers": (
+        "p3_automated_triage/static-analysis.json",
+        ("slither", "slitherin", "aderyn", "wake", "solhint", "4naly3er",
+         "c4udit", "pyrometer", "olympix", "cargo-audit", "cargo-clippy",
+         "semgrep-rust"),
+    ),
+    "custom_pattern_matching": (
+        "p3_automated_triage/static-analysis.json",
+        ("semgrep", "semgrep-custom", "codeql"),
+    ),
+    "mythril_analysis": (
+        "p3_automated_triage/static-analysis.json", ("mythril",),
+    ),
+}
+
 
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
@@ -119,7 +151,12 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """
     key = canonical_tool(tool)
     scoped = RUN_SCOPED.get(key or "")
-    relative = scoped[0] if scoped else COVERAGE_CRITICAL.get(key or "")
+    owned = RUN_OWNED.get(key or "")
+    relative = (
+        scoped[0] if scoped
+        else owned[0] if owned
+        else COVERAGE_CRITICAL.get(key or "")
+    )
     if relative is None:
         return default
     try:
@@ -133,6 +170,20 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
         for run in body.get("runs") or []:
             if not isinstance(run, dict) or run.get("tool") != scoped[1]:
                 continue
+            if str(run.get("status") or "") == "error" or run.get("error"):
+                return ERRORED
+        return default
+    if owned:
+        # A producer is errored when ITS OWN rows failed, never when the shared
+        # artefact carries a flag someone else set. When it wrote NO rows at
+        # all, there is no per-producer evidence, so the file-level flag is the
+        # only signal there is and #3311's contract still applies. (#3585)
+        mine = set(owned[1])
+        rows = [r for r in (body.get("runs") or [])
+                if isinstance(r, dict) and r.get("tool") in mine]
+        if not rows:
+            return ERRORED if body.get("degraded") is True else default
+        for run in rows:
             if str(run.get("status") or "") == "error" or run.get("error"):
                 return ERRORED
         return default
@@ -313,6 +364,21 @@ def record_run(
         _save(output_dir, data)
 
 
+#: A waiver's kind. Two very different decisions used to land in the same shape.
+#:
+#: `not_applicable` is the legitimate one the completeness contract asks for:
+#: "this tool does not apply to this target". `ordering_override` is "I am
+#: getting past a phase-ordering constraint because phase N is still running",
+#: which defeats the gate's entire purpose. `PhaseClosure.waived` was a flat
+#: name list and `phase_status` reported both as accounted for, so the only
+#: signal was prose in `reason` — the one field the agent writing the waiver
+#: controls. The completeness contract depends on a reader distinguishing "we
+#: decided this does not apply" from "we needed to get past this". (#3590)
+WAIVER_NOT_APPLICABLE = "not_applicable"
+WAIVER_ORDERING_OVERRIDE = "ordering_override"
+WAIVER_KINDS = (WAIVER_NOT_APPLICABLE, WAIVER_ORDERING_OVERRIDE)
+
+
 def record_waiver(
     output_dir: Path,
     phase: str,
@@ -320,6 +386,7 @@ def record_waiver(
     reason: str,
     *,
     via: str = "",
+    kind: str = WAIVER_NOT_APPLICABLE,
 ) -> dict:
     """Record *tools* as N/A for this target, with *reason*.
 
@@ -327,6 +394,12 @@ def record_waiver(
     the call — the honest "I accept this gap" lever. A waiver always carries a
     reason: the point of the gate is that an unrun tool is a decision somebody
     can show, and a blank reason is not one.
+
+    *kind* separates a genuine N/A from an ordering override. ``"*"`` is
+    refused for an ordering override: resolving it against whatever happens to
+    be open closes out another agent's IN-FLIGHT work — on the reported run it
+    would have waived all 24 open p5 tools, including the fuzzing and formal
+    work the p5 agent was in the middle of, without telling it. (#3590)
     """
     from audit_core.filelock import artifact_lock
 
@@ -334,6 +407,15 @@ def record_waiver(
         raise ValueError(f"unknown phase: {phase} (expected one of {', '.join(PHASES)})")
     if not reason.strip():
         raise ValueError("a waiver needs a reason, which is the whole point of it")
+    if kind not in WAIVER_KINDS:
+        raise ValueError(
+            f"unknown waiver kind: {kind} (expected one of {', '.join(WAIVER_KINDS)})")
+    if kind == WAIVER_ORDERING_OVERRIDE and ALL in tools:
+        raise ValueError(
+            "'*' is too blunt for an ordering override: it resolves against "
+            "whatever is open at this instant, which closes out another "
+            "session's in-flight work. Name the tools"
+        )
 
     path = ledger_path(output_dir)
     with artifact_lock(path):
@@ -350,10 +432,14 @@ def record_waiver(
         for key in targets:
             data["waivers"][key] = {
                 "phase": phase, "reason": reason.strip(), "at": _now(),
+                "kind": kind,
                 **({"via": via} if via else {}),
             }
         _save(output_dir, data)
-    return {"phase": phase, "waived": targets, "reason": reason.strip()}
+    return {
+        "phase": phase, "waived": targets, "reason": reason.strip(),
+        "kind": kind,
+    }
 
 
 @dataclass(frozen=True)
@@ -366,6 +452,10 @@ class PhaseClosure:
     open_tools: tuple[str, ...] = ()
     degraded: tuple[str, ...] = ()
     waived: tuple[str, ...] = ()
+    #: The subset of `waived` recorded to get past phase ordering rather than
+    #: because the tool does not apply. Surfaced separately so a reader, and
+    #: `validate`, can see it. (#3590)
+    orderingOverrides: tuple[str, ...] = ()
     started: bool = False
 
     def closed(self) -> bool:
@@ -379,6 +469,9 @@ class PhaseClosure:
             "open": list(self.open_tools),
             "degraded": list(self.degraded),
             "waived": list(self.waived),
+            # Separately, so an ordering override is visible rather than
+            # indistinguishable from a considered N/A call. (#3590)
+            "orderingOverrides": list(self.orderingOverrides),
             "started": self.started,
             "closed": self.closed(),
         }
@@ -411,6 +504,11 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
             if isinstance(runs.get(t), dict) and runs[t].get("status") == "degraded"
         )),
         waived=tuple(sorted(t for t in accounted if t in waivers)),
+        orderingOverrides=tuple(sorted(
+            t for t in accounted
+            if isinstance(waivers.get(t), dict)
+            and waivers[t].get("kind") == WAIVER_ORDERING_OVERRIDE
+        )),
         started=bool(accounted),
     )
 
@@ -468,6 +566,11 @@ class GateReport:
             f'phase_waive(repo, phase="{first}", tool="<name>", reason="...")'
         )
         lines += [
+            "",
+            "Phases run IN ORDER. A waiver is for a tool that does not apply "
+            "to this target, never for a phase that has not finished: if an "
+            "earlier phase is still running in another session, wait for it "
+            "rather than waiving its work out from under it. (#3590)",
             "",
             "Close the phase by running what is open, or record what does not "
             "apply to this target:",

@@ -43,8 +43,30 @@ BUG_CLASS = "process-defect"
 # Provenance for the engagement-level rows, which have no source line. Pointing a
 # finding at the artefact that evidences it keeps every row schema-valid (non-empty
 # ``file``, ``line >= 1``) and answers "where did this claim come from?". (#3290)
-_INTAKE_PROVENANCE = "audit-output/p0_scoping/intake.json"
-_BLR_PROVENANCE = "audit-output/p4_manual_review/business-logic-review.json"
+#: Relative to the RUN's output directory, not to the repo. The literals used
+#: to be hardcoded with an `audit-output/` prefix, written when the output dir
+#: was assumed to be in-repo; #3509 made the default a SIBLING of the target so
+#: no producer walking the target can reach the artefacts. So every 36.1/36.2/
+#: 36.3 row pointed at a path that does not exist, and `cross_referencing`
+#: carried it into `extraReviewTargets` — one of only two entries on that run,
+#: and un-openable. `validate` cannot catch it because the row is schema-valid,
+#: which is exactly what the literal was introduced to guarantee. A `file` that
+#: answers "where did this claim come from?" with a WRONG answer is worse than
+#: one that answers with an empty one. (#3586, #3509, #3290)
+_INTAKE_REL = "p0_scoping/intake.json"
+_BLR_REL = "p4_manual_review/business-logic-review.json"
+
+#: Kept for the callers that supply no output dir: the pre-#3509 in-repo layout
+#: is still what an `audit-output/` inside the repo looks like.
+_INTAKE_PROVENANCE = f"audit-output/{_INTAKE_REL}"
+_BLR_PROVENANCE = f"audit-output/{_BLR_REL}"
+
+
+def provenance_path(rel: str, output_dir: Path | None) -> str:
+    """The artefact path a row points at, against the run's real output dir."""
+    if output_dir is None:
+        return f"audit-output/{rel}"
+    return str(Path(output_dir) / rel)
 
 
 def _finding(
@@ -103,7 +125,9 @@ _READINESS_ROWS: dict[str, tuple[str, str]] = {
 }
 
 
-def readiness_findings(readiness: object) -> list[StaticAnalysisFinding]:
+def readiness_findings(
+    readiness: object, output_dir: Path | None = None,
+) -> list[StaticAnalysisFinding]:
     """Surface the Phase 0 intake gate's missing-artifact flags → 36.1–36.3.
 
     Accepts a ``DocumentationReadiness`` dataclass or its ``to_dict()`` form; any
@@ -118,7 +142,7 @@ def readiness_findings(readiness: object) -> list[StaticAnalysisFinding]:
             continue
         out.append(_finding(
             row[0], row[1],
-            file=_INTAKE_PROVENANCE, line=1,
+            file=provenance_path(_INTAKE_REL, output_dir), line=1,
         ))
     return out
 
@@ -146,6 +170,7 @@ def _readiness_items(readiness: object) -> list[dict]:
 
 def conformance_findings(
     business_logic_review: dict | None,
+    output_dir: Path | None = None,
 ) -> list[StaticAnalysisFinding]:
     """Map the 4.15 spec-conformance lane's drift items → 36.4.
 
@@ -168,7 +193,7 @@ def conformance_findings(
         )
         out.append(_finding(
             "36.4", detail, severity="low",
-            file=_BLR_PROVENANCE, line=1,
+            file=provenance_path(_BLR_REL, output_dir), line=1,
         ))
     return out
 
@@ -420,6 +445,7 @@ def scan_repo(
     *,
     readiness: object = None,
     business_logic_review: dict | None = None,
+    output_dir: Path | None = None,
 ) -> list[StaticAnalysisFinding]:
     """All available process-defect findings for *repo*.
 
@@ -430,8 +456,8 @@ def scan_repo(
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     findings = scan_findings(gather_sources(Path(repo)))
-    findings = readiness_findings(readiness) + findings
-    findings += conformance_findings(business_logic_review)
+    findings = readiness_findings(readiness, output_dir) + findings
+    findings += conformance_findings(business_logic_review, output_dir)
     return findings
 
 

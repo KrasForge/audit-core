@@ -30,3 +30,24 @@ After you separate true positives from noise, hand off to:
 **Completeness:** before triaging, make sure `scan_all` ran *every* `*_scan` detector (not a hand-picked subset) so the input is the full detector surface; if any scanner skipped for a missing binary, flag it (it may be installable from the Phase-0 pre-flight / `/doctor`) rather than treating its silence as "clean".
 
 The exhaustive triage playbook (detector-by-detector guidance) is in `docs/phases.md`.
+
+## Phases run in order
+
+Finish this phase before any later one begins, and never recommend running a
+later phase "in parallel" with it. The phase-order gate guards against SKIPPING
+a phase; it has no notion of one being in progress in another session, so a
+concurrent later phase is not refused — it degrades. On the reported run the
+Phase-4 lead's own closing recommendation was "run /dynamic in parallel", the
+orchestrator followed it, and a p6 session opened while p5 had 24 tools open.
+`exploit_prep` declares p5's `test-results.json` at `gate: "degrade"`, so a p6
+that starts early self-stamps `degraded`, which is accounted for, and the phase
+closes on a run that never saw p5's counterexamples.
+
+The parallelism this pipeline wants is fanning out lanes and specialists WITHIN
+a phase, which is what your `## Specialists` section is for.
+
+A waiver is for a tool that does not apply to this target, never for a phase
+that has not finished. Waiving another session's open tools closes out its
+in-flight work and it is not told; if you are overriding phase ordering anyway,
+record it as `kind="ordering_override"` so a reader can tell it from a
+considered N/A call. (#3590)
