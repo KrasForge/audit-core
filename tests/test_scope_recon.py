@@ -1400,3 +1400,105 @@ def test_the_p1_pattern_set_agrees_with_p0(tmp_path: Path) -> None:
                    "contract C { function _authorizeUpgrade(address) internal {} }",
                    "contract C { function setImplementation(address a) external {} }"):
         assert UPGRADE_PATTERNS.search(source), source
+
+
+# ── a generated build/ copy is not the audited source (#3498) ──────────────
+
+_A_SOL = """\
+pragma solidity ^0.8.0;
+
+contract A {
+    function f() external {}
+}
+"""
+
+
+class TestATestRootedProjectScopesToItsRealCode:
+    """The Swivel contest keeps its 14 audited contracts under `gost/test/` and
+    `cp`s them into `gost/build/` from its own Makefile. `inScope` came back as
+    the generated staging directory and `outOfScope` as the entire audited
+    codebase -- and because `inScope` was non-empty, the #2687 empty-scope guard
+    never fired. (#3498)"""
+
+    def test_the_reported_layout_selects_the_original(self, tmp_path: Path) -> None:
+        from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+        (tmp_path / "pkg" / "test" / "foo").mkdir(parents=True)
+        (tmp_path / "pkg" / "build" / "foo").mkdir(parents=True)
+        (tmp_path / "pkg" / "test" / "foo" / "A.sol").write_text(_A_SOL)
+        (tmp_path / "pkg" / "build" / "foo" / "A.sol").write_text(_A_SOL)
+
+        files, excluded = select_solidity_files(tmp_path)
+        assert files == ["pkg/test/foo/A.sol"]
+        assert "pkg/build/foo/A.sol" in excluded
+
+    def test_build_is_a_build_output_directory(self, tmp_path: Path) -> None:
+        # `build/` is the Truffle default and the conventional name for any
+        # hand-rolled `solc` + `abigen` pipeline. It was missing from the set,
+        # so generated Solidity was treated as first-class source.
+        from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "build").mkdir()
+        (tmp_path / "src" / "A.sol").write_text(_A_SOL)
+        (tmp_path / "build" / "Generated.sol").write_text("contract G {}\n")
+
+        files, excluded = select_solidity_files(tmp_path)
+        assert files == ["src/A.sol"]
+        # Recorded as a prefix -- p3's slither `--filter-paths` consumes these,
+        # so one entry covers every file beneath it.
+        assert "build/" in excluded
+
+    def test_the_relaxation_is_recorded_in_the_notes(self, tmp_path: Path) -> None:
+        from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+        (tmp_path / "test" / "foo").mkdir(parents=True)
+        (tmp_path / "test" / "foo" / "A.sol").write_text(_A_SOL)
+        notes: list[str] = []
+        files, _ = select_solidity_files(tmp_path, notes)
+        assert files == ["test/foo/A.sol"]
+        assert notes and "unambiguous exclusions" in notes[0]
+
+    def test_a_normal_layout_still_excludes_tests(self, tmp_path: Path) -> None:
+        # The relaxation is a LAST resort, not a widening: with real source
+        # present, `test/` stays out.
+        from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "test").mkdir()
+        (tmp_path / "src" / "A.sol").write_text(_A_SOL)
+        (tmp_path / "test" / "A.t.sol").write_text("contract T {}\n")
+
+        files, excluded = select_solidity_files(tmp_path)
+        assert files == ["src/A.sol"]
+        assert "test/" in excluded
+
+    def test_the_swap_never_runs_backwards(self, tmp_path: Path) -> None:
+        # Getting the direction wrong is the same bug pointing the other way:
+        # it would exclude the audited file in favour of the build artefact.
+        from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "build").mkdir()
+        (tmp_path / "src" / "A.sol").write_text(_A_SOL)
+        (tmp_path / "build" / "A.sol").write_text(_A_SOL)
+
+        files, _ = select_solidity_files(tmp_path)
+        assert files == ["src/A.sol"]
+
+    def test_the_selection_provenance_reaches_scope_json(
+        self, tmp_path: Path,
+    ) -> None:
+        from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+        (tmp_path / "pkg" / "test" / "foo").mkdir(parents=True)
+        (tmp_path / "pkg" / "build" / "foo").mkdir(parents=True)
+        (tmp_path / "pkg" / "test" / "foo" / "A.sol").write_text(_A_SOL)
+        (tmp_path / "pkg" / "build" / "foo" / "A.sol").write_text(_A_SOL)
+
+        scope = run_scope_recon(tmp_path, skip_tools=True)
+        assert scope.inScope == ["pkg/test/foo/A.sol"]
+        assert "pkg/build/foo/A.sol" in scope.outOfScope
+        # Both the relaxation and the missing build config are recorded; the
+        # build-config branch used to ASSIGN notes and clobber the first.
+        assert "unambiguous exclusions" in scope.notes

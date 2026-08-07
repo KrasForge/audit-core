@@ -287,6 +287,57 @@ def _classify_sol_files(
     return source_files, test_files, dep_files
 
 
+def _promote_in_scope(
+    repo: Path,
+    in_scope: list[str],
+    out_scope: list[str],
+    source_files: list[Path],
+    test_files: list[Path],
+    dep_files: list[Path],
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Move every ``scope.inScope`` file back into ``source_files``. (#3499)
+
+    The classifiers above bucket by path segment, and a `test`/`mock`/`script`
+    segment anywhere in the path wins unconditionally. That is a guess, and on a
+    project whose canonical contracts live under `test/` — the Swivel contest
+    keeps all 835 audited nSLOC under `gost/test/`, which the sponsor README
+    links by path — the guess put 25 of 25 contracts in `test_files` and left
+    `source_files` empty. Every downstream producer then iterated an empty list
+    and the whole fingerprint came back 0 / `[]` / "none detected", with no
+    `skippedReason` and no error: indistinguishable from a clean scan.
+
+    The scope filter below could not rescue it, because both of its branches
+    only ever *narrow* `source_files`. So hand-correcting scope.json to name all
+    15 real paths — the explicit, human-supplied statement of ground truth —
+    still produced `sourceContracts: 0`.
+
+    An explicit scope statement outranks a directory-name heuristic, always.
+    This is the same precedence `sol_scope.select_sol_sources` already applies
+    for the rest of the pipeline (#3301); p1's own classifier was the module
+    that never got it. ``outOfScope`` still wins over ``inScope``, so a path
+    named by both stays out.
+    """
+    if not in_scope:
+        return source_files, test_files, dep_files
+
+    def _named(f: Path) -> bool:
+        rel = str(f.relative_to(repo))
+        if any(o and o in rel for o in out_scope):
+            return False
+        return any(s and s in rel for s in in_scope)
+
+    promoted = [f for f in test_files + dep_files if _named(f)]
+    if not promoted:
+        return source_files, test_files, dep_files
+    keep = set(promoted)
+    _log(f"{len(promoted)} file(s) promoted to source by scope.json")
+    return (
+        source_files + promoted,
+        [f for f in test_files if f not in keep],
+        [f for f in dep_files if f not in keep],
+    )
+
+
 def _classify_rs_files(
     repo: Path, source_root: Path
 ) -> tuple[list[Path], list[Path], list[Path]]:
@@ -513,7 +564,11 @@ def parse_solidity_metrics(text: str) -> dict:
     return out
 
 
-def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
+def _run_solidity_metrics(
+    source_root: Path,
+    output_dir: Path,
+    files: list[Path] | None = None,
+) -> dict | None:
     """Run ``solidity-code-metrics`` and return its totals, or None.
 
     Two bugs sat on top of each other here, and graceful degradation hid both as
@@ -531,12 +586,20 @@ def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
     was still None. Fixing only the name would have moved the silence one layer
     down, which is why the acceptance for #3382 is *non-empty metrics*, not a
     passing probe.
+
+    *files* is the classified, scope-filtered source set. It used to rglob the
+    whole source root, so `complexityMetrics` was the one p1 field measured over
+    a different denominator than everything beside it: on a target carrying a
+    `build/` copy of its own contracts it reported 4487 lines / 40 contracts
+    against 1852 / 16 actually in scope, counting each duplicated contract twice
+    and every test alongside. Only fall back to the rglob when the caller has no
+    classified set to offer. (#3499)
     """
     if not which("solidity-code-metrics"):
         _log("solidity-code-metrics not found, skipping")
         return None
     _log("solidity-code-metrics")
-    sol_files = list(source_root.rglob("*.sol"))
+    sol_files = list(files) if files is not None else list(source_root.rglob("*.sol"))
     if not sol_files:
         return None
     r = run(
@@ -984,9 +1047,18 @@ def run_surface_scan(
     # Apply the scope filter *before* building fp.scope so contracts /
     # sourceContracts share the same (filtered) denominator as the nSLOC,
     # category, and ERC metrics computed from source_files below.
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    # `or []` — an explicit `null` in a hand-written scope.json is not covered
+    # by `get()`'s default, and `None` is not iterable.
+    in_scope: list[str] = [str(s) for s in (scope.get("inScope") or []) if s]
+    out_scope: list[str] = [str(s) for s in (scope.get("outOfScope") or []) if s]
     scope_filtered = bool(in_scope or out_scope)
+
+    # scope.json outranks the path-name guess, so promote before narrowing.
+    # Both branches below only ever narrow, which is why a correct scope.json
+    # could not repair a misclassification. (#3499)
+    source_files, test_files, dep_files = _promote_in_scope(
+        repo, in_scope, out_scope, source_files, test_files, dep_files
+    )
     if in_scope:
         source_files = [
             f for f in source_files
@@ -997,6 +1069,21 @@ def run_surface_scan(
             f for f in source_files
             if not any(s in str(f.relative_to(repo)) for s in out_scope)
         ]
+
+    # An empty source set with source files on disk is never a valid result: it
+    # means the classifier sorted every one of them into test/dependency, and
+    # every metric below is about to be computed over nothing. Say so on the
+    # artefact — a fingerprint of all-zeroes with no limitation recorded reads
+    # as a clean scan of a trivial codebase. (#3499)
+    if not source_files and (test_files or dep_files):
+        kind = ".rs" if is_soroban else ".sol"
+        fp.coverageLimitation = (
+            f"no source files: the path-segment classifier sorted all "
+            f"{len(test_files) + len(dep_files)} {kind} file(s) into "
+            f"test/dependency. Every field below is measured over an empty set. "
+            f"List the real source paths in scope.json inScope to override it."
+        )
+        _log(fp.coverageLimitation)
 
     fp.scope = Scope(
         contracts=[
@@ -1175,7 +1262,10 @@ def run_surface_scan(
             # complexity-driven prioritization (Q20) can consume them from
             # fingerprint.json. Stays empty on a degraded run (tool absent /
             # unparseable output → None).
-            metrics = _run_solidity_metrics(source_root, output_dir)
+            # Measure the scope-filtered set, not the whole tree, so
+            # complexityMetrics shares the denominator every other p1 field
+            # uses. (#3499)
+            metrics = _run_solidity_metrics(source_root, output_dir, source_files)
             if metrics:
                 fp.complexityMetrics = metrics
 

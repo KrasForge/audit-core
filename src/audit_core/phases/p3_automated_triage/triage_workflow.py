@@ -345,9 +345,34 @@ _TEST_PATH_SEGMENTS = ("test/", "tests/", "test_", ".t.sol", "mock/", "mocks/",
                        "Mock", "script/", "scripts/")
 
 
-def _is_test_file(file_path: str) -> bool:
-    """Check if a file path looks like a test/mock file."""
+def _is_test_file(file_path: str, scope: dict | None = None) -> bool:
+    """Check if a file path looks like a test/mock file.
+
+    *scope* is the engagement's scope.json: a path it lists in ``inScope`` is
+    the auditor's own statement that this is target source, and it outranks the
+    path-segment guess. Without that, a project whose audited contracts live
+    under `test/` had `triage_workflow` dismiss 1732 of 1732 findings as
+    "Finding in test/mock file" and return `confirmedLeads: 0` — while the
+    `extraReviewTargets` it did populate pointed at the generated `build/`
+    duplicate the same scope.json lists as `outOfScope`. (#3514)
+    """
+    if _explicitly_in_scope(file_path, scope):
+        return False
     return any(seg in file_path for seg in _TEST_PATH_SEGMENTS)
+
+
+def _explicitly_in_scope(file_path: str, scope: dict | None) -> bool:
+    """Whether *file_path* is named by ``scope.inScope`` and not ``outOfScope``."""
+    if not scope:
+        return False
+    text = str(file_path or "").replace("\\", "/")
+    if not text:
+        return False
+    out_scope = [str(o) for o in (scope.get("outOfScope") or []) if o]
+    if any(o in text for o in out_scope):
+        return False
+    in_scope = [str(s) for s in (scope.get("inScope") or []) if s]
+    return any(s in text for s in in_scope)
 
 
 def _match_fp_rule(finding: dict) -> str | None:
@@ -526,6 +551,7 @@ def run_triage_workflow(
     attack_surface: dict,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> Triage:
     """Phase 3.2.1 — triage workflow.
 
@@ -587,7 +613,7 @@ def run_triage_workflow(
         file_path = f.get("file", "")
 
         # 1. Dismiss test/mock files
-        if _is_test_file(file_path):
+        if _is_test_file(file_path, scope):
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,

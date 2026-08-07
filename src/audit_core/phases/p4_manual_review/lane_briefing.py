@@ -784,6 +784,9 @@ def build_briefing(
     zk_provenance: dict | None = None,
     monotonicity: dict | None = None,
     scope: dict | None = None,
+    #: How many in-scope sources the structural walk actually read. `None` when
+    #: the caller did not measure it. (#3525)
+    sourcesRead: int | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
@@ -881,6 +884,15 @@ def build_briefing(
     }
 
     notes: list[str] = []
+    if sourcesRead == 0:
+        notes.append(
+            "the structural walk read 0 in-scope source files, so "
+            "structuralFacts is 0 by construction rather than by analysis. This "
+            "is the tool's only independent contribution -- everything else is "
+            "pass-through aggregation -- so with it empty the briefing is a "
+            "router, not an analyser. Check scope.json inScope against the "
+            "paths the sources actually live under (#3499, #3514)."
+        )
     if not facts and not wired:
         notes.append(
             "no structural fact fired and no upstream artifact contributed, so the "
@@ -893,13 +905,41 @@ def build_briefing(
             "protocol model is partial. Absent upstream artifact(s): "
             + ", ".join(protocol_model["missing"])
         )
-    absent = [k for k, v in sources_used.items() if v == 0]
+    # "The artifact does not exist" and "it ran and found nothing" are different
+    # facts and the lead needs them apart. The three same-phase feeds are the
+    # ones that matter: `lane_briefing` consumes surface-sweep.json,
+    # lifecycle-review.json and async-composition.json, all produced LATER in
+    # p4, so the documented run order guaranteed they were absent. Measured on
+    # one target, only the order changed: 13 leads across 2 of 10 lanes, against
+    # 67 across all of them after the re-run -- 54 of the 67 from artifacts that
+    # did not exist yet. An empty lane is then indistinguishable from "this
+    # target has no surface for that lane", and the natural response is to skip
+    # it. (#3520)
+    same_phase = {
+        "surface-sweep": surface_sweep,
+        "lifecycle-review": lifecycle_review,
+        "async-composition": async_composition,
+    }
+    missing_same_phase = sorted(k for k, v in same_phase.items() if not v)
+    absent = [
+        k for k, v in sources_used.items()
+        if v == 0 and k not in missing_same_phase
+    ]
     if absent:
         notes.append(
             "contributed no lead: " + ", ".join(sorted(absent))
             + ". Either the producer did not run, or it genuinely found nothing. "
             "Read its own artifact to tell those apart; the briefing does not "
             "invent a lead to fill the gap."
+        )
+    if missing_same_phase:
+        notes.append(
+            "BUILT WITHOUT " + ", ".join(missing_same_phase)
+            + " - these are p4 artifacts produced LATER in this phase, so the "
+            "briefing was built before they existed. Any lane that is empty may "
+            "be empty for that reason, NOT because the target has no surface for "
+            "it. Run review_prep, surface_sweep, lifecycle_review and "
+            "async_composition, then re-run lane_briefing before fanning out."
         )
     # The per-feed cap is deliberate, but silently dropping the tail would make
     # "12 leads" read as "12 items existed". Say what was capped and where the
@@ -970,6 +1010,9 @@ def build_briefing(
         "profitabilitySeeds": profitability_seeds(adversary),
         "summary": {
             "factCount": len(facts),
+            # `structuralFacts: 0` from 15 files and from 0 files are very
+            # different results, and were indistinguishable. (#3525)
+            "sourcesRead": sourcesRead,
             "factKinds": dict(sorted(kinds.items())),
             "lanesBriefed": [e["lane"] for e in lanes if e["leadCount"]],
             # Every lane the briefing could have addressed, so "this lane got
@@ -981,6 +1024,20 @@ def build_briefing(
             "leadsBySource": sources_used,
             "notes": notes,
         },
+        # A field the coverage reconciliation reads, not just a note the terse
+        # digest truncates: a briefing built without its same-phase feeds is
+        # DEGRADED, and an empty lane in it is not a recorded N/A. (#3520)
+        "coverageLimitation": (
+            "the structural walk read 0 in-scope source files: structuralFacts "
+            "is 0 by construction, not by analysis. Check scope.json inScope "
+            "against where the sources live (#3499, #3514)."
+            if sourcesRead == 0 else
+            "built without " + ", ".join(missing_same_phase)
+            + " (p4 artifacts produced later in this phase). An empty lane here "
+            "is UNDECIDED, not 'no surface': re-run lane_briefing after "
+            "surface_sweep, lifecycle_review and async_composition."
+            if missing_same_phase else ""
+        ),
     }
 
 
@@ -993,26 +1050,24 @@ class _Sources:
 
 
 def collect_sources(repo: Path, scope: dict | None) -> list[tuple[str, str]]:
-    """Read the in-scope Solidity sources as ``(rel, text)``."""
-    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
-        _collect_source_files,
-    )
+    """Read the in-scope Solidity sources as ``(rel, text)``.
 
-    in_scope = [
-        s for s in ((scope or {}).get("inScope") or []) if isinstance(s, str) and s
-    ]
-    out_scope = [
-        s for s in ((scope or {}).get("outOfScope") or []) if isinstance(s, str) and s
-    ]
+    Routed through :func:`sol_scope.select_sol_sources`, the one selector that
+    applies the whole scope rule including the ``inScope`` override. The private
+    p1 walk this used before dropped every `test/` path BEFORE the scope was
+    consulted, so on a project whose contracts live under `test/` the structural
+    walk read 0 files and reported `structuralFacts: 0` — indistinguishable from
+    having read 15 and found nothing. The walk is this tool's only independent
+    contribution; everything else is pass-through aggregation, so with it at
+    zero `lane_briefing` is a router, not an analyser. (#3499, #3514, #3525)
+    """
+    from audit_core.sol_scope import select_sol_sources
+
     acc = _Sources()
-    for f in _collect_source_files(repo):
-        rel = str(f.relative_to(repo))
-        if in_scope and not any(rel.startswith(s) for s in in_scope):
-            continue
-        if any(rel.startswith(s) for s in out_scope):
-            continue
+    for rel in select_sol_sources(Path(repo), scope).files:
         try:
-            acc.rows.append((rel, f.read_text(errors="replace")))
+            acc.rows.append(
+                (rel, (Path(repo) / rel).read_text(errors="replace")))
         except OSError:
             continue
     return acc.rows
@@ -1047,7 +1102,12 @@ def run_lane_briefing(
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
     _log("deriving lane briefing from source + upstream artifacts")
-    facts = extract_structural_facts(collect_sources(repo, scope))
+    sources = collect_sources(repo, scope)
+    facts = extract_structural_facts(sources)
+    # `structuralFacts: 0` from 15 files and from 0 files are very different
+    # results and were indistinguishable. Report what the walk actually read.
+    # (#3525)
+    _log(f"structural walk read {len(sources)} in-scope source file(s)")
     model = build_protocol_model(
         fingerprint=fingerprint, actors=actors, value_flow=value_flow,
         policies=policies, recon=recon,
@@ -1067,6 +1127,7 @@ def run_lane_briefing(
         scope=scope,
         zk_provenance=zk_provenance,
         monotonicity=monotonicity,
+        sourcesRead=len(sources),
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "

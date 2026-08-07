@@ -3393,9 +3393,34 @@ def _render_exploit_validation(d: dict) -> str:
              for v in validated],
         ))
 
+    # PoC EXECUTION first, because it is the only row here that is evidence of
+    # a PoC. `compiled` is not: the scaffold is generated to compile before
+    # anything is implemented, so 142 sentinel stubs all reported
+    # `compiled: true`. (#3531, #3532)
+    poc_runs = d.get("pocRuns", [])
+    if poc_runs:
+        passing = sum(1 for r in poc_runs if r.get("status") == "passing")
+        pending = sum(1 for r in poc_runs if r.get("status") == "not-implemented")
+        parts.append(_h2(f"PoC Execution ({len(poc_runs)})"))
+        parts.append(
+            f"**Passing:** {passing} | **Still a scaffold:** {pending} | "
+            f"**Failing or undecided:** {len(poc_runs) - passing - pending}"
+        )
+        parts.append(_table(
+            ["ID", "Status", "Tests Executed", "Notes"],
+            [[r.get("candidateId", ""), r.get("status", ""),
+              str(r.get("testsExecuted", "")), r.get("notes", "")]
+             for r in poc_runs],
+        ))
+
     compilations = d.get("compilationResults", [])
     if compilations:
         parts.append(_h2(f"Compilation Results ({len(compilations)})"))
+        parts.append(
+            "Compilation is NOT PoC evidence: the scaffold is generated to "
+            "compile before an exploit is written, so a sentinel stub compiles "
+            "clean. Read PoC Execution above for whether anything reproduces."
+        )
         parts.append(_table(
             ["ID", "Compiled", "Errors"],
             [[c.get("candidateId", ""),
@@ -3943,6 +3968,27 @@ def _disclosure_summary(f: dict) -> str:
     return "; ".join(bits)
 
 
+def _live_titles(report: dict) -> dict[str, str]:
+    """``{finding id: the title the report body carries NOW}``. (#3538)
+
+    ``traceability`` snapshots each title at 8C.6. A title edited afterwards —
+    by ``apply_report_writeups``, or by hand — leaves the snapshot behind, so
+    one finding appears twice in the same document under two names; six rows
+    diverged that way on one run. The finding table is the authority on its own
+    titles, so resolve against it at render time and fall back to the snapshot
+    only for a row the body no longer carries.
+    """
+    out: dict[str, str] = {}
+    for f in report.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "")
+        title = str(f.get("title") or "")
+        if fid and title:
+            out[fid] = title
+    return out
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -4083,11 +4129,13 @@ def _render_report(d: dict) -> str:
 
     trace = d.get("traceability", [])
     if trace:
+        live = _live_titles(d)
         parts.append(_h2("Traceability"))
         parts.append(_table(
             ["Finding", "Source", "PoC", "Invariant / Monitor"],
             [[
-                f"{t.get('findingId', '')} {t.get('title', '')}".strip(),
+                f"{t.get('findingId', '')} "
+                f"{live.get(t.get('findingId', ''), t.get('title', ''))}".strip(),
                 " ".join(x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x),
                 t.get("pocFile", "") or t.get("pocCommand", ""),
                 t.get("invariantViolated", ""),
@@ -6975,11 +7023,13 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
             "<tr><th>Finding</th><th>Source</th><th>PoC</th>"
             "<th>Invariant / Monitor</th></tr>"
         ]
+        live = _live_titles(d)
         for t in trace:
             src = " ".join(
                 x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x
             )
-            label = f"{t.get('findingId', '')} {t.get('title', '')}".strip()
+            fid = t.get("findingId", "")
+            label = f"{fid} {live.get(fid, t.get('title', ''))}".strip()
             poc = t.get("pocFile", "") or t.get("pocCommand", "")
             rows.append(
                 "<tr>"

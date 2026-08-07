@@ -173,6 +173,39 @@ def _has_custody(value_flow: dict | None) -> bool:
     return False
 
 
+def _no_lens_reason(actors: list[dict], signals: dict[str, object]) -> str:
+    """Why not one lens applied, naming the input that was missing. (#3513)
+
+    Each of the three lenses has a stated precondition — collusion needs >=2
+    named parties, sybil needs a permissionless actor, principal-agent needs a
+    privileged agent plus a principal or custody. All three read the same actor
+    list, so "0 lenses" almost always means that list was empty.
+    """
+    named = [a for a in actors if _name(a)]
+    if not named:
+        return (
+            "DEGRADED: no lens was evaluated because actors.json supplied no "
+            "named actor. All three lenses (collusion, sybil, principal-agent) "
+            "key off it, so this is UNKNOWN about the target's adversarial "
+            "surface, not a target without one. Re-run control_plane_scan and "
+            "check p1 was not zeroed by a scope misclassification (#3499)."
+        )
+    unmet = []
+    if len(named) < 2:
+        unmet.append("collusion needs >=2 named parties")
+    if not any(_is_permissionless(a) for a in named):
+        unmet.append("sybil needs a permissionless actor")
+    if not any(_is_agent(a) for a in named):
+        unmet.append("principal-agent needs a privileged agent")
+    elif not (any(not _is_agent(a) for a in named) or signals.get("custody")):
+        unmet.append("principal-agent needs a principal or a custody signal")
+    return (
+        f"DEGRADED: {len(named)} actor(s) were supplied but no lens applied - "
+        f"{'; '.join(unmet)}. UNKNOWN about the target's adversarial surface, "
+        f"not a verdict that it has none."
+    )
+
+
 # ── deterministic taxonomy skeleton ──────────────────────────────────────────
 
 def _collusion_hypotheses(
@@ -423,6 +456,18 @@ def run_adversary_hypotheses(
         "Auction / mechanism gaming (22.9) is handled by the equilibrium solver, "
         "not here. This is the deterministic taxonomy skeleton."
     )
+    # A pass that evaluated ZERO lenses is not a pass that evaluated all of them
+    # and found nothing, and `status: "run"` with `lensesEvaluated: 0` reported
+    # the two identically. Every lens here keys off the actor list and the
+    # value-flow signals, so zero lenses means an empty INPUT — on the reported
+    # target, p1's actor data had been zeroed by #3499 — not a target with no
+    # adversarial surface. `run` now requires that at least one lens was
+    # actually evaluated. (#3513)
+    if status == "run" and not applicable:
+        status = "degraded"
+        notes = (
+            f"{_no_lens_reason(actor_list, signals)} {notes}"
+        )
     result = AdversaryHypotheses(
         status=status,
         lensesEvaluated=len(applicable),

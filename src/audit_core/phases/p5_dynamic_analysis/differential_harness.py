@@ -462,6 +462,17 @@ def resolve_token_compat(
     return None, ""
 
 
+def matrix_examined(token_compat: dict | None) -> bool:
+    """Whether the compatibility matrix actually looked at anything. (#3527)
+
+    The same predicate ``select_dimensions`` routes on, named so the caller can
+    qualify ``matrixSource`` with it. A matrix that examined nothing is present
+    on disk and empty of evidence, and those two facts have to travel together.
+    """
+    summary = ((token_compat or {}).get("summary") or {})
+    return isinstance(summary, dict) and bool(summary.get("examined"))
+
+
 def select_dimensions(token_compat: dict | None) -> tuple[list[str], str]:
     """Which weird-token dimensions apply to this target, and why.
 
@@ -474,13 +485,13 @@ def select_dimensions(token_compat: dict | None) -> tuple[list[str], str]:
     blindly is more expensive and no more informative, and pretending a vacuous
     matrix means "no risk" is the bug #3302 fixed.
     """
-    summary = ((token_compat or {}).get("summary") or {})
-    if not isinstance(summary, dict) or not summary.get("examined"):
+    if not matrix_examined(token_compat):
         return (
             [d for d in TOKEN_MOCKS if d != BASELINE],
             "no token-compatibility matrix (or it examined nothing), so every "
             "dimension runs; this is a fallback, not a routing decision",
         )
+    summary = ((token_compat or {}).get("summary") or {})
     unsafe = summary.get("unsafeCounts") or {}
     unknown = summary.get("unknownCounts") or {}
     chosen: list[str] = []
@@ -567,6 +578,45 @@ def _split_params(raw: str) -> list[tuple[str, str]]:
     return out
 
 
+#: A parameter used AS a token: cast to an interface (`Erc20(u)`, `IERC20(u)`)
+#: or called with an ERC-20 method (`u.transferFrom(...)`). Evidence rather than
+#: a naming convention, which is what a single-letter parameter defeats. (#3527)
+_TOKEN_IFACE_CALL = (
+    r"\b(?:I?[A-Z]\w*(?:Erc|ERC)\w*|I?(?:Erc|ERC)\d*\w*|IERC20\w*)\s*\(\s*{name}\s*\)"
+)
+_TOKEN_METHOD_CALL = (
+    r"\b{name}\s*\.\s*(?:transferFrom|transfer|approve|balanceOf|allowance)\s*\("
+)
+
+
+def _used_as_token(body: str, pname: str | None) -> bool:
+    """Whether *pname* is used as an ERC-20 inside *body*. Pure. (#3527)"""
+    name = (pname or "").strip()
+    if not name or not body:
+        return False
+    escaped = re.escape(name)
+    for pattern in (_TOKEN_IFACE_CALL, _TOKEN_METHOD_CALL):
+        if re.search(pattern.format(name=escaped), body):
+            return True
+    return False
+
+
+def _body_after(text: str, start: int) -> str:
+    """The brace-balanced body that opens at or after *start*, or ``""``."""
+    brace = text.find("{", start - 1)
+    if brace == -1:
+        return ""
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace:i + 1]
+    return text[brace:]
+
+
 def find_injection(source_text: str) -> Injection | None:
     """Find where a token address can be injected. Pure.
 
@@ -586,8 +636,20 @@ def find_injection(source_text: str) -> Injection | None:
         if re.search(r"\b(view|pure)\b", mods):
             continue
         params = _split_params(raw)
+        body = _body_after(text, m.end())
         for i, (ptype, pname) in enumerate(params):
-            if ptype != "address" or not _TOKEN_PARAM.search(pname or ""):
+            if ptype != "address":
+                continue
+            # Name first, then USE-SITE evidence. A protocol that names its
+            # token parameter `u` (for underlying) and its cToken `c` — the
+            # reported target's `createMarket(address u, ..., address c, ...)`,
+            # two token addresses in one function — matches no name pattern,
+            # and the tool concluded "hard-wires its token: no external function
+            # takes an asset/token address", which is false twice over. A
+            # parameter cast to a token interface or called with an ERC-20
+            # method IS a token address, whatever it is called. (#3527)
+            if not (_TOKEN_PARAM.search(pname or "")
+                    or _used_as_token(body, pname)):
                 continue
             cand = Injection(
                 kind="param", function=name,
@@ -607,8 +669,12 @@ def find_injection(source_text: str) -> Injection | None:
     cm = _CTOR_RE.search(text)
     if cm:
         params = _split_params(cm.group(1))
+        ctor_body = _body_after(text, cm.end())
         for i, (ptype, pname) in enumerate(params):
-            if ptype == "address" and _TOKEN_PARAM.search(pname or ""):
+            if ptype == "address" and (
+                _TOKEN_PARAM.search(pname or "")
+                or _used_as_token(ctor_body, pname)
+            ):
                 return Injection(
                     kind="constructor",
                     ctor_types=tuple(t for t, _ in params), ctor_index=i,
@@ -1160,6 +1226,17 @@ def run_differential_harness(
     repo = Path(repo)
     matrix, matrix_source = resolve_token_compat(token_compat, composability)
     dimensions, routing = select_dimensions(matrix)
+    # Citing a source you have just described as empty gives the run an air of
+    # evidence it does not have: the artifact reported
+    # `matrixSource: p1_fingerprinting/token-compatibility.json` while its own
+    # routing note said that matrix "examined nothing", and a reader who checks
+    # only the source field concludes the run was routed. An empty upstream
+    # must qualify the claim, not support it. (#3527)
+    if matrix_source and not matrix_examined(matrix):
+        matrix_source = (
+            f"{matrix_source} (EMPTY: it examined nothing, so it did not route "
+            f"this run)"
+        )
     manifest = _Manifest(
         dimensions=list(dimensions), routing=routing, matrixSource=matrix_source,
     )
@@ -1216,10 +1293,19 @@ def run_differential_harness(
     else:
         injection = find_injection(source_text)
         if injection is None:
+            # State what was CHECKED, not a fact about the target. The old
+            # wording asserted "no external function takes an asset/token
+            # address" about a contract with two of them in one signature; a
+            # wrong reason is worse than no reason, because it forecloses the
+            # follow-up. (#3527)
             manifest.skippedReason = (
-                f"{target_contract} hard-wires its token: no external function "
-                "takes an asset/token address and the constructor takes none "
-                "either, so there is nothing to vary and no differential to run"
+                f"could not determine {target_contract}'s token interface: no "
+                f"external state-changing function and no constructor has an "
+                f"`address` parameter that is either NAMED for a token "
+                f"(asset/token/currency/erc20/underlying) or USED as one (cast "
+                f"to an ERC-20 interface, or called with transfer/transferFrom/"
+                f"approve/balanceOf) in its own body. Nothing was varied, so "
+                f"this is UNDECIDED, not 'the token is hard-wired'"
             )
         else:
             manifest.mocks = write_mocks(repo, dimensions)

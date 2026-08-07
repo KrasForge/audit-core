@@ -13,6 +13,7 @@
   "timeout": 0,
   "uncovered": 0,
   "mutationScore": 0,
+  "baselineTestsExecuted": 0,
   "mutants": [
     {
       "id": "",

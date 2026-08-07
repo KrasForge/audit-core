@@ -37,6 +37,11 @@ Off switch: ``AUDIT_CORE_PHASE_GATE=off`` in the environment, or the CLI's
 ``--allow-open-phases``. Both are per-invocation escape hatches for a
 deliberate partial run; neither suppresses a degrade stamp, and neither is
 recorded as closure — the phase stays open for the next command.
+
+Diagnostic mode: ``AUDIT_CORE_DIAGNOSTIC=1``. The gate does not apply to a
+scratch tree that exists for two minutes to isolate a framework bug, and every
+artifact such a run writes carries ``diagnostic: true`` so it can never be read
+as engagement output. See :func:`diagnostic_mode`. (#3505)
 """
 
 from __future__ import annotations
@@ -183,6 +188,58 @@ def gate_enabled() -> bool:
     return os.environ.get(_ENV, "on").strip().lower() not in {
         "0", "off", "false", "no", "",
     }
+
+
+#: Opt into diagnostic mode: no phase gate, and every artifact self-identifies.
+_DIAGNOSTIC_ENV = "AUDIT_CORE_DIAGNOSTIC"
+
+#: Stamped onto every artifact a diagnostic run writes.
+DIAGNOSTIC_KEY = "diagnostic"
+
+
+def diagnostic_mode() -> bool:
+    """Whether this invocation is a throwaway diagnostic, not an engagement.
+
+    Isolating a framework bug wants the cheapest possible technique: run the
+    same tool on the same bytes at a different path and see whether the
+    directory name alone changed the result. Two of the defects filed from one
+    run were confirmed exactly that way. The phase gate refused every such run
+    (``p0: not started; 13 open``) — correct for an engagement, wrong for a
+    two-minute scratch tree with no intent to produce artifacts anyone will
+    read. The available workaround, ``phase_waive(phase="p0", tool="*")``,
+    writes a waiver into a phase ledger — a real audit record — for a directory
+    that is about to be deleted. (#3505)
+
+    ``AUDIT_CORE_DIAGNOSTIC`` set to an on-ish value is the whole trigger. It is
+    deliberately explicit rather than inferred from the target's path: "under
+    the system temp directory" describes a scratch tree, but it also describes
+    a CI checkout and this repo's own test fixtures, and a heuristic that
+    silently disables the gate for those is a worse failure than the one it
+    fixes.
+
+    The gate exists to stop phase N+1 running on an unfinished phase N and it
+    stays. What changes is that skipping it is no longer free: every artifact a
+    diagnostic run writes carries ``diagnostic: true``, so its output can never
+    be mistaken for engagement output, and this cannot become a quiet way to
+    skip phases on a real target.
+    """
+    value = os.environ.get(_DIAGNOSTIC_ENV, "").strip().lower()
+    return bool(value) and value not in {"0", "off", "false", "no"}
+
+
+def stamp_diagnostic(data: dict) -> dict:
+    """Mark *data* as diagnostic output when this run is one. (#3505)
+
+    A no-op outside diagnostic mode, and a no-op for a non-``dict`` payload, so
+    it is safe to call from the artifact-write choke point unconditionally.
+    """
+    if not isinstance(data, dict) or not diagnostic_mode():
+        return data
+    if data.get(DIAGNOSTIC_KEY) is True:
+        return data
+    out = dict(data)
+    out[DIAGNOSTIC_KEY] = True
+    return out
 
 
 def _now() -> str:
@@ -439,7 +496,7 @@ def check_phase_order(tool: str, output_dir: Path) -> GateReport | None:
     Cheap by construction — one small JSON read — because it runs before every
     single tool call on both entrypoints.
     """
-    if not gate_enabled():
+    if not gate_enabled() or diagnostic_mode():
         return None
     phase = phase_of_tool(tool)
     if phase is None or phase == PHASES[0]:

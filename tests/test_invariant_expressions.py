@@ -383,3 +383,151 @@ class TestAWrongExpressionCanBeCorrected:
             inv, [{"invariantId": "acc-supply", "expression": ""}], replace=True)
         assert res["appliedCount"] == 0
         assert inv["accounting"][0]["expression"] == "Concrete(target).f()"
+
+
+# ── the all-insert call reaches invariants.json (#3506) ────────────────────
+
+#: The state `spec_reconstruction` leaves on a target it cannot extract from.
+_EMPTY_INVARIANTS = {
+    "accounting": [], "authorization": [], "lifecycle": [], "economic": [],
+    "coverageLimitation": "",
+}
+
+
+def _proposal(inv_id: str, expr: str) -> dict:
+    return {inv_id: {
+        "statement": f"property {inv_id}",
+        "expression": expr,
+        "category": "accounting",
+    }}
+
+
+class TestAnAllInsertCallIsPersisted:
+    """The write-back guard keyed on `rows`, the PRE-INSERT row count. But the
+    #3472 insert path exists to record invariants `spec_reconstruction` never
+    emitted, and the case where EVERY proposal is an insert is exactly the case
+    where it produced nothing -- so the guard suppressed the write precisely
+    when there was the most to write. 67 expressions were appended to the
+    in-memory dict, reported `applied: 67`, and discarded on return. (#3506)"""
+
+    def _run(self, tmp_path, invariants, proposals):
+        return apply_invariant_expressions(
+            invariants, proposals, output_dir=tmp_path)
+
+    def test_the_record_lands_on_disk_not_only_in_the_receipt(self, tmp_path):
+        inv = json.loads(json.dumps(_EMPTY_INVARIANTS))
+        result = self._run(tmp_path, inv, _proposal("INV-001", "a == b"))
+        assert result["appliedCount"] == 1
+
+        on_disk = json.loads((tmp_path / "invariants.json").read_text())
+        assert len(on_disk["accounting"]) == 1
+        record = on_disk["accounting"][0]
+        assert record["id"] == "INV-001"
+        assert record["expression"] == "a == b"
+        assert record["source"] == "auditor-derived"
+
+    def test_a_call_that_applied_nothing_still_writes_nothing(self, tmp_path):
+        # The guard's own intent is preserved exactly: an `invariants` that came
+        # back empty from an unreadable upstream must not overwrite a real
+        # invariants.json with `{}`.
+        (tmp_path / "invariants.json").write_text('{"accounting": [{"id": "X"}]}')
+        self._run(tmp_path, {}, {"INV-001": {"notes": "no expression"}})
+        kept = json.loads((tmp_path / "invariants.json").read_text())
+        assert kept["accounting"] == [{"id": "X"}]
+
+    def test_a_mixed_call_persists_both_halves(self, tmp_path):
+        inv = {"accounting": [
+            {"id": "INV-000", "description": "existing", "category": "accounting"},
+        ]}
+        self._run(tmp_path, inv, {
+            "INV-000": {"expression": "x > 0"},
+            "INV-001": {"statement": "new one", "expression": "y > 0",
+                        "category": "accounting"},
+        })
+        on_disk = json.loads((tmp_path / "invariants.json").read_text())
+        by_id = {r["id"]: r for r in on_disk["accounting"]}
+        assert by_id["INV-000"]["expression"] == "x > 0"
+        assert by_id["INV-001"]["expression"] == "y > 0"
+
+
+class TestTheReceiptAccumulatesAcrossCalls:
+    """Authoring 70 invariants in one call is not realistic, so splitting the
+    work is the normal workflow -- and each call truncated the previous one's
+    record. Combined with the write-back bug that was unrecoverable. (#3506)"""
+
+    def test_two_calls_both_survive(self, tmp_path):
+        inv = json.loads(json.dumps(_EMPTY_INVARIANTS))
+        apply_invariant_expressions(
+            inv, _proposal("INV-001", "a == b"), output_dir=tmp_path)
+        current = json.loads((tmp_path / "invariants.json").read_text())
+        apply_invariant_expressions(
+            current, _proposal("INV-002", "c == d"), output_dir=tmp_path)
+
+        receipt = json.loads(
+            (tmp_path / "invariant-expression-apply.json").read_text())
+        ids = sorted(e["invariantId"] for e in receipt["applied"])
+        assert ids == ["INV-001", "INV-002"]
+        assert receipt["appliedCount"] == 2
+
+        on_disk = json.loads((tmp_path / "invariants.json").read_text())
+        assert sorted(r["id"] for r in on_disk["accounting"]) == \
+            ["INV-001", "INV-002"]
+
+    def test_re_applying_one_id_supersedes_rather_than_duplicates(self, tmp_path):
+        inv = json.loads(json.dumps(_EMPTY_INVARIANTS))
+        apply_invariant_expressions(
+            inv, _proposal("INV-001", "a == b"), output_dir=tmp_path)
+        current = json.loads((tmp_path / "invariants.json").read_text())
+        apply_invariant_expressions(
+            current, {"INV-001": {"expression": "a >= b", "replace": True}},
+            output_dir=tmp_path)
+        receipt = json.loads(
+            (tmp_path / "invariant-expression-apply.json").read_text())
+        applied = [e for e in receipt["applied"] if e["invariantId"] == "INV-001"]
+        assert len(applied) == 1
+        assert applied[0]["expression"] == "a >= b"
+
+    def test_a_later_success_clears_the_earlier_skip(self, tmp_path):
+        inv = json.loads(json.dumps(_EMPTY_INVARIANTS))
+        apply_invariant_expressions(
+            inv, {"INV-001": {"notes": "still thinking"}}, output_dir=tmp_path)
+        receipt = json.loads(
+            (tmp_path / "invariant-expression-apply.json").read_text())
+        assert [e["invariantId"] for e in receipt["skipped"]] == ["INV-001"]
+
+        apply_invariant_expressions(
+            json.loads((tmp_path / "invariants.json").read_text())
+            if (tmp_path / "invariants.json").exists() else inv,
+            _proposal("INV-001", "a == b"), output_dir=tmp_path)
+        receipt = json.loads(
+            (tmp_path / "invariant-expression-apply.json").read_text())
+        assert receipt["skipped"] == []
+        assert [e["invariantId"] for e in receipt["applied"]] == ["INV-001"]
+
+    def test_an_unreadable_prior_receipt_does_not_break_the_call(self, tmp_path):
+        (tmp_path / "invariant-expression-apply.json").write_text("{not json")
+        inv = json.loads(json.dumps(_EMPTY_INVARIANTS))
+        result = apply_invariant_expressions(
+            inv, _proposal("INV-001", "a == b"), output_dir=tmp_path)
+        assert result["appliedCount"] == 1
+
+
+class TestPrepareTellsTheTwoEmptiesApart:
+    """"spec_reconstruction has not run" and "it ran and produced nothing" need
+    different next actions, and this asserted the first when the second was
+    true -- sending the auditor back to a step that had already run. (#3507)"""
+
+    def test_a_recorded_limitation_means_it_ran(self):
+        out = prepare_invariant_expression_tasks({
+            "accounting": [], "authorization": [], "lifecycle": [],
+            "economic": [],
+            "coverageLimitation": "no invariant was extracted in any category",
+        })
+        assert out["taskCount"] == 0
+        assert "RAN and extracted no invariant" in out["notes"]
+        assert "apply_invariant_expressions" in out["notes"]
+        assert "Run spec_reconstruction (p2) first" not in out["notes"]
+
+    def test_no_limitation_still_points_at_the_producer(self):
+        out = prepare_invariant_expression_tasks({"accounting": []})
+        assert "has most likely not run yet" in out["notes"]

@@ -286,16 +286,23 @@ def test_degraded_when_fixes_list_empty() -> None:
     assert rv.degraded is True
 
 
-def test_not_degraded_when_fixes_present(tmp_path: Path) -> None:
-    # A remediation with fixes produces a real review → NOT degraded, reads as
-    # before.
+def test_rows_without_assessment_are_still_degraded(tmp_path: Path) -> None:
+    """#3542 — `degraded = not fixes` measured the wrong thing.
+
+    This fixture is the reported shape: a fix row exists, and there is no
+    commit and no diff behind it, so nothing about it was assessed. A run with
+    37 of these came back `degraded: false` while every one of its 37 notes said
+    "nothing about this fix was assessed". A tool that assessed nothing is
+    degraded by definition, and the count of rows is not the measure of that.
+    """
     remediation = {"fixes": [
         {"findingId": "H-01", "commitHash": "", "status": "no-fix-found"},
     ]}
     rv = run_semi_automated_remediation(tmp_path, remediation)
     assert len(rv.reviews) == 1
-    assert rv.degraded is False
-    assert rv.to_dict()["degraded"] is False
+    assert rv.degraded is True
+    assert rv.to_dict()["degraded"] is True
+    assert "NONE was assessed" in rv.notes
 
 
 # ── #1770 production-file scoping of the 9B classifiers ────────────────────

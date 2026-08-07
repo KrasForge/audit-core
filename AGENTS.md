@@ -24,7 +24,7 @@ This file provides guidance to agents when working with code in this repository.
 
 ## Critical Gotchas
 1. **PYTHONPATH**: the MCP server needs `PYTHONPATH` to include the `src/` directory, or an editable install. See `docs/getting-started.md`.
-2. **Output directory**: the default is `audit-output/` in the target repo, not the current directory
+2. **Output directory**: the default is `<repo>-audit-output/`, a sibling of the target repo (not inside it, and not the current directory) — a source walk of the target must not be able to reach audit-core's own output (#3509)
 3. **Phase dependencies**: later phases depend on JSON artifacts from earlier phases, so check `audit-output/`
 4. **MCP server auth**: external MCP servers such as GitHub and Etherscan need API keys in the environment
 5. **Testing**: tests mock external tools extensively, and real tool execution needs the binaries installed

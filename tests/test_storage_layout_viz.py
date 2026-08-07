@@ -325,7 +325,8 @@ class TestRunStorageLayoutViz:
         )
         assert result.notes == "keep this"
         assert len(result.callGraphs) == 1
-        assert result.callGraphs[0]["tool"] == "surya"
+        # Re-hydrated into the model type this run produces (#3504).
+        assert result.to_dict()["callGraphs"][0]["tool"] == "surya"
 
     @patch(f"{MOD}.which", return_value=False)
     def test_no_tools_available(self, mock_w, tmp_path):
@@ -991,13 +992,15 @@ def test_orchestrator_preserves_all_unproduced_viz_fields(tmp_path):
         tmp_path, scope={}, environment={}, fingerprint={},
         existing_viz=existing, output_dir=tmp_path / "out", skip_tools=True,
     )
-    assert result.flattenedFiles == existing["flattenedFiles"]
-    assert result.cfgs == existing["cfgs"]
-    assert result.dfgs == existing["dfgs"]
-    assert result.decompilations == existing["decompilations"]
-    assert result.inheritanceGraphs == existing["inheritanceGraphs"]
-    assert result.sequenceDiagrams == existing["sequenceDiagrams"]
-    assert result.callGraphs == existing["callGraphs"]
+    # Carried forward and re-hydrated into the model type this run produces,
+    # so `to_dict` round-trips them the same way as a freshly produced entry.
+    # (#3504)
+    out = result.to_dict()
+    for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams",
+                "flattenedFiles", "cfgs", "dfgs", "decompilations"):
+        assert [e["tool"] for e in out[key]] == \
+            [e["tool"] for e in existing[key]], key
+    assert out["flattenedFiles"][0]["path"] == "flat/V.sol"
     assert result.notes == "keep this"
 
 
@@ -1014,8 +1017,9 @@ def test_soroban_path_preserves_unproduced_viz_fields(tmp_path):
         tmp_path, scope={}, environment={"framework": "soroban"},
         fingerprint={}, existing_viz=existing, output_dir=tmp_path / "out",
     )
-    assert result.flattenedFiles == existing["flattenedFiles"]
-    assert result.decompilations == existing["decompilations"]
+    out = result.to_dict()
+    assert [e["path"] for e in out["flattenedFiles"]] == ["flat/V.sol"]
+    assert [e["tool"] for e in out["decompilations"]] == ["heimdall"]
 
 
 # ── #3163: a source root outside the repo must degrade, not abort ──────────

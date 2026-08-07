@@ -152,7 +152,12 @@ def test_safe_target_yields_no_paths_but_records_why():
     assert res["profitableCount"] == 0
     assert res["paths"] == []
     assert res["patternsConsidered"] == _PATTERNS
-    assert any("no value sink" in lim for lim in res["coverageLimitations"])
+    # The message points at the FIX, not at the target: "no value sink" reads
+    # as a fact about the protocol, and on an accounting-bug target it is a fact
+    # about this estimator's price-manipulation assumptions. (#3533)
+    lims = res["coverageLimitations"]
+    assert any("no PRICED value sink" in lim for lim in lims)
+    assert any("No finding carries a passing PoC" in lim for lim in lims)
 
 
 def test_unprofitable_when_sink_smaller_than_gas():

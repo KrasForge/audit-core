@@ -192,8 +192,20 @@ _NON_SOURCE_DIRS = {
 
 
 #: Build output that is never in-scope source, on top of `_NON_SOURCE_DIRS`.
+#: `build` is Truffle's default and the conventional name for any hand-rolled
+#: build. Without it, generated Solidity `cp`'d there by a Makefile was treated
+#: as first-class source -- and on the target that reported this, the Makefile's
+#: own `clean_build_sol` rule `rm`s the very tree the findings were anchored to.
+#: (#3498)
 _BUILD_OUTPUT_DIRS = {"out", "cache", "artifacts", "typechain", "typechain-types",
-                      "coverage", ".git", "broadcast"}
+                      "coverage", ".git", "broadcast", "build"}
+
+#: The subset of `_NON_SOURCE_DIRS` that is unambiguous whatever the layout.
+#: `test`/`tests`/`script`/`scripts` are conventions a project may legitimately
+#: ignore: the reported target keeps ALL of its audited source under `test/`,
+#: which is where its own contest README links. Excluding those names is right
+#: by default and wrong when they are the only place source exists. (#3498)
+_ALWAYS_NON_SOURCE = {"lib", "node_modules", "mock", "mocks"}
 
 
 def _configured_source_dirs(repo: Path) -> list[str]:
@@ -234,12 +246,60 @@ def _configured_source_dirs(repo: Path) -> list[str]:
     return [d for d in dict.fromkeys(scoped) if d]
 
 
-def _excluded_sol(rel: str) -> bool:
+def _excluded_sol(rel: str, *, relaxed: bool = False) -> bool:
+    """Whether *rel* is out of scope. *relaxed* keeps only the unambiguous names.
+
+    The relaxed pass is the second chance a `test/`-rooted project gets: see
+    :func:`select_solidity_files`. (#3498)
+    """
     parts = {p.lower() for p in Path(rel).parts}
-    return bool(parts & _NON_SOURCE_DIRS or parts & _BUILD_OUTPUT_DIRS)
+    non_source = _ALWAYS_NON_SOURCE if relaxed else _NON_SOURCE_DIRS
+    return bool(parts & non_source or parts & _BUILD_OUTPUT_DIRS)
 
 
-def select_solidity_files(repo: Path) -> tuple[list[str], list[str]]:
+def _duplicate_of_excluded(
+    repo: Path, files: list[str], excluded: list[str],
+) -> list[tuple[str, str]]:
+    """``(selected, original)`` pairs where the selection is a generated COPY.
+
+    The general guard, and the one that catches this regardless of which
+    directory names are on which list. On the reported target every one of the
+    14 selected files was byte-identical to an excluded file with the same
+    basename, because the Makefile `cp`s `test/` into `build/`. That is a
+    generated duplicate, and preferring it anchors every finding to a path the
+    target's own `make clean` deletes. (#3498)
+    """
+    by_name: dict[str, list[str]] = {}
+    for rel in excluded:
+        by_name.setdefault(Path(rel).name, []).append(rel)
+    pairs: list[tuple[str, str]] = []
+    for rel in files:
+        # Only when the SELECTED copy is the generated one. Byte-equality alone
+        # does not say which side is the original, and getting the direction
+        # wrong is the same bug pointing the other way: it would exclude the
+        # audited file in favour of the build artefact. The build-output segment
+        # is what identifies the generated side.
+        if not _under_build_output(rel):
+            continue
+        for other in by_name.get(Path(rel).name, []):
+            if _under_build_output(other):
+                continue
+            try:
+                if (repo / rel).read_bytes() == (repo / other).read_bytes():
+                    pairs.append((rel, other))
+                    break
+            except OSError:
+                continue
+    return pairs
+
+
+def _under_build_output(rel: str) -> bool:
+    return bool({p.lower() for p in Path(rel).parts} & _BUILD_OUTPUT_DIRS)
+
+
+def select_solidity_files(
+    repo: Path, notes: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """``(in-scope .sol, excluded .sol)`` relative to *repo*.
 
     Excludes vendored deps (``lib/``), test/mock/script directories and build
@@ -279,7 +339,47 @@ def select_solidity_files(repo: Path) -> tuple[list[str], list[str]]:
             seen.add(rel)
             (excluded if _excluded_sol(rel) else files).append(rel)
 
-    return files, sorted(set(excluded) | _excluded_prefixes(repo))
+    # Still nothing: re-walk with only the unambiguous exclusions. A project
+    # whose canonical sources live under `test/` is not exotic, and the previous
+    # behaviour returned an EMPTY in-scope set for it -- or, worse, a non-empty
+    # one made entirely of a generated `build/` copy, which is what let the
+    # #2687 empty-scope guard pass while 100% of the audited code sat in
+    # `outOfScope`. (#3498)
+    relaxed = False
+    if not files:
+        for sol in sorted(repo.rglob("*.sol")):
+            try:
+                rel = str(sol.relative_to(repo))
+            except ValueError:
+                continue
+            if not _excluded_sol(rel, relaxed=True):
+                files.append(rel)
+                relaxed = True
+        if relaxed and notes is not None:
+            notes.append(
+                "no source was found outside the test/script directories, so "
+                "the selection was re-run with only the unambiguous exclusions "
+                "(lib, node_modules, mock, mocks). This project keeps its "
+                "audited source under one of those names")
+        if relaxed:
+            excluded = [e for e in excluded if e not in set(files)]
+
+    # A selection that is a byte-identical copy of what was rejected is a
+    # generated tree, whatever the directory is called. Prefer the original.
+    swapped = _duplicate_of_excluded(repo, files, excluded)
+    if swapped and len(swapped) * 2 >= len(files):
+        generated = {a for a, _ in swapped}
+        originals = [b for _, b in swapped]
+        files = [f for f in files if f not in generated] + originals
+        excluded = [e for e in excluded if e not in set(originals)]
+        excluded += sorted(generated)
+        if notes is not None:
+            notes.append(
+                f"{len(swapped)} selected file(s) were byte-identical copies of "
+                f"excluded files, so the selection is a GENERATED tree. Swapped "
+                f"to the originals (e.g. {swapped[0][0]} -> {swapped[0][1]})")
+
+    return sorted(set(files)), sorted(set(excluded) | _excluded_prefixes(repo))
 
 
 def _excluded_prefixes(repo: Path) -> set[str]:
@@ -859,9 +959,16 @@ def run_scope_recon(
         scope.inScope = in_files
         _log(f"found {len(in_files)} Rust/Soroban files in scope")
     else:
-        in_files, excluded = select_solidity_files(repo)
+        # The selection provenance is recorded, not discarded: a relaxed pass or
+        # a generated-tree swap both change WHICH files the whole audit runs
+        # against, and both used to happen silently. (#3498)
+        selection_notes: list[str] = []
+        in_files, excluded = select_solidity_files(repo, selection_notes)
         scope.inScope = in_files
         _log(f"found {len(in_files)} Solidity files in scope")
+        for note in selection_notes:
+            _log(note)
+            scope.notes = "; ".join(filter(None, [scope.notes, note]))
     # Record the exclusion decision instead of discarding it: p3
     # `standard_static_analyzers._build_filter_paths` reads `outOfScope` to build
     # slither's `--filter-paths`, so an empty list meant triage reported findings
@@ -894,14 +1001,17 @@ def run_scope_recon(
         scope.degraded = True
         # Half the recon resolved: the file set did, the build model did not.
         scope.completeness = 0.5
-        scope.notes = (
+        # Appended, never assigned: the selection-provenance notes above
+        # (a relaxed pass, a generated-tree swap) are what say WHICH files this
+        # audit runs against, and overwriting them loses that. (#3498)
+        scope.notes = "; ".join(filter(None, [scope.notes, (
             f"{len(in_files)} source file(s) found but no build config "
             f"(foundry.toml / hardhat.config.* / truffle-config.js / "
             f"brownie-config.yaml / ape-config.yaml) within "
             f"{_PROJECT_ROOT_MAX_DEPTH} directory level(s) of the repo root. "
             f"framework and dependencies are empty as a result. Pass the "
             f"directory that holds the build config as the repo, or add one."
-        )
+        )]))
         _log(scope.notes)
 
     # ── upgrade model heuristic ─────────────────────────────────────────

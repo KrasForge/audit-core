@@ -15,7 +15,9 @@
           "modifierGuard": "",
           "accessRole": "",
           "file": "",
-          "line": 0
+          "line": 0,
+          "kind": "",
+          "mutability": ""
         }
       ],
       "entryState": "",

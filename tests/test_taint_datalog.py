@@ -86,3 +86,44 @@ def test_run_taint_analysis_degrades_without_slither(tmp_path: Path) -> None:
     assert res["ran"] is False
     assert res["skippedReason"]
     assert res["flows"] == []
+
+
+# ── an empty graph is not a naming problem (#3516) ─────────────────────────
+
+class TestTheDiagnosisBranchesOnTheGraph:
+    """The calling convention here is strict and easy to get wrong, which makes
+    a convention-blaming message extremely credible -- and it is exactly what an
+    operator acts on. On a run where slither compiled 0 contracts they rewrite
+    correct arguments, try both forms, and still get UNDECIDED."""
+
+    def _note(self, graph_size, sample=()):
+        from audit_core.phases.p3_automated_triage.taint_datalog import (
+            unmatched_name_note,
+        )
+        return unmatched_name_note(
+            ["a"], ["Swivel.filled"], graph_size, list(sample))
+
+    def test_an_empty_graph_names_the_empty_graph(self):
+        note = self._note(0)
+        assert "dependency graph is EMPTY" in note
+        assert "compiled 0 contracts" in note
+        assert "not a naming problem" in note
+
+    def test_an_empty_graph_does_not_blame_the_convention(self):
+        assert "must be bare" not in self._note(0)
+
+    def test_a_populated_graph_keeps_the_convention_message(self):
+        assert "must be bare" in self._note(12, ["Swivel.fills", "a", "m"])
+
+    def test_a_populated_graph_lists_names_it_does_contain(self):
+        # Showing the available names turns a guess into a lookup.
+        assert "Swivel.fills" in self._note(12, ["Swivel.fills", "a", "m"])
+
+    def test_an_absent_graph_size_falls_back_to_the_convention(self):
+        assert "must be bare" in self._note(None)
+
+    def test_nothing_unmatched_says_nothing(self):
+        from audit_core.phases.p3_automated_triage.taint_datalog import (
+            unmatched_name_note,
+        )
+        assert unmatched_name_note([], [], 0) == ""

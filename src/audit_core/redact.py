@@ -139,6 +139,134 @@ def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
     return _repl
 
 
+#: The left-hand side of a Solidity compile-time constant of type ``bytes32``,
+#: ending at the ``=``. Any visibility/mutability order is accepted, and the
+#: value may sit on the next line.
+_BYTES32_CONSTANT_LHS = re.compile(
+    r"\bbytes32\b[^;=\n]*\b(?:constant|immutable)\b[^;=\n]*=\s*$"
+)
+
+
+#: 64-hex values proven public by provenance: each appears verbatim in a file
+#: the engagement listed as in scope, so it ships with the report and is baked
+#: into deployed bytecode. Seeded by :func:`learn_public_constants`. (#3537)
+_PUBLIC_CONSTANTS: set[str] = set()
+
+#: Where every value this module masked was masked, appended as it happens.
+#: The guard used to redact SILENTLY, which is how four EIP-712 typehashes
+#: reached a client deliverable as ``[REDACTED]`` while `report_validation`
+#: passed 37/37 and nothing said the evidence had been removed. (#3537)
+_MASK_LOG: list[dict] = []
+
+#: A 64-hex literal, for harvesting in-scope source.
+_HEX64_RE = re.compile(r"\b(?:0[xX])?([0-9a-fA-F]{64})\b")
+
+
+def learn_public_constants(sources: object) -> int:
+    """Record every 64-hex literal that appears in in-scope source. (#3537)
+
+    A ``bytes32`` typehash cannot be a secret: it is a compile-time constant
+    baked into deployed bytecode, recoverable by anyone with the address, and it
+    is quoted verbatim from source that ships with the report. Masking it does
+    not protect anything — it destroys the finding.
+
+    #3500 exempted the ``bytes32 … constant = <lit>`` *declaration site*, which
+    is the right rule where the declaration is visible. It is not visible in a
+    report: ``report.md`` quotes the value inside a fenced block, next to prose,
+    with no declaration in sight, so all four typehashes came out
+    ``[REDACTED]`` across 28 files including the deliverable. One write-up read
+    "PERMIT_TYPEHASH … is ``[REDACTED]`` rather than the canonical
+    ``[REDACTED]``" — asserting a difference between two values it refuses to
+    show — and its recommendation degraded to an instruction the client cannot
+    follow.
+
+    Provenance settles it exactly rather than heuristically: a value that is
+    already in the shipped source is public wherever it is later quoted. Pass
+    ``[(path, text), …]`` (what ``gather_sources`` returns) or an iterable of
+    source strings. Returns how many distinct constants were learned.
+    """
+    before = len(_PUBLIC_CONSTANTS)
+    rows = sources if isinstance(sources, (list, tuple)) else []
+    for row in rows:
+        text = row[1] if isinstance(row, (list, tuple)) and len(row) > 1 else row
+        if not isinstance(text, str):
+            continue
+        for m in _HEX64_RE.finditer(text):
+            _PUBLIC_CONSTANTS.add(m.group(1).lower())
+    return len(_PUBLIC_CONSTANTS) - before
+
+
+def forget_public_constants() -> None:
+    """Clear the provenance allowlist. One engagement's source is not another's."""
+    _PUBLIC_CONSTANTS.clear()
+
+
+def redaction_log() -> list[dict]:
+    """Every masking this module performed: ``[{rule, sample, context}]``.
+
+    Read it after producing an outward-facing artefact. A guard that redacts
+    silently turns a destroyed finding into a clean-looking report — on one run
+    `report_validation` passed 37/37 over a deliverable whose central evidence
+    had been masked out. (#3537)
+    """
+    return list(_MASK_LOG)
+
+
+def clear_redaction_log() -> None:
+    """Reset the log. Call before redacting an artefact you intend to inspect."""
+    _MASK_LOG.clear()
+
+
+def _note_mask(rule: str, match: re.Match[str]) -> None:
+    """Record one masking, with just enough context to locate it."""
+    raw = match.group(0)
+    _MASK_LOG.append({
+        "rule": rule,
+        # Never the whole secret: enough to find the site, not to reconstruct it.
+        "sample": f"{raw[:6]}…{raw[-4:]}" if len(raw) > 12 else "…",
+        "context": match.string[
+            max(0, match.start() - 60):match.start()].replace("\n", " ")[-60:],
+    })
+
+
+def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
+    """Mask a bare 64-hex value, except as a ``bytes32 constant``'s. (#3500)
+
+    A ``bytes32`` literal and a private key are the same shape, so the pattern
+    cannot separate them on lexical form. The distinguishing signal is
+    *syntactic position*: a 64-hex value on the right of a ``constant`` or
+    ``immutable`` declaration is a compile-time commitment baked into the
+    deployed bytecode. It is public by construction and cannot be a secret — a
+    private key is never a ``constant`` in audited source.
+
+    The ``_CODE_SPAN_RE`` fence exemption does not cover this and should not:
+    it suppresses only the ``name = value`` *heuristic*, because a real secret
+    pasted into a fenced block is still a real secret. ``skeleton.md`` does
+    render inside a ```` ```solidity ```` fence, and the rule fired anyway — as
+    designed.
+
+    This mattered because ``skeleton.md`` is documented as the thing to read
+    *instead of* the source. On one engagement all four EIP-712 typehash
+    constants came out ``[REDACTED]`` while the comment stating the type string
+    they are the keccak of was rendered in full — removing exactly the operand
+    needed to check one against the other. One of them was wrong (a trailing
+    comma in the preimage, so ``permit`` rejected every conformant signature),
+    and catching it is a five-second comparison the skeleton had made
+    impossible.
+    """
+    # Provenance first: a value already present in in-scope source is public
+    # wherever it is later quoted, including a fenced block in `report.md` with
+    # no declaration anywhere near it. That is the case the declaration-site
+    # rule below structurally cannot see. (#3537)
+    digits = match.group(0).lower().removeprefix("0x")
+    if digits in _PUBLIC_CONSTANTS:
+        return match.group(0)
+    before = match.string[max(0, match.start() - 240):match.start()]
+    if _BYTES32_CONSTANT_LHS.search(before):
+        return match.group(0)
+    return _MASK
+
+
 # RPC endpoints reach providers over HTTP(S) *and* WebSocket (ws/wss) — the same
 # API key rides in the URL either way, and the monitoring/dynamic phases use wss
 # subscription endpoints — so every RPC-URL rule matches all four schemes. Kept
@@ -338,7 +466,7 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # word boundary), leaking the key.
     (
         re.compile(r"\b(?:0[xX])?[0-9a-fA-F]{64}\b"),
-        _MASK,
+        _mask_unless_bytes32_constant,
     ),
     # Seed mnemonic: a maximal run of 12+ short words (validated in the replacer
     # to a plausible BIP-39 length). Case-insensitive and comma-tolerant so a
@@ -369,8 +497,28 @@ def _apply(text: str, *, skip_heuristic: bool) -> str:
     for pattern, replacement in _RULES:
         if skip_heuristic and _is_heuristic(replacement):
             continue
-        result = pattern.sub(replacement, result)
+        # Every rule logs, not just the hex64 one. A partial log is worse than
+        # none: "nothing was masked" is exactly the claim that let four
+        # typehashes reach a client deliverable as `[REDACTED]`. (#3537)
+        def _logged(m: re.Match[str], _repl=replacement, _pat=pattern) -> str:
+            out = _repl(m) if callable(_repl) else _repl
+            if out != m.group(0):
+                _note_mask(_rule_name(_pat, _repl), m)
+            return out
+
+        result = pattern.sub(_logged, result)
     return result
+
+
+def _rule_name(pattern: re.Pattern[str], replacement: object) -> str:
+    """A short, stable label for the rule that fired."""
+    if replacement is _mask_unless_bytes32_constant:
+        return "hex64-private-key"
+    if _is_heuristic(replacement):
+        return "assignment-heuristic"
+    if callable(replacement):
+        return getattr(replacement, "__name__", "callable").lstrip("_")
+    return f"pattern:{pattern.pattern[:40]}"
 
 
 def redact(text: str) -> Redacted:

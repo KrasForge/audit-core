@@ -350,10 +350,18 @@ def _poc_to_text(poc: object) -> str:
     expectedOutput}`` dict is rendered as those parts so the path and the
     reproduce command survive into the report — forwarding only ``file`` (as
     8A did) dropped the command every renderer looks for.
+
+    A record still flagged ``scaffold`` yields **nothing**. p6 sets that flag
+    when the file it names still holds the not-implemented sentinel, and it was
+    honest in the artefact — but the renderer forwarded the path anyway, so a
+    report would have shown 67 sentinel stubs presented as proofs. The flag
+    already exists; this is the renderer honouring it. (#3532)
     """
     if isinstance(poc, str):
         return poc.strip()
     if not isinstance(poc, dict):
+        return ""
+    if poc.get("scaffold"):
         return ""
     parts = [
         str(poc.get(key) or "").strip()

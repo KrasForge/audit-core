@@ -106,6 +106,7 @@ def prepare_finding_proposal_tasks(
     *,
     max_tasks: int = 40,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> dict:
     """Prepare the Phase-4 finding-proposal tasks (posture-B *prepare* step).
 
@@ -113,8 +114,16 @@ def prepare_finding_proposal_tasks(
     (highest priority first) and the relevant 4B attack-checklist cells, capped
     to *max_tasks*. Writes ``finding-proposal-tasks.json`` when *output_dir* is
     given.
+
+    *scope* validates the anchors this step INHERITS. A task whose target is a
+    path the engagement excluded is a wiring bug upstream, and on one target it
+    reached 40 of 40 tasks before anyone noticed — every finding proposal in the
+    phase addressed to a `make`-generated duplicate that the target's own
+    Makefile deletes. Refusing to emit it surfaces the bug at the first task
+    rather than the fortieth. (#3521)
     """
     tasks: list[FindingProposalTask] = []
+    excluded_targets: list[str] = []
 
     # 1. Risk-ordered synthesis leads (the auditor's actual work queue).
     leads = review_prep.get("synthesisLeads") if isinstance(review_prep, dict) else None
@@ -141,10 +150,14 @@ def prepare_finding_proposal_tasks(
     for j, cell in enumerate(checklist or []):
         if not isinstance(cell, dict) or not cell.get("relevant"):
             continue
+        target = str(cell.get("contract", ""))
+        if _is_excluded(target, scope):
+            excluded_targets.append(target)
+            continue
         tasks.append(FindingProposalTask(
             taskId=f"checklist-{j}",
             kind="checklist",
-            target=str(cell.get("contract", "")),
+            target=target,
             objective=str(cell.get("objectiveLabel", "")),
             priority=0,
             context={"objective": cell.get("objective"),
@@ -166,6 +179,15 @@ def prepare_finding_proposal_tasks(
             "no review leads or relevant attack-checklist cells found: run 4A "
             "review-prep and 4B review-workspace first"
         )
+    if excluded_targets:
+        dropped = sorted(set(excluded_targets))
+        note += (
+            f". {len(excluded_targets)} checklist cell(s) were NOT turned into "
+            f"tasks because their target is listed in scope.outOfScope: "
+            + ", ".join(dropped[:5]) + (", …" if len(dropped) > 5 else "")
+            + ". That is an upstream wiring bug, not an empty checklist: "
+            "re-run review_workspace against the in-scope tree"
+        )
     _log(note)
 
     result = FindingProposalTasks(
@@ -176,6 +198,18 @@ def prepare_finding_proposal_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+
+def _is_excluded(target: str, scope: dict | None) -> bool:
+    """Whether *target* names a path the engagement listed out of scope. (#3521)"""
+    if not target or not scope:
+        return False
+    text = str(target).replace("\\", "/")
+    return any(
+        str(entry or "").strip().replace("\\", "/") in text
+        for entry in (scope.get("outOfScope") or []) if str(entry or "").strip()
+    )
 
 
 def _any_text(p: dict, keys: tuple[str, ...]) -> bool:

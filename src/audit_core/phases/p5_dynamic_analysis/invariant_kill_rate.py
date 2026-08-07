@@ -519,10 +519,17 @@ def run_invariant_kill_rate(
 
     baseline, error = _run_harness(repo, match_path)
     if error or not baseline:
+        # The empty-baseline case IS the #3530 gate: a `--match-path` that
+        # selects nothing leaves every mutant "passing", which would score as
+        # 100% survival. Refusing here is what keeps that from reading as a
+        # measured 0% kill-rate for the derivation layer.
         return _unmeasured(
             "planned",
-            "the baseline harness run produced no per-test results"
-            + (f" ({error})" if error else ""))
+            "the baseline harness run executed 0 tests, so no mutant could be "
+            "distinguished from the original and every one would read as "
+            "surviving"
+            + (f" ({error})" if error else
+               f" (`--match-path {match_path}` matched no test)"))
 
     scored_props, excluded = scorable_properties(props, baseline)
     if not scored_props:
@@ -569,6 +576,7 @@ def run_invariant_kill_rate(
         f"generated invariants killed {killed} of {executed} executed mutant(s)"
         + (f" ({rate:.1%})" if rate is not None else "")
         + f"; {len(scored_props)} of {len(props)} invariant(s) were scorable"
+        + f", over a baseline of {len(baseline)} executed harness test(s)"
     )
     if len(mutants) > executed:
         notes += (
@@ -594,6 +602,7 @@ def run_invariant_kill_rate(
         mutantsPlanned=len(mutants),
         mutantsScored=executed,
         mutantsKilled=killed,
+        baselineTestsExecuted=len(baseline),
         invariantKillRate=rate,
         perMutant=plan,
         perInvariant=[

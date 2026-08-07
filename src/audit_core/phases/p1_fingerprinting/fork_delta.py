@@ -1034,15 +1034,23 @@ def review_order(scored: list[ScoredHunk]) -> list[str]:
 
 def run_fork_delta(
     sources: list[tuple[str, str]], boost_files: frozenset[str] = frozenset(),
+    *, engagement_date: str = "",
 ) -> dict:
     """Assemble the ``fork-delta.json`` artefact for a set of source files.
 
     Each matched file becomes a ``forks[]`` entry with its base identification
     and classified, risk-scored ``changedHunks``. Files whose base has no
-    vendored snapshot are still reported (identification succeeds) but carry no
-    hunks; body-less files (interfaces, purely abstract declarations) are not
-    forks and are skipped (#2860). A global ``reviewOrder`` ranks every hunk
-    across files, so the single highest-risk change to read first is at the top.
+    vendored snapshot are still reported (identification succeeds) but carry a
+    ``skippedReason`` instead of an empty hunk list; body-less files (interfaces,
+    purely abstract declarations) are not forks and are skipped (#2860). A global
+    ``reviewOrder`` ranks every hunk across files, so the single highest-risk
+    change to read first is at the top.
+
+    *engagement_date* is ``scope.json``'s engagement date (``YYYY-MM-DD``). The
+    registry's tag is recorded against it so a base that postdates the
+    engagement is visible rather than assumed: diffing a September-2021 contest
+    against OpenZeppelin 4.9 attributes two years of unrelated upstream
+    evolution to the fork author. (#3503)
     """
     forks: list[dict] = []
     scored_all: list[ScoredHunk] = []
@@ -1050,6 +1058,9 @@ def run_fork_delta(
     #: no selectors or no implementation never reaches the matcher, so counting
     #: `sources` would overstate what "0 forks" was decided over.
     considered = 0
+    #: Identified bases whose diff could not be computed. Kept apart from
+    #: `forks` with hunks: the two are opposite conclusions.
+    undiffed: list[str] = []
 
     for path, text in sources:
         selectors = extract_selectors(text)
@@ -1070,7 +1081,25 @@ def run_fork_delta(
         entry["file"] = path
         entry["snapshotAvailable"] = base_text is not None
         entry["baseSourcePath"] = _base_path(match)
-        entry["changedHunks"] = [s.to_dict() for s in scored]
+        if base_text is None:
+            # "Base identified, diff unavailable" and "this fork has no changes"
+            # are OPPOSITE conclusions, and `changedHunks: []` beside
+            # `confidence: 1.0` renders the second one. The premise of this tool
+            # is "the bug lives in the diff", so an empty diff at full confidence
+            # reads as a verified-identical fork and takes the file off the
+            # review queue. Omit the key rather than write the empty list, and
+            # say why. (#3503)
+            entry["skippedReason"] = (
+                f"base identified as {match.fork_base}@{match.version}/"
+                f"{match.base_contract}, but no upstream snapshot is available, "
+                f"so no diff was computed. This is NOT 'no changes': the fork "
+                f"has not been compared. Vendor the base source under "
+                f"{_base_path(match)} or allow the fetch to run"
+            )
+            undiffed.append(path)
+        else:
+            entry["changedHunks"] = [s.to_dict() for s in scored]
+        entry.update(_version_caveat(match, engagement_date))
         forks.append(entry)
 
     scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
@@ -1102,7 +1131,65 @@ def run_fork_delta(
             "(interface or purely abstract) or exposes no selector. Nothing was "
             "compared against the registry. UNKNOWN, not clean"
         )
+    elif undiffed:
+        # `reviewOrder` is the field a consumer skims, and an empty one reads as
+        # "nothing to review here". Say plainly that the queue is empty because
+        # the diff was never taken, not because the fork is unchanged. (#3503)
+        result["coverageLimitation"] = (
+            f"{len(undiffed)} of {len(forks)} identified fork(s) have no "
+            f"upstream snapshot, so no diff was computed for them: "
+            f"{', '.join(sorted(undiffed)[:5])}"
+            f"{' …' if len(undiffed) > 5 else ''}. An empty reviewOrder here "
+            f"means 'not compared', NOT 'unchanged'"
+        )
     return result
+
+
+def _version_caveat(match: ForkMatch, engagement_date: str) -> dict:
+    """Record which upstream tag the delta is taken against. (#3503)
+
+    The registry ships one curated tag per base. Diffing a September-2021
+    contest against OpenZeppelin 4.9 attributes two years of unrelated upstream
+    evolution to the fork author — the 4.3-era deltas that actually matter there
+    (`_beforeTokenTransfer`/`_afterTokenTransfer` leaving `_transfer`/`_mint`/
+    `_burn`, `unchecked` blocks dropped) get lost in the noise. The engagement
+    date is in scope.json, so when the registry's tag postdates it, say so.
+
+    Preference, not a refusal: a stale-by-construction diff is still far more
+    useful than none, provided the reader knows which tag produced it.
+    """
+    out: dict = {"diffedAgainstTag": f"{match.fork_base}@{match.version}"}
+    year = _release_year(match.version)
+    engagement_year = _year_of(engagement_date)
+    if year and engagement_year and year > engagement_year:
+        out["versionCaveat"] = (
+            f"the registry's curated tag for {match.fork_base} is "
+            f"{match.version}, which postdates the engagement "
+            f"({engagement_date}). Upstream changes made after the engagement "
+            f"will appear in this diff as if the fork author made them"
+        )
+    return out
+
+
+#: A base "version" is a tag, a semver, or a commit sha. Only the first two
+#: carry a comparable date, and only through the registry's own release map.
+_RELEASE_YEARS: dict[str, int] = {
+    # OpenZeppelin minor releases, the only base with a version-to-date mapping
+    # worth hard-coding: every other entry in the registry is pinned to a
+    # commit. Extend alongside the registry.
+    "4.0": 2021, "4.1": 2021, "4.2": 2021, "4.3": 2021, "4.4": 2021,
+    "4.5": 2022, "4.6": 2022, "4.7": 2022, "4.8": 2022,
+    "4.9": 2023, "5.0": 2023, "5.1": 2024, "5.2": 2025,
+}
+
+
+def _release_year(version: str) -> int:
+    return _RELEASE_YEARS.get(str(version).strip(), 0)
+
+
+def _year_of(date: str) -> int:
+    head = str(date or "").strip()[:4]
+    return int(head) if head.isdigit() else 0
 
 
 def _base_path(match: ForkMatch) -> str:

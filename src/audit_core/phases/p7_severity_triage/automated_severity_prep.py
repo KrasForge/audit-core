@@ -18,6 +18,7 @@ from pathlib import Path
 
 from audit_core import severity_rubrics
 from audit_core.confidence import compute_confidence
+from audit_core.dedup import locus_fingerprint
 from audit_core.exploit_chaining import rich_tokens
 from audit_core.known_issues import build_known_issue_store
 from audit_core.models import (
@@ -1106,12 +1107,85 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / union if union else 0.0
 
 
+#: Below this, a match is not plausible enough to act on and reporting it is
+#: worse than reporting nothing: a wrong `closestMatch` at a believable score
+#: invites a reviewer to merge two unrelated findings. On one run it scored an
+#: unrelated ERC-20 return-value bug at 0.564 against the audit's Critical
+#: memory-aliasing finding and proposed merging them. (#3536)
+_DUP_REPORT_FLOOR = 0.5
+
+
+#: A qualified call site: ``LendingPool.withdrawCollateral``.
+_CALL_SITE_RE = re.compile(r"\b([A-Z]\w+)\.(\w+)")
+
+#: A file and a nearby identifier in one free-text locus, e.g.
+#: ``Vault.sol deposit`` — the shape a historical corpus entry carries.
+_FILE_THEN_FN_RE = re.compile(
+    r"([\w./\\-]+\.(?:sol|vy|rs|cairo|move|sw))[\s:#]+([A-Za-z_]\w*)")
+
+
+def dup_locus(finding: dict) -> str:
+    """The code locus duplicate scoring keys on. Pure. (#3536)
+
+    ``dedup.locus_fingerprint`` first — file + function + classification, the
+    key #1305/#3451 settled. Its inputs are only present when a producer filled
+    a ``file``/``function`` field, and the records this compares are written by
+    several producers that each say it differently: a p6 validated finding
+    carries the locus as a ``callSequence`` entry
+    (``LendingPool.withdrawCollateral``), a historical corpus entry as free text
+    (``Vault.sol deposit``). Both are loci. Falling through to none of them means
+    scoring on title text, which is the signal that invented duplicates across
+    unrelated contracts and missed the real ones.
+    """
+    if not isinstance(finding, dict):
+        return ""
+    # `locus_fingerprint` folds the classification into its key. Here that would
+    # double-count it, since `_dup_similarity` already scores class agreement as
+    # its own term — so take the file::function part and leave the class to the
+    # term that measures it.
+    fingerprint = locus_fingerprint(finding)
+    if fingerprint:
+        return "::".join(fingerprint.split("::")[:2])
+    blob = " ".join([
+        " ".join(_str_list(finding.get("callSequence"))),
+        str(finding.get("affectedFunction") or ""),
+        str(finding.get("affectedCode") or ""),
+        str(finding.get("location") or ""),
+    ])
+    m = _FILE_THEN_FN_RE.search(blob)
+    if m:
+        base = re.split(r"[\\/]", m.group(1))[-1]
+        return f"{base}::{m.group(2)}".lower()
+    m = _CALL_SITE_RE.search(blob)
+    return f"{m.group(1)}.{m.group(2)}".lower() if m else ""
+
+
 def _dup_similarity(
     cls_a: str, tokens_a: set[str], cls_b: str, tokens_b: set[str],
+    locus_a: str = "", locus_b: str = "",
 ) -> float:
-    """Weighted blend of classification equality and token Jaccard overlap."""
+    """How likely two findings are the same bug.
+
+    **Locus first, then root cause, then title tokens as a tiebreaker.** Title
+    text finds findings that are *described* similarly; a duplicate is one that
+    shares a mechanism and a locus, and lane specialists write the same bug up
+    in quite different language — which is exactly why it needs detecting. The
+    old 50/50 classification-and-tokens blend had no locus term at all, so it
+    invented duplicates across unrelated contracts and missed 12 genuine
+    clusters that had to be collapsed by hand. Both fields were already
+    recorded. (#3536)
+
+    A shared locus is decisive on its own; without one the score cannot pass
+    ``_DUP_REPORT_FLOOR`` on class agreement plus perfect token overlap, so a
+    locus-less pair is never promoted to a reportable match.
+    """
     cls_match = 1.0 if cls_a and cls_b and cls_a == cls_b else 0.0
-    return 0.5 * cls_match + 0.5 * _jaccard(tokens_a, tokens_b)
+    tokens = _jaccard(tokens_a, tokens_b)
+    if locus_a and locus_b and locus_a == locus_b:
+        # Same file, function and classification. The remainder is only there to
+        # rank several same-locus candidates against each other.
+        return 0.7 + 0.2 * cls_match + 0.1 * tokens
+    return 0.25 * cls_match + 0.2 * tokens
 
 
 def _str_list(value: object) -> list[str]:
@@ -1203,6 +1277,9 @@ def score_duplicate_likelihood(
         # side (the residual #1181 asymmetry). Fall back to the prep title when
         # the original finding is missing.
         my_cls, my_tokens = _finding_dup_signals(orig or {"title": spf.title})
+        # The locus is the primary signal (#3536). It was recorded all along and
+        # never used, so scoring ran on title text alone.
+        my_locus = dup_locus(orig) if orig else ""
 
         best_score = 0.0
         best_match = ""
@@ -1214,7 +1291,9 @@ def score_duplicate_likelihood(
             if not isinstance(entry, dict):
                 continue
             e_cls, e_tokens = _finding_dup_signals(entry)
-            score = _dup_similarity(my_cls, my_tokens, e_cls, e_tokens)
+            score = _dup_similarity(
+                my_cls, my_tokens, e_cls, e_tokens,
+                my_locus, dup_locus(entry))
             if score > best_score:
                 best_score = score
                 best_match = entry.get("title") or entry.get("id") or ""
@@ -1226,7 +1305,9 @@ def score_duplicate_likelihood(
             if oid == spf.findingId:
                 continue
             o_cls, o_tokens = _finding_dup_signals(other)
-            score = _dup_similarity(my_cls, my_tokens, o_cls, o_tokens)
+            score = _dup_similarity(
+                my_cls, my_tokens, o_cls, o_tokens,
+                my_locus, dup_locus(other))
             if score > best_score:
                 best_score = score
                 best_match = other.get("title") or oid
@@ -1260,6 +1341,20 @@ def score_duplicate_likelihood(
             band = "low"
         else:
             band = "none"
+
+        # Below the floor, report the SCORE but not the match. A named
+        # `closestMatch` is an invitation to merge, and a wrong one at a
+        # believable number is worse output than none: on one run an unrelated
+        # ERC-20 return-value bug was proposed at 0.564 as the closest match for
+        # the audit's Critical memory-aliasing finding. The same goes for
+        # `knownPattern` — an unrelated pattern string ("division before
+        # multiplication") lends the match an authority it has not earned.
+        # (#3536)
+        if best_score < _DUP_REPORT_FLOOR:
+            best_match = ""
+            best_source = ""
+            known_pattern = ""
+            prior_ref = ""
 
         spf.duplicateLikelihood = DuplicateLikelihood(
             score=round(best_score, 3),

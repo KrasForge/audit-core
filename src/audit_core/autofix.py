@@ -103,4 +103,16 @@ STDLIB: tuple[RewriteRule, ...] = (
         rewrite=":[tok].safeTransfer(:[to], :[amt]);",
         description="Use SafeERC20.safeTransfer for non-standard tokens.",
     ),
+    # `transferFrom` is where allowance-based theft lives, and it was not
+    # covered: on one target the patch rewrote 8 `transfer` sites already
+    # bounded by the integrating protocol and left untouched the single
+    # `transferFrom` whose discarded return value lets an attacker with zero
+    # balance and zero allowance take a maker's entire signed order. An
+    # unchecked-return finding is normally raised across both. (#3543)
+    RewriteRule(
+        id="unsafe-to-safe-transfer-from",
+        match=":[tok].transferFrom(:[from], :[to], :[amt]);",
+        rewrite=":[tok].safeTransferFrom(:[from], :[to], :[amt]);",
+        description="Use SafeERC20.safeTransferFrom for non-standard tokens.",
+    ),
 )

@@ -129,8 +129,7 @@ def prepare_invariant_expression_tasks(
         f"{already} already carry one"
         if tasks else
         (f"all {already} invariant(s) already carry an expression"
-         if already else
-         "no invariants found. Run spec_reconstruction (p2) first")
+         if already else _no_invariants_note(invariants))
     )
     _log(note)
     result = InvariantExpressionTasks(
@@ -142,6 +141,33 @@ def prepare_invariant_expression_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+def _no_invariants_note(invariants: object) -> str:
+    """Why there is nothing to encode — the two cases, told apart. (#3507)
+
+    "spec_reconstruction has not run" and "spec_reconstruction ran and produced
+    nothing" need different next actions, and this asserted the first when the
+    second was true: on one target the advice sent the auditor back to a step
+    that had already run, successfully, moments earlier. `coverageLimitation` is
+    what distinguishes them — `spec_reconstruction` now always records why an
+    empty extraction is empty (#3507), so its presence means the producer ran.
+    """
+    limitation = ""
+    if isinstance(invariants, dict):
+        limitation = str(invariants.get("coverageLimitation") or "").strip()
+    if limitation:
+        return (
+            "spec_reconstruction RAN and extracted no invariant. Re-running it "
+            "will not change that. Author them by hand with "
+            "apply_invariant_expressions, which records a new invariant when "
+            "the proposal carries a statement and an expression. Its reason "
+            f"was: {limitation}"
+        )
+    return (
+        "no invariants found, and no coverageLimitation recorded, so "
+        "spec_reconstruction (p2) has most likely not run yet. Run it first"
+    )
 
 
 def _normalise(proposals: object) -> dict[str, dict]:
@@ -328,7 +354,14 @@ def apply_invariant_expressions(
     if output_dir is not None:
         out = output_dir / "invariant-expression-apply.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
+        # MERGE the receipt by invariantId rather than replacing it. Authoring 70
+        # invariants in one call is not realistic, so splitting the work across
+        # calls is the normal workflow — and each call used to truncate the
+        # previous one's record. Combined with the write-back bug below that was
+        # unrecoverable: the invariants never reached invariants.json, and the
+        # only other copy was overwritten by the next call. (#3506)
+        merged = _merge_receipt(_read_json(out), result.to_dict())
+        atomic_write_text(out, json.dumps(merged, indent=2) + "\n")
         # The point of `apply` is that the *invariants* now carry expressions,
         # so write the updated artefact back, not only the receipt.
         #
@@ -342,7 +375,71 @@ def apply_invariant_expressions(
         # Nothing to apply means nothing to write: an `invariants` that came
         # back empty (an absent or unreadable upstream) would otherwise overwrite
         # a real invariants.json with `{}`.
+        #
+        # The guard used to key on `rows`, the PRE-INSERT row count. But the
+        # #3472 insert path exists to record invariants `spec_reconstruction`
+        # never emitted, and the case where every proposal is an insert is
+        # exactly the case where `spec_reconstruction` produced nothing — so
+        # `rows` was empty, the write was skipped, and 67 expressions were
+        # appended to the in-memory dict and then discarded on return. The tool
+        # reported `applied: 67` and `invariants.json` stayed
+        # `{"accounting": [], …}`. That is the #3405 failure relocated one layer
+        # up, and strictly worse, because the success message removes the signal
+        # that anything is wrong. Key on work actually DONE: the anti-clobber
+        # intent is preserved exactly (a call that applied nothing still writes
+        # nothing) while an all-insert call gets through. (#3506)
         inv_out = output_dir / "invariants.json"
-        if rows and isinstance(invariants, dict) and inv_out.parent.is_dir():
+        if (applied or inserted) and isinstance(invariants, dict) \
+                and inv_out.parent.is_dir():
             atomic_write_text(inv_out, json.dumps(invariants, indent=2) + "\n")
     return result.to_dict()
+
+
+def _read_json(path: Path) -> dict:
+    """A previously written receipt, or ``{}``. Never raises. (#3506)"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: Receipt lists keyed by ``invariantId``, merged across calls newest-wins.
+_RECEIPT_LISTS = ("applied", "inserted", "skipped")
+
+
+def _merge_receipt(prior: dict, fresh: dict) -> dict:
+    """*fresh* folded into *prior*, keyed by ``invariantId``. (#3506)
+
+    An id this call touched supersedes the earlier entry for that id; an id it
+    did not touch survives. `skipped` is additionally cleared of any id this
+    call applied, so a proposal that failed on the first pass and succeeded on
+    the second is not still listed as skipped.
+    """
+    if not prior:
+        return fresh
+    out = dict(fresh)
+    applied_ids = {
+        str(e.get("invariantId") or "")
+        for key in ("applied", "inserted")
+        for e in fresh.get(key) or []
+        if isinstance(e, dict)
+    }
+    for key in _RECEIPT_LISTS:
+        by_id: dict[str, dict] = {}
+        for entry in (prior.get(key) or []) + (fresh.get(key) or []):
+            if not isinstance(entry, dict):
+                continue
+            by_id[str(entry.get("invariantId") or "")] = entry
+        if key == "skipped":
+            by_id = {k: v for k, v in by_id.items() if k not in applied_ids}
+        out[key] = list(by_id.values())
+    out["appliedCount"] = len(out.get("applied") or [])
+    proposals = dict(prior.get("proposals") or {})
+    proposals.update(fresh.get("proposals") or {})
+    out["proposals"] = proposals
+    out["notes"] = (
+        f"{fresh.get('notes', '')} Receipt merged with a previous call: "
+        f"{len(out['applied'])} expression(s) recorded across all calls."
+    )
+    return out

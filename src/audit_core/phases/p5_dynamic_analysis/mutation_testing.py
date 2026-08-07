@@ -442,24 +442,79 @@ def _forge_test_cmd() -> list[str]:
     ]
 
 
-def _forge_suite_is_green(repo: Path) -> tuple[bool, str]:
-    """Whether `forge test` passes on the unmutated tree.
+#: Foundry's per-suite header, one per test contract that actually ran.
+_RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? for ", re.M)
 
-    This gate is not optional. Against an already-red suite **every** mutant is
-    "killed" — for the wrong reason — and the campaign reports a perfect
-    mutation score while measuring nothing at all. That is a worse output than
-    no campaign.
+#: Foundry's closing roll-up, e.g. `(60 total tests)`.
+_TOTAL_TESTS_RE = re.compile(r"\((\d+) total tests?\)")
+
+#: What forge says when the filter selected nothing at all.
+_NO_TESTS_RE = re.compile(r"No tests? (?:match|to run|found)", re.I)
+
+
+def executed_test_count(output: str) -> int | None:
+    """How many tests a `forge test` run actually executed.
+
+    ``None`` means *unreadable*, which is not the same as zero: forge's summary
+    wording moves between releases, and refusing to score because this parser
+    did not recognise the output would turn a cosmetic change upstream into a
+    dead phase. Zero is only ever returned when forge said so. (#3530)
+    """
+    text = output or ""
+    if not text.strip():
+        return None
+    per_suite = [int(n) for n in _RAN_TESTS_RE.findall(text)]
+    if per_suite:
+        return sum(per_suite)
+    total = _TOTAL_TESTS_RE.search(text)
+    if total:
+        return int(total.group(1))
+    if _NO_TESTS_RE.search(text):
+        return 0
+    return None
+
+
+def _forge_suite_is_green(repo: Path) -> tuple[bool, str, int | None]:
+    """Whether `forge test` passes on the unmutated tree, and how many tests ran.
+
+    Two ways to get a meaningless score, and both look like success:
+
+    - **A red suite.** Every mutant is "killed" for the wrong reason and the
+      campaign reports perfect adequacy. That is the exit-code gate below.
+    - **A suite that executed nothing.** Every run "passes", every mutant is
+      recorded as surviving, and the campaign reports a **0% kill rate** — the
+      single most alarming number a mutation report can carry, so it gets
+      believed and investigated as a coverage catastrophe rather than as the
+      broken invocation it is. A hand-run campaign hit exactly this: an anchored
+      ``--match-test '^(name)$'`` matched nothing (forge matches the *signature*,
+      ``name()``), 80/80 mutants "survived", and asserting a non-zero baseline
+      count turned that 0% into a real 55%. (#3530)
+
+    The second gate also catches the cause recorded in ``sol_scope.py``, where
+    81% of the plan landed in an uncompiled scratch tree and the reported
+    ``mutationScore: 0.0`` stood against a real 49%.
     """
     proc = runner.run(_forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
     rc = getattr(proc, "returncode", 1)
-    if rc == 0:
-        return True, ""
-    reason = runner.result_skip_reason(proc) or (
-        f"`forge test` exited {rc}. If the target's own suite is red, fix or "
-        f"exclude those tests first; a mutation score against a red suite is "
-        f"meaningless"
-    )
-    return False, reason
+    out = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
+    tests = executed_test_count(out)
+    if rc != 0:
+        reason = runner.result_skip_reason(proc) or (
+            f"`forge test` exited {rc}. If the target's own suite is red, fix or "
+            f"exclude those tests first; a mutation score against a red suite is "
+            f"meaningless"
+        )
+        return False, reason, tests
+    if tests == 0:
+        return False, (
+            "the baseline `forge test` run exited 0 but executed 0 tests, so "
+            "every mutant would 'pass' and be scored as surviving. A 0% kill "
+            "rate from a run with no tests is a broken invocation, not a "
+            "coverage result. Check the test filter (forge matches the test "
+            "SIGNATURE, `name()`, so an anchored `--match-test '^name$'` "
+            "matches nothing) and that the tests compile in this tree"
+        ), 0
+    return True, "", tests
 
 
 @contextlib.contextmanager
@@ -498,10 +553,11 @@ def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
 
 def _run_foundry_campaign(
     repo: Path, mutants: list[Mutant], max_mutants: int,
-) -> tuple[dict[str, str], str]:
+) -> tuple[dict[str, str], str, int | None]:
     """Execute mutants against the target's Foundry suite.
 
-    Returns ``(verdicts keyed by mutant id, note)``. For each mutant: patch the
+    Returns ``(verdicts keyed by mutant id, note, baseline test count)``. For
+    each mutant: patch the
     single source line, run `forge test`, and read the verdict off the exit code
     — a failing suite **killed** the mutant, a passing suite means it
     **survived**, which is a concrete missing assertion. The source is restored
@@ -513,13 +569,14 @@ def _run_foundry_campaign(
     reported 0 executed on every target it ever ran against. (#3348)
     """
     verdicts: dict[str, str] = {}
-    ok, why = _forge_suite_is_green(repo)
+    ok, why, baseline_tests = _forge_suite_is_green(repo)
     if not ok:
         return verdicts, (
-            f"no campaign run: the unmutated suite is not green ({why}). "
-            f"Against a red suite every mutant reads as killed and the score "
+            f"no campaign run: the baseline is not usable ({why}). "
+            f"Against a red suite every mutant reads as killed, and against an "
+            f"empty one every mutant reads as surviving; either way the score "
             f"would be meaningless"
-        )
+        ), baseline_tests
 
     selected = mutants if max_mutants <= 0 else mutants[:max_mutants]
     deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
@@ -554,6 +611,17 @@ def _run_foundry_campaign(
         f"executed {executed} of {len(mutants)} planned mutant(s) against the "
         f"target's Foundry suite"
     )
+    if baseline_tests is None:
+        # Not a refusal: the count is the only thing that could not be read, and
+        # the exit-code gate still ran. Say so, because a score whose denominator
+        # is unverified reads exactly like one whose denominator is 60. (#3530)
+        note += (
+            "; the baseline executed-test count could NOT be read from `forge "
+            "test` output, so a vacuous run (a filter that matches nothing) "
+            "would not have been caught by the count gate"
+        )
+    else:
+        note += f", over a baseline of {baseline_tests} executed test(s)"
     if max_mutants > 0 and len(mutants) > max_mutants:
         note += (
             f"; the plan was SAMPLED at {max_mutants} (pass max_mutants=0 for "
@@ -562,7 +630,7 @@ def _run_foundry_campaign(
         )
     if stopped_early:
         note += f". {stopped_early}"
-    return verdicts, note
+    return verdicts, note, baseline_tests
 
 
 def run_mutation_testing(
@@ -635,9 +703,10 @@ def run_mutation_testing(
     # hand-authored mutation-verdicts.json still wins, since it may carry a
     # fuller campaign than the sample below. (#3348)
     campaign_note = ""
+    baseline_tests: int | None = None
     if (run_campaign and not skip_tools and mutants
             and runner.which("forge") and (repo / "foundry.toml").is_file()):
-        campaign_verdicts, campaign_note = _run_foundry_campaign(
+        campaign_verdicts, campaign_note, baseline_tests = _run_foundry_campaign(
             repo, mutants, max_mutants)
         if campaign_verdicts and _apply_verdicts(mutants, campaign_verdicts) > 0:
             status = "run"
@@ -729,6 +798,7 @@ def run_mutation_testing(
         timeout=counts["timeout"],
         uncovered=counts["uncovered"],
         mutationScore=score,
+        baselineTestsExecuted=baseline_tests,
         mutants=mutants,
         survivors=survivors,
         byFile=by_file,

@@ -1067,6 +1067,13 @@ class Fingerprint(_Artefact):
     unusualPatterns: list[str] = field(default_factory=list)
     specialistModule: str = ""
     notes: str = ""
+    #: Why the measured fields below are not a measurement. Set when the
+    #: path-segment classifier sorted every source file into test/dependency and
+    #: `scope.sourceContracts` came back 0: on a project whose contracts live
+    #: under `test/`, every field of this artefact read 0 / `[]` / "none
+    #: detected" and nothing distinguished it from a clean scan of a trivial
+    #: codebase. Empty = the scan had real input. (#3499)
+    coverageLimitation: str = ""
     # Parsed solidity-metrics output (cyclomatic/complexity data). Doc 1.2.1.6
     # feeds this into fingerprint.json so complexity-driven prioritization (Q20)
     # has data to consume. Empty dict when the tool is absent or produced no
@@ -1562,6 +1569,14 @@ class Visualizations(_Artefact):
     dfgs: list[DfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
     notes: str = ""
+    #: ``{field: producer}`` — which tool last populated each key. Five tools
+    #: write this artefact and each rewrites the whole file; two of them carried
+    #: the others' fields forward from a hand-maintained list with entries
+    #: missing, so a producer with nothing to contribute zeroed a producer that
+    #: had resolved six storage maps, and the only way to see it was to re-run
+    #: the tools in a different order. The stamp makes a clobber legible in the
+    #: artefact. (#3504)
+    writtenBy: dict = field(default_factory=dict)
 
 
 # ── Storage layout diff (Phase 1.7.2 extension) ───────────────────────────
@@ -4113,6 +4128,13 @@ class MutationResults(_Artefact):
     timeout: int = 0
     uncovered: int = 0
     mutationScore: float | None = None
+    #: How many tests the *unmutated* baseline `forge test` actually executed.
+    #: ``0`` is refused before any mutant is scored — every run would "pass",
+    #: every mutant would read as surviving, and the campaign would report a 0%
+    #: kill rate that measured nothing. ``None`` means the count could not be
+    #: read from forge's output, which is a caveat on the score, not a zero.
+    #: (#3530)
+    baselineTestsExecuted: int | None = None
     mutants: list[Mutant] = field(default_factory=list)
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
@@ -4201,6 +4223,11 @@ class InvariantKillRate(_Artefact):
     mutantsPlanned: int = 0
     mutantsScored: int = 0
     mutantsKilled: int = 0
+    #: How many harness tests the *unmutated* baseline run executed. A campaign
+    #: whose baseline executed nothing scores every mutant as surviving, which
+    #: reads as a 0% kill rate rather than as the empty run it is, so the count
+    #: travels with the score. (#3530)
+    baselineTestsExecuted: int = 0
     #: killed / scored. ``None`` when nothing was executed — the difference
     #: between "our invariants kill 0%" and "we never measured".
     invariantKillRate: float | None = None
@@ -4622,6 +4649,51 @@ class ValidatedCandidate:
 
 
 @dataclass
+class MeasuredDelta:
+    """One before/after pair a passing PoC logged. (#3533)
+
+    The economics lane assumes profit arrives via a priced swap. For
+    mint-from-nothing and accounting-drain bugs it arrives as a direct balance
+    delta — easier to measure, not harder — and this is that measurement,
+    carried in the protocol's own units and never relabelled USD.
+    """
+
+    label: str = ""
+    before: float = 0.0
+    after: float = 0.0
+    delta: float = 0.0
+
+
+@dataclass
+class PocRun:
+    """Whether a candidate's PoC test actually RUNS green. (#3531, #3532)
+
+    ``compiled`` was the only PoC signal the phase produced, and it carries no
+    information: the scaffold is generated to compile before anything is
+    implemented, so ``compiled: true`` on 142 sentinels read as 142 validated
+    exploits. This is the signal that means something.
+    """
+
+    candidateId: str = ""
+    path: str = ""
+    command: str = ""
+    #: passing | failing | not-implemented | unknown. ``unknown`` when forge is
+    #: absent, the run was skipped, or the output carried no verdict — never
+    #: collapsed into ``failing``, because "we did not run it" and "it does not
+    #: reproduce" are opposite conclusions about a finding.
+    status: str = "unknown"
+    #: How many tests the run executed. Zero with a green exit is a filter that
+    #: matched nothing, not a passing PoC. (#3530)
+    testsExecuted: int = 0
+    #: Before/after pairs recovered from the PoC's own logs. This is where the
+    #: economics lane's numbers actually come from on an accounting-bug
+    #: protocol: profit arrives as a direct balance delta, not through a priced
+    #: swap, and p6 already produces the figure the ledger wants. (#3533)
+    measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
 class TenderlySimulationResult:
     candidateId: str = ""
     simulationUrl: str = ""
@@ -4639,6 +4711,9 @@ class ExploitValidation(_Artefact):
     compilationResults: list[CompilationResult] = field(default_factory=list)
     incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
     validatedCandidates: list[ValidatedCandidate] = field(default_factory=list)
+    #: Per-candidate `forge test` verdicts over the implemented PoCs. The only
+    #: PoC signal in this artefact that is evidence of anything. (#3531)
+    pocRuns: list[PocRun] = field(default_factory=list)
     tenderlySimulations: list[TenderlySimulationResult] = field(
         default_factory=list
     )
@@ -4671,6 +4746,11 @@ class PoCInfo:
     #: gas/QA, trusted-admin, no-loss-path, latent). Set means "correctly has no
     #: PoC"; empty with no command means "unproven". (#3488)
     notApplicableReason: str = ""
+    #: Before/after pairs the passing PoC measured. Carried from the 6B.2b run
+    #: so the economics lane can size an attack from a measured balance delta
+    #: instead of a price model that does not fit the protocol's bug class.
+    #: (#3533)
+    measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
 
 
 @dataclass
@@ -4998,6 +5078,16 @@ class AutofixPatch(_Artefact):
     filesPatched: int = 0
     rulesFired: list[str] = field(default_factory=list)
     unmatchedRules: list[UnmatchedRule] = field(default_factory=list)
+    #: A dependency the emitted rewrite needs and the target does not have. A
+    #: `safeTransfer` rewrite on a repo with no SafeERC20 anywhere does not
+    #: compile: `safeTransfer` is not a member of the declared token type. The
+    #: patch is still emitted, because the rewrite is the right shape, but it is
+    #: not applicable as written and must say so. (#3543)
+    dependencyGap: str = ""
+    #: not-attempted | pass | fail. An emitted patch that was never compiled is
+    #: a SUGGESTION, and presenting it as a fix is the claim this field exists to
+    #: stop. (#3543)
+    compiled: str = "not-attempted"
     notes: str = ""
 
 
@@ -5846,12 +5936,28 @@ class TriagedFinding:
     #: renders test-harness paths as gradeable findings.
     #:
     #: Only ``finding`` may be counted, graded or reported. (#3348)
-    recordKind: str = "finding"   # finding | property-violation | scaffold-artifact
+    #:
+    #: ``property-held`` and ``duplicate`` were added by #3534. A p5 property
+    #: that HELD is not a finding at all — all 44 ``DYN-*`` rows on one run came
+    #: through as ``property-violation`` at a default Medium, including one that
+    #: survived 16,384 calls with 0 reverts, so the better the dynamic suite the
+    #: more noise it produced. ``duplicate`` marks a record another record
+    #: already covers at the same locus with the same root cause; it is marked
+    #: rather than dropped, because losing a real finding is not recoverable.
+    recordKind: str = "finding"
+    # finding | property-violation | property-held | scaffold-artifact | duplicate
+    #: The record this one duplicates, when ``recordKind == "duplicate"``. (#3534)
+    duplicateOf: str = ""
 
 
 @dataclass
 class TriagedFindings(_Artefact):
     findings: list[TriagedFinding] = field(default_factory=list)
+    #: Merge-time warnings on the artefact itself: orphan records that appear in
+    #: no 7A/7B artefact, and the duplicate clusters that were collapsed. The
+    #: orphan diagnosis existed only as a line in a downstream tool's output,
+    #: which is easy to miss and easy to lose. (#3534)
+    mergeWarnings: list[str] = field(default_factory=list)
 
     @property
     def realFindings(self) -> list[TriagedFinding]:
@@ -6184,6 +6290,15 @@ class ReviewPrep(_Artefact):
     gasPatterns: list[GasPattern] = field(default_factory=list)
     synthesisLeads: list[dict] = field(default_factory=list)
     laneRouting: LaneRouting = field(default_factory=lambda: LaneRouting())
+    #: Why the work queue below is not this target's. The p4C finding-proposals
+    #: path takes its ENTIRE queue from `synthesisLeads`; with that field empty
+    #: the queue silently became the generic 12-objective checklist, containing
+    #: nothing about this target, and `synthesisLeads: 0` was the only trace —
+    #: which reads as "p3 found no leads worth carrying forward". On the target
+    #: that surfaced this, p3 had produced 25 triaged true positives including
+    #: the audit's Critical, and none of them reached the proposals path.
+    #: (#3524)
+    coverageLimitation: str = ""
     notes: str = ""
 
 
@@ -6619,6 +6734,10 @@ class FixVerification:
     status: str = ""
     rootCauseAddressed: bool = False
     pocResult: str = ""
+    #: pass | fail | not-run. Tri-state on purpose: a boolean-shaped field with
+    #: a pessimistic default cannot be told apart from a measured negative, and
+    #: consuming one as the other reported "the regression suite fails after the
+    #: fix" on 37 findings that had no fix to regress. (#3542)
     regressionResult: str = ""
     storageLayoutSafe: bool = True
     notes: str = ""
@@ -7501,6 +7620,16 @@ class StateMachineTransition:
     accessRole: str = ""
     file: str = ""
     line: int = 0
+    #: ``"precondition"`` when this edge was promoted from a function that only
+    #: READS the state variable (an entry guard), not one that writes it. Such a
+    #: function cannot be a transition, so the A4 no-access-control pass must not
+    #: report it: `balancesOf` and `validOrderHash` are both `view`, and four of
+    #: eighteen emitted risks on one target were this shape at severity high.
+    #: (#3509)
+    kind: str = ""
+    #: The declared state mutability of the function, when it could be read
+    #: (``"view"`` / ``"pure"`` / ``""``). A `view` function writes nothing.
+    mutability: str = ""
 
 
 @dataclass

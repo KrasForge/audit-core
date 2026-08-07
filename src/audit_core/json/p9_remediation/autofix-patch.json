@@ -20,5 +20,7 @@
       "reason": ""
     }
   ],
-  "notes": ""
+  "notes": "",
+  "dependencyGap": "",
+  "compiled": "not-attempted | pass | fail"
 }

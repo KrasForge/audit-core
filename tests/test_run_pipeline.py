@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 
+from audit_core.output_location import default_output_dir
 from audit_core.run_pipeline import (
     PIPELINE,
     format_summary,
@@ -102,7 +103,7 @@ class TestRunPipelineFunctional:
             capture_output=True, text=True,
         )
         assert proc.returncode == 0, proc.stderr
-        summary_path = repo / "audit-output" / "run-summary.json"
+        summary_path = default_output_dir(repo) / "run-summary.json"
         assert summary_path.exists()
         data = json.loads(summary_path.read_text())
         assert data["phasesRun"] == [0]

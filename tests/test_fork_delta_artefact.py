@@ -60,14 +60,17 @@ def test_no_match_yields_empty_artefact():
     assert "UNKNOWN, not clean" in art["coverageLimitation"]
 
 
-def test_identified_fork_without_snapshot_has_no_hunks():
+def test_identified_fork_without_snapshot_says_it_was_not_compared():
     # A Pair fork is identified, but no UniswapV2Pair snapshot is vendored yet.
+    # This used to write `changedHunks: []`, which beside a high `confidence`
+    # renders as "verified identical" — the opposite of what happened. (#3503)
     from tests.test_fork_delta_baseid import PAIR_FORK
 
     art = run_fork_delta([("src/CustomPair.sol", PAIR_FORK)])
     assert art["forks"][0]["baseContract"] == "UniswapV2Pair"
     assert art["forks"][0]["snapshotAvailable"] is False
-    assert art["forks"][0]["changedHunks"] == []
+    assert "changedHunks" not in art["forks"][0]
+    assert "no upstream snapshot" in art["forks"][0]["skippedReason"]
 
 
 class TestValidate:

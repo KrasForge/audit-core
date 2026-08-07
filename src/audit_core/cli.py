@@ -12,10 +12,16 @@ from typing import Any
 
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
+from audit_core.output_location import (
+    _SIBLING_SUFFIX,
+    DEFAULT_OUTPUT_DIR,
+    default_output_dir,
+)
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
 
-DEFAULT_OUTPUT_DIR = "audit-output"
+#: What the help text calls the default location. (#3509)
+_SIBLING_HELP = _SIBLING_SUFFIX
 
 
 def _load_json(
@@ -52,6 +58,22 @@ def _load_json(
             )
             return {}
     return {}
+
+
+def _engagement_date(scope: dict) -> str:
+    """The engagement's start date from scope.json, or ``""``. (#3503)
+
+    Prefers the start over the end: the code under audit is the code as it stood
+    when the engagement opened.
+    """
+    meta = (scope or {}).get("engagement")
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("startDate", "endDate"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 #: Families `invariants-consolidated.json` and p2 `invariants.json` keep their
@@ -213,8 +235,16 @@ def _json_list_arg(raw: str | None, label: str) -> list | None:
     return parsed
 
 
-def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
-    """Write JSON artifact to *path* and optionally a Markdown sibling."""
+def _emit(
+    path: Path, data: dict, *, markdown: bool = False, quiet: bool = False,
+) -> None:
+    """Write JSON artifact to *path* and optionally a Markdown sibling.
+
+    *quiet* writes the file without echoing it to stdout, for a command
+    that prints its own summary instead. Dumping a whole merged report to
+    stdout is a large useless payload to an agent and a screenful of noise
+    in a terminal. (#3540)
+    """
     # `degradedTools` is derived at the write rather than by any one producer:
     # ~70 of them fold into static-analysis.json and only one ever wrote the
     # summary, over its own runs, before the rest merged theirs in. (#3480)
@@ -222,13 +252,29 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
         from audit_core.phases.p3_automated_triage._sa_merge import (
             drop_out_of_scope_findings,
             recompute_degraded_tools,
+            scope_beside,
         )
 
         # Scope first, then the summary. (#3478, #3479, #3480)
-        data = recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
+        # The engagement's scope.json is read beside the artefact so an explicit
+        # `inScope` entry outranks the directory-name guess. (#3514)
+        data = recompute_degraded_tools(
+            drop_out_of_scope_findings(dict(data), scope_beside(path)))
+    # A diagnostic run's output must never be mistaken for engagement output.
+    # Stamped at the write, which is the one place every producer passes
+    # through, so skipping the phase gate is not free. (#3505)
+    from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
+    from audit_core.scope_guard import stamp_scope_violations
+
+    data = stamp_diagnostic(data)
+    # No artifact may point at a path the engagement excluded. Checked here
+    # because three separate modules made that mistake independently. (#3521)
+    data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))
-    print(json.dumps(data, indent=2))
+    if not quiet:
+        print(json.dumps(data, indent=2))
     if markdown:
         md = _render_md(path.name, data)
         if md:
@@ -381,7 +427,7 @@ def _gate_output_dir(args: argparse.Namespace) -> Path | None:
     if repo is None:
         return None
     try:
-        return Path(repo).resolve() / DEFAULT_OUTPUT_DIR
+        return default_output_dir(Path(repo).resolve())
     except OSError:
         return None
 
@@ -562,7 +608,7 @@ def _cmd_tools(args: argparse.Namespace) -> None:
     if repo is not None:
         repo = repo.resolve()
         out = getattr(args, "output_dir", None)
-        out = out.resolve() if out else repo / DEFAULT_OUTPUT_DIR
+        out = out.resolve() if out else default_output_dir(repo)
         facts = target_facts(
             repo, _read_json_or_none(out / "p0_scoping" / "scope.json"),
         )
@@ -610,7 +656,7 @@ def _cmd_review_diff(args: argparse.Namespace) -> None:
     repo: Path = args.repo.resolve()
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
-    out: Path = (args.output_dir or (repo / DEFAULT_OUTPUT_DIR)).resolve()
+    out: Path = (args.output_dir or (default_output_dir(repo))).resolve()
     review = review_diff(
         repo, args.base, args.head,
         include_dependents=not args.no_dependents,
@@ -639,7 +685,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     started_at = datetime.now(UTC).replace(microsecond=0).isoformat()
     summary = run_pipeline(
@@ -838,7 +884,7 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
         "platform": platform,
     }
 
-    audit_out = output_dir / DEFAULT_OUTPUT_DIR
+    audit_out = default_output_dir(output_dir)
     scope_path = audit_out / "p0_scoping" / "scope.json"
     scope_path.parent.mkdir(parents=True, exist_ok=True)
     scope_path.write_text(json.dumps(scope, indent=2))
@@ -875,7 +921,7 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = run_scope_recon(
@@ -915,7 +961,7 @@ def _cmd_provenance_check(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     # Load scope.json for expected commit hash and framework
@@ -952,7 +998,7 @@ def _cmd_zk_provenance(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     prov = run_zk_provenance(
@@ -978,7 +1024,7 @@ def _cmd_target_profile(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     # Load scope.json for protocol-type detection and selection criteria
@@ -1009,7 +1055,7 @@ def _p0_dir(args: argparse.Namespace) -> tuple[Path, Path]:
     repo = args.repo.resolve()
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
-    output_dir = args.output_dir or repo / DEFAULT_OUTPUT_DIR
+    output_dir = args.output_dir or default_output_dir(repo)
     return repo, output_dir.resolve() / "p0_scoping"
 
 
@@ -1182,7 +1228,7 @@ def _cmd_environment_setup(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     p0_dir = output_dir / "p0_scoping"
@@ -1216,7 +1262,7 @@ def _cmd_skeleton(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     # `run_skeleton` implements inScope/outOfScope prefix filtering, but neither
     # entry point ever passed a scope, so the documented scoping was dead code:
@@ -1251,7 +1297,7 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     p0_dir = output_dir / "p0_scoping"
@@ -1329,7 +1375,7 @@ def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     # Load scope.json
@@ -1381,7 +1427,7 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1429,7 +1475,7 @@ def _cmd_value_flow_completeness(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1469,12 +1515,20 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     sources = gather_sources(repo)
     boost = boost_files_from_artefacts(output_dir)
-    artefact = run_fork_delta(sources, boost)
+    # The engagement date decides whether the registry's curated upstream tag
+    # predates or postdates the code being audited. (#3503)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    ) or {}
+    artefact = run_fork_delta(
+        sources, boost, engagement_date=_engagement_date(scope))
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
@@ -1524,7 +1578,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     baseline_findings = _load_findings(Path(args.baseline).resolve())
@@ -1573,7 +1627,7 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1630,7 +1684,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1690,7 +1744,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1748,7 +1802,7 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1816,7 +1870,7 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1881,7 +1935,7 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
 
     output_dir = args.output_dir
     if output_dir is None:
-        output_dir = repo / DEFAULT_OUTPUT_DIR
+        output_dir = default_output_dir(repo)
     output_dir = output_dir.resolve()
 
     scope = _load_json(
@@ -1948,7 +2002,7 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     scope = _load_json(
         args.scope,
@@ -2007,7 +2061,7 @@ def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2063,7 +2117,7 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2116,7 +2170,7 @@ def _cmd_storage_slot_map(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2147,7 +2201,7 @@ def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     layouts = []
     for path in (args.base_layout, args.head_layout):
@@ -2194,7 +2248,7 @@ def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2241,7 +2295,7 @@ def _cmd_graph_analysis(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     viz = _load_json(
@@ -2304,7 +2358,7 @@ def _cmd_return_value_assumptions(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2332,7 +2386,7 @@ def _cmd_token_compatibility_matrix(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2360,7 +2414,7 @@ def _cmd_read_only_reentrancy(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2388,7 +2442,7 @@ def _cmd_permit2_scan(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2416,7 +2470,7 @@ def _cmd_integration_packs_scan(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2444,7 +2498,7 @@ def _cmd_composability_scan(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -2483,7 +2537,7 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2555,7 +2609,7 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -2627,7 +2681,7 @@ def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     scope = _load_json(
         args.scope,
@@ -2710,7 +2764,7 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -2750,7 +2804,7 @@ def _cmd_attack_scenarios(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     threat_model = _load_json(
@@ -2768,7 +2822,7 @@ def _cmd_mitigation_cutset(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     scenarios = _load_json(
@@ -2788,7 +2842,7 @@ def _cmd_privilege_minimization(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -2809,7 +2863,7 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     threat_model = _load_json(
@@ -2845,7 +2899,7 @@ def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -2881,7 +2935,7 @@ def _cmd_environment_audit(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -2931,7 +2985,7 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -2967,7 +3021,7 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fingerprint = _load_json(
         args.fingerprint,
@@ -2987,7 +3041,7 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3038,7 +3092,7 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3082,7 +3136,7 @@ def _cmd_adversary_hypotheses(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3124,7 +3178,7 @@ def _cmd_expected_policies(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3149,7 +3203,7 @@ def _cmd_message_catalog(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     fp_dir = output_dir / "p1_fingerprinting"
@@ -3180,7 +3234,7 @@ def _cmd_cross_instance_invariants(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     dset = _load_json(
@@ -3210,7 +3264,7 @@ def _cmd_two_instance_harness(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     p5_dir = output_dir / "p5_dynamic_analysis"
@@ -3252,7 +3306,7 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3329,7 +3383,7 @@ def _cmd_vm_semantic_diff(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3357,7 +3411,7 @@ def _cmd_message_lifecycle(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3409,7 +3463,7 @@ def _cmd_config_interaction(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3489,7 +3543,7 @@ def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3550,7 +3604,7 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3606,7 +3660,7 @@ def _cmd_scenario_harness(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3655,7 +3709,7 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3685,7 +3739,7 @@ def _cmd_design_model_check(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
     fp_dir = output_dir / "p1_fingerprinting"
@@ -3726,7 +3780,7 @@ def _cmd_temporal_invariants(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -3754,7 +3808,7 @@ def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
@@ -3780,7 +3834,7 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     triage_dir = output_dir / "p3_automated_triage"
@@ -3832,7 +3886,7 @@ def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     triage_dir = output_dir / "p3_automated_triage"
@@ -3889,7 +3943,7 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     triage_dir = output_dir / "p3_automated_triage"
 
@@ -3965,7 +4019,7 @@ def _cmd_fp_classification(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -4002,7 +4056,7 @@ def _cmd_cross_referencing(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -4057,7 +4111,7 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -4077,9 +4131,16 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
 
+    # scope.json outranks the test/mock path guess: it dismissed 1732 of 1732
+    # findings on a project whose audited contracts live under `test/`. (#3514)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir,
+        output_dir=triage_dir, scope=scope,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -4094,7 +4155,7 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     triage_dir = output_dir / "p3_automated_triage"
     static_analysis = _load_json(
@@ -4117,7 +4178,7 @@ def _cmd_taint_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     triage_dir = output_dir / "p3_automated_triage"
     # Sources/sinks were accepted by run_taint_scan from the start but exposed by
@@ -4155,7 +4216,7 @@ def _cmd_solql_query(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     triage_dir = output_dir / "p3_automated_triage"
     scope = _load_json(
@@ -4183,7 +4244,7 @@ def _cmd_negative_space(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     triage_dir = output_dir / "p3_automated_triage"
     scope = _load_json(
@@ -4210,7 +4271,7 @@ def _cmd_rule_equivalence(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     result = run_rule_equivalence()
     # No `_stamped` wrapper: the spec is GATE_NONE because the harness has no
@@ -4227,7 +4288,7 @@ def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     triage_dir = output_dir / "p3_automated_triage"
@@ -4256,7 +4317,7 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -4305,7 +4366,7 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     tm_dir = output_dir / "p2_threat_modeling"
@@ -4363,7 +4424,7 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
@@ -4383,8 +4444,8 @@ def _fold_scan_into_static_analysis(
     )
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else args.repo.resolve()
-        / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir
+        else default_output_dir(args.repo.resolve())
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
@@ -4403,7 +4464,7 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir
-        else repo / DEFAULT_OUTPUT_DIR
+        else default_output_dir(repo)
     )
     # Pull the Phase 0 intake gate (36.1–36.3) and the 4.15 spec-conformance lane
     # (36.4) from the audit output when they have already run; the source-derived
@@ -4440,7 +4501,7 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
@@ -4495,7 +4556,7 @@ def _cmd_reentrancy(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
 
     graph = _load_json(
@@ -4523,7 +4584,7 @@ def _cmd_coverage_analysis(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     triage_dir = output_dir / "p3_automated_triage"
@@ -4557,7 +4618,7 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
 
@@ -4586,7 +4647,7 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     p0_dir = output_dir / "p0_scoping"
@@ -4627,7 +4688,7 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -4703,7 +4764,7 @@ def _cmd_monotonicity(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     result = run_monotonicity(gather_sources(repo))
     _emit(output_dir / "p3_automated_triage" / "monotonicity.json",
@@ -4721,7 +4782,7 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     # `--coverage` still points at an explicit file; without it `coverage_sources`
@@ -4768,7 +4829,7 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     fingerprint = _load_json(
@@ -4818,7 +4879,7 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p2 = output_dir / "p2_threat_modeling"
@@ -4859,6 +4920,13 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
             None, output_dir / "p4_manual_review" / "findings.json", None,
             "findings.json"),
         "source_text": "\n".join(t for _p, t in gather_sources(repo)),
+        # Defence in depth for #3506: the apply RECEIPT carries the expressions
+        # even when the write-back to invariants.json regressed. Two independent
+        # failures had to line up, and each is silent alone. (#3526)
+        "invariant_expression_apply": _load_json(
+            None,
+            output_dir / "p2_threat_modeling" / "invariant-expression-apply.json",
+            None, "invariant-expression-apply.json"),
     }
     result = run_consolidate_invariants(repo, sources, output_dir=p5_dir)
     _emit(p5_dir / "invariants-consolidated.json", result.to_dict(), markdown=True)
@@ -4871,7 +4939,7 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     derivation = _load_json(
@@ -4910,7 +4978,7 @@ def _cmd_interface_contracts(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1_dir = output_dir / "p1_fingerprinting"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -4954,7 +5022,7 @@ def _cmd_bridge_contracts(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
     p5_dir = output_dir / "p5_dynamic_analysis"
@@ -5011,7 +5079,7 @@ def _cmd_metamorphic(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     best: tuple[str, str, str] | None = None
     best_count = -1
@@ -5050,7 +5118,7 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p1_dir = output_dir / "p1_fingerprinting"
@@ -5088,7 +5156,7 @@ def _cmd_reference_differential(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     result = run_reference_differential(
         repo, gather_sources(repo), target_name=args.target,
@@ -5108,7 +5176,7 @@ def _cmd_scenario_seeds(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     harnesses = _load_json(
@@ -5134,7 +5202,7 @@ def _cmd_invariant_suite(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     consolidated = _load_json(
@@ -5166,7 +5234,7 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
@@ -5205,7 +5273,7 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
@@ -5259,7 +5327,7 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
@@ -5303,7 +5371,7 @@ def _cmd_smtcheck(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p3_dir = output_dir / "p3_automated_triage"
 
@@ -5333,7 +5401,7 @@ def _cmd_formal_verify(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
 
     tools = (
@@ -5392,7 +5460,7 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     scope = _load_json(
         args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
@@ -5431,7 +5499,7 @@ def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     # Path overrides go to the stamp too, not only to the loads: a run pointed
@@ -5479,7 +5547,7 @@ def _cmd_gas_dos_test(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     scope = _load_json(
         args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
@@ -5511,7 +5579,7 @@ def _cmd_incentive_sim(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1 = output_dir / "p1_fingerprinting"
     p2 = output_dir / "p2_threat_modeling"
@@ -5548,7 +5616,7 @@ def _cmd_fork_test(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0 = output_dir / "p0_scoping"
     p1 = output_dir / "p1_fingerprinting"
@@ -5582,7 +5650,7 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1_dir = output_dir / "p1_fingerprinting"
     p4_dir = output_dir / "p4_manual_review"
@@ -5644,7 +5712,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     fp_dir = output_dir / "p1_fingerprinting"
     p0_dir = output_dir / "p0_scoping"
@@ -5732,7 +5800,7 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -5766,7 +5834,7 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -5786,9 +5854,18 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
         None, "findings.json",
     )
 
+    # The LIVE candidate records. exploit-prep.json is a frozen copy taken when
+    # 6A ran, so without this a `promote_to_exploit_candidate` issued after 6A
+    # had no route to the promotion gate. (#3531)
+    review_candidates = _load_json(
+        None, output_dir / "p4_manual_review" / "exploit-candidates.json",
+        None, "exploit-candidates.json",
+    )
+
     result = run_manual_exploit_development(
         repo, exploit_prep, exploit_validation,
         manual_findings=manual_findings or None,
+        review_candidates=review_candidates or None,
         output_dir=p6_dir,
     )
 
@@ -5804,7 +5881,7 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -5835,7 +5912,7 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
     validated = _load_json(
@@ -5858,7 +5935,7 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
     chains = _load_json(
@@ -5881,7 +5958,7 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -5920,7 +5997,7 @@ def _cmd_economic_optimum(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
     ledger = _load_json(
@@ -5940,7 +6017,7 @@ def _cmd_erc_compliance(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1_dir = output_dir / "p1_fingerprinting"
     scope = _load_json(
@@ -5961,7 +6038,7 @@ def _cmd_known_exploits(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1_dir = output_dir / "p1_fingerprinting"
     p3_dir = output_dir / "p3_automated_triage"
@@ -5998,7 +6075,7 @@ def _cmd_economic_modeling(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -6042,7 +6119,7 @@ def _cmd_economic_paths(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -6096,7 +6173,7 @@ def _cmd_author_fields_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -6122,7 +6199,7 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
 
@@ -6145,7 +6222,7 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
 
@@ -6156,9 +6233,16 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
         args.review_workspace, p4_dir / "review-workspace.json", None,
         "review-workspace.json",
     )
+    # Validate the anchors this step inherits: 40 of 40 tasks once pointed at
+    # the tree scope.json excludes. (#3521)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
-        max_tasks=args.max_tasks, output_dir=p4_dir,
+        max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6171,7 +6255,7 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
 
@@ -6194,7 +6278,7 @@ def _cmd_invariant_expressions_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
     invariants = _load_json(args.invariants, p2_dir / "invariants.json", None,
@@ -6218,7 +6302,7 @@ def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
     _gate_phase("invariant_expressions_apply", output_dir, args)
@@ -6239,7 +6323,7 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p7_dir = output_dir / "p7_severity_triage"
     sp = _load_json(args.severity_prep, p7_dir / "severity-prep.json", None,
@@ -6264,7 +6348,7 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p7_dir = output_dir / "p7_severity_triage"
     _gate_phase("severity_decisions_apply", output_dir, args)
@@ -6290,7 +6374,7 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p6_dir = output_dir / "p6_exploit_development"
@@ -6313,7 +6397,7 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
     proposals = _load_required_json(args.proposals, "refutation proposals")
@@ -6332,7 +6416,7 @@ def _cmd_bug_reports(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
@@ -6359,7 +6443,7 @@ def _cmd_report_writeups_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
     report_prep = _load_json(args.report_prep, p8_dir / "report-prep.json", None,
@@ -6376,7 +6460,7 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
@@ -6384,8 +6468,24 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
     )
-    _emit(p8_dir / "report-writeups-applied.json", result["apply"],
-          markdown=getattr(args, "markdown", False))
+    out_path = p8_dir / "report-writeups-applied.json"
+    apply_block = result["apply"]
+    if getattr(args, "json_out", False) or getattr(args, "markdown", False):
+        _emit(out_path, apply_block, markdown=getattr(args, "markdown", False))
+        return
+    # A summary, not the merged artefact. Printing the whole report to stdout is
+    # a large useless payload to an agent and a screenful of noise in a
+    # terminal, and every other prepare/apply pair emits a summary. `--json`
+    # keeps the full dump for anyone who was piping it. (#3540)
+    _emit(out_path, apply_block, markdown=False, quiet=True)
+    applied = apply_block.get("applied") or []
+    skipped = apply_block.get("skipped") or []
+    print(f"applied {len(applied)}, skipped {len(skipped)} -> {out_path}")
+    for row in skipped[:5]:
+        if isinstance(row, dict):
+            print(f"  skipped {row.get('id', '')}: {row.get('reason', '')}")
+    if len(skipped) > 5:
+        print(f"  … and {len(skipped) - 5} more (see {out_path})")
 
 
 def _cmd_rootcause_verdicts_prepare(args: argparse.Namespace) -> None:
@@ -6395,7 +6495,7 @@ def _cmd_rootcause_verdicts_prepare(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p9_dir = output_dir / "p9_remediation"
     remediation = _load_json(args.remediation, p9_dir / "remediation.json", None,
@@ -6420,7 +6520,7 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p9_dir = output_dir / "p9_remediation"
     proposals = _load_required_json(args.proposals, "rootcause verdicts")
@@ -6436,7 +6536,7 @@ def _cmd_pack_bridge(args: argparse.Namespace) -> None:
     pack: str = args.pack
     program: Path = args.program.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else program / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(program)
     )
 
     findings_path = output_dir / pack / "findings.json"
@@ -6469,7 +6569,7 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -6558,7 +6658,7 @@ def _cmd_severity_calibration(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -6604,7 +6704,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -6666,7 +6766,7 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p1_dir = output_dir / "p1_fingerprinting"
@@ -6742,7 +6842,7 @@ def _cmd_coverage(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p3_dir = output_dir / "p3_automated_triage"
     p4_dir = output_dir / "p4_manual_review"
@@ -6802,7 +6902,7 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -6841,6 +6941,18 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
     _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _platform_from_scope(scope: dict | None) -> str:
+    """The competition platform p0 detected, from ``scope.source``. (#3541)
+
+    Empty when the engagement is a private one (no competition URL), which is
+    exactly when the coordinated-disclosure default is right.
+    """
+    source = (scope or {}).get("source")
+    if not isinstance(source, dict):
+        return ""
+    return str(source.get("platform") or "").strip().lower()
+
+
 def _cmd_disclosure(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.disclosure_embargo import (
         run_disclosure_embargo,
@@ -6851,7 +6963,7 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p7_dir = output_dir / "p7_severity_triage"
@@ -6868,7 +6980,20 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
     # Configurable disclosure policy (#1294): discover disclosure-policy.{json,
     # toml} at the repo root (or an explicit --disclosure-policy path); --platform
     # is a CLI override. Falls back to built-in defaults when absent.
-    overrides = {"platform": args.platform} if args.platform else None
+    # …and when neither is given, the platform p0 already DETECTED. #3541: a
+    # Code4rena contest got a 90-day coordinated private embargo with a
+    # vendor-acknowledgement window, and following it means missing the judging
+    # deadline. `engagement_source` writes the platform into `scope.json`'s
+    # `source` block precisely so provenance travels with the audit, and p7
+    # already selects its severity rubric from it. The same signal selects the
+    # disclosure policy.
+    detected = _platform_from_scope(
+        _load_json(None, p0_dir / "scope.json", None, "scope.json"))
+    chosen = args.platform or detected
+    overrides = {"platform": chosen} if chosen else None
+    if detected and not args.platform:
+        print(f"disclosure: platform '{detected}' read from scope.json "
+              f"(engagement_source)", file=sys.stderr)
     policy = load_disclosure_policy(repo, args.disclosure_policy, overrides)
     result = run_disclosure_embargo(
         triaged or None,
@@ -6902,7 +7027,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p1_dir = output_dir / "p1_fingerprinting"
@@ -7028,7 +7153,7 @@ def _cmd_surface_sweep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
     scope = _load_json(
@@ -7053,7 +7178,7 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
 
@@ -7081,10 +7206,16 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     fd = _load_json(None, fd_path, None, "fork-delta.json") or None
     tm = _load_json(None, tm_path, None, "threat-model.json") or None
 
+    # The synthesis artefact is the ranking step, not the data: fall back to
+    # the triaged findings rather than a generic checklist. (#3524)
+    sa = _load_json(
+        None, output_dir / "p3_automated_triage" / "static-analysis.json",
+        None, "static-analysis.json",
+    )
     result = run_automated_review_prep(
         repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp,
-        graph_analysis=ga, phase3_synthesis=syn, fork_delta=fd, threat_model=tm,
-        environment=env, scope=scope,
+        graph_analysis=ga, phase3_synthesis=syn, static_analysis=sa,
+        fork_delta=fd, threat_model=tm, environment=env, scope=scope,
     )
 
     out_path = p4_dir / "review-prep.json"
@@ -7099,7 +7230,7 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1 = output_dir / "p1_fingerprinting"
     p2 = output_dir / "p2_threat_modeling"
@@ -7125,7 +7256,7 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1 = output_dir / "p1_fingerprinting"
     p4 = output_dir / "p4_manual_review"
@@ -7148,7 +7279,7 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1 = output_dir / "p1_fingerprinting"
     p2 = output_dir / "p2_threat_modeling"
@@ -7172,7 +7303,7 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0 = output_dir / "p0_scoping"
     p1 = output_dir / "p1_fingerprinting"
@@ -7242,7 +7373,7 @@ def _cmd_lane_convergence(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     result = run_lane_convergence(
@@ -7257,7 +7388,7 @@ def _cmd_merge_lane_shards(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     result = merge_lane_shards(p4, clear=not getattr(args, "keep_shards", False))
@@ -7272,7 +7403,7 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
 
@@ -7424,7 +7555,7 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     lane_shard = _shard_lane(p4, args)
@@ -7457,7 +7588,7 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     lane_shard = _shard_lane(p4, args)
@@ -7483,7 +7614,7 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     lane_shard = _shard_lane(p4, args)
@@ -7508,7 +7639,7 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4 = output_dir / "p4_manual_review"
     lane_shard = _shard_lane(p4, args)
@@ -7532,7 +7663,7 @@ def _cmd_autofix_patch(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     report = _load_json(
         args.report, output_dir / "p8_reporting" / "report.json", None, "report.json",
@@ -7552,7 +7683,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
@@ -7649,7 +7780,7 @@ def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
         sys.exit(f"error: {repo} is not a directory")
 
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p1_dir = output_dir / "p1_fingerprinting"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -7705,7 +7836,7 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p3_dir = output_dir / "p3_automated_triage"
@@ -7751,7 +7882,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p4_dir = output_dir / "p4_manual_review"
@@ -7805,7 +7936,7 @@ def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
@@ -7858,7 +7989,7 @@ def _cmd_invariant_monitor(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p2_dir = output_dir / "p2_threat_modeling"
     p10_dir = output_dir / "p10_monitoring"
@@ -7887,7 +8018,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p6_dir = output_dir / "p6_exploit_development"
     p10_dir = output_dir / "p10_monitoring"
@@ -7919,7 +8050,7 @@ def _cmd_monitor_compile(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p10_dir = output_dir / "p10_monitoring"
     patterns = _load_json(
@@ -7951,7 +8082,7 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p10_dir = output_dir / "p10_monitoring"
     value_flow = _load_json(
@@ -7974,7 +8105,7 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
 
     repo: Path = args.repo.resolve()
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p8_dir = output_dir / "p8_reporting"
     p10_dir = output_dir / "p10_monitoring"
@@ -8025,7 +8156,7 @@ def _cmd_scope_conflicts(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
 
@@ -8053,7 +8184,7 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
     if not repo.is_dir():
         sys.exit(f"error: {repo} is not a directory")
     output_dir = (
-        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
     p0_dir = output_dir / "p0_scoping"
 
@@ -8263,7 +8394,7 @@ def _register_scan_subcommands(sub: argparse._SubParsersAction) -> None:
         p.add_argument("repo", type=Path, help="Path to the target repository")
         p.add_argument(
             "--output-dir", type=Path, default=None,
-            help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+            help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
         )
         p.set_defaults(func=_make_scan_handler(module, label))
 
@@ -8358,7 +8489,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pstatus.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pstatus.set_defaults(func=_cmd_phase_status)
 
@@ -8382,7 +8513,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pwaive.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pwaive.set_defaults(func=_cmd_phase_waive)
 
@@ -8407,7 +8538,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tools.add_argument(
         "--output-dir", type=Path, default=None,
         help="Audit output directory holding p0_scoping/scope.json, used to "
-             f"narrow the source scan (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+             f"narrow the source scan (default: <repo>{_SIBLING_HELP})",
     )
     p_tools.set_defaults(func=_cmd_tools)
 
@@ -8440,7 +8571,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Head git ref (default: the working tree)")
     p_review_diff.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_review_diff.add_argument(
         "--no-dependents", action="store_true",
         help="Do not widen the changed set to its reverse-import closure")
@@ -8471,7 +8602,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_run.add_argument("repo", type=Path, help="Path to the target repository")
     p_run.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_run.add_argument(
         "--from", type=int, default=0, dest="from_phase", choices=[0, 1, 2, 3],
@@ -8572,7 +8703,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_es.add_argument("--scope", type=Path, default=None)
     p_es.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_es.set_defaults(func=_cmd_engagement_source)
 
@@ -8585,7 +8716,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sr0.add_argument("repo", type=Path, help="Path to the target repository")
     p_sr0.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sr0.add_argument(
         "--skip-tools", action="store_true",
@@ -8617,7 +8748,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc.add_argument("--scope", type=Path, default=None)
     p_pc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pc.add_argument(
         "--skip-tools", action="store_true",
@@ -8635,7 +8766,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tp.add_argument("--scope", type=Path, default=None)
     p_tp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     # The vocabulary is stated, not hinted at. It used to be a closed set of
     # eleven keys discoverable only by reading the source, and anything else
@@ -8674,7 +8805,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ee.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ee.set_defaults(func=_cmd_effort_estimate)
 
@@ -8696,7 +8827,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ds.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ds.set_defaults(func=_cmd_deployment_set)
 
@@ -8719,7 +8850,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_tg.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tg.set_defaults(func=_cmd_targets)
 
@@ -8734,7 +8865,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sb.add_argument("--provenance", type=Path, default=None)
     p_sb.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sb.set_defaults(func=_cmd_sbom)
 
@@ -8752,7 +8883,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_et.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_et.set_defaults(func=_cmd_engagement_terms)
 
@@ -8770,7 +8901,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_in.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_in.set_defaults(func=_cmd_intake)
 
@@ -8788,7 +8919,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_re.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_re.set_defaults(func=_cmd_rule_equivalence)
 
@@ -8803,7 +8934,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_env.add_argument("--provenance", type=Path, default=None)
     p_env.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_env.add_argument("--skip-tests", action="store_true")
     p_env.add_argument("--skip-coverage", action="store_true")
@@ -8821,7 +8952,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_skel.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_skel.set_defaults(func=_cmd_skeleton)
 
@@ -8836,7 +8967,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss.add_argument("--environment", type=Path, default=None)
     p_ss.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ss.add_argument(
         "--skip-tools", action="store_true",
@@ -8856,7 +8987,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cp.add_argument("--environment", type=Path, default=None)
     p_cp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cp.add_argument(
         "--skip-tools", action="store_true",
@@ -8876,7 +9007,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vf.add_argument("--environment", type=Path, default=None)
     p_vf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_vf.add_argument(
         "--skip-tools", action="store_true",
@@ -8900,7 +9031,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vfc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
     p_vfc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_vfc.set_defaults(func=_cmd_value_flow_completeness)
 
@@ -8913,7 +9044,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fd.add_argument("repo", type=Path, help="Path to the target repository")
     p_fd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fd.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
@@ -8942,7 +9073,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_zk.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_zk.add_argument(
         "--skip-tools", action="store_true",
@@ -8982,7 +9113,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rd.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
@@ -9002,7 +9133,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ds.add_argument("--provenance", type=Path, default=None)
     p_ds.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ds.add_argument(
         "--skip-tools", action="store_true",
@@ -9022,7 +9153,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ts.add_argument("--environment", type=Path, default=None)
     p_ts.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ts.add_argument(
         "--skip-tools", action="store_true",
@@ -9041,7 +9172,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mf.add_argument("--environment", type=Path, default=None)
     p_mf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mf.add_argument(
         "--skip-tools", action="store_true",
@@ -9061,7 +9192,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sf.add_argument("--environment", type=Path, default=None)
     p_sf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sf.add_argument(
         "--skip-tools", action="store_true",
@@ -9081,7 +9212,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af.add_argument("--environment", type=Path, default=None)
     p_af.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_af.add_argument(
         "--skip-tools", action="store_true",
@@ -9101,7 +9232,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rf.add_argument("--environment", type=Path, default=None)
     p_rf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rf.add_argument(
         "--skip-tools", action="store_true",
@@ -9121,7 +9252,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cf.add_argument("--environment", type=Path, default=None)
     p_cf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cf.add_argument(
         "--skip-tools", action="store_true",
@@ -9142,7 +9273,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fq.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
     p_fq.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fq.set_defaults(func=_cmd_fingerprinting_questions)
 
@@ -9159,7 +9290,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fc.add_argument("--actors", type=Path, default=None)
     p_fc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fc.add_argument(
         "--skip-tools", action="store_true",
@@ -9180,7 +9311,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_hc.add_argument("--actors", type=Path, default=None)
     p_hc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_hc.add_argument(
         "--skip-tools", action="store_true",
@@ -9199,7 +9330,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_recon.add_argument("--fingerprint", type=Path, default=None)
     p_recon.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_recon.add_argument(
         "--skip-tools", action="store_true",
@@ -9220,7 +9351,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_slv.add_argument("--visualizations", type=Path, default=None)
     p_slv.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_slv.add_argument(
         "--skip-tools", action="store_true",
@@ -9241,7 +9372,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_stv.add_argument("--visualizations", type=Path, default=None)
     p_stv.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_stv.add_argument(
         "--skip-tools", action="store_true",
@@ -9266,7 +9397,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssm.add_argument("--visualizations", type=Path, default=None)
     p_ssm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ssm.set_defaults(func=_cmd_storage_slot_map)
 
@@ -9298,7 +9429,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sld.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sld.add_argument(
         "--base-slot-map", type=Path, default=None, dest="base_slot_map",
@@ -9323,7 +9454,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_bav.add_argument("--visualizations", type=Path, default=None)
     p_bav.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_bav.add_argument(
         "--skip-tools", action="store_true",
@@ -9346,7 +9477,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ga.add_argument("--visualizations", type=Path, default=None)
     p_ga.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ga.set_defaults(func=_cmd_graph_analysis)
 
@@ -9360,7 +9491,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rva.add_argument("--scope", type=Path, default=None)
     p_rva.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rva.set_defaults(func=_cmd_return_value_assumptions)
 
@@ -9374,7 +9505,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tcm.add_argument("--scope", type=Path, default=None)
     p_tcm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tcm.set_defaults(func=_cmd_token_compatibility_matrix)
 
@@ -9388,7 +9519,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ror.add_argument("--scope", type=Path, default=None)
     p_ror.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ror.set_defaults(func=_cmd_read_only_reentrancy)
 
@@ -9402,7 +9533,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_p2.add_argument("--scope", type=Path, default=None)
     p_p2.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_p2.set_defaults(func=_cmd_permit2_scan)
 
@@ -9416,7 +9547,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ivp.add_argument("--scope", type=Path, default=None)
     p_ivp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ivp.set_defaults(func=_cmd_integration_packs_scan)
 
@@ -9430,7 +9561,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cba.add_argument("--scope", type=Path, default=None)
     p_cba.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cba.set_defaults(func=_cmd_composability_scan)
 
@@ -9447,7 +9578,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tb.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_tb.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tb.set_defaults(func=_cmd_trust_boundaries)
 
@@ -9465,7 +9596,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_as.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_as.set_defaults(func=_cmd_attack_scenarios)
 
@@ -9485,7 +9616,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_mc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mc.set_defaults(func=_cmd_mitigation_cutset)
 
@@ -9509,7 +9640,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_pm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pm.set_defaults(func=_cmd_privilege_minimization)
 
@@ -9537,7 +9668,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_ra.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ra.set_defaults(func=_cmd_review_allocation)
 
@@ -9554,7 +9685,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ba.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_ba.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ba.set_defaults(func=_cmd_boundary_analysis)
 
@@ -9573,7 +9704,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ea.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_ea.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ea.add_argument(
         "--skip-tools", action="store_true",
@@ -9593,7 +9724,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tt.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_tt.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tt.add_argument(
         "--skip-tools", action="store_true",
@@ -9611,7 +9742,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cl.add_argument("--fingerprint", type=Path, default=None)
     p_cl.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cl.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
@@ -9633,7 +9764,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rp.add_argument("--scope", type=Path, default=None)
     p_rp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rp.add_argument(
         "--skip-tools", action="store_true",
@@ -9655,7 +9786,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sr.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_sr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sr.add_argument(
         "--skip-tools", action="store_true",
@@ -9682,7 +9813,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ah.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ah.set_defaults(func=_cmd_adversary_hypotheses)
 
@@ -9699,7 +9830,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ep.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ep.set_defaults(func=_cmd_expected_policies)
 
@@ -9717,7 +9848,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mc.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_mc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mc.set_defaults(func=_cmd_message_catalog)
 
@@ -9735,7 +9866,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xi.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_xi.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_xi.set_defaults(func=_cmd_cross_instance_invariants)
 
@@ -9751,7 +9882,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_to.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_to.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_to.set_defaults(func=_cmd_threat_outputs)
 
@@ -9772,7 +9903,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_vmd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_vmd)
     p_vmd.set_defaults(func=_cmd_vm_semantic_diff)
@@ -9806,7 +9937,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_mla.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_mla)
     p_mla.set_defaults(func=_cmd_message_lifecycle)
@@ -9836,7 +9967,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_cia.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_cia)
     p_cia.set_defaults(func=_cmd_config_interaction)
@@ -9862,7 +9993,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_oim.add_argument("--retry-mechanism", action="store_true", default=False, dest="retry_mechanism")
     p_oim.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_oim)
     p_oim.set_defaults(func=_cmd_oapp_integration_misuse)
@@ -9887,7 +10018,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_al.add_argument("--prior-artifacts", default=None, dest="prior_artifacts", help="Semicolon-separated paths to prior-phase JSON artifacts")
     p_al.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_al)
     p_al.set_defaults(func=_cmd_assumption_liveness)
@@ -9913,7 +10044,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sh.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_sh)
     p_sh.set_defaults(func=_cmd_scenario_harness)
@@ -9927,7 +10058,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sma.add_argument("repo", type=Path, help="Path to the target repository")
     p_sma.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sma.set_defaults(func=_cmd_state_machine_analysis)
 
@@ -9965,7 +10096,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_dmc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     _add_common_flags(p_dmc)
     p_dmc.set_defaults(func=_cmd_design_model_check)
@@ -9979,7 +10110,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ccs.add_argument("repo", type=Path, help="Path to the target repository")
     p_ccs.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ccs.set_defaults(func=_cmd_cross_chain_code_scan)
 
@@ -9996,7 +10127,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssa.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_ssa.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ssa.add_argument(
         "--skip-tools", action="store_true",
@@ -10034,7 +10165,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bea.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_bea.add_argument(
         "--skip-tools", action="store_true",
@@ -10059,7 +10190,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_myth.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_myth.add_argument(
         "--skip-tools", action="store_true", help="Skip mythril",
@@ -10088,7 +10219,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_vae.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_vae.add_argument(
         "--skip-tools", action="store_true",
@@ -10109,7 +10240,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tw.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_tw.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tw.set_defaults(func=_cmd_triage_workflow)
 
@@ -10127,7 +10258,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                         help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
     p_corr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_corr.set_defaults(func=_cmd_correlate)
 
@@ -10161,7 +10292,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_taint.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_taint.set_defaults(func=_cmd_taint_scan)
 
@@ -10184,7 +10315,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_solql.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_solql.set_defaults(func=_cmd_solql_query)
 
@@ -10214,7 +10345,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_ns.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ns.set_defaults(func=_cmd_negative_space)
 
@@ -10234,7 +10365,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xref.add_argument("--invariants", type=Path, default=None)
     p_xref.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_xref.add_argument(
         "--skip-tools", action="store_true",
@@ -10255,7 +10386,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpc.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_fpc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fpc.set_defaults(func=_cmd_fp_classification)
 
@@ -10269,7 +10400,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_to.add_argument("--triage", type=Path, default=None)
     p_to.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_to.set_defaults(func=_cmd_triage_output)
 
@@ -10285,7 +10416,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cpm.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_cpm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cpm.add_argument(
         "--skip-tools", action="store_true",
@@ -10309,7 +10440,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rs.add_argument("repo", type=Path, help="Path to the target repository")
     p_rs.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rs.set_defaults(func=_cmd_rounding_scan)
 
@@ -10322,7 +10453,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_re.add_argument("--graph-analysis", type=Path, default=None, dest="graph_analysis")
     p_re.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_re.set_defaults(func=_cmd_reentrancy)
 
@@ -10335,7 +10466,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_all.add_argument("repo", type=Path, help="Path to the target repository")
     p_all.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_all.set_defaults(func=_cmd_scan_all)
 
@@ -10350,7 +10481,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pd.add_argument("repo", type=Path, help="Path to the target repository")
     p_pd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pd.set_defaults(func=_cmd_process_defect_scan)
 
@@ -10373,7 +10504,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tk.add_argument("repo", type=Path, help="Path to the target repository")
     p_tk.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tk.set_defaults(func=_cmd_token_scan)
 
@@ -10385,7 +10516,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sg.add_argument("repo", type=Path, help="Path to the target repository")
     p_sg.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sg.set_defaults(func=_cmd_signature_scan)
 
@@ -10400,7 +10531,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_cov.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_cov.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cov.add_argument(
         "--skip-tools", action="store_true",
@@ -10420,7 +10551,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tp.add_argument("--provenance", type=Path, default=None)
     p_tp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tp.add_argument(
         "--skip-tools", action="store_true",
@@ -10451,7 +10582,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Skip external tools (cast)")
     p_di.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
 
@@ -10476,7 +10607,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ti.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ti.set_defaults(func=_cmd_temporal_invariants)
 
@@ -10500,7 +10631,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Path to validated-findings.json (default: <output>/p6_exploit_development)")
     p_ci.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ci.set_defaults(func=_cmd_consolidate_invariants)
 
@@ -10519,7 +10650,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_id.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_id.set_defaults(func=_cmd_invariant_discharge)
 
@@ -10542,7 +10673,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_ic.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ic.set_defaults(func=_cmd_interface_contracts)
 
@@ -10560,7 +10691,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_bc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_bc.set_defaults(func=_cmd_bridge_contracts)
 
@@ -10585,7 +10716,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Where to write harnesses (default: <repo>/test/audit-core)")
     p_is.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_is.set_defaults(func=_cmd_invariant_suite)
 
@@ -10606,7 +10737,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                       help="Skip external tools (forge)")
     p_rd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rd.set_defaults(func=_cmd_reference_differential)
     # ── 5B.8 scenario-seeds (scenarios to fuzz seed sequences, #3320) ─
@@ -10628,7 +10759,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_ss.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ss.set_defaults(func=_cmd_scenario_seeds)
 
@@ -10650,7 +10781,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_dh.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_dh.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_dh.set_defaults(func=_cmd_differential_harness)
 
@@ -10687,7 +10818,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mm.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_mm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mm.set_defaults(func=_cmd_metamorphic)
 
@@ -10735,7 +10866,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_2ih.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_2ih.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_2ih.set_defaults(func=_cmd_two_instance_harness)
 
@@ -10757,7 +10888,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_hc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_hc.set_defaults(func=_cmd_halmos_check)
 
@@ -10774,7 +10905,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true", help="Do not invoke certoraRun")
     p_cp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cp.set_defaults(func=_cmd_certora_prep)
 
@@ -10790,7 +10921,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true", help="Do not invoke scribble")
     p_sa.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sa.set_defaults(func=_cmd_scribble_arm)
 
@@ -10812,7 +10943,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true", help="Do not invoke solc")
     p_smt.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_smt.set_defaults(func=_cmd_smtcheck)
 
@@ -10836,7 +10967,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Do not invoke any external binary")
     p_fv.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fv.set_defaults(func=_cmd_formal_verify)
 
@@ -10874,7 +11005,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_mt.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mt.set_defaults(func=_cmd_mutation_test)
 
@@ -10909,7 +11040,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ikr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ikr.set_defaults(func=_cmd_invariant_kill_rate)
 
@@ -10940,7 +11071,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_gdt.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_gdt.set_defaults(func=_cmd_gas_dos_test)
 
@@ -10961,7 +11092,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_is.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_is.add_argument(
         "--skip-tools", action="store_true",
@@ -10994,7 +11125,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ft.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_ft.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ft.set_defaults(func=_cmd_fork_test)
 
@@ -11012,7 +11143,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_tw.add_argument("--findings", type=Path, default=None)
     p_tw.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tw.add_argument(
         "--skip-tools", action="store_true",
@@ -11043,7 +11174,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_tr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_tr.set_defaults(func=_cmd_test_results)
 
@@ -11063,7 +11194,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ep.add_argument("--fingerprint", type=Path, default=None)
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ep.set_defaults(func=_cmd_exploit_prep)
 
@@ -11079,7 +11210,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ev.add_argument("--scope", type=Path, default=None)
     p_ev.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ev.add_argument(
         "--skip-tools", action="store_true",
@@ -11098,7 +11229,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vf.add_argument("--exploit-validation", type=Path, default=None, dest="exploit_validation")
     p_vf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_vf.set_defaults(func=_cmd_validated_findings)
 
@@ -11122,7 +11253,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_xc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_xc.set_defaults(func=_cmd_exploit_chains)
 
@@ -11144,7 +11275,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_oxc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
@@ -11164,7 +11295,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_mono.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mono.set_defaults(func=_cmd_monotonicity)
     # ── 5B.9 concolic-seeds (past the coverage wall, #3367 / #2112) ──────
@@ -11192,7 +11323,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_cs.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_cs.set_defaults(func=_cmd_concolic_seeds)
     # ── 6.9 exploit-frontier (the trade-off surface, #3367 / #2095) ──────
@@ -11214,7 +11345,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_ef.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ef.set_defaults(func=_cmd_exploit_frontier)
 
@@ -11249,7 +11380,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pl.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pl.set_defaults(func=_cmd_profitability_ledger)
 
@@ -11272,7 +11403,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_eo.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_eo.set_defaults(func=_cmd_economic_optimum)
 
@@ -11296,7 +11427,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ercc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ercc.set_defaults(func=_cmd_erc_compliance)
 
@@ -11316,7 +11447,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_kem.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_kem.set_defaults(func=_cmd_known_exploits)
 
@@ -11344,7 +11475,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_em.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_em.set_defaults(func=_cmd_economic_modeling)
 
@@ -11378,7 +11509,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ep.set_defaults(func=_cmd_economic_paths)
 
@@ -11399,7 +11530,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_afp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_afp.set_defaults(func=_cmd_author_fields_prepare)
 
@@ -11420,7 +11551,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_afa.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_afa.set_defaults(func=_cmd_author_fields_apply)
 
@@ -11445,7 +11576,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_fpp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fpp.set_defaults(func=_cmd_finding_proposals_prepare)
 
@@ -11463,7 +11594,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_fpa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_fpa.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_fpa.set_defaults(func=_cmd_finding_proposals_apply)
 
@@ -11480,7 +11611,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        help="Contract whose public members the expressions may name")
     p_iep.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_iep.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_iep.set_defaults(func=_cmd_invariant_expressions_prepare)
 
     p_iea = sub.add_parser(
@@ -11507,7 +11638,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
     )
     p_iea.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_iea.set_defaults(func=_cmd_invariant_expressions_apply)
 
     # ── 7C severity-decision proposals (MCP prepare/apply handshake) ───────
@@ -11522,7 +11653,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        dest="severity_calibration")
     p_sdp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_sdp.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_sdp.set_defaults(func=_cmd_severity_decisions_prepare)
 
     p_sda = sub.add_parser(
@@ -11546,7 +11677,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
     )
     p_sda.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
 
     # ── 6 self-refutation proposals (MCP prepare/apply handshake) ──────────
@@ -11564,7 +11695,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                         dest="test_results")
     p_refp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_refp.add_argument("--output-dir", type=Path, default=None,
-                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_refp.set_defaults(func=_cmd_refutations_prepare)
 
     p_refa = sub.add_parser(
@@ -11578,7 +11709,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                              "{conclusionId, refuted, rationale, ...})")
     p_refa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_refa.add_argument("--output-dir", type=Path, default=None,
-                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_refa.set_defaults(func=_cmd_refutations_apply)
 
     # ── 8C report-writeup proposals (MCP prepare/apply handshake) ──────────
@@ -11591,7 +11722,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rwp.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
     p_rwp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rwp.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_rwp.set_defaults(func=_cmd_report_writeups_prepare)
 
     p_rwa = sub.add_parser(
@@ -11603,9 +11734,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rwa.add_argument("--proposals", type=Path, required=True,
                        help="JSON file of report writeups (list keyed by finding id / 'summary')")
     p_rwa.add_argument("--report", type=Path, default=None)
+    p_rwa.add_argument(
+        "--json", dest="json_out", action="store_true",
+        help="Print the whole merged artifact instead of an applied/skipped "
+             "summary (#3540)")
     p_rwa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rwa.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_rwa.set_defaults(func=_cmd_report_writeups_apply)
 
     # ── 9 root-cause fix-verdict proposals (MCP prepare/apply handshake) ───
@@ -11622,7 +11757,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        help="Skip git (offline) and omit fix diffs")
     p_rvp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rvp.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_rvp.set_defaults(func=_cmd_rootcause_verdicts_prepare)
 
     p_rva = sub.add_parser(
@@ -11635,7 +11770,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        help="JSON file of fix verdicts (list of {findingId, rootCauseVerdict, ...})")
     p_rva.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rva.add_argument("--output-dir", type=Path, default=None,
-                       help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_rva.set_defaults(func=_cmd_rootcause_verdicts_apply)
 
     # ── pack-bridge (findings bridge) ────────────────────────────────
@@ -11680,7 +11815,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sp.set_defaults(func=_cmd_severity_prep)
 
@@ -11697,7 +11832,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sc.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_sc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sc.add_argument(
         "--params", type=Path, default=None,
@@ -11725,7 +11860,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_st.add_argument(
         "--params", type=Path, default=None,
@@ -11758,7 +11893,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rep.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rep.set_defaults(func=_cmd_report_prep)
 
@@ -11778,7 +11913,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_covd.add_argument("--invariants", type=Path, default=None)
     p_covd.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_covd.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
@@ -11799,7 +11934,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rv.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_rv.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rv.set_defaults(func=_cmd_report_validation)
 
@@ -11831,7 +11966,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bugs.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_bugs.set_defaults(func=_cmd_bug_reports)
     p_rw.add_argument("repo", type=Path, help="Path to the target repository")
@@ -11862,7 +11997,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rw.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rw.set_defaults(func=_cmd_report_write)
 
@@ -11905,7 +12040,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_disc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_disc.set_defaults(func=_cmd_disclosure)
 
@@ -11930,7 +12065,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rwp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rwp.set_defaults(func=_cmd_review_prep)
 
@@ -11953,7 +12088,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ssw.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ssw.set_defaults(func=_cmd_surface_sweep)
 
@@ -11993,7 +12128,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rws.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rws.set_defaults(func=_cmd_review_workspace)
 
@@ -12011,7 +12146,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ac.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ac.set_defaults(func=_cmd_async_composition)
 
@@ -12026,7 +12161,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lcr.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_lcr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_lcr.set_defaults(func=_cmd_lifecycle_review)
 
@@ -12043,7 +12178,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_blr.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_blr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_blr.set_defaults(func=_cmd_business_logic_review)
 
@@ -12059,7 +12194,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_lb.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_lb.set_defaults(func=_cmd_lane_briefing)
 
@@ -12079,7 +12214,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_lc.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_lc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_lc.set_defaults(func=_cmd_lane_convergence)
 
@@ -12099,7 +12234,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mls.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_mls.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mls.set_defaults(func=_cmd_merge_lane_shards)
 
@@ -12146,7 +12281,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_af.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_af.add_argument(
         "--lane-shard", type=str, default="", dest="lane_shard",
@@ -12178,7 +12313,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ss.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ss.add_argument(
         "--lane-shard", type=str, default="", dest="lane_shard",
@@ -12209,7 +12344,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pc.add_argument(
         "--lane-shard", type=str, default="", dest="lane_shard",
@@ -12238,7 +12373,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ui.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ui.add_argument(
         "--lane-shard", type=str, default="", dest="lane_shard",
@@ -12272,7 +12407,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_af.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_af.set_defaults(func=_cmd_autofix_patch)
     p_rc = sub.add_parser(
@@ -12308,7 +12443,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rc.set_defaults(func=_cmd_remediation_check)
 
@@ -12324,7 +12459,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mon.add_argument("--scope", type=Path, default=None)
     p_mon.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mon.set_defaults(func=_cmd_monitoring_setup)
 
@@ -12340,7 +12475,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_md.add_argument("--scope", type=Path, default=None)
     p_md.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_md.set_defaults(func=_cmd_monitoring_setup)
 
@@ -12357,7 +12492,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_msc.add_argument("--report", type=Path, default=None)
     p_msc.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_msc.set_defaults(func=_cmd_monitor_scaffold)
 
@@ -12380,7 +12515,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_ivm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_ivm.set_defaults(func=_cmd_invariant_monitor)
 
@@ -12409,7 +12544,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_exm.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_exm.set_defaults(func=_cmd_exploit_monitor)
 
@@ -12439,7 +12574,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_mcp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mcp.set_defaults(func=_cmd_monitor_compile)
 
@@ -12465,7 +12600,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Also write a Markdown sibling")
     p_mp.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mp.set_defaults(func=_cmd_monitor_placement)
     p_mfi = sub.add_parser(
@@ -12499,7 +12634,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_mfi.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_mfi.set_defaults(func=_cmd_monitor_finalize)
 
@@ -12528,7 +12663,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rr.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rr.set_defaults(func=_cmd_remediation_review)
 
@@ -12561,7 +12696,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_rf.set_defaults(func=_cmd_remediation_finalize)
 
@@ -12579,7 +12714,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_scf.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_scf.set_defaults(func=_cmd_scope_conflicts)
 
@@ -12615,7 +12750,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sso.add_argument(
         "--output-dir", type=Path, default=None,
-        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_sso.set_defaults(func=_cmd_scope_signoff)
 

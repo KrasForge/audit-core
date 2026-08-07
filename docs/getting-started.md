@@ -197,11 +197,13 @@ audit-core tools               # what would have upgraded the run
 
 ## Where output goes
 
-Everything is written under `audit-output/`, one subdirectory per phase. It
-lands in the target repo by default, not in the current directory:
+Everything is written under one directory, one subdirectory per phase. By
+default that is `<repo>-audit-output/`, **beside** the target repo rather than
+inside it, and not the current directory. Outside the repo, a producer that
+walks the target for sources cannot reach audit-core's own artifacts (#3509):
 
 ```
-audit-output/
+<repo>-audit-output/
 ├── p0_scoping/
 ├── p1_fingerprinting/        # skeleton.md, attack-surface.json, …
 ├── p2_threat_modeling/
@@ -228,8 +230,10 @@ full artifact map, covering who produces and consumes what, is in
    `audit_core`. Use `pip install -e .`, or put `src/` on `PYTHONPATH`. The
    shipped `.mcp.json` sets `PYTHONPATH=src`. Without one of these,
    `python -m audit_core.mcp_server` will not find the package.
-2. **Output directory default.** It is `audit-output/` in the target repo,
-   not your cwd. Pass `--output-dir` (MCP) or the target path (CLI) to move it.
+2. **Output directory default.** It is `<repo>-audit-output/`, a sibling of the
+   target repo — not inside it, and not your cwd. Pass `--output-dir` to move
+   it. An in-repo `audit-output/` that already holds a run keeps being used, so
+   an audit in progress does not relocate.
 3. **External MCP auth.** Data-source servers such as Etherscan and GitHub need
    their API keys in the environment (`.env`), and without them they do not
    connect. The hosted `blockscout` HTTP server must be authorized interactively

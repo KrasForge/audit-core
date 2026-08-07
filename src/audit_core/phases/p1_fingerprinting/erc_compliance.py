@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix, ErcConformance
+from audit_core.phases.p1_fingerprinting.permit_semantics import enforces_deadline
 from audit_core.runner import log
 
 PHASE = "1-erc"
@@ -293,9 +294,6 @@ _NONCE_BUMP_RE = re.compile(
     r"|nonces?\[[^\]]*\]\s*=\s*[^;]*\+\s*1\b"
     r"|\b_useNonce\b"
 )
-_DEADLINE_RE = re.compile(
-    r"block\.timestamp\s*[><=].*deadline|deadline.*block\.timestamp"
-)
 
 
 def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck]:
@@ -314,7 +312,12 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
     # against a function that does not exist. (#2787)
     if permit_bodies:
         has_nonce_increment = any(_NONCE_BUMP_RE.search(b) for b in permit_bodies)
-        has_deadline_check = any(_DEADLINE_RE.search(b) for b in permit_bodies)
+        # ONE implementation of "does this permit enforce its deadline", shared
+        # with value_flow_scan. `_DEADLINE_RE` required the literal word
+        # `deadline` and the comparison written `block.timestamp > deadline`, so
+        # `require(d >= block.timestamp, 'erc2612 expired deadline')` — the first
+        # statement of the function — produced a fail at severity HIGH. (#3502)
+        has_deadline_check = enforces_deadline(source, "permit", "_permit")
 
         checks.append(ErcComplianceCheck(
             checkId="ERC2612-NONCE-01",
@@ -380,6 +383,86 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
         severity="" if has_chain_id else "medium",
     ))
 
+    checks.extend(_check_eip712_typehashes(source, contract))
+
+    return checks
+
+
+#: The canonical EIP-2612 `Permit` type string. A token whose PERMIT_TYPEHASH is
+#: the keccak of anything else is not signable by a conformant wallet.
+_CANONICAL_TYPE_STRINGS: dict[str, str] = {
+    "PERMIT_TYPEHASH": (
+        "Permit(address owner,address spender,uint256 value,uint256 nonce,"
+        "uint256 deadline)"
+    ),
+    "DOMAIN_TYPEHASH": (
+        "EIP712Domain(string name,string version,uint256 chainId,"
+        "address verifyingContract)"
+    ),
+    "_PERMIT_TYPEHASH": (
+        "Permit(address owner,address spender,uint256 value,uint256 nonce,"
+        "uint256 deadline)"
+    ),
+    "_TYPE_HASH": (
+        "EIP712Domain(string name,string version,uint256 chainId,"
+        "address verifyingContract)"
+    ),
+}
+
+#: `bytes32 … <NAME> = 0x<64 hex>;` — a typehash committed as a literal rather
+#: than computed from its type string.
+_TYPEHASH_LITERAL_RE = re.compile(
+    r"\bbytes32\b[^;=\n]*?\b(\w+)\s*=\s*(?:0[xX])([0-9a-fA-F]{64})\s*;"
+)
+
+
+def _check_eip712_typehashes(source: str, contract: str) -> list[ErcComplianceCheck]:
+    """Recompute each hard-coded EIP-712 typehash from its type string. (#3502)
+
+    Mechanical, and it is the check that catches the bug the deadline
+    false-positive was standing in front of. On the reported target
+    ``PERMIT_TYPEHASH`` is the keccak of a malformed preimage::
+
+        keccak("Permit(address owner,...,uint256 deadline,)")   <- trailing comma
+          = 0x80772249…0602
+        canonical                                                = 0x6e71edae…26c9
+
+    The selector is still ``0xd505accf``, so a conformant wallet finds ``permit``,
+    signs the standard type string, and gets ``'erc2612 invalid signature'``. The
+    contract's own ``DOMAIN_TYPEHASH`` and ``ORDER_TYPEHASH`` are canonical, which
+    is what proves this is a defect rather than house style.
+
+    Only *literal* constants are checked. A ``keccak256("…")`` in the source is
+    already self-describing, and one built from a runtime string is not decidable
+    here — neither shape yields a check, rather than a guess.
+    """
+    from audit_core.keccak import keccak256
+
+    checks: list[ErcComplianceCheck] = []
+    for m in _TYPEHASH_LITERAL_RE.finditer(source):
+        name, literal = m.group(1), m.group(2).lower()
+        canonical = _CANONICAL_TYPE_STRINGS.get(name)
+        if not canonical:
+            continue
+        expected = keccak256(canonical.encode("utf-8")).hex()
+        ok = literal == expected
+        checks.append(ErcComplianceCheck(
+            checkId=f"ERC2612-TYPEHASH-{name}",
+            ercStandard="ERC-2612",
+            requirement=(
+                f"{name} MUST equal keccak256 of its canonical type string"
+            ),
+            contract=contract,
+            function=name,
+            status="pass" if ok else "fail",
+            detail=(
+                f"{name} matches keccak256({canonical!r})" if ok else
+                f"{name} is 0x{literal}, but keccak256({canonical!r}) is "
+                f"0x{expected}. A conformant wallet signs the canonical type "
+                f"string, so every signature it produces is rejected"
+            ),
+            severity="" if ok else "high",
+        ))
     return checks
 
 

@@ -266,3 +266,52 @@ class TestShell:
             repo, scope={"outOfScope": ["contracts/"]}, output_dir=tmp_path / "o",
         )
         assert result["summary"]["factCount"] == 0
+
+
+# ── a briefing built before its same-phase feeds says so (#3520) ───────────
+
+class TestTheMissingSamePhaseFeedsAreNamed:
+    """`lane_briefing` consumes surface-sweep.json, lifecycle-review.json and
+    async-composition.json, all produced LATER in p4. Run in the order the agent
+    instructions used to prescribe, it built from artifacts that do not exist:
+    13 leads across 2 of 10 lanes, against 67 across all of them after the
+    re-run. An empty lane is then indistinguishable from "no surface for that
+    lane", and the natural response is to skip it."""
+
+    def _briefing(self, **feeds):
+        from audit_core.phases.p4_manual_review.lane_briefing import build_briefing
+
+        return build_briefing([], {}, **feeds)
+
+    def test_a_briefing_without_them_is_degraded(self):
+        out = self._briefing()
+        assert out["coverageLimitation"]
+        assert "surface-sweep" in out["coverageLimitation"]
+        assert "lifecycle-review" in out["coverageLimitation"]
+        assert "async-composition" in out["coverageLimitation"]
+
+    def test_it_says_an_empty_lane_is_undecided(self):
+        assert "UNDECIDED, not 'no surface'" in \
+            self._briefing()["coverageLimitation"]
+
+    def test_it_names_the_order_to_use(self):
+        note = " ".join(self._briefing()["summary"]["notes"])
+        assert "produced LATER in this phase" in note
+        assert "re-run lane_briefing" in note
+
+    def test_a_present_feed_is_not_reported_missing(self):
+        out = self._briefing(
+            surface_sweep={"entrypoints": []},
+            lifecycle_review={"items": []},
+            async_composition={"boundaries": []},
+        )
+        assert out["coverageLimitation"] == ""
+
+    def test_a_present_but_empty_feed_keeps_the_other_note(self):
+        # "ran and found nothing" still belongs in the contributed-no-lead list;
+        # only the absent ones move to the coverage limitation.
+        out = self._briefing(surface_sweep={"entrypoints": []})
+        note = " ".join(out["summary"]["notes"])
+        assert "surface-sweep" in note
+        assert "surface-sweep" not in out["coverageLimitation"]
+        assert "lifecycle-review" in out["coverageLimitation"]

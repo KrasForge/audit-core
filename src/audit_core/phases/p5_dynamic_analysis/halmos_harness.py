@@ -18,7 +18,7 @@ import re
 import shutil
 from pathlib import Path
 
-from audit_core.dyn_dedupe import dedupe_dynamic_results
+from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
@@ -757,6 +757,17 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     proven = list(data.get("provenProperties") or [])
     proven.extend(result.get("provenProperties") or [])
     data["provenProperties"] = proven
+    # A tool that decided nothing must leave a NAMED trace: `test-results.json`
+    # is the artifact that represents the phase's results, and it used to carry
+    # zero occurrences of the string "halmos" while the tool's own return said
+    # it had succeeded. (#3528)
+    if not (result.get("testRuns") or result.get("violations")
+            or result.get("provenProperties")):
+        return record_undecided(
+            data, "halmos",
+            str(result.get("skippedReason") or result.get("notes")
+                or "no property was checked"),
+            lane="formal")
     # Idempotent: folding the same run twice (halmos_check then
     # formal_verify, or a re-run while tuning) must not duplicate a
     # violation or a proven property. (#2254, #2295)

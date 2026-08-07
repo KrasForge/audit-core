@@ -101,6 +101,43 @@ def _normalise(active: set[str]) -> set[str]:
     return expanded
 
 
+#: Tools whose loop legitimately runs in more than one phase, mapped to the
+#: EXTRA groups they are visible in beyond their docstring's phase.
+#:
+#: The refutation loop is the case that forced this. `lane_convergence` runs in
+#: **p4** and emits a `refutationQueue`, and the p4 playbook says to send those
+#: entries to `refutation-reviewer` -- whose only persistence tools are these
+#: two, both gated to p6, behind a p5 that has not started. The agent did the
+#: work, reached a verdict, and had nowhere to put it; the verdicts were
+#: recorded as suspicious-sites instead, which loses the semantics (a refuted
+#: finding and a suspicious site are different claims, and the artifact could no
+#: longer tell "we argued this down and it did not survive" from "worth another
+#: look"). A phase instructed to produce a class of output must have a tool that
+#: can persist it, or the instruction is unfulfillable. (#3522)
+_EXTRA_GROUPS: dict[str, frozenset[str]] = {
+    "prepare_refutations": frozenset({"p4"}),
+    "apply_refutations": frozenset({"p4"}),
+}
+
+
+#: The phase the ORDER gate holds a tool to, when it differs from the tool's
+#: docstring phase. The order gate takes the EARLIEST phase a tool may
+#: legitimately run in: a later phase is never blocked from using an earlier
+#: tool, so gating at the earliest one is what makes a multi-phase loop
+#: reachable from every phase it belongs to. Read by
+#: ``scripts/gen_phase_surface.py``, which writes ``phase_surface.TOOLS``.
+#: (#3522)
+GATE_PHASE_OVERRIDE: dict[str, str] = {
+    "prepare_refutations": "p4",
+    "apply_refutations": "p4",
+}
+
+
+def gate_phase(name: str, group: str) -> str:
+    """The phase the order gate holds *name* to. (#3522)"""
+    return GATE_PHASE_OVERRIDE.get(name, group.split("-", 1)[0])
+
+
 def active_tool_names(group_map: dict[str, str], active_groups: set[str]) -> set[str]:
     """Names of tools visible for *active_groups* (∪ the always-on groups).
 
@@ -113,6 +150,7 @@ def active_tool_names(group_map: dict[str, str], active_groups: set[str]) -> set
             name in ALWAYS_ON_TOOLS
             or grp in wanted
             or (grp.startswith("p3-scan:") and "p3-scan" in wanted)
+            or bool(_EXTRA_GROUPS.get(name, frozenset()) & wanted)
         ):
             keep.add(name)
     return keep

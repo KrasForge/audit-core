@@ -21,6 +21,7 @@ from audit_core.manifest import (
     probe_tool_records,
     write_manifest,
 )
+from audit_core.output_location import default_output_dir
 from audit_core.tools_report import TOOLS, ToolSpec
 
 
@@ -238,7 +239,7 @@ class TestCli:
             capture_output=True, text=True,
         )
         assert proc.returncode == 0, proc.stderr
-        manifest_path = repo / "audit-output" / MANIFEST_NAME
+        manifest_path = default_output_dir(repo) / MANIFEST_NAME
         assert manifest_path.is_file()
         data = json.loads(manifest_path.read_text())
         assert data["target"]["commit"]  # captured the repo HEAD

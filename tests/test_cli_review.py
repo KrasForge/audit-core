@@ -22,6 +22,7 @@ from audit_core.cli import (
     _subparser_action,
     build_parser,
 )
+from audit_core.output_location import default_output_dir
 
 
 def _ns(**kw) -> argparse.Namespace:
@@ -625,7 +626,7 @@ def test_surface_sweep_markdown_end_to_end(tmp_path: Path) -> None:
         "  function pull(uint256 a) external { total += a; }\n}\n")
     r = _run("surface-sweep", str(tmp_path), "--markdown")
     assert r.returncode == 0, r.stderr
-    p4 = tmp_path / "audit-output" / "p4_manual_review"
+    p4 = default_output_dir(tmp_path) / "p4_manual_review"
     assert (p4 / "surface-sweep.json").is_file()
     assert (p4 / "surface-sweep.md").is_file()
     assert (p4 / "surface-sweep.md").read_text().strip()

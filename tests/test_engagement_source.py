@@ -16,6 +16,7 @@ from pathlib import Path
 from audit_core.cli import build_parser
 from audit_core.mcp_server import mcp
 from audit_core.models import EngagementSource, ScopeArtefact
+from audit_core.output_location import default_output_dir
 from audit_core.phases.p0_scoping.engagement_source import (
     _PLATFORM_HOSTS,
     build_engagement_source,
@@ -188,7 +189,7 @@ def test_run_engagement_source_requires_at_least_one_link() -> None:
 def test_scope_recon_preserves_prior_source(tmp_path: Path) -> None:
     _write(tmp_path / "foundry.toml", "[profile.default]\n")
     _write(tmp_path / "src" / "A.sol", "pragma solidity ^0.8.0; contract A {}")
-    p0 = tmp_path / "audit-output" / "p0_scoping"
+    p0 = default_output_dir(tmp_path) / "p0_scoping"
     p0.mkdir(parents=True)
     _write(p0 / "scope.json", json.dumps({
         "source": {
@@ -249,7 +250,7 @@ def test_cli_engagement_source_writes_scope(tmp_path: Path, capsys) -> None:
     ])
     args.func(args)
     capsys.readouterr()  # swallow the printed JSON
-    scope_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    scope_path = default_output_dir(tmp_path) / "p0_scoping" / "scope.json"
     assert scope_path.exists()
     data = json.loads(scope_path.read_text())
     assert data["source"]["platform"] == "cantina"
@@ -267,7 +268,7 @@ def test_cli_engagement_source_repo_only(tmp_path: Path, capsys) -> None:
     args.func(args)
     capsys.readouterr()
     data = json.loads(
-        (tmp_path / "audit-output" / "p0_scoping" / "scope.json").read_text())
+        (default_output_dir(tmp_path) / "p0_scoping" / "scope.json").read_text())
     assert data["source"]["repositoryUrl"] == "https://github.com/Owner/Repo"
     assert data["source"]["competitionUrl"] == ""
 
@@ -304,7 +305,7 @@ def test_mcp_engagement_source_tool(tmp_path: Path) -> None:
     data = json.loads(result[0].text)
     assert data["source"]["platform"] == "code4rena"
     assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
-    scope_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    scope_path = default_output_dir(tmp_path) / "p0_scoping" / "scope.json"
     assert scope_path.exists()
 
 

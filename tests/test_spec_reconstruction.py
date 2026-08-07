@@ -1418,3 +1418,79 @@ class TestFourSixTwoSixContamination:
                        result.lifecycle, result.economic):
             for entry in bucket:
                 assert entry.origin in (ORIGIN_TEMPLATE, ORIGIN_DERIVED)
+
+
+# ── an empty spec says what it read (#3507) ────────────────────────────────
+
+class TestAnEmptyExtractionExplainsItself:
+    """An extractor that finds nothing is acceptable. One that finds nothing and
+    says nothing about why is not: the two are indistinguishable downstream, and
+    `prepare_invariant_expressions` then advises "run spec_reconstruction (p2)
+    first" about a step that had already run, successfully. (#3507)"""
+
+    def _extract(self, **kw):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _extract_invariants,
+        )
+        args = {"fingerprint": {}, "value_flow": {}, "actors": {},
+                "threat_model": {}}
+        args.update(kw)
+        return _extract_invariants(**args)
+
+    def test_empty_upstreams_produce_a_limitation(self):
+        inv = self._extract()
+        assert inv.accounting == [] and inv.authorization == []
+        assert inv.coverageLimitation
+        assert "UNKNOWN about the target's properties" in inv.coverageLimitation
+
+    def test_it_names_the_upstream_producers_to_re_run(self):
+        note = self._extract().coverageLimitation
+        for producer in ("surface_scan", "value_flow_scan",
+                         "control_plane_scan", "trust_boundaries"):
+            assert producer in note, producer
+
+    def test_it_names_which_inputs_were_empty(self):
+        note = self._extract().coverageLimitation
+        assert "fingerprint.json:ercsDetected" in note
+        assert "actors.json:actors" in note
+
+    def test_it_points_at_the_scope_misclassification(self):
+        # Every rule derives from a p1 artefact, so an empty result usually
+        # means an empty INPUT. On the reported target #3499 had zeroed p1.
+        assert "#3499" in self._extract().coverageLimitation
+
+    def test_non_empty_inputs_that_match_no_rule_say_so(self):
+        # Reached through the explainer directly: with all five reads non-empty
+        # the extractor always fires at least one rule, so this branch is the
+        # one that must not tell the auditor to go re-run a producer that has
+        # nothing left to give.
+        from audit_core.models import Invariants
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _explain_an_empty_spec,
+        )
+        inv = Invariants()
+        _explain_an_empty_spec(
+            inv,
+            {"category": "custom-protocol", "ercsDetected": ["ERC-20"]},
+            {"feeExtractionPoints": ["Vault.take"]},
+            {"actors": [{"name": "owner"}]},
+            {"trustBoundaries": [{"name": "b"}]},
+        )
+        assert "genuinely matched no extraction rule" in inv.coverageLimitation
+        assert "re-run their producers" not in inv.coverageLimitation
+
+    def test_a_populated_extraction_carries_no_such_note(self):
+        inv = self._extract(fingerprint={"ercsDetected": ["ERC-4626"]})
+        assert any((inv.accounting, inv.authorization, inv.lifecycle,
+                    inv.economic))
+        assert "UNKNOWN about the target's properties" not in inv.coverageLimitation
+
+    def test_it_appends_rather_than_replacing_an_existing_limitation(self):
+        from audit_core.models import Invariants
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _explain_an_empty_spec,
+        )
+        inv = Invariants(coverageLimitation="prior note")
+        _explain_an_empty_spec(inv, {}, {}, {}, {})
+        assert inv.coverageLimitation.startswith("prior note")
+        assert "UNKNOWN about the target's properties" in inv.coverageLimitation

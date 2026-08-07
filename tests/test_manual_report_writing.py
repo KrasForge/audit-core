@@ -680,7 +680,6 @@ class TestExtractInformationals:
         info = _extract_informationals(SAMPLE_VALIDATED_FINDINGS, {"findings": []})
         assert len(info) == 2
         assert any("Reentrancy" in i for i in info)
-        assert any("False positive" in i for i in info)
 
     def test_informational_findings_are_not_repeated_here(self):
         """#2198: an informational-severity *finding* keeps its `I-` id and
@@ -699,15 +698,17 @@ class TestExtractInformationals:
         info = _extract_informationals({}, {"findings": []})
         assert info == []
 
-    def test_discarded_with_reason(self):
+    def test_the_discard_reason_stays_out_of_the_deliverable(self):
+        """#3538: "insufficient confidence signals" is internal triage
+        vocabulary. Printed next to work the audit confirmed it actively
+        misleads, and a reader who needs it can read validated-findings.json."""
         vf = {"discarded": [{"title": "Test", "reason": "FP"}]}
         info = _extract_informationals(vf, {"findings": []})
-        assert info[0] == "Test: FP"
+        assert info[0] == "Test"
 
-    def test_discarded_with_discard_reason(self):
         vf = {"discarded": [{"title": "Test", "discardReason": "below threshold"}]}
         info = _extract_informationals(vf, {"findings": []})
-        assert "below threshold" in info[0]
+        assert "below threshold" not in info[0]
 
 
 # ── 8C.7 — Chained Exploits (#1278) ─────────────────────────────────────

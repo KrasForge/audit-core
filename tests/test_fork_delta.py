@@ -625,3 +625,109 @@ def test_gather_sources_survives_a_relative_to_failure(tmp_path, monkeypatch):
     path, text = out[0]
     assert path.endswith("A.sol")
     assert text == "contract A { function f() public {} }\n"
+
+
+# ── "base identified, diff unavailable" is not "no changes" (#3503) ────────
+
+_OZ_ERC20_FORK = """\
+pragma solidity ^0.8.0;
+
+contract PErc20 {
+    function name() public view returns (string memory) {}
+    function symbol() public view returns (string memory) {}
+    function decimals() public view returns (uint8) {}
+    function totalSupply() public view returns (uint256) {}
+    function balanceOf(address a) public view returns (uint256) {}
+    function transfer(address t, uint256 v) public returns (bool) {}
+    function allowance(address o, address s) public view returns (uint256) {}
+    function approve(address s, uint256 v) public returns (bool) {}
+    function transferFrom(address f, address t, uint256 v) public returns (bool) {}
+    function increaseAllowance(address s, uint256 v) public returns (bool) {}
+    function decreaseAllowance(address s, uint256 v) public returns (bool) {}
+}
+"""
+
+
+class TestAnUndiffedForkDoesNotReadAsUnchanged:
+    """`changedHunks: []` beside `confidence: 1.0` renders "this fork has no
+    changes". The truthful statement is "base identified, diff unavailable --
+    no upstream snapshot". Those are opposite conclusions. (#3503)"""
+
+    def _run(self):
+        from audit_core.phases.p1_fingerprinting.fork_delta import run_fork_delta
+        return run_fork_delta([("src/PErc20.sol", _OZ_ERC20_FORK)])
+
+    def test_the_base_is_still_identified(self):
+        result = self._run()
+        assert result["forks"], "identification must still succeed"
+        assert result["forks"][0]["forkBase"] == "openzeppelin-contracts"
+
+    def test_no_empty_hunk_list_is_written(self):
+        fork = self._run()["forks"][0]
+        assert fork["snapshotAvailable"] is False
+        assert "changedHunks" not in fork, (
+            "an empty list beside a high confidence reads as 'verified identical'"
+        )
+
+    def test_it_carries_a_skipped_reason_naming_the_cause(self):
+        fork = self._run()["forks"][0]
+        assert fork["skippedReason"]
+        assert "no upstream snapshot" in fork["skippedReason"]
+        assert "NOT 'no changes'" in fork["skippedReason"]
+
+    def test_the_empty_review_queue_is_explained(self):
+        result = self._run()
+        assert result["reviewOrder"] == []
+        assert "not compared" in result["coverageLimitation"]
+
+    def test_the_tag_actually_diffed_against_is_recorded(self):
+        fork = self._run()["forks"][0]
+        assert fork["diffedAgainstTag"] == "openzeppelin-contracts@4.9"
+
+
+class TestTheBaseVersionIsWeighedAgainstTheEngagement:
+    """Diffing a September-2021 contest against OpenZeppelin 4.9 attributes two
+    years of unrelated upstream evolution to the fork author. (#3503)"""
+
+    def _run(self, date):
+        from audit_core.phases.p1_fingerprinting.fork_delta import run_fork_delta
+        return run_fork_delta(
+            [("src/PErc20.sol", _OZ_ERC20_FORK)], engagement_date=date)
+
+    def test_a_base_postdating_the_engagement_is_flagged(self):
+        fork = self._run("2021-09-01")["forks"][0]
+        assert "postdates the engagement" in fork["versionCaveat"]
+        assert "4.9" in fork["versionCaveat"]
+
+    def test_a_contemporaneous_engagement_is_not_flagged(self):
+        assert "versionCaveat" not in self._run("2024-01-01")["forks"][0]
+
+    def test_no_engagement_date_makes_no_claim(self):
+        assert "versionCaveat" not in self._run("")["forks"][0]
+
+    def test_a_garbled_date_is_not_an_error(self):
+        assert "versionCaveat" not in self._run("last tuesday")["forks"][0]
+
+
+class TestPermitTokensAreIdentifiable:
+    """`Erc2612` matched nothing because the registry had no ERC20Permit entry,
+    so the fork carrying the highest-value defect on that target was never
+    considered. (ECDSA and EIP712 are internal-only libraries, which expose no
+    selector, so selector matching structurally cannot reach them.) (#3503)"""
+
+    def test_a_permit_token_matches_erc20permit(self):
+        from audit_core.phases.p1_fingerprinting.fork_delta import (
+            extract_selectors,
+            match_contract,
+        )
+        src = _OZ_ERC20_FORK.replace(
+            "contract PErc20 {",
+            "contract Erc2612 {\n"
+            "    function permit(address o, address s, uint256 v, uint256 d,"
+            " uint8 vv, bytes32 r, bytes32 ss) public {}\n"
+            "    function nonces(address o) public view returns (uint256) {}\n"
+            "    function DOMAIN_SEPARATOR() public view returns (bytes32) {}\n",
+        )
+        match = match_contract("Erc2612", extract_selectors(src))
+        assert match is not None
+        assert match.base_contract == "ERC20Permit"

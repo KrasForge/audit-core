@@ -71,7 +71,42 @@ def _is_dot_dir(segment: str) -> bool:
     return segment.startswith(".") and segment not in (".", "..")
 
 
-def excluded_segment(rel: Path) -> str:
+def claimed_segments(scope: dict | None) -> frozenset[str]:
+    """Directory segments an explicit ``scope.inScope`` path actually traverses.
+
+    An engagement that names ``gost/test/swivel/Swivel.sol`` in ``inScope`` has
+    stated, in writing, that ``test`` is a source directory on THIS target. That
+    statement must outrank a directory-name guess, and until #3514 it did not
+    reach the analyzer-flag path at all: :func:`analyzer_exclude_dirs` took no
+    arguments, so it could not consult the scope even in principle. Phase 3 on
+    that target produced 864 findings, 863 of them anchored to the
+    `make`-generated `build/` duplicate the same scope.json lists as
+    `outOfScope`, and **zero** from any of the 64 `*_scan` detectors. Staged to a
+    directory with no `test` segment, the identical detectors yielded 1874
+    findings and 1019 confirmed leads, including the target's Critical.
+
+    Only :data:`_EXCLUDED_SEGMENTS` can be claimed. The pipeline's own generated
+    trees stay unconditional: #3306 established that an inScope entry must never
+    resurrect audit-core's own output, which matches an inScope prefix by
+    substring and would otherwise be re-scanned as if it were the original.
+    (#3514)
+    """
+    if not scope:
+        return frozenset()
+    claimed: set[str] = set()
+    for entry in (scope.get("inScope") or []):
+        text = str(entry or "").strip().replace("\\", "/")
+        if not text:
+            continue
+        parts = Path(text).parts
+        # A trailing bare directory ("gost/test/") is a claim about that
+        # directory too, so only drop the last part when it looks like a file.
+        segments = parts[:-1] if Path(text).suffix else parts
+        claimed.update(s.lower() for s in segments)
+    return frozenset(claimed & _EXCLUDED_SEGMENTS)
+
+
+def excluded_segment(rel: Path, claimed: frozenset[str] = frozenset()) -> str:
     """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)
 
     Public so a scanner outside `select_sol_sources` -- p9's operational
@@ -90,10 +125,10 @@ def excluded_segment(rel: Path) -> str:
     for seg in rel.parts[:-1]:
         if seg.lower() in _GENERATED_SEGMENTS or _is_dot_dir(seg):
             return seg
-    return _is_excluded_dir(rel)
+    return _is_excluded_dir(rel, claimed)
 
 
-def analyzer_exclude_dirs() -> list[str]:
+def analyzer_exclude_dirs(scope: dict | None = None) -> list[str]:
     """Directory names to hand a whole-tree analyzer as an exclusion. (#3479)
 
     Derived from the same sets :func:`select_sol_sources` applies, so slither's
@@ -114,8 +149,15 @@ def analyzer_exclude_dirs() -> list[str]:
     segment starting with a dot", which a ``--exclude <name>`` flag cannot
     express, so the common ones are listed and the rest are caught by the
     post-filter.
+
+    *scope* is the engagement's ``scope.json``. A segment an ``inScope`` path
+    actually traverses is not an exclusion on this target: this function used to
+    take no arguments, so slither's ``--filter-paths`` was handed ``test`` on a
+    project whose audited contracts live under ``test/`` and analysed 0
+    contracts. See :func:`claimed_segments`. (#3514)
     """
-    return sorted(_EXCLUDED_SEGMENTS | _GENERATED_SEGMENTS | _ANALYZER_DOT_DIRS)
+    segments = _EXCLUDED_SEGMENTS | _GENERATED_SEGMENTS | _ANALYZER_DOT_DIRS
+    return sorted(segments - claimed_segments(scope))
 
 
 #: Dot-directories worth naming in an analyzer's exclusion flag. `_is_dot_dir`
@@ -125,7 +167,7 @@ _ANALYZER_DOT_DIRS = frozenset({
 })
 
 
-def out_of_scope_finding(path: str) -> str:
+def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     """Why a finding at *path* is not about the target, or ``""``. (#3478, #3479)
 
     The post-filter every analyzer's output passes through. The 64 native
@@ -148,17 +190,33 @@ def out_of_scope_finding(path: str) -> str:
     non-empty `file` and answers "where did this claim come from?". Those live
     under `audit-output/` by construction and are not contamination -- dropping
     them would delete real findings to fix a reporting problem.
+
+    *scope* lets an explicit ``inScope`` entry win over the directory-name
+    guess, the same precedence :func:`analyzer_exclude_dirs` applies. Without it
+    this filter dropped 85 in-scope findings as "test" while retaining 863 on
+    the explicitly out-of-scope generated tree. (#3514)
     """
     text = str(path or "").strip()
     if not text:
         return ""
     # Absolute or relative, POSIX or Windows: only the segments matter.
-    rel = Path(text.replace("\\", "/"))
+    normalised = text.replace("\\", "/")
+    rel = Path(normalised)
     if rel.is_absolute():
         rel = Path(*rel.parts[1:])
     if rel.suffix.lower() not in _SOURCE_SUFFIXES:
         return ""
-    return excluded_segment(rel)
+    # The engagement's own exclusion, applied before the heuristic and before
+    # the inScope override. It used to be applied nowhere here at all, so 863
+    # findings anchored to a generated `build/` tree that scope.json lists in
+    # `outOfScope` survived the filter while in-scope findings were dropped by
+    # the directory-name guess. The engagement is the authority in both
+    # directions. (#3514)
+    for entry in ((scope or {}).get("outOfScope") or []):
+        needle = str(entry or "").strip().replace("\\", "/")
+        if needle and needle in normalised:
+            return f"listed in scope.outOfScope ('{needle}')"
+    return excluded_segment(rel, claimed_segments(scope))
 
 
 #: Extensions a finding about *code* carries. Anything else is an artefact
@@ -169,11 +227,15 @@ _SOURCE_SUFFIXES = frozenset({
 })
 
 
-def _is_excluded_dir(rel: Path) -> str:
-    """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)"""
+def _is_excluded_dir(rel: Path, claimed: frozenset[str] = frozenset()) -> str:
+    """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)
+
+    *claimed* is the set of segments an explicit ``scope.inScope`` entry
+    traverses; those are not exclusions on this target. (#3514)
+    """
     dirs = rel.parts[:-1]
     for seg in dirs:
-        if seg.lower() in _EXCLUDED_SEGMENTS:
+        if seg.lower() in _EXCLUDED_SEGMENTS and seg.lower() not in claimed:
             return seg
     if dirs and dirs[0].lower() in _ROOT_ONLY_EXCLUDED:
         return dirs[0]

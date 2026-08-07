@@ -25,12 +25,13 @@ any row the incoming producer does not own is left untouched.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "merge_runs", "merge_into", "annotate_source_coverage",
-    "annotate_changed_runs", "EMPTY_CORPUS_NOTE",
+    "annotate_changed_runs", "scope_beside", "EMPTY_CORPUS_NOTE",
 ]
 
 #: Recorded on every row of a pass that analysed nothing. Phrased as a verdict
@@ -130,7 +131,32 @@ def merge_runs(
     return merged
 
 
-def merge_into(existing: dict | None, incoming: dict) -> dict:
+def scope_beside(artifact: Path | str) -> dict:
+    """The engagement's ``scope.json``, read from *artifact*'s output root.
+
+    The scope filter runs where every producer passes through — the artefact
+    write — and the repo root is not in hand there, but the output root is: an
+    artefact at ``<out>/p3_automated_triage/static-analysis.json`` sits two
+    levels under it. Reading the scope here is what lets an explicit ``inScope``
+    entry outrank the directory-name guess at the one place the guess is
+    applied. Never raises: a missing or malformed scope.json degrades to the
+    heuristic, which is the behaviour before #3514.
+    """
+    path = Path(artifact)
+    for root in (path.parent.parent, path.parent):
+        candidate = root / "p0_scoping" / "scope.json"
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def merge_into(
+    existing: dict | None, incoming: dict, scope: dict | None = None,
+) -> dict:
     """Fold an *incoming* static-analysis doc into *existing*, preserving coverage.
 
     ``runs`` merges by tool via :func:`merge_runs`. Every other key is taken from
@@ -143,7 +169,8 @@ def merge_into(existing: dict | None, incoming: dict) -> dict:
     restore the coverage an earlier failed one lost.
     """
     if not existing:
-        return recompute_degraded_tools(drop_out_of_scope_findings(dict(incoming)))
+        return recompute_degraded_tools(
+            drop_out_of_scope_findings(dict(incoming), scope))
     out = dict(existing)
     out["runs"] = merge_runs(existing.get("runs"), incoming.get("runs"))
     for key, value in incoming.items():
@@ -156,10 +183,10 @@ def merge_into(existing: dict | None, incoming: dict) -> dict:
     # must not still look like it contributed. Applied at the merge as well as
     # at the write, so an in-memory consumer sees the same set. Idempotent.
     # (#3478, #3479, #3480)
-    return recompute_degraded_tools(drop_out_of_scope_findings(out))
+    return recompute_degraded_tools(drop_out_of_scope_findings(out, scope))
 
 
-def drop_out_of_scope_findings(data: dict) -> dict:
+def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     """Remove findings about code that is not the target. (#3478, #3479)
 
     Applied to the assembled artefact rather than to each analyzer, because the
@@ -175,6 +202,11 @@ def drop_out_of_scope_findings(data: dict) -> dict:
     The count is recorded, not merely dropped: "we scanned only the target" is
     then a checkable claim rather than an assumption, and a future analyzer that
     reintroduces a leak shows up as a number rather than as silence.
+
+    *scope* lets an explicit ``inScope`` entry win over the directory-name
+    guess. Without it this dropped 85 in-scope findings as "test" on a project
+    whose audited contracts live under `test/`, while retaining 863 on the
+    generated tree the same scope.json lists as `outOfScope`. (#3514)
     """
     from audit_core.sol_scope import out_of_scope_finding
 
@@ -186,7 +218,7 @@ def drop_out_of_scope_findings(data: dict) -> dict:
         kept = []
         for finding in run.get("findings") or []:
             reason = (
-                out_of_scope_finding(finding.get("file", ""))
+                out_of_scope_finding(finding.get("file", ""), scope)
                 if isinstance(finding, dict) else ""
             )
             if reason:

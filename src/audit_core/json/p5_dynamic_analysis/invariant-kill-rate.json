@@ -8,6 +8,7 @@
   "mutantsPlanned": 0,
   "mutantsScored": 0,
   "mutantsKilled": 0,
+  "baselineTestsExecuted": 0,
   "invariantKillRate": null,
   "perMutant": [],
   "perInvariant": [],

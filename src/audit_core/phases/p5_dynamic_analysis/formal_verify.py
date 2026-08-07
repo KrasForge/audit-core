@@ -448,6 +448,7 @@ def run_formal_verify(
             f"no tool returned a verdict, so NO property was decided: this is "
             f"UNDECIDED, not verified. {checkable} of {len(invs)} invariant(s) "
             f"carried a machine-checkable expression"
+            + _input_provenance(p5_dir)
             + (f". Reasons: {'; '.join(reasons)}" if reasons else "")
         )
 
@@ -455,6 +456,56 @@ def run_formal_verify(
         _fold_all(p5_dir, results)
         _write_summary(p5_dir, summary)
     return summary
+
+
+def _input_provenance(p5_dir: Path | None) -> str:
+    """Which files the count above was read from, and what each holds. (#3526)
+
+    "0 of 59 carried an expression" is unfalsifiable from the outside. On one
+    target it was technically true and causally wrong: `invariants.json` held 59
+    records with 0 expressions while `invariant-expression-apply.json`, in the
+    same tree, held 67 proposals with 67 expressions -- and no p5 consumer
+    opened it. Naming both files and both counts turns the message into
+    something a reader can act on in seconds.
+    """
+    if p5_dir is None:
+        return ""
+    root = Path(p5_dir).parent
+    parts: list[str] = []
+    for rel, families in (
+        ("p5_dynamic_analysis/invariants-consolidated.json", ("invariants",)),
+        ("p2_threat_modeling/invariants.json",
+         ("accounting", "authorization", "lifecycle", "economic")),
+    ):
+        data = _read_json(root / rel)
+        if data is None:
+            continue
+        rows = [
+            r for family in families for r in (data.get(family) or [])
+            if isinstance(r, dict)
+        ]
+        with_expr = sum(1 for r in rows if str(r.get("expression") or "").strip())
+        parts.append(f"read {rel} ({len(rows)} record(s), {with_expr} with "
+                     f"expressions)")
+    receipt = _read_json(root / "p2_threat_modeling/invariant-expression-apply.json")
+    if receipt is not None:
+        applied = [
+            r for r in (receipt.get("applied") or []) if isinstance(r, dict)]
+        with_expr = sum(1 for r in applied if str(r.get("expression") or "").strip())
+        parts.append(
+            f"p2_threat_modeling/invariant-expression-apply.json holds "
+            f"{len(applied)} applied proposal(s), {with_expr} with expressions "
+            f"(consolidate_invariants merges these, #3526)")
+    return (". " + "; ".join(parts)) if parts else ""
+
+
+def _read_json(path: Path) -> dict | None:
+    """*path* as a dict, or ``None`` when absent/unreadable. Never raises."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _fold_all(p5_dir: Path, results: list[tuple[str, dict]]) -> None:

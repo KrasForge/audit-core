@@ -532,4 +532,5 @@ def run_storage_slot_map(
     sources = gather_sources(Path(repo), scope)
     slot_map = build_slot_map(sources)
     result = Visualizations(storageSlotMap=slot_map.to_dict())
-    return _preserve_existing(result, visualizations)
+    return _preserve_existing(
+        result, visualizations, producer="storage_slot_map")

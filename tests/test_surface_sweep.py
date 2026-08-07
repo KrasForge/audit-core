@@ -894,3 +894,105 @@ class TestCliAndValidate:
             and i["severity"] == "error"
         ]
         assert bad == []
+
+
+# ── the sweep follows internal dispatch, and enumerates mutation (#3519) ───
+
+_ORDERBOOK = """\
+pragma solidity 0.8.4;
+contract Swivel {
+    mapping(uint256 => uint16) public fenominator;
+    mapping(bytes32 => bool) public cancelled;
+    address public admin;
+
+    modifier authorized(address a) { require(msg.sender == a); _; }
+
+    function initiate(Order[] calldata o, uint256[] calldata a) external returns (bool) {
+        for (uint256 i; i < o.length; i++) {
+            initiateZcTokenFillingZcTokenInitiate(o[i], a[i]);
+        }
+        return true;
+    }
+
+    function initiateZcTokenFillingZcTokenInitiate(Order calldata o, uint256 a) internal {
+        Erc20(o.underlying).transferFrom(msg.sender, o.maker, a);
+    }
+
+    function setFee(uint256 i, uint16 d) external authorized(admin) {
+        fenominator[i] = d;
+    }
+
+    function validOrderHash(bytes32 h) external view returns (bool) {
+        return !cancelled[h];
+    }
+}
+"""
+
+
+def _sweep(tmp_path, source=_ORDERBOOK):
+    from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "Swivel.sol").write_text(source)
+    return run_surface_sweep(tmp_path, scope={})
+
+
+class TestInternalDispatchIsFollowed:
+    """`initiate` and `exit` are the orderbook -- 100% of that protocol's value
+    flow runs through them -- and both contain only a loop and internal calls.
+    The external sinks live one level down in the eight filling helpers. A sink
+    extractor that looks only at the body found none and dropped both."""
+
+    def test_the_dispatching_entrypoint_is_enumerated(self, tmp_path):
+        names = [e["function"] for e in _sweep(tmp_path)["entrypoints"]]
+        assert "initiate" in names
+
+    def test_the_callee_sink_is_attributed_to_it(self, tmp_path):
+        entry = next(e for e in _sweep(tmp_path)["entrypoints"]
+                     if e["function"] == "initiate")
+        kinds = {c["kind"] for c in e_cons(entry)}
+        assert "value-transfer" in kinds or "external-call" in kinds
+
+    def test_the_hop_is_named_in_the_note(self, tmp_path):
+        entry = next(e for e in _sweep(tmp_path)["entrypoints"]
+                     if e["function"] == "initiate")
+        notes = " ".join(c["note"] for c in e_cons(entry))
+        assert "reached via" in notes
+        assert "initiateZcTokenFillingZcTokenInitiate" in notes
+
+
+def e_cons(entry):
+    return entry["consequences"]
+
+
+class TestMutationIsSurfaceWithoutASink:
+    """`setFee` writes an unbounded fee denominator and makes no external call,
+    so a sink-driven enumeration never saw it -- nor any other privileged setter
+    in the protocol."""
+
+    def test_a_state_writing_setter_is_enumerated(self, tmp_path):
+        entries = {e["function"]: e for e in _sweep(tmp_path)["entrypoints"]}
+        assert "setFee" in entries
+        assert entries["setFee"]["privileged"] is True
+
+    def test_a_view_function_is_not_surface(self, tmp_path):
+        names = [e["function"] for e in _sweep(tmp_path)["entrypoints"]]
+        assert "validOrderHash" not in names
+
+    def test_a_parameterless_view_is_not_surface(self, tmp_path):
+        src = ("contract C { function peek() external view returns (uint256) "
+               "{ return x; } }")
+        assert _sweep(tmp_path, src)["entrypoints"] == []
+
+
+class TestTheDropIsVisible:
+    """A run that omitted a protocol's two primary entrypoints looked like a
+    complete sweep of 26."""
+
+    def test_considered_and_emitted_are_both_reported(self, tmp_path):
+        notes = _sweep(tmp_path)["notes"]
+        assert "of 3 external/public function(s) enumerated" in notes
+
+    def test_an_empty_sweep_still_reports_what_it_considered(self, tmp_path):
+        src = "contract C { function peek() external view returns (uint256) { return 1; } }"
+        assert "out of 1 considered" in _sweep(tmp_path, src)["notes"]

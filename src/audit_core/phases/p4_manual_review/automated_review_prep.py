@@ -2224,6 +2224,105 @@ def _extract_synthesis_leads(
     return _sequence_review_leads(leads, fork_delta, threat_model)
 
 
+
+def leads_from_static_analysis(
+    static_analysis: dict | None, top_n: int = 50,
+) -> list[dict]:
+    """A work queue rebuilt from the triaged findings, when the synthesis
+    artefact is missing but the analysis one is present. (#3524)
+
+    `phase3-synthesis.json` is the ranking step, not the data: on one target it
+    had not run, but `static-analysis.json` held 25 triaged true positives
+    including the audit's Critical. Falling back to them recovers a
+    target-specific queue instead of leaving the p4C proposals path with the
+    generic 12-objective checklist -- which is the honest-but-useless outcome.
+
+    Ordered by severity, then by how many detectors agree on the locus. A
+    finding two detectors independently reached is a better lead than one only
+    a single pattern matched.
+    """
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
+    by_locus: dict[str, dict] = {}
+    # `analyzer_run`, not `run`: this module imports a `run` helper, and the
+    # loop variable would shadow it (F823, the same trap as #3476).
+    for analyzer_run in (static_analysis or {}).get("runs") or []:
+        if not isinstance(analyzer_run, dict):
+            continue
+        for finding in analyzer_run.get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            locus = f"{finding.get('file', '')}:{finding.get('line', 0)}"
+            if locus == ":0":
+                continue
+            severity = str(finding.get("severity") or "").strip().lower()
+            entry = by_locus.setdefault(locus, {
+                "entryPoint": locus,
+                "accessControl": "",
+                "callChain": [],
+                "finalPriority": 0,
+                "boostReasons": [],
+                "detectors": [],
+            })
+            detector = str(finding.get("detector") or "")
+            if detector and detector not in entry["detectors"]:
+                entry["detectors"].append(detector)
+            entry["severity"] = min(
+                entry.get("severity", "informational"), severity,
+                key=lambda s: rank.get(s, 5),
+            )
+    for entry in by_locus.values():
+        agreeing = len(entry["detectors"])
+        entry["finalPriority"] = (
+            (5 - rank.get(entry.get("severity", ""), 5)) * 10 + agreeing
+        )
+        entry["boostReasons"] = [
+            f"rebuilt from static-analysis.json ({agreeing} detector(s) agree): "
+            f"phase3-synthesis.json was absent"
+        ]
+    ordered = sorted(
+        by_locus.values(),
+        key=lambda e: (-e["finalPriority"], e["entryPoint"]),
+    )
+    return ordered[:top_n]
+
+
+
+def _review_prep_limitation(
+    phase3_synthesis: dict | None, leads: list, rebuilt: bool,
+) -> str:
+    """Say when the work queue is not this target's. (#3524)
+
+    A phase whose primary input is missing must say so, not quietly substitute a
+    generic one. `synthesisLeads: 0` was the only trace, and it reads as "p3
+    found no leads worth carrying forward".
+    """
+    if phase3_synthesis and leads:
+        return ""
+    if rebuilt:
+        return (
+            f"p3_automated_triage/phase3-synthesis.json was absent, so the "
+            f"work queue below was REBUILT from static-analysis.json's triaged "
+            f"findings ({len(leads)} lead(s)). It is target-specific but "
+            f"unranked by the phase-3 synthesis signals (entry points, access "
+            f"control, call chains). Run `triage-output` and re-run review_prep "
+            f"for the full ranking"
+        )
+    if not phase3_synthesis:
+        return (
+            "p3_automated_triage/phase3-synthesis.json was absent and "
+            "static-analysis.json supplied no usable finding, so the p4C "
+            "finding-proposals path falls back to the GENERIC 12-objective "
+            "checklist. That queue contains nothing about this target. Run "
+            "`triage-output` first. UNKNOWN about what needs reviewing, not a "
+            "target with no leads"
+        )
+    return (
+        "phase3-synthesis.json was read but yielded no lead, so the p4C "
+        "work queue is the generic 12-objective checklist rather than this "
+        "target's. See notes for which half of the wiring is missing"
+    )
+
+
 def _synthesis_lead_note(phase3_synthesis: dict | None, leads: list) -> str:
     """Why ``synthesisLeads`` is empty, when it is. Pure. (#3421)"""
     if leads:
@@ -2263,6 +2362,9 @@ def run_automated_review_prep(
     fingerprint: dict | None = None,
     graph_analysis: dict | None = None,
     phase3_synthesis: dict | None = None,
+    #: The triaged findings, used to rebuild the work queue when the synthesis
+    #: artefact is absent. (#3524)
+    static_analysis: dict | None = None,
     fork_delta: dict | None = None,
     threat_model: dict | None = None,
     environment: dict | None = None,
@@ -2352,10 +2454,32 @@ def run_automated_review_prep(
             f"attached {len(prep.synthesisLeads)} synthesis leads from priority "
             f"queue ({fork_n} touching fork-changed code)"
         )
+    # The synthesis artefact is the RANKING step, not the data. When it is
+    # absent but static-analysis.json is present, rebuild the queue from the
+    # triaged findings rather than leaving p4C with the generic 12-objective
+    # checklist: on one target that recovered 25 true positives including the
+    # audit's Critical, all of which existed and only the ranking step had not
+    # run. A silent generic substitution is the failure this fixes -- nothing in
+    # the artefact said the specific queue had been replaced. (#3524)
+    rebuilt = False
+    if not prep.synthesisLeads and static_analysis:
+        prep.synthesisLeads = _sequence_review_leads(
+            leads_from_static_analysis(static_analysis), fork_delta, threat_model,
+        )
+        rebuilt = bool(prep.synthesisLeads)
+        if rebuilt:
+            _log(
+                f"4A.6 phase3-synthesis.json absent; rebuilt "
+                f"{len(prep.synthesisLeads)} lead(s) from static-analysis.json"
+            )
     lead_note = _synthesis_lead_note(phase3_synthesis, prep.synthesisLeads)
     if lead_note:
         _log("4A.6 " + lead_note)
         prep.notes = "\n".join(n for n in (prep.notes, lead_note) if n)
+    prep.coverageLimitation = _review_prep_limitation(
+        phase3_synthesis, prep.synthesisLeads, rebuilt)
+    if prep.coverageLimitation:
+        _log("4A.6 " + prep.coverageLimitation)
 
     # 4A.7 — p2→p4 review-lane routing. The Datalog router was dead code: no
     # CLI, MCP or phase module called it, so no audit ever recorded a

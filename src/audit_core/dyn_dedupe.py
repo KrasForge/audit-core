@@ -21,6 +21,13 @@ from __future__ import annotations
 
 from typing import Any
 
+__all__ = ["dedupe_dynamic_results", "record_undecided", "UNDECIDED_RESULT"]
+
+#: The `result` a run row carries when its tool decided no property. Distinct
+#: from `pass`/`fail` on purpose: "nothing was decided" is a third outcome, and
+#: collapsing it into either is the whole bug. (#3528, #3529)
+UNDECIDED_RESULT = "undecided"
+
 #: Fields that identify a row. Two rows agreeing on all present fields are the
 #: same observation, not two of them.
 _KEYS: dict[str, tuple[str, ...]] = {
@@ -60,3 +67,48 @@ def dedupe_dynamic_results(data: dict) -> dict:
             kept.append(row)
         data[list_key] = kept
     return data
+
+
+def record_undecided(
+    data: dict, tool: str, reason: str, lane: str = "formal",
+) -> dict:
+    """Record that *tool* ran and decided nothing. (#3528, #3529)
+
+    `test-results.json` is the artifact that represents the phase's results, and
+    a tool that produced no row left no trace in it at all: three formal-family
+    tools returned `degraded: false` while the artifact contained zero
+    occurrences of `halmos`, `certora` or `scribble`. An auditor reading the
+    artifact saw a phase where the formal family contributed nothing; an auditor
+    reading the tool returns saw three successes. Neither could tell that no
+    property was decided.
+
+    `incentive_sim` was the same shape from the other direction: `testRuns: 0,
+    violations: 0, provenProperties: 0, notes: "", degraded: false` — precisely
+    the output the p5 skill says must never be read as clean, marked undegraded
+    so nothing downstream flags it.
+
+    So: one named row per tool that decided nothing, and `degraded` set. Zero
+    runs is by definition a degraded result.
+
+    *lane* becomes the row's ``method`` and must be one of the test-results
+    schema's methods (``unit``, ``fork``, ``invariant-fuzz``, ``stateful-fuzz``,
+    ``differential``, ``formal``, ``adversarial``) — an off-schema value would
+    make the row that exists to be *readable* fail validation.
+    """
+    data.setdefault("testRuns", [])
+    if isinstance(data["testRuns"], list):
+        data["testRuns"].append({
+            "method": lane or "formal",
+            "tool": tool,
+            "target": "",
+            "property": "",
+            "result": UNDECIDED_RESULT,
+            "counterexample": "",
+            "notes": f"[lane: {lane or tool}] decided NO property. {reason}",
+        })
+    data["degraded"] = True
+    prior = str(data.get("skippedReason") or "")
+    entry = f"{tool}: {reason}"
+    if entry not in prior:
+        data["skippedReason"] = "; ".join(x for x in (prior, entry) if x)
+    return dedupe_dynamic_results(data)

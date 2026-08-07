@@ -765,6 +765,59 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
+    """A safety claim and a passing PoC at the same locus cannot both stand.
+
+    Execution evidence outranks prose — the principle Phase 6 exists to enforce,
+    and the one place it was not applied. A refutation asserting a path is
+    unreachable, filed beside a finding whose PoC reaches it, is an error rather
+    than a warning: a wrong refutation deletes a real bug and supplies a reason
+    not to look again. The pair is reported, never resolved: which record is
+    wrong is not decidable from the artefacts. (#3535)
+    """
+    from audit_core.claim_polarity import contradictions
+
+    records: list[dict] = []
+    for rel in (
+        "p7_severity_triage/triaged-findings.json",
+        "p6_exploit_development/validated-findings.json",
+        "p4_manual_review/findings.json",
+    ):
+        data, err = _load_json(output_dir / rel)
+        if err or not isinstance(data, dict):
+            continue
+        records += [f for f in data.get("findings") or [] if isinstance(f, dict)]
+
+    verdicts: list[dict] = []
+    for rel in (
+        "p6_exploit_development/refutations.json",
+        "p4_manual_review/refutations.json",
+    ):
+        data, err = _load_json(output_dir / rel)
+        if err or not isinstance(data, dict):
+            continue
+        verdicts += [
+            v for v in data.get("verdicts") or [] if isinstance(v, dict)
+        ]
+
+    return [
+        ValidationIssue(
+            severity="error",
+            artefact="p7_severity_triage/triaged-findings.json",
+            path=f"contradiction[{hit['claimId']}]",
+            message=(
+                f"{hit['claimId']} asserts safety at {hit['locus']} "
+                f"(\"{hit['claim']}\"), and "
+                f"{', '.join(hit['contradictedBy'])} carries a passing PoC at "
+                f"the same locus. A demonstration outranks an argument: re-open "
+                f"the safety claim, or state why the PoC does not reach the path "
+                f"it names"
+            ),
+        )
+        for hit in contradictions(records, verdicts)
+    ]
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -776,6 +829,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         shape_issues
         + _check_invariants(output_dir)
         + _check_incompleteness_stamps(output_dir)
+        + _check_claim_contradictions(output_dir)
     )
     for pack_check in (
         _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,

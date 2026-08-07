@@ -1295,13 +1295,82 @@ def _extract_invariants(
             related=["swap", "mev"],
         ))
 
-    return Invariants(
+    result = Invariants(
         accounting=accounting,
         authorization=authorization,
         lifecycle=lifecycle,
         economic=economic,
         coverageLimitation=coverage_limitation,
     )
+    _explain_an_empty_spec(result, fingerprint, value_flow, actors, threat_model)
+    return result
+
+
+def _explain_an_empty_spec(
+    invariants: Invariants,
+    fingerprint: dict,
+    value_flow: dict,
+    actors: dict,
+    threat_model: dict,
+) -> None:
+    """Say what was READ when every category comes back empty. (#3507)
+
+    An extractor that finds nothing is acceptable. An extractor that finds
+    nothing and says nothing about why is not, because the two are
+    indistinguishable downstream and the consuming phases treat the empty set as
+    ground truth: `prepare_invariant_expressions` reports `tasks: 0` and advises
+    "run spec_reconstruction (p2) first", which had already been run,
+    successfully, moments earlier — sending the auditor back to the step that
+    just silently produced nothing.
+
+    Every rule here derives from a p1 artefact, so an empty result almost always
+    means an empty INPUT rather than a property-free protocol. On the reported
+    target every in-scope file lived under `gost/test/`, so #3499 had already
+    zeroed the p1 producers this reads. A producer whose inputs were emptied by
+    an upstream bug is exactly the one that must not report a confident empty.
+
+    The shape to match is `privilege_minimization`'s on the same target: "the
+    control-plane scan recorded no actor … This is UNKNOWN about the target's
+    privileges."
+    """
+    if any((invariants.accounting, invariants.authorization,
+            invariants.lifecycle, invariants.economic)):
+        return
+    read = [
+        ("fingerprint.json", "ercsDetected",
+         len(fingerprint.get("ercsDetected") or [])),
+        ("fingerprint.json", "category",
+         1 if (fingerprint.get("category") or "") else 0),
+        ("value-flow.json", "feeExtractionPoints",
+         len(value_flow.get("feeExtractionPoints") or [])),
+        ("actors.json", "actors", len(actors.get("actors") or [])),
+        ("threat-model.json", "trustBoundaries",
+         len(threat_model.get("trustBoundaries") or [])),
+    ]
+    empty = [f"{art}:{key}" for art, key, count in read if not count]
+    detail = ", ".join(f"{art}:{key}={count}" for art, key, count in read)
+    note = (
+        "no invariant was extracted in any category. Every rule here derives "
+        f"from an upstream artefact, and this run read {detail}. "
+        + (
+            f"The following came back empty: {', '.join(empty)}. Re-run their "
+            f"producers (surface_scan, value_flow_scan, control_plane_scan, "
+            f"trust_boundaries) and check p1 was not zeroed by a scope "
+            f"misclassification (#3499). "
+            if empty else
+            "The inputs were non-empty, so this target genuinely matched no "
+            "extraction rule. "
+        )
+        + "This is UNKNOWN about the target's properties, NOT a protocol "
+        "without invariants. Author them by hand with "
+        "apply_invariant_expressions."
+    )
+    invariants.coverageLimitation = (
+        f"{invariants.coverageLimitation} {note}".strip()
+        if invariants.coverageLimitation else note
+    )
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_spec_reconstruction(

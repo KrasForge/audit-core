@@ -33,8 +33,10 @@ mcp = FastMCP(
     ),
 )
 
-DEFAULT_OUTPUT_DIR = "audit-output"
-
+from audit_core.output_location import (  # noqa: E402
+    DEFAULT_OUTPUT_DIR,
+    default_output_dir,
+)
 
 # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -56,8 +58,24 @@ def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
     r = Path(repo).resolve()
     if not r.is_dir():
         raise RepoNotFound(f"repo is not a directory: {r}")
-    o = Path(output_dir).resolve() if output_dir else r / _configured_output_dir(r)
+    o = (
+        Path(output_dir).resolve() if output_dir
+        else _default_output_root(r)
+    )
     return r, o
+
+
+def _default_output_root(repo: Path) -> Path:
+    """Where this repo's artifacts go when the caller named no directory.
+
+    A configured ``output-dir`` is the operator's own decision and stays
+    repo-relative; only the built-in default moves outside the repo, so no
+    producer that walks the target can reach audit-core's own output. (#3509)
+    """
+    configured = _configured_output_dir(repo)
+    if configured != DEFAULT_OUTPUT_DIR:
+        return (repo / configured).resolve()
+    return default_output_dir(repo).resolve()
 
 
 def _configured_output_dir(repo: Path) -> str:
@@ -322,7 +340,17 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
 
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+    from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
+    from audit_core.scope_guard import stamp_scope_violations
+
     data = _finalise_static_analysis(path, data)
+    # A diagnostic run's output must never be mistaken for engagement output.
+    # Stamped at the write, which is the one place every producer passes
+    # through, so skipping the phase gate is not free. (#3505)
+    data = stamp_diagnostic(data)
+    # No artifact may point at a path the engagement excluded. (#3521)
+    data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return await _return_persisted(path, data, ctx)
@@ -343,11 +371,15 @@ def _finalise_static_analysis(path: Path, data: dict) -> dict:
     from audit_core.phases.p3_automated_triage._sa_merge import (
         drop_out_of_scope_findings,
         recompute_degraded_tools,
+        scope_beside,
     )
 
     # Scope first, then the summary: a tool whose findings were ALL out of scope
     # must not still look like it contributed. (#3478, #3479, #3480)
-    return recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
+    # The engagement's scope.json is read beside the artefact so an explicit
+    # `inScope` entry outranks the directory-name guess. (#3514)
+    return recompute_degraded_tools(
+        drop_out_of_scope_findings(dict(data), scope_beside(path)))
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -1036,8 +1068,26 @@ async def fork_delta(
 
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
-    artefact = run_fork_delta(gather_sources(r), boost_files_from_artefacts(o))
+    # The engagement date decides whether the registry's curated upstream tag
+    # predates or postdates the code being audited. (#3503)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    artefact = run_fork_delta(
+        gather_sources(r), boost_files_from_artefacts(o),
+        engagement_date=_engagement_date(scope),
+    )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
+
+
+def _engagement_date(scope: dict) -> str:
+    """The engagement's start date from scope.json, or ``""``. (#3503)"""
+    meta = (scope or {}).get("engagement")
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("startDate", "endDate"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 @mcp.tool()
@@ -3330,7 +3380,11 @@ async def triage_workflow(
             custom_rules = None
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
-    triage_result = run_triage_workflow(sa, tm, fp, atk, output_dir=p3)
+    # scope.json outranks the test/mock path guess. (#3514)
+    triage_result = run_triage_workflow(
+        sa, tm, fp, atk, output_dir=p3,
+        scope=_upstream(o, "p0_scoping", "scope.json"),
+    )
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
@@ -3604,8 +3658,10 @@ async def review_prep(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     result = run_automated_review_prep(
         r, output_dir=p4, skip_tools=skip_tools, fingerprint=fp,
-        graph_analysis=ga, phase3_synthesis=syn, fork_delta=fd, threat_model=tm,
-        environment=env, scope=scope,
+        graph_analysis=ga, phase3_synthesis=syn,
+        # The synthesis artefact is the ranking step, not the data. (#3524)
+        static_analysis=_upstream(o, "p3_automated_triage", "static-analysis.json"),
+        fork_delta=fd, threat_model=tm, environment=env, scope=scope,
     )
     return await _write_and_return(p4 / "review-prep.json", result.to_dict(), ctx)
 
@@ -4854,6 +4910,10 @@ async def consolidate_invariants(
         # source text is what the structural family is instantiated against.
         "findings": _upstream(o, "p4_manual_review", "findings.json"),
         "source_text": "\n".join(t for _p, t in gather_sources(r)),
+        # Defence in depth for #3506: the apply RECEIPT carries the expressions
+        # even when the write-back to invariants.json regressed. (#3526)
+        "invariant_expression_apply": _upstream(
+            o, "p2_threat_modeling", "invariant-expression-apply.json"),
     }
     result = run_consolidate_invariants(r, sources, output_dir=p5)
     return await _write_and_return(
@@ -5624,8 +5684,13 @@ async def validated_findings(
     # p4 findings.json carries the severity every candidate's `sourceId` points
     # at, and none of it used to reach the artefact. (#3439)
     mf = _upstream(o, "p4_manual_review", "findings.json")
+    # The LIVE candidate records: exploit-prep.json is a frozen copy taken when
+    # 6A ran, so a `promote_to_exploit_candidate` issued afterwards had no route
+    # to the promotion gate. (#3531)
+    rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     result = run_manual_exploit_development(
-        r, ep, ev, manual_findings=mf or None, output_dir=p6)
+        r, ep, ev, manual_findings=mf or None, review_candidates=rc or None,
+        output_dir=p6)
     return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
 
 
@@ -5903,6 +5968,8 @@ async def prepare_finding_proposals(
     workspace = _upstream(o, "p4_manual_review", "review-workspace.json")
     result = prepare_finding_proposal_tasks(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
+        # Validate the anchors this step inherits. (#3521)
+        scope=_upstream(o, "p0_scoping", "scope.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6119,7 +6186,8 @@ async def prepare_report_writeups(
 @mcp.tool()
 async def apply_report_writeups(
     repo: str,
-    proposals: list,
+    proposals: list | None = None,
+    proposals_path: str | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -6130,13 +6198,32 @@ async def apply_report_writeups(
     Requires an existing report.json (run report_write first). *proposals* is a
     list keyed by report finding id (and ``{"id": "summary", ...}`` for the
     executive summary).
+
+    **Pass `proposals_path` for a real payload.** Write-ups are the longest text
+    the pipeline produces — impact, root cause, PoC narrative and remediation per
+    finding — so a 38-proposal set is ~58 KB, which is normal size rather than an
+    outlier. Inlining that in one turn made this tool unusable for its own
+    primary use case; a path never crosses the turn boundary. When both are
+    given, the file wins. (#3540)
     """
+    import json as _json
+
     from audit_core.phases.p8_reporting.report_proposals import (
         apply_report_writeups as _apply_rw,
     )
 
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
+    if proposals_path:
+        path = Path(proposals_path)
+        if not path.is_absolute():
+            path = r / path
+        try:
+            proposals = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"error": f"could not read proposals_path {path}: {exc}"}
+    if proposals is None:
+        return {"error": "pass proposals (inline) or proposals_path (a file)"}
     report = _upstream(o, "p8_reporting", "report.json")
     result = _apply_rw(report, proposals, output_dir=p8, repo=r)
     return await _write_and_return(
@@ -6748,7 +6835,15 @@ async def disclosure(
     # embargo where the repo's policy said 7, no escalation chain and no
     # safe-harbor template — on the interface CLAUDE.md designates as primary.
     # (#2196, #1294, #1246)
-    overrides = {"platform": platform} if platform else None
+    # …and when no override is given, the platform p0 DETECTED from the
+    # competition URL. A Code4rena contest was getting the coordinated private
+    # 90-day default, and following that means missing the judging deadline —
+    # the only deadline a contest has. (#3541)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    detected = str(
+        ((scope or {}).get("source") or {}).get("platform") or "").strip().lower()
+    chosen = platform or detected
+    overrides = {"platform": chosen} if chosen else None
     policy = load_disclosure_policy(
         r, Path(disclosure_policy) if disclosure_policy else None, overrides,
     )
