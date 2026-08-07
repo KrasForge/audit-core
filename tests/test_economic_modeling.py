@@ -1292,3 +1292,64 @@ def test_erc_normalization_keeps_real_ids():
                        ("erc-721", "ERC-721"), ("ERC20", "ERC-20")):
         rep = detect_erc_properties({"ercsDetected": [good]}, {})
         assert [h.ercStandard for h in rep.harnesses] == [want], f"{good!r} -> {want}"
+
+
+class TestUnknownValueIsNotEvidenceOfSafety:
+    """#3435 — an absent TVL was silently converted into evidence of safety."""
+
+    PREP = {
+        "candidates": [{
+            "id": "CAND-004",
+            "title": "Late bond drains ~100% of a basket's inventory for zero cost",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "untrusted",
+        }]
+    }
+
+    def _row(self, scope):
+        return calculate_attack_profitability(
+            self.PREP, VALUE_FLOW_EMPTY, scope).results[0]
+
+    def test_the_derived_fields_propagate_the_unknown(self):
+        # `-1.0x` is (0 - cost) / cost with the unknown profit coerced to zero,
+        # and `negligible` follows from the same zero. Both are positive claims
+        # and both were false: on the run that motivated this, all 100 rows read
+        # `negligible` and one was a runnable PoC draining the whole protocol.
+        r = self._row(SCOPE_EMPTY)
+        assert r.extractableValueUsd == "unknown"
+        assert r.netProfitUsd == "unknown"
+        assert r.profitabilityRatio == "undetermined"
+        assert r.economicSeverity == "undetermined"
+
+    def test_the_missing_input_and_its_scope_key_are_named(self):
+        report = calculate_attack_profitability(
+            self.PREP, VALUE_FLOW_EMPTY, SCOPE_EMPTY)
+        assert "undetermined rather than measured" in report.coverageLimitation
+        assert "scope.economics.custodiedValueUsd" in report.coverageLimitation
+
+    def test_a_measured_tvl_still_produces_a_verdict(self):
+        r = self._row({"economics": {"custodiedValueUsd": 10_000_000}})
+        assert r.extractableValueUsd != "unknown"
+        assert r.economicSeverity in {"critical", "high", "medium", "low",
+                                      "negligible"}
+        assert r.profitabilityRatio.endswith("x")
+
+    def test_negligible_stays_reachable_from_a_decided_zero(self):
+        # exploitability 0 (unproven reachability, #1783) and a trusted-only
+        # requirement (#1168) are DECIDED verdicts, not unknowns, whatever the
+        # TVL. Collapsing them into "undetermined" would lose a real answer.
+        trusted = {"candidates": [{
+            "id": "CAND-T", "title": "Governance capture",
+            "suggestedClassification": "governance-capture",
+            "privilegeFlag": "trusted",
+        }]}
+        r = calculate_attack_profitability(
+            trusted, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
+        assert r.economicSeverity == "negligible"
+
+    def test_the_economics_block_reaches_this_tool_at_all(self):
+        # It read `scope.target.tvl` alone, one of four mutually incompatible
+        # locations, so a correctly supplied block produced "unknown" on every
+        # row. (#3436)
+        r = self._row({"economics": {"tvlUsd": 1_000_000}})
+        assert r.extractableValueUsd != "unknown"

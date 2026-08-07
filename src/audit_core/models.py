@@ -7374,6 +7374,13 @@ class AttackProfitabilityReport(_Artefact):
     results: list[AttackProfitabilityResult] = field(default_factory=list)
     tvlContext: str = ""
     chainGasPrice: str = ""
+    #: Why the estimates below are undetermined, when they are. An absent
+    #: value-at-risk used to be converted into `economicSeverity: negligible`
+    #: and `profitabilityRatio: -1.0x` on every row, which is the dangerous
+    #: direction: a severity analyst reading `negligible` on a 100%-of-TVL drain
+    #: has been actively misled. This names the missing input and the scope key
+    #: that supplies it. (#3435, #3436)
+    coverageLimitation: str = ""
     notes: str = ""
 
 
