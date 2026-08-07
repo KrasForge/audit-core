@@ -5945,7 +5945,13 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
         args.ledger, p6_dir / "profitability-ledger.json", None,
         "profitability-ledger.json",
     )
-    result = run_exploit_frontier(chains or None, ledger or None)
+    # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
+    validated = _load_json(
+        None, p6_dir / "validated-findings.json", None,
+        "validated-findings.json",
+    )
+    result = run_exploit_frontier(
+        chains or None, ledger or None, validated or None)
     _emit(p6_dir / "exploit-frontier.json",
           _stamped("exploit_frontier", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))

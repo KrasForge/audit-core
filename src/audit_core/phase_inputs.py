@@ -546,12 +546,20 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
-    # Phase 6.9 — the exploit frontier. GATE_DEGRADE with the chain set
+    # Phase 7E — the exploit frontier. GATE_DEGRADE with the chain set
     # required: a frontier over no chains is not a thin answer, it is a
     # different claim ("nothing dominates anything" reads as "no exploit
     # trades off against another"), so a run without it must be stamped. The
     # ledger is optional because an unpriced chain is already reported as
     # unranked with its reason inside the artefact. (#3367, #2095)
+    #
+    # `validated_findings` was added with the p6→p7 retag. A frontier is a
+    # ranking over the exploit set, and a chain is only one shape that set
+    # takes: a single-step finding with a PoC is on the frontier too. Reading
+    # only `exploit-chains.json` was why the tool contributed nothing to the p7
+    # ranking on one run — p7 had to rank 37 findings from the PoC magnitudes
+    # directly. Optional, so a target with chains and no promoted findings still
+    # ranks. (#3546)
     "exploit_frontier": PhaseInputSpec(
         key="exploit_frontier",
         output_phase="p6_exploit_development",
@@ -564,6 +572,9 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("ledger", "p6_exploit_development",
                      "profitability-ledger.json",
                      produced_by="profitability-ledger"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     produced_by="validated-findings"),
         ),
         gate=GATE_DEGRADE,
     ),

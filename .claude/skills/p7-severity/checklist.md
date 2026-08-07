@@ -4,9 +4,11 @@
 
 Call `set_phase("p7")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `severity-analyst` · command: `/severity`.
 
-## MCP tools (5)
+## MCP tools (7)
 
 - [ ] `apply_severity_decisions` — Phase 7C — apply your proposed final severities (MCP apply step).
+- [ ] `economic_optimum` — Phase 7D — Optimal attack portfolio under a capital budget, via clingo.
+- [ ] `exploit_frontier` — Phase 7E — Pareto frontier over the exploit set (profit, capital, detectability).
 - [ ] `prepare_severity_decisions` — Phase 7C — prepare severity-decision tasks (MCP prepare step).
 - [ ] `severity_calibration` — Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl.
 - [ ] `severity_prep` — Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics.
