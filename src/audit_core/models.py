@@ -1067,6 +1067,13 @@ class Fingerprint(_Artefact):
     unusualPatterns: list[str] = field(default_factory=list)
     specialistModule: str = ""
     notes: str = ""
+    #: Why the measured fields below are not a measurement. Set when the
+    #: path-segment classifier sorted every source file into test/dependency and
+    #: `scope.sourceContracts` came back 0: on a project whose contracts live
+    #: under `test/`, every field of this artefact read 0 / `[]` / "none
+    #: detected" and nothing distinguished it from a clean scan of a trivial
+    #: codebase. Empty = the scan had real input. (#3499)
+    coverageLimitation: str = ""
     # Parsed solidity-metrics output (cyclomatic/complexity data). Doc 1.2.1.6
     # feeds this into fingerprint.json so complexity-driven prioritization (Q20)
     # has data to consume. Empty dict when the tool is absent or produced no

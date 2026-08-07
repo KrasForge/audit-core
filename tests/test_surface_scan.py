@@ -286,7 +286,7 @@ def test_surface_scan_populates_complexity_metrics(
     monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: "")
     monkeypatch.setattr(ss, "_run_sol2uml", lambda root, out: None)
     monkeypatch.setattr(ss, "_run_forge_doc", lambda repo, out: None)
-    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out: fake_metrics)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out, files=None: fake_metrics)
 
     fp = run_surface_scan(
         tmp_path, {}, {}, output_dir=tmp_path / "out", skip_tools=False,
@@ -311,7 +311,7 @@ def test_surface_scan_complexity_metrics_empty_when_degraded(
     monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: "")
     monkeypatch.setattr(ss, "_run_sol2uml", lambda root, out: None)
     monkeypatch.setattr(ss, "_run_forge_doc", lambda repo, out: None)
-    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out: None)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda root, out, files=None: None)
 
     fp = run_surface_scan(
         tmp_path, {}, {}, output_dir=tmp_path / "out", skip_tools=False,
@@ -1220,3 +1220,147 @@ def test_cloc_runs_when_tokei_did_not_answer(tmp_path: Path, monkeypatch) -> Non
     (src / "A.sol").write_text("contract A { uint256 x; }\n")
     ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out")
     assert calls == ["tokei", "cloc"]
+
+
+# ── scope.json outranks the path-segment classifier (#3499) ────────────────
+
+#: A real contract that happens to live under `test/`. Every signal the
+#: fingerprint measures is present: assembly, a role modifier, an ERC surface.
+_TEST_ROOTED = """\
+pragma solidity ^0.8.0;
+
+contract A {
+    address public owner;
+
+    modifier onlyOwner() { require(msg.sender == owner); _; }
+
+    function totalSupply() external view returns (uint256) { return 0; }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        return true;
+    }
+    function balanceOf(address who) external view returns (uint256) {
+        return 0;
+    }
+
+    function sweep() external onlyOwner {
+        assembly { sstore(0, 1) }
+    }
+}
+"""
+
+
+class TestScopeJsonOutranksTheClassifier:
+    """A project whose canonical contracts live under `test/` (the Swivel
+    contest keeps all 835 audited nSLOC under `gost/test/`) had 25 of 25
+    contracts bucketed as tests, `source_files` empty, and every measured field
+    reported 0 / `[]` / "none detected" with no error. (#3499)"""
+
+    def test_an_in_scope_test_rooted_contract_is_source(self, tmp_path: Path) -> None:
+        _write(tmp_path / "test" / "foo" / "A.sol", _TEST_ROOTED)
+        scope = {"inScope": ["test/foo/A.sol"]}
+        fp = run_surface_scan(tmp_path, scope, {}, skip_tools=True)
+        assert fp.scope.sourceContracts == 1
+        assert fp.scope.testContracts == 0
+        assert fp.scope.contracts == ["test/foo/A.sol"]
+        assert fp.assemblyUsed is True
+        assert fp.scope.nsloc > 0
+
+    def test_without_scope_json_the_heuristic_still_applies(
+        self, tmp_path: Path,
+    ) -> None:
+        # The promotion is driven by the explicit statement, not by relaxing the
+        # heuristic — an unlisted `test/` file is still a test.
+        _write(tmp_path / "test" / "foo" / "A.sol", _TEST_ROOTED)
+        fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+        assert fp.scope.sourceContracts == 0
+        assert fp.scope.testContracts == 1
+
+    def test_out_of_scope_still_wins_over_in_scope(self, tmp_path: Path) -> None:
+        _write(tmp_path / "test" / "foo" / "A.sol", _TEST_ROOTED)
+        _write(tmp_path / "test" / "foo" / "B.sol", _TEST_ROOTED)
+        scope = {"inScope": ["test/foo/"], "outOfScope": ["test/foo/B.sol"]}
+        fp = run_surface_scan(tmp_path, scope, {}, skip_tools=True)
+        assert fp.scope.contracts == ["test/foo/A.sol"]
+
+    def test_a_scripts_rooted_dependency_file_is_promoted_too(
+        self, tmp_path: Path,
+    ) -> None:
+        # `script/` lands in dep_files, not test_files; the promotion covers
+        # both buckets because the classifier's guess is wrong either way.
+        _write(tmp_path / "script" / "Deploy.sol", _TEST_ROOTED)
+        fp = run_surface_scan(
+            tmp_path, {"inScope": ["script/Deploy.sol"]}, {}, skip_tools=True)
+        assert fp.scope.sourceContracts == 1
+        assert fp.scope.dependencyContracts == 0
+
+    def test_a_null_scope_list_does_not_raise(self, tmp_path: Path) -> None:
+        # A hand-written scope.json carrying `"inScope": null` is not covered by
+        # `get()`'s default, and `None` is not iterable.
+        _write(tmp_path / "src" / "A.sol", _TEST_ROOTED)
+        fp = run_surface_scan(
+            tmp_path, {"inScope": None, "outOfScope": None}, {}, skip_tools=True)
+        assert fp.scope.sourceContracts == 1
+
+
+class TestAnEmptySourceSetIsRecorded:
+    """All-zeroes with no limitation recorded is indistinguishable from a clean
+    scan of a trivial codebase, which is how this shipped unnoticed. (#3499)"""
+
+    def test_a_vacuous_scan_names_the_heuristic(self, tmp_path: Path) -> None:
+        _write(tmp_path / "test" / "foo" / "A.sol", _TEST_ROOTED)
+        _write(tmp_path / "test" / "foo" / "B.sol", _TEST_ROOTED)
+        fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+        assert fp.scope.sourceContracts == 0
+        assert "classifier" in fp.coverageLimitation
+        assert "2 .sol file(s)" in fp.coverageLimitation
+        assert "scope.json" in fp.coverageLimitation
+        assert fp.to_dict()["coverageLimitation"] == fp.coverageLimitation
+
+    def test_a_real_scan_records_no_limitation(self, tmp_path: Path) -> None:
+        _write(tmp_path / "src" / "A.sol", _TEST_ROOTED)
+        _write(tmp_path / "test" / "A.t.sol", "contract T {}\n")
+        fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+        assert fp.coverageLimitation == ""
+
+    def test_a_repo_with_no_solidity_at_all_is_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # Nothing on disk is a genuine empty, not a misclassification.
+        fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+        assert fp.coverageLimitation == ""
+
+    def test_the_promotion_clears_the_limitation(self, tmp_path: Path) -> None:
+        _write(tmp_path / "test" / "foo" / "A.sol", _TEST_ROOTED)
+        fp = run_surface_scan(
+            tmp_path, {"inScope": ["test/foo/A.sol"]}, {}, skip_tools=True)
+        assert fp.coverageLimitation == ""
+
+
+class TestComplexityMetricsSharesTheDenominator:
+    """It rglobbed the whole source root while every field beside it measured
+    the classified, scope-filtered set. (#3499)"""
+
+    def test_it_is_handed_the_filtered_file_set(
+        self, tmp_path: Path, monkeypatch,
+    ) -> None:
+        import audit_core.phases.p1_fingerprinting.surface_scan as ss
+
+        _write(tmp_path / "src" / "A.sol", _TEST_ROOTED)
+        _write(tmp_path / "src" / "B.sol", _TEST_ROOTED)
+        _write(tmp_path / "build" / "A.sol", _TEST_ROOTED)
+        seen: list[list[str]] = []
+
+        def _spy(root, out, files=None):
+            seen.append(sorted(str(f.relative_to(tmp_path)) for f in (files or [])))
+            return None
+
+        monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: "")
+        monkeypatch.setattr(ss, "_run_sol2uml", lambda root, out: None)
+        monkeypatch.setattr(ss, "_run_forge_doc", lambda repo, out: None)
+        monkeypatch.setattr(ss, "_run_solidity_metrics", _spy)
+
+        run_surface_scan(
+            tmp_path, {"inScope": ["src/"]}, {},
+            output_dir=tmp_path / "out", skip_tools=False,
+        )
+        assert seen == [["src/A.sol", "src/B.sol"]]
