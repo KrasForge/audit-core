@@ -49,13 +49,16 @@ def _sol_files(repo: Path) -> list[Path]:
     # Do not scan vendored deps (lib/node_modules), mocks, or tests: cross-chain
     # findings in out-of-scope third-party code are critical/high false
     # positives (vendored LayerZero/OZ, Mock* contracts). (#990)
-    candidates = ["src", "contracts", "solidity", "protocol"]
-    dirs = [repo / d for d in candidates if (repo / d).is_dir()]
-    files: list[Path] = []
-    for d in dirs:
-        files.extend(sorted(d.rglob("*.sol")))
-    # Also grab top-level .sol
-    files.extend(sorted(repo.glob("*.sol")))
+    # Discovery used to be four hardcoded ROOT-level directory names — `src`,
+    # `contracts`, `solidity`, `protocol` — plus top-level `*.sol`. On a
+    # three-project Hardhat monorepo whose Solidity lives at
+    # `projects/*/contracts/**` none of the four exists at the root, so
+    # `totalFilesScanned` was 0 and every pass iterated an empty list. The
+    # narrowing those names provided is already done by
+    # `_EXCLUDED_SOL_SEGMENTS` below, which is a path-segment test over the
+    # whole relative path — so walking the tree and applying it is strictly
+    # more correct, not looser. (#3573)
+    files: list[Path] = sorted(repo.rglob("*.sol"))
 
     result: list[Path] = []
     for f in dict.fromkeys(files):
@@ -1602,12 +1605,20 @@ def scan_cross_chain_code(
         bugs.extend(_detect_unprotected_value_path(msg_hits, bugs, ga))
         bugs.extend(_detect_cross_chain_relay_risk(msg_hits, ga))
 
+    skipped_reason = "" if files else (
+        f"no Solidity source reached the cross-chain scan: {repo} was walked for "
+        f"`*.sol` and every hit was excluded as vendored, mock or test code (or "
+        f"there were none). An empty bugCandidates here is UNKNOWN, not "
+        f"'no cross-chain surface'"
+    )
     report = CrossChainCodeScanReport(
         messagePatterns=msg_hits,
         configSurfaces=config_hits,
         oappFeatures=oapp_hits,
         bugCandidates=bugs,
         totalFilesScanned=len(files),
+        skippedReason=skipped_reason,
+        notes=skipped_reason,
     )
 
     _log(

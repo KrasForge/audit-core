@@ -297,7 +297,15 @@ def score_locus(
     risk = 6 - priority
     drivers = [f"priority tier {priority}"]
 
-    if access in _UNGUARDED_LABELS:
+    # "no access control recorded" is only a risk signal on a symbol that has
+    # something to protect. On an event and on a `pure` function returning a
+    # constant it is trivially true, and with terms 5-7 unpopulated it was the
+    # ONLY discriminating term left — so it actively promoted exactly the
+    # entries that cannot carry a bug. On the Mochi run `Settled` (an event) and
+    # `MochiProfileV0.baseFee` (`public pure`, returns 5/1000) each scored 6 and
+    # each took an hour, while the oracle-pricing lane received zero. (#3570)
+    has_evidence = bool(call_chain or state_vars or external or cross_fn)
+    if access in _UNGUARDED_LABELS and has_evidence:
         risk += 1
         drivers.append("no access control recorded")
     if access == "untested":
@@ -524,6 +532,23 @@ def build_allocation(
             + ". A lane at zero is either genuinely absent from this target or "
             "a routing gap; it is stated here so it can be questioned rather "
             "than read off as covered"
+        )
+
+    # Four of `score_locus`'s seven terms read queue fields `review_planning`
+    # does not populate — `callChain`, `stateVarsReadWritten`, `externalCalls`,
+    # `crossFunctionDeps` were 0/260 on the Mochi run — so the formula collapsed
+    # to `6 - priority` and every funded locus scored 6. A 0/1 knapsack over a
+    # constant weight is arbitrary tie-breaking, and the artefact read as
+    # risk-weighted. Say when it is not. (#3570)
+    distinct_risks = {locus.risk for locus in allocations}
+    if len(allocations) > 1 and len(distinct_risks) < 2:
+        limitations.append(
+            f"every one of the {len(allocations)} scored loci carries the same "
+            f"risk weight, so the knapsack had nothing to rank and the funded "
+            f"set is arbitrary tie-breaking rather than a risk decision. The "
+            f"queue populated none of callChain / stateVarsReadWritten / "
+            f"externalCalls / crossFunctionDeps, which are four of the seven "
+            f"scoring terms. Treat the allocation as priority-ordered only"
         )
 
     return ReviewAllocation(

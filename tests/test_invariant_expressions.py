@@ -123,7 +123,7 @@ class TestApplyNeverDestroysAnAuthoredExpression:
         # recordable NEW invariant when the payload carries a statement, so the
         # skip has to say what was missing rather than only that it did not join.
         assert out["skipped"][0]["reason"].startswith("unknown invariant id")
-        assert "needs both a statement" in out["skipped"][0]["reason"]
+        assert "needs a statement" in out["skipped"][0]["reason"]
 
     def test_apply_writes_the_updated_invariants_back(self, tmp_path):
         """The point is that invariants.json now carries expressions."""
@@ -333,7 +333,7 @@ class TestANewInvariantCanBeRecorded:
         res = apply_invariant_expressions(
             inv, [{"invariantId": "INV-10", "expression": "e"}])
         assert res["appliedCount"] == 0
-        assert "needs both a statement" in res["skipped"][0]["reason"]
+        assert "needs a statement" in res["skipped"][0]["reason"]
 
     def test_the_existing_fill_path_is_unchanged(self):
         inv = self._artifact()

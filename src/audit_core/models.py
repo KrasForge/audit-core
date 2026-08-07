@@ -1070,6 +1070,15 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The largest in-scope contract — the one a harness, a spec scaffold or a
+    #: member lookup binds to by default. FIVE readers (`prepare_invariant_
+    #: expressions`, `design_model_check`, `two_instance_harness`,
+    #: `automated_exploit_prep`, the CLI) and NO writer: the field was never
+    #: declared here, so `public_members(repo, "")` returned `[]` on every task
+    #: of every target and `design_model_check` silently scaffolded against the
+    #: literal string "Target". Same dead-field class as #3554's
+    #: `scope.severityRubric`. (#3574)
+    primaryContract: str = ""
     ercsDetected: list[str] = field(default_factory=list)
     assemblyUsed: bool = False
     dependencies: list[Dependency] = field(default_factory=list)
@@ -2542,6 +2551,11 @@ class PrivilegeMinimization(_Artefact):
 
     status: str = "run"                                 # run | skipped
     skippedReason: str = ""
+    #: Why no excess could be computed, when none could. The gate is a
+    #: file-presence check and `threat-model.json` is always present by the time
+    #: this runs; what is missing is its `privilegeMatrix` KEY, which
+    #: `threat_outputs` writes afterwards. (#3569)
+    coverageLimitation: str = ""
     rolesAnalyzed: int = 0
     roles: list[RoleMinimization] = field(default_factory=list)
     excessiveGrants: list[ExcessiveGrant] = field(default_factory=list)
@@ -7432,6 +7446,12 @@ class CrossChainCodeScanReport(_Artefact):
     oappFeatures: list[OAppFeatureHit] = field(default_factory=list)
     bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
     totalFilesScanned: int = 0
+    #: Why an empty result is not a clean one. `totalFilesScanned: 0` with an
+    #: empty `bugCandidates` and no note is byte-identical to a genuine
+    #: no-cross-chain-surface finding — the verdict and the failure were the same
+    #: bytes. `config_interaction_analysis` embeds this very block and refuses to
+    #: draw a verdict from it; this copies that shape. (#3573, #3510)
+    skippedReason: str = ""
     notes: str = ""
 
 

@@ -1337,10 +1337,19 @@ def _machines_from_shapes(shapes: list) -> list[StateMachine]:
         if len(states) < 2 or not s.get("stateVariable"):
             continue
         entry, terminal = states[0], states[-1]
+        # The header's own access modifier and state mutability, so the A4 pass
+        # is not deciding "no access control" from a field that is always
+        # empty. Four `external onlyGov` functions were reported as unguarded at
+        # severity high because of exactly that. (#3571)
+        guards = dict(s.get("functionGuards") or {})
+        mutabilities = dict(s.get("functionMutability") or {})
         transitions = [
             StateMachineTransition(
                 fromState=entry, toState=terminal, function=str(fn),
                 guard=f"{s['stateVariable']} is {entry}", file=str(s.get("file") or ""),
+                modifierGuard=guards.get(str(fn), ""),
+                accessRole=guards.get(str(fn), ""),
+                mutability=mutabilities.get(str(fn), ""),
             )
             for fn in (s.get("completingWrites") or []) if str(fn)
         ]
@@ -1362,8 +1371,14 @@ def _machines_from_shapes(shapes: list) -> list[StateMachine]:
             for fn in (s.get("entryGuards") or [])
             if str(fn) and str(fn) not in {t.function for t in transitions}
         ]
+        # Qualify the key with its contract: `sentinel-field:lastObserved`
+        # appeared TWICE on the Mochi run, for `SushiswapV2CSSR` and
+        # `UniswapV2CSSR`, so two contracts' lifecycles were indistinguishable in
+        # the results table and in every downstream verdict keyed by it. (#3572)
+        _c = str(s.get("contract") or "")
         machines.append(StateMachine(
-            enumName=f"{s.get('shape', '')}:{s['stateVariable']}",
+            enumName=(f"{s.get('shape', '')}:{_c}.{s['stateVariable']}" if _c
+                      else f"{s.get('shape', '')}:{s['stateVariable']}"),
             enumMembers=states,
             stateVariable=str(s["stateVariable"]),
             contract=str(s.get("contract") or ""),

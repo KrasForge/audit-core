@@ -1808,6 +1808,28 @@ def _render_consolidated_invariants(d: dict) -> str:
     return "\n".join(parts)
 
 
+
+def _lock_lead_headline(summary: dict) -> str:
+    """The permanent-lock count, or why it is not one. (#3572)
+
+    `permanentLockLeads: 0` was a count over ZERO decided queries, and the
+    headline rendered it identically to a real zero. `AG(EF exit)` needs no model
+    checker, so it is the only half that produces anything on a box without one
+    — and it is what an auditor reads.
+    """
+    decided = summary.get("permanentLockDecided")
+    total = summary.get("permanentLockQueries")
+    leads = summary.get("permanentLockLeads")
+    if leads is None or (isinstance(decided, int) and decided == 0):
+        return (
+            f"UNDECIDED (0 of {total} quer(ies) decided)"
+            if isinstance(total, int) else "UNDECIDED"
+        )
+    if isinstance(decided, int) and isinstance(total, int) and decided < total:
+        return f"{leads} from {decided} of {total} decided"
+    return str(leads)
+
+
 def _render_design_model_check(d: dict) -> str:
     """Render design-model-check.json (2.13).
 
@@ -1825,7 +1847,7 @@ def _render_design_model_check(d: dict) -> str:
         f"| **Properties:** {summary.get('checked', 0)} "
         f"(violated {summary.get('violated', 0)}, holds {summary.get('holds', 0)}, "
         f"skipped {summary.get('skipped', 0)}) "
-        f"| **Permanent-lock leads:** {summary.get('permanentLockLeads', 0)}"
+        f"| **Permanent-lock leads:** {_lock_lead_headline(summary)}"
     )
     if d.get("skippedReason"):
         parts.append(f"\n> ⚠ **Degraded run**: {d['skippedReason']}\n")

@@ -585,6 +585,17 @@ def run_design_model_check(
 
     leads = ctl.permanent_lock_leads(reports)
     reach_run = sum(1 for r in reports if r.status == "run")
+    # `permanentLockLeads: 0` was a count over ZERO decided queries: all 8
+    # `no_permanent_lock` queries skipped while all 8 `funds_recoverable` ones
+    # ran, and the summary integer and the report headline rendered both cases
+    # identically. `AG(EF exit)` is the fairness-independent half that needs no
+    # binary, so on a box with no model checker it is the only half that produces
+    # anything — and it is what an auditor reads. On the Mochi target a headline
+    # `0` would have argued against four real permanent locks. (#3572)
+    lock_reports = [r for r in reports
+                    if str(getattr(r, "property_name", "") or "")
+                    == "no_permanent_lock"]
+    lock_decided = sum(1 for r in lock_reports if r.status == "run")
 
     # The reason is composed from what actually happened, not hard-coded.
     #
@@ -665,6 +676,16 @@ def run_design_model_check(
             f"The reachability verdicts cover all {machine_count}, because that "
             f"pass runs on the extracted graph and needs no spec"
         )
+    # ...but that second clause was FALSE for the lock property whenever its
+    # queries skipped, which is the shape that made the headline zero look like
+    # a decision. State the per-property split rather than the aggregate. (#3572)
+    if lock_reports and lock_decided < len(lock_reports):
+        notes += (
+            (". " if notes else "")
+            + f"{lock_decided} of {len(lock_reports)} no_permanent_lock quer(ies) "
+            f"were decided, so permanentLockLeads is UNDECIDED rather than 0. "
+            f"Only funds_recoverable ran on every machine"
+        )
     artifact = DesignModelCheck(
         status=status,
         skippedReason=skipped_reason,
@@ -689,7 +710,12 @@ def run_design_model_check(
             # actions as actions is one whose `0 violated` means something.
             "decisiveActions": sources.decisive_actions,
             "actions": len(model.actions),
-            "permanentLockLeads": len(leads),
+            # `null` when nothing was decided: an integer here reads as a
+            # measurement, and "0 leads from 0 of 8 decided" and "0 leads from
+            # 8 of 8 decided" must not render the same. (#3572)
+            "permanentLockLeads": len(leads) if lock_decided else None,
+            "permanentLockDecided": lock_decided,
+            "permanentLockQueries": len(lock_reports),
             "stateMachines": machine_count,
         },
         notes=notes,

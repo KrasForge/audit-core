@@ -60,6 +60,27 @@ _MAPPING_DECL = re.compile(
 #: auctionOngoing;` matched nothing, so the textbook boolean-flag lifecycle it
 #: declares — the one gating every mint and burn on the target — was invisible
 #: to the very shape that was searched for it. (#3411)
+#: A `struct`/`enum`/`interface` body. Its members are declared outside every
+#: FUNCTION body, so they survive `_outside_bodies` and read as storage. (#3571)
+_BLOCK_BODY_RE = re.compile(
+    r"\b(?:struct|enum)\s+\w+\s*\{[^}]*\}", re.DOTALL)
+
+#: Any contract-scope state variable declaration, whatever its type. The
+#: sentinel shape needs the NAME set, not the types, so this is deliberately
+#: broad — over-including a declaration can only make the shape stricter, and a
+#: missed one drops a real lifecycle.
+_STORAGE_DECL = re.compile(
+    r"(?:^|[;{}])\s*(?:mapping\s*\([^;]*?\)|[A-Za-z_]\w*(?:\s*\[[^\]]*\])*)"
+    r"\s+(?:(?:public|private|internal|constant|immutable|override)\s+)*"
+    r"(\w+)\s*(?:=[^;]*)?;",
+    re.MULTILINE)
+
+
+def _declared_storage_names(storage_text: str) -> set[str]:
+    """Contract-scope variable names. Pure. (#3571)"""
+    return {m.group(1) for m in _STORAGE_DECL.finditer(storage_text)}
+
+
 _BOOL_DECL = re.compile(
     r"\bbool\s+((?:\w+\s+)*?)(\w+)\s*[;=]"
     r"|\bmapping\s*\([^)]*=>\s*bool\s*\)\s*((?:\w+\s+)*?)(\w+)\s*;",
@@ -99,6 +120,15 @@ class LifecycleShape:
     completingWrites: tuple[str, ...] = () # functions that write the terminal value
     states: tuple[str, ...] = ()
     note: str = ""
+    #: function name -> the access modifier its header carries, and its declared
+    #: state mutability. Every promoted transition carried an EMPTY
+    #: `modifierGuard` and an empty `mutability`, so the A4 "no access control
+    #: detected" claim was made from a field that is always empty — and four
+    #: `external onlyGov` functions (`listAdapter`, `delistAdapter`,
+    #: `addMinter`, `removeMinter`) were reported as unguarded at severity high.
+    #: An empty field is unknown, not absent. (#3571)
+    functionGuards: tuple[tuple[str, str], ...] = ()
+    functionMutability: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -110,6 +140,8 @@ class LifecycleShape:
             "completingWrites": list(self.completingWrites),
             "states": list(self.states),
             "note": self.note,
+            "functionGuards": dict(self.functionGuards),
+            "functionMutability": dict(self.functionMutability),
         }
 
 
@@ -144,6 +176,29 @@ def _callables(src: str) -> list[tuple[re.Match[str], str, str]]:
     rows += [(m, m.group(1), _brace_block(src, m.end() - 1))
              for m in _MODIFIER_DECL.finditer(src)]
     return sorted(rows, key=lambda r: r[0].start())
+
+
+#: An access modifier in a function header: `onlyX`, or a known guard name.
+_HEADER_GUARD_RE = re.compile(
+    r"\b(only[A-Z]\w*|onlyRole\s*\([^)]*\)|auth|requiresAuth|restricted"
+    r"|initializer|reinitializer|nonReentrant|whenNotPaused)\b")
+_HEADER_MUTABILITY_RE = re.compile(r"\b(view|pure|payable)\b")
+
+
+def _headers(src: str) -> tuple[dict[str, str], dict[str, str]]:
+    """``(name -> access modifier, name -> mutability)`` from the headers. (#3571)"""
+    guards: dict[str, str] = {}
+    mutability: dict[str, str] = {}
+    for m, name, _body in _callables(src):
+        # From the closing paren of the parameter list to the body brace.
+        header = src[m.start():m.end()]
+        g = _HEADER_GUARD_RE.search(header)
+        if g and name not in guards:
+            guards[name] = g.group(1)
+        mu = _HEADER_MUTABILITY_RE.search(header)
+        if mu and name not in mutability:
+            mutability[name] = mu.group(1)
+    return guards, mutability
 
 
 def _functions(src: str) -> list[tuple[str, str]]:
@@ -205,14 +260,42 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
     funcs = _functions(src)
     params = _params(src)
     storage_text = _outside_bodies(src)
+    # A `struct`/`enum` body sits outside every function body, so its members
+    # survived `_outside_bodies` and read as storage. `Float.multiply(uint256 a,
+    # float memory f)` guards `require(f.denominator != 0)` — a divide-by-zero
+    # check on a MEMORY struct field — and the sentinel shape read it as a
+    # lifecycle entry gate, emitting `internal pure` library functions as
+    # unguarded state transitions at severity high. Ten of Mochi's 26 risks were
+    # `Float.{multiply,divide,add,…}`; five more were `Rlp`'s `len`, a local.
+    # (#3571)
+    storage_text = _BLOCK_BODY_RE.sub(
+        lambda m: m.group(0)[0] + " " * (len(m.group(0)) - 1), storage_text)
+    storage_names = _declared_storage_names(storage_text)
+    hdr_guards, hdr_mutability = _headers(src)
+    _hdr = {
+        "functionGuards": tuple(sorted(hdr_guards.items())),
+        "functionMutability": tuple(sorted(hdr_mutability.items())),
+    }
 
     guards: dict[str, list[str]] = {}
     clears: dict[str, list[str]] = {}
     writes: dict[str, list[str]] = {}
+    qualified: set[str] = set()
     for fname, body in funcs:
+        # A `view`/`pure` callable writes nothing, so it cannot hold a
+        # transition — and `require(f.denominator != 0)` inside `Float.multiply`
+        # (`internal pure`) is a divide-by-zero check, not a lifecycle entry
+        # gate. Ten of Mochi's 26 high-severity risks were `Float.*` and five
+        # more were `Rlp.*`, all `internal pure` library functions with no
+        # storage access at all. #3509 asked for this check and it landed on the
+        # enum path; the sentinel path never got it. (#3571, #3509)
+        if hdr_mutability.get(fname) in ("view", "pure"):
+            continue
         own_params = params.get(fname, set())
         for g in _SENTINEL_GUARD.finditer(body):
             qualifier, name = g.group(1), g.group(2)
+            if qualifier:
+                qualified.add(name)
             # An unqualified name that is this callable's own parameter is an
             # argument being validated, not a field with a lifecycle.
             if not qualifier and name in own_params:
@@ -253,6 +336,13 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
     for name, guarded_in in sorted(guards.items()):
         if name in seen:
             continue
+        # A sentinel read through no qualifier has to be CONTRACT STORAGE. A
+        # qualified read (`txData.preparedBlockNumber`) is a real lifecycle even
+        # though the struct is calldata — that is the Connext case #3309 exists
+        # for — so the gate applies only to the bare form, where a local or a
+        # struct member would otherwise pass. (#3571, #3309)
+        if name not in storage_names and name not in qualified:
+            continue
         cleared_in = clears.get(name, [])
         distinct_guards = list(dict.fromkeys(guarded_in))
         zeroed_in = [
@@ -272,6 +362,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             entryGuards=tuple(distinct_guards),
             completingWrites=completing,
             states=("active (non-zero)", "completed (zero)"),
+            **_hdr,
             note=(
                 f"`{name}` gates entry via a non-zero require"
                 + (f" and is explicitly set to 0 in {', '.join(cleared_in[:3])}"
@@ -300,6 +391,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             entryGuards=tuple(dict.fromkeys(guarded_in or readers)),
             completingWrites=tuple(dict.fromkeys(written_in)),
             states=("committed", "settled/cleared"),
+            **_hdr,
             note=(
                 f"`{name}` is written on entry and rewritten on the completing "
                 f"paths. Its value IS the state. Whether the entry is single-use "
@@ -330,6 +422,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             entryGuards=tuple(dict.fromkeys(guarded_in)),
             completingWrites=tuple(dict.fromkeys(set_in)),
             states=("false (open)", "true (done)"),
+            **_hdr,
             note=(
                 f"`{name}` gates entry and is set true on completion: a two-state "
                 f"lifecycle" + (" whose name reads as one" if ranked else "")
@@ -362,6 +455,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
                 )
                 for i in range(2 ** min(len(names), 3))
             ),
+            **_hdr,
             note=(
                 f"{len(names)} boolean flags in one contract "
                 f"({', '.join(names)}) form a single machine over their "
