@@ -218,9 +218,12 @@ class TestWriteReports:
             _bad(id="C-01", severity="Critical", title="Vault can be drained"),
         ]}
         m = write_immunefi_reports(report, tmp_path)
-        # Filenames are title slugs since #3466, so the ORDER is what carries
-        # the severity ranking now, not the id prefix.
-        assert m["files"][0] == "immunefi/vault-can-be-drained.md"
+        # The tier id is back in the FILENAME (not the body), so severity
+        # ordering survives an `ls` and `C-*.md` is a working glob. #3466 moved
+        # it out of both; it only ever needed to leave the body, which a judge
+        # reads with no findings table to resolve it against. (#3494)
+        assert m["files"][0] == "immunefi/C-01-vault-can-be-drained.md"
+        assert m["files"][1] == "immunefi/L-01-rounding-loses-one-wei.md"
 
     def test_informationals_excluded_by_default(self, tmp_path):
         report = {"meta": {}, "findings": [GOOD],
@@ -436,13 +439,13 @@ class TestOrphanedReportsArePruned:
         }
 
     def test_a_report_retitled_by_a_rewrite_leaves_no_stale_copy(self, tmp_path):
-        # Since #3466 the filename is the title slug alone, so a re-grade no
-        # longer renames the file -- a RETITLE does, and that is the case the
-        # pruning has to cover now.
+        # The filename carries the tier id again (#3494), so BOTH a re-grade and
+        # a retitle rename the file. This exercises both at once, which is the
+        # harder case for the pruning.
         first = {"meta": {}, "findings": [
             self._finding("H-01", "Merkle leaf does not commit state length", "high")]}
         write_immunefi_reports(first, tmp_path)
-        stale_name = "merkle-leaf-does-not-commit-state-length.md"
+        stale_name = "H-01-merkle-leaf-does-not-commit-state-length.md"
         assert (tmp_path / "immunefi" / stale_name).is_file()
 
         second = {"meta": {}, "findings": [
@@ -453,7 +456,7 @@ class TestOrphanedReportsArePruned:
         assert stale_name not in names, (
             "the pre-rewrite report survived; the directory now holds the same "
             "finding twice")
-        assert "merkle-proof-omits-the-state-length.md" in names
+        assert "M-09-merkle-proof-omits-the-state-length.md" in names
         assert stale_name in result["removedStale"]
 
     def test_the_index_is_never_deleted_as_an_orphan(self, tmp_path):

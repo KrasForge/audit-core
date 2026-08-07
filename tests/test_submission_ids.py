@@ -7,6 +7,8 @@ per-finding reports referenced an `F-NNN` the reader could not open.
 
 from __future__ import annotations
 
+import re
+
 from audit_core.phases.p8_reporting.immunefi_reports import write_immunefi_reports
 from audit_core.phases.p8_reporting.submission_ids import (
     UNKNOWN_FINDING,
@@ -19,6 +21,7 @@ from audit_core.phases.p8_reporting.submission_ids import (
     scrub_submission,
     strip_internal_ids,
     strip_poc_header,
+    submission_filename,
     submission_slug,
     unique_name,
 )
@@ -213,9 +216,22 @@ class TestWrittenReportsAreClean:
         assert "rather than a variant of it" in body
         assert "ibRatio" in body      # F-002 resolved to its description
 
-    def test_the_filename_is_the_title_slug(self, tmp_path):
+    def test_the_filename_carries_the_tier_id_but_the_body_does_not(
+        self, tmp_path,
+    ):
+        # #3466 removed the tier id from the filename AND the body. Only the
+        # body needed it gone: a judge reads a submission in isolation with no
+        # findings table, so `C-01` there is a dangling reference. A filename
+        # never reaches that judge -- a submission is filed by pasting the body
+        # -- and on the operator's disk the id is what makes the queue workable.
+        # (#3494)
         res = write_immunefi_reports(self._report(), tmp_path)
-        assert "immunefi/settleauction-reads-an-unfloored-curve.md" in res["files"]
+        assert "immunefi/C-01-settleauction-reads-an-unfloored-curve.md" in (
+            res["files"])
+        # The body is still scrubbed — that half of #3466 is untouched, and the
+        # class-level test above re-asserts it over every written file.
+        body = (tmp_path / res["files"][0]).read_text()
+        assert scan_internal_ids(body, tier_ids=True) == []
 
 
 class TestTheSubmissionViewIsScrubbed:
@@ -241,3 +257,68 @@ class TestTheSubmissionViewIsScrubbed:
         html = render_html("report.json", report, view="full")
         assert "F-002" in html
         assert "DYN-001" in html
+
+
+class TestSubmissionFilenamesAreOperatorUsable:
+    """#3494 — the reports sorted alphabetically by title and could not be
+    mapped back to `report.md` without opening the index."""
+
+    def test_the_slug_is_cut_on_a_word_boundary(self):
+        # Byte-count truncation produced names ending mid-word --
+        # `…and-1-wei-of-donat`, `…getrate-and-five-quo` -- which read as
+        # corrupted rather than abbreviated.
+        long = ("1 wei of donated tYS bricks depositAndFix and 1 wei of "
+                "donated something else entirely")
+        slug = submission_slug(long)
+        assert len(slug) <= 60
+        assert not slug.endswith("-")
+        # Every segment is a whole word from the title.
+        words = re.findall(r"[a-z0-9]+", long.lower())
+        assert all(part in words for part in slug.split("-"))
+
+    def test_a_short_title_is_untouched(self):
+        assert submission_slug("Vault can be drained") == "vault-can-be-drained"
+
+    def test_a_single_overlong_word_still_yields_a_slug(self):
+        # The hard cut is better than an empty slug.
+        slug = submission_slug("a" * 200)
+        assert slug and len(slug) <= 60
+
+    def test_an_empty_title_degrades(self):
+        assert submission_slug("") == "finding"
+        assert submission_slug("!!!") == "finding"
+
+    def test_the_tier_id_prefixes_the_name(self):
+        taken: set[str] = set()
+        assert submission_filename(
+            "H-01", "Anyone can sweep the LP balance", taken,
+        ) == "H-01-anyone-can-sweep-the-lp-balance.md"
+
+    def test_severity_globs_and_sorts(self):
+        taken: set[str] = set()
+        names = [
+            submission_filename("M-03", "aave adapter mismeasures", taken),
+            submission_filename("H-01", "sweep the LP balance", taken),
+            submission_filename("H-02", "stranded shares", taken),
+            submission_filename("I-11", "userdata arity mismatch", taken),
+        ]
+        # A directory listing now opens on the Highs, and `H-*.md` selects them.
+        assert sorted(names)[0].startswith("H-01")
+        assert len([n for n in names if n.startswith("H-")]) == 2
+
+    def test_an_internal_id_never_reaches_the_filename(self):
+        # `F-001` / `CAND-002` are the ids #3466 exists to keep out of a
+        # submission. Only the tier vocabulary is allowed to prefix a name.
+        taken: set[str] = set()
+        for bad in ("F-001", "CAND-002", "DYN-006", "", "nonsense"):
+            name = submission_filename(bad, "some title", taken)
+            assert name.startswith("some-title"), name
+
+    def test_two_findings_sharing_a_title_prefix_do_not_collide(self):
+        # A 60-char slug can collide; a tier id cannot.
+        taken: set[str] = set()
+        long_a = "The controller strands a residue when exiting the pool early"
+        long_b = "The controller strands a residue when exiting the pool late"
+        a = submission_filename("H-01", long_a, taken)
+        b = submission_filename("H-02", long_b, taken)
+        assert a != b and not b.endswith("-2.md")

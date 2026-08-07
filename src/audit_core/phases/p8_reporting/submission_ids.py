@@ -270,16 +270,63 @@ def scan_internal_ids(text: str, *, tier_ids: bool = False) -> list[str]:
 
 
 def submission_slug(title: str, limit: int = 60) -> str:
-    """A filename slug with no tier prefix. Empty titles get ``finding``."""
+    """A filename slug, cut on a word boundary. Empty titles get ``finding``.
+
+    Cutting on a byte count produced names ending mid-word --
+    ``…and-1-wei-of-donat``, ``…getrate-and-five-quo`` -- which read as
+    corrupted rather than abbreviated. The last whole word is dropped instead,
+    unless that would leave almost nothing (a single very long first word), in
+    which case the hard cut is still better than an empty slug. (#3494)
+    """
     slug = re.sub(r"[^a-z0-9]+", "-", _text(title).lower()).strip("-")
-    return slug[:limit].rstrip("-") or "finding"
+    if len(slug) <= limit:
+        return slug or "finding"
+    cut = slug[:limit]
+    boundary = cut.rfind("-")
+    if boundary >= limit // 2:
+        cut = cut[:boundary]
+    return cut.rstrip("-") or "finding"
+
+
+#: The tier id a submission filename may carry, e.g. ``H-01``. Deliberately the
+#: same shape as `_TIER_ID_RE`: anything else in the finding's `id` field is an
+#: internal id and must not reach a filename either.
+_FILENAME_TIER_RE = re.compile(r"^[CHMLI]-\d{2,3}$", re.IGNORECASE)
+
+
+def submission_filename(
+    tier_id: str, title: str, taken: set[str], suffix: str = ".md",
+) -> str:
+    """``H-01-<slug>.md`` — severity-ordered, unique by construction. (#3494)
+
+    The filename carries the tier id and the BODY does not, and the split is the
+    point rather than an inconsistency.
+
+    A submission body is read in isolation by a judge who has no findings table,
+    so ``H-01`` there is a dangling reference -- which is why #3466 scrubs it.
+    A filename is never read by that judge: an Immunefi/C4 submission is filed
+    by pasting the body, and the file stays on the operator's disk. There the id
+    is exactly what is needed, because the operator is working a queue: without
+    it the directory sorts alphabetically by title, so a listing opens on a
+    Medium with a High third, ``H-*.md`` is not a working glob, and every hop
+    from ``report.md``'s "H-04" to its file goes through the index by hand.
+
+    It also restores uniqueness by construction. A 60-char title slug can
+    collide between two findings sharing a prefix; a tier id cannot.
+    """
+    stem = submission_slug(title)
+    tid = _text(tier_id).strip().upper()
+    if _FILENAME_TIER_RE.match(tid):
+        stem = f"{tid}-{stem}"
+    return unique_name(stem, taken, suffix)
 
 
 def unique_name(stem: str, taken: set[str], suffix: str = ".md") -> str:
     """``<stem><suffix>``, or ``<stem>-2<suffix>`` when the name is taken.
 
-    Dropping the id prefix from the filename removes what used to make every
-    name unique, and two findings can share a title slug.
+    The tier-id prefix makes a collision impossible in practice, but a finding
+    whose id is missing or malformed falls back to the title slug alone, and two
+    findings can share one.
     """
     name = f"{stem}{suffix}"
     n = 1

@@ -54,8 +54,7 @@ from audit_core.phases.p8_reporting.submission_ids import (
     scan_internal_ids,
     scrub_submission,
     strip_poc_header,
-    submission_slug,
-    unique_name,
+    submission_filename,
 )
 
 __all__ = [
@@ -1070,9 +1069,14 @@ def write_immunefi_reports(
         if state == "blocked":
             excluded.append({"id": fid, "reasons": blockers})
             continue
-        # The filename no longer carries the tier id, so the title slug is what
-        # makes it unique now. (#3466)
-        name = unique_name(submission_slug(_text(finding.get("title"))), taken)
+        # The filename carries the tier id; the BODY still does not. A judge
+        # reads the body in isolation with no findings table, so `H-01` there is
+        # a dangling reference (#3466) -- but the filename never reaches them,
+        # because a submission is filed by pasting the body. On the operator's
+        # disk the id is what makes the queue workable: severity-ordered `ls`,
+        # a working `H-*.md` glob, and a direct hop from report.md's "H-04".
+        # (#3494)
+        name = submission_filename(fid, _text(finding.get("title")), taken)
         body = immunefi_report(
             finding, meta=meta, repo=repo, roots=roots, aliases=aliases)
         # The gate. The scrub above runs over assembled text, so anything that
