@@ -201,9 +201,55 @@ def _title_case_severity(sev: str) -> str:
     return (sev or "").strip().capitalize()
 
 
+#: `sourcePhase` values p6 assigns to records that are LEADS, not findings: a
+#: p4 suspicious site (`4S`, whose `sourceId` is a file path shared across
+#: records, explicitly documented as "NOT an identity") and a p5 violation
+#: promoted from an invariant with no finding behind it (`5.x` with an empty
+#: `sourceId`). Both promotions are deliberate and worth carrying. Grading them
+#: is not. (#3448)
+_LEAD_SOURCE_PHASES: frozenset[str] = frozenset({"4s", "5.x"})
+
+#: What makes a record gradeable: SOME statement of what the bug is. A lead's
+#: entire content is an identifier or a prose blob crammed into `title`.
+_SUBSTANCE_FIELDS: tuple[str, ...] = (
+    "classification", "suggestedClassification", "rootCause", "impact",
+    "invariantViolated", "severity",
+)
+
+
+def is_gradeable(finding: dict) -> bool:
+    """Whether *finding* is a finding to grade, or a lead to carry. (#3448)
+
+    18 of 101 records p7 graded were p4 suspicious sites and bare p5 invariant
+    names -- one whose entire content was the 16-character string
+    `ibRatioNeverZero`, another with 2,589 characters of prose in `title` and
+    nothing in `rootCause`. With `classification` empty they all took the
+    `("", "")` impact default, 7B defaulted every blank to Medium, and they
+    landed in `triaged-findings.json` indistinguishable from the 83 real
+    findings -- a 22% inflation of the headline count made of leads.
+
+    Only a record from a lead-shaped source with NO substance is held back: a
+    hand-authored p5 finding with a real root cause is graded like any other.
+    """
+    phase = str(finding.get("sourcePhase") or "").strip().lower()
+    if phase not in _LEAD_SOURCE_PHASES:
+        return True
+    return any(str(finding.get(k) or "").strip() for k in _SUBSTANCE_FIELDS)
+
+
+def upstream_severity(finding: dict) -> str:
+    """The severity the finding arrived with, title-cased, or ``""``. (#3442)"""
+    for key in ("severity", "finalSeverity", "assignedSeverity"):
+        value = finding.get(key)
+        if isinstance(value, str) and value.strip():
+            return _title_case_severity(value.strip())
+    return ""
+
+
 def categorise_impact(
     findings: list[dict],
     threat_model: dict | None = None,
+    limitations: list[str] | None = None,
 ) -> list[SeverityPrepFinding]:
     """7A.1 — Map each finding's classification to impact category + typical severity.
 
@@ -216,14 +262,41 @@ def categorise_impact(
     """
     results: list[SeverityPrepFinding] = []
     threat_ctx = build_threat_context(threat_model)
+    unmapped: set[str] = set()
+    leads: list[str] = []
 
     for finding in findings:
+        # A suspicious site or a bare invariant name is a lead, not a finding.
+        # Grading them inflated the headline count by 22% with records whose
+        # entire content was an identifier. Carried, counted, not graded. (#3448)
+        if not is_gradeable(finding):
+            leads.append(str(finding.get("id") or finding.get("candidateId") or ""))
+            continue
         classification = (finding.get("classification") or
                           finding.get("suggestedClassification") or "").lower().strip()
 
         impact_cat, typical_sev = _CLASSIFICATION_TO_IMPACT.get(
             classification, ("", ""),
         )
+        # A classification outside the table is a table GAP, not a finding with
+        # no impact. It used to produce a silent `("", "")`, and downstream a
+        # blank typicalSeverity becomes a Medium by default in 7B. (#3442)
+        if classification and classification not in _CLASSIFICATION_TO_IMPACT:
+            unmapped.add(classification)
+
+        # The severity the finding ARRIVED with is the most considered signal
+        # available at this point, and 7A never read it: it re-derived severity
+        # from `classification` alone, so an upstream grade was discarded and a
+        # blank or unmapped classification emitted nothing at all. 30 of 101
+        # findings therefore reached 7B blank, where `suggest_severity` defaults
+        # a blank to Medium -- promoting three the p6 lead had graded
+        # Informational, one of them titled "REFUTED reentry path". The upstream
+        # grade SEEDS the value; the classification table is the prior for a
+        # finding that arrived without one, and the rules below (privileged
+        # theft, the threat-model floor) still adjust from there. (#3442)
+        upstream = upstream_severity(finding)
+        if upstream:
+            typical_sev = upstream
 
         access_level = _infer_access_level(finding)
 
@@ -246,6 +319,7 @@ def categorise_impact(
             findingId=finding.get("id") or finding.get("candidateId") or "",
             title=finding.get("title") or "",
             impactCategory=impact_cat,
+            upstreamSeverity=upstream,
             typicalSeverity=typical_sev,
             impactFloor=_title_case_severity(floor) if floor else "",
             accessLevel=access_level,
@@ -253,6 +327,39 @@ def categorise_impact(
         )
         results.append(spf)
 
+    if leads:
+        note = (
+            f"{len(leads)} record(s) were carried as LEADS and not graded: they "
+            f"come from a p4 suspicious site or a p5 invariant name and carry no "
+            f"classification, root cause or impact to grade "
+            f"({', '.join(leads[:8])}{'...' if len(leads) > 8 else ''}). Graded "
+            f"{len(results)} finding(s). The finding count in the report is the "
+            f"finding count"
+        )
+        _log(note)
+        if limitations is not None and note not in limitations:
+            limitations.append(note)
+    blank = sum(1 for r in results if not r.typicalSeverity)
+    if unmapped:
+        note = (
+            f"{len(unmapped)} classification(s) are outside the impact table "
+            f"({', '.join(sorted(unmapped))}), so no impact category or typical "
+            f"severity was derived for them. That is a gap in the table, not a "
+            f"finding with no impact"
+        )
+        _log(note)
+        if limitations is not None and note not in limitations:
+            limitations.append(note)
+    if blank:
+        note = (
+            f"{blank} of {len(results)} finding(s) reached calibration with no "
+            f"typical severity: they arrived without a severity and their "
+            f"classification is blank or unmapped. 7B defaults a blank to "
+            f"Medium, so these are Mediums by default rather than by judgement"
+        )
+        _log(note)
+        if limitations is not None and note not in limitations:
+            limitations.append(note)
     _log(f"categorised {len(results)} findings")
     return results
 
@@ -925,6 +1032,7 @@ def resolve_confidence(prep_finding) -> str:
 def lookup_platform_rubric(
     prep_findings: list[SeverityPrepFinding],
     scope: dict,
+    limitations: list[str] | None = None,
 ) -> None:
     """7A.4 — Look up platform severity definitions and map findings."""
     # Platform lives on EngagementMeta (scope["engagement"]["platform"]);
@@ -935,6 +1043,23 @@ def lookup_platform_rubric(
     ).lower().strip()
     platform = _PLATFORM_ALIASES.get(platform_raw, "")
     base_note = _RUBRIC_NOTES.get(platform, "")
+    # An unknown platform is a real limitation of the RESULT, not a routine
+    # event: the slug picks the rubric, so a blank one means the platform's own
+    # tier set never applied and the grades below are on audit-core's internal
+    # ladder. On a Code4rena run that produced 9 Critical and 7 Low, two tiers
+    # C4 does not have -- and the only trace was an INFO log line. (#3441)
+    if not platform and prep_findings:
+        note = (
+            "the engagement platform is unknown"
+            + (f" (scope says '{platform_raw}', which matches no rubric)"
+               if platform_raw else " (scope.engagement.platform is empty)")
+            + f", so no platform rubric ran and all {len(prep_findings)} "
+            f"finding(s) below are graded on the generic ladder. Set it with "
+            f"`engagement-source --platform <slug>`"
+        )
+        _log(note)
+        if limitations is not None and note not in limitations:
+            limitations.append(note)
 
     for spf in prep_findings:
         # 7A.3 runs before 7A.4, so the calibrated band is available here. (#2214)
@@ -1192,7 +1317,9 @@ def run_automated_severity_prep(
     _log("── 7A.1 Impact Categorisation ──")
     # Feed the threat model so impact is floored by the value/actor at risk, not
     # anchored to PoC presence. (#1964/#1273)
-    prep_findings = categorise_impact(findings, threat_model)
+    limitations: list[str] = []
+    prep_findings = categorise_impact(
+        findings, threat_model, limitations)
 
     # 7A.1b — corroborate `chainable` against Phase-6.8 economic attack paths:
     # a finding a profitable path rests on is chain-corroborated. (#1176)
@@ -1219,9 +1346,10 @@ def run_automated_severity_prep(
 
     # 7A.4
     _log("── 7A.4 Platform Rubric Lookup ──")
-    lookup_platform_rubric(prep_findings, scope)
+    lookup_platform_rubric(prep_findings, scope, limitations)
 
-    result = SeverityPrep(findings=prep_findings)
+    result = SeverityPrep(
+        findings=prep_findings, coverageLimitations=limitations)
 
     if output_dir:
         import json
