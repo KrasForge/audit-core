@@ -3668,3 +3668,46 @@ def test_scan_accumulators_carry_mutable_builder_marker():
         assert "# mutable builder:" in decorator_line, cls.__name__
         # Still a plain (mutable) dataclass — the marker documents that choice.
         assert not cls.__dataclass_params__.frozen
+
+
+class TestDirectCustodyWithoutASelfBalanceRead:
+    """#3437 — `has_self_balance` was the only direct-custody signal, so a
+    protocol that pulls tokens into its own address and never reads that
+    balance reported custodying nothing."""
+
+    BASKET = """
+pragma solidity ^0.8.0;
+contract Basket {
+    address[] public tokens;
+    function pullUnderlying(uint256 amount) internal {
+        for (uint256 i = 0; i < tokens.length; i++) {
+            IERC20(tokens[i]).transferFrom(msg.sender, address(this), amount);
+        }
+    }
+    function pushUnderlying(uint256 amount) internal {
+        for (uint256 i = 0; i < tokens.length; i++) {
+            IERC20(tokens[i]).transfer(msg.sender, amount);
+        }
+    }
+}
+"""
+
+    def _custody(self, tmp_path, name, source):
+        (tmp_path / name).write_text(source)
+        result = run_value_flow_scan(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True)
+        return result.to_dict()["valueCustody"]
+
+    def test_a_token_pull_into_this_is_direct_custody(self, tmp_path):
+        direct = self._custody(tmp_path, "Basket.sol", self.BASKET)["direct"]
+        assert direct, "a contract that pulls tokens into itself custodies them"
+        assert any("Basket.sol" in entry for entry in direct)
+
+    def test_a_pure_accounting_contract_is_still_not_direct_custody(self, tmp_path):
+        # The signal has to stay specific: `address(this)` as a transfer party,
+        # not any mention of transfers.
+        book = ("pragma solidity ^0.8.0;\ncontract Book {\n"
+                "    mapping(address => uint256) public credits;\n"
+                "    function credit(address a, uint256 n) external "
+                "{ credits[a] += n; }\n}\n")
+        assert self._custody(tmp_path, "Book.sol", book)["direct"] == []

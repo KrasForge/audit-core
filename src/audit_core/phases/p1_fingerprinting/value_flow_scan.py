@@ -96,6 +96,21 @@ SELF_BALANCE_PATTERN = re.compile(
     r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)", re.MULTILINE
 )
 
+# Direct custody, the other half: tokens moved into (or out of) the contract's
+# OWN balance. A vault that pulls with `transferFrom(msg.sender, address(this),
+# amt)` and pushes back with `transfer(msg.sender, amt)` custodies as directly
+# as custody gets, and may never read `balanceOf(address(this))` at all — which
+# is the only signal `has_self_balance` had. On a basket protocol whose entire
+# job is holding other people's ERC20s, `valueCustody.direct` therefore came
+# back empty while `custodiedAssets` named the very tokens it holds, and p6's
+# only applicable estimator read the empty list and reported "no estimator was
+# applicable" with degraded:false. (#3437)
+SELF_TOKEN_FLOW_PATTERN = re.compile(
+    r"\b(?:safeTransferFrom|transferFrom)\s*\((?:[^()]|\([^()]*\))*?"
+    r"address\s*\(\s*this\s*\)\s*[,)]",
+    re.MULTILINE,
+)
+
 # External protocol integrations (deposit into external systems)
 EXTERNAL_PROTOCOL_PATTERN = re.compile(
     r"\b(IPool|ILendingPool|ICToken|ICompound|IAave|IStrategy|IVault"
@@ -1737,6 +1752,10 @@ class _FileScanResult:
     eth_transfers: int = 0
     low_level_calls: int = 0
     has_self_balance: bool = False
+    #: Tokens move into/out of the contract's own address. Direct custody that
+    #: `has_self_balance` cannot see, because the contract never reads its own
+    #: balance. (#3437)
+    has_self_token_flow: bool = False
     external_protocols: list[str] = field(default_factory=list)
     accounting_vars: list[str] = field(default_factory=list)
     fee_vars: list[str] = field(default_factory=list)
@@ -1855,6 +1874,7 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # Self balance (direct custody indicator)
     result.has_self_balance = bool(SELF_BALANCE_PATTERN.search(text))
+    result.has_self_token_flow = bool(SELF_TOKEN_FLOW_PATTERN.search(text))
 
     # External protocols
     for m in EXTERNAL_PROTOCOL_PATTERN.finditer(text):
@@ -2200,9 +2220,14 @@ def _build_value_custody(
     accounting_only: list[str] = []
 
     for r in results:
-        # Direct custody: contract holds tokens (balanceOf(address(this)))
+        # Direct custody: contract holds tokens (balanceOf(address(this))), or
+        # moves them into/out of its own address without ever reading that
+        # balance. The second form is noted so the evidence stays readable,
+        # mirroring the bridge-custody entry below. (#3437)
         if r.has_self_balance:
             direct.append(r.path)
+        elif r.has_self_token_flow:
+            direct.append(f"{r.path} (token flow to/from address(this))")
 
         # External custody: interacts with external protocols
         if r.external_protocols:
@@ -2226,6 +2251,22 @@ def _build_value_custody(
         )
 
         structure = extract_custody(sources)
+    # A state-held token IS direct custody. When the syntactic signals above
+    # found none but the structured pass named the assets the contract holds,
+    # emitting `direct: []` beside a populated `custodiedAssets` is a
+    # contradiction, and downstream it reads as "this protocol custodies
+    # nothing". Derive the entries from what was already found rather than
+    # leaving two fields of the same artefact disagreeing. (#3437)
+    if not direct:
+        for asset in structure.get("custodiedAssets") or []:
+            if not isinstance(asset, dict):
+                continue
+            selector = str(asset.get("selector") or "").strip()
+            evidence = str(asset.get("evidence") or "").strip()
+            if selector or evidence:
+                direct.append(
+                    f"{selector or asset.get('kind', 'asset')} "
+                    f"(state-held: {evidence or 'custodiedAssets'})")
     return ValueCustody(
         direct=_unique(direct),
         external=_unique(external),

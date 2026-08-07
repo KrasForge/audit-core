@@ -611,3 +611,74 @@ def test_estimator_paths_ignore_bool_config_figures(tmp_path):
 
     _cost, c_source, _c_conf, _meta = est._corruption_cost({"stakePerMemberUsd": True})
     assert c_source == "default"
+
+
+class TestCustodyContradictionIsNotNotApplicable:
+    """#3437 — `direct: []` beside a populated `custodiedAssets` is a
+    contradiction in the input, and the empty side used to win."""
+
+    CUSTODIED = {"valueCustody": {
+        "direct": [],
+        "custodiedAssets": [
+            {"kind": "erc20", "selector": "basketToken",
+             "evidence": "fixed token held in state: basketToken"},
+            {"kind": "erc20", "selector": "token",
+             "evidence": "fixed token held in state: token"},
+        ],
+    }}
+
+    def test_the_estimator_falls_back_to_the_custodied_assets(self):
+        # A protocol whose whole job is holding other people's ERC20s reported
+        # "no estimator was applicable" with degraded:false.
+        res = run_profitability_ledger(
+            self.CUSTODIED, None,
+            {"economics": {"custodiedValueUsd": 1_000_000.0}}, skip_tools=True)
+        assert res["entries"], "a pure-custody target must produce a row"
+        assert res["entries"][0]["attackProfit"] == 1_000_000.0
+        assert res["entries"][0]["inputs"]["custodySites"] == 2
+
+    def test_the_fallback_is_recorded_not_silent(self):
+        res = run_profitability_ledger(
+            self.CUSTODIED, None, {}, skip_tools=True)
+        assert any("valueCustody.direct was empty but custodiedAssets"
+                   in lim for lim in res["coverageLimitations"])
+
+    def test_a_genuinely_empty_custody_still_produces_nothing(self):
+        res = run_profitability_ledger(
+            {"valueCustody": {"direct": [], "custodiedAssets": []}},
+            skip_tools=True)
+        assert res["entries"] == []
+
+    def test_an_empty_ledger_points_at_its_limitations(self):
+        # "No estimator was applicable" is a confident claim, and it was false.
+        res = run_profitability_ledger(
+            {"valueCustody": {"direct": [], "custodiedAssets": []}},
+            skip_tools=True)
+        assert "No estimator was applicable" not in res["notes"]
+        assert "estimator(s) ran and none produced a row" in res["notes"]
+
+
+class TestTheEconomicsBlockIsReadWhereverItWasWritten:
+    """#3436 — the ledger read `economics.custodiedValueUsd` and nothing else."""
+
+    def test_tvl_usd_is_accepted_as_an_alias(self):
+        res = run_profitability_ledger(
+            _VALUE_FLOW, None, {"economics": {"tvlUsd": 1_000_000}},
+            skip_tools=True)
+        row = res["entries"][0]
+        assert row["attackProfit"] == 1_000_000.0
+        assert row["inputs"]["custodiedValueSource"] != "default"
+
+    def test_the_documented_key_still_works(self):
+        res = run_profitability_ledger(
+            _VALUE_FLOW, None, _CONFIG, skip_tools=True)
+        assert res["entries"][0]["attackProfit"] == 1_000_000.0
+
+    def test_a_block_naming_no_value_is_flagged_rather_than_defaulted_silently(self):
+        res = run_profitability_ledger(
+            _VALUE_FLOW, None,
+            {"economics": {"gasPriceGwei": 30, "ethPriceUsd": 3000}},
+            skip_tools=True)
+        assert res["entries"][0]["inputs"]["custodiedValueSource"] == "default"
+        assert any("none of them names the value at risk" in lim
+                   for lim in res["coverageLimitations"])
