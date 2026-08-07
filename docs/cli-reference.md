@@ -298,10 +298,10 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-chains` | `xc` | Compose multi-step exploit chains, writes `exploit-chains.json` (`--framework`) |
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP, writes `optimal-exploit-chains.json` |
 | `economic-modeling` | `em` | 6D: profitability, liquidation cascades, governance cost, MEV, token emission, writes `economic-modeling.json` |
-| `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
+| `economic-paths` | `eap` | Phase 2: search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
-| `exploit-frontier` | `frontier` | Pareto frontier over the exploit set (profit up, capital down, detectability down), writes `exploit-frontier.json` |
-| `economic-optimum` | `eo` | Optimal attack portfolio under a capital budget via clingo, writes `economic-optimum.json` (`--capital-usd`) |
+| `exploit-frontier` | `frontier` | Phase 7: Pareto frontier over the exploit set (profit up, capital down, detectability down), writes `exploit-frontier.json` |
+| `economic-optimum` | `eo` | Phase 7: optimal attack portfolio under a capital budget via clingo, writes `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation, writes `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks, writes `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |

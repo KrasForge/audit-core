@@ -5773,7 +5773,13 @@ async def exploit_frontier(
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 6.9 — Pareto frontier over the exploit set (profit, capital, detectability).
+    """Phase 7E — Pareto frontier over the exploit set (profit, capital, detectability).
+
+    **Ranking, so it runs in p7**, beside `economic_optimum` (#3546). The
+    clearest case for co-location is a griefing finding: deciding that "net
+    profit" is the wrong frame for it, and that it should be scored on value
+    DENIED instead, is a severity judgement. Made in p6 it is a ranking artefact
+    nobody reads; made in p7 it is the justification line that ships.
 
     `optimal_exploit_chains` and `economic_optimum` scalarize to net profit and
     return one winner. This returns the whole non-dominated set, so the reader
@@ -5795,7 +5801,10 @@ async def exploit_frontier(
     p6 = o / "p6_exploit_development"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
-    result = run_exploit_frontier(chains or None, ledger or None)
+    # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    result = run_exploit_frontier(
+        chains or None, ledger or None, validated or None)
     return await _write_and_return(
         p6 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
@@ -5808,7 +5817,17 @@ async def economic_optimum(
     capital_budget_usd: float = 1_000_000.0,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 6.3 — Optimal attack portfolio under a capital budget, via clingo.
+    """Phase 7D — Optimal attack portfolio under a capital budget, via clingo.
+
+    **Ranking, so it runs in p7.** Severity is impact × likelihood, and
+    profitability IS likelihood for a rational attacker, so a portfolio ranking
+    is one of the two axes p7 already scores on rather than a separate output.
+    In p6 it sat one phase away from its only consumer, which split ranking
+    across two phases so neither had the whole picture. `economic_modeling` and
+    `profitability_ledger` stay in p6: net profitability needs attacker capital,
+    gas profile and flash-loan availability, none concrete until the PoC exists.
+    Model the economics where the PoC is; rank on them where severity is.
+    (#3546)
 
     Where profitability-ledger.json scores each attack independently, this solves
     the knapsack: pick the subset of positive-margin attacks that maximises total
@@ -5835,7 +5854,24 @@ async def economic_attack_paths(
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 6.8 — Economic attack-path search (sized multi-step paths).
+    """Phase 2.15 — Economic attack-path search (sized multi-step paths).
+
+    **Hypothesis generation, so it runs in p2** beside `adversary_hypotheses`
+    and `attack_scenarios`. It enumerates WHICH economic attack shapes apply to
+    a target, and that is an input to deciding which findings get a PoC — in p6
+    it arrived after the decision it should inform and could only confirm
+    choices already made. On one target the two Criticals were mint-from-nothing
+    and post-maturity mint-then-redeem, neither a price-manipulation shape, and
+    that character of the protocol was discovered by building the PoCs rather
+    than recorded before p5 and p6 were planned. (#3545)
+
+    `validated_findings` is therefore **optional and phase-dependent**: absent in
+    the p2 run, where the enumeration comes from value-flow and fingerprint
+    alone. A later re-run, after p6 has produced PoCs, additionally ingests
+    their measured balance deltas as a value sink (#3533) — the same
+    enumerate-then-drive shape p2's invariants have with p5's fuzz campaign. The
+    artefact still lands under p6_exploit_development/ so its p7 consumer
+    (`severity_prep`) is unaffected.
 
     Extracts economic capabilities (flash-loan surface, manipulable price,
     reentrancy re-entry, mint lever, drainable value sink) from the upstream

@@ -183,7 +183,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 | `value_flow_completeness` | 1.2.4: Negative-space value-flow analysis: what should move but cannot |
 
-### `p2`: Threat modeling (27)
+### `p2`: Threat modeling (28)
 
 `p2_threat_modeling/`: trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -217,6 +217,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `expected_policies` | 2.4: Reconstruct the intended policy from NatSpec + docs into checkable expectations |
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
+| `economic_attack_paths` | 2.15: Economic attack-path search (sized multi-step paths). Hypothesis generation, so it runs before the PoC set is chosen |
 
 ### `p3`: Automated triage (19 + 73 scanners)
 
@@ -346,7 +347,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
 | `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
-### `p6`: Exploit development (14)
+### `p6`: Exploit development (11)
 
 `p6_exploit_development/`: turn confirmed findings into compiling PoCs, compose
 chains, and prove economic viability. `prepare_author_fields` /
@@ -361,16 +362,13 @@ prose.
 | `apply_author_field_proposals` | 6C: Apply your drafted author fields (apply step) |
 | `validated_findings` | 6C: Promote candidates, assemble `validated-findings.json` |
 | `profitability_ledger` | 6.3: Attack-cost vs attack-profit per trust assumption |
-| `exploit_frontier` | 6.9: Pareto frontier over the exploit set (profit up, capital down, detectability down); an unpriced chain is reported unranked, never priced at zero |
-| `economic_optimum` | 6.3: Optimal attack portfolio under a capital budget via clingo (knapsack) |
 | `exploit_chains` | 6.7: Chained / multi-step exploit construction |
 | `optimal_exploit_chains` | 6.7: Impact-optimal exploit-chain composition via clingo ASP (search + optimization) |
-| `economic_attack_paths` | 6.8: Economic attack-path search (sized multi-step paths) |
 | `economic_modeling` | 6D: Profitability, liquidation cascades, governance cost, MEV, token emission |
 | `prepare_refutations` | 6: Prepare self-refutation tasks: safe/benign conclusions to falsify (prepare step) |
 | `apply_refutations` | 6: Apply refutation verdicts (falsified becomes re-open) into `refutations.json` (apply step) |
 
-### `p7`: Severity triage (5)
+### `p7`: Severity triage (7)
 
 `p7_severity_triage/`: calibrate impact × likelihood to a defensible final
 severity. `prepare_severity_decisions` / `apply_severity_decisions` is the
@@ -383,6 +381,8 @@ propose-then-commit pair.
 | `prepare_severity_decisions` | 7C: Prepare severity-decision tasks (prepare step) |
 | `apply_severity_decisions` | 7C: Apply your proposed final severities (apply step) |
 | `severity_triage` | 7C: Final severity judgment, writes `triaged-findings.json` |
+| `economic_optimum` | 7D: Optimal attack portfolio under a capital budget via clingo (knapsack) |
+| `exploit_frontier` | 7E: Pareto frontier over the exploit set (profit up, capital down, detectability down); an unpriced chain is reported unranked, never priced at zero. Ranks PoC-proven single-step findings beside the composed chains |
 
 ### `p8`: Reporting (8)
 

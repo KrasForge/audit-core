@@ -223,6 +223,7 @@ protocol invariants, attack trees, and the risk-prioritised review lanes that dr
 | `review_planning` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) |
 | `checklist` | Protocol-specific historical-findings checklist, writes `checklist.json` |
 | `adversary_hypotheses` | Ranked adversary hypotheses, writes `adversary-hypotheses.json` |
+| `economic_attack_paths` | 2.15: which economic attack SHAPES apply here (flash-loan → move a price → extract, and the rest), sized for net profit. Hypothesis generation beside `adversary_hypotheses` and `attack_scenarios`, so it lands before the PoC set is chosen rather than after (#3545). Writes `economic-attack-paths.json` |
 | `mitigation_cutset` | After `attack_scenarios`: the smallest guard set that breaks every enumerated attack path, ranked by paths severed. Feeds the p9 fix order and the p8 report |
 | `privilege_minimization` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane |
 | `review_allocation` | After `review_planning`: spend `budget_hours` on the highest risk-weighted loci. Feeds the p4 lane briefing |
@@ -430,7 +431,7 @@ doing."
 | `exploit_prep` | Foundry-style PoC scaffolds with `// TODO` fill-ins (setup, attack call, assertion) + economics templates, writes `exploit-prep.json` |
 | `exploit_chains` | Compose multi-step chains where findings combine into a larger impact, writes `exploit-chains.json` |
 | `exploit_validation` | Red-team checklists, compilation, incentive screens against each PoC, writes `exploit-validation.json` |
-| `economic_modeling`, `economic_attack_paths`, `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit, plus liquidation cascades, plus governance-attack cost. All three have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap) |
+| `economic_modeling`, `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit, plus liquidation cascades, plus governance-attack cost. Both have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap). **Model the economics where the PoC is**: net profitability needs attacker capital and gas profile, neither concrete until the PoC exists. The enumeration moved to p2 and the ranking to p7 (#3545, #3546) |
 | `validated_findings` | Promote the candidates that survive validation into `validated-findings.json` |
 | `prepare_author_fields` / `apply_author_fields` | The propose-then-apply bridge for author-supplied fields |
 
@@ -475,6 +476,8 @@ impact × likelihood, using the earlier phases' economic/PoC evidence. See
 | `severity_prep` | Impact categorisation, confidence scoring, platform-rubric prefill, duplicate-likelihood, writes `severity-prep.json` |
 | `severity_calibration` | Impact × likelihood, chain-severity, condition annotation, design-vs-implementation flag, payout bands, writes `severity-calibration.json` |
 | `severity_triage` | Merge the calibrated severities into `triaged-findings.json` (seeds each finding's severity from the p4 `add_finding` prior. The 7A/7B heuristic is kept as `suggestedSeverity`) |
+| `economic_optimum` | 7D: optimal attack portfolio under a capital budget (knapsack, via clingo). **Profitability IS likelihood** for a rational attacker, so a profit ranking is one of the two axes p7 already scores on rather than a separate output (#3546) |
+| `exploit_frontier` | 7E: the non-dominated exploit set over (profit, capital, detectability) — the trade-off surface rather than one arbitrary point on it. Ranks PoC-proven single-step findings beside the composed chains. Deciding that net profit is the wrong frame for a griefing finding, and scoring it on value DENIED instead, is a severity judgement, so it belongs here (#3546) |
 | `prepare_severity_decisions` / `apply_severity_decisions` | The propose-then-apply bridge for severity decisions. **Run `severity_triage` first.** `apply` writes `finalSeverity` onto the records `severity_triage` created in `triaged-findings.json`. If `apply` runs before `severity_triage`, every proposal is skipped |
 
 **Consumes:** validated findings + economics from `p4_manual_review/` and

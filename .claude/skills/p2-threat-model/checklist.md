@@ -4,7 +4,7 @@
 
 Call `set_phase("p2")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `threat-modeler` · command: `/threat-model`.
 
-## MCP tools (27)
+## MCP tools (28)
 
 - [ ] `adversary_hypotheses` — Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
 - [ ] `apply_invariant_expressions` — Phase 2E — apply your proposed invariant expressions (MCP apply step).
@@ -16,6 +16,7 @@ Call `set_phase("p2")` first. **Run every tool below whose precondition the targ
 - [ ] `cross_chain_code_scan` — Phase 2.x — Cross-chain code scan: patterns, config surfaces, OApp features, and bug candidates.
 - [ ] `cross_instance_invariants` — Phase 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target.
 - [ ] `design_model_check` — Phase 2.13 — Design-level model checking: extract a protocol model and check it.
+- [ ] `economic_attack_paths` — Phase 2.15 — Economic attack-path search (sized multi-step paths).
 - [ ] `environment_audit` — Phase 2.1.3 — Environment audit: deployment config, compiler, and infra risks.
 - [ ] `expected_policies` — Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
 - [ ] `message_catalog` — Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.

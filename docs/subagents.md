@@ -125,7 +125,7 @@ verdict. Command: `/exploit`.
 | ★ `exploit-dev` | Lead: completes scaffolds, composes chains, runs the economic model, producing the validated-findings set | `Agent`, `mcp__audit-core`, `Bash`, `Edit`, `Write` |
 | `poc-author` | Complete the scaffolds into compiling, running PoCs that demonstrate each exploit condition | `exploit_prep`, `exploit_validation`, `Bash`, `Edit`, `Write` |
 | `exploit-chain-composer` | Combine findings into multi-step chains reaching larger impact than any single finding | `exploit_chains`, `Bash` |
-| `economic-viability-modeler` | Whether the attack is net-profitable: attacker capital, flash-loan availability, gas/MEV cost, net profit | `economic_modeling`, `economic_attack_paths`, `profitability_ledger` |
+| `economic-viability-modeler` | Whether the attack is net-profitable: attacker capital, flash-loan availability, gas/MEV cost, net profit | `economic_modeling`, `profitability_ledger` |
 
 ## p7: Severity calibration
 

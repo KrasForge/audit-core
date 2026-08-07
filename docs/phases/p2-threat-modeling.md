@@ -97,7 +97,7 @@ missed. `threat_outputs` consolidates everything into the final `threat-model.js
 
 ## Tools
 
-The p2 surface is 27 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
+The p2 surface is 28 tools (see the [MCP reference](../mcp-reference.md) `p2` group and
 the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most producers
 **fold into a shared `threat-model.json`**.
 
@@ -112,6 +112,7 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `privilege_minimization`, `least-privilege` | Capabilities a role holds that no code-enforced path requires, ranked by blast radius. Feeds the p4 access-control lane. Writes `privilege-minimization.json` |
 | `review_allocation`, `ralloc` | Spend a reviewer-hour budget across `reviewQueue` so the highest-risk surface is covered first, `--budget-hours`. Feeds the p4 lane briefing. Writes `review-allocation.json` |
 | `adversary_hypotheses`, `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`. Writes `adversary-hypotheses.json` |
+| `economic_attack_paths`, `eap` | 2.15: which economic attack SHAPES apply here — flash-loan, then move a price, then extract, and the rest — each sized to maximise net profit. Hypothesis generation, so it lands before the PoC set is chosen rather than after it (moved from p6, #3545). Writes `economic-attack-paths.json` |
 | `spec_reconstruction`, `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists. Writes `invariants.json` (+ `threat-model.json`) |
 | `prepare_invariant_expressions`, `iep` | One authoring task per invariant that carries only prose. **Phase 5 can compile only an invariant with an `expression`**, and nothing used to ask for one. Writes `invariant-expression-tasks.json` |
 | `apply_invariant_expressions`, `iea` | Apply the proposed `expression`s into `invariants.json`, never clobbering one the auditor wrote |
