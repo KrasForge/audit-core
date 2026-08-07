@@ -8727,6 +8727,7 @@ def phase_waive(
     tool: str,
     reason: str,
     output_dir: str | None = None,
+    kind: str = "not_applicable",
 ) -> dict:
     """Record a tool as not applicable to this target, so its phase can close.
 
@@ -8737,6 +8738,14 @@ def phase_waive(
 
     Use it for a tool the target genuinely has no surface for. A tool you simply
     have not run yet is not a waiver; run it.
+
+    **Phases run IN ORDER.** A waiver is never the way past a phase that has not
+    finished. If an earlier phase is still running in another session, wait for
+    it: waiving its open tools closes out that agent's in-flight work, and it is
+    not told. When you are overriding phase ordering anyway, say so with
+    ``kind="ordering_override"`` — that is a visible category rather than a row
+    shaped exactly like a considered N/A call, and ``"*"`` is refused for it.
+    (#3590)
     """
     from audit_core.phase_closure import record_waiver
 
@@ -8745,7 +8754,7 @@ def phase_waive(
     if not names:
         return {"error": "tool needs at least one name"}
     try:
-        return record_waiver(o, phase, names, reason, via="mcp")
+        return record_waiver(o, phase, names, reason, via="mcp", kind=kind)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -8786,8 +8795,34 @@ def list_tool_groups(ctx: Context | None = None) -> dict:
     return out
 
 
+def _open_phases_before(output_dir: str | None, requested: set[str] | None) -> list:
+    """Phases before the requested one that the ledger still shows open. (#3590)
+
+    Returns ``[]`` when no output dir is in hand or the ledger cannot be read —
+    an absent warning is honest, an invented one is not.
+    """
+    if not output_dir or not requested:
+        return []
+    phases = sorted(
+        head for head in (g.split("-", 1)[0] for g in requested)
+        if head.startswith("p") and head[1:].isdigit())
+    if not phases:
+        return []
+    try:
+        from audit_core.phase_closure import open_before
+
+        return open_before(Path(output_dir), phases[0])
+    except Exception:  # noqa: BLE001 — a warning must never break the switch
+        return []
+
+
+
 @mcp.tool()
-async def set_phase(phase: str, ctx: Context | None = None) -> dict:
+async def set_phase(
+    phase: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
     """Narrow the visible MCP tools to an audit phase (or restore the full set).
 
     *phase* is a comma/space-separated selector: a phase (``p0``..``p10``), a
@@ -8858,6 +8893,26 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
         for k, g in _active_groups_by_session.items()
         if k != key and sorted(g or ()) != sorted(requested or ())
     }
+    # The gate lives at TOOL-INVOCATION time, so `set_phase("p6")` succeeded
+    # while p5 had 24 tools open and the agent found out only after reading the
+    # source, planning the PoCs and reaching for its first p6 tool. Late gating
+    # is much weaker than refusing the switch: by then the agent has burned its
+    # context and is motivated to waive rather than stall. The ledger is right
+    # here on disk; read it. (#3590)
+    open_earlier = _open_phases_before(output_dir, requested)
+    if open_earlier:
+        result["openEarlierPhases"] = [c.to_dict() for c in open_earlier]
+        result["orderingWarning"] = (
+            "phases run IN ORDER, and "
+            + ", ".join(
+                f"{c.phase} is open ({c.accounted}/{c.expected} accounted for, "
+                f"{len(c.open_tools)} open)" for c in open_earlier)
+            + ". Finish it before working here. If another session is running "
+            "it right now, wait for that session: waiving its open tools "
+            "closes out in-flight work and it is not told. A waiver is for a "
+            "tool that does not apply to this target, never for a phase that "
+            "has not finished"
+        )
     if others:
         result["otherSessionPhases"] = others
         result["note"] = (

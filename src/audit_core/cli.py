@@ -518,6 +518,7 @@ def _cmd_phase_waive(args: argparse.Namespace) -> None:
     try:
         result = record_waiver(
             output_dir, args.phase, tools, args.reason, via="cli",
+            kind=getattr(args, "kind", "not_applicable"),
         )
     except ValueError as exc:
         sys.exit(f"error: {exc}")
@@ -8514,6 +8515,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--tool", action="append", default=[], required=True, metavar="NAME",
         help='Tool to waive; repeatable, comma-separated, or "*" for everything '
              "still open in the phase",
+    )
+    p_pwaive.add_argument(
+        "--kind", default="not_applicable",
+        choices=["not_applicable", "ordering_override"],
+        help="Why this is waived: the tool does not apply to this target "
+             "(default), or you are overriding phase ordering. The second is "
+             "recorded as its own category so a reader can tell them apart",
     )
     p_pwaive.add_argument(
         "--reason", required=True,
