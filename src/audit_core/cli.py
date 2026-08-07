@@ -4624,9 +4624,12 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-    # `--coverage` still points at an explicit file; without it the producer
-    # walks the p8 dashboard AND the p3/p4 artefacts the dashboard reduces,
-    # because the dashboard is a phase-8 tool and this is a phase-5 one. (#3432)
+    # `--coverage` still points at an explicit file; without it `coverage_sources`
+    # walks, in order, p8_reporting/coverage.json (absent in a correctly ordered
+    # run, since the dashboard is a phase-8 tool and this is a phase-5 one),
+    # p3_automated_triage/coverage-analysis.json and
+    # p4_manual_review/review-workspace.json -- the two artefacts the dashboard
+    # reduces, which are on disk before p5 opens. (#3432)
     coverage = _load_json(args.coverage, None, None, "coverage.json") \
         if args.coverage else None
     fallback = coverage_sources(
@@ -5675,8 +5678,17 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
         None, "exploit-validation.json",
     )
 
+    # The p4 findings carry the severity every candidate's `sourceId` points
+    # at, and none of it used to reach validated-findings.json, so p7 had
+    # nothing to key its ladder off. (#3439)
+    manual_findings = _load_json(
+        None, output_dir / "p4_manual_review" / "findings.json",
+        None, "findings.json",
+    )
+
     result = run_manual_exploit_development(
         repo, exploit_prep, exploit_validation,
+        manual_findings=manual_findings or None,
         output_dir=p6_dir,
     )
 

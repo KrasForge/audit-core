@@ -4601,6 +4601,10 @@ async def concolic_seeds(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     history = _int_series(coverage_history)
+    # `coverage_sources` walks, in order, p8_reporting/coverage.json (absent in a
+    # correctly ordered run), p3_automated_triage/coverage-analysis.json and
+    # p4_manual_review/review-workspace.json -- the two artefacts the phase-8
+    # dashboard reduces, which are on disk before p5 opens. (#3432)
     result = run_concolic_seeds(
         None,
         gather_sources(r),
@@ -5535,7 +5539,11 @@ async def validated_findings(
     p6 = o / "p6_exploit_development"
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     ev = _upstream(o, "p6_exploit_development", "exploit-validation.json")
-    result = run_manual_exploit_development(r, ep, ev, output_dir=p6)
+    # p4 findings.json carries the severity every candidate's `sourceId` points
+    # at, and none of it used to reach the artefact. (#3439)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    result = run_manual_exploit_development(
+        r, ep, ev, manual_findings=mf or None, output_dir=p6)
     return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
 
 
