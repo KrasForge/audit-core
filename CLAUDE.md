@@ -217,10 +217,19 @@ Report narrative is written with the `ste-plain-writing` skill
   steps, p10 IR runbooks, and the `skippedReason` / `coverageLimitation` /
   `error` strings someone reads under pressure to decide whether a phase ran.
 - **STE-flavored mode** for `report.md`, per-finding narrative, PR text, `docs/`.
-- **Never** for Solidity or Python source, identifiers, command syntax, or
-  this repo's code comments. Audit-core's causal comment style ("this used
-  to X, which hid Y, so now W (#NNNN)") is the most valuable thing in the
-  codebase, and STE strips exactly that.
+- **Never** for **audit-core's own source** — `src/**`, `tests/**`, their
+  identifiers and comments — nor for the target's own contracts, nor command
+  syntax. Audit-core's causal comment style ("this used to X, which hid Y, so
+  now W (#NNNN)") is the most valuable thing in the codebase, and STE strips
+  exactly that.
+- **But a generated PoC is a deliverable, not source.** Its comments,
+  `assert*` messages and `emit log_*` labels are inlined verbatim into the
+  per-finding report a client reads, so they are report prose in a code
+  wrapper and get the report's register and dash policy. The test is whether
+  the text is inlined into a report someone outside the team reads — not what
+  file extension it lives in. Only the human-readable *string* is ever
+  rewritten: changing what a test asserts is falsifying evidence, changing how
+  it describes itself is editing. (`p8_reporting/poc_prose.py`, #3496)
 - **Never** compress a calibrated hedge. "A C4 judge could reasonably invalidate
   this as trusted-admin" is long *and* correct.
 - Lint with

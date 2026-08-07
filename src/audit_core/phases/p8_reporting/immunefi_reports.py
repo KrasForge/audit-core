@@ -47,6 +47,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.phases.p8_reporting.poc_prose import (
+    normalise_poc_prose,
+    retracted_wording,
+)
 from audit_core.phases.p8_reporting.submission_ids import (
     build_alias_map,
     poc_contract_name,
@@ -54,8 +58,7 @@ from audit_core.phases.p8_reporting.submission_ids import (
     scan_internal_ids,
     scrub_submission,
     strip_poc_header,
-    submission_slug,
-    unique_name,
+    submission_filename,
 )
 
 __all__ = [
@@ -679,10 +682,62 @@ def _embed_poc(finding: dict, repo: Path | None) -> str:
         # over assembled markdown would rewrite it into a comment that reads as
         # if it were written by hand. Drop the line instead. (#3466)
         body = strip_poc_header(source).rstrip()
+        # The inlined comments, assertion messages and log labels are read as
+        # part of the argument, so they get the report's own dash policy. Only
+        # those spans: the assertion beside a message is bit-identical
+        # afterwards, because changing what a test asserts is falsifying
+        # evidence. (#3496)
+        body, _dashes = normalise_poc_prose(body)
         parts.append(
             f"**Exploit code: `{_exported_poc_path(rel, finding)}`**"
             f"\n\n```{lang}\n{body}\n```")
     return "\n\n".join(parts)
+
+
+def superseded_texts(finding: dict) -> list[str]:
+    """Wording this finding has retracted, from its correction history. (#3496)
+
+    `justificationHistory` is written by `apply_severity_decisions` when a later
+    phase corrects an earlier conclusion (#3491). The two are the same bug in
+    two artefacts: evidence retracts a claim, and one copy of it does not get
+    the message. A prior title counts too -- the reported case was a PoC label
+    built from a title that had since been corrected.
+    """
+    out: list[str] = []
+    history = finding.get("justificationHistory")
+    if isinstance(history, list):
+        out += [
+            _text(row.get("supersededText"))
+            for row in history if isinstance(row, dict)
+        ]
+    for key in ("previousTitle", "supersededTitle"):
+        out.append(_text(finding.get(key)))
+    return [t for t in out if t]
+
+
+def poc_retracted_wording(
+    finding: dict, repo: Path | None,
+) -> list[dict]:
+    """PoC prose still asserting something this finding retracted. (#3496)
+
+    Reported, never rewritten: a stale assertion label usually means the PoC
+    needs re-running against the corrected model, and quietly relabelling it
+    would hide the contradiction instead of resolving it.
+    """
+    superseded = superseded_texts(finding)
+    if not superseded:
+        return []
+    out: list[dict] = []
+    poc = _text(finding.get("poc"))
+    for rel in dict.fromkeys(_POC_PATH_RE.findall(poc)):
+        path = (Path(repo) / rel) if repo else Path(rel)
+        try:
+            source = path.read_text()
+        except OSError:
+            continue
+        for hit in retracted_wording(source, superseded):
+            out.append({**hit, "file": rel})
+    return out
 
 
 def _ends_sentence(text: str) -> str:
@@ -1057,6 +1112,7 @@ def write_immunefi_reports(
         list(report.get("findings") or []) + list(report.get("informationals") or []))
     taken: set[str] = set()
     leaked: list[dict] = []
+    retracted: list[dict] = []
     for finding in findings:
         fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
         # Decided BEFORE readiness, so a report that cites code it cannot show
@@ -1070,9 +1126,14 @@ def write_immunefi_reports(
         if state == "blocked":
             excluded.append({"id": fid, "reasons": blockers})
             continue
-        # The filename no longer carries the tier id, so the title slug is what
-        # makes it unique now. (#3466)
-        name = unique_name(submission_slug(_text(finding.get("title"))), taken)
+        # The filename carries the tier id; the BODY still does not. A judge
+        # reads the body in isolation with no findings table, so `H-01` there is
+        # a dangling reference (#3466) -- but the filename never reaches them,
+        # because a submission is filed by pasting the body. On the operator's
+        # disk the id is what makes the queue workable: severity-ordered `ls`,
+        # a working `H-*.md` glob, and a direct hop from report.md's "H-04".
+        # (#3494)
+        name = submission_filename(fid, _text(finding.get("title")), taken)
         body = immunefi_report(
             finding, meta=meta, repo=repo, roots=roots, aliases=aliases)
         # The gate. The scrub above runs over assembled text, so anything that
@@ -1082,6 +1143,13 @@ def write_immunefi_reports(
         survivors = scan_internal_ids(body, tier_ids=True)
         if survivors:
             leaked.append({"id": fid, "file": name, "ids": survivors})
+        # A claim this finding has retracted, still being asserted by its own
+        # PoC. Reported rather than rewritten: the repair is usually to re-run
+        # the PoC against the corrected model, and relabelling it silently would
+        # hide the contradiction. It renders directly beneath prose saying the
+        # claim is retracted, and reads as machine-verified fact. (#3496)
+        for hit in poc_retracted_wording(finding, Path(repo) if repo else None):
+            retracted.append({"id": fid, "file": name, **hit})
         (out_dir / name).write_text(body)
         files.append(name)
         written_findings.append(finding)
@@ -1166,11 +1234,25 @@ def write_immunefi_reports(
         # phase says loudly that it shipped the pipeline's own bookkeeping into
         # a judge-facing document rather than leaving it to be noticed. (#3466)
         "internalIdLeaks": leaked,
-        "degraded": bool(leaked),
-        "coverageLimitation": (
-            f"{len(leaked)} report(s) still carry internal finding ids after "
-            f"the submission scrub. Read internalIdLeaks, then remove the ids "
-            f"by hand before sending"
-        ) if leaked else "",
+        # PoC prose still asserting a claim its finding has retracted. Reported
+        # rather than rewritten: a stale assertion label usually means the PoC
+        # needs re-running against the corrected model, and relabelling it here
+        # would hide the contradiction. It is the more dangerous of the two
+        # leaks, because it renders as machine-verified fact. (#3496)
+        "retractedWording": retracted,
+        "degraded": bool(leaked or retracted),
+        "coverageLimitation": "; ".join(filter(None, [
+            (
+                f"{len(leaked)} report(s) still carry internal finding ids "
+                f"after the submission scrub. Read internalIdLeaks, then "
+                f"remove the ids by hand before sending"
+            ) if leaked else "",
+            (
+                f"{len(retracted)} PoC line(s) still state a claim the finding "
+                f"has retracted, and they render beneath prose that supersedes "
+                f"them. Read retractedWording; the fix is to re-run the PoC "
+                f"against the corrected model, not to relabel it"
+            ) if retracted else "",
+        ])),
         "indexPath": str(index_path),
     }
