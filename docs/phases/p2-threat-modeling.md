@@ -156,7 +156,12 @@ full field-level schema of every file.
 `threat-model.json`. Phase 4 executes `reviewQueue` and diffs the code against
 `expected-policies.json`, and its lane briefing carries the excess-privilege set as
 access-control leads plus the allocation's per-lane budget. Phase 5 makes executable the
-invariants Phase 4 recorded as untested. Phase 7 uses the recorded trusted-admin
+invariants Phase 4 recorded as untested — and `topBugClasses` is the other half of that
+same enumerate-then-drive relationship: every `22.*` row here **enumerates an incentive
+surface** that p5's `incentive_sim` then exercises. A run where `incentive-simulation.json`
+reports `enumeratedBy["threat-model"] == 0` exercised only the surfaces the protocol's
+*type* suggested, which is a gap in this phase to close before the 4.5 economic lane is
+routed, not a p5 result (#3547). Phase 7 uses the recorded trusted-admin
 assumptions to dispute bounty claims. Phase 8 folds the mitigation cut-set into
 `report.json`, and Phase 9 carries it as `mitigationPriority`, the coverage-ranked fix
 order. See [the playbook](../phases.md).

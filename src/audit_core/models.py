@@ -4381,6 +4381,12 @@ class IncentiveStrategy:
     assumption: str = ""             # break-even under which honest becomes dominant
     rationale: str = ""
     confidence: str = "candidate"    # surfaced for 4.5 confirmation, not proven
+    # Which signal enumerated this template, strongest first: "threat-model" (a
+    # p2 class-22 row — the design exhibits the surface), "category" /
+    # "value-flow" (p1 recon — the protocol's TYPE suggests it). p2 enumerates,
+    # p5 exercises; without this the two claims are indistinguishable in the
+    # artefact and a category-level guess reads as a design finding. (#3547)
+    activatedBy: list[str] = field(default_factory=list)
     # Deeper-fidelity model (#1649): a concrete parameterized scenario for the
     # dynamic class-22 rows (22.4 / 22.5 / 22.10 / 22.11), raising the candidate
     # from an abstract best-response payoff to an explicit run — withdrawal-queue
@@ -4405,6 +4411,10 @@ class IncentiveSimResults(_Artefact):
     protocolType: str = ""
     templatesEvaluated: int = 0
     strategies: list[IncentiveStrategy] = field(default_factory=list)
+    # Enumeration route → how many evaluated templates it let in. All zero on
+    # "threat-model" means p2 named no economic surface and the whole run rests
+    # on p1 recon, which is a p2 gap rather than a p5 result. (#3547)
+    enumeratedBy: dict[str, int] = field(default_factory=dict)
     notes: str = ""
 
 

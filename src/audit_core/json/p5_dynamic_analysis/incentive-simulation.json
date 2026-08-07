@@ -24,11 +24,15 @@
       "assumption": "",
       "rationale": "",
       "confidence": "candidate",
+      "activatedBy": [
+        "threat-model | category | value-flow"
+      ],
       "fidelityModel": {},
       "harnessPath": "",
       "forkValidation": "reproduced | not-reproduced | unknown",
       "degraded": false
     }
   ],
+  "enumeratedBy": {},
   "notes": ""
 }

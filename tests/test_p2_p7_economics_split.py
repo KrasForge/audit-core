@@ -48,9 +48,11 @@ class TestPhaseAssignment:
         assert _PHASE["profitability_ledger"] == "p6"
 
     def test_incentive_sim_is_left_where_it_was(self):
-        """#3547 is filed as an open QUESTION, not a decision. Its author says
-        the current placement may be deliberate and offers three options, so
-        moving it here would settle by fiat something left open on purpose."""
+        """#3547 offered three options and named the SPLIT as the best fit: p2
+        enumerates the incentive surfaces, p5 exercises them. That split is what
+        `_activates` already implements, so the resolution is to make the
+        enumeration side legible (`activatedBy` / `enumeratedBy`), not to move
+        the simulation out of the phase that drives it."""
         assert _PHASE["incentive_sim"] == "p5"
 
     def test_the_enumeration_sits_with_its_p2_neighbours(self):

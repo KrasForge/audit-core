@@ -93,6 +93,15 @@ the binaries behind each step.
 8. **Fork testing**, `fork_test` binds real mainnet addresses and replays scenarios against live
    state (needs `--rpc-url`); `incentive_sim` runs agent-strategy / equilibrium simulation for
    economically-driven properties.
+
+   **`incentive_sim` is p5-driven but p2-enumerated.** It runs the same
+   enumerate-then-drive relationship p2's invariants have with the fuzz campaign: a
+   class-22 template enters the search because the **p2 threat model** named its bug
+   class, or because the p1 fingerprint category / value-flow suggested it. Each
+   surfaced strategy records which route let it in (`activatedBy`), and the artefact
+   totals them (`enumeratedBy`). A run whose `threat-model` count is zero exercised
+   only surfaces the protocol's *type* suggests — a p2 gap to close before routing the
+   4.5 economic lane, not a p5 result. (#3547)
 9. **Coverage analysis**, measure line/branch coverage over the in-scope surface so a green run is
    reported against *what it actually reached*, not the whole codebase.
 10. **Aggregate**, `test_results` collects violations, proven properties, coverage delta, and the
@@ -137,7 +146,7 @@ All artifacts land under `audit-output/p5_dynamic_analysis/` as `.json` (+ rende
 | `mutation-results.json` | `MutationResults` | `mutants` / `survivors`, `killed` / `survived`, `mutationScore`, `byFile` |
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
-| `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
+| `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated`, `enumeratedBy` (which route enumerated each template, #3547) |
 | `formal-verification.json` | none | Merged verdict from the available formal/symbolic tools (`formal_verify`) |
 
 Suite prep & workspace (the intermediate artifacts the drivers consume):
