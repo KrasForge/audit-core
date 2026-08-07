@@ -1079,8 +1079,19 @@ def run_state_machine_analysis(
         )
 
         shapes_only = lifecycle_report(non_enum, enums_found=0)
+        promoted = _machines_from_shapes(shapes_only["nonEnumLifecycles"])
         _log(shapes_only["summary"]["note"])
+        if promoted:
+            _log(f"promoted {len(promoted)} non-enum lifecycle(s) into machines")
         return StateMachineReport(
+            machines=promoted,
+            risks=[
+                *_analyze_unguarded_transitions(promoted),
+                *_analyze_missing_transitions(promoted),
+                *_analyze_access_control(promoted),
+            ],
+            diagrams=[_generate_mermaid(sm) for sm in promoted],
+            totalTransitionsExtracted=sum(len(m.transitions) for m in promoted),
             nonEnumLifecycles=shapes_only["nonEnumLifecycles"],
             shapesSearched=shapes_only["shapesSearched"],
             notes=shapes_only["summary"]["note"],
@@ -1114,6 +1125,15 @@ def run_state_machine_analysis(
     # Graph assembly
     machines = _assemble_machines(enums, state_vars, transitions_raw, guards, modifier_guards)
     _log(f"assembled {len(machines)} state machines")
+
+    # A contract can encode one lifecycle with an enum and another with a
+    # boolean flag; both are machines, and the non-enum ones used to reach no
+    # consumer at all. (#3411)
+    promoted = _machines_from_shapes(
+        [s.to_dict() if hasattr(s, "to_dict") else s for s in non_enum])
+    if promoted:
+        machines = [*machines, *promoted]
+        _log(f"promoted {len(promoted)} non-enum lifecycle(s) into machines")
 
     # Analysis passes
     risks: list[StateMachineRisk] = []
@@ -1255,6 +1275,60 @@ def correlate_state_machine_risks_with_triage(
         )
     )
     return results
+
+
+def _machines_from_shapes(shapes: list) -> list[StateMachine]:
+    """Promote detected non-enum lifecycles into real ``machines``. (#3411)
+
+    ``nonEnumLifecycles`` was a side field: even the lifecycles this pipeline did
+    detect reached no consumer, so `design_model_check` got nothing from
+    ``actions_from_state_machine`` / ``state_vars_from_state_machine`` and fell
+    back entirely to attack-surface function names — which carry no guards and no
+    effects, giving 32 actions all with ``guard: "TRUE"``. A detected lifecycle
+    that reaches no consumer is equivalent to not detecting it.
+
+    The states are the shape's own two (or, for ``boolean-set``, its product),
+    the entry guards become guarded transitions into the closing state, and the
+    completing writes become the transitions that take it there.
+    """
+    machines: list[StateMachine] = []
+    for s in shapes:
+        if not isinstance(s, dict):
+            continue
+        states = [str(x) for x in (s.get("states") or []) if str(x)]
+        if len(states) < 2 or not s.get("stateVariable"):
+            continue
+        entry, terminal = states[0], states[-1]
+        transitions = [
+            StateMachineTransition(
+                fromState=entry, toState=terminal, function=str(fn),
+                guard=f"{s['stateVariable']} is {entry}", file=str(s.get("file") or ""),
+            )
+            for fn in (s.get("completingWrites") or []) if str(fn)
+        ]
+        # A shape with a guard but no recorded completing write is still a
+        # machine — it is a machine with no exit, which is exactly the shape
+        # worth reporting.
+        transitions += [
+            StateMachineTransition(
+                fromState="", toState=entry, function=str(fn),
+                guard=f"requires {s['stateVariable']}", file=str(s.get("file") or ""),
+            )
+            for fn in (s.get("entryGuards") or [])
+            if str(fn) and str(fn) not in {t.function for t in transitions}
+        ]
+        machines.append(StateMachine(
+            enumName=f"{s.get('shape', '')}:{s['stateVariable']}",
+            enumMembers=states,
+            stateVariable=str(s["stateVariable"]),
+            contract=str(s.get("contract") or ""),
+            file=str(s.get("file") or ""),
+            transitions=transitions,
+            entryState=entry,
+            terminalStates=[terminal],
+            shape=str(s.get("shape") or ""),
+        ))
+    return machines
 
 
 def _extract_non_enum_lifecycles(files: list, repo: Path) -> list:

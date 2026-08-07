@@ -47,6 +47,17 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.phases.p8_reporting.submission_ids import (
+    build_alias_map,
+    poc_contract_name,
+    poc_file_name,
+    scan_internal_ids,
+    scrub_submission,
+    strip_poc_header,
+    submission_slug,
+    unique_name,
+)
+
 __all__ = [
     "immunefi_report",
     "is_submittable",
@@ -72,16 +83,13 @@ def _text(value: object) -> str:
     return str(value or "").strip()
 
 
-def _slug(value: str) -> str:
-    out = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return out[:60] or "finding"
-
-
 def _severity(finding: dict) -> str:
     return _text(finding.get("finalSeverity") or finding.get("severity")) or "unknown"
 
 
-def is_submittable(finding: dict) -> tuple[bool, list[str]]:
+def is_submittable(
+    finding: dict, *, affected_code_readable: bool = True,
+) -> tuple[bool, list[str]]:
     """Whether the finding is ready to send, and every reason it is not.
 
     A missing runnable PoC is disqualifying on its own: Immunefi's guide calls
@@ -103,6 +111,14 @@ def is_submittable(finding: dict) -> tuple[bool, list[str]]:
         blockers.append("no attack scenario / preconditions")
     if not _text(finding.get("recommendation")):
         blockers.append("no recommendation")
+    # A report whose affected code could not be inlined is the same class of
+    # omission as a missing PoC: the affected code IS the claim. 33 reports were
+    # marked ready to submit to a bounty programme with no source in them.
+    # (#3455)
+    if not affected_code_readable:
+        blockers.append(
+            "the affected code could not be read, so the report cites a locus "
+            "it does not show. Pass --source-root, or attach the file")
     body = _text(finding.get("description"))
     if body and len(body.splitlines()) < _THIN_LINES and len(body) < 200:
         blockers.append(
@@ -207,7 +223,9 @@ def _unverified_preconditions(finding: dict) -> list[str]:
     return deduped[:4]
 
 
-def submission_readiness(finding: dict) -> tuple[str, list[str], list[str]]:
+def submission_readiness(
+    finding: dict, *, affected_code_readable: bool = True,
+) -> tuple[str, list[str], list[str]]:
     """``(state, blockers, caveats)`` where state is ready / needs-argument / blocked.
 
     ``is_submittable`` only ever asked whether the report was COMPLETE — PoC
@@ -218,7 +236,8 @@ def submission_readiness(finding: dict) -> tuple[str, list[str], list[str]]:
     submit" on threat-model grounds that were never checked, and be closed as
     out-of-scope admin abuse on arrival. This closes that gap.
     """
-    ok, blockers = is_submittable(finding)
+    ok, blockers = is_submittable(
+        finding, affected_code_readable=affected_code_readable)
     if _out_of_scope(finding):
         return "blocked", ["out of scope for the programme"], []
     if not ok:
@@ -287,15 +306,25 @@ def _details_body(details: str, brief: str) -> str:
 
 
 def immunefi_report(finding: dict, *, meta: dict | None = None,
-                    repo: Path | None = None) -> str:
-    """One finding as an Immunefi-structured markdown submission."""
+                    repo: Path | None = None,
+                    roots: list[Path] | None = None,
+                    aliases: dict[str, str] | None = None) -> str:
+    """One finding as an Immunefi-structured markdown submission.
+
+    *aliases* resolves internal ids into descriptions (:mod:`submission_ids`).
+    This document is read in isolation through a submission form, so a reference
+    to ``F-001`` points at nothing the reader can open, and the tier label
+    ``C-01`` indexes a findings table that is not here either. Both are stripped
+    from the assembled text on the way out. (#3466)
+    """
     meta = meta or {}
-    fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
     severity = _severity(finding)
 
     out: list[str] = []
     # 1. Title — class + impact on one line, which is the form triagers scan.
-    out.append(f"# {fid}: {_text(finding.get('title')) or 'Untitled finding'}\n")
+    # No id prefix: it indexed a table the reader of a standalone submission
+    # does not have.
+    out.append(f"# {_text(finding.get('title')) or 'Untitled finding'}\n")
 
     target = _text(meta.get("protocol") or meta.get("client"))
     line = [f"**Severity:** {severity}"]
@@ -327,7 +356,7 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
         out.append("**Root cause**\n\n" + root_cause + "\n")
     if _text(finding.get("affectedCode")):
         out.append("**Affected code**\n\n"
-                   + _embed_affected_code(finding, repo) + "\n")
+                   + _embed_affected_code(finding, repo, roots) + "\n")
 
     # 3-5.
     out.append(_section(
@@ -349,7 +378,14 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     out.append(
         "> Test against a mainnet fork only. Testing against mainnet or a "
         "public testnet is grounds for a permanent ban.\n")
-    return "\n".join(out)
+    # The boundary. Applied to the ASSEMBLED text rather than per-field: prose
+    # reaches here from three phases of generators plus agent-authored
+    # narrative, and a per-producer fix covers only the producers that exist
+    # today. (#3466)
+    return scrub_submission(
+        "\n".join(out), aliases, tier_ids=True,
+        poc_name=poc_contract_name(finding),
+    )
 
 
 #: A PoC reference names the file holding the exploit, e.g.
@@ -449,7 +485,72 @@ def _snippet(path: Path, start: int, end: int, lang: str) -> str:
     return out
 
 
-def _embed_affected_code(finding: dict, repo: Path | None) -> str:
+#: Where the sources may sit relative to the root a human passes. p4 records a
+#: path relative to the PROJECT, and a nested layout (`<repo>/contracts/` holding
+#: the Hardhat/Foundry project) is normal in the Web3Bugs corpus and common in
+#: monorepos -- so resolving against the outer root alone failed for every
+#: finding, uniformly, behind a placeholder polite enough to look intentional.
+#: (#3455)
+_SOURCE_ROOT_CANDIDATES: tuple[str, ...] = (
+    ".", "contracts", "src", "packages", "protocol",
+)
+
+
+def source_roots(repo: Path | None, scope: dict | None = None) -> list[Path]:
+    """Roots to resolve a finding's `affectedCode` path against. (#3455)
+
+    The explicit `sourceRoot` / `projectRoot` a scope records comes first, then
+    the conventional nestings. First existing hit wins at read time.
+    """
+    if repo is None:
+        # No workspace to resolve against, so nothing can be concluded about
+        # whether the code is readable. An empty list means "do not check".
+        return []
+    roots: list[Path] = []
+    target = (scope or {}).get("target") if isinstance(scope, dict) else None
+    for key in ("sourceRoot", "projectRoot", "srcRoot"):
+        declared = (target or {}).get(key) if isinstance(target, dict) else None
+        if isinstance(declared, str) and declared.strip():
+            roots.append(Path(repo) / declared.strip())
+    roots.extend(Path(repo) / c for c in _SOURCE_ROOT_CANDIDATES)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for r in roots:
+        key = str(r)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def affected_code_readable(finding: dict, roots: list[Path]) -> bool:
+    """Whether every locus in ``affectedCode`` resolves under some root. (#3455)
+
+    True when the finding cites no code at all: nothing to fail to show.
+    """
+    if not roots:
+        return True  # no workspace supplied: nothing to check against
+    raw = _text(finding.get("affectedCode"))
+    if not raw:
+        return True
+    loci = _LOCUS_RE.findall(raw)
+    if not loci:
+        return True
+    return all(_resolve_source(rel, roots) is not None for rel, *_ in loci)
+
+
+def _resolve_source(rel: str, roots: list[Path]) -> Path | None:
+    """First root under which *rel* exists, or ``None``. (#3455)"""
+    for root in roots:
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _embed_affected_code(
+    finding: dict, repo: Path | None, roots: list[Path] | None = None,
+) -> str:
     """The cited code itself, not only a reference to it.
 
     ``affectedCode`` carried a locus and nothing else ("src/Vault.sol:120-140"),
@@ -469,14 +570,18 @@ def _embed_affected_code(finding: dict, repo: Path | None) -> str:
 
     parts: list[str] = [raw]
     seen: set[tuple[str, int, int]] = set()
+    candidates = roots if roots is not None else source_roots(repo)
     for rel, start_s, end_s, symbol in _LOCUS_RE.findall(raw):
-        path = (Path(repo) / rel) if repo else Path(rel)
+        resolved = _resolve_source(rel, candidates)
+        path = resolved or ((Path(repo) / rel) if repo else Path(rel))
         try:
             lines = path.read_text().splitlines()
         except OSError:
             parts.append(
-                f"> `{rel}` could not be read from the audit workspace, so the "
-                "code is not inlined here. Check the path, or attach the file.")
+                f"> `{rel}` could not be read under any of "
+                f"{', '.join(str(r) for r in candidates[:4])}, so the code is "
+                f"not inlined here. Name the project root with --source-root, "
+                f"or attach the file.")
             continue
 
         if start_s and end_s:
@@ -520,6 +625,25 @@ def _embed_affected_code(finding: dict, repo: Path | None) -> str:
     return "\n\n".join(parts)
 
 
+def _exported_poc_path(rel: str, finding: dict) -> str:
+    """*rel* with its candidate-numbered basename swapped for the export name.
+
+    The attached test is the artefact a judge runs, and both its filename and
+    its ``--match-contract`` argument carried ``Exploit_CAND_002``. Only the
+    basename changes; the directory is left alone so a reader who does have the
+    workspace can still find the original. (#3466)
+    """
+    parent, _, base = rel.rpartition("/")
+    if not _EXPORTED_POC_RE.match(base):
+        return rel
+    exported = poc_file_name(finding)
+    return f"{parent}/{exported}" if parent else exported
+
+
+#: p6's scaffold basename, e.g. ``Exploit_CAND_002.t.sol``.
+_EXPORTED_POC_RE = re.compile(r"Exploit_[A-Za-z]+_\d{1,4}\.(?:t\.)?sol$")
+
+
 def _embed_poc(finding: dict, repo: Path | None) -> str:
     """The PoC section: the exploit's SOURCE, not a reference to it.
 
@@ -550,8 +674,14 @@ def _embed_poc(finding: dict, repo: Path | None) -> str:
                 "carry the exploit code itself: attach it before sending.")
             continue
         lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
+        # The generated `// PoC for CAND-002 (F-005): ...` header sits INSIDE
+        # the Solidity source and carries both namespaces at once, so the scrub
+        # over assembled markdown would rewrite it into a comment that reads as
+        # if it were written by hand. Drop the line instead. (#3466)
+        body = strip_poc_header(source).rstrip()
         parts.append(
-            f"**Exploit code: `{rel}`**\n\n```{lang}\n{source.rstrip()}\n```")
+            f"**Exploit code: `{_exported_poc_path(rel, finding)}`**"
+            f"\n\n```{lang}\n{body}\n```")
     return "\n\n".join(parts)
 
 
@@ -875,6 +1005,8 @@ def _references(finding: dict, meta: dict) -> str:
 def write_immunefi_reports(
     report: dict, output_dir: Path, *, repo: Path | None = None,
     include_informational: bool = False,
+    scope: dict | None = None,
+    source_root: str = "",
 ) -> dict:
     """Write one Immunefi-structured report per SUBMITTABLE finding, + an index.
 
@@ -885,7 +1017,15 @@ def write_immunefi_reports(
     They are counted and listed in ``excluded`` instead, so the omission is
     visible rather than silent.
 
-    Returns ``{written, excluded, excludedDetail, files, indexPath}``.
+    *source_root* names the project root when it is not the repo root: p4
+    records paths relative to the PROJECT, and a nested layout
+    (`<repo>/contracts/` holding the Hardhat project) made every locus
+    unresolvable, so all 46 reports carried a "could not be read" placeholder
+    and 33 were still marked ready to submit. Without it the conventional
+    nestings are tried in turn. (#3455)
+
+    Returns ``{written, excluded, excludedDetail, files, indexPath,
+    affectedCodeUnread}``.
     """
     meta = report.get("meta") or {}
     findings = list(report.get("findings") or [])
@@ -904,14 +1044,45 @@ def write_immunefi_reports(
     excluded: list[dict] = []
     needs_argument: list[dict] = []
     states: dict[str, str] = {}
+    roots = source_roots(Path(repo) if repo else None, scope)
+    if source_root:
+        roots.insert(0, Path(source_root) if Path(source_root).is_absolute()
+                     else (Path(repo) / source_root if repo else Path(source_root)))
+    unread = 0
+    # Resolve cross-references against the WHOLE finding set, not just the
+    # submittable subset: a report may reference a finding that produced no
+    # submission of its own, and that reference still has to say something. The
+    # internal report keeps every id; only these files lose them. (#3466)
+    aliases = build_alias_map(
+        list(report.get("findings") or []) + list(report.get("informationals") or []))
+    taken: set[str] = set()
+    leaked: list[dict] = []
     for finding in findings:
         fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
-        state, blockers, caveats = submission_readiness(finding)
+        # Decided BEFORE readiness, so a report that cites code it cannot show
+        # is not marked ready to submit. The embed runs later, during render.
+        # (#3455)
+        readable = affected_code_readable(finding, roots)
+        if not readable:
+            unread += 1
+        state, blockers, caveats = submission_readiness(
+            finding, affected_code_readable=readable)
         if state == "blocked":
             excluded.append({"id": fid, "reasons": blockers})
             continue
-        name = f"{fid}-{_slug(_text(finding.get('title')))}.md"
-        (out_dir / name).write_text(immunefi_report(finding, meta=meta, repo=repo))
+        # The filename no longer carries the tier id, so the title slug is what
+        # makes it unique now. (#3466)
+        name = unique_name(submission_slug(_text(finding.get("title"))), taken)
+        body = immunefi_report(
+            finding, meta=meta, repo=repo, roots=roots, aliases=aliases)
+        # The gate. The scrub above runs over assembled text, so anything that
+        # survives is a pattern this module does not know about yet -- reported
+        # rather than shipped silently, because everywhere else in the pipeline
+        # these ids are correct and the leak WILL come back. (#3466)
+        survivors = scan_internal_ids(body, tier_ids=True)
+        if survivors:
+            leaked.append({"id": fid, "file": name, "ids": survivors})
+        (out_dir / name).write_text(body)
         files.append(name)
         written_findings.append(finding)
         states[fid] = state
@@ -968,7 +1139,11 @@ def write_immunefi_reports(
             index.append(f"| {e['id']} | {'; '.join(e['reasons'])} |")
 
     index_path = out_dir / "README.md"
-    index_path.write_text("\n".join(index) + "\n")
+    # The index IS a consolidated table, so the tier labels stay -- that is the
+    # column they index. The internal namespaces still go, because the caveat
+    # and exclusion prose is generated upstream and quotes them freely. (#3466)
+    index_path.write_text(
+        scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
 
     return {
         "written": len(files),
@@ -981,5 +1156,21 @@ def write_immunefi_reports(
         # Retractions are reported, not silent: a reader comparing two runs can
         # see which reports were withdrawn rather than inferring it. (#3274)
         "removedStale": stale,
+        # Counted, so a run where every report cites code it cannot show says
+        # so in the artefact rather than only inside 46 identical
+        # placeholders. (#3455)
+        "affectedCodeUnread": unread,
+        "sourceRootsTried": [str(r) for r in roots[:6]],
+        # The id-leak gate's verdict. Empty is the expected state; a non-empty
+        # list names the file and the surviving ids, and sets `degraded`, so the
+        # phase says loudly that it shipped the pipeline's own bookkeeping into
+        # a judge-facing document rather than leaving it to be noticed. (#3466)
+        "internalIdLeaks": leaked,
+        "degraded": bool(leaked),
+        "coverageLimitation": (
+            f"{len(leaked)} report(s) still carry internal finding ids after "
+            f"the submission scrub. Read internalIdLeaks, then remove the ids "
+            f"by hand before sending"
+        ) if leaked else "",
         "indexPath": str(index_path),
     }

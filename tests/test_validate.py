@@ -513,3 +513,49 @@ class TestAnalyzerSeverityVocabulary:
         assert any(i["path"].endswith(".severity")
                    for i in validate_audit_output(out)["issues"]
                    if i["severity"] == "error")
+
+
+class TestTheGradedLedgerIsChecked:
+    """#3447 — `validate` never opened `p7_severity_triage/`, so the artifact
+    p8, the SARIF export, `doctor` and the p9 fix set all consume was the one
+    findings ledger with no element-level check."""
+
+    def _run(self, tmp_path, findings):
+        p7 = tmp_path / "p7_severity_triage"
+        p7.mkdir(parents=True)
+        (p7 / "triaged-findings.json").write_text(
+            json.dumps({"findings": findings}))
+        return validate_audit_output(tmp_path)
+
+    def test_an_offladder_severity_errors(self, tmp_path):
+        # `undetermined` errors in a p4 row; it travelled one phase and became
+        # invisible.
+        res = self._run(tmp_path, [{"id": "F-1", "severity": "undetermined"}])
+        assert any("invalid severity" in i["message"]
+                   and "triaged-findings" in i["artefact"]
+                   for i in res["issues"])
+
+    def test_an_offladder_final_severity_errors(self, tmp_path):
+        res = self._run(tmp_path, [{"id": "F-1", "finalSeverity": "spicy"}])
+        assert any("invalid finalSeverity" in i["message"] for i in res["issues"])
+
+    def test_a_contradiction_between_the_two_is_flagged(self, tmp_path):
+        # 38 of 102 records carried two answers; the SARIF export read the
+        # stale one. (#3446)
+        res = self._run(
+            tmp_path, [{"id": "F-1", "severity": "low", "finalSeverity": "Critical"}])
+        assert any("contradicts severity" in i["message"] for i in res["issues"])
+
+    def test_an_agreeing_pair_is_clean(self, tmp_path):
+        res = self._run(
+            tmp_path, [{"id": "F-1", "severity": "critical",
+                        "finalSeverity": "Critical"}])
+        assert not any("triaged-findings" in i["artefact"] for i in res["issues"])
+
+    def test_a_noncanonical_spelling_warns_rather_than_passing(self, tmp_path):
+        # The check lowercased before comparing, so mixed case was invisible by
+        # construction and nine spellings of five tiers passed clean. (#3450)
+        res = self._run(tmp_path, [{"id": "F-1", "severity": "Info"}])
+        issues = [i for i in res["issues"] if "triaged-findings" in i["artefact"]]
+        assert any(i["severity"] == "warning"
+                   and "canonical spelling" in i["message"] for i in issues)

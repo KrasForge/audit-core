@@ -137,7 +137,7 @@ def test_add_finding_creates_file(tmp_path: Path) -> None:
 
     # Verify file roundtrips.
     raw = json.loads((tmp_path / "findings.json").read_text())
-    assert raw["findings"][0]["severity"] == "High"
+    assert raw["findings"][0]["severity"] == "high"   # folded on write (#3450)
 
 
 def test_add_finding_auto_increments_id(tmp_path: Path) -> None:
@@ -163,7 +163,7 @@ def test_add_finding_preserves_existing(tmp_path: Path) -> None:
     # Pre-populate.
     (tmp_path / "findings.json").write_text(json.dumps({
         "findings": [
-            {"id": "F-001", "title": "Existing", "severity": "High",
+            {"id": "F-001", "title": "Existing", "severity": "high",
              "description": "old", "lane": "", "status": "open", "file": "",
              "line": 0, "riskCluster": "", "attackObjective": 0,
              "hypothesis": "", "needsPoc": False, "needsFuzz": False,
@@ -264,7 +264,7 @@ def test_add_finding_mcp_tool(tmp_path: Path) -> None:
         mcp.call_tool("add_finding", {
             "repo": str(tmp_path),
             "title": "MCP finding",
-            "severity": "High",
+            "severity": "high",
             "description": "From MCP",
         }),
     )
@@ -302,7 +302,7 @@ def test_promote_to_exploit_candidate_mcp_tool(tmp_path: Path) -> None:
             "repo": str(tmp_path),
             "findingId": "F-001",
             "title": "Reentrancy",
-            "severity": "High",
+            "severity": "high",
             "attackPath": "call → reenter → drain",
         }),
     )
@@ -354,14 +354,14 @@ def test_add_finding_idempotent_same_site(tmp_path: Path) -> None:
                          severity="High", description="updated")
     assert len(result.findings) == 1                # not appended twice
     assert result.findings[0].id == "F-001"         # id reused
-    assert result.findings[0].severity == "High"    # fields updated in place
+    assert result.findings[0].severity == "high"    # fields updated in place
 
 
 def test_add_finding_explicit_id_upserts(tmp_path: Path) -> None:
     add_finding(tmp_path, finding_id="F-042", title="A", severity="Low")
     result = add_finding(tmp_path, finding_id="F-042", title="A", severity="Critical")
     assert len(result.findings) == 1
-    assert result.findings[0].severity == "Critical"
+    assert result.findings[0].severity == "critical"
 
 
 def test_promote_idempotent_same_finding(tmp_path: Path) -> None:
@@ -486,7 +486,7 @@ def test_add_finding_upsert_preserves_unknown_lineage_key(tmp_path: Path) -> Non
                 line=10, severity="High")
     raw = json.loads((tmp_path / "findings.json").read_text())
     assert raw["findings"][0]["lineage"] == ["seed"]     # unknown key survives
-    assert raw["findings"][0]["severity"] == "High"      # changed field applied
+    assert raw["findings"][0]["severity"] == "high"   # folded on write (#3450)      # changed field applied
 
 
 # ── #2351 — a partial re-add must not reset the fields it omits ─────────
@@ -506,7 +506,7 @@ def test_partial_re_add_preserves_omitted_fields(tmp_path: Path) -> None:
     add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="Critical")
 
     row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
-    assert row["severity"] == "Critical", "the supplied field must be applied"
+    assert row["severity"] == "critical", "the supplied field must be applied"
     assert row["status"] == "confirmed"
     assert row["description"] == "full write-up"
     assert row["hypothesis"] == "drain vault"
@@ -643,7 +643,7 @@ def test_re_touch_does_not_duplicate_the_detected_event(tmp_path: Path) -> None:
     add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High")
     row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
     assert [e["event"] for e in finding_lineage(row)] == ["detected"]
-    assert row["severity"] == "High"
+    assert row["severity"] == "high"
 
 
 def test_promote_records_the_p4_to_p6_promotion_edge(tmp_path: Path) -> None:
@@ -767,7 +767,7 @@ def test_explicit_id_still_upserts_when_it_does_match(tmp_path: Path) -> None:
     result = add_finding(tmp_path, finding_id="F-042", title="A", file="V.sol",
                          line=10, severity="Critical")
     assert [f.id for f in result.findings] == ["F-042"]
-    assert result.findings[0].severity == "Critical"
+    assert result.findings[0].severity == "critical"
 
 
 def test_unknown_explicit_invariant_id_does_not_rename_existing(tmp_path: Path) -> None:
@@ -791,3 +791,33 @@ def test_next_id_ignores_a_non_numeric_suffix(tmp_path: Path) -> None:
     }))
     result = add_finding(tmp_path, title="Fresh", file="b.sol", line=2, severity="Low")
     assert next(f for f in result.findings if f.title == "Fresh").id == "F-001"
+
+
+class TestSeverityIsFoldedOnWrite:
+    """#3450 — 83 findings reached p7 in nine spellings of five tiers, and
+    `validate` certified every one of them."""
+
+    def test_case_is_folded(self, tmp_path: Path) -> None:
+        r = add_finding(tmp_path, title="A", file="V.sol", line=1, severity="Low")
+        assert r.findings[0].severity == "low"
+
+    def test_info_and_informational_are_one_tier(self, tmp_path: Path) -> None:
+        # `info` is off p7's ladder entirely, so a finding graded at the lowest
+        # VALID tier was handled like the non-payable `qa`/`invalid` labels.
+        a = add_finding(tmp_path, title="A", file="V.sol", line=1, severity="info")
+        b = add_finding(tmp_path, title="B", file="V.sol", line=2,
+                        severity="Informational")
+        assert a.findings[0].severity == "informational"
+        assert b.findings[-1].severity == "informational"
+
+    def test_an_offladder_label_is_left_alone(self, tmp_path: Path) -> None:
+        # `qa` is genuinely not a tier; promoting it onto the ladder silently
+        # would be worse than leaving it visible.
+        r = add_finding(tmp_path, title="A", file="V.sol", line=1, severity="QA")
+        assert r.findings[0].severity == "qa"
+
+    def test_an_omitted_severity_is_still_omitted(self, tmp_path: Path) -> None:
+        add_finding(tmp_path, title="A", file="V.sol", line=1, severity="High")
+        r = add_finding(tmp_path, title="A", file="V.sol", line=1,
+                        description="more detail")
+        assert r.findings[0].severity == "high"

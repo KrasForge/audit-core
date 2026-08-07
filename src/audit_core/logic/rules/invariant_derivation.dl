@@ -19,6 +19,11 @@
 // ── protocol-type lattice ───────────────────────────────────────────────────
 is_vault(C) :- is_erc4626(C).
 is_vault(C) :- is_vault_strategy(C).
+// A tokenised basket / index fund mints its own share token against a set of
+// custodied legs. It declares no vault standard, so it used to match nothing at
+// all — yet it carries the whole vault exposure: first-depositor inflation, a
+// fee-on-transfer leg breaking share-price monotonicity, leg solvency. (#3431)
+is_vault(C) :- is_tokenised_basket(C).
 
 lending_supply(C) :- has_getter(C, "totalSupply").
 lending_supply(C) :- has_getter(C, "getCash").
@@ -55,6 +60,10 @@ candidate_invariant(C, "psm_swap_fee_within_bounds", "accounting", 7) :- is_psm(
 candidate_invariant(C, "vaultstrategy_price_per_share_positive", "accounting", 8) :- is_vault_strategy(C).
 candidate_invariant(C, "vetoken_lock_conservation", "accounting", 7) :- is_vetoken(C).
 candidate_invariant(C, "router_no_leftover_native", "mev", 6) :- is_router(C).
+candidate_invariant(C, "basket_index_ratio_positive", "accounting", 8) :-
+    is_tokenised_basket(C).
+candidate_invariant(C, "basket_backing_solvency", "accounting", 9) :-
+    is_tokenised_basket(C).
 
 // ── negative-space / precondition-driven templates (rule-only, descriptive) ──
 // A first-depositor share-inflation target: a vault with no virtual-shares/offset

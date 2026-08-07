@@ -1,0 +1,290 @@
+"""Phase 8 - the submission boundary: internal ids stop here. (#3466)
+
+Everything upstream of p8 is keyed by the pipeline's own numbering. p4 writes
+``F-001``, p6 writes ``CAND-002`` and names its scaffold ``Exploit_CAND_002``,
+p5 writes ``DYN-006``, p8 assigns ``C-01``. Those ids are load-bearing: the
+p4->p6->p7->p8 join, the dedup ledger and the traceability matrix all run on
+them, and ``report.json`` and the internal ``report.md`` keep every one.
+
+What crosses the boundary into a **submission** is a different document. It is
+read in isolation, by a judge or a triager with exactly one file in front of
+them, so an internal id there is at best noise and at worst a dangling
+reference: "what makes this finding distinct from F-001" is the argument
+against a duplicate verdict, addressed to a reader who cannot see F-001. The
+same leak reaches the attached PoC, which is the artefact a judge actually runs.
+
+So this module is a scrub applied to *rendered* submission output rather than a
+fix in each producer. Prose reaches p8 from many places (three phases of
+generators plus agent-authored narrative), and a per-producer fix covers only
+the ones that exist today. Scrubbing the assembled text covers all of them, and
+:func:`scan_internal_ids` re-reads the result so a new producer cannot quietly
+reintroduce the leak.
+
+A cross-reference is *resolved*, never deleted: ``F-001`` becomes "the
+unfloored-curve finding". The clause is doing analytical work and only the label
+is wrong.
+"""
+
+from __future__ import annotations
+
+import re
+
+#: The pipeline's internal namespaces. ``F`` is p4/p8's finding id, ``CAND`` p6's
+#: exploit candidate, ``DYN`` p5's dynamic finding, ``SUS`` p4's suspicious site,
+#: ``EXP``/``CHAIN`` p6's exploit and chain ids.
+_NAMESPACED_ID_RE = re.compile(
+    r"\b(?:F|CAND|DYN|SUS|EXP|CHAIN)[-_]\d{1,4}\b", re.IGNORECASE)
+
+#: p6's generated PoC contract/file identifier, e.g. ``Exploit_CAND_002``.
+_EXPLOIT_CONTRACT_RE = re.compile(r"\bExploit_[A-Za-z]+_\d{1,4}\b")
+
+#: The severity-tier label p8 assigns, e.g. ``C-01``. Two digits minimum, so an
+#: L2 reference (``L-2``) and a hyphenated word are both left alone. Unlike the
+#: namespaced ids this one is legitimate in a CONSOLIDATED report -- it indexes
+#: the findings table -- and wrong only in a standalone per-finding submission,
+#: where there is no table for it to index into.
+_TIER_ID_RE = re.compile(r"\b[CHMLI]-\d{2,3}\b")
+
+#: A sentence that exists only to state the internal dedup ledger. Removing the
+#: ids from it would leave "Corroborating PoCs for the findings merged into this
+#: one: another finding in this audit, another finding in this audit" -- the
+#: sentence has no meaning to a submission reader once the ids are gone, so the
+#: whole sentence goes. (#3466 point 3)
+#:
+#: The body cannot be a plain ``[^.]*``: the ledger's payload is a list of PoC
+#: FILE paths, so it is full of dots that do not end a sentence. Reading
+#: ``.sol,`` as a terminator cut the match short and left "The bug is real.sol,
+#: F-029 in b.t.sol, DYN-001 in c.sol." behind -- debris that reads worse than
+#: the ledger it replaced. A dot ends the sentence only before whitespace or EOF.
+_MERGE_LEDGER_RE = re.compile(
+    r"[^.\n]*\b(?:merged into this one|findings merged into this"
+    r"|corroborating pocs? for)\b"
+    r"(?:[^.\n]|\.(?!\s|$))*"
+    r"\.?[ \t]*",
+    re.IGNORECASE)
+
+#: What an id resolves to when no finding in the report claims it. It happens:
+#: a merged source id names a record that no longer exists on its own.
+UNKNOWN_FINDING = "another finding in this audit"
+#: A valid Solidity identifier, not a phrase: an exploit-contract reference is
+#: as likely to sit inside a fenced code block or a ``--match-contract``
+#: argument as in prose, and "the attached proof of concept" there is a syntax
+#: error the reader has to reverse-engineer.
+UNKNOWN_POC = "PoC_Attached"
+
+_DESCRIBE_STOPWORDS = frozenset({
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
+    "from", "is", "are", "was", "were", "be", "can", "has", "have", "that",
+    "this", "it", "its", "no", "not", "any", "all", "makes", "made", "when",
+    "which", "so", "but", "by", "at", "as",
+})
+
+#: Four, not three. Three dropped the distinctive term from "fee accrual floors
+#: ibRatio to zero" and left "the fee-accrual-floors finding", which points at
+#: the wrong half of the sentence.
+_DESCRIBE_WORDS = 4
+
+
+def _text(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _significant(title: str, limit: int = _DESCRIBE_WORDS) -> list[str]:
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", title) if w]
+    kept = [w for w in words if w.lower() not in _DESCRIBE_STOPWORDS]
+    return (kept or words)[:limit]
+
+
+def describe_finding(finding: dict) -> str:
+    """A short noun phrase a submission reader can actually resolve.
+
+    ``{"title": "settleAuction reads an unfloored curve"}`` becomes "the
+    settleAuction-reads-unfloored-curve finding". Deliberately derived from the title
+    rather than invented: the phrase has to point at something the reader could
+    recognise if they saw the other submission.
+    """
+    if not isinstance(finding, dict):
+        return UNKNOWN_FINDING
+    words = _significant(_text(finding.get("title")))
+    if not words:
+        return UNKNOWN_FINDING
+    return f"the {'-'.join(words)} finding"
+
+
+def _ids_of(finding: dict) -> list[str]:
+    """Every id this finding answers to, including its merged source ids."""
+    out = [_text(finding.get(k)) for k in ("id", "findingId", "sourceId")]
+    out += [_text(m) for m in (finding.get("mergedFrom") or [])]
+    cand = _text(finding.get("candidateId") or finding.get("exploitCandidate"))
+    if cand:
+        out.append(cand)
+        out.append(f"Exploit_{cand.replace('-', '_')}")
+    return [i for i in out if i]
+
+
+def build_alias_map(findings: list[dict] | None) -> dict[str, str]:
+    """``{internal id (lower-cased): description}`` over a report's findings.
+
+    A merged source id resolves to the surviving finding's description, which is
+    where its evidence actually lives now.
+
+    An ``Exploit_CAND_NNN`` mentioned in a finding's PoC text resolves to THAT
+    finding's export name, not to a description. It is an identifier, and it
+    appears in fenced Solidity and in ``--match-contract`` arguments where a
+    noun phrase does not compile. The consolidated submission view holds many
+    findings at once, so this per-finding mapping is the only way it can rename
+    each PoC to the right thing. (#3466)
+    """
+    aliases: dict[str, str] = {}
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            continue
+        phrase = describe_finding(finding)
+        for ident in _ids_of(finding):
+            aliases.setdefault(ident.lower(), phrase)
+        export = poc_contract_name(finding)
+        evidence = " ".join(_text(finding.get(k)) for k in (
+            "poc", "affectedCode", "description", "attackScenario"))
+        for contract in _EXPLOIT_CONTRACT_RE.findall(evidence):
+            aliases.setdefault(contract.lower(), export)
+    return aliases
+
+
+# ── exported PoC naming ────────────────────────────────────────────────────
+
+
+def poc_contract_name(finding: dict) -> str:
+    """The exported PoC's contract identifier, e.g. ``PoC_EmptyIndexDrain``.
+
+    A judge reads ``forge test --match-contract`` and the file it names. Both
+    carried the candidate number, which is the one place the internal numbering
+    is not merely noise: it is inside a Solidity identifier the reader must type.
+    """
+    words = _significant(_text(finding.get("title")) if isinstance(finding, dict)
+                         else "", limit=4)
+    camel = "".join(w[:1].upper() + w[1:] for w in words if w)
+    return f"PoC_{camel}" if camel else "PoC_Finding"
+
+
+def poc_file_name(finding: dict) -> str:
+    """The exported PoC's filename, matching :func:`poc_contract_name`."""
+    return f"{poc_contract_name(finding)}.t.sol"
+
+
+#: The header ``automated_exploit_prep`` writes at the top of every scaffold.
+#: It carries BOTH namespaces at once, inside the Solidity source.
+_POC_HEADER_RE = re.compile(
+    r"^[ \t]*//[ \t]*(?:Auto-generated )?PoC for [^\n]*\n", re.MULTILINE)
+
+
+def strip_poc_header(source: str, replacement: str = "") -> str:
+    """Drop the generated ``// PoC for CAND-002 (F-005): ...`` header line.
+
+    *replacement* substitutes a description-only header when one is wanted; the
+    default removes the line entirely.
+    """
+    if not isinstance(source, str):
+        return ""
+    return _POC_HEADER_RE.sub(replacement, source)
+
+
+# ── the scrub ──────────────────────────────────────────────────────────────
+
+
+def strip_internal_ids(
+    text: str,
+    aliases: dict[str, str] | None = None,
+    *,
+    tier_ids: bool = False,
+    poc_name: str = "",
+) -> str:
+    """Resolve every internal id in *text* into something the reader can use.
+
+    *aliases* comes from :func:`build_alias_map`; an id it does not know becomes
+    :data:`UNKNOWN_FINDING` rather than vanishing, so the sentence still parses.
+
+    *tier_ids* also strips the ``C-01`` severity-tier labels. Off by default:
+    they index the findings table in a consolidated report and belong there. Turn
+    it on for a standalone per-finding submission, which has no table.
+
+    *poc_name* is the exported contract name that replaces ``Exploit_CAND_NNN``,
+    so a ``--match-contract`` instruction still names something runnable.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    lookup = {k.lower(): v for k, v in (aliases or {}).items()}
+
+    def _finding(match: re.Match[str]) -> str:
+        return lookup.get(match.group(0).lower(), UNKNOWN_FINDING)
+
+    def _contract(match: re.Match[str]) -> str:
+        return poc_name or lookup.get(match.group(0).lower()) or UNKNOWN_POC
+
+    # The contract pattern runs first: `Exploit_CAND_002` contains `CAND_002`,
+    # and resolving the inner id first would leave a mangled identifier.
+    out = _EXPLOIT_CONTRACT_RE.sub(_contract, text)
+    out = _NAMESPACED_ID_RE.sub(_finding, out)
+    if tier_ids:
+        out = _TIER_ID_RE.sub(_finding, out)
+    return out
+
+
+def drop_merge_ledger(text: str) -> str:
+    """Remove the internal dedup ledger sentences from submission prose."""
+    if not isinstance(text, str) or not text:
+        return ""
+    # A space, not "": the match eats the whitespace that separated the ledger
+    # from the sentence before it, and "real.Fix it." is its own defect.
+    return re.sub(r"[ \t]{2,}", " ", _MERGE_LEDGER_RE.sub(" ", text))
+
+
+def scrub_submission(
+    text: str,
+    aliases: dict[str, str] | None = None,
+    *,
+    tier_ids: bool = False,
+    poc_name: str = "",
+) -> str:
+    """:func:`drop_merge_ledger` then :func:`strip_internal_ids`. The boundary."""
+    return strip_internal_ids(
+        drop_merge_ledger(text), aliases, tier_ids=tier_ids, poc_name=poc_name)
+
+
+# ── the gate ───────────────────────────────────────────────────────────────
+
+
+def scan_internal_ids(text: str, *, tier_ids: bool = False) -> list[str]:
+    """Every internal id still present in *text*, deduplicated and sorted.
+
+    The regression guard. p8 already runs a redaction pass over outward-facing
+    output; this is the same shape of check on the same files. Without it the
+    leak comes back, because the ids are correct everywhere else in the pipeline.
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    found = set(_EXPLOIT_CONTRACT_RE.findall(text))
+    found |= set(_NAMESPACED_ID_RE.findall(text))
+    if tier_ids:
+        found |= set(_TIER_ID_RE.findall(text))
+    return sorted(found)
+
+
+def submission_slug(title: str, limit: int = 60) -> str:
+    """A filename slug with no tier prefix. Empty titles get ``finding``."""
+    slug = re.sub(r"[^a-z0-9]+", "-", _text(title).lower()).strip("-")
+    return slug[:limit].rstrip("-") or "finding"
+
+
+def unique_name(stem: str, taken: set[str], suffix: str = ".md") -> str:
+    """``<stem><suffix>``, or ``<stem>-2<suffix>`` when the name is taken.
+
+    Dropping the id prefix from the filename removes what used to make every
+    name unique, and two findings can share a title slug.
+    """
+    name = f"{stem}{suffix}"
+    n = 1
+    while name in taken:
+        n += 1
+        name = f"{stem}-{n}{suffix}"
+    taken.add(name)
+    return name

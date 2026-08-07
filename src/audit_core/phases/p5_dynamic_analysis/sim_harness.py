@@ -45,8 +45,10 @@ from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     test_import,
 )
 from audit_core.runner import (
+    CRYTIC_COMPILE,
     audit_core_test_dir,
     audit_core_test_rel,
+    echidna_compile_flags,
     log,
     run,
     which,
@@ -186,11 +188,23 @@ _UNWIRED_SENTINEL = "audit-core sim-harness not wired to the target"
 #: on the target, derived from numbers that never touched it. Skipping keeps the
 #: harness compilable and readable while making the unwired state resolve to
 #: `unknown` (degraded), which is the honest verdict. (#2275)
+#: An early `return`, not `vm.skip`. `vm.skip` landed in forge-std ~v1.7, and
+#: v1.4.0 is the newest release whose Test/StdInvariant/Vm declare
+#: `>=0.6.2 <0.9.0` — the only range compatible with a `pragma solidity =0.8.7`
+#: target. So on any pre-0.8.13 target this emitted code that cannot compile,
+#: and because the harness lands inside the target's `test` tree it took the
+#: whole workspace down with it, including the invariant suite this phase
+#: depends on: `Error (9582): Member "skip" not found`. A `return` works on
+#: every forge-std and reaches the same verdict — the test does not assert, so
+#: it neither reproduces nor clears. (#3423)
 _UNWIRED_GUARD = (
     "        // Payoffs below are the ABSTRACT engine's own numbers; asserting\n"
     "        // over them fails by construction and is NOT target evidence.\n"
     "        // Wire the measurements, then set WIRED_TO_TARGET = true. (#2275)\n"
-    "        vm.skip(!WIRED_TO_TARGET);\n"
+    "        if (!WIRED_TO_TARGET) {\n"
+    '            emit log("' + _UNWIRED_SENTINEL + '");\n'
+    "            return;\n"
+    "        }\n"
 )
 
 _WIRED_FLAG_DECL = (
@@ -226,8 +240,11 @@ _HARNESS_TEMPLATE = """\
 pragma solidity {pragma};
 
 {test_import}
-// TODO: import and deploy the real target ({target}).
-// import {{Target}} from "../../../src/{target}.sol";
+// TODO: import and deploy the real target ({target}), then set
+// WIRED_TO_TARGET = true below. The path is deliberately left blank rather
+// than guessed: a fabricated one named a source layout the target did not
+// have, which reads as a path that was checked. (#3423)
+// import {{{target}}} from "<path to {target}.sol, relative to this file>";
 
 contract {contract} is Test {{
     // TODO: replace with the deployed / forked target instance.
@@ -412,8 +429,16 @@ def _run_and_validate(
             ["forge", "test", "--match-path", harness_rel, "-vv"],
             cwd=repo, timeout=timeout,
         )
-    elif which("echidna"):
-        proc = run(["echidna", harness_rel], cwd=repo, timeout=timeout)
+    elif which("echidna") and which(CRYTIC_COMPILE):
+        # echidna shells out to crytic-compile and ships none, so without it the
+        # run dies at compile time and its output parses as `unknown` — an
+        # absent dependency wearing the costume of an inconclusive campaign. The
+        # flags stop crytic-compile's foundry backend skipping the test dir the
+        # harness lives in, and stop its `forge clean` wiping the sibling
+        # Foundry campaign's cache. (#3433)
+        proc = run(
+            ["echidna", harness_rel, *echidna_compile_flags(repo)],
+            cwd=repo, timeout=timeout)
     else:
         return "unknown", True  # toolchain absent — candidate stands, no evidence
 

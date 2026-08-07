@@ -64,12 +64,18 @@ def _detect_framework(repo: Path, scope: dict) -> str:
     if framework:
         return framework
 
-    if (repo / "foundry.toml").exists():
-        return "foundry"
-    if (repo / "hardhat.config.ts").exists() or (repo / "hardhat.config.js").exists():
-        return "hardhat"
-    if (repo / "ape-config.yaml").exists():
-        return "ape"
+    # The same probe scope_recon runs, not a second copy of it: this one used to
+    # repeat the root-only lookup, so a nested project layout (the contest
+    # snapshot `repo/contracts/hardhat.config.ts`) degraded p5 exactly the way
+    # it degraded p0 — and it degraded p5 *again* when scope.json had already
+    # been fixed by hand, because the fallback disagreed with the artefact.
+    # (#3406)
+    from audit_core.phases.p0_scoping.scope_recon import (
+        detect_framework as _scope_framework,
+    )
+
+    if detected := _scope_framework(repo):
+        return detected
     cargo_toml = repo / "Cargo.toml"
     if cargo_toml.exists():
         try:

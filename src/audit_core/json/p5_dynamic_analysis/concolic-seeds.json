@@ -3,6 +3,16 @@
   "skippedReason": "",
   "plateaued": false,
   "coverageHistory": [],
+  "coverageSource": "",
+  "coverageSourcesSeen": [],
+  "coverageObservations": [
+    {
+      "measurementId": "",
+      "source": "",
+      "uncovered": 0,
+      "reached": 0
+    }
+  ],
   "uncoveredFunctions": [],
   "candidateBranches": [],
   "seeds": [

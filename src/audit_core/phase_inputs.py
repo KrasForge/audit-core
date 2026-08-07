@@ -570,10 +570,19 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
-    # Phase 5B.9 — concolic seeds. GATE_DEGRADE with the coverage dashboard
-    # required: without it there is no list of unreached functions, and a run
-    # that solved nothing would be indistinguishable from a campaign with no
-    # walls left. (#3367, #2112)
+    # Phase 5B.9 — concolic seeds. GATE_DEGRADE with the p3 coverage analysis
+    # required: without a list of unreached functions there are no walls to
+    # solve past, and a run that solved nothing would be indistinguishable from
+    # a campaign with no walls left.
+    #
+    # That required input used to be `p8_reporting/coverage.json`. The coverage
+    # dashboard is a PHASE 8 tool and this is a phase 5 one, so in a correctly
+    # ordered run the artefact does not exist and this tool skipped every single
+    # time. The dashboard measures nothing itself: it reduces the p3 coverage
+    # analysis and the p4 review workspace's coverage gaps, both of which are on
+    # disk before p5 opens. Those are the required/optional inputs now, and the
+    # p8 artefact stays as an optional preference for a re-run that has one.
+    # (#3432)
     "concolic_seeds": PhaseInputSpec(
         key="concolic_seeds",
         output_phase="p5_dynamic_analysis",
@@ -581,8 +590,12 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_concolic_seeds",
         mcp_tool="concolic_seeds",
         artifacts=(
-            Artifact("coverage", "p8_reporting", "coverage.json",
-                     required=True, produced_by="coverage-dashboard"),
+            Artifact("coverage_analysis", "p3_automated_triage",
+                     "coverage-analysis.json",
+                     required=True, produced_by="coverage-analysis"),
+            Artifact("review_workspace", "p4_manual_review",
+                     "review-workspace.json"),
+            Artifact("coverage", "p8_reporting", "coverage.json"),
         ),
         scalar_args=("coverage_history", "skip_tools"),
         gate=GATE_DEGRADE,
@@ -750,6 +763,15 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      required=True, produced_by="review-planning"),
             Artifact("triage", "p3_automated_triage", "triage.json",
                      produced_by="triage-output"),
+            # The two inputs that make the spec-conformance and
+            # account-abstraction review lanes reachable at all: neither is
+            # routable from an entry point's name, and without them allocation
+            # could emit only seven of the ten lanes. Optional, because both
+            # legitimately narrow rather than fail the routing. (#3413)
+            Artifact("expected_policies", "p2_threat_modeling",
+                     "expected-policies.json", produced_by="expected-policies"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
         ),
         scalar_args=("budget_hours",),
         gate=GATE_DEGRADE,
@@ -1053,6 +1075,29 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_REFUSE,
     ),
+    # Phase 2E — Apply the agent's proposed invariant expressions. GATE_REFUSE,
+    # for the identical reason as its Phase 7D sibling below: apply matches
+    # proposals against the records spec_reconstruction writes, and writes the
+    # artefact back.
+    #
+    # Both entrypoints have gated on this key since they were written —
+    # `cli._cmd_invariant_expressions_apply` and `mcp_server.apply_invariant_
+    # expressions` — but the key was never added here, so `_gate_phase` raised
+    # `KeyError: unknown phase-input key` from `get_spec` before any
+    # gate-enable check ran. `AUDIT_CORE_PHASE_GATE=off` did not rescue it
+    # either. The tool has therefore never completed on either surface. (#3405)
+    "invariant_expressions_apply": PhaseInputSpec(
+        key="invariant_expressions_apply",
+        output_phase="p2_threat_modeling",
+        output_file="invariant-expression-apply.json",
+        cli_handler="_cmd_invariant_expressions_apply",
+        mcp_tool="apply_invariant_expressions",
+        artifacts=(
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+        ),
+        gate=GATE_REFUSE,
+    ),
     # Phase 7D — Apply the auditor's severity decisions. GATE_REFUSE: apply
     # matches proposals against the records severity_triage writes, so running it
     # first returned "applied 0, skipped 0" — a success-shaped no-op that
@@ -1102,6 +1147,16 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("mitigation_cutset", "p2_threat_modeling",
                      "mitigation-cutset.json",
                      produced_by="mitigation-cutset"),
+            # The target profile 9A.6 gates those guards against. Optional in
+            # the strongest sense: an absent one gates nothing, because a guard
+            # is dropped only when the profile positively establishes the target
+            # lacks the surface it hardens. (#3464)
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="fingerprint"),
+            Artifact("target_profile", "p0_scoping", "target-profile.json",
+                     produced_by="target-profile"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
     ),

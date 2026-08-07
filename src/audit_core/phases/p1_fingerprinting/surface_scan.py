@@ -164,9 +164,21 @@ ERC_PATTERNS: dict[str, re.Pattern] = {
     "ERC-1271": re.compile(r"isValidSignature|ERC1271", re.IGNORECASE),
 }
 
+# Kept in step with p0 `scope_recon._UPGRADE_PATTERNS`: the two used to disagree
+# about what an upgrade surface is, and a clone factory matched neither — so both
+# `scope.upgradeModel` and `fingerprint.upgradeModel` came back "" for a target
+# whose implementation contracts are permissionlessly initializable. (#3412)
 UPGRADE_PATTERNS = re.compile(
-    r"_authorizeUpgrade|UUPSUpgradeable|TransparentUpgradeableProxy"
-    r"|BeaconProxy|diamondCut|Initializable|initializer\b",
+    r"_authorizeUpgrade|UUPSUpgradeable|proxiableUUID|ERC1822"
+    r"|TransparentUpgradeableProxy|ProxyAdmin"
+    r"|BeaconProxy|UpgradeableBeacon|IBeacon"
+    r"|diamondCut|IDiamondLoupe|LibDiamond"
+    r"|\bClones\s*\.\s*clone|cloneDeterministic|ERC1167|\bLibClone\b"
+    r"|MetaProxy|ERC3448"
+    r"|ERC1967|_IMPLEMENTATION_SLOT"
+    r"|ERC7201|@custom:storage-location"
+    r"|function\s+setImplementation|function\s+upgradeTo\b"
+    r"|Initializable|initializer\b|reinitializer|_disableInitializers",
     re.IGNORECASE,
 )
 
@@ -726,6 +738,23 @@ _PROFILE_TO_BUCKET: dict[str, str] = {
     "staking": "staking-rewards",
     "governance": "governance-timelock",
     "oracle": "oracle-adapter",
+    # The p0 taxonomy grew past the eleven keys this table was written against
+    # (#3407). Three of the four entries above already named p0 types that did
+    # not exist — `staking`, `dex` and `oracle` — so the cross-check was silently
+    # inert for them; they are real p0 types now. These are the further p0 types
+    # with a p1 bucket that means the same thing. A p0 type with no p1 equivalent
+    # is still skipped, which is the correct behaviour: the check compares like
+    # with like or says nothing.
+    "yield-aggregator": "vault-erc4626",
+    "stablecoin": "lending-cdp",
+    "orderbook-dex": "amm-dex",
+    "aggregator-router": "amm-dex",
+    "liquid-staking": "staking-rewards",
+    "restaking": "staking-rewards",
+    "dao-treasury": "governance-timelock",
+    "account-abstraction": "account-abstraction",
+    "hooks-plugins": "hooks-plugins",
+    "upgradeable": "upgradeable-modular",
 }
 
 

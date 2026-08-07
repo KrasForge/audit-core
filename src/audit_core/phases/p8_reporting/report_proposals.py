@@ -201,14 +201,31 @@ def apply_report_writeups(
     for rid, fields in props.items():
         if rid == "summary":
             set_keys = []
+            # A value `report_write` composed from a template is not the
+            # auditor's prose, and refusing to overwrite it made the summary
+            # task unapplicable on every first run: 46 of 47 proposals landed
+            # and the one that did not was the executive summary. (#3453)
+            generated = set(report.get("generatedSummaryFields") or [])
             for key in _SUMMARY_FIELDS:
-                if fields.get(key) and not report.get(key):
+                if fields.get(key) and (not report.get(key) or key in generated):
                     report[key] = fields[key]
                     set_keys.append(key)
+                    generated.discard(key)
+            report["generatedSummaryFields"] = sorted(generated)
             if set_keys:
                 applied.append({"id": "summary", "filledFields": set_keys})
             else:
-                skipped.append({"id": "summary", "reason": "already written"})
+                # The one skip reason that means the phase's headline
+                # deliverable was dropped. Say which fields, so it is not one
+                # row among forty-six.
+                skipped.append({
+                    "id": "summary",
+                    "reason": (
+                        "the executive summary and system overview are already "
+                        "hand-authored, so the drafted prose was not applied. "
+                        "Blank the fields in report.json to take the draft"
+                    ),
+                })
             continue
         f = by_id.get(rid)
         if f is None:

@@ -220,8 +220,12 @@ class TestEmittedSolidityActuallyCompiles:
         run_invariant_suite(tmp_path, _art([CHECKABLE]),
                             test_dir=tmp_path / "t", verify=False)
         suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
-        assert 'import "forge-std/StdInvariant.sol";' not in suite
-        assert 'import "./AuditCoreStdInvariant.sol";' in suite
+        # Named imports since #3422: a bare `import "path"` re-exports what
+        # the imported file itself imported globally, so a target importing
+        # hardhat/console.sol collides with forge-std's console.
+        assert 'from "forge-std/StdInvariant.sol";' not in suite
+        assert ('import {AuditCoreStdInvariant} from '
+                '"./AuditCoreStdInvariant.sol";') in suite
         assert "targetContract(address(target));" in suite
         shim = (tmp_path / "t" / "AuditCoreStdInvariant.sol")
         assert shim.is_file()
@@ -242,7 +246,8 @@ class TestEmittedSolidityActuallyCompiles:
         run_invariant_suite(tmp_path, _art([CHECKABLE]),
                             test_dir=tmp_path / "t", verify=False)
         suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
-        assert 'import "forge-std/StdInvariant.sol";' in suite
+        assert ('import {StdInvariant} from "forge-std/StdInvariant.sol";'
+                in suite)
         assert "targetContract(address(target));" in suite
 
     def test_asserting_functions_are_not_view(self, tmp_path):
@@ -616,3 +621,52 @@ class TestRebindUnblocksEncoding:
         props, _ = encodable(entry, _MEMBERS)
         assert len(props) == 1
         assert props[0].expression == "target.state_gravityId() != bytes32(0)"
+
+
+# ── #3422: imports must be named, or forge-std collides with the target ─────
+
+
+class TestImportsAreNamed:
+    """A bare ``import "path"`` re-exports what the imported file imported.
+
+    ``forge-std/Test.sol`` globally imports its own ``console.sol``; a Hardhat
+    target's contracts globally import ``hardhat/console.sol``. One file then has
+    two ``console`` symbols in scope and solc raises ``Error (2333): Identifier
+    already declared``. Every Hardhat project that uses ``console.log`` for
+    debugging hits it — on the reported target it cost 19 encoded properties,
+    deleted wholesale because no subset of the harness compiled.
+    """
+
+    def _suite(self, tmp_path):
+        (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "src" / "Vault.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract Vault {\n"
+            "  function totalSupply() external view returns (uint256) {}\n"
+            "  function balanceOf(address) external view returns (uint256) {}\n}\n")
+        run_invariant_suite(tmp_path, _art([CHECKABLE]), target_type="Vault",
+                            test_dir=tmp_path / "t", verify=False)
+        return (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+
+    def test_no_bare_import_survives(self, tmp_path):
+        for line in self._suite(tmp_path).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("import "):
+                assert " from " in stripped, f"bare import: {stripped}"
+
+    def test_forge_std_is_imported_by_name(self, tmp_path):
+        suite = self._suite(tmp_path)
+        assert 'import {Test} from "forge-std/Test.sol";' in suite
+
+    def test_the_target_type_is_imported_by_name(self, tmp_path):
+        suite = self._suite(tmp_path)
+        assert 'import {Vault} from' in suite
+
+    def test_a_hardhat_console_target_no_longer_collides(self, tmp_path):
+        # The reproduction from the report, reduced to what the generator emits:
+        # both files' global imports must not both land in scope.
+        suite = self._suite(tmp_path)
+        globals_reexported = [
+            line for line in suite.splitlines()
+            if line.strip().startswith("import ") and " from " not in line
+        ]
+        assert globals_reexported == []

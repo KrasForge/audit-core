@@ -370,6 +370,7 @@ The remediation dual of the attack tree (#3376): the smallest set of guards that
 | `fixes` | `list[MitigationFix]` | The cut set, `rank` 1 first: `leaf`, `pathsSevered`, `coverage`, `soleGuardFor` |
 | `pathCoverage` | `list[MitigationPathCoverage]` | Every path, its `scenarioId`, and the guards that break it |
 | `method` / `optimal` | `str` / `bool` | `exact` / `greedy` / `trivial`, and whether the set is provably minimum |
+| `pathProvenance` / `targetDerivedPaths` | `str` / `int` | `target-derived` / `template` / `mixed`. Minimal over a protocol-class template is not minimal over the target, so `template` forces `optimal: false` (#3464) |
 | `pathsAnalyzed` / `pathsSevered` / `pathsUncuttable` | `int` | A path with no leaf precondition is uncuttable, never "covered" |
 
 ### `privilege-minimization.json`: `PrivilegeMinimization`
@@ -998,8 +999,9 @@ Terminal remediation artifact: per-fix verification, deployment, readiness, sign
 | `statuses` | `list[RemediationStatus]` | fixed / partial / mitigated / acknowledged / disputed |
 | `residualRisks` | `list[ResidualRisk]` | Remaining risk |
 | `signoff` | `RemediationSignoff` | Terminal sign-off |
+| `mitigationPriority` / `mitigationPriorityNotes` | `list[dict]` / `str` | 9A.6's fix order: cut-set guards gated on the target profile and joined to `findingIds`, or a severity-ordered fallback over the findings. The notes say which guards were dropped and why (#3464) |
 
-*(+2 more, see `models.py`)*
+*(+1 more, see `models.py`)*
 
 ### `remediation-review.json`: `RemediationReview`
 Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).

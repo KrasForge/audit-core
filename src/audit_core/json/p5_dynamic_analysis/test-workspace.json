@@ -15,7 +15,9 @@
       "targets": [],
       "status": "configured | not-configured",
       "resultsPath": "",
-      "skippedReason": ""
+      "skippedReason": "",
+      "command": [],
+      "missingDependency": ""
     }
   ],
   "adversarialMocks": [],

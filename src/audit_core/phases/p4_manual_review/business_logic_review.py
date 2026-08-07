@@ -588,6 +588,20 @@ def run_business_logic_review(
             f"{len(inv_items)} documented invariant(s) to confirm and "
             f"{len(drift_items)} spec-drift gap(s) to resolve" + flow_note
         )
+        # Where the drift signals came from. A "spec-drift gap" whose claim is a
+        # generic environment assumption ("ERC-20 transfer(0) does not revert",
+        # "block production rate is stable") is not a claim this target's
+        # documentation makes, and 20 of 22 such items on one run corresponded
+        # to nothing. Reading a static assumption library as the target's own
+        # spec is the failure; saying which is which is the fix. (#3421)
+        from_docs = len(_drift_items(recon.get("specDrift")))
+        if drift_items and not from_docs:
+            notes += (
+                f". None of the {len(drift_items)} spec-drift gap(s) came from "
+                f"the target's own documentation: they are generic environment "
+                f"assumptions carried in threat-model.specDriftFindings. Treat "
+                f"them as a checklist, not as gaps this protocol's docs assert"
+            )
     else:
         notes = (
             "no invariants or spec-drift signals available; run "

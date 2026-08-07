@@ -70,8 +70,13 @@ class TestGenerateAnnotations:
         assert man["count"] == 1 and man["todoCount"] == 0
 
     def test_function_scoped_invariant_becomes_if_succeeds(self):
-        invs = [Invariant("deposit_mints", "a == b", "deposit mints shares")]
-        eps = [EntryPoint("deposit", ("uint256",), "nonpayable")]
+        # `totalSupply()`, not a free `a == b`: since #3430 an expression naming
+        # something the contract does not declare degrades to a TODO, because
+        # one unbindable annotation stops scribble instrumenting the file.
+        invs = [Invariant("deposit_mints", "totalSupply() >= 0",
+                          "deposit mints shares")]
+        eps = [EntryPoint("deposit", ("uint256",), "nonpayable"),
+               EntryPoint("totalSupply", (), "view")]
         man = si.generate_annotations(invs, eps, "Vault")
         ann = man["annotations"][0]
         assert ann["kind"] == "if_succeeds"
@@ -141,8 +146,9 @@ class TestAnnotationEscaping:
 
     def test_generate_annotations_sanitizes_end_to_end(self):
         # the sanitization survives the full manifest path, not just the helper.
-        invs = [Invariant('bad"id', "x >= 0;\n y", "d")]
-        man = si.generate_annotations(invs, [], "Vault")
+        invs = [Invariant('bad"id', "totalSupply() >= 0;\n totalSupply()", "d")]
+        man = si.generate_annotations(
+            invs, [EntryPoint("totalSupply", (), "view")], "Vault")
         line = man["annotations"][0]["text"]
         assert line.count("\n") == 0
         assert line.endswith(";") and line.count(";") == 1
@@ -191,8 +197,9 @@ class TestRenderAnnotatedSource:
 
     def test_if_succeeds_inserted_above_function(self):
         man = si.generate_annotations(
-            [Invariant("deposit_ok", "a == b", "deposit works")],
-            [EntryPoint("deposit", ("uint256",), "nonpayable")], "Vault")
+            [Invariant("deposit_ok", "totalSupply() >= 0", "deposit works")],
+            [EntryPoint("deposit", ("uint256",), "nonpayable"),
+             EntryPoint("totalSupply", (), "view")], "Vault")
         out = si.render_annotated_source(VAULT, man)
         lines = out.splitlines()
         idx = next(
@@ -478,3 +485,78 @@ class TestAnnotatedCopyMirrorsTheSourcePath2274:
             repo, "Vault", "contract Vault {}\n", "src/vault/Vault.sol")
         assert rel == "scribble/src/vault/Vault.sol"
         assert (repo / rel).is_file()
+
+
+# ── #3430: one unbindable annotation costs the whole file ───────────────────
+
+
+class TestUnbindableAnnotationsDegradeToTodo:
+    """Scribble derived ONE annotation from 59 invariants, and it was malformed.
+
+    `scribble --arm` therefore instrumented nothing and reported `result:
+    "skip"`. Scribble is the cheapest of the four formal tools and the only one
+    needing no solver, so contributing zero properties is a large loss for a
+    small defect.
+    """
+
+    SOURCE = (
+        "// SPDX-License-Identifier: MIT\n"
+        "pragma solidity ^0.8.0;\n"
+        "contract Basket {\n"
+        "    uint256 public override ibRatio;\n"
+        "    function totalSupply() public view returns (uint256) {}\n"
+        "    function mintTo(address to, uint256 amount) external {}\n"
+        "    function burn(uint256 amount) external {}\n"
+        "}\n"
+    )
+
+    def test_free_identifiers_are_reported(self):
+        unbound = si.unbound_in_contract(
+            "token.allowance(address(this), spender) == 0", {"allowance"})
+        assert "token" in unbound
+        assert "spender" in unbound
+
+    def test_solidity_builtins_are_bound(self):
+        assert si.unbound_in_contract(
+            "address(this).balance >= msg.value", set()) == []
+        assert si.unbound_in_contract("uint256(x) > 0", {"x"}) == []
+
+    def test_a_declared_member_is_bound(self):
+        assert si.unbound_in_contract("ibRatio > 0", {"ibRatio"}) == []
+
+    def test_the_contract_surface_is_read_from_source(self):
+        names = si.declared_member_names(self.SOURCE)
+        assert {"ibRatio", "totalSupply"} <= names
+
+    def test_an_unbindable_invariant_becomes_a_todo_with_the_reason(self):
+        man = si.generate_annotations(
+            [Invariant("fam-no-residual-allowance", "token.allowance(x, y) == 0",
+                       "no residual allowance")],
+            [], "Basket", [], self.SOURCE)
+        ann = man["annotations"][0]
+        assert ann["kind"] == "todo"
+        assert "token" in ann["text"]
+        assert man["count"] == 0
+
+    def test_a_bindable_invariant_beside_it_still_arms(self):
+        # The point: one malformed expression must not cost the others.
+        man = si.generate_annotations(
+            [Invariant("bad", "token.allowance(x, y) == 0", "d"),
+             Invariant("good", "ibRatio > 0", "ratio positive")],
+            [], "Basket", ["ibRatio"], self.SOURCE)
+        kinds = {a["id"]: a["kind"] for a in man["annotations"]}
+        assert kinds["bad"] == "todo"
+        assert kinds["good"] != "todo"
+        assert man["count"] == 1
+
+    def test_the_derived_ratio_is_reported(self, tmp_path):
+        # "armed 1" reads as a small run; "1 of 59" reads as the gap it is.
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Basket.sol").write_text(self.SOURCE)
+        result = si.run_scribble(
+            tmp_path,
+            invariants=[Invariant("good", "ibRatio > 0", "d"),
+                        Invariant("bad", "token.allowance(x, y) == 0", "d")],
+            target_name="Basket", seed_library=False, skip_tools=True)
+        assert result["derivedRatio"] == "1 of 2"
+        assert result["invariantsConsidered"] == 2

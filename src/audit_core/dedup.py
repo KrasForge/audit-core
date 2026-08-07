@@ -201,13 +201,24 @@ def locus_fingerprint(finding: dict) -> str:
     """Stable code-locus key for a finding-shaped dict (#1305).
 
     Combines the normalized ``file``, ``function`` and ``classification`` into
-    one key. Returns ``""`` when there is no usable code locus (neither file
-    nor function) — the caller must treat an empty fingerprint as *unmergeable*
-    so locus-less findings are never collapsed together.
+    one key. Returns ``""`` when there is no usable code locus — the caller must
+    treat an empty fingerprint as *unmergeable* so locus-less findings are never
+    collapsed together.
+
+    Both halves of the locus are required. A file alone is not a locus: on a
+    three-contract protocol with five impact categories, 46 hand-curated
+    findings fingerprinted to at most 15 buckets and collapsed to 19, folding a
+    Low about a rebalance bond into a Critical about a Dutch curve because they
+    named the same file. `affectedCode` of the form `contracts/Auction.sol:89`
+    is *correctly* not parsed as a function (a line number is not one), so the
+    function component came back "" -- and an empty component was being treated
+    as a matchable value rather than as unknown. That is the same reasoning
+    #3348 applied to an empty file: a locus-less finding is exactly one we
+    cannot prove is a duplicate of anything. (#3451)
     """
     file_ = _norm_file(finding)
     function = _norm_function(finding)
-    if not file_ and not function:
+    if not file_ or not function:
         return ""
     classification = _norm_classification(finding)
     return f"{file_}::{function}::{classification}"

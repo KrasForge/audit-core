@@ -20,6 +20,7 @@ from audit_core.phases.p0_scoping.engagement_source import (
     _PLATFORM_HOSTS,
     build_engagement_source,
     detect_platform,
+    normalise_platform,
     normalize_repo_url,
     record_engagement_source,
     run_engagement_source,
@@ -495,3 +496,48 @@ def test_sherlock_subdomain_still_detected_without_its_own_entry() -> None:
     # host: the boundary-anchored suffix match on "sherlock.xyz" covers it. (#3100)
     assert "audits.sherlock.xyz" not in {n for n, _ in _PLATFORM_HOSTS}
     assert detect_platform("https://audits.sherlock.xyz/contests/123") == "sherlock"
+
+
+class TestCode4renaContestHost:
+    """#3441 — `code423n4.com` was absent from `_PLATFORM_HOSTS`, so a C4
+    engagement graded on the generic ladder and the whole C4 rubric never ran."""
+
+    def test_the_contest_host_resolves(self):
+        assert detect_platform(
+            "https://code423n4.com/2021-09-defiprotocol-contest") == "code4rena"
+
+    def test_the_current_host_still_resolves(self):
+        assert detect_platform("https://code4rena.com/audits/x") == "code4rena"
+
+    def test_a_lookalike_is_still_rejected(self):
+        # The #2866 boundary match must survive.
+        assert detect_platform("https://code423n4.com.evil.io/x") == ""
+
+    def test_the_engagement_block_is_created(self):
+        # `record_engagement_source` only back-fills on a truthy slug, so a
+        # blank one did not merely leave `engagement.platform` empty -- it never
+        # created the `engagement` block at all.
+        scope = record_engagement_source(
+            {}, "https://code423n4.com/2021-09-defiprotocol-contest", "")
+        assert scope["source"]["platform"] == "code4rena"
+        assert scope["engagement"]["platform"] == "code4rena"
+
+
+class TestPlatformOverride:
+    """#3441 — when host detection missed, the only recovery was hand-editing
+    scope.json, and nothing in the run said to."""
+
+    def test_an_override_wins_over_detection(self):
+        src = build_engagement_source(
+            "https://self-hosted.example/contest", "", "c4")
+        assert src.platform == "code4rena"
+
+    def test_aliases_are_accepted(self):
+        assert normalise_platform("C4") == "code4rena"
+        assert normalise_platform("code-4rena") == "code4rena"
+        assert normalise_platform("Cyfrin") == "codehawks"
+
+    def test_an_unknown_name_does_not_invent_a_slug(self):
+        assert normalise_platform("not-a-platform") == ""
+        assert build_engagement_source(
+            "https://code423n4.com/x", "", "not-a-platform").platform == "code4rena"

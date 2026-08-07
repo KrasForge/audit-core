@@ -705,3 +705,91 @@ class TestDocRoots:
         (lone / "contracts").mkdir(parents=True)
         # The parent carries no docs and no README, so it is not a project root.
         assert doc_roots(lone) == [lone]
+
+
+# ── #3409: the spec is often a README at a root, and was never read ─────────
+
+
+def _contest_snapshot(root):
+    """The reported layout: the spec is `code/README.md`, no docs/ anywhere."""
+    (root / "contracts" / "contracts").mkdir(parents=True)
+    (root / "README.md").write_text(
+        "# Kuiper\n\nBaskets are ERC20 tokens holding ERC20s. The publisher "
+        "pays a streaming fee. Rebalances happen by auction.\n")
+    (root / "contracts" / "CONTEST-README.md").write_text(
+        "# Contest\n\nThe sponsor is most concerned about the auction.\n")
+    (root / "contracts" / "contracts" / "Basket.sol").write_text("contract B {}")
+
+
+class TestARootReadmeIsADocument:
+    def test_a_root_readme_is_collected(self, tmp_path):
+        # `doc_roots` uses the presence of a README to decide that a directory
+        # IS a project root, and `_doc_files` then declined to read it: only
+        # `<root>/<doc dir>/**/*.md` was ever collected. On a contest snapshot
+        # the README is the entire specification.
+        from audit_core.phases.p1_fingerprinting.doc_recon import _doc_files
+
+        _contest_snapshot(tmp_path)
+        names = {p.name for p in _doc_files(tmp_path / "contracts")}
+        assert "README.md" in names
+        assert "CONTEST-README.md" in names
+
+    def test_the_sibling_spec_names_are_collected_too(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.doc_recon import _doc_files
+
+        for name in ("SPEC.md", "ARCHITECTURE.md", "DESIGN.md", "WHITEPAPER.md"):
+            (tmp_path / name).write_text(f"# {name}\n")
+        (tmp_path / "CHANGELOG.md").write_text("# changes\n")
+        names = {p.name for p in _doc_files(tmp_path)}
+        assert {"SPEC.md", "ARCHITECTURE.md", "DESIGN.md",
+                "WHITEPAPER.md"} <= names
+        # …and it stays a filter, not a whole-tree sweep.
+        assert "CHANGELOG.md" not in names
+
+    def test_doc_directory_collection_is_unchanged(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.doc_recon import _doc_files
+
+        (tmp_path / "docs" / "design").mkdir(parents=True)
+        (tmp_path / "docs" / "design" / "flows.md").write_text("# flows\n")
+        assert "flows.md" in {p.name for p in _doc_files(tmp_path)}
+
+    def test_the_empty_result_names_the_search_not_the_target(self, tmp_path):
+        # "Searched 0 documents" is honest but reads as "this target has no
+        # docs" — a property of the target — when it is a property of the
+        # search.
+        from audit_core.phases.p1_fingerprinting.doc_recon import (
+            doc_search_description,
+        )
+
+        description = doc_search_description(tmp_path)
+        assert "docs/" in description
+        assert "readme" in description
+        assert str(tmp_path) in description
+
+
+class TestThePolicyLaneGetsSomethingToDiff:
+    def test_a_readme_only_target_reconstructs_policies(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.expected_policies import (
+            run_expected_policies,
+        )
+
+        _contest_snapshot(tmp_path)
+        (tmp_path / "README.md").write_text(
+            "# Kuiper\n\n"
+            "The publisher must not be able to change the weights while an "
+            "auction is ongoing. The fee must never exceed 10% per year. "
+            "Only the publisher may propose a new index.\n")
+        result = run_expected_policies(str(tmp_path / "contracts"))
+        assert result["policyCount"] > 0, result["notes"]
+
+    def test_the_empty_note_says_how_hard_anyone_looked(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.expected_policies import (
+            run_expected_policies,
+        )
+
+        (tmp_path / "src").mkdir()
+        result = run_expected_policies(str(tmp_path))
+        assert result["policyCount"] == 0
+        assert "Searched 0 document(s)" in result["notes"]
+        assert "docs/" in result["notes"]
+        assert "readme" in result["notes"]

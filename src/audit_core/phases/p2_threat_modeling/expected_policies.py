@@ -305,16 +305,15 @@ def run_expected_policies(
         # (#3313)
         from audit_core.phases.p1_fingerprinting.doc_recon import (
             _doc_files,
-            doc_roots,
+            doc_search_description,
         )
-        roots = ", ".join(str(p) for p in doc_roots(Path(repo)))
         n_docs = len(_doc_files(Path(repo)))
         note = (
             f"no expected policies reconstructed. Searched {n_docs} document(s) "
-            f"under: {roots}, plus NatSpec and requirement comments in scope. "
-            f"If the protocol's specification lives outside those roots, the p4 "
-            f"spec-conformance lane has nothing to diff against and its result "
-            f"is UNKNOWN, not clean"
+            f"({doc_search_description(Path(repo))}), plus NatSpec and "
+            f"requirement comments in scope. If the protocol's specification "
+            f"lives outside those roots, the p4 spec-conformance lane has "
+            f"nothing to diff against and its result is UNKNOWN, not clean"
         )
     _log(note)
     result = ExpectedPolicies(

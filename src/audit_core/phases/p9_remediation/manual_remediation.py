@@ -282,7 +282,10 @@ def derive_statuses(
         if rv is not None and rv.suspicious:
             verdict = "reject"
             note = "; ".join(rv.suspiciousReasons)
-        elif rv is not None and not rv.storageLayoutSafe:
+        # `is False` and not a truthiness test: since #3463 the field is None
+        # when there was no diff to read, and "not assessed" is not "unsafe" --
+        # falsy-None rejected every fix on a run with no fix branch.
+        elif rv is not None and rv.storageLayoutSafe is False:
             verdict = "reject"
             note = "storage layout may be unsafe for proxy"
         elif status in ("fixed", "mitigated"):
@@ -329,12 +332,19 @@ def derive_residual_risks(
     the engagement metadata (the client), not from the finding (no finding
     model carries an ``owner`` field).
     """
+    # Indexed under BOTH keys. A report finding carries `id: "C-02"` and
+    # `findingId: "F-001"`, and 9A's statuses are keyed by whichever the fix set
+    # it resolved uses -- so a single-key index left the two namespaces with
+    # zero overlap and every residual risk with `severity: ""`, which is the
+    # field #1229's open-critical gate reads. (#3459)
     finding_meta: dict[str, dict] = {}
     for e in findings.get("findings") or []:
-        if isinstance(e, dict):
-            fid = e.get("id") or e.get("findingId") or ""
+        if not isinstance(e, dict):
+            continue
+        for key in ("id", "findingId", "sourceId"):
+            fid = str(e.get(key) or "").strip()
             if fid:
-                finding_meta[fid] = e
+                finding_meta.setdefault(fid, e)
 
     residual: list[ResidualRisk] = []
     for st in statuses:
@@ -426,12 +436,25 @@ def run_manual_remediation(
     open_high_risk = any(
         (r.severity or "").lower() in ("critical", "high") for r in rem.residualRisks
     )
+    # "46 acknowledged, 0 verified" is not a signable fix review whatever the
+    # severities say, and it is exactly what a run against a frozen dataset with
+    # no fix branch produces. Without this the only thing standing between that
+    # run and `signed: true` was a severity lookup that could silently return
+    # "". (#3459)
+    # No `and rem.statuses` qualifier: an EMPTY fix set verified even less than
+    # 46 acknowledged ones, and "No fixes were submitted for review." was being
+    # signed as a completed fix review.
+    nothing_verified = (
+        not verified_commit_range
+        and not any(s.status == "fixed" for s in rem.statuses)
+    )
     rem.signoff = RemediationSignoff(
         auditor=auditor,
         date=date,
         verifiedCommitRange=verified_commit_range,
         fixReviewLetter=letter,
-        signed=bool(auditor) and not has_reject and not open_high_risk,
+        signed=(bool(auditor) and not has_reject and not open_high_risk
+                and not nothing_verified),
     )
 
     if output_dir:

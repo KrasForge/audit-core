@@ -118,6 +118,29 @@ class TestHonestAbsence:
         assert r.status == "skipped"
         assert "UNKNOWN" in r.skippedReason
 
+    def test_a_p8_report_locates_its_findings_in_affectedCode(self) -> None:
+        # #3460: `file`/`location`/`locus` are p4 field names. The DELIVERED
+        # report -- the input this tool documents -- carries the locus in
+        # `affectedCode` and nothing else, so on its own default path the tool
+        # could never fire a single rule, and blamed the report for it.
+        p8_shaped = {"findings": [
+            {"affectedCode": "src/Vault.sol:12",
+             "title": "Phishable tx.origin authorization",
+             "description": "authorization uses tx.origin"}]}
+        r = build_autofix_patch(p8_shaped, [VAULT])
+        assert r.status == "run"
+        assert [p.file for p in r.patches] == ["src/Vault.sol"]
+        assert r.rulesFired
+
+    def test_the_skip_reason_distinguishes_empty_from_unlocatable(self) -> None:
+        no_findings = build_autofix_patch({"findings": []}, [VAULT])
+        unlocatable = build_autofix_patch(
+            {"findings": [{"title": "no file"}]}, [VAULT])
+        assert no_findings.skippedReason != unlocatable.skippedReason
+        # The reason names the fields it looked for, so the operator is not sent
+        # to fix a report that is correct.
+        assert "affectedCode" in unlocatable.skippedReason
+
 
 class TestShell:
     def test_it_writes_the_artifact(self, tmp_path: Path) -> None:

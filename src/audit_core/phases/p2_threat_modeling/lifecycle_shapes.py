@@ -53,15 +53,28 @@ _MAPPING_DECL = re.compile(
     r"\bmapping\s*\(\s*[\w.]+\s*=>\s*([\w.]+)\s*\)\s*"
     r"(?:public|internal|private)?\s*(\w+)\s*;",
 )
-#: `bool [vis] claimed;` / `mapping(... => bool) settled;`
+#: `bool [modifiers] claimed;` / `mapping(... => bool) settled;`
+#:
+#: The modifier run is `(?:\w+\s+)*?` rather than one optional visibility
+#: keyword, because a real declaration carries several: `bool public override
+#: auctionOngoing;` matched nothing, so the textbook boolean-flag lifecycle it
+#: declares — the one gating every mint and burn on the target — was invisible
+#: to the very shape that was searched for it. (#3411)
 _BOOL_DECL = re.compile(
-    r"\bbool\s+(?:public|internal|private)?\s*(\w+)\s*[;=]"
-    r"|\bmapping\s*\([^)]*=>\s*bool\s*\)\s*(?:public|internal|private)?\s*(\w+)\s*;",
+    r"\bbool\s+((?:\w+\s+)*?)(\w+)\s*[;=]"
+    r"|\bmapping\s*\([^)]*=>\s*bool\s*\)\s*((?:\w+\s+)*?)(\w+)\s*;",
 )
-#: A field guarded as `> 0` / `!= 0` — the sentinel test.
+#: A field guarded as `> 0` / `!= 0` — the sentinel test. The qualifier is its
+#: own group: `txData.preparedBlockNumber` reads a struct field through a
+#: variable and is a real lifecycle (#3309); a bare `amount` may be a function
+#: parameter, and a require on an argument is input validation (#3411).
 _SENTINEL_GUARD = re.compile(
-    r"\brequire\s*\([^;]*?\b(?:\w+\.)?(\w+)\s*(?:>\s*0|!=\s*0)",
+    r"\brequire\s*\([^;]*?\b(\w+\s*\.\s*)?(\w+)\s*(?:>\s*0|!=\s*0)",
 )
+#: `modifier onlyOpen() { require(!closed); _; }` — a guard lives here as
+#: readily as in a function body, and nothing used to read modifier bodies at
+#: all, so a lifecycle gated by a modifier could not be detected. (#3411)
+_MODIFIER_DECL = re.compile(r"\bmodifier\s+(\w+)\s*(?:\(([^)]*)\))?[^{;]*\{")
 #: The same field being cleared — the completion write.
 _SENTINEL_CLEAR = re.compile(r"\b(\w+)\s*(?:\[[^\]]*\]\s*)*=\s*0\s*;")
 
@@ -124,11 +137,59 @@ class _Bodies:
     rows: list[tuple[str, str]] = field(default_factory=list)
 
 
+def _callables(src: str) -> list[tuple[re.Match[str], str, str]]:
+    """``(decl match, name, body)`` for every function and modifier in *src*."""
+    rows = [(m, m.group(1), _brace_block(src, m.end() - 1))
+            for m in _FUNC_DECL.finditer(src)]
+    rows += [(m, m.group(1), _brace_block(src, m.end() - 1))
+             for m in _MODIFIER_DECL.finditer(src)]
+    return sorted(rows, key=lambda r: r[0].start())
+
+
 def _functions(src: str) -> list[tuple[str, str]]:
     acc = _Bodies()
-    for m in _FUNC_DECL.finditer(src):
-        acc.rows.append((m.group(1), _brace_block(src, m.end() - 1)))
+    for _, name, body in _callables(src):
+        acc.rows.append((name, body))
     return acc.rows
+
+
+def _params(src: str) -> dict[str, set[str]]:
+    """callable name -> the identifiers in its parameter list.
+
+    A ``require(amount > 0)`` on an argument is input validation; a sentinel
+    lifecycle needs a field whose value *persists between calls*. Without this,
+    `sentinel-field` fired on `Basket.mintTo(uint256 amount)` and reported
+    "active (non-zero) to completed (zero)" for a parameter, while the contract's
+    three real boolean lifecycles went undetected. (#3411)
+    """
+    out: dict[str, set[str]] = {}
+    for m, name, _ in _callables(src):
+        names: set[str] = set()
+        for part in (m.group(2) or "").split(","):
+            words = part.split()
+            if len(words) >= 2:
+                names.add(words[-1])
+        out.setdefault(name, set()).update(names)
+    return out
+
+
+def _outside_bodies(src: str) -> str:
+    """*src* with every function and modifier body blanked.
+
+    What survives is where storage lives. Scanning the whole source for a
+    declaration counts locals and interface parameters as storage, which is the
+    other half of the parameter confusion above.
+    """
+    keep: list[str] = []
+    cursor = 0
+    for m, _, body in _callables(src):
+        start = m.end() - 1
+        if start < cursor:            # a nested match inside a body already cut
+            continue
+        keep.append(src[cursor:start])
+        cursor = start + len(body) + 2
+    keep.append(src[cursor:])
+    return "\n".join(keep)
 
 
 def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
@@ -142,23 +203,34 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
     cm = _CONTRACT_DECL.search(src)
     contract = cm.group(1) if cm else ""
     funcs = _functions(src)
+    params = _params(src)
+    storage_text = _outside_bodies(src)
 
     guards: dict[str, list[str]] = {}
     clears: dict[str, list[str]] = {}
     writes: dict[str, list[str]] = {}
     for fname, body in funcs:
+        own_params = params.get(fname, set())
         for g in _SENTINEL_GUARD.finditer(body):
-            guards.setdefault(g.group(1), []).append(fname)
+            qualifier, name = g.group(1), g.group(2)
+            # An unqualified name that is this callable's own parameter is an
+            # argument being validated, not a field with a lifecycle.
+            if not qualifier and name in own_params:
+                continue
+            guards.setdefault(name, []).append(fname)
         for c in _SENTINEL_CLEAR.finditer(body):
             clears.setdefault(c.group(1), []).append(fname)
         for w in re.finditer(r"\b(\w+)\s*(?:\[[^\]]*\]\s*)*=(?!=)", body):
             writes.setdefault(w.group(1), []).append(fname)
 
     mappings = {m.group(2): m.group(1) for m in _MAPPING_DECL.finditer(src)}
+    # Declarations are read from outside function bodies: a local `bool ok = …`
+    # and an interface's `function f(bool flag);` parameter are not storage, and
+    # a lifecycle flag has to persist between calls to be one. (#3411)
     bools = {
-        (m.group(1) or m.group(2))
-        for m in _BOOL_DECL.finditer(src)
-        if (m.group(1) or m.group(2))
+        (m.group(2) or m.group(4))
+        for m in _BOOL_DECL.finditer(storage_text)
+        if (m.group(2) or m.group(4))
     }
 
     out: list[LifecycleShape] = []
@@ -263,6 +335,41 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
                 f"lifecycle" + (" whose name reads as one" if ranked else "")
             ),
         ))
+
+    # 4. boolean-set — two or more flags in one contract are one machine over
+    #    their product, not N independent two-state ones. The interesting
+    #    properties live in the combination: `auctionOngoing` plus `hasBonded`
+    #    has four states, and the bug (a bonded auction the publisher cannot
+    #    abort out of) is only visible in the product space. Emitted alongside
+    #    the individual flags, never instead of them. (#3411)
+    flags = [s for s in out if s.shape == "boolean-flag"]
+    if len(flags) >= 2:
+        names = [s.stateVariable for s in flags]
+        entry = tuple(dict.fromkeys(
+            g for s in flags for g in s.entryGuards))
+        completing = tuple(dict.fromkeys(
+            w for s in flags for w in s.completingWrites))
+        out.append(LifecycleShape(
+            contract=contract, shape="boolean-set",
+            stateVariable=" + ".join(names),
+            file=rel_path,
+            entryGuards=entry,
+            completingWrites=completing,
+            states=tuple(
+                " & ".join(
+                    (n if (i >> k) & 1 else f"!{n}")
+                    for k, n in enumerate(names)
+                )
+                for i in range(2 ** min(len(names), 3))
+            ),
+            note=(
+                f"{len(names)} boolean flags in one contract "
+                f"({', '.join(names)}) form a single machine over their "
+                f"product. Check every combination is reachable and every "
+                f"combination can be left: an unreachable exit from a product "
+                f"state is a permanent lock that neither flag shows on its own"
+            ),
+        ))
     return out
 
 
@@ -277,7 +384,8 @@ def lifecycle_report(shapes: list[LifecycleShape], *, enums_found: int) -> dict:
     by_shape: dict[str, int] = {}
     for s in shapes:
         by_shape[s.shape] = by_shape.get(s.shape, 0) + 1
-    searched = ["enum", "sentinel-field", "mapping-commitment", "boolean-flag"]
+    searched = ["enum", "sentinel-field", "mapping-commitment", "boolean-flag",
+                "boolean-set"]
     return {
         "nonEnumLifecycles": [s.to_dict() for s in shapes],
         "shapesSearched": searched,

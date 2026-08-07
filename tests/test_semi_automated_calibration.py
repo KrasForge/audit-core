@@ -189,10 +189,15 @@ class TestSuggestSeverity:
         result = suggest_severity(pf)
         assert result[0].severitySuggestion == "Critical"
 
-    def test_defaults_to_medium(self):
+    def test_an_underivable_severity_stays_empty(self):
+        # It used to default to Medium, which turned all 30 records 7A could
+        # not grade into Mediums indistinguishable from measured ones. "We
+        # could not derive a severity" and "we derived Medium" are different
+        # statements, and the artefact recorded the second. (#3443)
         pf = [{"findingId": "F-1", "title": "T"}]
         result = suggest_severity(pf)
-        assert result[0].severitySuggestion == "Medium"
+        assert result[0].severitySuggestion == ""
+        assert any("NOT a Medium" in w for w in result[0].calibrationWarnings)
 
     def test_preserves_id_and_title(self):
         pf = [{"findingId": "MY-ID", "title": "My Title", "platformRubric": {"suggestedSeverity": "Low"}}]
@@ -1181,3 +1186,41 @@ class TestKeywordBoundaries:
         assert self._realism("requires an extreme price move") == "unlikely"
         assert self._realism("only in an edge case") == "edge-case"
         assert self._realism("theoretical only") == "edge-case"
+
+
+class TestCalibrationReadsTheUpstreamGrade:
+    """#3443 — 7B consulted the platform rubric and `typicalSeverity` and
+    nothing else, so it agreed with p6 on 15 of 101 and emptied a whole tier."""
+
+    def test_the_upstream_grade_is_recorded(self):
+        [r] = suggest_severity([{
+            "findingId": "F-1", "title": "T",
+            "upstreamSeverity": "High", "typicalSeverity": "High"}])
+        assert r.upstreamSeverity == "High"
+        assert r.severityDelta == 0
+        assert not any("moved this" in w for w in r.calibrationWarnings)
+
+    def test_a_move_is_flagged_with_its_delta(self):
+        [r] = suggest_severity([{
+            "findingId": "F-1", "title": "T",
+            "upstreamSeverity": "Informational", "typicalSeverity": "Critical"}])
+        assert r.severityDelta == 4
+        assert any("moved this 4 tier(s) up" in w for w in r.calibrationWarnings)
+
+    def test_a_refuted_record_is_not_escalated(self):
+        # A record titled "REFUTED reentry path" was promoted to Critical and
+        # became the top of the severity table.
+        [r] = suggest_severity([{
+            "findingId": "F-1",
+            "title": "REFUTED reentry path, recorded so it is not re-derived",
+            "upstreamSeverity": "Informational", "typicalSeverity": "Critical"}])
+        assert r.severitySuggestion == "Informational"
+        assert any("marked refuted" in w for w in r.calibrationWarnings)
+
+    def test_a_refuted_record_can_still_be_downgraded(self):
+        # The guard is one-directional: holding at the upstream grade is about
+        # not PROMOTING a documented non-bug.
+        [r] = suggest_severity([{
+            "findingId": "F-1", "title": "REFUTED: not a DoS",
+            "upstreamSeverity": "High", "typicalSeverity": "Low"}])
+        assert r.severitySuggestion == "Low"

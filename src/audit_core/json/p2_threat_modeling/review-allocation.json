@@ -18,6 +18,7 @@
       "riskDensity": 0.0,
       "funded": false,
       "lane": "",
+      "lanes": [],
       "drivers": []
     }
   ],
@@ -29,6 +30,15 @@
       "risk": 0
     }
   ],
+  "laneCoverage": [
+    {
+      "lane": "",
+      "loci": 0,
+      "funded": 0,
+      "primaryLoci": 0
+    }
+  ],
+  "unfundedLanes": [],
   "deferred": [],
   "coverageLimitation": "",
   "notes": ""

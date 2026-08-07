@@ -393,6 +393,64 @@ class TestConfigureFuzzCampaigns:
         assert foundry.config["fail_on_revert"] is False
 
 
+class TestCryticEnginesAreActuallyRunnable:
+    """#3433 — both engines shell out to crytic-compile and neither ships it,
+    and its foundry backend skips the test dir the harness lives in while
+    `forge clean`ing the sibling Foundry campaign's cache."""
+
+    def _campaigns(self, tmp_path, tools, *, foundry=True):
+        if foundry:
+            (tmp_path / "foundry.toml").write_text('[profile.default]\nsolc = "0.8.7"\n')
+        with patch.object(sat, "which", lambda n: n in tools):
+            return {c.tool: c for c in configure_fuzz_campaigns(
+                tmp_path, {}, [HandlerScaffold(contract="Vault")],
+                output_dir=tmp_path)}
+
+    def test_a_missing_crytic_compile_is_named_not_silent(self, tmp_path):
+        # `which("echidna")` said the lane was ready and the campaign then died
+        # at compile time with nothing recorded.
+        got = self._campaigns(tmp_path, {"echidna", "medusa"})
+        for tool in ("echidna", "medusa"):
+            assert "crytic-compile is not on PATH" in got[tool].missingDependency
+
+    def test_nothing_is_flagged_when_the_dependency_is_present(self, tmp_path):
+        got = self._campaigns(tmp_path, {"echidna", "crytic-compile"})
+        assert got["echidna"].missingDependency == ""
+
+    def test_echidna_gets_the_framework_bypass_on_its_cli(self, tmp_path):
+        got = self._campaigns(tmp_path, {"echidna", "crytic-compile"})
+        cmd = got["echidna"].command
+        assert cmd[0] == "echidna"
+        # echidna owns --solc-args and forwards the rest through --crytic-args.
+        i = cmd.index("--crytic-args")
+        assert "--compile-force-framework solc" in cmd[i + 1]
+        assert "--optimize-runs 1" in cmd[cmd.index("--solc-args") + 1]
+
+    def test_medusa_gets_it_through_its_compilation_config(self, tmp_path):
+        # medusa takes no crytic flags on the CLI; it hands
+        # compilation.platformConfig.args to crytic-compile verbatim.
+        got = self._campaigns(tmp_path, {"medusa", "crytic-compile"})
+        args = got["medusa"].config["compilation"]["platformConfig"]["args"]
+        assert args[:2] == ["--compile-force-framework", "solc"]
+        assert "--solc-args" in args
+        assert got["medusa"].command[:2] == ["medusa", "fuzz"]
+        written = json.loads((tmp_path / "medusa.json").read_text())
+        assert written["compilation"]["platformConfig"]["args"] == args
+
+    def test_a_non_foundry_target_keeps_the_framework_backend(self, tmp_path):
+        # Overriding it on a Hardhat target would lose the remappings, and
+        # neither failure mode this fixes exists there.
+        got = self._campaigns(tmp_path, {"echidna", "medusa", "crytic-compile"},
+                              foundry=False)
+        assert "--crytic-args" not in got["echidna"].command
+        assert got["medusa"].config["compilation"]["platformConfig"]["args"] == []
+
+    def test_the_module_default_config_is_not_mutated(self, tmp_path):
+        # The nested `compilation` dict is as shareable as `fuzzing` was (#1810).
+        self._campaigns(tmp_path, {"medusa", "crytic-compile"})
+        assert _DEFAULT_MEDUSA_CONFIG["compilation"]["platformConfig"]["args"] == []
+
+
 # ── Adversarial mock generation ─────────────────────────────────────────
 
 class TestDetectRelevantMocks:

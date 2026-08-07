@@ -15,7 +15,8 @@
     "repository": "",
     "commit": "",
     "branch": "",
-    "framework": ""
+    "framework": "",
+    "projectRoot": ""
   },
   "inScope": [],
   "outOfScope": [],
@@ -42,6 +43,7 @@
     }
   ],
   "upgradeModel": "",
+  "upgradeSurface": "",
   "severityRubric": "",
   "previousAudits": [
     {

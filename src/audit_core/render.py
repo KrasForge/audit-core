@@ -7,6 +7,28 @@ from collections.abc import Callable
 from audit_core.redact import redact as _redact
 
 
+def _scrub_submission_ids(data: dict, out: str) -> str:
+    """Resolve the pipeline's internal ids out of a submission-view render.
+
+    The submission body is what gets pasted into a platform's form, one finding
+    at a time, so ``F-001`` / ``CAND-002`` / ``Exploit_CAND_002`` point at
+    records the reader has no way to open. The severity-tier labels stay: this
+    view is still a consolidated document with a findings table, which is
+    exactly where a tier index belongs. Same boundary discipline as ``_redact``,
+    one line below it. (#3466)
+    """
+    from audit_core.phases.p8_reporting.submission_ids import (
+        build_alias_map,
+        scrub_submission,
+    )
+
+    findings = (data.get("findings") or []) if isinstance(data, dict) else []
+    informational = (data.get("informationals") or []) if isinstance(data, dict) else []
+    aliases = build_alias_map(
+        [f for f in [*findings, *informational] if isinstance(f, dict)])
+    return scrub_submission(out, aliases, tier_ids=False)
+
+
 def render(artifact_name: str, data: dict) -> str:
     """Return Markdown for *artifact_name*, or ``""`` if no renderer exists.
 
@@ -2948,10 +2970,19 @@ def _render_test_workspace(d: dict) -> str:
     if fuzz:
         parts.append(_h2(f"Fuzz Campaigns ({len(fuzz)})"))
         parts.append(_table(
-            ["Tool", "Targets", "Status"],
+            ["Tool", "Targets", "Status", "Command"],
             [[f.get("tool", ""), ", ".join(f.get("targets", [])[:3]),
-              f.get("status", "")] for f in fuzz],
+              f.get("status", ""),
+              _code(" ".join(f.get("command") or [])) if f.get("command") else ""]
+             for f in fuzz],
         ))
+        # A campaign whose engine is on PATH but whose compiler driver is not is
+        # configured and still cannot compile. Saying so beside the table is
+        # what stops the phase reading as ready. (#3433)
+        for f in fuzz:
+            if f.get("missingDependency"):
+                parts.append(
+                    f"> WARNING: {f.get('tool', '')}: {f['missingDependency']}")
 
     invs = d.get("triagedInvariants", [])
     if invs:
@@ -4109,16 +4140,26 @@ def _render_remediation(d: dict) -> str:
     # because it answers "which of these first", which is the question the fix
     # table leaves open. (#3376)
     priority = [p for p in _as_list(d.get("mitigationPriority")) if isinstance(p, dict)]
+    priority_notes = str(d.get("mitigationPriorityNotes") or "")
     if priority:
         parts.append(_h2("Mitigation Priority (9A.6)"))
+        # `Findings closed` is the column that makes this table actionable, so it
+        # leads. A row that closes nothing no longer reaches here at all. (#3464)
         parts.append(_table(
-            ["Rank", "Guard", "Paths severed", "Top plausibility",
-             "Sole guard for"],
+            ["Rank", "Guard", "Findings closed", "Finding IDs", "Source",
+             "Paths severed", "Top plausibility"],
             [[str(p.get("rank", "")), p.get("guard", ""),
-              str(p.get("pathsSevered", 0)), p.get("topPlausibility", ""),
-              ", ".join(str(s) for s in _as_list(p.get("soleGuardFor")))]
+              str(p.get("findingsClosed", 0)),
+              ", ".join(str(f) for f in _as_list(p.get("findingIds"))),
+              p.get("source", ""), str(p.get("pathsSevered", 0)),
+              p.get("topPlausibility", "")]
              for p in priority],
         ))
+        if priority_notes:
+            parts.append(f"_{priority_notes}_")
+    elif priority_notes:
+        parts.append(_h2("Mitigation Priority (9A.6)"))
+        parts.append(f"_No fix order was emitted. {priority_notes}_")
 
     # 9B — semi-automated fix-diff review, folded in here: the standalone
     # remediation-review.json carries the same block and is intentionally
@@ -4136,7 +4177,11 @@ def _render_remediation(d: dict) -> str:
                 [[r.get("findingId", ""), r.get("fixCategory", ""),
                   r.get("classification", ""),
                   ", ".join(str(x) for x in _as_list(r.get("filesTouched"))[:3]),
-                  "Yes" if r.get("storageLayoutSafe", True) else "No",
+                  # Tri-state: None is "not assessed", and rendering it as
+                  # "Yes" re-asserted the default the producer stopped
+                  # claiming. (#3463)
+                  ("not assessed" if r.get("storageLayoutSafe") is None
+                   else "Yes" if r.get("storageLayoutSafe") else "No"),
                   "Yes" if r.get("suspicious") else "No",
                   "Yes" if r.get("incompleteFix") else "No"] for r in reviews],
             ))
@@ -4532,10 +4577,15 @@ def _render_lane_convergence(d: dict) -> str:
             "the same code and walked past, has the shape of a false positive."
         )
         for c in refute:
+            # The queue is per finding since #3420, so the entry names the
+            # finding and its single lane; `foundByLanes` is the pre-#3420
+            # cluster shape and is still read for an artefact written by an
+            # older run.
+            lane = c.get("lane") or ", ".join(_as_list(c.get("foundByLanes")))
             parts.append(
-                f"- **{c.get('clusterId', '')}** {c.get('file', '')}: "
-                f"{(c.get('title') or '')[:80]} "
-                f"(lane: {', '.join(_as_list(c.get('foundByLanes')))})"
+                f"- **{c.get('findingId') or c.get('clusterId', '')}** "
+                f"{c.get('file', '')}:{c.get('line', '')} "
+                f"{(c.get('title') or '')[:80]} (lane: {lane})"
             )
     return "\n".join(parts)
 
@@ -6252,10 +6302,32 @@ def _render_concolic_seeds(d: dict) -> str:
         f"**Seeds:** {len(_as_list(d.get('seeds')))} | "
         f"**Unreached functions:** {len(_as_list(d.get('uncoveredFunctions')))}"
     )
+    # Which upstream named the unreached set, and which were looked for. The
+    # tool used to read only the p8 dashboard, which a p5 run never has, so
+    # naming the source is what makes the fallback visible. (#3432)
+    seen = _as_list(d.get("coverageSourcesSeen"))
+    if d.get("coverageSource") or seen:
+        parts.append(
+            f"**Unreached set from:** {d.get('coverageSource') or 'nothing'} "
+            f"(looked at: {', '.join(str(s) for s in seen) or 'nothing'})")
     history = _as_list(d.get("coverageHistory"))
     if history:
         parts.append(
             "**Coverage per round:** " + " -> ".join(str(x) for x in history))
+    observations = _as_list(d.get("coverageObservations"))
+    if observations:
+        parts.append(_h2(f"Coverage observations ({len(observations)})"))
+        parts.append(
+            "_One row per DISTINCT upstream measurement. Re-reading a file "
+            "nobody regenerated is not a round, so a plateau is never inferred "
+            "from one that never happened._"
+        )
+        parts.append(_table(
+            ["Measurement", "Source", "Unreached", "Newly reached"],
+            [[o.get("measurementId", ""), o.get("source", ""),
+              str(o.get("uncovered", 0)), str(o.get("reached", 0))]
+             for o in observations if isinstance(o, dict)],
+        ))
     if d.get("skippedReason"):
         parts.append(f"> WARNING: {d['skippedReason']}")
     parts.append(_notes(d))
@@ -6763,11 +6835,21 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                     tag_bits.append(f"<span class='pill tag'>{parts_tag}</span>")
             if tag_bits:
                 parts.append(f"<div class='tags'>{''.join(tag_bits)}</div>")
+            # The cross-tier merge ledger is internal bookkeeping: a list of
+            # source ids the submission reader cannot resolve, and evidence of
+            # how many other candidates the run produced. It stays in the full
+            # and exec views and is dropped from the submission body. (#3466)
             merged = [str(m) for m in (f.get("mergedFrom") or []) if m]
-            if merged:
+            if merged and view != "submission":
                 parts.append(
                     f"<div class='field'><b>Corroborated by:</b> "
                     f"{_esc(', '.join(merged))}</div>"
+                )
+            elif merged:
+                parts.append(
+                    f"<div class='field'><b>Corroborated by:</b> "
+                    f"{len(merged)} independent finding(s) at the same "
+                    f"code locus</div>"
                 )
             # The narrative body, above the root cause. (#1664, #2199)
             if not condensed and f.get("description"):
@@ -6953,4 +7035,7 @@ def render_html(
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return _redact(fn(data, theme=theme, view=view))
+    out = str(_redact(fn(data, theme=theme, view=view)))
+    if view == "submission":
+        out = _scrub_submission_ids(data, out)
+    return out

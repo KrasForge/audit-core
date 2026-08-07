@@ -21,6 +21,7 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _map_platform_severity,
     apply_platform_rubric,
     categorise_impact,
+    is_gradeable,
     lookup_platform_rubric,
     prefill_triage,
     resolve_confidence,
@@ -1535,3 +1536,92 @@ class TestSeverityRubricsWiring:
             assert not (tiers & banned), (
                 f"{platform} rubric emits tiers it does not have: {sorted(tiers & banned)}"
             )
+
+
+class TestTheUpstreamGradeIsRead:
+    """#3442 — 7A re-derived severity from `classification` alone and never read
+    the `severity` it was handed, so a hand-corrected p6 grade was discarded and
+    30 of 101 findings arrived blank."""
+
+    def test_the_upstream_grade_seeds_the_typical_severity(self):
+        [r] = categorise_impact([{"id": "F-1", "severity": "Informational"}])
+        assert r.upstreamSeverity == "Informational"
+        assert r.typicalSeverity == "Informational"
+
+    def test_it_wins_over_the_classification_prior(self):
+        # The classification table is a good prior, not a good sole source: a
+        # deliberate Informational must not be lifted back to the enum default.
+        [r] = categorise_impact([
+            {"id": "F-1", "classification": "theft", "severity": "Informational"}])
+        assert r.typicalSeverity == "Informational"
+
+    def test_the_classification_still_fills_in_when_nothing_arrived(self):
+        [r] = categorise_impact([{"id": "F-1", "classification": "theft"}])
+        assert r.typicalSeverity == "Critical"
+        assert r.upstreamSeverity == ""
+
+    def test_an_unmapped_classification_is_recorded(self):
+        limits: list[str] = []
+        categorise_impact(
+            [{"id": "F-1", "classification": "state-corruption"}], None, limits)
+        assert any("outside the impact table" in n for n in limits)
+        assert any("state-corruption" in n for n in limits)
+
+    def test_a_blank_grade_is_recorded_as_a_default_medium_downstream(self):
+        limits: list[str] = []
+        categorise_impact([{"id": "F-1"}], None, limits)
+        assert any("Mediums by default rather than by judgement" in n
+                   for n in limits)
+
+
+class TestLeadsAreCarriedNotGraded:
+    """#3448 — 18 of 101 graded records were p4 suspicious sites and bare p5
+    invariant names, a 22% inflation of the headline finding count."""
+
+    LEAD_5X = {"id": "CAND-083", "sourcePhase": "5.x", "sourceId": "",
+               "title": "ibRatioNeverZero", "classification": "", "rootCause": "",
+               "impact": ""}
+    LEAD_4S = {"id": "CAND-087", "sourcePhase": "4S",
+               "sourceId": "contracts/Basket.sol",
+               "title": "a very long prose blob", "classification": "",
+               "rootCause": "", "impact": ""}
+    REAL = {"id": "F-001", "classification": "theft", "rootCause": "no check"}
+
+    def test_a_bare_invariant_name_is_not_graded(self):
+        assert is_gradeable(self.LEAD_5X) is False
+
+    def test_a_suspicious_site_with_no_substance_is_not_graded(self):
+        assert is_gradeable(self.LEAD_4S) is False
+
+    def test_a_hand_authored_p5_finding_still_is(self):
+        # CAND-077-NEW1's shape: same lead-ish source, real content.
+        assert is_gradeable({**self.LEAD_5X, "rootCause": "handleFees floors it"})
+
+    def test_an_ordinary_finding_is_unaffected(self):
+        assert is_gradeable(self.REAL) is True
+
+    def test_the_split_is_counted_and_reported(self):
+        limits: list[str] = []
+        got = categorise_impact(
+            [self.LEAD_5X, self.LEAD_4S, self.REAL], None, limits)
+        assert [r.findingId for r in got] == ["F-001"]
+        assert any("carried as LEADS and not graded" in n for n in limits)
+        assert any("CAND-083" in n for n in limits)
+
+
+class TestAnUnknownPlatformIsALimitation:
+    """#3441 — 7A logged `platform ''` at INFO and graded 101 findings anyway."""
+
+    def test_a_blank_platform_is_recorded(self):
+        limits: list[str] = []
+        prep = categorise_impact([{"id": "F-1", "classification": "theft"}])
+        lookup_platform_rubric(prep, {}, limits)
+        assert any("platform is unknown" in n for n in limits)
+        assert any("engagement-source --platform" in n for n in limits)
+
+    def test_a_known_platform_records_nothing(self):
+        limits: list[str] = []
+        prep = categorise_impact([{"id": "F-1", "classification": "theft"}])
+        lookup_platform_rubric(prep, {"engagement": {"platform": "code4rena"}},
+                               limits)
+        assert limits == []

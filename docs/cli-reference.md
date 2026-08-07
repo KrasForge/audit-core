@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 259 subcommands (259 core +
+The complete `audit-core` command surface: 260 subcommands (260 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -413,7 +413,7 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The 72 source-level detectors are the `*-scan` producers that fold
+The 73 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 63 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -446,7 +446,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 `stuck-value-scan`, `conservation-scan`, `effect-scan`
 
 **Storage, EVM semantics & compiler:**
-`storage-scan`, `slot-alias-scan`, `encoding-scan`, `transient-scan`,
+`storage-scan`, `storage-copy-scan`, `slot-alias-scan`, `encoding-scan`, `transient-scan`,
 `blob-scan`, `selfdestruct-scan`,
 `context-hazard-scan`, `pragma-scan`, `unicode-scan`, `randomness-scan`,
 `vrf-scan`, `signature-scan`, `vyper-scan`

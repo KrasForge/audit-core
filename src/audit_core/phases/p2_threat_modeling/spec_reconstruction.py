@@ -10,6 +10,7 @@ spec drift across documentation layers, and extracts formal invariants.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -18,6 +19,17 @@ from audit_core.models import (
     Invariants,
     SpecDriftFinding,
     ThreatModel,
+)
+
+# Shared with `design_model_check`, which harvests state variables out of the
+# very expressions this module writes: both used to ship names the target does
+# not have, and the rule for when the member set is trustworthy belongs in one
+# place. (#3408, #3410)
+from audit_core.phases.p2_threat_modeling.target_surface import (
+    target_members as _target_members,
+)
+from audit_core.phases.p2_threat_modeling.target_surface import (
+    unknown_members,
 )
 
 # p5 is the *consumer* of the ``expression`` field this phase promotes — it
@@ -890,6 +902,89 @@ def _contract_of(custody_entry: str) -> str:
     return Path(head).stem or head
 
 
+#: An invariant reconstructed from the target's own fingerprint, value flow or
+#: actor set, versus one emitted from a protocol-class template. (#3410)
+ORIGIN_DERIVED = "derived"
+ORIGIN_TEMPLATE = "template"
+
+
+def _template(entries: list[InvariantEntry]) -> list[InvariantEntry]:
+    """Mark *entries* as protocol-class boilerplate rather than reconstruction."""
+    for e in entries:
+        e.origin = ORIGIN_TEMPLATE
+    return entries
+
+
+_MEMBER_CALL_RE = re.compile(r"target\.(\w+)\s*\(")
+
+
+def _verified_expression(expression: str, members: set[str]) -> tuple[str, str]:
+    """``(expression, reason)`` — the expression, or ``""`` and why it was dropped.
+
+    A hard-coded ``expression`` is only safe when its precondition is exact. On a
+    target that is not an ERC-4626 vault, ``acc-3`` shipped
+    ``target.convertToAssets(target.totalSupply()) <= target.totalAssets()``,
+    naming three members of which two do not exist — and it was self-sealing,
+    because `apply_invariant_expressions` never overwrites a non-empty
+    expression, so the wrong one could never be corrected through the intended
+    path. An invariant with an *empty* expression is visible as unfinished work
+    and gets asked about; one with a *wrong* expression looks finished and is
+    never re-examined. So an expression naming a member the target does not have
+    is dropped back to prose, where the p2E prepare/apply pass will ask for a
+    real one. Verification is skipped when *members* is empty, which means the
+    member set is unknown rather than empty. (#3410)
+    """
+    missing = unknown_members(expression, members, _MEMBER_CALL_RE)
+    if not missing:
+        return expression, ""
+    return "", (
+        "template expression dropped: the target has no "
+        + ", ".join(missing)
+    )
+
+
+def _finalise_invariants(
+    invariants: Invariants, fingerprint: dict, attack_surface: dict,
+) -> Invariants:
+    """Stamp each invariant's origin and drop expressions the target cannot bear.
+
+    Runs for both the Solidity and the Soroban extraction, so neither can grow a
+    template block that ships unlabelled or an expression that names nothing.
+    (#3410)
+    """
+    buckets = (invariants.accounting, invariants.authorization,
+               invariants.lifecycle, invariants.economic)
+
+    # Everything the template helper did not claim was reconstructed from this
+    # target's own fingerprint, value flow, actors or lifecycle. Stamping the
+    # complement (rather than each site) means a new derived invariant is
+    # labelled correctly by default, and only boilerplate has to say so.
+    for bucket in buckets:
+        for entry in bucket:
+            if not entry.origin:
+                entry.origin = ORIGIN_DERIVED
+
+    members = _target_members(fingerprint, attack_surface)
+    dropped: list[str] = []
+    for bucket in buckets:
+        for entry in bucket:
+            verified, reason = _verified_expression(entry.expression, members)
+            if reason:
+                entry.expression = verified
+                dropped.append(f"{entry.id} ({reason})")
+    if dropped:
+        note = (
+            f"dropped {len(dropped)} template expression(s) naming members this "
+            f"target does not have: " + "; ".join(dropped)
+        )
+        _log(note)
+        invariants.coverageLimitation = (
+            f"{invariants.coverageLimitation} {note}".strip()
+            if invariants.coverageLimitation else note
+        )
+    return invariants
+
+
 def _extract_invariants(
     fingerprint: dict,
     value_flow: dict,
@@ -907,9 +1002,21 @@ def _extract_invariants(
     category = (fingerprint.get("category") or "").lower()
     ercs = [e.lower() for e in fingerprint.get("ercsDetected", [])]
 
-    # Accounting invariants
-    if any("4626" in e for e in ercs) or "vault" in category:
-        accounting.extend([
+    # Accounting invariants.
+    #
+    # Gated on the ERC, never on a category substring. `or "vault" in category`
+    # admitted targets with no 4626 surface at all into a block that then
+    # asserts 4626 semantics: an index/basket protocol described as "vault" —
+    # the nearest taxonomy key it had before #3407 — took 7 of its 25
+    # invariants as 4626 boilerplate, one of them carrying a pre-populated
+    # expression naming `convertToAssets` and `totalAssets`, which the target
+    # does not have. `design_model_check` then harvested those two names out of
+    # the expression and emitted `[](convertToAssets >= totalSupply)`, a formula
+    # over symbols with no referent. One category substring, a contaminated spec
+    # and a contaminated formal model. (#3410)
+    is_erc4626 = any("4626" in e for e in ercs)
+    if is_erc4626:
+        accounting.extend(_template([
             InvariantEntry(
                 id="acc-1",
                 description="token.balanceOf(vault) >= vault.totalAssets()",
@@ -966,10 +1073,42 @@ def _extract_invariants(
                 category="accounting",
                 related=["redeem", "previewRedeem"],
             ),
-        ])
+        ]))
+    elif "vault" in category:
+        # A category of "vault" without the ERC still says something real —
+        # there are shares and there is backing — so it contributes the generic
+        # share-accounting properties, written against no API in particular.
+        # A reviewer (or the p2E expression pass) binds them to the members this
+        # target actually has, which is what the 4626 block presumed. (#3410)
+        accounting.extend(_template([
+            InvariantEntry(
+                id="acc-shares-backed",
+                description=(
+                    "Every share outstanding is backed: the assets the "
+                    "contract custodies are at least the assets its share "
+                    "ledger claims"),
+                category="accounting",
+                related=["deposit", "withdraw", "shares"],
+            ),
+            InvariantEntry(
+                id="acc-shares-supply",
+                description="sum(balanceOf[user]) == totalSupply",
+                category="accounting",
+                related=["mint", "burn", "transfer"],
+            ),
+            InvariantEntry(
+                id="acc-shares-rounding",
+                description=(
+                    "Share/asset conversion rounds in the contract's favour on "
+                    "every path, so no sequence of deposit and withdraw is "
+                    "profitable in itself"),
+                category="accounting",
+                related=["deposit", "withdraw", "rounding"],
+            ),
+        ]))
 
     if "lending" in category:
-        accounting.extend([
+        accounting.extend(_template([
             InvariantEntry(
                 id="acc-4",
                 description="totalAssets >= totalDebt + reserves",
@@ -988,7 +1127,7 @@ def _extract_invariants(
                 category="accounting",
                 related=["liquidation", "bonus"],
             ),
-        ])
+        ]))
 
     # Name the custodian this target actually has. The description used to be a
     # fixed string over `user_claims` and `token`, neither of which is a symbol
@@ -1116,14 +1255,18 @@ def _extract_invariants(
                 related=[st],
             ))
 
-    # Economic invariants
-    if any("4626" in e for e in ercs) or "vault" in category:
-        economic.append(InvariantEntry(
+    # Economic invariants. Share-price monotonicity is a real property of any
+    # share-issuing contract, so unlike the accounting block this one keeps the
+    # category half of the gate — it just stops naming `totalAssets` on a target
+    # that has no such member. (#3410)
+    if is_erc4626 or "vault" in category:
+        economic.extend(_template([InvariantEntry(
             id="econ-share-price",
             description="Share price is monotonically non-decreasing (absent loss events)",
             category="economic",
-            related=["deposit", "withdraw", "totalAssets"],
-        ))
+            related=(["deposit", "withdraw", "totalAssets"] if is_erc4626
+                     else ["deposit", "withdraw", "share-price"]),
+        )]))
 
     fee_points = value_flow.get("feeExtractionPoints", [])
     if fee_points:
@@ -1206,6 +1349,7 @@ def run_spec_reconstruction(
         invariants = _extract_invariants(
             fingerprint, value_flow, actors, existing_tm, attack_surface
         )
+    invariants = _finalise_invariants(invariants, fingerprint, attack_surface)
 
     # Scribble docgen and Bulloak BTT spec-coverage checks (Solidity only)
     if not skip_tools and not is_soroban:

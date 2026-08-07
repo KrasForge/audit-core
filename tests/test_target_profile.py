@@ -519,10 +519,17 @@ def test_merkle_airdrop_not_classified_as_zk(tmp_path: Path) -> None:
     # A stock OpenZeppelin MerkleProof airdrop/allowlist contains no proof system
     # at all, but ``merkle_?proof`` sat in the zk alternation and was the only
     # pattern that hit, so it classified as 'zk'. (#2877)
+    #
+    # It classified as "" for the two years after that, because the taxonomy had
+    # no word for a distributor — the assertion below used to be `== ""`. That
+    # was the #2877 fix landing on a vocabulary gap, not the intended answer:
+    # `airdrop-distribution` is now a first-class type, so the contract is
+    # classified as what it is. What #2877 pinned — a Merkle proof is not a ZK
+    # proof — is asserted directly. (#3407)
     _write(tmp_path / "src" / "MerkleDistributor.sol", _MERKLE_DISTRIBUTOR)
     scope = {"target": {"framework": "foundry"},
              "inScope": ["src/MerkleDistributor.sol"]}
-    assert detect_protocol_type(tmp_path, scope) == ""
+    assert detect_protocol_type(tmp_path, scope) == "airdrop-distribution"
 
 
 def test_merkle_airdrop_gets_no_zk_objectives(tmp_path: Path) -> None:
@@ -533,8 +540,12 @@ def test_merkle_airdrop_gets_no_zk_objectives(tmp_path: Path) -> None:
     scope = {"target": {"framework": "foundry"},
              "inScope": ["src/MerkleDistributor.sol"]}
     profile = run_target_profile(tmp_path, scope)
-    assert profile.protocolType == ""
-    assert profile.priorityObjectives == []
+    assert profile.protocolType != "zk"
+    assert profile.priorityObjectives != ["1", "5", "9", "11"]
+    # …and it is no longer objective-less either: a distributor's own objectives
+    # (double-claim, proof forgery, claim ordering) now reach the review lanes.
+    assert profile.priorityObjectives == ["1", "4", "5", "7"]
+    assert profile.coverageLimitation == ""
 
 
 def test_merkle_mentions_do_not_outvote_real_classification(tmp_path: Path) -> None:
@@ -778,3 +789,151 @@ def test_run_target_profile_writes_nothing_to_output_dir(tmp_path: Path) -> None
         tmp_path, {"inScope": ["src/Vault.sol"]}, output_dir=out)
     assert profile.protocolType == "vault"
     assert list(out.iterdir()) == []
+
+
+# ── #3407: the taxonomy covers the protocol space, and a miss is loud ───────
+
+
+def test_the_kuiper_repro_resolves(tmp_path: Path) -> None:
+    # The reported repro verbatim: an index/basket protocol described the way a
+    # human describes it used to yield priorityObjectives: [] in silence, and the
+    # operator's only workaround was to mislabel it `vault`.
+    profile = run_target_profile(
+        tmp_path, {}, protocol_type="asset management / index")
+    assert profile.protocolType == "asset-management"
+    assert profile.priorityObjectives == ["1", "3", "5", "6"]
+    assert profile.coverageLimitation == ""
+
+
+def test_free_text_synonyms_resolve_to_the_taxonomy() -> None:
+    from audit_core.phases.p0_scoping.target_profile import (
+        normalise_protocol_type,
+    )
+
+    assert normalise_protocol_type("DEX") == "amm"
+    assert normalise_protocol_type("Perp DEX") == "perpetuals"
+    assert normalise_protocol_type("money market") == "lending"
+    assert normalise_protocol_type("ERC-4626 vault") == "vault"
+    assert normalise_protocol_type("liquid staking (LST)") == "liquid-staking"
+    assert normalise_protocol_type("ERC-4337 smart accounts") == (
+        "account-abstraction")
+    assert normalise_protocol_type("index fund") == "asset-management"
+
+
+def test_the_longest_alias_wins_a_compound_phrase() -> None:
+    # "asset-management-index" contains both `asset-management` and `index`;
+    # resolving to the shorter one would be an accident of iteration order.
+    from audit_core.phases.p0_scoping.target_profile import (
+        normalise_protocol_type,
+    )
+
+    assert normalise_protocol_type("asset management / index") == (
+        "asset-management")
+
+
+def test_an_unrecognised_override_names_the_vocabulary(tmp_path: Path) -> None:
+    profile = run_target_profile(tmp_path, {}, protocol_type="quantum widgets")
+    assert profile.priorityObjectives == []
+    # The caller's own words survive — the tool does not quietly rewrite them.
+    assert profile.protocolType == "quantum widgets"
+    assert "not in the taxonomy" in profile.coverageLimitation
+    assert "asset-management" in profile.coverageLimitation
+
+
+def test_a_failed_auto_detection_is_recorded_as_a_gap(tmp_path: Path) -> None:
+    # The composed failure from the report: detection finds nothing AND the
+    # caller passes nothing, so the profile is empty but still reports success.
+    profile = run_target_profile(tmp_path, {})
+    assert profile.protocolType == ""
+    assert profile.priorityObjectives == []
+    assert "could not be detected" in profile.coverageLimitation
+    assert "not a property of the target" in profile.coverageLimitation
+
+
+def test_every_taxonomy_key_maps_to_real_attacker_objectives() -> None:
+    # The objective IDs are the 1..12 attack checklist p4 runs
+    # (`semi_automated_review._OBJECTIVES`); a key mapping to an ID outside it,
+    # or to nothing, would route a whole protocol class at a lane that does not
+    # exist.
+    from audit_core.phases.p0_scoping.target_profile import (
+        PROTOCOL_TYPES,
+        map_priority_objectives,
+    )
+    from audit_core.phases.p4_manual_review.semi_automated_review import (
+        _OBJECTIVES,
+    )
+
+    valid = {n for n, _ in _OBJECTIVES}
+    for key in PROTOCOL_TYPES:
+        objectives = map_priority_objectives(key)
+        assert objectives, f"{key} maps to no attacker objectives"
+        assert set(objectives) <= valid, f"{key} maps outside the checklist"
+
+
+def test_every_detection_pattern_has_a_taxonomy_entry() -> None:
+    # A pattern that classifies a target into a key with no objective mapping
+    # would reintroduce the silent-empty by another door.
+    from audit_core.phases.p0_scoping.target_profile import (
+        _OBJECTIVE_MAP,
+        _PROTOCOL_PATTERNS,
+    )
+
+    assert {name for name, _ in _PROTOCOL_PATTERNS} <= set(_OBJECTIVE_MAP)
+
+
+def test_every_alias_resolves_to_a_taxonomy_key() -> None:
+    from audit_core.phases.p0_scoping.target_profile import (
+        _OBJECTIVE_MAP,
+        _PROTOCOL_ALIASES,
+    )
+
+    assert set(_PROTOCOL_ALIASES.values()) <= set(_OBJECTIVE_MAP)
+
+
+def test_the_new_classes_are_detected_from_source(tmp_path: Path) -> None:
+    cases = {
+        "asset-management": "contract C { function publishNewIndex() external {}"
+                            " uint256 ibRatio; address[] basketTokens; }",
+        "restaking": "import {IDelegationManager} from 'e/IDelegationManager.sol';"
+                     " contract C { function registerOperatorToAVS() external {} }",
+        "perpetuals": "contract C { uint256 fundingRate;"
+                      " function openPosition() external {}"
+                      " function closePosition() external {} }",
+        "account-abstraction": "contract C { function validateUserOp() external {}"
+                               " function executeUserOp() external {} }",
+        "nft": "import {ERC721} from 'oz/ERC721.sol';"
+               " contract C is ERC721 { function tokenURI() public {}"
+               " function _safeMint() internal {} }",
+        "payments-streaming": "contract C { function createStream() external {}"
+                              " function cancelStream() external {}"
+                              " uint256 ratePerSecond; }",
+        "wallet-multisig": "contract C { function execTransaction() external {}"
+                           " function confirmTransaction() external {}"
+                           " function checkNSignatures() internal {} }",
+        "rwa": "import {ICompliance} from 'erc3643/ICompliance.sol';"
+               " contract C { function forcedTransfer() external {} }",
+    }
+    for expected, source in cases.items():
+        repo = tmp_path / expected
+        _write(repo / "src" / "C.sol", source)
+        assert detect_protocol_type(repo, {"inScope": ["src/C.sol"]}) == expected
+
+
+def test_a_price_feed_read_does_not_outrank_the_real_protocol(
+    tmp_path: Path,
+) -> None:
+    # `oracle` sits last in the specificity ranking because nearly every DeFi
+    # protocol reads a feed; the tokens are evidence of an oracle only when
+    # nothing more specific outscores them.
+    _write(tmp_path / "src" / "Lend.sol", """
+        import {AggregatorV3Interface} from 'chainlink/AggregatorV3Interface.sol';
+        contract L {
+            function borrow() external {}
+            function repay() external {}
+            function liquidate() external {}
+            uint256 healthFactor;
+            function price() internal { feed.latestRoundData(); }
+        }
+    """)
+    assert detect_protocol_type(
+        tmp_path, {"inScope": ["src/Lend.sol"]}) == "lending"

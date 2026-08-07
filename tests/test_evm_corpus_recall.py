@@ -74,6 +74,15 @@ CASES: list[RecallCase] = [
         'require(answer > 0, "invalid price");',
         'require(answer != 0, "invalid price");',
         "oracle-scan", "stale-oracle"),
+    # storage-copy-scan: the withdrawal is taken as a `storage` reference, so
+    # `w.completed = true` lands in storage; take it as `memory` instead and the
+    # completion flag is written to a copy that is thrown away, leaving every
+    # queued withdrawal completable again. (#3418)
+    RecallCase(
+        "storage-copy-scan",
+        "Withdrawal storage w = queuedWithdrawals[root_];",
+        "Withdrawal memory w = queuedWithdrawals[root_];",
+        "storage-copy-scan", "storage-copy-discarded-write"),
     # access-scan: the price-feed setter is onlyOwner; delete the modifier and a
     # privileged setter is reachable by anyone.
     RecallCase(

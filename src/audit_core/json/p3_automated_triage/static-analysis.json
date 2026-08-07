@@ -73,5 +73,14 @@
     ]
   },
   "notes": "",
-  "degraded": false
+  "degraded": false,
+  "degradedTools": [
+    {
+      "tool": "",
+      "status": "",
+      "returnCode": 0,
+      "findings": 0,
+      "reason": ""
+    }
+  ]
 }

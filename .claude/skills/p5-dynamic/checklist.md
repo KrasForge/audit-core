@@ -32,7 +32,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
 - [ ] `two_instance_harness` — Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
 
-## External binaries this phase invokes (20)
+## External binaries this phase invokes (21)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -41,6 +41,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - [ ] `cargo-fuzz` (cargo-fuzz) — install: `cargo install cargo-fuzz`
 - [ ] `certoraRun` (Certora) — install: `pipx install certora-cli   (needs CERTORAKEY)`
+- [ ] `crytic-compile` (crytic-compile) — install: `pipx install crytic-compile   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `fuzz-utils` (fuzz-utils) — install: `pipx install fuzz-utils`

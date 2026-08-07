@@ -232,8 +232,16 @@ def test_mock_source_does_not_shadow_the_real_contract():
         Path("."), [("src/Vault.sol", real), ("test/mocks/Vault.sol", mock)])
     checkable = [c for c in res.candidateInvariants if c.machineCheckable]
     assert checkable, "the real source must still bind machine-checkable expressions"
-    assert all("totalAssets" in c.expression or "convert" in c.expression
-               for c in checkable if c.contract == "Vault")
+    vault = [c for c in checkable if c.contract == "Vault"]
+    # The vault getters only the REAL source declares are what got bound.
+    assert any("totalAssets" in c.expression or "convert" in c.expression
+               for c in vault)
+    # Every expression references a getter of the real source; the mock declares
+    # only `nothing()`, so nothing may be bound against it. (The `balanceOf` in
+    # the ERC20 supply bound comes from the `ERC4626` base, which #3431 made a
+    # precondition — it is inherited by the real contract, not taken from the
+    # mock.)
+    assert not any("nothing" in c.expression for c in vault)
 
 
 def test_nameless_source_creates_no_empty_key():
@@ -501,3 +509,137 @@ class TestDerivationTargetsRealContracts:
              "pragma solidity 0.8.7;\ncontract Migrations { uint256 public last; }"),
         ])
         assert contracts == []
+
+
+# The Kuiper shape (Code4rena 2021-09): an ERC20 share token minted against a
+# weighted basket of other ERC20s, denominated by a backing ratio. It declares
+# no vault standard and inherits its token getters, so before #3431 it matched
+# no classifier and exposed no getter — three contracts read, zero facts out,
+# and `derive_invariants` reported `no-target` on a target `incentive_sim`
+# typed `vault` in the same phase.
+BASKET = """
+pragma solidity ^0.8.20;
+contract Basket is IBasket, ERC20Upgradeable {
+    address[] public tokens;
+    uint256[] public weights;
+    uint256 public ibRatio;
+
+    function mint(uint256 amount) external {
+        for (uint256 i = 0; i < tokens.length; i++) {
+            IERC20(tokens[i]).transferFrom(msg.sender, address(this), amount);
+        }
+        _mint(msg.sender, amount);
+    }
+
+    function burn(uint256 amount) external {
+        _burn(msg.sender, amount);
+        for (uint256 i = 0; i < tokens.length; i++) {
+            IERC20(tokens[i]).transfer(msg.sender, amount);
+        }
+    }
+}
+"""
+
+
+class TestTokenisedBasketIsAVaultShape:
+    """#3431 — the three structural halves, not a declared standard."""
+
+    def _facts(self, source=BASKET, fingerprint=None):
+        facts, _srcs, contracts = extract_facts(
+            [("contracts/Basket.sol", source)], fingerprint)
+        return {(name, args) for name, args in facts}, contracts
+
+    def test_an_inherited_erc20_base_types_the_contract(self):
+        # `\\bERC20\\b` does not match `ERC20Upgradeable` (the trailing `U` is a
+        # word char), so the contract typed as nothing at all.
+        facts, contracts = self._facts()
+        assert contracts == ["Basket"]
+        assert ("is_erc20", ("Basket",)) in facts
+
+    def test_inherited_getters_are_preconditions(self):
+        # `_has_getter` is body-scoped, so `totalSupply`/`balanceOf` looked
+        # absent and every getter-gated rule stayed unfired.
+        facts, _ = self._facts()
+        assert ("has_getter", ("Basket", "totalSupply")) in facts
+        assert ("has_getter", ("Basket", "balanceOf")) in facts
+        # ...but the bases declare no vault getter, so this stays absent rather
+        # than vouching for a call that would not compile.
+        assert ("has_getter", ("Basket", "convertToAssets")) not in facts
+
+    def test_the_basket_shape_is_recognised(self):
+        facts, _ = self._facts()
+        assert ("is_tokenised_basket", ("Basket",)) in facts
+
+    def test_a_plain_erc20_is_not_a_basket(self):
+        # No custody of a token set: a share token alone is not vault-shaped.
+        plain = ("pragma solidity ^0.8.20;\ncontract Tok is ERC20Upgradeable {\n"
+                 "    uint256 public ibRatio;\n"
+                 "    function f() external {}\n}\n")
+        facts, _ = self._facts(plain)
+        assert ("is_erc20", ("Tok",)) in facts
+        assert ("is_tokenised_basket", ("Tok",)) not in facts
+
+    def test_a_token_sink_with_no_ratio_is_not_a_basket(self):
+        no_ratio = BASKET.replace("    uint256 public ibRatio;\n", "")
+        facts, _ = self._facts(no_ratio)
+        assert ("is_tokenised_basket", ("Basket",)) not in facts
+
+    def test_the_p1_category_supplies_an_unrecognised_ratio_name(self):
+        # `incentive_sim` reads `fingerprint.category` and typed this `vault`.
+        # A protocol-specific ratio name is a gap in the vocabulary, not
+        # evidence the contract is not vault-shaped.
+        odd = BASKET.replace("ibRatio", "kuiperBackingScalar")
+        facts, _ = self._facts(odd)
+        assert ("is_tokenised_basket", ("Basket",)) not in facts
+        facts, _ = self._facts(odd, {"category": "index-fund vault"})
+        assert ("is_tokenised_basket", ("Basket",)) in facts
+
+    def test_the_p1_category_alone_does_not_type_a_contract(self):
+        facts, _ = self._facts(
+            "pragma solidity ^0.8.20;\ncontract Gov { function vote() external {} }",
+            {"category": "vault"})
+        assert ("is_tokenised_basket", ("Gov",)) not in facts
+
+    def test_the_derivation_produces_candidates(self, tmp_path):
+        result = run_invariant_derivation(
+            tmp_path, [("contracts/Basket.sol", BASKET)]).to_dict()
+        assert result["status"] != "no-target"
+        assert result["factsExtracted"] > 0
+        ids = {c["id"] for c in result["candidateInvariants"]}
+        # the basket's own property, the vault-family inflation target it
+        # inherits from `is_vault`, and the ERC20 bound the inherited getters
+        # unlocked
+        assert "basket_index_ratio_positive" in ids
+        assert "vault_inflation_first_depositor" in ids
+        assert "erc20_balance_within_supply" in ids
+
+    def test_the_ratio_property_is_machine_checkable(self, tmp_path):
+        result = run_invariant_derivation(
+            tmp_path, [("contracts/Basket.sol", BASKET)]).to_dict()
+        [ratio] = [c for c in result["candidateInvariants"]
+                   if c["id"] == "basket_index_ratio_positive"]
+        assert ratio["machineCheckable"] is True
+        assert ratio["expression"] == "target.ibRatio() > 0"
+
+
+class TestNoTargetSaysWhy:
+    """#3431 — an empty derivation must not read the same for two causes."""
+
+    def test_nothing_readable_is_distinguished_from_nothing_recognised(
+            self, tmp_path):
+        interfaces = run_invariant_derivation(
+            tmp_path,
+            [("contracts/IThing.sol",
+              "pragma solidity 0.8.7;\ninterface IThing { function f() external; }")],
+        ).to_dict()
+        assert interfaces["status"] == "no-target"
+        assert "no instantiable contract" in interfaces["notes"]
+
+        unknown = run_invariant_derivation(
+            tmp_path,
+            [("contracts/Thing.sol",
+              "pragma solidity 0.8.7;\ncontract Thing { function f() external {} }")],
+        ).to_dict()
+        assert unknown["status"] == "no-target"
+        assert "Thing" in unknown["notes"]
+        assert "shape vocabulary" in unknown["notes"]

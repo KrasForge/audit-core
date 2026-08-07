@@ -3,6 +3,7 @@
     {
       "findingId": "",
       "title": "",
+      "upstreamSeverity": "",
       "impactCategory": "",
       "typicalSeverity": "",
       "impactFloor": "",
@@ -49,5 +50,6 @@
         "rationale": []
       }
     }
-  ]
+  ],
+  "coverageLimitations": []
 }

@@ -170,3 +170,170 @@ class TestLifecycleReviewConsumesThem:
              "exitFunctions": ["close"]},
         ]}
         assert run_lifecycle_review(attack_surface)["stateCount"] == 1
+
+
+# ── #3411: bool storage lifecycles, and no more parameter false-positives ───
+
+# The reported target's real shape (Kuiper, C4 2021-09): three boolean-flag
+# lifecycles declared in plain sight, and a `require(amount > 0)` on a function
+# parameter that the sentinel shape claimed instead.
+_AUCTION = """
+contract Auction {
+    bool public override auctionOngoing;
+    bool public override hasBonded;
+    bool public override initialized;
+
+    function initialize(address basket_, address factory_) public override {
+        require(!initialized);
+        initialized = true;
+    }
+
+    function startAuction() public override {
+        require(!auctionOngoing);
+        auctionOngoing = true;
+    }
+
+    function bondForRebalance() public override {
+        require(auctionOngoing);
+        require(!hasBonded);
+        hasBonded = true;
+    }
+
+    function settleAuction() public override {
+        require(auctionOngoing);
+        require(hasBonded);
+        auctionOngoing = false;
+    }
+}
+"""
+
+_BASKET = """
+contract Basket {
+    function mintTo(uint256 amount, address to) public {
+        require(amount > 0);
+        _mint(to, amount);
+    }
+
+    function burn(uint256 amount) public {
+        require(amount > 0);
+        _burn(msg.sender, amount);
+    }
+}
+"""
+
+
+class TestBooleanStorageLifecycles:
+    def _by_var(self, source: str) -> dict:
+        return {s.stateVariable: s
+                for s in find_lifecycle_shapes(source, "contracts/C.sol")}
+
+    def test_a_bool_declared_with_several_modifiers_is_found(self):
+        # `bool public override auctionOngoing;` matched nothing: the
+        # declaration pattern allowed exactly one optional visibility keyword,
+        # so the shape that was searched for could not see the shape that was
+        # there.
+        shapes = self._by_var(_AUCTION)
+        assert {"auctionOngoing", "hasBonded", "initialized"} <= set(shapes)
+        for name in ("auctionOngoing", "hasBonded", "initialized"):
+            assert shapes[name].shape == "boolean-flag"
+
+    def test_the_flags_carry_their_guards_and_completing_writes(self):
+        shapes = self._by_var(_AUCTION)
+        ongoing = shapes["auctionOngoing"]
+        assert "startAuction" in ongoing.completingWrites
+        assert {"bondForRebalance", "settleAuction"} <= set(ongoing.entryGuards)
+
+    def test_a_require_on_a_parameter_is_not_a_lifecycle(self):
+        # `amount` is a function parameter with a non-zero require. "active
+        # (non-zero) to completed (zero)" is not a state machine; it is input
+        # validation — and it was the *only* thing this producer reported.
+        assert "amount" not in self._by_var(_BASKET)
+
+    def test_a_struct_field_read_through_a_qualifier_still_qualifies(self):
+        # The #3309 case must keep working: the parameter exclusion is on bare
+        # names, and `txData.preparedBlockNumber` is not one.
+        source = """
+        contract T {
+            function fulfill(TxData calldata txData, uint256 amount) external {
+                require(txData.preparedBlockNumber > 0);
+                variantTransactionData[d] = hash(amount, expiry, 0);
+            }
+            function cancel(TxData calldata txData) external {
+                require(txData.preparedBlockNumber > 0);
+                variantTransactionData[d] = hash(amount, expiry, 0);
+            }
+        }
+        """
+        assert "preparedBlockNumber" in self._by_var(source)
+
+    def test_a_local_bool_is_not_storage(self):
+        source = """
+        contract C {
+            function f() external {
+                bool ok = true;
+                require(ok);
+            }
+        }
+        """
+        assert "ok" not in self._by_var(source)
+
+    def test_a_guard_inside_a_modifier_counts(self):
+        source = """
+        contract C {
+            bool public closed;
+            modifier whenOpen() { require(!closed); _; }
+            function close() external whenOpen { closed = true; }
+        }
+        """
+        assert "closed" in self._by_var(source)
+
+    def test_paired_flags_become_one_machine_over_their_product(self):
+        # The unreachable-abort bug is only visible in the product space, so the
+        # combination is emitted as its own shape alongside the individual flags.
+        shapes = find_lifecycle_shapes(_AUCTION, "contracts/Auction.sol")
+        product = [s for s in shapes if s.shape == "boolean-set"]
+        assert len(product) == 1
+        assert "auctionOngoing" in product[0].stateVariable
+        assert "hasBonded" in product[0].stateVariable
+        assert len(product[0].states) >= 4
+
+    def test_the_searched_shapes_name_the_product_shape_too(self):
+        report = lifecycle_report([], enums_found=0)
+        assert "boolean-set" in report["shapesSearched"]
+
+
+class TestDetectedLifecyclesReachAConsumer:
+    def test_a_non_enum_lifecycle_is_promoted_into_machines(self, tmp_path):
+        # `machines: []` meant design_model_check got nothing from
+        # actions_from_state_machine and fell back to bare function names, which
+        # carry no guards and no effects. A detected lifecycle that reaches no
+        # consumer is equivalent to not detecting it. (#3411)
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            run_state_machine_analysis,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Auction.sol").write_text(_AUCTION)
+        report = run_state_machine_analysis(tmp_path)
+
+        assert report.machines, "a detected lifecycle must become a machine"
+        by_var = {m.stateVariable: m for m in report.machines}
+        assert "auctionOngoing" in by_var
+        assert by_var["auctionOngoing"].shape == "boolean-flag"
+        assert by_var["auctionOngoing"].transitions
+        assert report.totalTransitionsExtracted > 0
+
+    def test_the_promoted_machine_keeps_its_shape_label(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            run_state_machine_analysis,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Auction.sol").write_text(_AUCTION)
+        report = run_state_machine_analysis(tmp_path)
+        assert {m.shape for m in report.machines} <= {
+            "boolean-flag", "boolean-set", "sentinel-field",
+            "mapping-commitment"}
+        # …and the side field still carries the same lifecycles, so nothing that
+        # read `nonEnumLifecycles` regresses.
+        assert report.nonEnumLifecycles

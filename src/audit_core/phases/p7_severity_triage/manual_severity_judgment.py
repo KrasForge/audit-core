@@ -17,7 +17,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.exploit_chaining import severity_rank
+from audit_core.exploit_chaining import canonical_severity, severity_rank
 from audit_core.models import (
     TriagedEconomics,
     TriagedFinding,
@@ -225,8 +225,19 @@ _IMPACT_ENUMS = (
 
 
 def _norm_sev(sev: str) -> str:
-    """Normalise a severity label to the canonical lowercase form."""
-    return (sev or "").strip().lower()
+    """Normalise a severity label to the canonical lowercase form.
+
+    The docstring always claimed "canonical"; the body only lowercased, so
+    `info` survived beside `informational` as a second bucket -- and `info` is
+    off this module's ladder entirely, which put four findings graded at the
+    lowest VALID tier into the same class as `qa` and `invalid` (the labels
+    #2213/#2217 deliberately excluded as below the reporting bar). They could
+    not satisfy the chain-escalation rule, were skipped by the trusted-role
+    ceiling's rank comparison, and any `max` over ranks dropped them. The alias
+    table lives beside the canonical ladder in `exploit_chaining` so p4's write
+    path, `validate` and this module cannot disagree. (#3449)
+    """
+    return canonical_severity(sev)
 
 
 # Prose → enum, inverted from 7A's own label table so the two cannot drift.

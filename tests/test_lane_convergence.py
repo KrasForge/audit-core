@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audit_core.phases.p4_manual_review.lane_convergence import (
+    LINE_WINDOW,
     build_convergence,
     cluster_findings,
     mechanism_signature,
@@ -201,8 +202,12 @@ class TestRankingAndRefutation:
         assert ranks[cancel["clusterId"]] < ranks[singleton["clusterId"]]
 
     def test_singleton_high_severity_routed_to_refutation(self) -> None:
+        # The queue is per FINDING now, not per cluster: derived per cluster it
+        # came back empty on a run with four genuine single-lane High/Criticals,
+        # because everything had collapsed into a handful of whole-file buckets
+        # and nothing was ever single-lane. (#3420)
         result = build_convergence(CANCEL_BUG + SINGLETON, lanes_dispatched=7)
-        refuted = {c["findingIds"][0] for c in result["refutationQueue"]}
+        refuted = {c["findingId"] for c in result["refutationQueue"]}
         assert refuted == {"F-020"}
         assert result["queue"][-1]["action"] == "refute"
 
@@ -294,3 +299,143 @@ class TestArtifactRoundTrip:
         result = run_lane_convergence(out)
         assert result["summary"]["findings"] == 0
         assert (out / "lane-convergence.json").is_file()
+
+
+# ── #3420: a cluster is a locus, not a file ─────────────────────────────────
+
+
+def _finding(fid, lane, line, title, severity="high", description=""):
+    return {"id": fid, "lane": lane, "file": "Auction.sol", "line": line,
+            "title": title, "severity": severity, "description": description}
+
+
+class TestAClusterIsALocusNotAFile:
+    def test_findings_do_not_chain_across_a_file(self):
+        # `near` compared against ANY member, so a cluster walked a 151-line
+        # contract in LINE_WINDOW steps: one cluster spanned lines 34 to 146,
+        # absorbed 31 findings and mixed 12 mechanisms, and was reported as a
+        # single 7-way convergence.
+        rows = [
+            _finding(f"F-{i:03d}", f"lane-{i}", 34 + i * 20, "reentrancy risk",
+                     description="external call before state write")
+            for i in range(6)
+        ]
+        clusters = cluster_findings(rows)
+        spans = [c["lineSpan"][1] - c["lineSpan"][0] for c in clusters]
+        assert max(spans) <= 2 * LINE_WINDOW
+        assert len(clusters) > 1, "everything collapsed into one bucket again"
+
+    def test_two_lanes_reading_one_function_for_different_reasons_stay_apart(self):
+        # Two lanes reading `settleAuction` for reentrancy and for bond
+        # economics are not corroborating each other; they are two independent
+        # findings that happen to share an address.
+        rows = [
+            _finding("F-001", "reentrancy-composition", 120,
+                     "reentrancy in settleAuction",
+                     description="external call before the state write"),
+            _finding("F-002", "accounting", 122, "rounding in settleAuction",
+                     description="rounding favours the caller"),
+        ]
+        clusters = cluster_findings(rows)
+        assert len(clusters) == 2
+        assert all(c["convergence"] == 1 for c in clusters)
+
+    def test_a_mechanismless_finding_needs_the_stronger_locus_signal(self):
+        # An unrecognised wording is not evidence two findings differ, but it is
+        # not evidence they agree either. Merging on line proximity alone is how
+        # mechanism-less rows chained a cluster across a file.
+        rows = [
+            _finding("F-001", "business-logic", 100, "something is off here"),
+            _finding("F-002", "accounting", 104, "another thing entirely"),
+        ]
+        assert len(cluster_findings(rows)) == 2
+        # …and with the same resolved function they do merge.
+        merged = cluster_findings(
+            rows, function_of={"F-001": "settleAuction", "F-002": "settleAuction"})
+        assert len(merged) == 1
+
+    def test_a_degenerate_cluster_is_reported_as_one(self):
+        # 12 distinct mechanisms in one cluster is itself proof the cluster is
+        # wrong; reporting it as a high-confidence convergence score is worse
+        # than reporting nothing.
+        rows = [
+            _finding("F-001", "a", 100, "reentrancy", description="reentrancy"),
+            _finding("F-002", "b", 101, "rounding", description="rounding error"),
+            _finding("F-003", "c", 102, "front-run", description="front-running"),
+            _finding("F-004", "d", 103, "overflow", description="overflow"),
+            _finding("F-005", "e", 104, "access", description="missing access control"),
+        ]
+        fn = {f"F-{i:03d}": "settleAuction" for i in range(1, 6)}
+        result = build_convergence(rows, function_of=fn, lanes_dispatched=7)
+        degenerate = [c for c in result["clusters"] if c.get("degenerate")]
+        if degenerate:
+            assert result["summary"]["degenerateClusters"] == len(degenerate)
+            assert any("clustering artefact" in n
+                       for n in result["summary"]["notes"])
+
+
+class TestTheRefutationQueueIsNeverSilentlyEmpty:
+    def test_a_single_lane_high_survives_sharing_a_cluster(self):
+        # This is the whole point: derived per cluster, a single-lane High that
+        # shares a file with a well-corroborated finding was never queued. That
+        # is a silent false negative in a safety check, failing in the direction
+        # that produces over-confident findings.
+        corroborated = [
+            _finding("F-001", "accounting", 100, "double payout",
+                     description="double payout on cancel"),
+            _finding("F-002", "mev-ordering", 101, "double payout",
+                     description="double payout on cancel"),
+            _finding("F-003", "business-logic", 102, "double payout",
+                     description="double payout on cancel"),
+        ]
+        lone = [_finding("F-020", "reentrancy-composition", 103,
+                         "reentrancy in the same function",
+                         severity="critical",
+                         description="external call before state write")]
+        result = build_convergence(corroborated + lone, lanes_dispatched=7)
+        queued = {e["findingId"] for e in result["refutationQueue"]}
+        assert "F-020" in queued
+        assert "F-001" not in queued
+
+    def test_the_queue_entry_names_the_lane_and_the_locus(self):
+        rows = [_finding("F-030", "oracle-pricing", 55, "stale price",
+                         severity="high", description="stale oracle")]
+        entry = build_convergence(rows, lanes_dispatched=7)["refutationQueue"][0]
+        assert entry["findingId"] == "F-030"
+        assert entry["lane"] == "oracle-pricing"
+        assert entry["file"] == "Auction.sol"
+        assert entry["line"] == 55
+        assert "Refute before" in entry["reason"]
+
+    def test_a_medium_is_not_queued(self):
+        rows = [_finding("F-040", "accounting", 10, "small rounding",
+                         severity="medium", description="rounding error")]
+        assert build_convergence(rows, lanes_dispatched=7)["refutationQueue"] == []
+
+    def test_the_queue_reaches_the_p6_consumer(self):
+        # p4 produced the queue and nothing consumed it, so its verdicts
+        # survived only as prose and never reached an artifact.
+        from audit_core.phases.p6_exploit_development.refutation_proposals import (
+            prepare_refutation_tasks,
+        )
+
+        rows = [_finding("F-050", "reentrancy-composition", 140,
+                         "reentrancy in burn", severity="critical",
+                         description="external call before state write")]
+        convergence = build_convergence(rows, lanes_dispatched=7)
+        tasks = prepare_refutation_tasks(
+            {}, {}, {}, lane_convergence=convergence)
+        kinds = {t["kind"] for t in tasks["tasks"]}
+        assert "single-lane-high" in kinds
+        task = next(t for t in tasks["tasks"] if t["kind"] == "single-lane-high")
+        assert task["conclusionId"] == "F-050"
+        assert task["context"]["lane"] == "reentrancy-composition"
+
+    def test_no_convergence_artefact_is_not_an_error(self):
+        from audit_core.phases.p6_exploit_development.refutation_proposals import (
+            prepare_refutation_tasks,
+        )
+
+        assert prepare_refutation_tasks({}, {}, {})["taskCount"] == 0
+        assert prepare_refutation_tasks(
+            {}, {}, {}, lane_convergence=None)["taskCount"] == 0

@@ -21,6 +21,21 @@ PHASE = "0.3"
 # ── protocol-type detection patterns ───────────────────────────────────────
 
 _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("restaking", re.compile(
+        # EigenLayer / Symbiotic / Karak: operator delegation over borrowed
+        # security. Kept first because the vocabulary is unambiguous and a
+        # restaking protocol also reads as staking, vault and lending.
+        r"IDelegationManager|IStrategyManager|AVSDirectory|IAVSDirectory"
+        r"|operatorShares|registerOperatorToAVS|IEigenPod|ISlasher"
+        r"|queueWithdrawal|IRewardsCoordinator",
+        re.IGNORECASE,
+    )),
+    ("liquid-staking", re.compile(
+        r"IStETH|getPooledEth|IRocketStorage|rETH|IWithdrawalQueue"
+        r"|IStakingRouter|submitAndDeposit|getTotalPooledEther"
+        r"|ILiquidStaking|IValidatorRegistry|depositContract",
+        re.IGNORECASE,
+    )),
     ("bridge", re.compile(
         r"IBridge|CrossChain|BridgeAdapter|MessageBridge|LayerZero|Hyperlane"
         r"|IMailbox|sendMessage|receiveMessage|relayMessage",
@@ -37,14 +52,52 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"|zk[_-]?proof|ZKP",
         re.IGNORECASE,
     )),
+    ("intents-solver", re.compile(
+        # ERC-7683 / UniswapX / CoW: the user signs an intent, a solver fills it.
+        r"ERC7683|ERC-7683|CrossChainOrder|GaslessCrossChainOrder"
+        r"|ISettlementContract|IOriginSettler|IDestinationSettler|resolveFor"
+        r"|IReactor|ExclusiveDutchOrder|GPv2Settlement|settleOrder",
+        re.IGNORECASE,
+    )),
+    ("account-abstraction", re.compile(
+        r"validateUserOp|validatePaymasterUserOp|IEntryPoint|PackedUserOperation"
+        r"|UserOperation|IPaymaster|ERC4337|ERC-4337|ERC7579|ERC-7579|ERC6900"
+        r"|IAccountExecute|executeUserOp|userOpHash",
+        re.IGNORECASE,
+    )),
     ("yield-tokenization", re.compile(
         r"PrincipalToken|IPPrincipalToken|StandardizedYield|IStandardizedYield"
         r"|ERC5115|ERC-5115|IPMarket|IPYieldToken|pyIndex|\bpendle\b",
         re.IGNORECASE,
     )),
+    ("asset-management", re.compile(
+        # Index / basket funds: Set Protocol, Index Coop, PieDAO, weighted
+        # baskets. Placed before "vault" so a basket protocol is not smuggled in
+        # as a 4626 vault — which is what dragged `convertToAssets`/`totalAssets`
+        # boilerplate into the reconstructed spec and the formal model on a
+        # target that has neither (#3410, #3408).
+        r"ISetToken|SetToken|IBasket|BasketToken|IIndexToken|IIndexFund"
+        r"|basketTokens|rebalanceIndex|setWeights|targetWeights|ibRatio"
+        r"|publishNewIndex|IStreamingFeeModule|navPerShare",
+        re.IGNORECASE,
+    )),
     ("vault", re.compile(
         r"ERC4626|ERC-4626|IERC4626|convertToShares|convertToAssets"
         r"|totalAssets|maxDeposit|maxWithdraw|previewDeposit|previewRedeem",
+        re.IGNORECASE,
+    )),
+    ("yield-aggregator", re.compile(
+        # Auto-compounders / strategy routers (Yearn, Beefy, Sommelier): the
+        # strategy layer above a vault, whose bugs are cross-system rather than
+        # share-accounting.
+        r"IStrategy\b|BaseStrategy|IYearn|IVaultStrategy|harvest\("
+        r"|IStrategyRegistry|withdrawalQueue|IController\b|earn\(|compound\(",
+        re.IGNORECASE,
+    )),
+    ("stablecoin", re.compile(
+        r"IStablecoin|IPSM\b|PegStability|collateralRatio|IDssVat|\bVat\b"
+        r"|mintStable|redeemStable|IStabilityPool|reserveRatio|rebase\("
+        r"|IPegKeeper|targetPrice",
         re.IGNORECASE,
     )),
     ("lending", re.compile(
@@ -53,6 +106,23 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         # does not spuriously accrue lending hits.
         r"ILendingPool|IPool(?!Manager)|borrow|repay|liquidat|collateral"
         r"|healthFactor|CDP|debtToken|aToken|cToken|comptroller",
+        re.IGNORECASE,
+    )),
+    ("perpetuals", re.compile(
+        r"IClearingHouse|fundingRate|IPerpetual|openPosition|closePosition"
+        r"|IPositionManager|markPrice|indexPrice|positionSize|IFundingRate"
+        r"|liquidatePosition|maintenanceMargin",
+        re.IGNORECASE,
+    )),
+    ("options-derivatives", re.compile(
+        r"IOption\b|strikePrice|expiryTimestamp|exercise\(|ICallOption"
+        r"|IPutOption|premiumPaid|IOptionMarket|blackScholes|impliedVolatility"
+        r"|settleOption",
+        re.IGNORECASE,
+    )),
+    ("insurance", re.compile(
+        r"IInsurance|ICover\b|coverAmount|policyholder|claimAssessor"
+        r"|submitClaim|payoutClaim|IRiskPool|premiumRate|ICoverageManager",
         re.IGNORECASE,
     )),
     ("aggregator-router", re.compile(
@@ -76,9 +146,53 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"|FixedProductMarketMaker|indexSet",
         re.IGNORECASE,
     )),
+    ("orderbook-dex", re.compile(
+        r"makerAsset|takerAsset|LimitOrderProtocol|IOrderBook|OrderBook"
+        r"|makerTraits|takerTraits|cancelOrder|fillOrderTo|IMatchingEngine",
+        re.IGNORECASE,
+    )),
+    ("nft-marketplace", re.compile(
+        r"ISeaport|OrderComponents|fulfillBasicOrder|fulfillAdvancedOrder"
+        r"|IMarketplace|listItem|createListing|makeOffer|acceptOffer"
+        r"|IRoyaltyEngine|IERC2981|royaltyInfo",
+        re.IGNORECASE,
+    )),
+    ("nft", re.compile(
+        r"ERC721|ERC-721|IERC721|ERC1155|ERC-1155|IERC1155|tokenURI"
+        r"|safeTransferFrom\(|_safeMint|setBaseURI|ERC721A",
+        re.IGNORECASE,
+    )),
     ("amm", re.compile(
         r"UniswapV[234]|ISwapRouter|IPoolManager|beforeSwap|afterSwap"
         r"|getAmountOut|swap\(|addLiquidity|removeLiquidity|IHook",
+        re.IGNORECASE,
+    )),
+    ("launchpad", re.compile(
+        r"ILaunchpad|IDutchAuction|tokenSale|ITokenSale|presale|whitelistSale"
+        r"|bondingCurve|IBondingCurve|buyTokens\(|saleStart|saleEnd|ILBP",
+        re.IGNORECASE,
+    )),
+    ("airdrop-distribution", re.compile(
+        r"MerkleDistributor|IMerkleDistributor|claimAirdrop|IAirdrop"
+        r"|isClaimed|setClaimed|IVesting|VestingWallet|releasableAmount"
+        r"|cliffDuration|IMerkleClaim",
+        re.IGNORECASE,
+    )),
+    ("payments-streaming", re.compile(
+        r"ISablier|createStream|withdrawFromStream|cancelStream|streamId"
+        r"|IPaymentStream|IStreamManager|ratePerSecond|IPayroll|Superfluid",
+        re.IGNORECASE,
+    )),
+    ("escrow", re.compile(
+        r"IEscrow\b|Escrow\b|releaseFunds|refundBuyer|IArbiter|arbiter"
+        r"|depositIntoEscrow|escrowBalance",
+        re.IGNORECASE,
+    )),
+    ("staking", re.compile(
+        # MasterChef and Synthetix vocabulary, mirroring the p1 `staking-rewards`
+        # bucket discriminators so p0 and p1 cannot disagree about the class.
+        r"rewardPerToken|IStakingRewards|MasterChef|accRewardPerShare"
+        r"|pendingReward|rewardRate|IStaking\b|unstake\(|earned\(|IGauge",
         re.IGNORECASE,
     )),
     ("governance", re.compile(
@@ -86,9 +200,30 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"|votingDelay|votingPeriod|quorum",
         re.IGNORECASE,
     )),
+    ("rwa", re.compile(
+        r"ERC3643|ERC-3643|IIdentityRegistry|ICompliance|ERC1400|IERC1400"
+        r"|isVerified\(|forcedTransfer|IModularCompliance|ITrustedIssuers"
+        r"|freezePartialTokens",
+        re.IGNORECASE,
+    )),
+    ("wallet-multisig", re.compile(
+        r"GnosisSafe|ISafe\b|execTransaction|IMultiSig|MultiSigWallet"
+        r"|confirmTransaction|revokeConfirmation|IModuleManager"
+        r"|IGuardManager|checkNSignatures",
+        re.IGNORECASE,
+    )),
     ("upgradeable", re.compile(
         r"UUPSUpgradeable|TransparentUpgradeableProxy|ProxyAdmin"
         r"|BeaconProxy|DiamondCut|IDiamondCut|_authorizeUpgrade",
+        re.IGNORECASE,
+    )),
+    ("oracle", re.compile(
+        # Last of the DeFi classes on purpose: nearly every protocol *reads* a
+        # price feed, so these tokens are evidence of an oracle only when nothing
+        # more specific outscores them. The tie-break position says so explicitly.
+        r"AggregatorV3Interface|IAggregatorV3|IChainlinkAggregator|latestRoundData"
+        r"|IPyth\b|getPriceUnsafe|sequencerUptimeFeed|IPriceOracle|IOracle\b"
+        r"|updatePriceFeeds|consult\(",
         re.IGNORECASE,
     )),
 ]
@@ -107,23 +242,182 @@ _PROTOCOL_ORDER: dict[str, int] = {
 # while a plain Merkle airdrop contributes zero zk hits (#2877).
 _ZK_MERKLE_PATTERN = re.compile(r"merkle_?proof", re.IGNORECASE)
 
-# Maps protocol type → priority attacker objective IDs (from docs/0.3).
-# ``new-deployment`` has no detection pattern, so it is never emitted by
-# ``detect_protocol_type``; it stays here as a valid target for the explicit
-# ``run_target_profile(protocol_type=...)`` override (#1749).
+# Maps protocol type → priority attacker objective IDs (from docs/0.3, and the
+# same 1..12 attack checklist p4 `semi_automated_review._OBJECTIVES` runs on).
+#
+# This is the **whole vocabulary**, not the subset that has a detection pattern:
+# a key with no entry in ``_PROTOCOL_PATTERNS`` is never auto-detected but is a
+# valid explicit ``run_target_profile(protocol_type=...)`` override — the
+# arrangement ``new-deployment`` has always had (#1749).
+#
+# The eleven original keys covered a fraction of the protocol classes an audit
+# actually meets, and a miss was silent: `priorityObjectives` came back ``[]``,
+# which every consumer reads as "this target has no priority objectives" rather
+# than "the taxonomy had no word for this target". That is never true, and it
+# fails hardest exactly when the target is *interesting* — a protocol whose
+# category is not one of the canned ones is the one whose threat model you least
+# want defaulted to empty. An index/basket protocol (Kuiper, C4 2021-09) had to
+# be smuggled in as `vault`, which then dragged ERC-4626 share-price assumptions
+# into `spec_reconstruction` and `design_model_check` (#3410, #3408). (#3407)
 _OBJECTIVE_MAP: dict[str, list[int]] = {
+    # ── custody & share accounting ──────────────────────────────────────
     "vault":        [1, 5, 6, 7],
+    "asset-management": [1, 3, 5, 6],
+    "yield-aggregator": [1, 5, 6, 11],
     "yield-tokenization": [1, 3, 5, 7],
+    # ── credit & stable value ───────────────────────────────────────────
     "lending":      [1, 5, 6, 11],
-    "bridge":       [1, 2, 3, 11],
+    "stablecoin":   [1, 3, 5, 6],
+    # ── trading ─────────────────────────────────────────────────────────
     "amm":          [1, 3, 7, 9],
+    "orderbook-dex": [1, 6, 7, 9],
     "aggregator-router": [1, 4, 7, 9],
+    "intents-solver": [1, 6, 7, 11],
+    "perpetuals":   [1, 3, 6, 7],
+    "options-derivatives": [1, 3, 6, 7],
     "prediction-market": [1, 3, 5, 6],
+    # ── staking & consensus-adjacent ────────────────────────────────────
+    "staking":      [1, 5, 6, 7],
+    "liquid-staking": [1, 5, 6, 7],
+    "restaking":    [1, 2, 5, 11],
+    # ── cross-domain ────────────────────────────────────────────────────
+    "bridge":       [1, 2, 3, 11],
+    # ── ownership & control ─────────────────────────────────────────────
     "governance":   [4, 6, 7, 8],
+    "dao-treasury": [1, 4, 6, 8],
+    "wallet-multisig": [1, 4, 8, 12],
+    "account-abstraction": [1, 4, 6, 12],
     "upgradeable":  [4, 8, 12],
+    "hooks-plugins": [1, 4, 5, 11],
+    # ── distribution & flows ────────────────────────────────────────────
+    "launchpad":    [1, 6, 7, 12],
+    "airdrop-distribution": [1, 4, 5, 7],
+    "payments-streaming": [1, 2, 5, 7],
+    "escrow":       [1, 2, 4, 10],
+    # ── assets ──────────────────────────────────────────────────────────
+    "token":        [1, 3, 5, 10],
+    "nft":          [1, 4, 7, 12],
+    "nft-marketplace": [1, 4, 7, 9],
+    "rwa":          [1, 2, 4, 9],
+    "gaming":       [1, 3, 6, 7],
+    # ── infrastructure ──────────────────────────────────────────────────
+    "oracle":       [3, 5, 6, 11],
+    "insurance":    [1, 5, 6, 10],
     "zk":           [1, 5, 9, 11],
     "new-deployment": [8, 10, 12],
 }
+
+#: The canonical vocabulary, for a caller that wants to pick correctly the first
+#: time. Surfaced in the CLI help and the MCP tool description — the keys used to
+#: be discoverable only by reading this file.
+PROTOCOL_TYPES: tuple[str, ...] = tuple(sorted(_OBJECTIVE_MAP))
+
+# How a human says it → the taxonomy key. ``protocol_type`` is free text handed
+# in by the caller, so "asset management / index", "perp", "money market" and
+# "DEX" all used to miss and yield [] in silence. Matching is on a slug, and the
+# LONGEST alias contained in it wins, so "asset-management-index" resolves to
+# `asset-management` rather than to the shorter `index`. (#3407)
+_PROTOCOL_ALIASES: dict[str, str] = {
+    "index": "asset-management", "index-fund": "asset-management",
+    "basket": "asset-management", "portfolio": "asset-management",
+    "fund": "asset-management", "asset-management": "asset-management",
+    "etf": "asset-management",
+    "dex": "amm", "swap": "amm", "exchange": "amm", "uniswap": "amm",
+    "curve": "amm", "balancer": "amm",
+    "money-market": "lending", "cdp": "lending", "borrow": "lending",
+    "lending-market": "lending", "collateralized-debt": "lending",
+    "erc4626": "vault", "erc-4626": "vault", "4626": "vault",
+    "tokenized-vault": "vault",
+    "lst": "liquid-staking", "lsd": "liquid-staking",
+    "liquid-staked": "liquid-staking",
+    "lrt": "restaking", "eigenlayer": "restaking",
+    "liquid-restaking": "restaking", "avs": "restaking",
+    "perp": "perpetuals", "perps": "perpetuals", "perpetual": "perpetuals",
+    "futures": "perpetuals", "clearinghouse": "perpetuals",
+    "options": "options-derivatives", "derivatives": "options-derivatives",
+    "structured-products": "options-derivatives",
+    "4337": "account-abstraction", "erc4337": "account-abstraction",
+    "erc-4337": "account-abstraction", "smart-account": "account-abstraction",
+    "smart-wallet": "account-abstraction", "paymaster": "account-abstraction",
+    "7579": "account-abstraction", "6900": "account-abstraction",
+    "cross-chain": "bridge", "crosschain": "bridge", "messaging": "bridge",
+    "interoperability": "bridge", "omnichain": "bridge",
+    "airdrop": "airdrop-distribution", "vesting": "airdrop-distribution",
+    "merkle-distributor": "airdrop-distribution",
+    "distribution": "airdrop-distribution",
+    "streaming": "payments-streaming", "payments": "payments-streaming",
+    "payroll": "payments-streaming", "sablier": "payments-streaming",
+    "erc721": "nft", "erc-721": "nft", "erc1155": "nft", "erc-1155": "nft",
+    "collectible": "nft", "nft-collection": "nft",
+    "marketplace": "nft-marketplace", "seaport": "nft-marketplace",
+    "ido": "launchpad", "ico": "launchpad", "presale": "launchpad",
+    "token-sale": "launchpad", "bonding-curve": "launchpad",
+    "dao": "governance", "voting": "governance", "timelock": "governance",
+    "treasury": "dao-treasury",
+    "proxy": "upgradeable", "upgrade": "upgradeable",
+    "zero-knowledge": "zk", "snark": "zk", "stark": "zk", "zkp": "zk",
+    "rollup": "zk", "prover": "zk", "verifier": "zk",
+    "price-feed": "oracle", "price-oracle": "oracle",
+    "multisig": "wallet-multisig", "safe": "wallet-multisig",
+    "wallet": "wallet-multisig",
+    "real-world-assets": "rwa", "security-token": "rwa", "erc3643": "rwa",
+    "tokenized-security": "rwa",
+    "game": "gaming", "gamefi": "gaming", "metaverse": "gaming",
+    "yield-farm": "yield-aggregator", "farm": "yield-aggregator",
+    "auto-compounder": "yield-aggregator",
+    "strategy-vault": "yield-aggregator",
+    "yield-optimizer": "yield-aggregator",
+    "staking-rewards": "staking", "masterchef": "staking", "stake": "staking",
+    "peg": "stablecoin", "stable": "stablecoin", "psm": "stablecoin",
+    "algorithmic-stablecoin": "stablecoin",
+    "intents": "intents-solver", "solver": "intents-solver",
+    "erc7683": "intents-solver", "7683": "intents-solver",
+    "router": "aggregator-router", "aggregator": "aggregator-router",
+    "pendle": "yield-tokenization", "pt-yt": "yield-tokenization",
+    "cover": "insurance", "coverage": "insurance",
+    "erc20": "token", "erc-20": "token", "fungible-token": "token",
+    "hooks": "hooks-plugins", "plugins": "hooks-plugins",
+    "modules": "hooks-plugins",
+    "prediction": "prediction-market",
+    "conditional-tokens": "prediction-market",
+    "orderbook": "orderbook-dex", "order-book": "orderbook-dex",
+    "limit-order": "orderbook-dex", "clob": "orderbook-dex",
+    "greenfield": "new-deployment", "pre-launch": "new-deployment",
+}
+
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def normalise_protocol_type(raw: str) -> str:
+    """The taxonomy key *raw* names, or ``""`` when nothing in it is recognised.
+
+    Accepts the free text a caller actually types — "asset management / index",
+    "Perp DEX", "ERC-4626 vault" — and resolves it to one key of
+    :data:`PROTOCOL_TYPES`. Returning ``""`` is a real answer: it is what lets
+    the caller be told the vocabulary instead of silently receiving no
+    objectives. (#3407)
+    """
+    slug = _SLUG_RE.sub("-", (raw or "").strip().lower()).strip("-")
+    if not slug:
+        return ""
+    if slug in _OBJECTIVE_MAP:
+        return slug
+    if slug in _PROTOCOL_ALIASES:
+        return _PROTOCOL_ALIASES[slug]
+    # Longest containment wins, so a compound phrase resolves to its most
+    # specific component rather than to whichever word appears first.
+    tokens = slug.split("-")
+    best = ""
+    for candidate, key in (
+        *((k, k) for k in _OBJECTIVE_MAP), *_PROTOCOL_ALIASES.items(),
+    ):
+        parts = candidate.split("-")
+        n = len(parts)
+        if any(tokens[i:i + n] == parts for i in range(len(tokens) - n + 1)) and (
+            len(candidate) > len(best)
+        ):
+            best, resolved = candidate, key
+    return resolved if best else ""
 
 # Source dirs to fall back on when scope declares no explicit ``inScope`` list.
 _SOURCE_DIRS: tuple[str, ...] = ("src", "contracts", "solidity", "protocol")
@@ -356,8 +650,15 @@ def detect_protocol_type(repo: Path, scope: dict) -> str:
 
 
 def map_priority_objectives(protocol_type: str) -> list[int]:
-    """Map protocol type to priority attacker objectives."""
-    return list(_OBJECTIVE_MAP.get(protocol_type, []))
+    """Map protocol type to priority attacker objectives.
+
+    Free text is normalised first (:func:`normalise_protocol_type`), so "perp",
+    "money market" and "asset management / index" resolve instead of silently
+    yielding ``[]``. An unresolvable type still returns ``[]`` — the caller is
+    the one that can say *why* it is empty, and `run_target_profile` does.
+    (#3407)
+    """
+    return list(_OBJECTIVE_MAP.get(normalise_protocol_type(protocol_type), []))
 
 
 def detect_selection_criteria(
@@ -455,8 +756,12 @@ def run_target_profile(
 
     # 1. Detect or use provided protocol type
     if protocol_type:
-        profile.protocolType = protocol_type
-        _log(f"protocol type (override): {protocol_type}")
+        resolved = normalise_protocol_type(protocol_type)
+        profile.protocolType = resolved or protocol_type
+        if resolved and resolved != protocol_type.strip().lower():
+            _log(f"protocol type (override): {protocol_type!r} read as {resolved}")
+        else:
+            _log(f"protocol type (override): {profile.protocolType}")
     else:
         detected = detect_protocol_type(repo, scope)
         profile.protocolType = detected
@@ -471,6 +776,31 @@ def run_target_profile(
             str(obj) for obj in map_priority_objectives(profile.protocolType)
         ]
         _log(f"priority objectives: {profile.priorityObjectives}")
+
+    # 2b. An empty objective list says *why* it is empty.
+    #
+    # `priorityObjectives` is what steers attacker-objective routing downstream,
+    # and `[]` is indistinguishable, to every consumer, from "this target has no
+    # priority objectives" — which is never true. The operator had no reason to
+    # look: the tool returned 200-shaped output. Mirrors how `get_spec` reports
+    # an unknown phase-input key, naming the vocabulary rather than defaulting.
+    # (#3407)
+    if not profile.priorityObjectives:
+        vocabulary = ", ".join(PROTOCOL_TYPES)
+        if profile.protocolType:
+            profile.coverageLimitation = (
+                f"protocolType {profile.protocolType!r} is not in the taxonomy, "
+                f"so no priority attacker objectives were mapped. Re-run with "
+                f"one of: {vocabulary}"
+            )
+        else:
+            profile.coverageLimitation = (
+                "protocol type could not be detected from source, so no "
+                "priority attacker objectives were mapped. This is a gap in "
+                "the analysis, not a property of the target. Re-run with an "
+                f"explicit protocol_type from: {vocabulary}"
+            )
+        _log(profile.coverageLimitation)
 
     # 3. Pre-fill selection criteria
     profile.selection = detect_selection_criteria(

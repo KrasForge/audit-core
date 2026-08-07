@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 from audit_core.exploit_chaining import severity_rank
@@ -326,8 +327,35 @@ def polish_findings(
             mergedFrom=list(f.get("mergedFrom") or []),
         ))
 
+    # 8A assigns ids by (severity, confidence, title) and numbers 01..NN in that
+    # order; this loop iterated `preFilled` in the order the findings arrived
+    # from p7, and nothing re-sorted. So `report.findings` -- what the Markdown
+    # renderer walks -- came out C-02, C-01, C-03, C-04, with every tier
+    # unsorted, while the correct sequence sat unread in `submissionOrder`. A
+    # numbered finding list that does not count up reads as a broken document.
+    # (#3456)
+    results.sort(key=_report_order_key)
     _log(f"polished {len(results)} findings")
     return results
+
+
+#: Tier order for the rendered report: the ladder, then anything unrecognised.
+_REPORT_TIER_ORDER: dict[str, int] = {
+    "critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4,
+}
+
+_ASSIGNED_ID_RE = re.compile(r"^([A-Za-z]+)-?(\d+)$")
+
+
+def _report_order_key(finding: ReportFinding) -> tuple[int, str, int, str]:
+    """(severity tier, id prefix, id number, id) for the rendered order. (#3456)"""
+    fid = str(getattr(finding, "id", "") or "")
+    sev = str(getattr(finding, "severity", "") or "").strip().lower()
+    tier = _REPORT_TIER_ORDER.get(sev, len(_REPORT_TIER_ORDER))
+    m = _ASSIGNED_ID_RE.match(fid)
+    if m:
+        return (tier, m.group(1).upper(), int(m.group(2)), fid)
+    return (tier, fid.upper(), 0, fid)
 
 
 # ── 8C.3  Platform-Specific Formatting ──────────────────────────────────
@@ -930,6 +958,13 @@ def run_manual_report_writing(
         meta=meta,
         executiveSummary=exec_summary,
         systemOverview=system_overview,
+        # Mark both as template-composed so 8C's authoring pass can replace
+        # them. Without this the auto-compose above locked the agent out of the
+        # documented prepare/apply path entirely. (#3453)
+        generatedSummaryFields=[
+            k for k, v in (("executiveSummary", exec_summary),
+                           ("systemOverview", system_overview)) if v
+        ],
         findings=findings,
         informationals=informationals,
         submissionOrder=submission_order,

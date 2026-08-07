@@ -38,5 +38,13 @@
   ],
   "platformTemplate": "",
   "submissionPreSort": [],
-  "engagement": {}
+  "engagement": {},
+  "findingsBeforeMerge": 0,
+  "mergeGroups": [
+    {
+      "survivorId": "",
+      "mergedFrom": [],
+      "severities": []
+    }
+  ]
 }

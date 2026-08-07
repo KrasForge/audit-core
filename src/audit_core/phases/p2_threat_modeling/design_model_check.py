@@ -69,6 +69,7 @@ from audit_core.modelcheck.properties import (
 from audit_core.modelcheck.scaffold import scaffold_from_artifact
 from audit_core.models import DesignModelCheck
 from audit_core.phase_inputs import audit_root
+from audit_core.phases.p2_threat_modeling.target_surface import target_members
 from audit_core.runner import log
 
 PHASE = "2.13"
@@ -113,12 +114,20 @@ class ModelSources:
     actions: tuple[str, ...] = ()
     state_vars: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
+    #: Actions carrying a real guard or effect, over the total. A model whose
+    #: every action is a labelled no-op decides nothing, and used to say so
+    #: nowhere. (#3408)
+    decisive_actions: int = 0
+    #: State variables dropped for naming a member the target does not have.
+    rejected_state_vars: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
             "actions": list(self.actions),
             "stateVars": list(self.state_vars),
             "missingUpstream": list(self.missing),
+            "decisiveActions": self.decisive_actions,
+            "rejectedStateVars": list(self.rejected_state_vars),
         }
 
 
@@ -146,7 +155,17 @@ def actions_from_attack_surface(attack_surface: object) -> list[dict]:
 
 
 def actions_from_state_machine(state_machine: object) -> list[dict]:
-    """The transition functions of every reconstructed machine, as model actions."""
+    """The transition functions of every reconstructed machine, as model actions.
+
+    Each carries the ``guard`` and ``effect`` its transition states, because a
+    name alone is a labelled no-op. A model whose every action has ``guard:
+    "TRUE"`` and ``effect: []`` is a transition system in which nothing changes
+    state and nothing is ever disabled, so ``no_deadlock`` holds trivially, every
+    safety property is trivially satisfied, and ``0 violated`` is guaranteed a
+    priori — evidence of nothing. The state machine is the one upstream artifact
+    that knows what a function *does*, and it was being read for names only.
+    (#3408)
+    """
     out: list[dict] = []
     seen: set[str] = set()
     if not isinstance(state_machine, dict):
@@ -154,6 +173,7 @@ def actions_from_state_machine(state_machine: object) -> list[dict]:
     for machine in state_machine.get("machines") or []:
         if not isinstance(machine, dict):
             continue
+        var = _ident(str(machine.get("stateVariable") or ""))
         for t in machine.get("transitions") or []:
             if not isinstance(t, dict):
                 continue
@@ -161,7 +181,14 @@ def actions_from_state_machine(state_machine: object) -> list[dict]:
             if not name or name in seen:
                 continue
             seen.add(name)
-            out.append({"name": name})
+            action: dict = {"name": name}
+            to_state = str(t.get("toState") or "").strip()
+            from_state = str(t.get("fromState") or "").strip()
+            if var and to_state:
+                action["effect"] = [f'{var}\' = "{_ident(to_state)}"']
+            if var and from_state:
+                action["guard"] = f'{var} = "{_ident(from_state)}"'
+            out.append(action)
     return out
 
 
@@ -183,8 +210,22 @@ def state_vars_from_state_machine(state_machine: object) -> list[StateVar]:
     return out
 
 
-def state_vars_from_invariants(invariants: object) -> list[StateVar]:
-    """Integer state variables named by the accessors in p2 invariant expressions."""
+def state_vars_from_invariants(
+    invariants: object, *, members: set[str] | None = None,
+) -> list[StateVar]:
+    """Integer state variables named by the accessors in p2 invariant expressions.
+
+    A state variable naming a function the target does not have is a defect, not
+    a modelling choice. `spec_reconstruction` emitted ERC-4626 boilerplate for a
+    target that is not a vault, one entry carrying a pre-populated
+    ``target.convertToAssets(target.totalSupply()) <= target.totalAssets()``, and
+    this function harvested `convertToAssets` and `totalAssets` straight into the
+    model — so the emitted safety property was ``[](convertToAssets >=
+    totalSupply)``, a formula over two symbols with no referent in the target.
+    Checking here catches the same contamination whatever produced it. (#3408)
+
+    *members* empty means the member set is unknown, so nothing is dropped.
+    """
     out: list[StateVar] = []
     seen: set[str] = set()
     if not isinstance(invariants, dict):
@@ -199,6 +240,8 @@ def state_vars_from_invariants(invariants: object) -> list[StateVar]:
             for member in _ACCESSOR_RE.findall(str(entry.get("expression") or "")):
                 if member in seen:
                     continue
+                if members and member not in members:
+                    continue
                 seen.add(member)
                 out.append(StateVar(name=member, typ="Int", init="0"))
     return out
@@ -211,6 +254,7 @@ def build_model(
     invariants: object = None,
     state_machine: object = None,
     attack_surface: object = None,
+    fingerprint: object = None,
 ) -> tuple[ProtocolModel, ModelSources]:
     """Assemble the transition system from the p2/p1 artifacts.
 
@@ -219,14 +263,30 @@ def build_model(
     readable as "the upstream producer did not run" instead of "the target has
     no surface".
     """
-    functions = actions_from_attack_surface(attack_surface)
+    # The state machine goes first now. It is the only source that knows a
+    # function's guard and effect, and the attack surface — which knows names
+    # only — used to win the merge, so a function present in both lost its
+    # semantics to a bare `{"name": …}`. (#3408)
+    functions = actions_from_state_machine(state_machine)
     known = {f["name"] for f in functions}
-    functions += [f for f in actions_from_state_machine(state_machine)
+    functions += [f for f in actions_from_attack_surface(attack_surface)
                   if f["name"] not in known]
+
     state_vars = state_vars_from_state_machine(state_machine)
     declared = {v.name for v in state_vars}
-    state_vars += [v for v in state_vars_from_invariants(invariants)
-                   if v.name not in declared]
+    members = target_members(fingerprint, attack_surface)
+    from_invariants = state_vars_from_invariants(invariants, members=members)
+    rejected = tuple(
+        v.name for v in state_vars_from_invariants(invariants)
+        if v.name not in declared
+        and v.name not in {x.name for x in from_invariants}
+    )
+    state_vars += [v for v in from_invariants if v.name not in declared]
+    if rejected:
+        _log(
+            f"dropped {len(rejected)} state var(s) naming members the target "
+            f"does not have: {', '.join(rejected)}"
+        )
 
     missing: list[str] = []
     if not isinstance(attack_surface, dict) or not attack_surface:
@@ -248,6 +308,11 @@ def build_model(
         actions=tuple(a.name for a in model.actions),
         state_vars=tuple(v.name for v in model.state_vars),
         missing=tuple(missing),
+        decisive_actions=sum(
+            1 for a in model.actions
+            if a.effect or (a.guard and a.guard.strip().upper() != "TRUE")
+        ),
+        rejected_state_vars=rejected,
     )
     return model, sources
 
@@ -446,6 +511,7 @@ def run_design_model_check(
         invariants=invariants,
         state_machine=state_machine,
         attack_surface=attack_surface,
+        fingerprint=fingerprint,
     )
     properties = dedup_properties(
         property_library(model)
@@ -517,22 +583,71 @@ def run_design_model_check(
     corroboration = corroborate_reachability(
         reports, spec_path, skip_tools=skip_tools)
 
+    leads = ctl.permanent_lock_leads(reports)
+    reach_run = sum(1 for r in reports if r.status == "run")
+
+    # The reason is composed from what actually happened, not hard-coded.
+    #
+    # The old string promised "the model, the temporal properties and the keyless
+    # reachability verdicts were produced" whenever the binary was absent — while
+    # the same artifact carried `reachability: []` and `reachabilityQueries: 0`.
+    # The reachability half needs no binary, which is the whole reason the string
+    # claimed it; it had simply not run, because there were no machines to run it
+    # on. A reader who trusts the string concludes the AG(EF exit) question was
+    # asked and came back clean. It was never asked, and a `skippedReason` that
+    # over-claims is worse than none: it is the one field an operator reads under
+    # pressure to decide whether a phase ran. (#3408)
     tool = available_checker()
     status = "run"
-    skipped_reason = ""
+    reasons: list[str] = []
     if skip_tools:
         status = "skipped"
-        skipped_reason = "checker run skipped (--skip-tools)"
+        reasons.append("checker run skipped (--skip-tools)")
     elif tool is None:
         status = "skipped"
-        skipped_reason = (
-            "no model checker (quint / apalache-mc / tlc) on PATH: the model, "
-            "the temporal properties and the keyless reachability verdicts were "
-            "produced, the checker run was not. Absent verdicts are UNKNOWN, "
-            "not clean. Install quint with `npm install -g @informalsystems/quint`"
+        reasons.append(
+            "no model checker (quint / apalache-mc / tlc) on PATH: the checker "
+            "run did not happen. Install quint with "
+            "`npm install -g @informalsystems/quint`"
         )
+    reasons.append(
+        f"the model ({len(model.state_vars)} state var(s), "
+        f"{len(model.actions)} action(s)) and {len(properties)} temporal "
+        f"propert(ies) were produced"
+    )
+    reasons.append(
+        f"{reach_run} of {len(reports)} keyless reachability quer(ies) ran"
+        if reports else
+        "no keyless reachability query ran: the state-machine extraction "
+        "produced no machine to ask AG(EF exit) about, so that question is "
+        "unasked, not answered"
+    )
 
-    leads = ctl.permanent_lock_leads(reports)
+    # A model whose actions carry no guard and no effect decides nothing.
+    #
+    # Every action always enabled means `no_deadlock` holds trivially; no action
+    # writing a state var means every safety property is trivially satisfied. So
+    # `0 violated` is guaranteed a priori and is not evidence. An honest refusal
+    # beats a vacuous pass, which is the same class as the p5 tools that report
+    # success while deciding nothing. (#3408)
+    if model.actions and not sources.decisive_actions:
+        status = "degraded"
+        reasons.insert(0, (
+            f"the extracted model is not decisive: all {len(model.actions)} "
+            f"action(s) have guard TRUE and no effect, so no action can be "
+            f"disabled and none writes a state variable. Any 'violated: 0' from "
+            f"it is a property of the model, not of the target. The state "
+            f"machine is what supplies guards and effects, and none reached "
+            f"this run"
+        ))
+    if sources.rejected_state_vars:
+        reasons.append(
+            "dropped state var(s) naming members the target does not have: "
+            + ", ".join(sources.rejected_state_vars)
+        )
+    skipped_reason = "; ".join(reasons) if (
+        status != "run" or sources.rejected_state_vars or not reach_run
+    ) else ""
     contract = str((fingerprint or {}).get("primaryContract") or "Target")
     # `scaffold_spec` models one `state` variable per module, so a target with
     # several machines gets a spec covering the first one. The reachability pass
@@ -569,7 +684,11 @@ def run_design_model_check(
         summary={
             **checked["summary"],
             "reachabilityQueries": len(reports),
-            "reachabilityRun": sum(1 for r in reports if r.status == "run"),
+            "reachabilityRun": reach_run,
+            # Counted, not assumed: an artifact that reports as many decisive
+            # actions as actions is one whose `0 violated` means something.
+            "decisiveActions": sources.decisive_actions,
+            "actions": len(model.actions),
             "permanentLockLeads": len(leads),
             "stateMachines": machine_count,
         },

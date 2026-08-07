@@ -24,6 +24,7 @@ from audit_core.dedup import merge_findings_by_locus
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     FindingIdMapping,
+    MergeGroup,
     PreFilledFinding,
     ReportMeta,
     ReportPrep,
@@ -679,7 +680,28 @@ def run_automated_report_prep(
     # finding set. Different classifications on the same locus stay separate.
     # (#1305)
     pre_merge = len(findings)
-    findings = merge_findings_by_locus(findings)
+    # An input that already carries `mergedFrom` has been deduplicated upstream
+    # (p7). Running the pass again over it is pure loss, and loss that reads as
+    # success. (#3451)
+    already_deduped = any(
+        isinstance(f, dict) and f.get("mergedFrom") for f in findings)
+    if already_deduped:
+        _log(
+            "cross-tier dedup skipped: the input already carries mergedFrom, so "
+            "it has been deduplicated upstream and a second pass could only "
+            "collapse distinct findings"
+        )
+    else:
+        findings = merge_findings_by_locus(findings)
+    merge_groups = [
+        MergeGroup(
+            survivorId=str(f.get("id") or f.get("findingId") or ""),
+            mergedFrom=[str(m) for m in (f.get("mergedFrom") or [])],
+            severities=[str(f.get("severity") or "")],
+        )
+        for f in findings
+        if isinstance(f, dict) and len(f.get("mergedFrom") or []) > 1
+    ]
     if len(findings) != pre_merge:
         _log(
             f"── cross-tier dedup: {pre_merge} findings down to {len(findings)} "
@@ -740,6 +762,8 @@ def run_automated_report_prep(
         platformTemplate=platform_template,
         submissionPreSort=submission_order,
         engagement=engagement,
+        findingsBeforeMerge=pre_merge,
+        mergeGroups=merge_groups,
     )
 
     if output_dir:

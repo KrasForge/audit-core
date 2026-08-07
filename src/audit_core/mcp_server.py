@@ -495,6 +495,7 @@ async def engagement_source(
     repo: str,
     competition_url: str = "",
     repo_url: str = "",
+    platform: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -507,6 +508,11 @@ async def engagement_source(
     minimal scope.json when none exists yet), so the provenance of *how* the
     target was found travels with the rest of the pipeline. Run this first,
     before ``scope_recon``.
+
+    `platform` overrides host detection for a competition page whose host is
+    not recognised. The slug is not cosmetic: it picks the p7 severity rubric,
+    so a blank one grades every finding on the generic ladder and the
+    platform's own tier set never applies. (#3441)
     """
     from audit_core.phases.p0_scoping.engagement_source import (
         run_engagement_source,
@@ -515,7 +521,8 @@ async def engagement_source(
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
-    result = run_engagement_source(scope, competition_url, repo_url, output_dir=p0)
+    result = run_engagement_source(
+        scope, competition_url, repo_url, platform=platform, output_dir=p0)
     return await _write_and_return(p0 / "scope.json", result, ctx)
 
 
@@ -588,6 +595,18 @@ async def target_profile(
 
     Auto-detects protocol type, maps to priority attacker objectives,
     and pre-fills selection criteria.
+
+    *protocol_type* overrides the auto-detection. The taxonomy is: vault,
+    asset-management, yield-aggregator, yield-tokenization, lending, stablecoin,
+    amm, orderbook-dex, aggregator-router, intents-solver, perpetuals,
+    options-derivatives, prediction-market, staking, liquid-staking, restaking,
+    bridge, governance, dao-treasury, wallet-multisig, account-abstraction,
+    upgradeable, hooks-plugins, launchpad, airdrop-distribution,
+    payments-streaming, escrow, token, nft, nft-marketplace, rwa, gaming,
+    oracle, insurance, zk, new-deployment. Common synonyms resolve too (dex,
+    perp, money-market, index-fund, lst, 4337, …). A type outside the taxonomy
+    maps to no attacker objectives and says so in ``coverageLimitation``,
+    rather than returning an empty list that reads as "no objectives". (#3407)
     """
     from audit_core.phases.p0_scoping.target_profile import run_target_profile
 
@@ -1846,8 +1865,13 @@ async def review_allocation(
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
+    expected_policies = _upstream(
+        o, "p2_threat_modeling", "expected-policies.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_review_allocation(
-        tm or None, budget_hours=budget_hours, triage=triage or None)
+        tm or None, budget_hours=budget_hours, triage=triage or None,
+        expected_policies=expected_policies or None,
+        fingerprint=fingerprint or None)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)
@@ -2815,6 +2839,9 @@ async def triage_output(
 # Non-uniform producers (e.g. ``reentrancy``'s graph-facts wiring) keep their
 # own explicit ``@mcp.tool()`` definitions.
 _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
+    ('storage_copy_scan', 'audit_core.phases.p3_automated_triage.storage_copy_scan',
+     'Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and '
+     'never written back, so the state change the author wrote is discarded.'),
     ('conservation_scan', 'audit_core.phases.p3_automated_triage.conservation_scan',
      'Phase 3.1.61. Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
     ('effect_scan', 'audit_core.phases.p3_automated_triage.effect_scan',
@@ -3035,6 +3062,7 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
 
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
+            stamp_coverage_limitation,
         )
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
@@ -3045,6 +3073,12 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
         data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
+        # …and why the detector's own precondition excluded part of the target,
+        # when it did. The CLI registrar calls the same hook. (#3419)
+        hook = getattr(mod, "coverage_limitation_for", None)
+        if callable(hook):
+            data["runs"] = stamp_coverage_limitation(
+                data["runs"], name.replace("_", "-"), str(hook(r) or ""))
         return await _write_and_return(sa_path, data, ctx)
 
     _scan_tool.__name__ = name
@@ -4547,30 +4581,43 @@ async def concolic_seeds(
     The invariant fuzzer stalls at a guard it will not stumble onto (a magic
     value, a tight bound), the code behind it stays unexercised, and the
     campaign still reports "no violations" from in front of the wall. This reads
-    the functions the coverage dashboard marks unreached, extracts each guard
-    that compares one parameter against a literal, and solves it, so the next
-    round starts from an input that crosses.
+    the functions the pipeline marks unreached, extracts each guard that
+    compares one parameter against a literal, and solves it, so the next round
+    starts from an input that crosses.
 
-    A plateau is a fact about a SERIES and nothing in the pipeline records a
-    per-round coverage series, so pass coverage_history after two or more fuzz
-    rounds. Without it the run reports `no-history`, which is deliberately not
-    the same as "coverage is still growing". An empty interval is reported as a
-    dead branch (unreachable code, a finding about the contract) and a guard
-    outside the interval fragment is reported for halmos / hevm rather than
-    dropped. Writes p5_dynamic_analysis/concolic-seeds.json. (#3367, #2112)
+    The unreached set comes from the p8 coverage dashboard when a re-run has
+    one, else from the p3 coverage analysis and the p4 review workspace that the
+    dashboard reduces, which are the artefacts that actually exist during phase
+    5; `coverageSource` records which answered. A plateau is a fact about a
+    SERIES, so each run appends an observation to `coverageObservations` and a
+    plateau is only called once the series holds enough DISTINCT measurements
+    (re-reading a file nobody regenerated is not a round). Until then the run
+    reports `no-history`, which is deliberately not the same as "coverage is
+    still growing"; pass coverage_history to skip the wait. An empty interval is
+    reported as a dead branch (unreachable code, a finding about the contract)
+    and a guard outside the interval fragment is reported for halmos / hevm
+    rather than dropped. Writes p5_dynamic_analysis/concolic-seeds.json.
+    (#3367, #2112, #3432)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        coverage_sources,
         run_concolic_seeds,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     history = _int_series(coverage_history)
+    # `coverage_sources` walks, in order, p8_reporting/coverage.json (absent in a
+    # correctly ordered run), p3_automated_triage/coverage-analysis.json and
+    # p4_manual_review/review-workspace.json -- the two artefacts the phase-8
+    # dashboard reduces, which are on disk before p5 opens. (#3432)
     result = run_concolic_seeds(
-        _upstream(o, "p8_reporting", "coverage.json") or None,
+        None,
         gather_sources(r),
         coverage_history=history,
+        fallback_coverage=coverage_sources(o, lambda p: _load_json_file(p) or None),
+        previous=_load_json_file(p5 / "concolic-seeds.json") or None,
         skip_tools=skip_tools,
     )
     return await _write_and_return(
@@ -4986,8 +5033,14 @@ async def certora_prep(
     p5 = o / "p5_dynamic_analysis"
     inv = _formal_invariants(o)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    # p4 verdicts: a property the manual lane already recorded as NOT
+    # holding is not a proof obligation. (#3429)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    ui = _upstream(o, "p4_manual_review", "untested-invariants.json")
     result = run_certora(
-        r, invariants_data=inv or None, fingerprint=fp or None,
+        r, invariants_data=inv or None,
+        manual_findings=mf or None,
+        untested_invariants=ui or None, fingerprint=fp or None,
         # certoraRun's console output (report URL + rule verdicts) under `raw/`,
         # so the skippedReason's "inspect the Certora report" is actionable.
         # (#2340)
@@ -5024,8 +5077,14 @@ async def scribble_arm(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     inv = _formal_invariants(o)
+    # p4 verdicts: a property the manual lane already recorded as
+    # NOT holding is not a proof obligation. (#3429)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    ui = _upstream(o, "p4_manual_review", "untested-invariants.json")
     result = run_scribble(
-        r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
+        r, invariants_data=inv or None,
+        manual_findings=mf or None,
+        untested_invariants=ui or None, target_name=target, skip_tools=skip_tools,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
@@ -5364,12 +5423,14 @@ async def test_results(
     pre-existing result files without running that campaign.
     """
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        preserve_sibling_summaries,
         run_manual_dynamic_analysis,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
+    prior_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     findings = _upstream(o, "p4_manual_review", "findings.json")
     untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
@@ -5386,7 +5447,9 @@ async def test_results(
         scope=scope or None,
         skip_tools=skip_tools,
     )
-    return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p5 / "test-results.json",
+        preserve_sibling_summaries(prior_results, result.to_dict()), ctx)
 
 
 # ── Phase 6 Tools ──────────────────────────────────────────────────────
@@ -5483,7 +5546,11 @@ async def validated_findings(
     p6 = o / "p6_exploit_development"
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     ev = _upstream(o, "p6_exploit_development", "exploit-validation.json")
-    result = run_manual_exploit_development(r, ep, ev, output_dir=p6)
+    # p4 findings.json carries the severity every candidate's `sourceId` points
+    # at, and none of it used to reach the artefact. (#3439)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
+    result = run_manual_exploit_development(
+        r, ep, ev, manual_findings=mf or None, output_dir=p6)
     return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
 
 
@@ -5892,7 +5959,11 @@ async def prepare_severity_decisions(
     p7 = o / "p7_severity_triage"
     sp = _upstream(o, "p7_severity_triage", "severity-prep.json")
     sc = _upstream(o, "p7_severity_triage", "severity-calibration.json")
-    result = prepare_severity_decision_tasks(sp, sc, output_dir=p7)
+    # `apply` matches against triaged-findings.json, so a record that reached
+    # the graded ledger by another route got no task. Union its ids in. (#3444)
+    tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    result = prepare_severity_decision_tasks(
+        sp, sc, triaged_findings=tf or None, output_dir=p7)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 
@@ -5909,7 +5980,10 @@ async def apply_severity_decisions(
     triaged-findings.json records (free-form keys the 7C merge preserves), never
     overwriting a finalSeverity the auditor already set. *proposals* is a list of
     ``{"findingId": "...", "finalSeverity": "...", "justification": "...",
-    "overrides": [...]}``.
+    "overrides": [...]}``, or an object keyed by findingId; either may be
+    wrapped under a "proposals" key. A payload no shape can read is an ERROR,
+    not an empty apply: an unrecognised wrapper used to return
+    `applied: 0, skipped: 0` with no diagnostic. (#3445)
     """
     from audit_core.phases.p7_severity_triage.severity_proposals import (
         apply_severity_decisions as _apply_sd,
@@ -5920,7 +5994,10 @@ async def apply_severity_decisions(
         return gated
     p7 = o / "p7_severity_triage"
     triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
-    result = _apply_sd(triaged, proposals, output_dir=p7)
+    try:
+        result = _apply_sd(triaged, proposals, output_dir=p7)
+    except ValueError as exc:
+        return {"error": str(exc), "applied": [], "appliedCount": 0}
     return await _write_and_return(
         p7 / "severity-decisions-applied.json", result["apply"], ctx
     )
@@ -6053,8 +6130,10 @@ async def prepare_refutations(
     invariant that makes it NOT safe. The framework does NOT call an LLM: **you
     (the connected agent) attempt the refutation** and call ``apply_refutations``
     with ``{conclusionId, refuted, rationale, attackPath?, proposedSeverity?}``.
-    Writes refutation-tasks.json. Reads validated-findings.json,
-    triaged-findings.json, test-results.json. (#1976)
+    Also reads p4's ``lane-convergence.refutationQueue`` — a High/Critical
+    exactly one lane reached, which is the same question pointed the other way
+    (#3420). Writes refutation-tasks.json. Reads validated-findings.json,
+    triaged-findings.json, test-results.json, lane-convergence.json. (#1976)
     """
     from audit_core.phases.p6_exploit_development.refutation_proposals import (
         prepare_refutation_tasks,
@@ -6065,7 +6144,9 @@ async def prepare_refutations(
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_refutation_tasks(vf, tf, tr, output_dir=p6)
+    lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
+    result = prepare_refutation_tasks(
+        vf, tf, tr, lane_convergence=lc, output_dir=p6)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 
@@ -6438,6 +6519,7 @@ async def bug_reports(
     repo: str,
     output_dir: str | None = None,
     include_informational: bool = False,
+    source_root: str = "",
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8D — one Immunefi-structured submission per PoC-backed finding.
@@ -6447,6 +6529,13 @@ async def bug_reports(
     with Brief+Details / Impact / Risk Breakdown / Recommendation / References /
     Proof of Concept, with the exploit source inlined). Writes
     p8_reporting/immunefi/<ID>-<slug>.md plus an index.
+
+    `source_root` names the project root when the findings' paths are relative
+    to a nested project rather than the repo root (`<repo>/contracts/` holding
+    the Hardhat project). Without it the conventional nestings are tried in
+    turn: resolving against the outer root alone produced 46 reports carrying a
+    "could not be read" placeholder instead of the code, 33 of them still marked
+    ready to submit. (#3455)
 
     A finding with no RUNNABLE PoC, or one out of scope, gets no report at all.
     One whose attacker must hold a privileged role, or which rests on an
@@ -6460,8 +6549,17 @@ async def bug_reports(
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
     report = _upstream(o, "p8_reporting", "report.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
     result = write_immunefi_reports(
-        report or {}, p8, repo=r, include_informational=include_informational)
+        report or {}, p8, repo=r, scope=scope or None,
+        source_root=source_root, include_informational=include_informational)
+    # `indexPath` is an absolute machine path, and this was the one p8 writer
+    # that never routed through the hygiene pass. (#3457)
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
+
+    result = dict(finalize_report_hygiene(result, r, o))
     return await _write_and_return(p8 / "bug-reports.json", result, ctx)
 
 
@@ -6647,6 +6745,12 @@ async def remediation_check(
     # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
     # absent → clean no-op. (#3376)
     cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
+    # The target profile 9A.6 gates those guards against: scope.json's upgrade
+    # model, fingerprint.json's ERCs/dependencies, target-profile.json's protocol
+    # type. Each is optional and an absent one gates nothing. (#3464)
+    p9_scope = _upstream(o, "p0_scoping", "scope.json")
+    p9_fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    p9_profile = _upstream(o, "p0_scoping", "target-profile.json")
     # Degrade like the CLI does: `deployment_info` is optional by construction
     # (`verify_deployment({})` returns an all-unverified block by design,
     # #1223), so a missing or malformed file must not abort the whole phase.
@@ -6677,6 +6781,9 @@ async def remediation_check(
         validated_findings=validated,
         prior_review=(existing_rem or {}).get("review"),
         mitigation_cutset=cutset or None,
+        scope=p9_scope or None,
+        fingerprint=p9_fingerprint or None,
+        target_profile=p9_profile or None,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,

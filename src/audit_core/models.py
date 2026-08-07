@@ -61,6 +61,13 @@ class TargetRepo:
     commit: str = ""
     branch: str = ""
     framework: str = ""
+    #: The directory that holds the build config, relative to the repo root;
+    #: ``""`` when they are the same directory. A monorepo or a contest snapshot
+    #: (``repo/contracts/hardhat.config.ts``) puts the project one level down,
+    #: and every phase that re-derived it from the repo root instead got
+    #: framework="" and 0 dependencies while `inScope` looked complete. Recorded
+    #: once here so later phases resolve the build against it. (#3406)
+    projectRoot: str = ""
 
 
 @dataclass
@@ -138,6 +145,13 @@ class ScopeArtefact(_Artefact):
     actors: list[ScopeActor] = field(default_factory=list)
     dependencies: list[ScopeDependency] = field(default_factory=list)
     upgradeModel: str = ""
+    #: What the pattern scan can honestly claim: ``detected`` (``upgradeModel``
+    #: names the families found), ``none-found`` (files were scanned and no
+    #: upgrade surface matched), or ``unknown`` (there was nothing to scan).
+    #: An empty ``upgradeModel`` used to carry all three meanings at once, and
+    #: every consumer read it as the strongest — "not upgradeable" — which is
+    #: the one claim a pattern scan is not entitled to make. (#3412)
+    upgradeSurface: str = ""
     severityRubric: str = ""
     previousAudits: list[PreviousAuditEntry] = field(default_factory=list)
     knownIssues: list[KnownIssueEntry] = field(default_factory=list)
@@ -361,6 +375,12 @@ class TargetProfile(_Artefact):
     priorityObjectives: list[str] = field(default_factory=list)
     selection: SelectionCriteria = field(default_factory=SelectionCriteria)
     competitiveEdge: list[str] = field(default_factory=list)
+    #: Why ``priorityObjectives`` is empty, when it is. An empty list reads to
+    #: every consumer as "this target has no priority objectives", which is never
+    #: true — it means the protocol type was not detected, or was not in the
+    #: taxonomy. Recording the reason is what makes "empty" distinguishable from
+    #: "unknown", the same way ``Invariants.coverageLimitation`` does. (#3407)
+    coverageLimitation: str = ""
     notes: str = ""
 
 
@@ -2344,6 +2364,13 @@ class MitigationCutSet(_Artefact):
     #: here to degrade on.
     method: str = ""
     optimal: bool = False
+    #: Where the cut paths came from: ``target-derived`` (all from this target's
+    #: own trust boundaries), ``template`` (all stock scenarios for the protocol
+    #: class) or ``mixed``. A set that is provably minimum over a template is not
+    #: provably minimum over the target, so ``template`` forces ``optimal`` false
+    #: and suffixes ``method``. (#3464)
+    pathProvenance: str = ""
+    targetDerivedPaths: int = 0
     cutSetSize: int = 0
     pathsAnalyzed: int = 0
     pathsSevered: int = 0
@@ -2452,7 +2479,14 @@ class AllocatedLocus:
     #: readable: the funded set is the high-density head of the queue.
     riskDensity: float = 0.0
     funded: bool = False
+    #: The primary lane: what the knapsack groups by and what ``laneBudget``
+    #: attributes hours to, so the hours still sum to the budget.
     lane: str = ""
+    #: Every lane this locus belongs to, most specific first. A ``settleAuction``
+    #: is simultaneously an MEV locus, an accounting locus and a reentrancy
+    #: locus; routing returned one string on the first keyword match, so it was
+    #: filed under exactly one. Multi-lane loci are the norm. (#3413)
+    lanes: list[str] = field(default_factory=list)
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
@@ -2466,6 +2500,27 @@ class LaneBudget:
     hours: int = 0
     loci: int = 0
     risk: int = 0
+
+
+@dataclass
+class LaneCoverage:
+    """How much of one p4 review lane the allocation actually covers.
+
+    Emitted for **every** lane, including the ones that got nothing. The
+    allocation report used to look complete because every locus was placed
+    somewhere, so a lane at zero was invisible — and on a real engagement
+    reentrancy-composition and spec-conformance each got zero on a target whose
+    worst bugs live in exactly those two lanes. (#3413)
+    """
+
+    lane: str = ""
+    #: Loci that carry this lane at all (primary or secondary).
+    loci: int = 0
+    #: Of those, how many the budget funded.
+    funded: int = 0
+    #: Loci for which this is the primary lane, i.e. the ones whose hours
+    #: ``laneBudget`` attributes here.
+    primaryLoci: int = 0
 
 
 @dataclass
@@ -2489,6 +2544,11 @@ class ReviewAllocation(_Artefact):
     riskCoverage: float = 0.0
     allocations: list[AllocatedLocus] = field(default_factory=list)
     laneBudget: list[LaneBudget] = field(default_factory=list)
+    #: Every p4 lane and how much of it is covered, including the lanes at zero.
+    laneCoverage: list[LaneCoverage] = field(default_factory=list)
+    #: The lanes that received no funded locus. An absence a reader can see is
+    #: one they can question. (#3413)
+    unfundedLanes: list[str] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
     #: Set when the budget or the queue was clamped before the solve. The
     #: allocation is then over a subset, which a reader must be told.
@@ -2604,6 +2664,15 @@ class InvariantEntry:
     # directly and rewritten by the Certora/Scribble generators), ``scribble`` or
     # ``cvl``. Trailing/optional so existing artefacts stay valid. (#1308)
     expressionLang: str = "solidity"
+    # How this invariant came to exist: ``derived`` from the target's own
+    # fingerprint / value-flow / actors, or ``template`` boilerplate emitted for
+    # a protocol class. The two were indistinguishable in ``invariants.json``, so
+    # seven ERC-4626 invariants on a target with no 4626 surface read exactly
+    # like the ones reconstructed from its code, and the contamination
+    # propagated into `design_model_check`'s state variables. A reviewer and
+    # every downstream consumer can now tell reconstructed intent from
+    # boilerplate. (#3410)
+    origin: str = ""
 
 
 @dataclass
@@ -2927,7 +2996,11 @@ class ExpectedPolicies(_Artefact):
 class DesignModelCheck(_Artefact):
     """Output of the p2 design-level model-checking pass."""
 
-    status: str = "run"              # run | skipped
+    #: ``degraded`` is the third state, for a model that ran but decides
+    #: nothing: every action guard TRUE and every effect empty means no action
+    #: can be disabled and none writes a state variable, so "violated: 0" is
+    #: guaranteed a priori. An honest refusal beats a vacuous pass. (#3408)
+    status: str = "run"              # run | skipped | degraded
     skippedReason: str = ""
     checker: str = ""                # quint | apalache-mc | tlc | "" when absent
     model: dict = field(default_factory=dict)
@@ -3012,9 +3085,22 @@ class StaticAnalysisRun:
         no Solidity extractor exists, and that reason was invisible under the
         name anyone would grep for. Mirroring it here makes the invariant hold
         for future producers too. (#3348)
+
+        Extended to ``status="error"`` for the same reason: four of ten wrapped
+        analyzers finished with ``status: "error"``, 0 findings and
+        ``skippedReason: ""`` on a cleanly-building target, so the one field the
+        phase reconciliation, the coverage dashboard and the report's degradation
+        section read said nothing at all. The diagnostic existed — in ``error``,
+        which none of them read. One field now answers "did this tool decide
+        anything?" for every non-``ok`` status, and ``error`` keeps the raw text.
+        (#3414)
         """
-        if self.status == "skipped" and not self.skippedReason:
-            self.skippedReason = self.error
+        if self.status != "ok" and not self.skippedReason:
+            self.skippedReason = self.error or (
+                f"the run ended with status {self.status!r} and produced no "
+                f"findings, with no diagnostic on either stream. This is "
+                f"UNKNOWN, not clean"
+            )
 
 
 @dataclass
@@ -3073,6 +3159,17 @@ class SorobanAuthScope:
 
 
 @dataclass
+class DegradedTool:
+    """One analyzer that decided nothing, and why. (#3414)"""
+
+    tool: str = ""
+    status: str = ""        # error | skipped
+    returnCode: int | None = None
+    findings: int = 0
+    reason: str = ""
+
+
+@dataclass
 class StaticAnalysis(_Artefact):
     runs: list[StaticAnalysisRun] = field(default_factory=list)
     customRuleSets: list[str] = field(default_factory=list)
@@ -3089,6 +3186,11 @@ class StaticAnalysis(_Artefact):
     # target, instead of reading "no runs" as "no leads". Default False =
     # backward-compatible. (#1279)
     degraded: bool = False
+    #: Every tool that errored or skipped, with its one-line reason. ``degraded:
+    #: true`` named nobody, so a reader had to walk 87 runs to find out what
+    #: broke — and the phase summary showed "87 runs" with healthy-looking counts
+    #: while 4 of the 10 heavyweight analyzers had decided nothing. (#3414)
+    degradedTools: list[DegradedTool] = field(default_factory=list)
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
@@ -3597,6 +3699,16 @@ class FuzzCampaign:
     resultsPath: str = ""
     #: Why no real campaign was configured. Empty for a real one. (#2284)
     skippedReason: str = ""
+    #: The invocation to run this campaign with. echidna and medusa both shell
+    #: out to crytic-compile, whose foundry backend skips the test directory the
+    #: generated harness lives in (so the engine cannot find the contract) and
+    #: runs `forge clean` first (so it wipes the sibling Foundry campaign's
+    #: cache). The bypass flags are not guessable, and a config file alone
+    #: cannot carry them, so the campaign states its own command. (#3433)
+    command: list[str] = field(default_factory=list)
+    #: A dependency the tool needs and does not ship. Non-empty means the
+    #: campaign is configured but will not compile until it is installed.
+    missingDependency: str = ""
 
 
 @dataclass
@@ -4449,6 +4561,13 @@ class CompilationResult:
     scaffoldPath: str = ""
     compiled: bool = False
     errors: str = ""
+    #: compiled | failed | unknown. `compiled` is a boolean and so cannot say
+    #: "the build never produced a verdict for this scaffold". A build killed by
+    #: its own timeout recorded `compiled: false` with `errors: "forge killed by
+    #: signal 15"`, which reached triage as the only `discard` on the run -- for
+    #: a PoC that compiles and passes when run on its own. A non-compile signal
+    #: must never demote a candidate. (#3438)
+    status: str = "unknown"
 
 
 @dataclass
@@ -4510,6 +4629,16 @@ class FindingEconomics:
     capitalRequired: str = ""
     repeatable: bool = False
     scalesWithTVL: bool = False
+    #: Whether the three booleans above were MEASURED. They are booleans, so an
+    #: unresolved screen serialised as `profitable: false` -- a positive claim of
+    #: non-profitability derived from an unknown, sitting in the same object as
+    #: `capitalRequired: "unknown"`, which reports the unknown correctly. On the
+    #: run that motivated this, all 100 findings read `profitable: false` and at
+    #: least 14 were PoC-measured drains. False here means the booleans are
+    #: defaults and carry no verdict. (#3439)
+    determined: bool = False
+    #: What decided them, when something did (e.g. `incentive-screen`).
+    source: str = ""
     notes: str = ""
 
 
@@ -4518,6 +4647,11 @@ class ValidatedFinding:
     id: str = ""
     title: str = ""
     status: str = "proven"
+    #: The severity of the p4 finding this candidate traces back to, joined on
+    #: `sourceId`. The records carried no severity at all, so p7 severity-prep
+    #: had nothing to key off and the whole ladder had to be rebuilt from
+    #: scratch, even though every finding's source already had one. (#3439)
+    severity: str = ""
     classification: str = ""
     rootCause: str = ""
     impact: str = ""
@@ -4584,8 +4718,24 @@ class ExploitChain:
 
 
 @dataclass
+class ExcludedChainNode:
+    """A finding held out of the chain pool, and why. (#3440)"""
+
+    id: str = ""
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass
 class ExploitChains(_Artefact):
     chains: list[ExploitChain] = field(default_factory=list)
+    #: Findings held OUT of the chain pool, with the reason. Enabler selection
+    #: had no relevance filter, so refuted findings and informational register
+    #: entries were stapled onto real extractors purely for sharing a code
+    #: token -- turning a one-step critical drain into a six-step epic and
+    #: burying the one genuinely compositional finding among 49 padded ones.
+    #: Recorded rather than silently dropped. (#3440)
+    excludedNodes: list[ExcludedChainNode] = field(default_factory=list)
     notes: str = ""
 
 
@@ -4805,6 +4955,25 @@ class UnsolvedBranch:
 
 
 @dataclass
+class CoverageObservation:
+    """One measurement of the unreached-function set, for the plateau series.
+
+    ``measurementId`` identifies the upstream artefact *as written* (its name
+    plus its last-write time), which is what separates a genuine re-measurement
+    from re-reading a file nobody regenerated. Only a new id extends the series,
+    so a plateau is never inferred from a round that never happened. ``reached``
+    counts how many of the first observation's unreached functions have since
+    been covered, so the series grows in the direction ``plateaued()`` reads.
+    (#3432)
+    """
+
+    measurementId: str = ""
+    source: str = ""
+    uncovered: int = 0
+    reached: int = 0
+
+
+@dataclass
 class ConcolicSeeds(_Artefact):
     """Inputs solved for the branches a fuzz campaign never reached.
 
@@ -4819,6 +4988,19 @@ class ConcolicSeeds(_Artefact):
     skippedReason: str = ""
     plateaued: bool = False
     coverageHistory: list[int] = field(default_factory=list)
+    #: Which producer's artefact named the unreached functions, and every
+    #: producer that was looked for. Gating on the p8 dashboard alone made this
+    #: tool skip on every correctly ordered run, so it now reads the p3/p4
+    #: artefacts the dashboard reduces; recording which one answered keeps that
+    #: fallback visible instead of silent. (#3432)
+    coverageSource: str = ""
+    coverageSourcesSeen: list[str] = field(default_factory=list)
+    #: The per-round coverage series this tool accumulates in its own artefact,
+    #: because nothing else in the pipeline records one. An observation is
+    #: appended only when the upstream artefact was re-written since the last
+    #: run, so "re-measured and unchanged" (a real plateau) stays distinct from
+    #: "nobody re-measured" (not a plateau at all). (#3432)
+    coverageObservations: list[CoverageObservation] = field(default_factory=list)
     uncoveredFunctions: list[str] = field(default_factory=list)
     candidateBranches: list[str] = field(default_factory=list)
     seeds: list[SolvedSeed] = field(default_factory=list)
@@ -5394,6 +5576,13 @@ class SeverityPrepFinding:
     findingId: str = ""
     title: str = ""
     impactCategory: str = ""
+    #: The severity the finding ARRIVED with, from p6. 7A used to re-derive
+    #: severity from `classification` alone and never read this field, so a
+    #: hand-corrected upstream grade was discarded and 30 of 101 findings
+    #: reached 7B blank -- where `suggest_severity` defaults a blank to Medium,
+    #: promoting three the p6 lead had graded Informational. Carried through so
+    #: 7B and 7C can see what they are overriding. (#3442)
+    upstreamSeverity: str = ""
     typicalSeverity: str = ""
     # The impact floor the threat model implies for this finding — the severity it
     # is worth *at least* because it crosses an unenforced value-at-risk boundary /
@@ -5418,6 +5607,11 @@ class SeverityPrepFinding:
 @dataclass
 class SeverityPrep(_Artefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
+    #: What the grading below could not take account of: an unknown platform
+    #: (so no rubric ran), or a classification outside the impact table. Both
+    #: used to be INFO log lines, and a run that graded 101 findings against no
+    #: rubric said so nowhere a reader would look. (#3441, #3442)
+    coverageLimitations: list[str] = field(default_factory=list)
 
 
 # ── Phase 7B — Semi-Automated Calibration ────────────────────────────────
@@ -5470,6 +5664,17 @@ class SeverityCalibrationFinding:
     findingId: str = ""
     title: str = ""
     severitySuggestion: str = ""
+    #: The grade the finding arrived with, so 7C and the auditor can see what
+    #: the suggestion is overriding. 7B read the platform rubric and the typical
+    #: severity and nothing else, so it had no opinion about the previous
+    #: phase's grade: it agreed with p6 on 15 of 101 findings, emptied the
+    #: Informational tier, and promoted a record titled "REFUTED reentry path"
+    #: to Critical. (#3443)
+    upstreamSeverity: str = ""
+    #: Signed tier delta from `upstreamSeverity` to `severitySuggestion`, so the
+    #: records that MOVED can be reviewed instead of the whole corpus. 0 when
+    #: they agree or when there is nothing to compare against.
+    severityDelta: int = 0
     chainDetection: ChainDetection = field(default_factory=ChainDetection)
     conditionAnnotation: ConditionAnnotation = field(default_factory=ConditionAnnotation)
     designVsImpl: DesignVsImpl = field(default_factory=DesignVsImpl)
@@ -5624,6 +5829,15 @@ class PreFilledFinding:
 
 
 @dataclass
+class MergeGroup:
+    """One cross-tier dedup group: what survived, and what it absorbed. (#3451)"""
+
+    survivorId: str = ""
+    mergedFrom: list[str] = field(default_factory=list)
+    severities: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ReportPrep(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     findingIds: list[FindingIdMapping] = field(default_factory=list)
@@ -5635,6 +5849,13 @@ class ReportPrep(_Artefact):
     #: and RoE verdicts, and any finding falling outside the signed scope. The
     #: verdict travels with the report; it never vetoes it. (#3322)
     engagement: dict = field(default_factory=dict)
+    #: How many findings the cross-tier dedup was handed, and every group it
+    #: collapsed. The drop was reported only in a log line -- invisible in terse
+    #: MCP mode -- and on one run 46 hand-curated findings became 19, hiding two
+    #: Criticals and six Highs inside other findings' `mergedFrom`. A merge that
+    #: changes the client-facing finding count belongs in the artefact. (#3451)
+    findingsBeforeMerge: int = 0
+    mergeGroups: list[MergeGroup] = field(default_factory=list)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -5746,6 +5967,15 @@ class Report(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     executiveSummary: str = ""
     systemOverview: str = ""
+    #: Summary fields whose current value is the TEMPLATE's, not a human's.
+    #: `report_write` always composes a summary, and `apply_report_writeups`
+    #: only fills blanks so as never to overwrite the auditor -- but the value it
+    #: was protecting was written moments earlier by the same phase, so the
+    #: agent-drafted executive summary and system overview, the two
+    #: highest-value pieces of prose in the deliverable, could never land on a
+    #: first run. Apply overwrites what is listed here and still refuses to
+    #: overwrite human prose. Cleared for each field it replaces. (#3453)
+    generatedSummaryFields: list[str] = field(default_factory=list)
     findings: list[ReportFinding] = field(default_factory=list)
     informationals: list[str] = field(default_factory=list)
     submissionOrder: list[str] = field(default_factory=list)
@@ -6345,6 +6575,16 @@ class ScannerHealth:
     newRulesAdded: int = 0
     hitRate: str = ""
     falsePositiveRate: str = ""
+    #: What the two rates above were computed from. They used to be derived
+    #: from the p6 validated/discarded partition -- an exploit-validation
+    #: outcome over already-triaged findings -- while being labelled as the p3
+    #: DETECTOR precision figure, so a run whose p6 lane recorded confirmations
+    #: without recording rejections printed "101/101 (100%) hit rate, 0/101
+    #: (0%) FP rate" over thousands of discarded raw hits. (#3462)
+    source: str = ""
+    #: Why the rates are blank, when they are. An unmeasurable rate is left
+    #: blank and explained rather than printed as 0%.
+    skippedReason: str = ""
 
 
 # ── Phase 9B — Semi-Automated Remediation Review ─────────────────────────
@@ -6361,13 +6601,21 @@ class FixDiffReview:
     newExternalCalls: list[str] = field(default_factory=list)
     newStorageVars: list[str] = field(default_factory=list)
     newPrivilegedPaths: list[str] = field(default_factory=list)
-    storageLayoutSafe: bool = True
+    #: True / False / None = NOT ASSESSED. A boolean cannot express "I did not
+    #: look", and the `True` default was asserted for all 46 findings on a run
+    #: with no fix branch at all -- then copied back onto
+    #: `remediation.json.fixes[].storageLayoutSafe` by `apply_layout_verdicts`,
+    #: and re-asserted at render time by `"Yes" if r.get(..., True)`. (#3463)
+    storageLayoutSafe: bool | None = None
     incompleteFix: bool = False
     incompleteFixLocations: list[str] = field(default_factory=list)
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
-    classification: str = ""  # fix | mitigation
+    #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
+    #: where nothing was read, which `derive_statuses` then consults. Only
+    #: promoted off `unknown` when a diff was actually read. (#3463)
+    classification: str = "unknown"
     notes: str = ""
 
 
@@ -6426,13 +6674,23 @@ class Remediation(_Artefact):
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
-    # 9A.6 — the p2 mitigation cut-set carried in as a fix ORDER: the guard that
-    # severs the most enumerated attack paths first. Deliberately a separate list
-    # rather than an annotation on `fixes`: a cut-set entry is an attack-tree
-    # leaf, `fixes` is keyed by finding id, and joining two id-spaces that never
-    # intersect is how a 0%-hit-rate join gets shipped. Empty when p2.5 produced
-    # no cut set. (#3376)
+    # 9A.6 — the fix ORDER. Built from the p2 mitigation cut-set when its guards
+    # survive gating on the target profile and join to real findings, and from
+    # the audit's own findings (severity first, grouped by root cause) when they
+    # do not. Every row carries `findingIds`.
+    #
+    # It used to be the cut set passed straight through, unjoined on purpose:
+    # a cut-set entry is an attack-tree leaf, `fixes` is keyed by finding id, and
+    # joining two id-spaces looked like the kind of guess that ships a
+    # 0%-hit-rate join (#3376). But this is the ONLY machine-readable fix order
+    # p9 emits, so unjoined was not neutral -- on one engagement all fourteen
+    # rows were stock guards with no findingId, five of them hardening an upgrade
+    # path an EIP-1167 clone factory does not have, and four Criticals were
+    # absent. (#3464)
     mitigationPriority: list[dict] = field(default_factory=list)
+    #: Why the order above looks the way it does: which guards were gated out,
+    #: which closed no finding, and whether the cut set was usable at all. (#3464)
+    mitigationPriorityNotes: str = ""
     # 9B — semi-automated fix-diff review
     review: RemediationReview = field(default_factory=RemediationReview)
     # 9C — manual finalisation
@@ -7170,6 +7428,15 @@ class StateMachine:
     entryState: str = ""
     terminalStates: list[str] = field(default_factory=list)
     unreachableStates: list[str] = field(default_factory=list)
+    #: How the lifecycle is encoded: ``""``/``enum`` for the enum extraction,
+    #: else the non-enum shape it was promoted from (``boolean-flag``,
+    #: ``sentinel-field``, ``mapping-commitment``, ``boolean-set``). A detected
+    #: lifecycle that stayed in the ``nonEnumLifecycles`` side field reached no
+    #: consumer, so `design_model_check` fell back to bare function names and
+    #: built a model whose every action had `guard: "TRUE"` and no effect.
+    #: Detecting a lifecycle and not emitting it as a machine is equivalent to
+    #: not detecting it. (#3411)
+    shape: str = ""
 
 
 @dataclass
@@ -7228,6 +7495,13 @@ class AttackProfitabilityReport(_Artefact):
     results: list[AttackProfitabilityResult] = field(default_factory=list)
     tvlContext: str = ""
     chainGasPrice: str = ""
+    #: Why the estimates below are undetermined, when they are. An absent
+    #: value-at-risk used to be converted into `economicSeverity: negligible`
+    #: and `profitabilityRatio: -1.0x` on every row, which is the dangerous
+    #: direction: a severity analyst reading `negligible` on a 100%-of-TVL drain
+    #: has been actively misled. This names the missing input and the scope key
+    #: that supplies it. (#3435, #3436)
+    coverageLimitation: str = ""
     notes: str = ""
 
 

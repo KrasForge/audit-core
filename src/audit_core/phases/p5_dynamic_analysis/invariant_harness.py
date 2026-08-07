@@ -941,47 +941,20 @@ def ghost_invariants(
 
 _TARGET_CALL_RE = re.compile(r"\btarget\s*\.\s*([A-Za-z_]\w*)\s*\(")
 
-# Getters a well-known base contributes, keyed by a substring of the base name.
-# `_exposes_getter` is scoped to the target's own body (deliberately — see
-# #1803), so an inherited getter looks absent. `invariant_library`'s
-# `_may_inherit_getters` answers the coarser "could *any* base carry token
-# getters", and its `_NON_TOKEN_BASE_RE` excludes anything ending `Upgradeable`
-# — which drops `ERC20Upgradeable`, a base that plainly does supply
-# `totalSupply`/`balanceOf`. Answering per member instead of per contract is what
-# lets `totalSupply` stay encodable on an OZ-upgradeable target while
-# `convertToAssets` is correctly demoted. Ordered longest-first so `ERC4626`
-# is tested before `ERC20` cannot mis-bind. (#3301)
-_BASE_GETTERS: tuple[tuple[str, frozenset[str]], ...] = (
-    ("ERC4626", frozenset({
-        "asset", "totalAssets", "convertToShares", "convertToAssets",
-        "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
-        "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
-        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
-    })),
-    ("ERC20", frozenset({
-        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
-    })),
-    ("ERC721", frozenset({
-        "balanceOf", "ownerOf", "getApproved", "isApprovedForAll",
-        "name", "symbol", "tokenURI",
-    })),
-    ("Ownable", frozenset({"owner"})),
-    ("AccessControl", frozenset({"hasRole", "getRoleAdmin"})),
-    ("Pausable", frozenset({"paused"})),
-)
-
-
 def _members_from_bases(source: str) -> frozenset[str]:
-    """Getters the primary contract's declared bases plausibly supply. (#3301)"""
-    from audit_core.phases.p5_dynamic_analysis.invariant_library import _base_list
+    """Getters the primary contract's declared bases plausibly supply. (#3301)
 
-    out: set[str] = set()
-    for base in _base_list(source):
-        for marker, members in _BASE_GETTERS:
-            if marker.lower() in base.lower():
-                out |= members
-                break  # longest-first: the first marker that matches wins
-    return frozenset(out)
+    The table itself now lives in `invariant_library` beside `_base_list`, so the
+    p2-expression demotion check here and `invariant_derivation`'s `has_getter`
+    facts answer the inherited-getter question the same way instead of one
+    asking per member and the other per contract. (#3431) The import is deferred
+    because `invariant_library` imports this module at load time.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+        inherited_members,
+    )
+
+    return inherited_members(source)
 
 
 def _uncallable_members(
@@ -2190,6 +2163,60 @@ def _looks_checkable(text: str) -> bool:
             if depth < 0:
                 return False
     return depth == 0
+
+
+@dataclass(frozen=True, slots=True)
+class P4Verdicts:
+    """What Phase 4 already decided about the stated properties. (#3429)
+
+    Nothing in the p2 to p5 path carried a p4 verdict, so a property the manual
+    lane had hand-checked and recorded as NOT holding was re-submitted to a
+    prover as a proof obligation. On the reported target that was ``INV_035``
+    (``weights(0) * ibRatio() >= 1e36``), explicitly refuted as a "free mint"
+    and bounded at under one base unit per leg per transaction: had the prover
+    been reachable it would have burned budget re-deciding a decided question
+    and produced a "violation" the audit already knew about.
+    """
+
+    #: ``(finding id, searchable text)`` for every recorded p4 finding.
+    findings: tuple[tuple[str, str], ...] = ()
+    #: Property names Phase 5 already proved, carried back by p4.
+    proven: frozenset[str] = frozenset()
+
+    def refuted_by(self, inv_id: str) -> str:
+        """The p4 finding id that refutes *inv_id*, or ``""``.
+
+        The link is the invariant's **id**, which p4 quotes verbatim when a
+        finding is about a stated property. Matching on description would be
+        fuzzy, and a wrong exclusion silently drops a real proof obligation — so
+        this errs towards leaving a property in.
+        """
+        needle = (inv_id or "").strip()
+        if not needle:
+            return ""
+        for finding_id, blob in self.findings:
+            if needle in blob:
+                return finding_id or "a p4 finding"
+        return ""
+
+
+def p4_verdicts(findings: dict | None, untested: dict | None) -> P4Verdicts:
+    """Read the p4 verdicts out of findings.json / untested-invariants.json."""
+    proven = {
+        str(e["property"]).strip()
+        for e in ((untested or {}).get("provenProperties") or [])
+        if isinstance(e, dict) and str(e.get("property") or "").strip()
+    }
+    rows: list[tuple[str, str]] = []
+    for f in ((findings or {}).get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        rows.append((
+            str(f.get("id") or ""),
+            " ".join(str(f.get(k) or "")
+                     for k in ("title", "description", "hypothesis")),
+        ))
+    return P4Verdicts(findings=tuple(rows), proven=frozenset(proven))
 
 
 def invariants_from_artefacts(data: dict) -> list[Invariant]:

@@ -840,6 +840,108 @@ def slither_compile_flags(repo: Path | str) -> list[str]:
     return flags
 
 
+# ── echidna / medusa: getting past crytic-compile (#3433) ───────────────────
+
+#: The compiler driver both fuzz engines shell out to, and neither ships. On a
+#: stock install it exists only inside the slither-analyzer venv, so
+#: ``which("echidna")`` says the p5 fuzz lane is ready and every campaign then
+#: dies at compile time. :data:`tools_report.TOOLS` registers it as a real
+#: dependency of both engines so the ✓/✗ table stops lying about it.
+CRYTIC_COMPILE = "crytic-compile"
+
+#: What ``--compile-force-framework solc`` needs alongside it: compiling the
+#: sources directly drops the project's own optimizer settings, and an engine
+#: that dies on ``Contract code size exceeds 24576 bytes`` is as unusable as one
+#: that cannot find the contract at all.
+CRYTIC_SOLC_ARGS = "--optimize --optimize-runs 1"
+
+
+def crytic_solc_version(repo: Path | str) -> str:
+    """The version to hand ``--solc-solcs-select``, or ``""`` when none fits.
+
+    Only a version that is actually installed is named: ``solc-solcs-select``
+    with an absent version fails the compile outright, which trades one dead
+    engine for another. (#3433)
+    """
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _project_solc_pin,
+    )
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
+
+    installed = installed_solc_versions()
+    if not installed:
+        return ""
+    pin = _project_solc_pin(Path(repo))
+    if pin:
+        try:
+            parts = tuple(int(x) for x in pin.split("."))
+        except ValueError:
+            parts = ()
+        if parts in installed:
+            return pin
+    from audit_core.foundry_env import target_pragma
+
+    constraint = target_pragma(Path(repo))
+    for cand in installed:  # newest first
+        if pragma_allows(constraint, cand):
+            return ".".join(str(part) for part in cand)
+    return ""
+
+
+def crytic_compile_args(repo: Path | str) -> list[str]:
+    """crytic-compile arguments that make ``echidna`` / ``medusa`` usable.
+
+    On a Foundry target, crytic-compile auto-detects ``foundry.toml`` and drives
+    the framework backend, which is fatal twice over:
+
+    * it builds with ``--skip <test dir>``, and a generated fuzz harness lives
+      *in* the test dir, so the engine compiles the project without the very
+      contract it was asked to fuzz and exits ``contract "X" not found``;
+    * it runs ``forge clean`` first, which wipes the build cache of the Foundry
+      invariant campaign running in the same phase. The two p5 fuzz lanes
+      actively destroy each other's work, and neither says so.
+
+    ``--compile-force-framework solc`` compiles the sources directly instead,
+    which is what makes either engine usable on a Foundry target. Forced only
+    when there IS a ``foundry.toml`` — on a Hardhat or plain-solc target the
+    framework backend is fine and overriding it would lose the remappings.
+    Empty means "leave crytic-compile alone". (#3433)
+    """
+    repo = Path(repo)
+    if not (repo / "foundry.toml").is_file():
+        return []
+    args = ["--compile-force-framework", "solc"]
+    version = crytic_solc_version(repo)
+    # `--solc-solcs-select` is a solc-select front-end; without solc-select on
+    # PATH the flag is an error rather than a preference.
+    if version and which("solc-select"):
+        args += ["--solc-solcs-select", version]
+    return args
+
+
+def crytic_engine_flags(repo: Path | str) -> list[str]:
+    """The full crytic-compile argument list, for a caller that passes it whole.
+
+    This is medusa's shape: its ``compilation.platformConfig.args`` is handed to
+    crytic-compile verbatim, so ``--solc-args`` belongs in the same list. (#3433)
+    """
+    args = crytic_compile_args(repo)
+    return (args + ["--solc-args", CRYTIC_SOLC_ARGS]) if args else []
+
+
+def echidna_compile_flags(repo: Path | str) -> list[str]:
+    """The echidna CLI form of :func:`crytic_compile_args`.
+
+    echidna owns ``--solc-args`` itself and forwards everything else to
+    crytic-compile through ``--crytic-args``, so the arguments cannot simply be
+    appended the way medusa's config list can. (#3433)
+    """
+    args = crytic_compile_args(repo)
+    if not args:
+        return []
+    return ["--crytic-args", " ".join(args), "--solc-args", CRYTIC_SOLC_ARGS]
+
+
 # ── where a generated harness has to live (#3313) ───────────────────────────
 
 #: Subdirectory of the project's Foundry test root that audit-core writes into.
@@ -1010,6 +1112,16 @@ _SYNTHETIC_RC = {
 }
 
 
+#: A line that reads like a failure rather than progress. Deliberately broad —
+#: the alternative is capturing a build log and calling it a diagnostic — and
+#: only ever used to *rank* lines within a stream that already exists. (#3414)
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"(?i)\b(error|errors|exception|traceback|panicked|panic|fatal|abort"
+    r"|assertion|no such option|usage:|not found|denied|refused|invalid"
+    r"|cannot|could not|unable to|failed)\b"
+)
+
+
 def describe_process_failure(
     result: object, *, raw_name: str = "", tail: int = 200
 ) -> str:
@@ -1029,11 +1141,27 @@ def describe_process_failure(
     say so explicitly and name what *is* known: the return code, its meaning
     when :func:`run` synthesised it, any kill or skip reason the runner stamped
     on, and where the raw capture landed. (#3311)
+
+    Within a stream, prefer the lines that look like a diagnostic, then the
+    **end** of the output. A tool that logs progress writes it first and its
+    error last, so taking the head of the stream captured the log and threw the
+    reason away: wake exited 2 and the recorded ``error`` was
+    ``"Found 6 *.sol files in 0.00 s / Failed to load previous build artifacts /
+    Compiled 18 files"`` — progress logging, with the actual failure never
+    captured, so the run was undiagnosable from the artefact. The parameter has
+    always been called ``tail``. (#3414)
     """
     for stream in ("stderr", "stdout"):
         text = (getattr(result, stream, "") or "").strip()
-        if text:
-            return text[:tail]
+        if not text:
+            continue
+        diagnostic = [
+            line.strip() for line in text.splitlines()
+            if _DIAGNOSTIC_LINE_RE.search(line)
+        ]
+        if diagnostic:
+            return "\n".join(diagnostic[-5:])[-tail:]
+        return text[-tail:]
 
     rc = getattr(result, "returncode", None)
     parts: list[str] = []

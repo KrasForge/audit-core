@@ -40,6 +40,17 @@ class ToolSpec:
     #: Arguments for the optional liveness probe (``deep=True``). Empty means
     #: "do not probe" — for tools with no cheap no-op invocation.
     liveness: tuple[str, ...] = ("--version",)
+    #: Other binaries this tool needs and does not ship. A tool whose own
+    #: binary is on PATH but whose dependency is not reports **unavailable**,
+    #: with the gap named.
+    #:
+    #: echidna and medusa forced this: both shell out to `crytic-compile`, and
+    #: on a stock install it exists only inside the slither-analyzer pipx venv.
+    #: `which("echidna")` said the p5 fuzz lane was ready, the phase looked
+    #: green, and every campaign then died at compile time having decided
+    #: nothing. An availability probe that stops at the front binary answers a
+    #: narrower question than the one the ✓/✗ table is read for. (#3433)
+    requires: tuple[str, ...] = ()
     #: Key into :data:`APPLICABILITY` naming the **target-side** precondition
     #: this tool needs. Empty means unconditional.
     #:
@@ -387,8 +398,15 @@ TOOLS: list[ToolSpec] = [
              ("p0", "p1", "p3", "p4", "p5", "p6"),
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})",
              role="Compile / test / invariant-fuzz / fork harness, the runtime backbone"),
+    # crytic-compile is the compiler driver echidna and medusa both shell out
+    # to, and neither ships it. It is registered in its own right so the ✓/✗
+    # table can say which of the three is actually missing. (#3433)
+    ToolSpec("crytic-compile", "crytic-compile", "Dynamic", ("p5",),
+             install=f"pipx install crytic-compile   (or {_INSTALLER})",
+             role="Compiler driver echidna and medusa build the target with"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER,
+             requires=("crytic-compile",),
              role="Property-based fuzzer"),
     # `sim_harness`'s posture-B gate requires anvil alongside forge; without a
     # ToolSpec it was never surfaced as a missing p5 dependency and the lane
@@ -398,6 +416,7 @@ TOOLS: list[ToolSpec] = [
              role="Local EVM / mainnet-fork node behind the posture-B fork harness"),
     ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5"),
              install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})",
+             requires=("crytic-compile",),
              role="Parallelized, coverage-guided fuzzer"),
     ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",),
              install="pipx install fuzz-utils",
@@ -699,6 +718,15 @@ def probe_tools(
     results = []
     for t in registry:
         available = _importable(t.module) if t.module else bool(which(t.binary))
+        # A dependency the tool needs and does not ship counts against
+        # availability: an engine that answers `which` and then cannot compile
+        # is indistinguishable from a working one in the table this feeds, which
+        # is the same reasoning the `deep` liveness probe rests on. Only asked
+        # when the tool's own binary is there — when it is not, the installer's
+        # own account of why is the better explanation. (#3433)
+        missing_deps = [d for d in t.requires if not which(d)] if available else []
+        if missing_deps:
+            available = False
         verdict, reason = tool_applicability(t, target)
         row = {
             "name": t.name,
@@ -713,11 +741,18 @@ def probe_tools(
             "applicability": verdict,
             "applicabilityReason": reason,
         }
+        if missing_deps:
+            row["missingDependencies"] = missing_deps
+            row["unavailableReason"] = (
+                f"{t.binary} is on PATH but needs "
+                f"{', '.join(missing_deps)}, which is not. Install the "
+                f"dependency; the tool cannot compile anything without it"
+            )
         outcome = outcomes.get(t.binary)
         # Only a *gap* is attributed. A tool that is on PATH needs no excuse,
         # and a stale "failed" record beside a working binary would read as a
         # problem that no longer exists.
-        if not available and outcome is not None and outcome.reason:
+        if not available and not missing_deps and outcome is not None and outcome.reason:
             row["unavailableReason"] = outcome.reason
             row["archUnavailable"] = outcome.arch_attributable
         results.append(row)

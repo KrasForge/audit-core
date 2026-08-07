@@ -39,9 +39,12 @@
     "totalRules": 0,
     "newRulesAdded": 0,
     "hitRate": "",
-    "falsePositiveRate": ""
+    "falsePositiveRate": "",
+    "source": "",
+    "skippedReason": ""
   },
   "mitigationPriority": [],
+  "mitigationPriorityNotes": "",
   "review": {
     "reviews": [
       {

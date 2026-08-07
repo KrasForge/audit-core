@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **72 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **73 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
@@ -616,6 +616,15 @@ live balance, both broken by a forced `selfdestruct` send or a token donation.
 Flags deleting a whole mapping (a silent no-op that leaves every entry) and an
 uninitialized struct-typed storage local (aliases slot zero, corrupts state).
 
+**`storage_copy_scan`**: tag `SWC-000 Discarded Write`.
+`storage-copy-discarded-write` (H/H).
+Flags a struct copied into `memory` from a state variable, mutated, and never
+written back: the state change the author wrote is discarded, so the guard that
+reads that field stays satisfied and the operation repeats. Quiet on a `storage`
+reference, on a copy that is written back, and on one that is returned, emitted
+or passed to a call. A true positive here is rarely informational, because the
+mutation exists only because a state change was intended (#3418).
+
 **`slot_alias_scan`**: tag `storage-aliasing`. Symbolic storage-slot aliasing:
 two accesses alias iff their symbolic addresses can be equal (#3352).
 `proxy-implementation-slot-clash` (H/H), `assembly-slot-aliases-declared` (H/M),
@@ -747,7 +756,7 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector, MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`,
-  the 62 curated modules (63 passes) as the zero-false-positive sweep
+  the 63 curated modules (64 passes) as the zero-false-positive sweep
   (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
@@ -757,7 +766,7 @@ vulnerabilities).
   (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
   anything. An empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 72 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 73 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

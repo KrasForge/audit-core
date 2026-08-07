@@ -1175,3 +1175,228 @@ def test_critical_id_class_still_rejects_prose(tmp_path: Path) -> None:
         "## C-01 Real critical finding\n"
     )
     assert [k.id for k in detect_known_issues(tmp_path)] == ["C-01"]
+
+
+# ── #3406: the build config may not be at the repo root ────────────────────
+
+
+def _contest_snapshot(root: Path) -> None:
+    """The contest-snapshot layout: the hardhat project is one level down."""
+    _write(root / "README.md", "# Kuiper\n")
+    _write(root / "contracts" / "hardhat.config.ts", "export default {}")
+    _write(root / "contracts" / "package.json", json.dumps(
+        {"dependencies": {"@openzeppelin/contracts": "4.3.2"},
+         "devDependencies": {"hardhat": "2.6.4"}}))
+    _write(root / "contracts" / "contracts" / "Auction.sol", "contract Auction {}")
+    _write(root / "contracts" / "contracts" / "Basket.sol", "contract Basket {}")
+
+
+def test_framework_is_found_one_level_down(tmp_path: Path) -> None:
+    # Probing the repo root alone returned "" for the single most common contest
+    # layout, and `detect_solidity_files` globs recursively — so `inScope` looked
+    # complete while framework and dependencies were empty. (#3406)
+    _contest_snapshot(tmp_path)
+    assert detect_framework(tmp_path) == "hardhat"
+
+
+def test_the_discovered_project_root_is_recorded(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import project_root_rel
+
+    _contest_snapshot(tmp_path)
+    assert project_root_rel(tmp_path) == "contracts"
+
+
+def test_the_repo_root_records_an_empty_project_root(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import project_root_rel
+
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    assert project_root_rel(tmp_path) == ""
+
+
+def test_dependencies_resolve_against_the_nested_project(tmp_path: Path) -> None:
+    # The other half of the same failure: 15 dependencies read as 0, so the SBOM
+    # and every version-specific integration check ran blind. (#3406)
+    _contest_snapshot(tmp_path)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.target.framework == "hardhat"
+    assert scope.target.projectRoot == "contracts"
+    assert {d.name for d in scope.dependencies} == {
+        "@openzeppelin/contracts", "hardhat"}
+
+
+def test_vendored_config_never_wins_the_shallowest_hit(tmp_path: Path) -> None:
+    # A foundry `lib/` is full of dependencies that each ship a foundry.toml; a
+    # naive shallowest-hit walk would resolve the project root into one of them.
+    _write(tmp_path / "packages" / "core" / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "lib" / "forge-std" / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "node_modules" / "hardhat" / "hardhat.config.js", "{}")
+    from audit_core.phases.p0_scoping.scope_recon import find_project_root
+
+    root, framework = find_project_root(tmp_path)
+    assert framework == "foundry"
+    assert root == tmp_path / "packages" / "core"
+
+
+def test_a_root_config_still_beats_a_nested_one(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]")
+    _write(tmp_path / "contracts" / "hardhat.config.ts", "export default {}")
+    assert detect_framework(tmp_path) == "foundry"
+
+
+def test_no_config_anywhere_is_still_empty(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    assert detect_framework(tmp_path) == ""
+
+
+def test_nested_hardhat_sources_setting_is_honoured(tmp_path: Path) -> None:
+    # `sources` is declared in the nested config and is relative to it, so the
+    # in-scope paths must be prefixed with the project root to resolve from the
+    # repo the caller passed.
+    _write(tmp_path / "contracts" / "hardhat.config.ts",
+           "export default { paths: { sources: './protocol' } }")
+    _write(tmp_path / "contracts" / "protocol" / "Basket.sol", "contract Basket {}")
+    assert detect_solidity_files(tmp_path) == ["contracts/protocol/Basket.sol"]
+
+
+def test_source_files_without_a_build_config_are_reported_as_degraded(
+    tmp_path: Path,
+) -> None:
+    # The half-failure said out loud: populated inScope plus an empty framework
+    # used to be indistinguishable from a clean recon. (#3406)
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.inScope == ["src/Vault.sol"]
+    assert scope.target.framework == ""
+    assert scope.degraded is True
+    assert scope.completeness < 1.0
+    assert "no build config" in scope.notes
+
+
+def test_a_resolved_framework_leaves_the_recon_clean(tmp_path: Path) -> None:
+    _contest_snapshot(tmp_path)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.degraded is False
+    assert scope.completeness == 1.0
+    assert scope.notes == ""
+
+
+# ── #3412: the upgrade-pattern set covers the space ─────────────────────────
+
+
+_CLONE_FACTORY = """
+import { Clones } from "@openzeppelin/contracts/proxy/Clones.sol";
+contract Factory {
+    address public auctionImpl;
+    function createBasket() external returns (address) {
+        IAuction newAuction = IAuction(Clones.clone(address(auctionImpl)));
+        IBasket newBasket = IBasket(Clones.clone(address(basketImpl)));
+        return address(newBasket);
+    }
+}
+"""
+
+
+def test_a_clone_factory_is_an_upgrade_model(tmp_path: Path) -> None:
+    # EIP-1167 was in neither pattern set, so a clone-factory protocol reported
+    # upgradeModel: "" — indistinguishable from "not upgradeable" — and the
+    # upgradeability lane, p3 proxy_scan gating and storage_layout_viz all
+    # stood down on a target whose implementations are permissionlessly
+    # initializable. (#3412)
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    assert "MinimalProxy" in _detect_upgrade_model(tmp_path)
+
+
+def test_the_initializer_surface_is_reported_alongside_the_family(
+    tmp_path: Path,
+) -> None:
+    # Orthogonal to "which proxy family": it is what tells the lane there is
+    # storage-init surface worth reading, and it is where the bug lives on both
+    # a Clones target and a UUPS one.
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    _write(tmp_path / "contracts" / "Basket.sol", """
+        contract Basket is ERC20Upgradeable {
+            function initialize(Proposal memory p) public override {
+                __ERC20_init(p.name, p.symbol);
+            }
+        }
+    """)
+    model = _detect_upgrade_model(tmp_path)
+    assert "MinimalProxy" in model
+    assert "InitializerBased" in model
+
+
+def test_an_initializer_alone_is_not_an_upgrade_model(tmp_path: Path) -> None:
+    # A one-shot constructor replacement is normal in a non-upgradeable
+    # contract, so it must not manufacture an upgrade model on its own.
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    _write(tmp_path / "contracts" / "T.sol",
+           "contract T { function initialize() external initializer {} }")
+    assert _detect_upgrade_model(tmp_path) == ""
+
+
+def test_every_proxy_family_is_recognised(tmp_path: Path) -> None:
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    cases = {
+        "UUPS": "contract C { function _authorizeUpgrade(address) internal {} }",
+        "TransparentProxy": "import {ProxyAdmin} from 'oz/ProxyAdmin.sol';",
+        "Beacon": "import {UpgradeableBeacon} from 'oz/UpgradeableBeacon.sol';",
+        "Diamond": "import {LibDiamond} from './LibDiamond.sol';",
+        "MinimalProxy": "contract F { function f() external { Clones.clone(a); } }",
+        "MetaProxy": "contract C { /* MetaProxy ERC3448 */ }",
+        "ERC1967Storage": "contract C { bytes32 constant _IMPLEMENTATION_SLOT = 0x0; }",
+        "NamespacedStorage": "/// @custom:storage-location erc7201:x.main",
+        "MutableImplementation":
+            "contract C { function setImplementation(address a) external {} }",
+    }
+    for expected, source in cases.items():
+        repo = tmp_path / expected
+        _write(repo / "contracts" / "C.sol", source)
+        assert expected in _detect_upgrade_model(repo), expected
+
+
+def test_none_found_is_distinguished_from_not_upgradeable(tmp_path: Path) -> None:
+    # A pattern scan can claim "no upgrade surface found"; it cannot claim "not
+    # upgradeable", and every consumer read the empty string as the latter.
+    from audit_core.phases.p0_scoping.scope_recon import (
+        UPGRADE_SURFACE_DETECTED,
+        UPGRADE_SURFACE_NONE_FOUND,
+        UPGRADE_SURFACE_UNKNOWN,
+        scan_upgrade_patterns,
+    )
+
+    _write(tmp_path / "plain" / "contracts" / "T.sol", "contract T {}")
+    assert scan_upgrade_patterns(tmp_path / "plain") == (
+        "", UPGRADE_SURFACE_NONE_FOUND)
+
+    (tmp_path / "empty").mkdir()
+    assert scan_upgrade_patterns(tmp_path / "empty") == (
+        "", UPGRADE_SURFACE_UNKNOWN)
+
+    _write(tmp_path / "clone" / "contracts" / "F.sol", _CLONE_FACTORY)
+    models, status = scan_upgrade_patterns(tmp_path / "clone")
+    assert status == UPGRADE_SURFACE_DETECTED
+    assert models
+
+
+def test_the_surface_status_reaches_scope_json(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "Factory.sol", _CLONE_FACTORY)
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert "MinimalProxy" in scope.upgradeModel
+    assert scope.upgradeSurface == "detected"
+
+
+def test_the_p1_pattern_set_agrees_with_p0(tmp_path: Path) -> None:
+    # The two scanned for different things, so a clone factory matched neither
+    # and both artefacts reported "".
+    from audit_core.phases.p1_fingerprinting.surface_scan import UPGRADE_PATTERNS
+
+    for source in (_CLONE_FACTORY,
+                   "contract C { function _authorizeUpgrade(address) internal {} }",
+                   "contract C { function setImplementation(address a) external {} }"):
+        assert UPGRADE_PATTERNS.search(source), source

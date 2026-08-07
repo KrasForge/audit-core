@@ -1093,6 +1093,34 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
     return True
 
 
+#: The per-lane summaries other p5 producers fold onto the shared
+#: ``test-results.json``. ``test_results`` rebuilds the record from the
+#: collected result files, so writing its own dict wholesale dropped every one
+#: of them — and it is the natural LAST call in the phase (it is the
+#: "collect from all lanes" tool), so the default ordering guaranteed the loss.
+#: A reader of the final artefact then saw `gasDosSummary: null` and concluded
+#: gas/DoS analysis never ran. (#3425)
+_SIBLING_SUMMARY_KEYS: tuple[str, ...] = (
+    "gasDosSummary", "forkSummary", "mutationSummary", "differentialSummary",
+    "invariantKillRate", "concolicSummary",
+)
+
+
+def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
+    """*result*, with any sibling ``*Summary`` the run already computed kept.
+
+    `mutation_test` and `fork_test` already merge; only `test_results` reset.
+    Restoring what a sibling lane computed is never wrong here — this tool does
+    not compute any of these keys, so it has nothing to say about them. (#3425)
+    """
+    if not isinstance(existing, dict):
+        return result
+    merged = dict(result)
+    for key in _SIBLING_SUMMARY_KEYS:
+        if merged.get(key) in (None, {}, []) and existing.get(key) not in (None, {}, []):
+            merged[key] = existing[key]
+    return merged
+
 def run_manual_dynamic_analysis(
     repo: Path,
     test_workspace: dict,

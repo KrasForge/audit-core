@@ -391,3 +391,113 @@ class TestPrivilegedEntrypoint:
             [("T.sol", OPEN_ENTRYPOINT_VIA_HELPER)])
         assert {i.shape for i in issues} == {"unpausable-value-path"}
         assert "claim" in issues[0].rationale
+
+
+# ── #3419: a zero that means "out of scope by construction" says so ─────────
+
+
+_NO_PAUSE_AT_ALL = """
+pragma solidity 0.8.7;
+
+contract Basket {
+    mapping(address => uint256) public balances;
+
+    function mintTo(address to, uint256 amount) external {
+        balances[to] += amount;
+        IERC20(token).transferFrom(msg.sender, address(this), amount);
+    }
+
+    function burn(uint256 amount) external {
+        IERC20(token).transfer(msg.sender, amount);
+        balances[msg.sender] -= amount;
+    }
+}
+"""
+
+_PAUSES_SOMETHING = """
+pragma solidity 0.8.7;
+
+contract Vault {
+    bool public paused;
+
+    function deposit(uint256 a) external whenNotPaused {
+        IERC20(token).transferFrom(msg.sender, address(this), a);
+    }
+
+    function withdraw(uint256 a) external whenNotPaused {
+        IERC20(token).transfer(msg.sender, a);
+    }
+}
+"""
+
+
+class TestTheGatedZeroIsReadable:
+    def test_a_contract_with_no_pause_is_named_as_out_of_scope(self):
+        # The gate is right: "you have no pause button" is a design opinion, not
+        # an inconsistency. What was wrong is that it short-circuited in
+        # silence, so `pause-coverage-scan: 0` read as "pause coverage is fine"
+        # for a target with no pause, no rescue and no recovery of any kind.
+        from audit_core.phases.p3_automated_triage.pause_coverage_scan import (
+            coverage_limitation,
+        )
+
+        note = coverage_limitation([("contracts/Basket.sol", _NO_PAUSE_AT_ALL)])
+        assert "no pause mechanism" in note
+        assert "contracts/Basket.sol" in note
+        assert "UNKNOWN, not clean" in note
+
+    def test_a_pausable_contract_leaves_no_limitation(self):
+        from audit_core.phases.p3_automated_triage.pause_coverage_scan import (
+            coverage_limitation,
+        )
+
+        assert coverage_limitation([("contracts/Vault.sol", _PAUSES_SOMETHING)]) == ""
+
+    def test_the_reason_reaches_the_run(self):
+        from audit_core.phases.p3_automated_triage.pause_coverage_scan import (
+            fold_into_static_analysis,
+        )
+
+        sources = [("contracts/Basket.sol", _NO_PAUSE_AT_ALL)]
+        data = fold_into_static_analysis(None, [], sources)
+        run = next(r for r in data["runs"] if r["tool"] == "pause-coverage-scan")
+        assert "no pause mechanism" in run["coverageLimitation"]
+
+    def test_the_hook_is_stamped_onto_the_producers_row(self, tmp_path):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            stamp_coverage_limitation,
+        )
+
+        runs = [{"tool": "slither", "findings": []},
+                {"tool": "pause-coverage-scan", "findings": []}]
+        out = stamp_coverage_limitation(runs, "pause-coverage-scan", "because")
+        assert out[0].get("coverageLimitation", "") == ""
+        assert out[1]["coverageLimitation"] == "because"
+
+    def test_the_hook_resolves_from_a_repo(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.pause_coverage_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Basket.sol").write_text(_NO_PAUSE_AT_ALL)
+        assert "no pause mechanism" in coverage_limitation_for(tmp_path)
+
+    def test_an_empty_limitation_stamps_nothing(self):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            stamp_coverage_limitation,
+        )
+
+        runs = [{"tool": "pause-coverage-scan", "findings": []}]
+        assert stamp_coverage_limitation(runs, "pause-coverage-scan", "") == runs
+
+    def test_malformed_sources_do_not_crash(self):
+        from audit_core.phases.p3_automated_triage.pause_coverage_scan import (
+            coverage_limitation,
+            unpausable_contracts,
+        )
+
+        assert unpausable_contracts(None) == []      # type: ignore[arg-type]
+        assert unpausable_contracts([("a.sol", None)]) == []  # type: ignore[list-item]
+        assert unpausable_contracts([42]) == []      # type: ignore[list-item]
+        assert coverage_limitation([]) == ""

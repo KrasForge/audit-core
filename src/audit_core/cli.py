@@ -123,8 +123,11 @@ def _load_formal_invariants(
     return data
 
 
-def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
-    """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
+def _load_fix_set(
+    explicit: Path | None, p4_dir: Path, p7_dir: Path,
+    p8_dir: Path | None = None,
+) -> dict:
+    """The Phase-9 fix set: the delivered report, else p4, else p7.
 
     `_load_json` returns the first path that *exists*, which is the wrong test
     here: `apply_finding_proposals([])` writes a real `findings.json` holding no
@@ -134,12 +137,32 @@ def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
     the one rule in `p9_remediation.fix_set`; an explicit `--findings` still
     wins outright, since naming a file is naming the fix set. (#2437)
     """
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        resolve_fix_set,
+    )
     from audit_core.phases.p9_remediation.fix_set import select_fix_set
 
     if explicit is not None and explicit.exists():
         return _load_json(explicit, None, None, "findings.json")
-    return select_fix_set(
+    upstream = select_fix_set(
         _load_json(None, p4_dir / "findings.json", None, "findings.json"),
+        _load_json(
+            None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
+        ),
+    )
+    # 9A resolves its fix set with `resolve_fix_set`, which PREFERS the
+    # delivered report -- so `remediation.json.fixes[].findingId` holds report
+    # display ids (`C-02`, `H-08`). This loader never looked at report.json, so
+    # 9C keyed its finding metadata by `CAND-001`..., the two key spaces had
+    # zero overlap, and every residual risk came out with `severity: ""`. That
+    # is the field #1229's "an open critical/high blocks sign-off" gate reads,
+    # so a run leaving four Criticals entirely unfixed signed itself off. The
+    # two phases resolve the same set now, by construction. (#3459)
+    if p8_dir is None:
+        return upstream
+    report = _load_json(None, p8_dir / "report.json", None, "report.json")
+    return resolve_fix_set(
+        report or None, upstream,
         _load_json(
             None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
         ),
@@ -199,6 +222,13 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
         md = _render_md(path.name, data)
         if md:
             path.with_suffix(".md").write_text(md + "\n")
+
+
+def _today_iso() -> str:
+    """Today's date, ISO. The disclosure gate's default evaluation date. (#3458)"""
+    from datetime import date
+
+    return date.today().isoformat()
 
 
 def _read_json_or_none(path: Path) -> dict | None:
@@ -815,6 +845,7 @@ def _cmd_engagement_source(args: argparse.Namespace) -> None:
     try:
         scope = run_engagement_source(
             scope, args.competition_url or "", args.repo_url or "",
+            platform=getattr(args, "platform", None) or "",
             output_dir=p0,
         )
     except ValueError as exc:
@@ -2765,10 +2796,19 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         args.triage, output_dir / "p3_automated_triage" / "triage.json", None,
         "triage.json",
     )
+    expected_policies = _load_json(
+        None, tm_dir / "expected-policies.json", None, "expected-policies.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
     result = run_review_allocation(
         threat_model or None,
         budget_hours=getattr(args, "budget_hours", 40),
         triage=triage or None,
+        expected_policies=expected_policies or None,
+        fingerprint=fingerprint or None,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),
@@ -4263,7 +4303,12 @@ def _cmd_rounding_scan(args: argparse.Namespace) -> None:
     _emit(sa_path, data, markdown=getattr(args, "markdown", False))
 
 
-def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: str) -> None:
+def _fold_scan_into_static_analysis(
+    args: argparse.Namespace, findings, tool: str, *, limitation: str = "",
+) -> None:
+    from audit_core.phases.p3_automated_triage._sa_merge import (
+        stamp_coverage_limitation,
+    )
     from audit_core.phases.p3_automated_triage.token_signature_scan import (
         fold_into_static_analysis,
     )
@@ -4274,7 +4319,11 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, findings, tool, args.repo.resolve()))
+    data = fold_into_static_analysis(
+        existing, findings, tool, args.repo.resolve())
+    data["runs"] = stamp_coverage_limitation(
+        data.get("runs") or [], tool, limitation)
+    _emit(sa_path, data)
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -4595,6 +4644,7 @@ def _cmd_monotonicity(args: argparse.Namespace) -> None:
 def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        coverage_sources,
         run_concolic_seeds,
     )
 
@@ -4605,10 +4655,16 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-    coverage = _load_json(
-        args.coverage, output_dir / "p8_reporting" / "coverage.json",
-        None, "coverage.json",
-    )
+    # `--coverage` still points at an explicit file; without it `coverage_sources`
+    # walks, in order, p8_reporting/coverage.json (absent in a correctly ordered
+    # run, since the dashboard is a phase-8 tool and this is a phase-5 one),
+    # p3_automated_triage/coverage-analysis.json and
+    # p4_manual_review/review-workspace.json -- the two artefacts the dashboard
+    # reduces, which are on disk before p5 opens. (#3432)
+    coverage = _load_json(args.coverage, None, None, "coverage.json") \
+        if args.coverage else None
+    fallback = coverage_sources(
+        output_dir, lambda p: _load_json(None, p, None, p.name) or None)
     # None and [] are different: None is "no history was supplied", which the
     # producer reports as `no-history` rather than as a plateau that did not
     # happen. Only an explicit flag produces a list. (#3367, #2112)
@@ -4620,7 +4676,10 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
         ]
     result = run_concolic_seeds(
         coverage or None, gather_sources(repo),
-        coverage_history=history, skip_tools=args.skip_tools,
+        coverage_history=history, fallback_coverage=fallback,
+        previous=_load_json(None, p5_dir / "concolic-seeds.json", None,
+                            "concolic-seeds.json") or None,
+        skip_tools=args.skip_tools,
     )
     _emit(p5_dir / "concolic-seeds.json",
           _stamped("concolic_seeds", output_dir, result.to_dict()),
@@ -5090,10 +5149,20 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
         None,
         "fingerprint.json",
     )
+    # p4 verdicts: a property the manual lane already recorded as NOT holding
+    # is not a proof obligation. (#3429)
+    p4_dir = output_dir / "p4_manual_review"
+    manual_findings = _load_json(
+        None, p4_dir / "findings.json", None, "findings.json")
+    untested = _load_json(
+        None, p4_dir / "untested-invariants.json", None,
+        "untested-invariants.json")
     result = run_certora(
         repo,
         invariants_data=invariants_data or None,
         fingerprint=fingerprint or None,
+        manual_findings=manual_findings or None,
+        untested_invariants=untested or None,
         target_name=args.target,
         # Persist certoraRun's console output (it carries the report URL) under
         # `raw/`; the skippedReason points at it. (#2340)
@@ -5128,9 +5197,19 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     invariants_data = _load_formal_invariants(
         args.invariants, output_dir, "scribble-arm",
     )
+    # p4 verdicts: a property the manual lane already recorded as NOT holding
+    # is not a proof obligation. (#3429)
+    p4_dir = output_dir / "p4_manual_review"
+    manual_findings = _load_json(
+        None, p4_dir / "findings.json", None, "findings.json")
+    untested = _load_json(
+        None, p4_dir / "untested-invariants.json", None,
+        "untested-invariants.json")
     result = run_scribble(
         repo,
         invariants_data=invariants_data or None,
+        manual_findings=manual_findings or None,
+        untested_invariants=untested or None,
         target_name=args.target,
         skip_tools=args.skip_tools,
     )
@@ -5476,7 +5555,17 @@ def _cmd_test_results(args: argparse.Namespace) -> None:
 
     tr_path = p5_dir / "test-results.json"
     tr_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(tr_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # A merge, not a reset: gas_dos_test / fork_test / mutation_test fold their
+    # own summaries onto this same file, and this tool is the natural last call
+    # in the phase, so writing its dict wholesale dropped whatever they had
+    # already computed. (#3425)
+    from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+        preserve_sibling_summaries,
+    )
+
+    _emit(tr_path,
+          preserve_sibling_summaries(_read_json_or_none(tr_path), result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_exploit_prep(args: argparse.Namespace) -> None:
@@ -5620,8 +5709,17 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
         None, "exploit-validation.json",
     )
 
+    # The p4 findings carry the severity every candidate's `sourceId` points
+    # at, and none of it used to reach validated-findings.json, so p7 had
+    # nothing to key its ladder off. (#3439)
+    manual_findings = _load_json(
+        None, output_dir / "p4_manual_review" / "findings.json",
+        None, "findings.json",
+    )
+
     result = run_manual_exploit_development(
         repo, exploit_prep, exploit_validation,
+        manual_findings=manual_findings or None,
         output_dir=p6_dir,
     )
 
@@ -6078,7 +6176,13 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
                     "severity-prep.json")
     sc = _load_json(args.severity_calibration, p7_dir / "severity-calibration.json",
                     None, "severity-calibration.json")
-    result = prepare_severity_decision_tasks(sp or {}, sc or {}, output_dir=p7_dir)
+    # `apply` matches against triaged-findings.json, so a record that reached
+    # the graded ledger by another route got no task while being fully
+    # addressable by hand. Union its ids in. (#3444)
+    tf = _load_json(None, p7_dir / "triaged-findings.json", None,
+                    "triaged-findings.json")
+    result = prepare_severity_decision_tasks(
+        sp or {}, sc or {}, triaged_findings=tf or None, output_dir=p7_dir)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6097,7 +6201,14 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
     triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
                          None, "triaged-findings.json")
     proposals = _load_required_json(args.proposals, "severity proposals")
-    result = apply_severity_decisions(triaged or {}, proposals or [], output_dir=p7_dir)
+    try:
+        result = apply_severity_decisions(
+            triaged or {}, proposals or [], output_dir=p7_dir)
+    except ValueError as exc:
+        # An unrecognised wrapper key used to produce `applied: 0, skipped: 0`
+        # and exit 0, which reads exactly like a run with nothing to grade.
+        # (#3445)
+        sys.exit(f"error: {exc}")
     _emit(p7_dir / "severity-decisions-applied.json", result["apply"],
           markdown=getattr(args, "markdown", False))
 
@@ -6145,6 +6256,9 @@ def _cmd_bug_reports(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.immunefi_reports import (
         write_immunefi_reports,
     )
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -6152,9 +6266,18 @@ def _cmd_bug_reports(args: argparse.Namespace) -> None:
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", None, "scope.json")
     result = write_immunefi_reports(
-        report or {}, p8_dir, repo=repo,
+        report or {}, p8_dir, repo=repo, scope=scope or None,
+        source_root=getattr(args, "source_root", None) or "",
         include_informational=getattr(args, "include_informational", False))
+    # `indexPath` is an absolute machine path. `report_write` routes through
+    # `finalize_report_hygiene` (#1967) and `apply_report_writeups` was given
+    # the same treatment (#2207); this is the third writer in the phase and it
+    # had neither, so it shipped `/home/<user>/...` into a directory that
+    # travels with any "ship the reporting folder" package. (#3457)
+    result = dict(finalize_report_hygiene(result, repo, output_dir))
     _emit(p8_dir / "bug-reports.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6681,7 +6804,12 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         triaged or None,
         terms or None,
         report_date=args.report_date or "",
-        today=args.today or "",
+        # Today's date is knowable. Leaving it unset produced
+        # `readyForPublic: false` with a "missing --today" rationale, which any
+        # consumer reading the boolean cannot tell from "the embargo has not
+        # elapsed". A safety gate should default closed, not default ambiguous.
+        # (#3458)
+        today=args.today or _today_iso(),
         vendor_ack_days=args.vendor_ack_days,
         fix_days=args.fix_days,
         policy=policy,
@@ -6795,7 +6923,13 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     report_data = merge_embargo_into_report(report_data, disclosure_plan or None)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     report_data = finalize_report_hygiene(report_data, repo, output_dir)
-    _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
+    # `report.md` is the deliverable a human reads, and the docs say twice that
+    # `report_write` produces it. It only appeared when the caller passed the
+    # GLOBAL `--markdown`, which this subcommand's own `--help` does not list --
+    # so a run completed, exited 0, wrote a perfectly good report.json, and the
+    # operator believed the report was produced. It is written unconditionally.
+    # (#3454)
+    _emit(rw_path, report_data, markdown=True)
     if getattr(args, "html", False):
         from audit_core.render import render_html
 
@@ -7361,7 +7495,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         getattr(args, "report", None), p8_dir / "report.json",
         None, "report.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json",
         None, "test-results.json",
@@ -7379,6 +7513,21 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     mitigation_cutset = _load_json(
         None, output_dir / "p2_threat_modeling" / "mitigation-cutset.json",
         None, "mitigation-cutset.json",
+    )
+    # The target profile 9A.6 gates those guards against: scope.json's upgrade
+    # model, fingerprint.json's ERCs/dependencies, target-profile.json's protocol
+    # type. Each is optional and an absent one gates nothing. (#3464)
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
+    target_profile = _load_json(
+        None, output_dir / "p0_scoping" / "target-profile.json", None,
+        "target-profile.json",
     )
     deployment_info: dict = {}
     if args.deployment_info and args.deployment_info.exists():
@@ -7403,6 +7552,9 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         validated_findings=validated_findings,
         prior_review=(existing_rem or {}).get("review"),
         mitigation_cutset=mitigation_cutset or None,
+        scope=scope or None,
+        fingerprint=fingerprint or None,
+        target_profile=target_profile or None,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
@@ -7487,12 +7639,13 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
     p3_dir = output_dir / "p3_automated_triage"
     p4_dir = output_dir / "p4_manual_review"
     p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
     p9_dir = output_dir / "p9_remediation"
 
     remediation = _load_json(
         args.remediation, p9_dir / "remediation.json", None, "remediation.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     triage = _load_json(
         args.triage, p7_dir / "triaged-findings.json",
         p3_dir / "triage.json", "triage.json",
@@ -7531,6 +7684,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
     p0_dir = output_dir / "p0_scoping"
     p4_dir = output_dir / "p4_manual_review"
     p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
     p9_dir = output_dir / "p9_remediation"
 
     remediation = _load_json(
@@ -7540,7 +7694,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         args.review, p9_dir / "remediation-review.json",
         None, "remediation-review.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     scope = _load_json(
         getattr(args, "scope", None), p0_dir / "scope.json",
         repo / "scope.json", "scope.json",
@@ -7975,6 +8129,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.slot_alias_scan', 'slot-alias-scan'),
     ('spec-conformance-scan', (), 'Phase 3.1.59: spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority ("Allows the owner to…") while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.spec_conformance_scan', 'spec-conformance-scan'),
+    ('storage-copy-scan', (), 'Phase 3.1.73: struct copied to memory, mutated, never written back. Writes static-analysis.json',
+     'audit_core.phases.p3_automated_triage.storage_copy_scan', 'storage-copy-scan'),
     ('storage-scan', (), 'Phase 3.1.24: storage / memory safety. Writes static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
     ('stuck-value-scan', (), 'Phase 3.1.58: value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow (no decrement, reset, delete, or transfer that spends it), so recoverable value is permanently locked. Writes static-analysis.json',
@@ -8012,11 +8168,19 @@ def _make_scan_handler(
     """Build the handler for a uniform Phase-3.1 scanner (see _SCAN_SPECS)."""
     def _handler(args: argparse.Namespace) -> None:
         import importlib
-        scan_repo = importlib.import_module(module).scan_repo
+        mod = importlib.import_module(module)
         repo: Path = args.repo.resolve()
         if not repo.is_dir():
             sys.exit(f"error: {repo} is not a directory")
-        _fold_scan_into_static_analysis(args, scan_repo(repo), label)
+        # Optional per-detector hook: a detector whose precondition excludes
+        # part of the target says so here, and it lands in the run's
+        # `coverageLimitation` rather than nowhere. (#3419)
+        limitation = ""
+        hook = getattr(mod, "coverage_limitation_for", None)
+        if callable(hook):
+            limitation = str(hook(repo) or "")
+        _fold_scan_into_static_analysis(
+            args, mod.scan_repo(repo), label, limitation=limitation)
     return _handler
 
 
@@ -8325,6 +8489,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="GitHub repository URL (resolved from the competition page, or "
              "supplied directly)",
     )
+    p_es.add_argument(
+        "--platform", default=None,
+        help="Override the platform slug when the competition URL's host is "
+             "not recognised (code4rena/c4, cantina, codehawks, sherlock, "
+             "immunefi, hackenproof, hats, secure3, private). The slug picks "
+             "the p7 severity rubric, so a blank one grades every finding on "
+             "the generic ladder",
+    )
     p_es.add_argument("--scope", type=Path, default=None)
     p_es.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8393,9 +8565,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
+    # The vocabulary is stated, not hinted at. It used to be a closed set of
+    # eleven keys discoverable only by reading the source, and anything else
+    # mapped to zero priority objectives in silence. (#3407)
+    from audit_core.phases.p0_scoping.target_profile import PROTOCOL_TYPES
+
     p_tp.add_argument(
-        "--protocol-type", default=None,
-        help="Override auto-detected protocol type (e.g. vault, lending, bridge)",
+        "--protocol-type", default=None, metavar="TYPE",
+        help="Override the auto-detected protocol type. One of: "
+             + ", ".join(PROTOCOL_TYPES)
+             + ". Common synonyms are accepted (dex, perp, money-market, "
+               "index-fund, lst, 4337, …)",
     )
     p_tp.set_defaults(func=_cmd_target_profile)
 
@@ -11272,7 +11452,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sda.add_argument("repo", type=Path, help="Path to the target repository")
     p_sda.add_argument("--proposals", type=Path, required=True,
-                       help="JSON file of severity proposals (list of {findingId, finalSeverity, ...})")
+                       help="JSON file of severity proposals: an object keyed "
+                            "by findingId, or a list of {findingId, "
+                            "finalSeverity, ...}; either may be wrapped under a "
+                            "\"proposals\" key. Both are accepted, and the "
+                            "task artifact's instructions say the same (#3445)")
     p_sda.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
     p_sda.add_argument("--markdown", dest="markdown_local", action="store_true")
@@ -11543,7 +11727,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rw = sub.add_parser(
         "report-write",
         aliases=["rw"],
-        help="Phase 8C: manual report writing. Writes report.json",
+        help="Phase 8C: manual report writing. Writes report.json and "
+             "report.md (--html adds report.html)",
     )
     p_bugs = sub.add_parser(
         "bug-reports",
@@ -11553,6 +11738,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bugs.add_argument("repo", type=Path, help="Path to the target repository")
     p_bugs.add_argument("--report", type=Path, default=None)
+    p_bugs.add_argument(
+        "--source-root", default=None, dest="source_root",
+        help="Project root the findings' file paths are relative to, when that "
+             "is not the repo root (a nested <repo>/contracts/ layout). Without "
+             "it the conventional nestings are tried in turn",
+    )
     p_bugs.add_argument(
         "--include-informational", action="store_true",
         dest="include_informational",
@@ -11618,7 +11809,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_disc.add_argument(
         "--today", type=str, default=None,
-        help="ISO date to evaluate the public-release gate against",
+        help="ISO date to evaluate the public-release gate against "
+             "(default: today)",
     )
     p_disc.add_argument(
         "--vendor-ack-days", type=int, default=3, dest="vendor_ack_days",

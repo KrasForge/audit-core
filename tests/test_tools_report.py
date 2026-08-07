@@ -144,6 +144,35 @@ class TestProbe:
         }
 
 
+class TestDependencyIsPartOfAvailability:
+    """#3433 — echidna/medusa answer `which` and then cannot compile anything."""
+
+    def _row(self, binary, present):
+        with patch("audit_core.tools_report.which",
+                   side_effect=lambda n: n in present), \
+             patch("audit_core.toolchain_arch.load_install_outcomes",
+                   return_value={}):
+            return next(r for r in probe_tools() if r["binary"] == binary)
+
+    def test_the_engine_alone_is_not_available(self):
+        row = self._row("echidna", {"echidna", "medusa"})
+        assert row["available"] is False
+        assert row["missingDependencies"] == ["crytic-compile"]
+        assert "crytic-compile" in row["unavailableReason"]
+
+    def test_both_present_is_available(self):
+        assert self._row("medusa", {"medusa", "crytic-compile"})["available"] is True
+
+    def test_crytic_compile_is_registered_in_its_own_right(self):
+        # So the table can say which of the three is the one that is missing.
+        assert any(t.binary == "crytic-compile" for t in TOOLS)
+
+    def test_a_tool_with_no_dependency_is_unaffected(self):
+        row = self._row("slither", {"slither"})
+        assert row["available"] is True
+        assert "missingDependencies" not in row
+
+
 class TestReportDict:
     def test_counts(self):
         with patch("audit_core.tools_report.which", return_value=True), \

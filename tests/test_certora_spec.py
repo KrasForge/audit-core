@@ -107,7 +107,12 @@ class TestGenerateSpec:
             Invariant("solvency", "target.totalAssets() >= 0", ""),
             Invariant("mystery", "", "hard to encode"),
         ]
-        spec = cs.generate_cvl_spec(invs, "Vault")
+        # `totalAssets` must be declared: since #3428 a rule whose identifiers
+        # the methods block does not provide is commented out rather than
+        # emitted, because one rule that cannot typecheck fails the whole spec.
+        spec = cs.generate_cvl_spec(invs, "Vault", entry_points=[
+            EntryPoint(name="totalAssets", param_types=(), mutability="view",
+                       return_types=("uint256",))])
         assert "invariant solvency()" in spec
         assert "1 of 2 invariant(s) encoded" in spec
         assert cs.count_encoded_invariants(invs) == 1
@@ -241,8 +246,10 @@ class TestCvlFragmentSafety:
     def test_description_newline_and_quote_are_neutralised(self):
         # #1813: a description with a newline (would break its `//` comment) and
         # a quote is collapsed to one line with quotes escaped.
-        invs = [Invariant("d", "a == b", 'first\nsecond "q"')]
-        spec = cs.generate_cvl_spec(invs, "Vault")
+        invs = [Invariant("d", "totalAssets() == 0", 'first\nsecond "q"')]
+        spec = cs.generate_cvl_spec(invs, "Vault", entry_points=[
+            EntryPoint(name="totalAssets", param_types=(), mutability="view",
+                       return_types=("uint256",))])
         assert '// first second \\"q\\"' in spec
         assert "// first\nsecond" not in spec
 
@@ -727,8 +734,12 @@ class TestConfResolution:
         conf = cs.generate_certora_conf(
             tmp_path, "V", "0.4.11",
             source_rel="V.sol", spec_rel="certora/specs/V.spec")
-        notes = conf.get("_auditCoreNotes") or []
-        assert any("not on PATH" in n for n in notes)
+        # The note is real signal and is kept — but NOT inside the conf.
+        # certora-cli validates conf keys against a closed set and refuses an
+        # unknown one, aborting before solc runs, so 0 rules reached a solver on
+        # every target. (#3426)
+        assert "_auditCoreNotes" not in conf
+        assert any("not on PATH" in n for n in cs.conf_notes("0.4.11"))
 
 
 class TestANonZeroExitIsNotSilence:
@@ -765,3 +776,196 @@ class TestANonZeroExitIsNotSilence:
         (tmp_path / "package.json").write_text("{not json")
         (tmp_path / "remappings.txt").write_text("a/=b/\n")
         assert cs._conflicting_package_keys(tmp_path) == []
+
+
+# ── #3426-#3428: the generated spec has to reach a solver ───────────────────
+
+
+class TestTheConfIsAcceptedByCertoraCli:
+    def test_no_unknown_key_reaches_the_conf(self, tmp_path):
+        # certora-cli 8.x validates conf keys against a closed set and refuses
+        # an unknown one outright, aborting before solc runs: 0 rules reached a
+        # solver, on every target, because the key was written unconditionally.
+        conf = cs.generate_certora_conf(
+            tmp_path, "Basket", "0.8.7",
+            source_rel="contracts/Basket.sol",
+            spec_rel="certora/specs/Basket.spec")
+        assert not [k for k in conf if k.startswith("_")]
+
+    def test_the_advisory_note_is_still_available(self, tmp_path):
+        assert cs.conf_notes("0.4.11")
+        assert cs.conf_notes("") == [] or isinstance(cs.conf_notes(""), list)
+
+
+class TestScientificNotationIsExpanded:
+    """CVL has no scientific-notation literal; the lowering copied Solidity's."""
+
+    def test_a_literal_is_expanded(self):
+        assert cs._expand_scientific("x >= 1e18") == "x >= 1000000000000000000"
+        assert cs._expand_scientific("a * b >= 1e36").endswith("0" * 36)
+
+    def test_an_underscored_mantissa_survives(self):
+        assert cs._expand_scientific("1_000e3") == "1000000"
+
+    def test_a_hex_literal_is_untouched(self):
+        assert cs._expand_scientific("0xdeadbeef") == "0xdeadbeef"
+
+    def test_the_lowering_applies_it(self):
+        assert "e18" not in cs._cvl_expression("target.rate() >= 1e18")
+
+    def test_the_emitted_spec_carries_no_sci_literal(self):
+        inv = Invariant(id="INV-1", description="d",
+                        expression="target.weights(0) * target.ibRatio() >= 1e36")
+        spec = cs.generate_cvl_spec(
+            [inv], "Basket",
+            entry_points=[
+                EntryPoint(name="weights", param_types=("uint256",),
+                           mutability="view", return_types=("uint256",)),
+                EntryPoint(name="ibRatio", param_types=(), mutability="view",
+                           return_types=("uint256",)),
+            ])
+        assert "1e36" not in spec
+        assert "1" + "0" * 36 in spec
+
+
+class TestPublicOverrideStateVariables:
+    SOURCE = """
+    contract Basket {
+        uint256 public override ibRatio;
+        uint256 public override lastFee;
+        uint256 public constant override cap = 10;
+        address public immutable owner;
+        uint256 private hidden;
+    }
+    """
+
+    def test_public_override_declares_its_getter(self):
+        # `uint256 public override ibRatio;` matched nothing, so `ibRatio()`
+        # never reached the methods block and every rule calling it failed the
+        # typechecker. INV_056 was the highest-value property in the file.
+        names = {g.name for g in cs._public_state_getters(self.SOURCE, "Basket")}
+        assert {"ibRatio", "lastFee", "cap", "owner"} <= names
+
+    def test_a_private_variable_generates_no_getter(self):
+        names = {g.name for g in cs._public_state_getters(self.SOURCE, "Basket")}
+        assert "hidden" not in names
+
+    def test_the_getter_reaches_the_methods_block(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-056", description="ratio positive",
+                       expression="target.ibRatio() > 0")],
+            "Basket", entry_points=[], source_text=self.SOURCE)
+        assert "ibRatio()" in spec
+        assert "invariant INV_056()" in spec
+
+
+class TestAnUnbindableRuleIsNeverEmitted:
+    """One rule that cannot typecheck takes the whole spec with it."""
+
+    def test_free_identifiers_are_reported(self):
+        unbound = cs.unbound_identifiers(
+            "token.allowance(currentContract, spender) == 0", {"allowance"})
+        assert "token" in unbound
+        assert "spender" in unbound
+
+    def test_a_declared_getter_is_bound(self):
+        assert cs.unbound_identifiers("ibRatio() > 0", {"ibRatio"}) == []
+
+    def test_an_undeclared_getter_is_unbound(self):
+        assert cs.unbound_identifiers("ibRatio() > 0", set()) == ["ibRatio()"]
+
+    def test_cvl_builtins_are_bound(self):
+        assert cs.unbound_identifiers(
+            "nativeBalances[currentContract] == 0", set()) == []
+        assert cs.unbound_identifiers("to_mathint(x) >= 0", {"x"}) == []
+
+    def test_the_unbindable_rule_is_commented_out(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="fam-no-residual-allowance", description="no residual",
+                       expression="token.allowance(target, spender) == 0")],
+            "Basket", entry_points=[])
+        assert "UNBINDABLE INVARIANT" in spec
+        # …and nothing live references the unbound names.
+        live = [ln for ln in spec.splitlines()
+                if ln.strip() and not ln.strip().startswith("//")]
+        assert not any("spender" in ln for ln in live)
+
+    def test_a_bindable_rule_still_ships(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-1", description="ratio", expression="target.ibRatio() > 0")],
+            "Basket",
+            entry_points=[EntryPoint(name="ibRatio", param_types=(),
+                                     mutability="view", return_types=("uint256",))])
+        assert "invariant INV_1()" in spec
+        assert "UNBINDABLE" not in spec
+
+
+# ── #3429: a decided property is not a proof obligation ─────────────────────
+
+
+class TestPhase4VerdictsReachTheSpec:
+    """`INV_035` (`weights(0) * ibRatio() >= 1e36`) had been hand-checked and
+    recorded as NOT holding — the known rounding property, bounded at under one
+    base unit per leg per transaction, explicitly refuted as a "free mint". It
+    was re-submitted to the prover as something to prove, so a reachable prover
+    would have burned budget re-deciding a decided question and returned a
+    violation the audit already knew about.
+    """
+
+    FINDINGS = {"findings": [{
+        "id": "F-012", "severity": "Low",
+        "title": "INV-035 rounding does not permit a free mint",
+        "description": "INV-035 does not hold: bounded at <1 base unit per leg.",
+    }]}
+
+    def _verdicts(self, findings=None, untested=None):
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            p4_verdicts,
+        )
+
+        return p4_verdicts(findings, untested)
+
+    def test_a_refuted_invariant_is_recognised(self):
+        v = self._verdicts(self.FINDINGS)
+        assert v.refuted_by("INV-035") == "F-012"
+        assert v.refuted_by("INV-001") == ""
+
+    def test_an_absent_p4_leaves_everything_provable(self):
+        v = self._verdicts(None, None)
+        assert v.refuted_by("INV-035") == ""
+
+    def test_the_refuted_rule_is_not_emitted(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-035", description="weights times ratio",
+                       expression="target.ibRatio() >= 1")],
+            "Basket",
+            entry_points=[EntryPoint(name="ibRatio", param_types=(),
+                                     mutability="view", return_types=("uint256",))],
+            verdicts=self._verdicts(self.FINDINGS))
+        assert "p4: REFUTED by F-012" in spec
+        live = [ln for ln in spec.splitlines()
+                if ln.strip().startswith("invariant ")]
+        assert live == []
+
+    def test_an_unadjudicated_rule_still_ships(self):
+        spec = cs.generate_cvl_spec(
+            [Invariant(id="INV-001", description="ratio positive",
+                       expression="target.ibRatio() > 0")],
+            "Basket",
+            entry_points=[EntryPoint(name="ibRatio", param_types=(),
+                                     mutability="view", return_types=("uint256",))],
+            verdicts=self._verdicts(self.FINDINGS))
+        assert "invariant INV_001()" in spec
+        assert "REFUTED" not in spec
+
+    def test_the_scribble_lane_agrees(self):
+        from audit_core.phases.p5_dynamic_analysis import scribble_instrument as si
+
+        man = si.generate_annotations(
+            [Invariant("INV-035", "ibRatio > 0", "d")],
+            [], "Basket", ["ibRatio"],
+            "contract Basket { uint256 public ibRatio; }",
+            self._verdicts(self.FINDINGS))
+        assert man["annotations"][0]["kind"] == "todo"
+        assert "p4: REFUTED by F-012" in man["annotations"][0]["text"]
+        assert man["count"] == 0

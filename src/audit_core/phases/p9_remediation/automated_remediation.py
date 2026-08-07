@@ -31,6 +31,7 @@ from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     remediation_priority,
 )
 from audit_core.runner import log, run, save_raw, which
+from audit_core.sol_scope import _is_dot_dir, excluded_segment
 
 PHASE = "9A"
 
@@ -155,7 +156,15 @@ def verify_fixes(
             for v in verifications:
                 v.regressionResult = regression
 
-    _log(f"verified {len(verifications)} fixes")
+    # "verified 46 fixes" was the log line for a run where all 46 were
+    # `no-fix-found`. Terse mode is on by default, so for an agent-driven run
+    # the log line IS the result. Report the partition. (#3465)
+    _verified = sum(1 for v in verifications if v.status == "fixed")
+    _missing = sum(1 for v in verifications if v.status == "no-fix-found")
+    _log(
+        f"verified {_verified}/{len(verifications)} fixes"
+        + (f" ({_missing} no-fix-found)" if _missing else "")
+    )
     return verifications
 
 
@@ -172,11 +181,15 @@ def _apply_storage_layout_safe(
     copy its per-finding verdict onto the 9A verification. With no review yet the
     safe default stands. (#1231)
     """
+    # `None` on a review means "not assessed" (#3463) and must not be coerced
+    # to a `False` verdict here -- `bool(None)` would flip an unmeasured field
+    # into a positive layout-unsafe claim, which is the opposite error.
     reviews = (prior_review or {}).get("reviews") or []
     verdict = {
         r["findingId"]: bool(r["storageLayoutSafe"])
         for r in reviews
-        if isinstance(r, dict) and r.get("findingId") and "storageLayoutSafe" in r
+        if isinstance(r, dict) and r.get("findingId")
+        and r.get("storageLayoutSafe") is not None
     }
     for v in fixes:
         if v.findingId in verdict:
@@ -601,7 +614,21 @@ def verify_deployment(
             repo, addresses, deployment_info,
         )
 
-    _log("deployment verification complete")
+    # "deployment verification complete" was logged for an all-false block on a
+    # run where no deployment info was supplied at all. The phrase must never
+    # appear for a deployment nobody described. (#3465)
+    if not deployment_info:
+        _log(
+            "deployment verification SKIPPED: no deployment info was supplied, "
+            "so nothing about the deployed bytecode, proxy wiring or "
+            "initializer was checked. Every field below is a default, not a "
+            "verdict"
+        )
+    else:
+        checked = sum(1 for got in (
+            dv.bytecodeMatch, dv.commitMatch, dv.initializerCalled,
+            dv.parametersCorrect) if got)
+        _log(f"deployment verification complete: {checked}/4 check(s) passed")
     return dv
 
 
@@ -755,17 +782,30 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
     key_mgmt: list[str] = []
     emergency: list[str] = []
     events: set[str] = set()
+    excluded = 0
 
     for d in source_dirs:
         for sol in sorted(d.rglob("*.sol")):
             try:
+                rel_path = sol.relative_to(repo)
+            except ValueError:
+                rel_path = Path(sol.name)
+            # `rglob` with no vendored-tree filter put `contracts/node_modules/`
+            # and `contracts/lib/` inside the scan on any target whose project
+            # root IS `contracts/`. So a protocol with no pause anywhere -- a
+            # reported Medium on this run -- was told "emergency patterns
+            # found", citing OpenZeppelin's Pausable.sol, and p10 was handed a
+            # monitor set led by ENS resolver events. One exclusion rule, shared
+            # with the p1/p3 selector. (#3461)
+            if excluded_segment(rel_path) or any(
+                    _is_dot_dir(s) for s in rel_path.parts[:-1]):
+                excluded += 1
+                continue
+            try:
                 text = sol.read_text(errors="replace")
             except OSError:
                 continue
-            try:
-                rel = str(sol.relative_to(repo))
-            except ValueError:
-                rel = sol.name
+            rel = str(rel_path)
 
             if patterns["keyManagement"].search(text):
                 key_mgmt.append(rel)
@@ -774,15 +814,28 @@ def assess_operational_readiness(repo: Path) -> OperationalReadiness:
             for m in re.finditer(r"emit\s+(\w+)\s*\(", text):
                 events.add(m.group(1))
 
+    scanned = len(key_mgmt) + len(emergency)
     if key_mgmt:
-        op.keyManagement = f"Found access control in: {', '.join(key_mgmt[:5])}"
+        op.keyManagement = (
+            f"Found access control in: {', '.join(key_mgmt[:5])}"
+            + (f" (+{len(key_mgmt) - 5} more)" if len(key_mgmt) > 5 else ""))
     if emergency:
         op.emergencyProcedures = (
             f"Found emergency patterns in: {', '.join(emergency[:5])}"
+            + (f" (+{len(emergency) - 5} more)" if len(emergency) > 5 else ""))
+    elif source_dirs:
+        # A protocol with no pause, rescue or sweep is a real operational
+        # finding, and saying nothing about it read as "not assessed".
+        op.emergencyProcedures = (
+            "no pause, rescue or circuit-breaker pattern found in the in-scope "
+            "sources: there is no emergency procedure to exercise"
         )
     op.monitoring = sorted(events)[:20]  # cap at 20 event names
 
-    _log("operational readiness assessed")
+    _log(
+        f"operational readiness assessed over the in-scope sources "
+        f"({scanned} hit, {excluded} vendored/generated file(s) excluded)"
+    )
     return op
 
 
@@ -814,12 +867,22 @@ def capture_knowledge(
         elif isinstance(prop, str):
             kc.invariantTemplates.append(prop)
 
-    _log(f"captured {len(kc.bugPatterns)} bug patterns, "
+    # A verbatim finding title is a record, not a generalisable pattern, and
+    # counting titles as "captured patterns" overstated what the phase
+    # produced. (#3465)
+    _log(f"recorded {len(kc.bugPatterns)} bug pattern(s) from finding titles, "
          f"{len(kc.invariantTemplates)} invariant templates")
     return kc
 
 
 # ── 9A.5  Scanner Health ───────────────────────────────────────────────
+
+
+def _as_int(value: object) -> int:
+    """*value* as a non-negative int, or 0. (#3462)"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
 
 
 def compute_scanner_health(
@@ -836,6 +899,25 @@ def compute_scanner_health(
     sh = ScannerHealth()
     vf = validated_findings or {}
 
+    # The DETECTOR precision figure is p3's, and p3 already computes it. Reading
+    # it here is what makes `falsePositiveRate` mean what its name says. (#3462)
+    p3_rate = triage_results.get("falsePositiveRate")
+    if isinstance(p3_rate, (int, float)) and not isinstance(p3_rate, bool):
+        total_leads = _as_int(triage_results.get("totalFindings"))
+        dismissed = _as_int(triage_results.get("dismissed"))
+        confirmed_leads = _as_int(triage_results.get("confirmedLeads"))
+        sh.source = "p3 triage"
+        sh.totalRules = total_leads or (confirmed_leads + dismissed)
+        if sh.totalRules:
+            sh.hitRate = (
+                f"{confirmed_leads}/{sh.totalRules} "
+                f"({100 * confirmed_leads // sh.totalRules}%)")
+        sh.falsePositiveRate = f"{p3_rate}%"
+        _log(
+            f"scanner health (p3 triage): {sh.hitRate or 'n/a'} hit rate, "
+            f"{sh.falsePositiveRate} FP rate")
+        return sh
+
     confirmed = sum(
         1 for f in (vf.get("findings") or []) if isinstance(f, dict)
     )
@@ -843,18 +925,35 @@ def compute_scanner_health(
         1 for d in (vf.get("discarded") or []) if isinstance(d, dict)
     )
     total = confirmed + false_pos
+    sh.totalRules = total or len(
+        triage_results.get("findings")
+        or triage_results.get("confirmedLeads")
+        or []
+    )
+    # The guard used to fire only on `total == 0`. The shape that actually
+    # occurs -- p6 recorded confirmations and recorded no rejections -- fell
+    # straight through to "100% hit / 0% FP", the most misleading output the
+    # function can produce, emitted by default. An empty `discarded` is an
+    # absent measurement, not a measured zero. (#3462)
     if total == 0:
-        # No validated-findings partition available — record the triage lead
-        # count for visibility but leave the rates blank rather than a
-        # misleading 0%.
-        sh.totalRules = len(
-            triage_results.get("findings")
-            or triage_results.get("confirmedLeads")
-            or []
+        sh.skippedReason = (
+            "no p3 triage rate and no validated/discarded partition, so the "
+            "detector hit and false-positive rates were not measured. Blank is "
+            "not zero"
         )
         return sh
+    if false_pos == 0:
+        sh.source = "p6 validated-findings (partial)"
+        sh.skippedReason = (
+            f"validated-findings.json records {confirmed} confirmation(s) and "
+            f"no rejections at all, so a false-positive rate cannot be derived "
+            f"from it. Run triage-output for the p3 detector precision rather "
+            f"than reading 0% here"
+        )
+        _log(f"scanner health: {sh.skippedReason}")
+        return sh
 
-    sh.totalRules = total
+    sh.source = "p6 validated-findings"
     sh.hitRate = f"{confirmed}/{total} ({100*confirmed//total}%)"
     sh.falsePositiveRate = f"{false_pos}/{total} ({100*false_pos//total}%)"
 
@@ -905,6 +1004,9 @@ def run_automated_remediation(
     validated_findings: dict | None = None,
     prior_review: dict | None = None,
     mitigation_cutset: dict | None = None,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    target_profile: dict | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     output_dir: Path | None = None,
@@ -927,6 +1029,12 @@ def run_automated_remediation(
     ``mitigation_cutset`` is the p2 cut-set artefact; it contributes the
     coverage-ranked guard order in 9A.6 and nothing else, so a run without it is
     the prior behaviour exactly. (#3376)
+
+    ``scope`` (p0 scope.json), ``fingerprint`` (p1 fingerprint.json) and
+    ``target_profile`` (p0 target-profile.json) gate that guard order: a guard
+    hardening a surface the target does not have is dropped rather than ranked.
+    All three are optional and an absent one gates nothing, because unmeasured is
+    not absent. (#3464)
     """
     _log("starting automated remediation verification")
 
@@ -973,15 +1081,33 @@ def run_automated_remediation(
         triage_results or {}, validated_findings or {}
     )
 
-    # 9A.6 — the p2 mitigation cut-set as a fix order. p2 computed "these N
-    # guards break M attack paths" and nothing read it, so the operator applying
-    # fixes had no coverage-ranked order to work from. (#3376)
-    rem.mitigationPriority = remediation_priority(mitigation_cutset)
+    # 9A.6 — the fix order. p2 computed "these N guards break M attack paths" and
+    # nothing read it, so the operator applying fixes had no coverage-ranked
+    # order to work from (#3376). The guards are gated on the target profile and
+    # joined to the delivered fix set here, and the order falls back to the
+    # findings themselves when no guard survives, because an ungated stock list
+    # is a worse answer than no cut set at all. (#3464)
+    rem.mitigationPriority, rem.mitigationPriorityNotes = remediation_priority(
+        mitigation_cutset,
+        findings=fix_set,
+        scope=scope,
+        fingerprint=fingerprint,
+        target_profile=target_profile,
+    )
     if rem.mitigationPriority:
+        sources = {str(r.get("source") or "") for r in rem.mitigationPriority}
+        origin = ("the p2 cut-set" if sources == {"cut-set"}
+                  else "the finding set" if sources == {"findings"}
+                  else "the p2 cut-set and the finding set")
         _log(
-            f"9A.6 carried {len(rem.mitigationPriority)} mitigation guard(s) "
-            f"into the fix order, highest path coverage first"
+            f"9A.6 built a {len(rem.mitigationPriority)}-entry fix order from "
+            f"{origin}"
         )
+    else:
+        _log("9A.6 emitted no fix order: " + (
+            rem.mitigationPriorityNotes
+            or "no mitigation cut-set and no findings to order"
+        ))
 
     _log("done")
     return rem

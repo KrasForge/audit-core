@@ -859,11 +859,53 @@ def run_cargo_mutants(
 # ── coverage tool helpers ───────────────────────────────────────────────────
 
 
+def _is_a_foundry_project(repo: Path) -> bool:
+    """True when *repo* (or its discovered project root) is a Foundry project.
+
+    `forge coverage` on a Hardhat project with no Foundry setup finds 0 tests
+    and emits a 0% table, which was then written down as *measured* zero
+    coverage. Checking first is what turns that into "not applicable". (#3417)
+    """
+    from audit_core.phases.p0_scoping.scope_recon import find_project_root
+
+    root, _ = find_project_root(repo)
+    return (root / "foundry.toml").is_file() or (repo / "foundry.toml").is_file()
+
+
+def _no_tests_executed(records: list[dict]) -> bool:
+    """True when every record is at zero, i.e. the runner executed nothing.
+
+    A test suite that runs covers *something*. All-zero across every contract is
+    the signature of a runner that found no tests, not of a codebase whose tests
+    all miss. The reported target had 16 passing Hardhat tests exercising all
+    three contracts, and `forge coverage` — with no Foundry project to run —
+    produced exactly this. (#3417)
+    """
+    if not records:
+        return False
+    # Any positive hit anywhere is evidence a test ran. Both shapes are checked:
+    # the forge/hardhat summary carries percentages, LCOV carries raw counts —
+    # and LCOV uses ``-1`` for "this file has no branch/function data", which is
+    # an absence of data rather than a covered zero, so only ``> 0`` counts.
+    for record in records:
+        for key in ("lh", "brh", "fnh", "line", "statement", "branch", "function"):
+            try:
+                if float(record.get(key) or 0) > 0:
+                    return False
+            except (TypeError, ValueError):
+                continue
+    return True
+
+
 def _try_forge_coverage(
     repo: Path, output_dir: Path | None,
 ) -> tuple[list[dict], str]:
     """Try forge coverage (LCOV then summary fallback). Returns (records, tool)."""
     records: list[dict] = []
+
+    if not _is_a_foundry_project(repo):
+        _log("no foundry.toml, forge coverage does not apply here")
+        return [], ""
 
     _log("running forge coverage --report lcov")
     lcov_result = run(
@@ -1068,6 +1110,43 @@ def run_coverage_analysis(
     else:
         _log("skipping tools (--skip-tools)")
 
+    # ── measured, or merely attempted? ──────────────────────────────────
+    #
+    # `mutationScore` already gets this right — `{"measured": false}`,
+    # unambiguous — and coverage had no equivalent, so a caller could not tell
+    # "we measured 0%" from "we could not measure". The difference is not
+    # academic: 3 contracts were flagged zeroCoverage and 38 functions listed
+    # individually by name and line — the shape of a precise measurement — for a
+    # target whose 16 Hardhat tests exercise all three, and two loci were then
+    # promoted to `priority: "critical"` *because of* the false zero. That
+    # competes for p4 hours against loci ranked on real evidence. (#3417)
+    measured = bool(records)
+    coverage_limitation = ""
+    if skip_tools:
+        coverage_limitation = "coverage not measured: --skip-tools"
+        measured = False
+    elif not records:
+        coverage_limitation = (
+            f"coverage not measured: no runner produced data for framework "
+            f"{framework or '(undetected)'}. Absence of coverage is UNKNOWN "
+            f"here, not zero"
+        )
+    elif _no_tests_executed(records):
+        measured = False
+        coverage_limitation = (
+            f"coverage not measured: {tool_used or 'the runner'} executed no "
+            f"tests, so every contract reads as 0%. That is 0 of 0, not 0 of N: "
+            f"UNKNOWN, not zero coverage. Check the runner matches the "
+            f"project's framework ({framework or 'undetected'})"
+        )
+    if not measured and records:
+        _log(coverage_limitation)
+        # An unmeasured run contributes no classifications. Populating them with
+        # every function in the codebase is what made the artifact actively
+        # misinform rather than merely fail to inform.
+        records = []
+        tool_used = ""
+
     # Classify
     zero_cov = classify_zero_coverage(records)
     low_branch = classify_low_branch(records)
@@ -1081,8 +1160,14 @@ def run_coverage_analysis(
     _log(f"happy-path-only: {len(happy_path)} files")
 
     # ── LCOV detailed function-level analysis ───────────────────────────
+    #
+    # Gated on `measured` for the same reason as the classifications above: the
+    # 38 individually-named zero-coverage functions were the most convincing
+    # part of a measurement that never happened. (#3417)
     zero_cov_functions: list[dict] = []
-    if lcov_raw:
+    if not measured:
+        pass
+    elif lcov_raw:
         # Soroban path: tarpaulin already provided LCOV content
         _log("parsing tarpaulin LCOV for function-level coverage")
         lcov_records = parse_lcov(lcov_raw)
@@ -1128,6 +1213,11 @@ def run_coverage_analysis(
     # Build result
     output: dict = {
         "tool": tool_used,
+        #: False when no coverage number is available, mirroring
+        #: ``mutationScore.measured``. When False every classification below is
+        #: empty by construction. (#3417)
+        "measured": measured,
+        "coverageLimitation": coverage_limitation,
         "contractsScanned": len(records),
         "zeroCoverage": zero_cov,
         "lowBranchCoverage": low_branch,
