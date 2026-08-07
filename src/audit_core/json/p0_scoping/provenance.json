@@ -18,6 +18,7 @@
   ],
   "generatedFiles": [],
   "buildReproducible": false,
+  "buildStatus": "compiles | failed | not-attempted | not-verified",
   "deployedBytecodeMatch": false,
   "deployedBytecodeStatus": "not-deployed",
   "degraded": false,

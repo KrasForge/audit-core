@@ -974,7 +974,7 @@ def test_factory_join_withholds_an_ambiguous_contract_name(tmp_path):
         "chain": 1,
         "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
     })
-    _proxy_types, found = mod._scan_factory_sources(tmp_path, {})
+    _proxy_types, found, _pairs = mod._scan_factory_sources(tmp_path, {})
     assert found[0].names == {"Pair"}      # neither declared name is usable
     mod._correlate_factory_addresses(
         found, mod.enumerate_deployment_artifacts(tmp_path))

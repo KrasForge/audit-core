@@ -60,6 +60,7 @@ Commit integrity, dependency pinning, build reproducibility, deployed-bytecode m
 | `vendoredDeps` | `list[VendoredDep]` | Vendored `lib/` |
 | `generatedFiles` | `list[str]` | Non-source artefacts |
 | `buildReproducible` / `deployedBytecodeMatch` | `bool` | Supply-chain integrity |
+| `buildStatus` | `str` | Why `buildReproducible` is false: `failed` / `not-attempted` / `compiles` / `not-verified` (#3553) |
 | `degraded` / `completeness` | `bool` / `float` | Degradation stamp |
 
 ### `target-profile.json`: `TargetProfile`
@@ -96,6 +97,7 @@ Software bill of materials: lockfiles, dependency pins, compiler, matched adviso
 | `lockfiles` / `remappings` | `list[…]` | Build inputs |
 | `directDependencies` / `transitiveDependencies` / `submodules` | `list[DependencyPin]` | Pinned deps |
 | `compiler` / `compilerPinned` / `compilerKnownBugs` | `str` / `bool` / `list` | solc posture |
+| `compilersByProject` / `projectsScanned` | `list[…]` / `list[str]` | One row per workspace member, so a monorepo's second compiler is not hidden behind the first (#3549) |
 | `unpinned` | `list[UnpinnedDep]` | Floating deps |
 | `advisoriesMatched` | `list[AdvisoryMatch]` | CVE/advisory hits |
 

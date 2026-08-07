@@ -130,6 +130,16 @@ _EXTRA_GROUPS: dict[str, frozenset[str]] = {
 GATE_PHASE_OVERRIDE: dict[str, str] = {
     "prepare_refutations": "p4",
     "apply_refutations": "p4",
+    # The Phase-0 tool pre-flight. Both live in the always-on `core` group, so
+    # they stay visible in every phase — but they are genuine p0 work items, and
+    # #2937 put them on the p0 CHECKLIST without putting them in the LEDGER. The
+    # checklist then declared 15 tools while `phase_status` expected 13, so the
+    # completeness contract had two denominators that disagreed by exactly these
+    # two. A pre-flight that is invisible to closure is one a run can skip while
+    # still reporting the phase closed, which is the failure it exists to
+    # prevent. (#3555, #2937)
+    "tools_report": "p0",
+    "check_external_server_env": "p0",
 }
 
 

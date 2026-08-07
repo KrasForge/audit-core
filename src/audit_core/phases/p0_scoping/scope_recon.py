@@ -141,6 +141,49 @@ def find_project_root(repo: Path) -> tuple[Path, str]:
     return repo, ""
 
 
+def project_roots(repo: Path) -> list[Path]:
+    """EVERY directory in *repo* carrying a build config, shallowest first.
+
+    :func:`find_project_root` answers "where is the project", which is the right
+    question for a framework string and the wrong one for anything that
+    aggregates across a workspace. A 3-project Hardhat monorepo has three
+    `package.json` files and three pinned compilers, and a tool that reads only
+    the first — or only the repo root — reports an empty SBOM while a sibling
+    Phase-0 artefact reports 31 dependencies from those same files. (#3549, the
+    monorepo half of #3406)
+
+    The repo root is included when it carries a config of its own, so a
+    single-project layout returns exactly what it always did.
+    """
+    found: list[Path] = []
+    if _framework_at(repo):
+        found.append(repo)
+    level = [repo]
+    for _ in range(_PROJECT_ROOT_MAX_DEPTH):
+        children: list[Path] = []
+        for parent in level:
+            try:
+                entries = sorted(p for p in parent.iterdir() if p.is_dir())
+            except OSError:
+                continue
+            children += [
+                p for p in entries
+                if p.name.lower() not in _PROJECT_SKIP_DIRS
+                and not p.name.startswith(".")
+            ]
+        found += [d for d in children if _framework_at(d)]
+        level = children
+    # Deduped, order-stable: a nested project under an already-found root is
+    # still its own project (a workspace member has its own deps and compiler).
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for d in found:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
 def detect_framework(repo: Path) -> str:
     """Detect the smart-contract framework from config files. (#3406)"""
     return find_project_root(repo)[1]
@@ -799,6 +842,67 @@ _KNOWN_ISSUE_BULLET = re.compile(
 )
 
 
+#: A contest README's own sponsor-declared sections. Code4rena's template ships
+#: `### :closed_book: Known Issues` and `### :fire: Potential Concerns`, and the
+#: entries under them are plain prose bullets with no `H-01` id — so the
+#: id-anchored patterns above match none of them and the whole section was lost.
+#: On Code4rena a finding that duplicates a sponsor-declared known issue is
+#: INVALID, so reporting `knownIssues: 0` routes review effort into
+#: pre-invalidated territory. (#3550)
+_KNOWN_ISSUE_SECTION = re.compile(
+    r"^(?P<hashes>#{1,6})[ \t]*(?::[\w+-]+:[ \t]*)*"
+    r"(?P<name>known[ _-]?issues|potential[ _-]?concerns|"
+    r"known[ _-]?limitations|acknowledged[ _-]?(?:issues|findings))"
+    r"[ \t]*(?::[\w+-]+:[ \t]*)*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+#: A bullet inside such a section.
+_SECTION_BULLET = re.compile(r"^[ \t]*[-*+][ \t]+(?P<text>\S.*)$", re.MULTILINE)
+
+#: Where a contest README lives.
+_README_NAMES = ("README.md", "readme.md", "Readme.md", "README.MD")
+
+
+def known_issues_from_sections(text: str, source: str) -> list[KnownIssueEntry]:
+    """Sponsor-declared issues under an explicit heading. Pure. (#3550)
+
+    Gated on the HEADING, not on the prose, which is what keeps #3008's lesson
+    intact: an ordinary sentence mentioning a known issue is not a declaration,
+    while a bullet under `### Known Issues` is exactly that. The section ends at
+    the next heading of the same or higher level, so a following `## Scope` does
+    not leak its bullets in.
+
+    Ids are synthetic and prefixed by the section, because these entries carry
+    none — inventing an `M-01` would give an unseverity-rated prose item the
+    shape of a graded finding.
+    """
+    out: list[KnownIssueEntry] = []
+    for m in _KNOWN_ISSUE_SECTION.finditer(text or ""):
+        level = len(m.group("hashes"))
+        body = text[m.end():]
+        # Stop at the next heading of the same or higher level.
+        stop = re.search(rf"^#{{1,{level}}}[ \t]", body, re.MULTILINE)
+        if stop:
+            body = body[:stop.start()]
+        label = re.sub(r"[ _-]+", "-", m.group("name").strip().lower())
+        for i, bullet in enumerate(_SECTION_BULLET.finditer(body), start=1):
+            title = bullet.group("text").strip().rstrip(".")
+            # A bare link or a one-word bullet is a nav item, not a declaration.
+            if len(title) < 12:
+                continue
+            out.append(KnownIssueEntry(
+                id=f"{label}-{i}",
+                title=title[:300],
+                # NOT a severity: the sponsor graded nothing. Empty is the
+                # honest value and `_severity_from_id` would invent one.
+                severity="",
+                status="acknowledged",
+                source=source,
+            ))
+    return out
+
+
 def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
     """Scan the repository for known-issues / acknowledged-findings files."""
     entries: list[KnownIssueEntry] = []
@@ -859,6 +963,26 @@ def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
                     status="acknowledged",
                     source=rel,
                 ))
+
+    # …and the contest README's own `Known Issues` / `Potential Concerns`
+    # sections, which carry no finding ids and so matched nothing above. The
+    # README is scanned in addition to the dedicated files, because a target
+    # usually has one or the other and never both. (#3550)
+    section_sources = [repo / name for name in _README_NAMES]
+    section_sources += [f for f in candidate_files if f not in section_sources]
+    for f in section_sources:
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_text(errors="replace")
+            rel = str(f.relative_to(repo))
+        except (OSError, ValueError):
+            continue
+        for entry in known_issues_from_sections(text, rel):
+            key = f"{rel}#{entry.id}"
+            if key not in seen_ids:
+                seen_ids.add(key)
+                entries.append(entry)
 
     return entries
 
@@ -1111,6 +1235,33 @@ def _merge_prior_source(scope: ScopeArtefact, output_dir: Path | None) -> None:
         scope.engagement.platform = platform
     if repo_url and not scope.target.repository:
         scope.target.repository = repo_url
+    _fill_severity_rubric(scope)
+
+
+def _fill_severity_rubric(scope: ScopeArtefact) -> None:
+    """Name the rubric the platform already determines. (#3554)
+
+    `severityRubric` was declared on the model and shipped in the template with
+    no producer, so every run surfaced `severityRubric: ""` — which reads as an
+    unfilled scoping gap on a target where the rubric is fully determined, and
+    `docs/artifacts.md` documents it as "Platform rubric in force", a claim the
+    artifact never made.
+
+    Nothing behaves differently: p7 keys off `engagement.platform` and always
+    did. This states the consequence of that platform in the artifact a reader
+    checks for Phase-0 completeness, and names `default` explicitly rather than
+    leaving blank, so "no platform rubric applies" is distinguishable from "we
+    never filled this in".
+    """
+    from audit_core import severity_rubrics
+
+    if scope.severityRubric:
+        return
+    platform = (scope.engagement.platform or "").strip().lower()
+    if not platform:
+        return
+    known = set(severity_rubrics.platforms())
+    scope.severityRubric = platform if platform in known else "default"
 
 
 #: Every way a Solidity codebase puts logic behind an address it can later

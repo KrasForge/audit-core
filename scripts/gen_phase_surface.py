@@ -94,7 +94,14 @@ def _build() -> str:
     rows: list[tuple[str, str, str]] = []
     scan_tools: list[str] = []
     for tool, group in sorted(group_map.items()):
-        if group == "core":
+        # A `core` tool is cross-phase and not part of any phase's completeness
+        # contract — UNLESS `GATE_PHASE_OVERRIDE` names its phase. #2937 added
+        # the p0 pre-flight (`tools_report`, `check_external_server_env`) to the
+        # generated checklist because a run could otherwise close Phase 0 having
+        # never probed the toolchain; it did not add them here, so the checklist
+        # said 15 and the ledger expected 13 and the completeness contract had
+        # two denominators. The override is the one place that decides. (#3555)
+        if group == "core" and tool not in mcp_phases.GATE_PHASE_OVERRIDE:
             continue
         cli = _NAME_MAP.get(tool, tool.replace("_", "-"))
         if cli not in cli_names:
