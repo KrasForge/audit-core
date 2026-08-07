@@ -495,6 +495,7 @@ async def engagement_source(
     repo: str,
     competition_url: str = "",
     repo_url: str = "",
+    platform: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -507,6 +508,11 @@ async def engagement_source(
     minimal scope.json when none exists yet), so the provenance of *how* the
     target was found travels with the rest of the pipeline. Run this first,
     before ``scope_recon``.
+
+    `platform` overrides host detection for a competition page whose host is
+    not recognised. The slug is not cosmetic: it picks the p7 severity rubric,
+    so a blank one grades every finding on the generic ladder and the
+    platform's own tier set never applies. (#3441)
     """
     from audit_core.phases.p0_scoping.engagement_source import (
         run_engagement_source,
@@ -515,7 +521,8 @@ async def engagement_source(
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
-    result = run_engagement_source(scope, competition_url, repo_url, output_dir=p0)
+    result = run_engagement_source(
+        scope, competition_url, repo_url, platform=platform, output_dir=p0)
     return await _write_and_return(p0 / "scope.json", result, ctx)
 
 
@@ -5952,7 +5959,11 @@ async def prepare_severity_decisions(
     p7 = o / "p7_severity_triage"
     sp = _upstream(o, "p7_severity_triage", "severity-prep.json")
     sc = _upstream(o, "p7_severity_triage", "severity-calibration.json")
-    result = prepare_severity_decision_tasks(sp, sc, output_dir=p7)
+    # `apply` matches against triaged-findings.json, so a record that reached
+    # the graded ledger by another route got no task. Union its ids in. (#3444)
+    tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    result = prepare_severity_decision_tasks(
+        sp, sc, triaged_findings=tf or None, output_dir=p7)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 
@@ -5969,7 +5980,10 @@ async def apply_severity_decisions(
     triaged-findings.json records (free-form keys the 7C merge preserves), never
     overwriting a finalSeverity the auditor already set. *proposals* is a list of
     ``{"findingId": "...", "finalSeverity": "...", "justification": "...",
-    "overrides": [...]}``.
+    "overrides": [...]}``, or an object keyed by findingId; either may be
+    wrapped under a "proposals" key. A payload no shape can read is an ERROR,
+    not an empty apply: an unrecognised wrapper used to return
+    `applied: 0, skipped: 0` with no diagnostic. (#3445)
     """
     from audit_core.phases.p7_severity_triage.severity_proposals import (
         apply_severity_decisions as _apply_sd,
@@ -5980,7 +5994,10 @@ async def apply_severity_decisions(
         return gated
     p7 = o / "p7_severity_triage"
     triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
-    result = _apply_sd(triaged, proposals, output_dir=p7)
+    try:
+        result = _apply_sd(triaged, proposals, output_dir=p7)
+    except ValueError as exc:
+        return {"error": str(exc), "applied": [], "appliedCount": 0}
     return await _write_and_return(
         p7 / "severity-decisions-applied.json", result["apply"], ctx
     )

@@ -5569,6 +5569,13 @@ class SeverityPrepFinding:
     findingId: str = ""
     title: str = ""
     impactCategory: str = ""
+    #: The severity the finding ARRIVED with, from p6. 7A used to re-derive
+    #: severity from `classification` alone and never read this field, so a
+    #: hand-corrected upstream grade was discarded and 30 of 101 findings
+    #: reached 7B blank -- where `suggest_severity` defaults a blank to Medium,
+    #: promoting three the p6 lead had graded Informational. Carried through so
+    #: 7B and 7C can see what they are overriding. (#3442)
+    upstreamSeverity: str = ""
     typicalSeverity: str = ""
     # The impact floor the threat model implies for this finding — the severity it
     # is worth *at least* because it crosses an unenforced value-at-risk boundary /
@@ -5593,6 +5600,11 @@ class SeverityPrepFinding:
 @dataclass
 class SeverityPrep(_Artefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
+    #: What the grading below could not take account of: an unknown platform
+    #: (so no rubric ran), or a classification outside the impact table. Both
+    #: used to be INFO log lines, and a run that graded 101 findings against no
+    #: rubric said so nowhere a reader would look. (#3441, #3442)
+    coverageLimitations: list[str] = field(default_factory=list)
 
 
 # ── Phase 7B — Semi-Automated Calibration ────────────────────────────────
@@ -5645,6 +5657,17 @@ class SeverityCalibrationFinding:
     findingId: str = ""
     title: str = ""
     severitySuggestion: str = ""
+    #: The grade the finding arrived with, so 7C and the auditor can see what
+    #: the suggestion is overriding. 7B read the platform rubric and the typical
+    #: severity and nothing else, so it had no opinion about the previous
+    #: phase's grade: it agreed with p6 on 15 of 101 findings, emptied the
+    #: Informational tier, and promoted a record titled "REFUTED reentry path"
+    #: to Critical. (#3443)
+    upstreamSeverity: str = ""
+    #: Signed tier delta from `upstreamSeverity` to `severitySuggestion`, so the
+    #: records that MOVED can be reviewed instead of the whole corpus. 0 when
+    #: they agree or when there is nothing to compare against.
+    severityDelta: int = 0
     chainDetection: ChainDetection = field(default_factory=ChainDetection)
     conditionAnnotation: ConditionAnnotation = field(default_factory=ConditionAnnotation)
     designVsImpl: DesignVsImpl = field(default_factory=DesignVsImpl)

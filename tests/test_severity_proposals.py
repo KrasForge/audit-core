@@ -58,7 +58,10 @@ def test_apply_preserves_auditor_justification_but_fills_empty_final_severity():
     assert f["justification"] == "auditor's own reasoning"
     # ...while the empty finalSeverity gets filled.
     assert f["finalSeverity"] == "Critical"
-    assert res["apply"]["applied"][0]["setKeys"] == ["finalSeverity"]
+    # `severity` rides along: leaving the pre-calibration value beside the
+    # calibrated one is what made every direct reader wrong. (#3446)
+    assert res["apply"]["applied"][0]["setKeys"] == ["finalSeverity", "severity"]
+    assert f["severity"] == "critical"
     assert any(s.get("field") == "justification" and "already set" in s["reason"]
                for s in res["apply"]["skipped"])
 
@@ -134,3 +137,105 @@ def test_apply_writes_artifacts(tmp_path):
     applied = json.loads((tmp_path / "severity-decisions-applied.json").read_text())
     assert applied["appliedCount"] == 1
     assert "proposals" in applied
+
+
+class TestApplyLeavesNoContradiction:
+    """#3446 — apply wrote only `finalSeverity`, so a record graded Critical
+    still carried `severity: "undetermined"` and SARIF shipped it as `note`."""
+
+    def _apply(self, prior_severity):
+        tf = {"findings": [{"id": "F1", "severity": prior_severity}]}
+        return apply_severity_decisions(
+            tf, [{"findingId": "F1", "finalSeverity": "Critical"}],
+        )["triagedFindings"]["findings"][0]
+
+    def test_the_stale_severity_is_replaced(self):
+        f = self._apply("undetermined")
+        assert f["finalSeverity"] == "Critical"
+        assert f["severity"] == "critical"
+
+    def test_the_written_value_is_folded_to_the_ladder(self):
+        tf = {"findings": [{"id": "F1", "severity": "medium"}]}
+        f = apply_severity_decisions(
+            tf, [{"findingId": "F1", "finalSeverity": "Info"}],
+        )["triagedFindings"]["findings"][0]
+        assert f["severity"] == "informational"
+
+    def test_effective_severity_and_the_field_now_agree(self):
+        from audit_core.models import effective_severity
+        f = self._apply("undetermined")
+        assert effective_severity(f).lower() == f["severity"]
+
+
+class TestAnUnreadablePayloadIsAnError:
+    """#3445 — an unrecognised wrapper key produced `applied: 0, skipped: 0`
+    and exit 0, indistinguishable from a run with nothing to grade."""
+
+    TF = {"findings": [{"id": "CAND-001", "severity": "medium"}]}
+    ROW = {"findingId": "CAND-001", "finalSeverity": "High"}
+
+    def test_the_other_plausible_wrappers_now_work(self):
+        for key in ("decisions", "findings", "tasks", "items", "results"):
+            res = apply_severity_decisions(
+                {"findings": [{"id": "CAND-001", "severity": "medium"}]},
+                {key: [self.ROW]})
+            assert res["apply"]["appliedCount"] == 1, key
+
+    def test_a_payload_nothing_can_read_raises(self):
+        import pytest
+        with pytest.raises(ValueError) as exc:
+            apply_severity_decisions(self.TF, {"whatever": [self.ROW]})
+        assert "whatever" in str(exc.value)
+        assert "Accepted shapes" in str(exc.value)
+
+    def test_a_genuinely_empty_input_is_still_a_clean_no_op(self):
+        # "nothing to apply" must stay distinct from "could not read it".
+        for empty in ({}, [], {"proposals": []}):
+            res = apply_severity_decisions(self.TF, empty)
+            assert res["apply"]["appliedCount"] == 0
+
+    def test_both_documented_shapes_are_accepted(self):
+        keyed = apply_severity_decisions(
+            {"findings": [{"id": "CAND-001"}]},
+            {"CAND-001": {"finalSeverity": "High"}})
+        listed = apply_severity_decisions(
+            {"findings": [{"id": "CAND-001"}]}, [self.ROW])
+        assert keyed["apply"]["appliedCount"] == 1
+        assert listed["apply"]["appliedCount"] == 1
+
+
+class TestPrepareCoversWhatApplyCanAddress:
+    """#3444 — prepare read severity-prep u severity-calibration while apply
+    matched triaged-findings.json, so a real Critical was the 102nd record
+    against 101 tasks and could never be graded through the handshake."""
+
+    PREP = {"findings": [{"findingId": "CAND-001", "title": "a"}]}
+    CAL = {"findings": [{"findingId": "CAND-001", "severitySuggestion": "High"}]}
+    TRIAGED = {"findings": [
+        {"id": "CAND-001"},
+        {"id": "F-077", "severity": "critical",
+         "title": "handleFees floors ibRatio to zero"},
+    ]}
+
+    def test_a_record_only_in_the_graded_ledger_gets_a_task(self):
+        res = prepare_severity_decision_tasks(
+            self.PREP, self.CAL, triaged_findings=self.TRIAGED)
+        assert {t["findingId"] for t in res["tasks"]} == {"CAND-001", "F-077"}
+        assert res["taskCount"] == 2
+
+    def test_the_extra_record_carries_its_title(self):
+        res = prepare_severity_decision_tasks(
+            self.PREP, self.CAL, triaged_findings=self.TRIAGED)
+        extra = next(t for t in res["tasks"] if t["findingId"] == "F-077")
+        assert "handleFees" in extra["title"]
+
+    def test_the_divergence_is_named_in_the_notes(self):
+        res = prepare_severity_decision_tasks(
+            self.PREP, self.CAL, triaged_findings=self.TRIAGED)
+        assert "F-077" in res["notes"]
+        assert "only in" in res["notes"]
+
+    def test_no_triaged_input_is_the_previous_behaviour(self):
+        res = prepare_severity_decision_tasks(self.PREP, self.CAL)
+        assert {t["findingId"] for t in res["tasks"]} == {"CAND-001"}
+        assert "only in" not in res["notes"]

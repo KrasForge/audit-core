@@ -815,6 +815,7 @@ def _cmd_engagement_source(args: argparse.Namespace) -> None:
     try:
         scope = run_engagement_source(
             scope, args.competition_url or "", args.repo_url or "",
+            platform=getattr(args, "platform", None) or "",
             output_dir=p0,
         )
     except ValueError as exc:
@@ -6145,7 +6146,13 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
                     "severity-prep.json")
     sc = _load_json(args.severity_calibration, p7_dir / "severity-calibration.json",
                     None, "severity-calibration.json")
-    result = prepare_severity_decision_tasks(sp or {}, sc or {}, output_dir=p7_dir)
+    # `apply` matches against triaged-findings.json, so a record that reached
+    # the graded ledger by another route got no task while being fully
+    # addressable by hand. Union its ids in. (#3444)
+    tf = _load_json(None, p7_dir / "triaged-findings.json", None,
+                    "triaged-findings.json")
+    result = prepare_severity_decision_tasks(
+        sp or {}, sc or {}, triaged_findings=tf or None, output_dir=p7_dir)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6164,7 +6171,14 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
     triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
                          None, "triaged-findings.json")
     proposals = _load_required_json(args.proposals, "severity proposals")
-    result = apply_severity_decisions(triaged or {}, proposals or [], output_dir=p7_dir)
+    try:
+        result = apply_severity_decisions(
+            triaged or {}, proposals or [], output_dir=p7_dir)
+    except ValueError as exc:
+        # An unrecognised wrapper key used to produce `applied: 0, skipped: 0`
+        # and exit 0, which reads exactly like a run with nothing to grade.
+        # (#3445)
+        sys.exit(f"error: {exc}")
     _emit(p7_dir / "severity-decisions-applied.json", result["apply"],
           markdown=getattr(args, "markdown", False))
 
@@ -8401,6 +8415,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--repo-url", default=None, dest="repo_url",
         help="GitHub repository URL (resolved from the competition page, or "
              "supplied directly)",
+    )
+    p_es.add_argument(
+        "--platform", default=None,
+        help="Override the platform slug when the competition URL's host is "
+             "not recognised (code4rena/c4, cantina, codehawks, sherlock, "
+             "immunefi, hackenproof, hats, secure3, private). The slug picks "
+             "the p7 severity rubric, so a blank one grades every finding on "
+             "the generic ladder",
     )
     p_es.add_argument("--scope", type=Path, default=None)
     p_es.add_argument(
@@ -11357,7 +11379,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sda.add_argument("repo", type=Path, help="Path to the target repository")
     p_sda.add_argument("--proposals", type=Path, required=True,
-                       help="JSON file of severity proposals (list of {findingId, finalSeverity, ...})")
+                       help="JSON file of severity proposals: an object keyed "
+                            "by findingId, or a list of {findingId, "
+                            "finalSeverity, ...}; either may be wrapped under a "
+                            "\"proposals\" key. Both are accepted, and the "
+                            "task artifact's instructions say the same (#3445)")
     p_sda.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
     p_sda.add_argument("--markdown", dest="markdown_local", action="store_true")

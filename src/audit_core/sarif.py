@@ -27,6 +27,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.models import effective_severity
 from audit_core.redact import RedactedMapping, redact_mapping, write_redacted
 
 SARIF_VERSION = "2.1.0"
@@ -247,7 +248,15 @@ def findings_to_sarif(static_analysis: dict | None,
             continue
         seen.update(ids)
         rule_id = f.get("impactCategory") or "triaged-finding"
-        severity = f.get("severity", "")
+        # `effective_severity`, not `f["severity"]`. p7's apply writes only
+        # `finalSeverity` and leaves the pre-calibration `severity` beside it,
+        # so a record graded Critical still carried `severity: "undetermined"` --
+        # which is off `_LEVEL` and off `_SECURITY_SEVERITY`, so it shipped to
+        # code scanning as `note` with no security-severity at all. 31 of 102
+        # results carried the wrong level, six of them two Criticals and four
+        # Highs exported at the lowest tier. Same precedence p8 already uses.
+        # (#3446)
+        severity = effective_severity(f) or ""
         idx = _rule(rule_id, severity)
         msg = f.get("title") or f.get("impact") or rule_id
         file, line = next((locations[fid] for fid in ids if fid in locations),

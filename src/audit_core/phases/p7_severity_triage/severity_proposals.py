@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.exploit_chaining import canonical_severity
 from audit_core.models import (
     SeverityDecisionApplyResult,
     SeverityDecisionTask,
@@ -44,9 +45,9 @@ _INSTRUCTIONS = (
     "Weigh the 7A prep + 7B calibration signals for this finding and propose a "
     "final severity with a written justification. Reconcile any divergence "
     "between the calibration suggestion and the platform rubric explicitly. "
-    "Return a JSON "
-    "object keyed by findingId. This is a proposal the auditor confirms. They "
-    "own the accountable grade."
+    "Return a JSON object keyed by findingId, or a list of objects each "
+    "carrying findingId; either may be wrapped under a \"proposals\" key. "
+    "This is a proposal the auditor confirms. They own the accountable grade."
 )
 
 
@@ -71,21 +72,38 @@ def prepare_severity_decision_tasks(
     severity_prep: dict,
     severity_calibration: dict,
     *,
+    triaged_findings: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Prepare severity-decision tasks (posture-B *prepare* step). Deterministic,
     no LLM call. Writes ``severity-decision-tasks.json`` when *output_dir* is
-    given."""
+    given.
+
+    *triaged_findings* is the artefact the *apply* half matches against. The two
+    halves read different files -- prepare from severity-prep u
+    severity-calibration, apply from triaged-findings.json -- so any record that
+    reached the graded ledger by another route (a hand-added finding, a
+    `pack_bridge` import, a 7C re-run over a different source) got no task and
+    could never be graded through the documented handshake, while being fully
+    addressable by a hand-written proposal. On the run that motivated this a real
+    Critical was the 102nd record against 101 tasks. Its ids are unioned in, so
+    "one task per finding" is one task per finding. (#3444)
+    """
     prep = _index(severity_prep)
     cal = _index(severity_calibration)
+    graded = _index(triaged_findings or {})
 
     tasks: list[SeverityDecisionTask] = []
-    for fid in list(prep.keys()) + [k for k in cal if k not in prep]:
+    extra = [k for k in graded if k not in prep and k not in cal]
+    for fid in (list(prep.keys())
+                + [k for k in cal if k not in prep]
+                + extra):
         p = prep.get(fid, {})
         c = cal.get(fid, {})
+        g = graded.get(fid, {})
         tasks.append(SeverityDecisionTask(
             findingId=fid,
-            title=str(p.get("title") or c.get("title") or ""),
+            title=str(p.get("title") or c.get("title") or g.get("title") or ""),
             targetFields=["finalSeverity", "justification"],
             context={
                 "prep": {
@@ -114,6 +132,14 @@ def prepare_severity_decision_tasks(
         if tasks else
         "no findings in severity-prep / severity-calibration. Run 7A and 7B first"
     )
+    if extra:
+        note += (
+            f". {len(extra)} of them ({', '.join(extra[:8])}"
+            f"{'...' if len(extra) > 8 else ''}) appear only in "
+            f"triaged-findings.json, not in the 7A/7B artefacts: they reached "
+            f"the graded ledger by another route and carry no prep or "
+            f"calibration context"
+        )
     _log(note)
     result = SeverityDecisionTasks(
         tasks=tasks, taskCount=len(tasks), schemaHint=dict(_SCHEMA_HINT), notes=note,
@@ -125,10 +151,38 @@ def prepare_severity_decision_tasks(
     return result.to_dict()
 
 
+#: Wrapper keys a caller plausibly reaches for. Only `proposals` was unwrapped,
+#: and the others fell through to the id-map branch where the single key mapped
+#: to a LIST, failed the `isinstance(v, dict)` guard, and was dropped -- so the
+#: apply loop ran zero times and the result read `applied: 0, skipped: 0` with
+#: no diagnostic. A run that graded nothing looked exactly like a run with
+#: nothing to grade. (#3445)
+_PROPOSAL_WRAPPERS: tuple[str, ...] = (
+    "proposals", "decisions", "findings", "tasks", "items", "results",
+)
+
+ACCEPTED_PROPOSAL_SHAPES = (
+    'a JSON object keyed by findingId ({"CAND-001": {"finalSeverity": ...}}), '
+    'a list of objects each carrying findingId or id, or either of those under '
+    'a "proposals" / "decisions" / "findings" / "tasks" key'
+)
+
+
 def _normalise(proposals: object) -> dict[str, dict]:
+    """Proposals in any accepted shape as ``{findingId: fields}``.
+
+    Raises ``ValueError`` when a NON-EMPTY input parses to nothing: an
+    unrecognised wrapper used to be indistinguishable from an empty input, and
+    the caller's only signal was a clean zero. (#3445)
+    """
+    raw = proposals
+    if isinstance(proposals, dict):
+        for key in _PROPOSAL_WRAPPERS:
+            if key in proposals:
+                proposals = proposals[key]
+                break
+
     out: dict[str, dict] = {}
-    if isinstance(proposals, dict) and "proposals" in proposals:
-        proposals = proposals["proposals"]
     if isinstance(proposals, list):
         for r in proposals:
             if isinstance(r, dict):
@@ -140,6 +194,19 @@ def _normalise(proposals: object) -> dict[str, dict]:
         for fid, v in proposals.items():
             if isinstance(v, dict):
                 out[str(fid)] = v
+
+    # Emptiness is judged on the UNWRAPPED value, so an explicit
+    # `{"proposals": []}` stays a clean "nothing to apply" while an
+    # unrecognised wrapper (which never unwraps) raises.
+    if not out and proposals:
+        keys = (", ".join(sorted(str(k) for k in raw))
+                if isinstance(raw, dict) else f"a {type(raw).__name__}")
+        raise ValueError(
+            f"no severity proposals could be read from the supplied payload "
+            f"({keys}). Accepted shapes: {ACCEPTED_PROPOSAL_SHAPES}. Applying "
+            f"nothing and reporting success would be indistinguishable from "
+            f"having nothing to apply"
+        )
     return out
 
 
@@ -204,6 +271,20 @@ def apply_severity_decisions(
                 continue
             f[key] = fields[key]
             set_keys.append(key)
+        # Write the accepted grade into `severity` as well, folded to the
+        # ladder. Leaving the pre-calibration value beside the calibrated one
+        # is the state that makes every direct reader wrong: on a 102-record
+        # run the two fields disagreed on 38, and the six p5-derived records
+        # kept `severity: "undetermined"` next to a Critical/High
+        # `finalSeverity` -- which the SARIF export then shipped as `note` with
+        # no security-severity. `models.effective_severity` resolves the
+        # precedence for consumers that ask; this stops the contradiction
+        # existing in the first place. (#3446)
+        if "finalSeverity" in set_keys:
+            graded = canonical_severity(str(f.get("finalSeverity") or ""))
+            if graded:
+                f["severity"] = graded
+                set_keys.append("severity")
         if set_keys:
             applied.append({"findingId": fid, "setKeys": set_keys,
                             "finalSeverity": f.get("finalSeverity", "")})
