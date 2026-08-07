@@ -116,6 +116,25 @@ def _embargo_days(policy: dict, sev: str, terms_embargo: int) -> int:
     return base
 
 
+def _policy_waives_embargo(policy: dict | None) -> bool:
+    """True when the policy sets every severity's embargo to zero. (#3458)
+
+    Stating a 0-day embargo for every tier IS the statement that there is
+    nothing to embargo (a replay of a concluded public contest, a research
+    archive). An empty or partial table is not that statement.
+    """
+    table = (policy or {}).get("embargoDays")
+    if not isinstance(table, dict) or not table:
+        return False
+    tiers = {"critical", "high", "medium", "low", "informational"}
+    if not tiers <= {str(k).strip().lower() for k in table}:
+        return False  # a partial table is not a full statement
+    return all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0
+        for v in table.values()
+    )
+
+
 def run_disclosure_embargo(
     triaged: dict | None,
     engagement_terms: dict | None = None,
@@ -181,9 +200,25 @@ def run_disclosure_embargo(
 
     # Public release cannot precede the fix being deployed (except under an
     # immediate-disclosure policy). (#1212)
-    public_release_day = (
-        max_embargo if terms_policy == "immediate" else max(max_embargo, fix_days)
-    )
+    #
+    # ...but a policy that sets EVERY embargo to 0 has stated the intent
+    # explicitly, and `max(0, fix_days)` overrode it with the `--fix-days`
+    # default of 30 -- so replaying a closed public contest, where there is no
+    # live deployment, no custodied value and nobody to coordinate with,
+    # reported the release gated shut for 30 days. The caller then had to
+    # restate the same intent in two more flags whose names do not mention
+    # embargo. `--fix-days` may still EXTEND the release, it just cannot
+    # reinstate an embargo the policy waived. (#3458)
+    # An ABSENT `disclosure.embargoDays` is not a waiver -- `_safe_int(None)` is
+    # 0, so reading it as one would open the gate on every run with no
+    # engagement terms at all.
+    terms_waive = (
+        terms.get("embargoDays") is not None and terms_embargo == 0)
+    policy_waives_embargo = _policy_waives_embargo(policy) or terms_waive
+    if terms_policy == "immediate" or (policy_waives_embargo and max_embargo == 0):
+        public_release_day = max_embargo
+    else:
+        public_release_day = max(max_embargo, fix_days)
     # publicationRights is an enum (auditor|client|mutual); map it to a real
     # party instead of dropping the raw token into the timeline / parties. (#1212)
     pub_party = {

@@ -423,3 +423,42 @@ def test_unknown_severity_warns_not_silent(caplog):
     with caplog.at_level(logging.WARNING):
         assert normalize_severity(policy, "") == "medium"
     assert "unknown severity" not in caplog.text
+
+
+class TestAWaivedEmbargoIsHonoured:
+    """#3458 — a policy setting every tier to 0 days still gated the release
+    shut for 30, because `--fix-days` defaults to 30 and the gate never
+    consulted `embargoDays`."""
+
+    ZERO = {"mode": "contest", "platform": "code4rena",
+            "embargoDays": {"critical": 0, "high": 0, "medium": 0,
+                            "low": 0, "informational": 0}}
+    TRIAGED = {"findings": [{"id": "C-01", "severity": "critical"}]}
+
+    def test_a_zero_policy_opens_the_gate_without_extra_flags(self):
+        plan = run_disclosure_embargo(
+            self.TRIAGED, {}, report_date="2026-08-07", today="2026-08-07",
+            policy=self.ZERO)
+        assert plan["maxEmbargoDays"] == 0
+        assert plan["readyForPublic"] is True
+        assert "release day 0d" in plan["gateRationale"]
+
+    def test_an_ordinary_policy_still_waits_for_the_fix(self):
+        plan = run_disclosure_embargo(
+            self.TRIAGED, {}, report_date="2026-08-07", today="2026-08-07")
+        assert plan["readyForPublic"] is False
+
+    def test_a_partial_zero_table_is_not_a_waiver(self):
+        # Only a table that zeroes EVERY tier is the statement "there is
+        # nothing to embargo".
+        partial = {"embargoDays": {"critical": 0}}
+        plan = run_disclosure_embargo(
+            self.TRIAGED, {}, report_date="2026-08-07", today="2026-08-07",
+            policy=partial)
+        assert plan["readyForPublic"] is False
+
+    def test_fix_days_can_still_extend_a_nonzero_embargo(self):
+        plan = run_disclosure_embargo(
+            self.TRIAGED, {}, report_date="2026-08-07", today="2026-08-07",
+            fix_days=90)
+        assert "release day 90d" in plan["gateRationale"]

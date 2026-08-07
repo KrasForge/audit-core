@@ -6519,6 +6519,7 @@ async def bug_reports(
     repo: str,
     output_dir: str | None = None,
     include_informational: bool = False,
+    source_root: str = "",
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8D — one Immunefi-structured submission per PoC-backed finding.
@@ -6528,6 +6529,13 @@ async def bug_reports(
     with Brief+Details / Impact / Risk Breakdown / Recommendation / References /
     Proof of Concept, with the exploit source inlined). Writes
     p8_reporting/immunefi/<ID>-<slug>.md plus an index.
+
+    `source_root` names the project root when the findings' paths are relative
+    to a nested project rather than the repo root (`<repo>/contracts/` holding
+    the Hardhat project). Without it the conventional nestings are tried in
+    turn: resolving against the outer root alone produced 46 reports carrying a
+    "could not be read" placeholder instead of the code, 33 of them still marked
+    ready to submit. (#3455)
 
     A finding with no RUNNABLE PoC, or one out of scope, gets no report at all.
     One whose attacker must hold a privileged role, or which rests on an
@@ -6541,8 +6549,17 @@ async def bug_reports(
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
     report = _upstream(o, "p8_reporting", "report.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
     result = write_immunefi_reports(
-        report or {}, p8, repo=r, include_informational=include_informational)
+        report or {}, p8, repo=r, scope=scope or None,
+        source_root=source_root, include_informational=include_informational)
+    # `indexPath` is an absolute machine path, and this was the one p8 writer
+    # that never routed through the hygiene pass. (#3457)
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
+
+    result = dict(finalize_report_hygiene(result, r, o))
     return await _write_and_return(p8 / "bug-reports.json", result, ctx)
 
 

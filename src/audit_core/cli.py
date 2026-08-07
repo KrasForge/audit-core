@@ -201,6 +201,13 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
             path.with_suffix(".md").write_text(md + "\n")
 
 
+def _today_iso() -> str:
+    """Today's date, ISO. The disclosure gate's default evaluation date. (#3458)"""
+    from datetime import date
+
+    return date.today().isoformat()
+
+
 def _read_json_or_none(path: Path) -> dict | None:
     """Load an existing JSON artifact, or ``None`` when absent/unreadable.
 
@@ -6226,6 +6233,9 @@ def _cmd_bug_reports(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.immunefi_reports import (
         write_immunefi_reports,
     )
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
 
     repo: Path = args.repo.resolve()
     output_dir = (
@@ -6233,9 +6243,18 @@ def _cmd_bug_reports(args: argparse.Namespace) -> None:
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", None, "scope.json")
     result = write_immunefi_reports(
-        report or {}, p8_dir, repo=repo,
+        report or {}, p8_dir, repo=repo, scope=scope or None,
+        source_root=getattr(args, "source_root", None) or "",
         include_informational=getattr(args, "include_informational", False))
+    # `indexPath` is an absolute machine path. `report_write` routes through
+    # `finalize_report_hygiene` (#1967) and `apply_report_writeups` was given
+    # the same treatment (#2207); this is the third writer in the phase and it
+    # had neither, so it shipped `/home/<user>/...` into a directory that
+    # travels with any "ship the reporting folder" package. (#3457)
+    result = dict(finalize_report_hygiene(result, repo, output_dir))
     _emit(p8_dir / "bug-reports.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6762,7 +6781,12 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         triaged or None,
         terms or None,
         report_date=args.report_date or "",
-        today=args.today or "",
+        # Today's date is knowable. Leaving it unset produced
+        # `readyForPublic: false` with a "missing --today" rationale, which any
+        # consumer reading the boolean cannot tell from "the embargo has not
+        # elapsed". A safety gate should default closed, not default ambiguous.
+        # (#3458)
+        today=args.today or _today_iso(),
         vendor_ack_days=args.vendor_ack_days,
         fix_days=args.fix_days,
         policy=policy,
@@ -6876,7 +6900,13 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     report_data = merge_embargo_into_report(report_data, disclosure_plan or None)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     report_data = finalize_report_hygiene(report_data, repo, output_dir)
-    _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
+    # `report.md` is the deliverable a human reads, and the docs say twice that
+    # `report_write` produces it. It only appeared when the caller passed the
+    # GLOBAL `--markdown`, which this subcommand's own `--help` does not list --
+    # so a run completed, exited 0, wrote a perfectly good report.json, and the
+    # operator believed the report was produced. It is written unconditionally.
+    # (#3454)
+    _emit(rw_path, report_data, markdown=True)
     if getattr(args, "html", False):
         from audit_core.render import render_html
 
@@ -11654,7 +11684,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rw = sub.add_parser(
         "report-write",
         aliases=["rw"],
-        help="Phase 8C: manual report writing. Writes report.json",
+        help="Phase 8C: manual report writing. Writes report.json and "
+             "report.md (--html adds report.html)",
     )
     p_bugs = sub.add_parser(
         "bug-reports",
@@ -11664,6 +11695,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bugs.add_argument("repo", type=Path, help="Path to the target repository")
     p_bugs.add_argument("--report", type=Path, default=None)
+    p_bugs.add_argument(
+        "--source-root", default=None, dest="source_root",
+        help="Project root the findings' file paths are relative to, when that "
+             "is not the repo root (a nested <repo>/contracts/ layout). Without "
+             "it the conventional nestings are tried in turn",
+    )
     p_bugs.add_argument(
         "--include-informational", action="store_true",
         dest="include_informational",
@@ -11729,7 +11766,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_disc.add_argument(
         "--today", type=str, default=None,
-        help="ISO date to evaluate the public-release gate against",
+        help="ISO date to evaluate the public-release gate against "
+             "(default: today)",
     )
     p_disc.add_argument(
         "--vendor-ack-days", type=int, default=3, dest="vendor_ack_days",
