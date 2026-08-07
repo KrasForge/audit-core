@@ -3393,9 +3393,34 @@ def _render_exploit_validation(d: dict) -> str:
              for v in validated],
         ))
 
+    # PoC EXECUTION first, because it is the only row here that is evidence of
+    # a PoC. `compiled` is not: the scaffold is generated to compile before
+    # anything is implemented, so 142 sentinel stubs all reported
+    # `compiled: true`. (#3531, #3532)
+    poc_runs = d.get("pocRuns", [])
+    if poc_runs:
+        passing = sum(1 for r in poc_runs if r.get("status") == "passing")
+        pending = sum(1 for r in poc_runs if r.get("status") == "not-implemented")
+        parts.append(_h2(f"PoC Execution ({len(poc_runs)})"))
+        parts.append(
+            f"**Passing:** {passing} | **Still a scaffold:** {pending} | "
+            f"**Failing or undecided:** {len(poc_runs) - passing - pending}"
+        )
+        parts.append(_table(
+            ["ID", "Status", "Tests Executed", "Notes"],
+            [[r.get("candidateId", ""), r.get("status", ""),
+              str(r.get("testsExecuted", "")), r.get("notes", "")]
+             for r in poc_runs],
+        ))
+
     compilations = d.get("compilationResults", [])
     if compilations:
         parts.append(_h2(f"Compilation Results ({len(compilations)})"))
+        parts.append(
+            "Compilation is NOT PoC evidence: the scaffold is generated to "
+            "compile before an exploit is written, so a sentinel stub compiles "
+            "clean. Read PoC Execution above for whether anything reproduces."
+        )
         parts.append(_table(
             ["ID", "Compiled", "Errors"],
             [[c.get("candidateId", ""),

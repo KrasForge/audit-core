@@ -5684,8 +5684,13 @@ async def validated_findings(
     # p4 findings.json carries the severity every candidate's `sourceId` points
     # at, and none of it used to reach the artefact. (#3439)
     mf = _upstream(o, "p4_manual_review", "findings.json")
+    # The LIVE candidate records: exploit-prep.json is a frozen copy taken when
+    # 6A ran, so a `promote_to_exploit_candidate` issued afterwards had no route
+    # to the promotion gate. (#3531)
+    rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     result = run_manual_exploit_development(
-        r, ep, ev, manual_findings=mf or None, output_dir=p6)
+        r, ep, ev, manual_findings=mf or None, review_candidates=rc or None,
+        output_dir=p6)
     return await _write_and_return(p6 / "validated-findings.json", result.to_dict(), ctx)
 
 

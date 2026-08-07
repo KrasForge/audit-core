@@ -5845,9 +5845,18 @@ def _cmd_validated_findings(args: argparse.Namespace) -> None:
         None, "findings.json",
     )
 
+    # The LIVE candidate records. exploit-prep.json is a frozen copy taken when
+    # 6A ran, so without this a `promote_to_exploit_candidate` issued after 6A
+    # had no route to the promotion gate. (#3531)
+    review_candidates = _load_json(
+        None, output_dir / "p4_manual_review" / "exploit-candidates.json",
+        None, "exploit-candidates.json",
+    )
+
     result = run_manual_exploit_development(
         repo, exploit_prep, exploit_validation,
         manual_findings=manual_findings or None,
+        review_candidates=review_candidates or None,
         output_dir=p6_dir,
     )
 

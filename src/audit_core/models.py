@@ -4649,6 +4649,51 @@ class ValidatedCandidate:
 
 
 @dataclass
+class MeasuredDelta:
+    """One before/after pair a passing PoC logged. (#3533)
+
+    The economics lane assumes profit arrives via a priced swap. For
+    mint-from-nothing and accounting-drain bugs it arrives as a direct balance
+    delta — easier to measure, not harder — and this is that measurement,
+    carried in the protocol's own units and never relabelled USD.
+    """
+
+    label: str = ""
+    before: float = 0.0
+    after: float = 0.0
+    delta: float = 0.0
+
+
+@dataclass
+class PocRun:
+    """Whether a candidate's PoC test actually RUNS green. (#3531, #3532)
+
+    ``compiled`` was the only PoC signal the phase produced, and it carries no
+    information: the scaffold is generated to compile before anything is
+    implemented, so ``compiled: true`` on 142 sentinels read as 142 validated
+    exploits. This is the signal that means something.
+    """
+
+    candidateId: str = ""
+    path: str = ""
+    command: str = ""
+    #: passing | failing | not-implemented | unknown. ``unknown`` when forge is
+    #: absent, the run was skipped, or the output carried no verdict — never
+    #: collapsed into ``failing``, because "we did not run it" and "it does not
+    #: reproduce" are opposite conclusions about a finding.
+    status: str = "unknown"
+    #: How many tests the run executed. Zero with a green exit is a filter that
+    #: matched nothing, not a passing PoC. (#3530)
+    testsExecuted: int = 0
+    #: Before/after pairs recovered from the PoC's own logs. This is where the
+    #: economics lane's numbers actually come from on an accounting-bug
+    #: protocol: profit arrives as a direct balance delta, not through a priced
+    #: swap, and p6 already produces the figure the ledger wants. (#3533)
+    measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
 class TenderlySimulationResult:
     candidateId: str = ""
     simulationUrl: str = ""
@@ -4666,6 +4711,9 @@ class ExploitValidation(_Artefact):
     compilationResults: list[CompilationResult] = field(default_factory=list)
     incentiveScreens: list[IncentiveScreen] = field(default_factory=list)
     validatedCandidates: list[ValidatedCandidate] = field(default_factory=list)
+    #: Per-candidate `forge test` verdicts over the implemented PoCs. The only
+    #: PoC signal in this artefact that is evidence of anything. (#3531)
+    pocRuns: list[PocRun] = field(default_factory=list)
     tenderlySimulations: list[TenderlySimulationResult] = field(
         default_factory=list
     )
@@ -4698,6 +4746,11 @@ class PoCInfo:
     #: gas/QA, trusted-admin, no-loss-path, latent). Set means "correctly has no
     #: PoC"; empty with no command means "unproven". (#3488)
     notApplicableReason: str = ""
+    #: Before/after pairs the passing PoC measured. Carried from the 6B.2b run
+    #: so the economics lane can size an attack from a measured balance delta
+    #: instead of a price model that does not fit the protocol's bug class.
+    #: (#3533)
+    measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
 
 
 @dataclass
