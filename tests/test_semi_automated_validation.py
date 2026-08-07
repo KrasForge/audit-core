@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+import audit_core.phases.p6_exploit_development.semi_automated_validation as mod
 from audit_core.models import (
     CompilationResult,
     EconomicsTemplate,
@@ -16,6 +19,7 @@ from audit_core.models import (
 from audit_core.phases.p6_exploit_development.semi_automated_validation import (
     _VALID_CLASSIFICATIONS,
     _count_signals,
+    attribute_build_errors,
     check_poc_compilation,
     generate_red_team_checklists,
     prescreen_incentives,
@@ -245,7 +249,6 @@ class TestCheckPocCompilation:
         """#1147 lock-in: forge build must target each candidate's scaffold
         (via --contracts), not compile the whole repo. Otherwise every
         candidate gets the same meaningless whole-repo result."""
-        import audit_core.phases.p6_exploit_development.semi_automated_validation as mod
 
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -276,15 +279,19 @@ class TestCheckPocCompilation:
         ]
         results = check_poc_compilation(candidates, repo, skip_tools=False)
 
-        assert len(calls) == 2
-        # Each invocation must point --contracts at its own scaffold file,
-        # so the compile reflects the harness — not the whole repo.
+        # ONE build over the scaffold DIRECTORY, not one per candidate. #1147's
+        # requirement (a per-candidate verdict, never a whole-repo result copied
+        # onto every row) is now met by attributing solc's own per-file
+        # diagnostics from a single build. One build per candidate ran past the
+        # 1800s MCP idle timeout on a 100-candidate target, while the same 100
+        # suites compile and execute in 1.67s as one invocation. (#3438, #1147)
+        assert len(calls) == 1
         assert "--contracts" in calls[0]
-        assert str(s1) in calls[0]
-        assert str(s2) in calls[1]
-        # Per-file attribution: the two builds target different scaffolds.
-        assert calls[0] != calls[1]
+        # --contracts points at the scaffold tree, never at the repo root.
+        assert str(scaffold_dir) in calls[0]
+        assert str(repo) not in calls[0][calls[0].index("--contracts") + 1]
         assert all(r.compiled for r in results)
+        assert {r.status for r in results} == {"compiled"}
 
 
 # ── Incentive Pre-Screen ─────────────────────────────────────────────────
@@ -826,3 +833,122 @@ class TestSimulateWithTenderly:
 
         assert results[0].success is False
         mock_urlopen.assert_not_called()
+
+
+class TestOneBuildAnswersForEveryScaffold:
+    """#3438 — one `forge build` per candidate could not finish inside any MCP
+    idle timeout, and a build that was *killed* demoted a valid finding."""
+
+    FORGE_ERROR = """
+Compiler run failed:
+Error (2314): Expected identifier but got 'as'
+ --> test-forge/audit-core-poc/Exploit_C_2.t.sol:4:9:
+  |
+4 | Refuted as an MEV/timing primitive
+  |         ^^
+Warning (2072): Unused local variable.
+ --> test-forge/audit-core-poc/Exploit_C_1.t.sol:9:5:
+"""
+
+    def _setup(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        d = tmp_path / "poc"
+        d.mkdir()
+        s1, s2 = d / "Exploit_C_1.t.sol", d / "Exploit_C_2.t.sol"
+        s1.write_text("// c1")
+        s2.write_text("// c2")
+        return repo, [_cand(id="C-1", scaffold=str(s1)),
+                      _cand(id="C-2", scaffold=str(s2))]
+
+    def _run(self, monkeypatch, repo, candidates, *, rc, out):
+        class _Proc:
+            returncode = rc
+            stdout = out
+            stderr = ""
+
+        monkeypatch.setattr(mod, "which", lambda name: True)
+        monkeypatch.setattr(
+            mod, "run", lambda cmd, cwd, timeout=600, env=None: _Proc())
+        return {r.candidateId: r
+                for r in check_poc_compilation(candidates, repo, skip_tools=False)}
+
+    def test_errors_are_attributed_to_the_file_solc_named(self, tmp_path,
+                                                          monkeypatch):
+        repo, candidates = self._setup(tmp_path)
+        got = self._run(monkeypatch, repo, candidates, rc=1, out=self.FORGE_ERROR)
+        assert got["C-2"].status == "failed"
+        assert "Expected identifier" in got["C-2"].errors
+        # C-1 is only named by a WARNING, which is not a compile failure — but
+        # the batch did fail, so it has no verdict of its own either.
+        assert got["C-1"].status == "unknown"
+
+    def test_a_killed_build_is_unknown_not_failed(self, tmp_path, monkeypatch):
+        # A 120s timeout under contention produced the ONLY `discard` on a
+        # 100-candidate run, for a PoC that compiles and passes standalone.
+        repo, candidates = self._setup(tmp_path)
+        got = self._run(monkeypatch, repo, candidates, rc=1,
+                        out="[runner] `forge` killed by signal 15")
+        for r in got.values():
+            assert r.status == "unknown"
+            assert r.compiled is False
+            assert "killed rather than failing" in r.errors
+
+    def test_a_timeout_returncode_is_also_unknown(self, tmp_path, monkeypatch):
+        repo, candidates = self._setup(tmp_path)
+        got = self._run(monkeypatch, repo, candidates, rc=124, out="")
+        assert {r.status for r in got.values()} == {"unknown"}
+
+    def test_an_unmeasured_compile_does_not_discard_a_candidate(self):
+        # An absent signal must not read as a negative one.
+        cand = _cand(id="C-9", classification="", scaffold="")
+        cand.privilegeFlag = "unknown"
+        comp = CompilationResult(candidateId="C-9", compiled=False,
+                                 status="unknown", errors="killed")
+        [v] = triage_candidates([cand], [], [comp], [])
+        assert v.verdict != "discard"
+        assert "unmeasured rather than negative" in v.notes
+
+    def test_a_real_compile_failure_still_counts_against_it(self):
+        cand = _cand(id="C-9", classification="", scaffold="")
+        cand.privilegeFlag = "unknown"
+        comp = CompilationResult(candidateId="C-9", compiled=False,
+                                 status="failed", errors="Error (2314)")
+        [v] = triage_candidates([cand], [], [comp], [])
+        assert v.verdict == "discard"
+
+
+class TestAttributeBuildErrors:
+    def test_only_errors_are_attributed(self):
+        got = attribute_build_errors(
+            TestOneBuildAnswersForEveryScaffold.FORGE_ERROR,
+            {"Exploit_C_1.t.sol", "Exploit_C_2.t.sol"})
+        assert set(got) == {"Exploit_C_2.t.sol"}
+
+    def test_a_clean_output_attributes_nothing(self):
+        assert attribute_build_errors("Compiler run successful", {"A.t.sol"}) == {}
+
+    def test_malformed_input_does_not_crash(self):
+        assert attribute_build_errors("", set()) == {}
+        assert attribute_build_errors(None, {"A.sol"}) == {}
+
+
+class TestPartialArtifactSurvivesAnInterruptedRun:
+    """#3438 — nothing reached disk until the whole phase finished."""
+
+    def test_the_artifact_exists_after_the_compile_step(self, tmp_path,
+                                                        monkeypatch):
+        monkeypatch.setattr(mod, "which", lambda name: False)
+        prep = {"candidates": [{"id": "CAND-001", "title": "t",
+                                "privilegeFlag": "untrusted"}]}
+        out = tmp_path / "p6"
+        # Make 6B.6 blow up AFTER the checkpoint, the way an abort would.
+        monkeypatch.setattr(
+            mod, "simulate_with_tenderly",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("aborted")))
+        with pytest.raises(RuntimeError):
+            run_semi_automated_validation(
+                tmp_path, prep, {}, {}, output_dir=out, skip_tools=True)
+        written = json.loads((out / "exploit-validation.json").read_text())
+        assert written["validatedCandidates"], "completed rows must survive"
+        assert written["compilationResults"]
