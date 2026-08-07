@@ -31,35 +31,35 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-# Every ``Visualizations`` field this module does not produce. The orchestrator
-# rebuilds the artifact from scratch and the CLI/MCP entry points write it over
-# ``p1_fingerprinting/visualizations.json`` wholesale, so any field not copied
-# back is erased: copying only the graphs+notes silently destroyed the
-# ``flattenedFiles`` inventory written by 1.7.1 (and any cfgs / dfgs /
-# decompilations), which render and p3 ``viz_arch_extraction`` then read as
-# "nothing was flattened" rather than "not produced here". (#2913)
-_PRESERVED_VIZ_FIELDS = (
-    "callGraphs",
-    "inheritanceGraphs",
-    "sequenceDiagrams",
-    "flattenedFiles",
-    "cfgs",
-    "dfgs",
-    "decompilations",
-    "notes",
+# The orchestrator rebuilds the artifact from scratch and the CLI/MCP entry
+# points write it over ``p1_fingerprinting/visualizations.json`` wholesale, so
+# any field not copied back is erased: copying only the graphs+notes silently
+# destroyed the ``flattenedFiles`` inventory written by 1.7.1 (and any cfgs /
+# dfgs / decompilations), which render and p3 ``viz_arch_extraction`` then read
+# as "nothing was flattened" rather than "not produced here". (#2913)
+#
+# The list of fields to carry back is DERIVED from the dataclass now, not
+# hand-maintained here: the hand-written one omitted ``storageSlotMap``. (#3504)
+from audit_core.phases.p1_fingerprinting._viz_merge import (  # noqa: E402
+    merge_visualizations,
 )
 
 
 def _preserve_existing(
     result: Visualizations,
     existing_viz: dict | None,
+    *,
+    producer: str = "storage_layout_viz",
 ) -> Visualizations:
-    """Carry every field 1.7.2 does not produce over from *existing_viz*."""
-    for key in _PRESERVED_VIZ_FIELDS:
-        val = (existing_viz or {}).get(key)
-        if val is not None:
-            setattr(result, key, val)
-    return result
+    """Carry every field this producer did not populate over from *existing_viz*.
+
+    Delegates to the shared merge. The hand-maintained ``_PRESERVED_VIZ_FIELDS``
+    list above omitted ``storageSlotMap``, so `storage_slot_map` — which calls
+    this — reset the ``storageMaps`` count 1.7.2 had just written, and the
+    correct content of the artefact became a function of tool ORDER. A list
+    derived from the dataclass cannot have that failure. (#3504)
+    """
+    return merge_visualizations(existing_viz, result, producer=producer)
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────

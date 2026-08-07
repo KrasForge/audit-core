@@ -50,6 +50,26 @@
         "redeem(uint256,address,address)"
       ],
       "sourceHash": ""
+    },
+    {
+      "name": "ERC20Permit",
+      "signatures": [
+        "name()",
+        "symbol()",
+        "decimals()",
+        "totalSupply()",
+        "balanceOf(address)",
+        "transfer(address,uint256)",
+        "allowance(address,address)",
+        "approve(address,uint256)",
+        "transferFrom(address,address,uint256)",
+        "increaseAllowance(address,uint256)",
+        "decreaseAllowance(address,uint256)",
+        "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+        "nonces(address)",
+        "DOMAIN_SEPARATOR()"
+      ],
+      "sourceHash": ""
     }
   ]
 }

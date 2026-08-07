@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
+from audit_core.phases.p1_fingerprinting._viz_merge import merge_visualizations
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.3"
@@ -677,18 +678,19 @@ def run_bytecode_arch_viz(
     # from "nothing found" — the "empty ≠ clean" guarantee. (#3028)
     result = Visualizations(cfgs=cfgs, decompilations=decompilations)
 
-    if existing_viz:
-        for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams",
-                    "storageMaps", "flattenedFiles", "dfgs"):
-            val = existing_viz.get(key)
-            if val is not None:
-                setattr(result, key, val)
-        # Never trade populated cfgs/decompilations for an empty fresh run.
-        for key in ("cfgs", "decompilations"):
-            if not getattr(result, key) and existing_viz.get(key):
-                setattr(result, key, existing_viz[key])
-                notes.append(f"{key} carried forward from the previous run "
-                             f"(this run produced none)")
+    # The hand-maintained list this replaced omitted `storageSlotMap`, so on a
+    # source-only target this producer — which has NOTHING to contribute there,
+    # and says so two lines up — zeroed the six-key slot map `storage_slot_map`
+    # had just written. A tool with nothing to say must never destroy the output
+    # of a tool that had something to say; writing zero is not a way to express
+    # "not applicable". The shared merge derives the field set from the
+    # dataclass, so it cannot omit one. (#3504)
+    for key in ("cfgs", "decompilations"):
+        if not getattr(result, key) and (existing_viz or {}).get(key):
+            notes.append(f"{key} carried forward from the previous run "
+                         f"(this run produced none)")
+    result = merge_visualizations(
+        existing_viz, result, producer="bytecode_arch_viz")
 
     prior_notes = (existing_viz or {}).get("notes") or ""
     result.notes = "; ".join(x for x in [prior_notes, *notes] if x)

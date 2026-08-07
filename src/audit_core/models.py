@@ -1569,6 +1569,14 @@ class Visualizations(_Artefact):
     dfgs: list[DfgEntry] = field(default_factory=list)
     decompilations: list[DecompilationEntry] = field(default_factory=list)
     notes: str = ""
+    #: ``{field: producer}`` — which tool last populated each key. Five tools
+    #: write this artefact and each rewrites the whole file; two of them carried
+    #: the others' fields forward from a hand-maintained list with entries
+    #: missing, so a producer with nothing to contribute zeroed a producer that
+    #: had resolved six storage maps, and the only way to see it was to re-run
+    #: the tools in a different order. The stamp makes a clobber legible in the
+    #: artefact. (#3504)
+    writtenBy: dict = field(default_factory=dict)
 
 
 # ── Storage layout diff (Phase 1.7.2 extension) ───────────────────────────

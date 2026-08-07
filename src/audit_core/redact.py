@@ -139,6 +139,45 @@ def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
     return _repl
 
 
+#: The left-hand side of a Solidity compile-time constant of type ``bytes32``,
+#: ending at the ``=``. Any visibility/mutability order is accepted, and the
+#: value may sit on the next line.
+_BYTES32_CONSTANT_LHS = re.compile(
+    r"\bbytes32\b[^;=\n]*\b(?:constant|immutable)\b[^;=\n]*=\s*$"
+)
+
+
+def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
+    """Mask a bare 64-hex value, except as a ``bytes32 constant``'s. (#3500)
+
+    A ``bytes32`` literal and a private key are the same shape, so the pattern
+    cannot separate them on lexical form. The distinguishing signal is
+    *syntactic position*: a 64-hex value on the right of a ``constant`` or
+    ``immutable`` declaration is a compile-time commitment baked into the
+    deployed bytecode. It is public by construction and cannot be a secret — a
+    private key is never a ``constant`` in audited source.
+
+    The ``_CODE_SPAN_RE`` fence exemption does not cover this and should not:
+    it suppresses only the ``name = value`` *heuristic*, because a real secret
+    pasted into a fenced block is still a real secret. ``skeleton.md`` does
+    render inside a ```` ```solidity ```` fence, and the rule fired anyway — as
+    designed.
+
+    This mattered because ``skeleton.md`` is documented as the thing to read
+    *instead of* the source. On one engagement all four EIP-712 typehash
+    constants came out ``[REDACTED]`` while the comment stating the type string
+    they are the keccak of was rendered in full — removing exactly the operand
+    needed to check one against the other. One of them was wrong (a trailing
+    comma in the preimage, so ``permit`` rejected every conformant signature),
+    and catching it is a five-second comparison the skeleton had made
+    impossible.
+    """
+    before = match.string[max(0, match.start() - 240):match.start()]
+    if _BYTES32_CONSTANT_LHS.search(before):
+        return match.group(0)
+    return _MASK
+
+
 # RPC endpoints reach providers over HTTP(S) *and* WebSocket (ws/wss) — the same
 # API key rides in the URL either way, and the monitoring/dynamic phases use wss
 # subscription endpoints — so every RPC-URL rule matches all four schemes. Kept
@@ -338,7 +377,7 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # word boundary), leaking the key.
     (
         re.compile(r"\b(?:0[xX])?[0-9a-fA-F]{64}\b"),
-        _MASK,
+        _mask_unless_bytes32_constant,
     ),
     # Seed mnemonic: a maximal run of 12+ short words (validated in the replacer
     # to a plausible BIP-39 length). Case-insensitive and comma-tolerant so a

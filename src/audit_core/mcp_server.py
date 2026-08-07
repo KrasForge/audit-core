@@ -322,7 +322,13 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
 
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+    from audit_core.phase_closure import stamp_diagnostic
+
     data = _finalise_static_analysis(path, data)
+    # A diagnostic run's output must never be mistaken for engagement output.
+    # Stamped at the write, which is the one place every producer passes
+    # through, so skipping the phase gate is not free. (#3505)
+    data = stamp_diagnostic(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return await _return_persisted(path, data, ctx)
@@ -1036,8 +1042,26 @@ async def fork_delta(
 
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
-    artefact = run_fork_delta(gather_sources(r), boost_files_from_artefacts(o))
+    # The engagement date decides whether the registry's curated upstream tag
+    # predates or postdates the code being audited. (#3503)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    artefact = run_fork_delta(
+        gather_sources(r), boost_files_from_artefacts(o),
+        engagement_date=_engagement_date(scope),
+    )
     return await _write_and_return(p1 / "fork-delta.json", artefact, ctx)
+
+
+def _engagement_date(scope: dict) -> str:
+    """The engagement's start date from scope.json, or ``""``. (#3503)"""
+    meta = (scope or {}).get("engagement")
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("startDate", "endDate"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 @mcp.tool()

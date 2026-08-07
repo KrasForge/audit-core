@@ -54,6 +54,22 @@ def _load_json(
     return {}
 
 
+def _engagement_date(scope: dict) -> str:
+    """The engagement's start date from scope.json, or ``""``. (#3503)
+
+    Prefers the start over the end: the code under audit is the code as it stood
+    when the engagement opened.
+    """
+    meta = (scope or {}).get("engagement")
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("startDate", "endDate"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 #: Families `invariants-consolidated.json` and p2 `invariants.json` keep their
 #: entries under. The consolidated artefact uses a flat `invariants` list; p2
 #: uses one list per family.
@@ -226,6 +242,12 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
 
         # Scope first, then the summary. (#3478, #3479, #3480)
         data = recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
+    # A diagnostic run's output must never be mistaken for engagement output.
+    # Stamped at the write, which is the one place every producer passes
+    # through, so skipping the phase gate is not free. (#3505)
+    from audit_core.phase_closure import stamp_diagnostic
+
+    data = stamp_diagnostic(data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))
     print(json.dumps(data, indent=2))
@@ -1474,7 +1496,15 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
 
     sources = gather_sources(repo)
     boost = boost_files_from_artefacts(output_dir)
-    artefact = run_fork_delta(sources, boost)
+    # The engagement date decides whether the registry's curated upstream tag
+    # predates or postdates the code being audited. (#3503)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    ) or {}
+    artefact = run_fork_delta(
+        sources, boost, engagement_date=_engagement_date(scope))
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))

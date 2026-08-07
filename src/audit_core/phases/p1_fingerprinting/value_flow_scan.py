@@ -27,6 +27,14 @@ from audit_core.models import (
     ValueCustody,
     ValueFlow,
 )
+from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+    # The sibling p1 producer already solved "scope a guard search to the
+    # function that contains the call" (#2789). Reuse it rather than re-derive
+    # it — a second implementation is how two producers come to disagree.
+    # (#3501)
+    _enclosing_function_body,
+)
+from audit_core.phases.p1_fingerprinting.permit_semantics import enforces_deadline
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.3"
@@ -982,6 +990,19 @@ def _blank_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", _blank, blanked)
 
 
+def _line_offsets(text: str) -> list[int]:
+    """Character offset of the first character of each line of *text*.
+
+    ``_blank_comments`` preserves offsets exactly for this reason, so a
+    line-indexed scan can hand a real character position to an offset-indexed
+    helper without re-splitting. (#3501)
+    """
+    offsets = [0]
+    for line in text.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    return offsets
+
+
 def _extract_brace_block(text: str, start: int) -> str:
     """Extract substring between braces starting at *start* (the ``{``)."""
     depth = 0
@@ -1586,12 +1607,22 @@ def _scan_signature_semantics(
 
     has_ecrecover = bool(ECRECOVER_PATTERN.search(cleaned))
     has_erc1271 = bool(ERC1271_PATTERN.search(cleaned))
-    has_malleability = bool(SIG_MALLEABILITY_PATTERN.search(cleaned))
     has_domain_sep = bool(DOMAIN_SEPARATOR_PATTERN.search(cleaned))
     domain_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(cleaned))
     domain_dynamic = bool(DOMAIN_SEP_DYNAMIC_PATTERN.search(cleaned))
     has_nonce = bool(NONCE_INCREMENT_PATTERN.search(cleaned))
-    has_deadline = bool(SIG_DEADLINE_PATTERN.search(cleaned))
+    # ONE implementation of "does this permit enforce its deadline", shared with
+    # erc_compliance. Both used to carry their own, both required the literal
+    # word `deadline` and the comparison written `block.timestamp > deadline`,
+    # and both therefore asserted the same false claim — at two different
+    # severities — about `require(d >= block.timestamp, 'erc2612 expired
+    # deadline')`. Two producers can only disagree about one fact when there are
+    # two implementations of it. `SIG_DEADLINE_PATTERN` stays as the fallback for
+    # a file with no permit body of its own. (#3502)
+    has_deadline = (
+        enforces_deadline(cleaned)
+        or bool(SIG_DEADLINE_PATTERN.search(cleaned))
+    )
     has_replay = bool(REPLAY_PROTECTION_PATTERN.search(cleaned))
     # A file only owns the nonce/deadline when it *implements* permit (declares
     # `function permit(`) or manages nonces itself; otherwise its permit hits are
@@ -1601,10 +1632,26 @@ def _scan_signature_semantics(
     # Find line-level signature-recovery sites. Only raw builtin `ecrecover`
     # needs a caller-supplied malleability guard; OZ's ECDSA/SignatureChecker
     # enforce it internally, so they are recorded as info, not high. (#905)
+    # Character offset of the start of each line, so a site's index into
+    # `cleaned` is available for the enclosing-function lookup below.
+    offsets = _line_offsets(cleaned)
     for i, line in enumerate(lines):
         if RAW_ECRECOVER_PATTERN.search(line):
-            risk = "high" if not has_malleability else "medium"
-            note = "raw ecrecover without malleability guard" if not has_malleability else "ecrecover with malleability guard present"
+            # Scope the guard to the ENCLOSING FUNCTION, not the file. The
+            # file-wide flag reported `Sig.splitAndRecover` — which has no `s`
+            # bound and no `v ∈ {27,28}` check, and whose own NatSpec warns about
+            # exactly that — as guarded, because `Sig.recover` eleven lines above
+            # it does have them. That is a false negative in the unsafe
+            # direction: "guard present" is the tool affirmatively vouching for a
+            # function, and an auditor triaging signatureSemantics for unguarded
+            # sites sees zero and moves on. (#3501)
+            body = _enclosing_function_body(cleaned, offsets[i])
+            guarded = bool(SIG_MALLEABILITY_PATTERN.search(body))
+            risk = "high" if not guarded else "medium"
+            note = (
+                "ecrecover with malleability guard present" if guarded
+                else "raw ecrecover without malleability guard"
+            )
             entries.append(SignatureSemanticEntry(
                 file=rel_path, line=i + 1, category="ecrecover",
                 pattern=line.strip()[:120], risk=risk, note=note,
@@ -1639,7 +1686,7 @@ def _scan_signature_semantics(
                 note = "permit without nonce increment: replay risk"
             elif not has_deadline:
                 risk = "medium"
-                note = "permit without deadline enforcement"
+                note = _NO_DEADLINE_NOTE
             entries.append(SignatureSemanticEntry(
                 file=rel_path, line=i + 1, category="permit",
                 pattern=line.strip()[:120], risk=risk, note=note,
@@ -1714,23 +1761,36 @@ def _build_signature_semantics(
             elif e.category == "replay":
                 replay.append(e)
 
-    # Cross-file malleability analysis: files with raw ecrecover but no guard.
-    # Gate on RAW builtin ecrecover (has_raw_ecrecover), not has_ecrecover —
-    # the latter is also true for OZ's safe ECDSA.recover / SignatureChecker,
-    # so gating on it re-introduced the #905 false positive (a contract using
-    # only ECDSA.recover, with OZ in the excluded lib/, got a spurious HIGH
-    # even though the line-level scan tags OZ usage as info). (#1763)
+    # Malleability risks: one per unguarded raw-ecrecover SITE.
+    # Gate on RAW builtin ecrecover, not on `ecrecover` generally — the latter is
+    # also true for OZ's safe ECDSA.recover / SignatureChecker, so gating on it
+    # re-introduced the #905 false positive (a contract using only ECDSA.recover,
+    # with OZ in the excluded lib/, got a spurious HIGH even though the
+    # line-level scan tags OZ usage as info). (#1763)
+    #
+    # This used to gate on `r.has_malleability_guard`, a FILE-wide flag, which is
+    # the same attribution error the per-site scan just fixed and in the same
+    # unsafe direction: one guarded function suppressed the risk for every
+    # unguarded one beside it. The per-site entries already carry the
+    # per-function verdict, so read them rather than re-deriving a weaker
+    # answer. (#3501)
     for r in results:
-        if r.has_raw_ecrecover and not r.has_malleability_guard:
-            key = (r.path, 0, "malleability")
-            if key not in seen:
-                seen.add(key)
-                malleability.append(SignatureSemanticEntry(
-                    file=r.path, line=0, category="malleability",
-                    pattern="ecrecover without s-value check",
-                    risk="high",
-                    note="raw ecrecover used without signature malleability guard",
-                ))
+        if not r.has_raw_ecrecover:
+            continue
+        for e in r.signature_entries:
+            if e.category != "ecrecover" or e.risk != "high":
+                continue
+            key = (r.path, e.line, "malleability")
+            if key in seen:
+                continue
+            seen.add(key)
+            malleability.append(SignatureSemanticEntry(
+                file=r.path, line=e.line, category="malleability",
+                pattern="ecrecover without s-value check",
+                risk="high",
+                note="raw ecrecover used without signature malleability guard "
+                     "in the enclosing function",
+            ))
 
     return SignatureSemantics(
         ecrecoverSites=ecrecover[:50],
@@ -3099,6 +3159,8 @@ def run_value_flow_scan(
     if not skip_tools:
         save_raw(output_dir, "slither-call-graph", _run_slither_call_graph(repo))
 
+    _reconcile_deadline_claims(mev_exposure, sig_semantics)
+
     return ValueFlow(
         valueCustody=value_custody,
         feeExtractionPoints=fee_extraction,
@@ -3114,3 +3176,43 @@ def run_value_flow_scan(
         permit2Usage=permit2_usage,
         signatureSemantics=sig_semantics,
     )
+
+
+#: The permit note that asserts a NEGATIVE about deadline enforcement. Kept as a
+#: constant so the reconciliation below and the emitting site cannot drift.
+_NO_DEADLINE_NOTE = "permit without deadline enforcement"
+
+
+def _reconcile_deadline_claims(
+    mev: MevExposure, sig: SignatureSemantics,
+) -> None:
+    """Never write both halves of a contradiction into one artifact. (#3502)
+
+    ``value-flow.json`` shipped, in the same file::
+
+        mevExposure.slippageProtection : "present: deadline"
+        signatureSemantics.permitSites : "permit without deadline enforcement"
+
+    Two opposite conclusions about the same check, with nothing marking either
+    as low-confidence. A reader has no way to tell which one to act on.
+
+    The two are derived from different evidence, so neither is entitled to
+    silently win. When they disagree, the *confident negative* is the half that
+    must give: it is the one that sends an auditor to file a finding. The claim
+    is demoted to informational and says plainly what it disagrees with, which
+    still sends the reader to look — the outcome a genuine unguarded permit
+    needs anyway.
+    """
+    protection = (mev.slippageProtection or "").lower()
+    if not protection.startswith("present") or "deadline" not in protection:
+        return
+    for entry in sig.permitSites:
+        if entry.note != _NO_DEADLINE_NOTE:
+            continue
+        entry.risk = "info"
+        entry.note = (
+            "permit deadline enforcement is UNCERTAIN: no deadline comparison "
+            "was matched in the permit body, but mevExposure.slippageProtection "
+            f"reports {mev.slippageProtection!r} for this target. Read the "
+            "function before treating either as settled"
+        )

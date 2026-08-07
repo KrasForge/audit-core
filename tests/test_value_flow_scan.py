@@ -3711,3 +3711,159 @@ contract Basket {
                 "    function credit(address a, uint256 n) external "
                 "{ credits[a] += n; }\n}\n")
         assert self._custody(tmp_path, "Book.sol", book)["direct"] == []
+
+
+# ── the guard belongs to the function, not the file (#3501) ────────────────
+
+_TWO_RECOVERIES = """\
+pragma solidity ^0.8.0;
+
+library Sig {
+    /// @notice recovers with the bounds in place
+    function recover(bytes32 h, uint8 v, bytes32 r, bytes32 s) internal pure returns (address) {
+        require(uint256(s) <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0);
+        require(v == 27 || v == 28, 'invalid v');
+        return ecrecover(h, v, r, s);
+    }
+
+    /// @notice WARNING: performs no s or v bounds checking
+    function splitAndRecover(bytes32 h, bytes memory sig) internal pure returns (address) {
+        (uint8 v, bytes32 r, bytes32 s) = split(sig);
+        return ecrecover(h, v, r, s);
+    }
+}
+"""
+
+
+class TestMalleabilityGuardIsPerFunction:
+    """A false negative in the UNSAFE direction. "guard present" is the tool
+    affirmatively vouching for a function, so an auditor triaging
+    signatureSemantics for unguarded sites sees zero and moves on. (#3501)"""
+
+    def _sites(self):
+        from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+            _scan_signature_semantics,
+        )
+        return [e for e in _scan_signature_semantics(_TWO_RECOVERIES, "Sig.sol")
+                if e.category == "ecrecover"]
+
+    def test_the_guarded_function_is_reported_guarded(self):
+        guarded = [e for e in self._sites() if "guard present" in e.note]
+        assert len(guarded) == 1
+        assert guarded[0].risk == "medium"
+
+    def test_the_unguarded_function_beside_it_is_not(self):
+        unguarded = [e for e in self._sites() if "without malleability" in e.note]
+        assert len(unguarded) == 1
+        assert unguarded[0].risk == "high"
+
+    def test_the_two_verdicts_are_on_different_lines(self):
+        assert len({e.line for e in self._sites()}) == 2
+
+    def test_the_aggregate_no_longer_needs_a_guard_free_file(self, tmp_path):
+        # The cross-file rollup gated on a FILE-wide guard flag, so one guarded
+        # function suppressed the malleability risk for every unguarded one.
+        from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+            _build_signature_semantics,
+            _scan_file,
+        )
+        sol = tmp_path / "Sig.sol"
+        sol.write_text(_TWO_RECOVERIES)
+        sig = _build_signature_semantics([_scan_file(sol, "Sig.sol")])
+        high = [e for e in sig.malleabilityRisks if e.risk == "high"]
+        assert len(high) == 1
+        assert high[0].line != 0, "the risk must anchor to the unguarded site"
+
+
+# ── permit deadline: one predicate, matched on shape (#3502) ───────────────
+
+_REVERSED_DEADLINE = """\
+pragma solidity ^0.8.0;
+
+contract Erc2612 {
+    mapping(address => uint256) public nonces;
+
+    function permit(address o, address s, uint256 a, uint256 d, uint8 v,
+                    bytes32 r, bytes32 sg) external {
+        require(d >= block.timestamp, 'erc2612 expired deadline');
+        nonces[o]++;
+    }
+}
+"""
+
+
+class TestPermitDeadlineIsMatchedOnShape:
+    """The check is the very first statement of the function. Both producers
+    required the literal word `deadline` and the comparison written
+    `block.timestamp > deadline`, so both asserted the same false claim -- at
+    two different severities. (#3502)"""
+
+    def _permit_sites(self, src):
+        from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+            _scan_signature_semantics,
+        )
+        return [e for e in _scan_signature_semantics(src, "Erc2612.sol")
+                if e.category == "permit"]
+
+    def test_a_reversed_comparison_on_a_one_letter_param_counts(self):
+        notes = " ".join(e.note for e in self._permit_sites(_REVERSED_DEADLINE))
+        assert "without deadline enforcement" not in notes
+
+    def test_deleting_the_check_still_fires(self):
+        src = _REVERSED_DEADLINE.replace(
+            "        require(d >= block.timestamp, 'erc2612 expired deadline');\n", "")
+        notes = " ".join(e.note for e in self._permit_sites(src))
+        assert "without deadline enforcement" in notes
+
+    def test_both_producers_share_the_predicate(self):
+        from audit_core.phases.p1_fingerprinting import erc_compliance, value_flow_scan
+        from audit_core.phases.p1_fingerprinting.permit_semantics import (
+            enforces_deadline,
+        )
+        assert erc_compliance.enforces_deadline is enforces_deadline
+        assert value_flow_scan.enforces_deadline is enforces_deadline
+
+
+class TestOneArtifactNeverStatesBothHalves:
+    """`slippageProtection: "present: deadline"` and `permitSites: "permit
+    without deadline enforcement"` shipped in the same file, with nothing
+    marking either as low-confidence. (#3502)"""
+
+    def test_the_confident_negative_is_demoted(self):
+        from audit_core.models import (
+            MevExposure,
+            SignatureSemanticEntry,
+            SignatureSemantics,
+        )
+        from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+            _NO_DEADLINE_NOTE,
+            _reconcile_deadline_claims,
+        )
+        mev = MevExposure(slippageProtection="present: deadline, minAmountOut")
+        entry = SignatureSemanticEntry(
+            file="Erc2612.sol", line=9, category="permit",
+            pattern="permit(", risk="medium", note=_NO_DEADLINE_NOTE)
+        sig = SignatureSemantics(permitSites=[entry])
+        _reconcile_deadline_claims(mev, sig)
+        assert entry.risk == "info"
+        assert "UNCERTAIN" in entry.note
+        assert "slippageProtection" in entry.note
+
+    def test_no_contradiction_leaves_the_claim_alone(self):
+        from audit_core.models import (
+            MevExposure,
+            SignatureSemanticEntry,
+            SignatureSemantics,
+        )
+        from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+            _NO_DEADLINE_NOTE,
+            _reconcile_deadline_claims,
+        )
+        mev = MevExposure(slippageProtection="NOT DETECTED: review needed")
+        entry = SignatureSemanticEntry(
+            file="Erc2612.sol", line=9, category="permit",
+            pattern="permit(", risk="medium", note=_NO_DEADLINE_NOTE)
+        sig = SignatureSemantics(permitSites=[entry])
+        _reconcile_deadline_claims(mev, sig)
+        assert entry.risk == "medium"
+        assert entry.note == _NO_DEADLINE_NOTE

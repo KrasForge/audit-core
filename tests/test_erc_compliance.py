@@ -1193,3 +1193,108 @@ def test_empty_run_still_writes_the_artifact(tmp_path):
 
     assert (out / "erc-compliance.json").is_file()
     assert "no Solidity" in result.notes
+
+
+# ── the deadline check, and the typehash behind it (#3502) ─────────────────
+
+_REVERSED_DEADLINE = """\
+pragma solidity ^0.8.0;
+
+contract Erc2612 {
+    mapping(address => uint256) public nonces;
+    bytes32 constant internal PERMIT_TYPEHASH = 0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9;
+
+    function permit(address o, address s, uint256 a, uint256 d, uint8 v,
+                    bytes32 r, bytes32 sg) external {
+        require(d >= block.timestamp, 'erc2612 expired deadline');
+        nonces[o]++;
+    }
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this)));
+    }
+}
+"""
+
+#: The reported defect: keccak of a preimage with a trailing comma. `permit`
+#: rejects every signature a conformant EIP-2612 wallet produces.
+_MALFORMED_TYPEHASH = (
+    "0x80772249b4aef1688b30651778f4249b05cb73b517d98482439b9d8999b30602"
+)
+
+
+def _check(source: str, check_id: str):
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc2612_replay,
+    )
+    for c in _check_erc2612_replay(source, "Erc2612"):
+        if c.checkId == check_id:
+            return c
+    return None
+
+
+class TestTheDeadlineCheckIsMatchedOnShape:
+    """A HIGH on the right function for the wrong reason. Disproving it takes
+    one line of reading, and the natural next move is to discount that function
+    as detector noise -- which is where the real bug was. (#3502)"""
+
+    def test_a_reversed_comparison_on_a_one_letter_param_passes(self):
+        c = _check(_REVERSED_DEADLINE, "ERC2612-DEADLINE-01")
+        assert c is not None and c.status == "pass", c
+
+    def test_the_canonical_spelling_still_passes(self):
+        src = _REVERSED_DEADLINE.replace(
+            "require(d >= block.timestamp, 'erc2612 expired deadline');",
+            "require(block.timestamp <= deadline, 'expired');")
+        src = src.replace("uint256 d,", "uint256 deadline,")
+        assert _check(src, "ERC2612-DEADLINE-01").status == "pass"
+
+    def test_deleting_the_check_still_fails_high(self):
+        src = _REVERSED_DEADLINE.replace(
+            "        require(d >= block.timestamp, 'erc2612 expired deadline');\n", "")
+        c = _check(src, "ERC2612-DEADLINE-01")
+        assert c.status == "fail"
+        assert c.severity == "high"
+
+    def test_a_timestamp_comparison_against_something_else_is_not_a_deadline(self):
+        # The operand has to be one of the function's own parameters (the value
+        # that flows into the signed digest) or be named for expiry.
+        src = _REVERSED_DEADLINE.replace(
+            "require(d >= block.timestamp, 'erc2612 expired deadline');",
+            "require(block.timestamp > lastPoke, 'too soon');")
+        assert _check(src, "ERC2612-DEADLINE-01").status == "fail"
+
+
+class TestATypehashIsRecomputedFromItsTypeString:
+    """Mechanical, and it is the check that catches the bug the deadline
+    false-positive was standing in front of. (#3502)"""
+
+    def test_the_canonical_constant_passes(self):
+        c = _check(_REVERSED_DEADLINE, "ERC2612-TYPEHASH-PERMIT_TYPEHASH")
+        assert c is not None and c.status == "pass", c
+
+    def test_the_trailing_comma_preimage_fails_high(self):
+        src = _REVERSED_DEADLINE.replace(
+            "0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9",
+            _MALFORMED_TYPEHASH)
+        c = _check(src, "ERC2612-TYPEHASH-PERMIT_TYPEHASH")
+        assert c.status == "fail"
+        assert c.severity == "high"
+        assert "6e71edae" in c.detail, "the canonical value must be shown"
+
+    def test_a_computed_typehash_yields_no_check(self):
+        # `keccak256("…")` in the source is already self-describing, and one
+        # built from a runtime string is not decidable here. Neither is guessed.
+        src = _REVERSED_DEADLINE.replace(
+            "0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9",
+            'keccak256("Permit(address owner,address spender,uint256 value,'
+            'uint256 nonce,uint256 deadline)")')
+        assert _check(src, "ERC2612-TYPEHASH-PERMIT_TYPEHASH") is None
+
+    def test_an_unknown_constant_name_yields_no_check(self):
+        src = _REVERSED_DEADLINE.replace("PERMIT_TYPEHASH", "ORDER_TYPEHASH")
+        from audit_core.phases.p1_fingerprinting.erc_compliance import (
+            _check_erc2612_replay,
+        )
+        ids = {c.checkId for c in _check_erc2612_replay(src, "Erc2612")}
+        assert not any(i.startswith("ERC2612-TYPEHASH-") for i in ids)

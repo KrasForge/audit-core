@@ -15,12 +15,11 @@ from pathlib import Path
 
 from audit_core.models import (
     CfgEntry,
-    DecompilationEntry,
     DfgEntry,
-    StorageMapEntry,
     VisualizationEntry,
     Visualizations,
 )
+from audit_core.phases.p1_fingerprinting._viz_merge import merge_visualizations
 from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
     _collect_rs_source_files_viz,
     _generate_soroban_mermaid_call_graph,
@@ -547,25 +546,13 @@ def run_viz_arch_extraction(
         notes=existing_viz.get("notes", ""),
     )
 
-    # Preserve storageMaps / decompilations / flattenedFiles from existing output.
-    storage_maps = existing_viz.get("storageMaps", [])
-    if storage_maps:
-        result.storageMaps = [
-            StorageMapEntry(**e) if isinstance(e, dict) else e
-            for e in storage_maps
-        ]
-    decomps = existing_viz.get("decompilations", [])
-    if decomps:
-        result.decompilations = [
-            DecompilationEntry(**e) if isinstance(e, dict) else e
-            for e in decomps
-        ]
-    flat_files = existing_viz.get("flattenedFiles", [])
-    if flat_files:
-        result.flattenedFiles = [
-            VisualizationEntry(**e) if isinstance(e, dict) else e
-            for e in flat_files
-        ]
+    # Carry forward every field this pass did not populate. The hand-written
+    # preservation this replaced named storageMaps / decompilations /
+    # flattenedFiles and omitted `storageSlotMap`, so p3 erased the symbolic
+    # slot map p1 wrote. The shared merge derives the field set from the
+    # dataclass. (#3504)
+    result = merge_visualizations(
+        existing_viz, result, producer="viz_arch_extraction")
 
     # ── raw summary ─────────────────────────────────────────────────────
     prev_cg = len(existing_viz.get("callGraphs", []))

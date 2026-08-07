@@ -576,3 +576,73 @@ class TestNamespaceLabelIsNotACredential:
     def test_a_real_credential_is_still_masked(self):
         assert "[REDACTED]" in redact("token=ghp_abcdefghijklmnopqrst")
         assert "[REDACTED]" in redact("api_key: sk-abcdefghijklmnop")
+
+
+class TestABytes32ConstantIsNotAPrivateKey:
+    """#3500 — a `bytes32` literal and a private key are the same shape, so the
+    64-hex rule masked all four EIP-712 typehash constants in `skeleton.md`,
+    which is documented as the thing to read INSTEAD of the source. The type
+    string they are the keccak of was rendered in full beside them; only the
+    value that can be checked against it was removed. One of them was wrong."""
+
+    CANONICAL = ("0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d"
+                 "6126c9")
+    KEY = ("0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f3623"
+           "18")
+
+    def test_the_typehash_survives_verbatim(self):
+        src = f"  bytes32 constant internal PERMIT_TYPEHASH = {self.CANONICAL};"
+        assert self.CANONICAL in redact(src)
+
+    def test_every_modifier_order_is_accepted(self):
+        for lhs in (
+            "bytes32 constant internal X",
+            "bytes32 internal constant X",
+            "bytes32 public constant X",
+            "bytes32 private constant DOMAIN_TYPEHASH",
+            "bytes32 public immutable DOMAIN_SEPARATOR",
+        ):
+            assert self.CANONICAL in redact(f"    {lhs} = {self.CANONICAL};"), lhs
+
+    def test_a_value_on_the_next_line_survives(self):
+        src = f"  bytes32 constant ORDER_TYPEHASH =\n      {self.CANONICAL};\n"
+        assert self.CANONICAL in redact(src)
+
+    def test_a_bare_64_hex_value_is_still_masked(self):
+        # The general rule is right for RPC dumps, env captures and PoC scratch.
+        assert "[REDACTED]" in redact(f"PRIVATE_KEY={self.KEY}")
+        assert "[REDACTED]" in redact(f'{{"result": "{self.KEY}"}}')
+        assert "[REDACTED]" in redact(f"deployer key: {self.KEY}")
+
+    def test_a_non_constant_bytes32_is_still_masked(self):
+        # A mutable storage slot is not a compile-time commitment, so it gets no
+        # exemption: the syntactic position is the whole justification.
+        assert "[REDACTED]" in redact(f"  bytes32 slot = {self.KEY};")
+
+    def test_a_key_after_an_unrelated_constant_is_still_masked(self):
+        # The lookback is bounded and anchored at the `=`, so an earlier
+        # declaration elsewhere in the file does not launder a later secret.
+        src = (
+            f"  bytes32 constant X = {self.CANONICAL};\n"
+            f"  // deploy with {self.KEY}\n"
+        )
+        out = str(redact(src))
+        assert self.CANONICAL in out
+        assert self.KEY not in out
+
+    def test_the_skeleton_render_keeps_the_constant(self):
+        from audit_core.render import render
+
+        data = {
+            "totals": {"files": 1, "skeletonLines": 4, "originalLines": 40,
+                       "reductionPct": 90},
+            "skeleton": (
+                "contract Hash {\n"
+                "  // Permit(address owner,address spender,uint256 value,"
+                "uint256 nonce,uint256 deadline)\n"
+                f"  bytes32 constant internal PERMIT_TYPEHASH = {self.CANONICAL};\n"
+                "}\n"
+            ),
+        }
+        out = render("skeleton.json", data)
+        assert self.CANONICAL in out

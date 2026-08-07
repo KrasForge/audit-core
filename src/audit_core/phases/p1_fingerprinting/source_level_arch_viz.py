@@ -9,16 +9,11 @@ call graphs, inheritance graphs, and sequence diagrams.
 
 from __future__ import annotations
 
-import dataclasses
 import re
 import subprocess
 from pathlib import Path
 
 from audit_core.models import (
-    CfgEntry,
-    DecompilationEntry,
-    DfgEntry,
-    StorageMapEntry,
     VisualizationEntry,
     Visualizations,
 )
@@ -181,70 +176,15 @@ def _per_file_raw(
 
 # ── visualizations.json merge ──────────────────────────────────────────────
 
-# Every ``Visualizations`` list field and the entry dataclass it holds, so a
-# field carried forward from a previously written ``visualizations.json`` is
-# re-hydrated into the same model type this run produces.
-_VIZ_ENTRY_TYPES: dict[str, type] = {
-    "callGraphs": VisualizationEntry,
-    "inheritanceGraphs": VisualizationEntry,
-    "sequenceDiagrams": VisualizationEntry,
-    "flattenedFiles": VisualizationEntry,
-    "storageMaps": StorageMapEntry,
-    "cfgs": CfgEntry,
-    "dfgs": DfgEntry,
-    "decompilations": DecompilationEntry,
-}
+# ONE merge, shared with the four other producers of this artefact. Each used to
+# carry the others' fields forward from a hand-maintained list of field names,
+# and two entries were missing from two of those lists — so the correct content
+# of visualizations.json was a function of tool ORDER. (#3504)
+from audit_core.phases.p1_fingerprinting._viz_merge import (  # noqa: E402
+    merge_visualizations,
+)
 
-
-def _coerce_viz_entries(raw: list, entry_type: type) -> list:
-    """Re-hydrate serialized entries into *entry_type*, keeping unknown shapes.
-
-    A dict carrying keys the model does not declare (an older or newer artefact
-    schema) is passed through verbatim rather than raising — ``to_dict`` handles
-    plain dicts, and dropping the entry would lose a real artefact.
-    """
-    out: list = []
-    for e in raw:
-        if not isinstance(e, dict):
-            out.append(e)
-            continue
-        try:
-            out.append(entry_type(**e))
-        except TypeError:
-            out.append(e)
-    return out
-
-
-def merge_visualizations(existing: dict, produced: Visualizations) -> Visualizations:
-    """Carry forward every ``visualizations.json`` field *produced* left empty.
-
-    ``visualizations.json`` has three writers — Phase 1.7.1 (this module),
-    1.7.2 ``storage_layout_viz`` and 1.7.3 ``bytecode_arch_viz`` — plus 3.1.4
-    ``viz_arch_extraction``, and each overwrites the whole file. This module
-    used to copy only ``notes`` forward, so re-running Phase 1.7.1 (a normal
-    thing to do after installing a missing binary) silently wiped the
-    ``storageMaps`` / ``cfgs`` / ``dfgs`` / ``decompilations`` written by the
-    later phases and, under ``skip_tools``, the ``flattenedFiles`` from the
-    previous run too. (#2906, #2909)
-
-    A field this run actually populated wins; a field it left empty falls back
-    to whatever the previous artefact recorded — "produced nothing" must never
-    read as "there is nothing", which is the same "empty ≠ clean" rule the rest
-    of the pipeline follows.
-    """
-    existing = existing or {}
-    for f in dataclasses.fields(Visualizations):
-        if getattr(produced, f.name, None):
-            continue
-        prior = existing.get(f.name)
-        if not prior:
-            continue
-        entry_type = _VIZ_ENTRY_TYPES.get(f.name)
-        if entry_type is None:  # ``notes`` — a plain string
-            setattr(produced, f.name, prior)
-        elif isinstance(prior, list):
-            setattr(produced, f.name, _coerce_viz_entries(prior, entry_type))
-    return produced
+__all__ = ["merge_visualizations", "run_source_level_arch_viz"]
 
 
 # ── tool runners ────────────────────────────────────────────────────────────
@@ -1177,7 +1117,8 @@ def _run_soroban_arch_viz(
         sequenceDiagrams=sequence_diagrams,
     )
 
-    result = merge_visualizations(existing_viz, result)
+    result = merge_visualizations(
+        existing_viz, result, producer="source_level_arch_viz")
 
     skip_note = _skipped_tool_note(_SOROBAN_VIZ_BINARIES, skip_tools=skip_tools)
     result.notes = _record_skip_note(result.notes, skip_note)
@@ -1326,7 +1267,8 @@ def run_source_level_arch_viz(
 
     # Preserve every field this phase did not populate — not just ``notes``.
     # (#2906, #2909)
-    result = merge_visualizations(existing_viz, result)
+    result = merge_visualizations(
+        existing_viz, result, producer="source_level_arch_viz")
 
     # A binary that could not run is recorded in the artifact, not just on
     # stderr, so "no call graphs" is never mistaken for "no call graph to
