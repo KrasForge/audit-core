@@ -71,13 +71,23 @@ def _rows(payload: object, key: str) -> list[dict]:
     return [r for r in (payload.get(key) or []) if isinstance(r, dict)]
 
 
+#: Where a finding records its source locus, most specific first. `affectedCode`
+#: is the ONLY location field a delivered p8 report finding has -- it is what the
+#: report renders and what `report_prep` merges on -- and it was absent from this
+#: chain, so `findings_by_file` returned {} for every well-formed report and the
+#: tool skipped on its own documented default input, blaming the report. (#3460)
+_LOCATION_KEYS: tuple[str, ...] = ("file", "location", "locus", "affectedCode")
+
+
 def findings_by_file(report: dict | None) -> dict[str, list[str]]:
     """``{file: [finding text]}`` from a report or a findings artefact. Pure."""
     out: dict[str, list[str]] = {}
     for key in ("findings", "fixes"):
         for row in _rows(report, key):
-            location = str(
-                row.get("file") or row.get("location") or row.get("locus") or "")
+            location = next(
+                (str(row[k]) for k in _LOCATION_KEYS if str(row.get(k) or "").strip()),
+                "",
+            )
             name = Path(re.split(r"[:#]", location)[0]).name if location else ""
             if not name:
                 continue
@@ -118,9 +128,14 @@ def build_autofix_patch(
                 "report-write or remediation-check first; a rewrite is only "
                 "applied where a finding says the class is present"
                 if not report else
-                "the report carries no finding with a file location, so there "
-                "is nothing to patch. This is UNKNOWN about what needs fixing, "
-                "not a clean target"
+                "the report holds no findings at all, so there is nothing to "
+                "patch. This is UNKNOWN about what needs fixing, not a clean "
+                "target"
+                if not (_rows(report, "findings") or _rows(report, "fixes")) else
+                f"the report's findings carry no recognised location field "
+                f"(looked for {', '.join(_LOCATION_KEYS)}), so there is nothing "
+                f"to patch. This is UNKNOWN about what needs fixing, not a "
+                f"clean target"
             ),
         )
 

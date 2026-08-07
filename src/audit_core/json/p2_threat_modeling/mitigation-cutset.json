@@ -3,6 +3,8 @@
   "skippedReason": "",
   "method": "",
   "optimal": false,
+  "pathProvenance": "",
+  "targetDerivedPaths": 0,
   "cutSetSize": 0,
   "pathsAnalyzed": 0,
   "pathsSevered": 0,

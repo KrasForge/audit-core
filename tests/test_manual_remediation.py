@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.models import Remediation, RemediationSignoff
+from audit_core.models import (
+    Remediation,
+    RemediationSignoff,
+    RemediationStatus,
+)
 from audit_core.phases.p9_remediation.manual_remediation import (
     build_fix_review_letter,
     derive_residual_risks,
@@ -309,3 +313,79 @@ def test_derive_statuses_works_without_findings_arg() -> None:
     statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"
     assert statuses[0].verdict == "accept"
+
+
+# ── #3459 — 9A and 9C must agree on the fix set by construction ───────────
+
+
+class TestSignOffCannotBeReachedByANamespaceMiss:
+    """9A resolves its fix set from the delivered `report.json` (ids `C-02`),
+    9C built its finding metadata from p4/p7 (ids `CAND-001`). The two key
+    spaces had zero overlap, so every residual risk carried `severity: ""` and
+    the #1229 "open critical/high blocks sign-off" gate was dead code. A run
+    leaving four Criticals unfixed signed itself off."""
+
+    STATUSES = [
+        RemediationStatus(findingId="C-01", status="acknowledged"),
+        RemediationStatus(findingId="C-02", status="acknowledged"),
+    ]
+    #: The report finding: display id AND upstream id, which is what makes the
+    #: cross-namespace lookup resolvable at all.
+    REPORT = {"findings": [
+        {"id": "C-01", "findingId": "F-001", "severity": "Critical",
+         "title": "settleAuction is reentrant"},
+        {"id": "C-02", "findingId": "F-002", "severity": "Critical",
+         "title": "fee accrual floors ibRatio"},
+    ]}
+
+    def test_severity_resolves_across_the_two_id_namespaces(self) -> None:
+        risks = derive_residual_risks(self.STATUSES, self.REPORT)
+        assert [r.severity for r in risks] == ["Critical", "Critical"]
+
+    def test_an_upstream_keyed_lookup_still_resolves(self) -> None:
+        statuses = [RemediationStatus(findingId="F-001", status="acknowledged")]
+        assert derive_residual_risks(statuses, self.REPORT)[0].severity == "Critical"
+
+    def test_open_criticals_block_sign_off(self, tmp_path) -> None:
+        result = run_manual_remediation(
+            tmp_path, {"fixes": []}, {},
+            findings=self.REPORT, auditor="alice", date="2026-07-08")
+        assert result.signoff.signed is False
+
+    def test_nothing_verified_is_not_a_signable_fix_review(self, tmp_path) -> None:
+        # Even with no critical outstanding: "46 acknowledged, 0 verified" with
+        # an empty verifiedCommitRange is not a fix review. (#3459 point 3)
+        low = {"findings": [{"id": "L-01", "severity": "Low", "title": "typo"}]}
+        result = run_manual_remediation(
+            tmp_path, {"fixes": []}, {},
+            findings=low, auditor="alice", date="2026-07-08")
+        assert result.signoff.signed is False
+        assert result.signoff.verifiedCommitRange == ""
+
+
+# ── #3463 — a review with no diff must not assert a clean one ─────────────
+
+
+class TestAReviewWithNoDiffAssertsNothing:
+    def test_storage_layout_is_not_assessed_rather_than_safe(self, tmp_path) -> None:
+        rv = run_semi_automated_remediation(
+            tmp_path, {"fixes": [{"findingId": "C-02", "status": "no-fix-found"}]})
+        assert rv.reviews[0].storageLayoutSafe is None
+
+    def test_classification_is_unknown_rather_than_fix(self, tmp_path) -> None:
+        rv = run_semi_automated_remediation(
+            tmp_path, {"fixes": [{"findingId": "C-02", "status": "no-fix-found"}]})
+        assert rv.reviews[0].classification == "unknown"
+        assert "nothing about this fix was assessed" in rv.reviews[0].notes
+
+    def test_not_assessed_is_not_read_as_unsafe_downstream(self, tmp_path) -> None:
+        # `not review.storageLayoutSafe` treated None as "unsafe for proxy" and
+        # rejected every fix on a run with no fix branch.
+        rv = run_semi_automated_remediation(
+            tmp_path, {"fixes": [{"findingId": "C-02", "status": "no-fix-found"}]})
+        assert not any("storage layout" in n for n in rv.regressionRiskNotes)
+        statuses = derive_statuses(
+            {"fixes": [{"findingId": "C-02", "status": "fixed",
+                        "rootCauseAddressed": True}]},
+            rv)
+        assert statuses[0].verdict != "reject"

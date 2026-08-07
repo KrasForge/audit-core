@@ -77,7 +77,10 @@ class TestReportStructure:
 
     def test_all_sections_present_in_order(self):
         md = immunefi_report(GOOD)
-        order = ["# H-01", "## Bug Description", "### Brief/Intro", "### Details",
+        # The heading is the TITLE, with no tier prefix: a standalone submission
+        # has no findings table for `H-01` to index into. (#3466)
+        order = ["# " + GOOD["title"], "## Bug Description", "### Brief/Intro",
+                 "### Details",
                  "## Impact", "## Risk Breakdown", "## Recommendation",
                  "## References", "## Proof of Concept"]
         positions = [md.index(s) for s in order]
@@ -211,11 +214,13 @@ class TestWriteReports:
 
     def test_severity_ordering_puts_criticals_first(self, tmp_path):
         report = {"meta": {}, "findings": [
-            _bad(id="L-01", severity="Low"),
-            _bad(id="C-01", severity="Critical"),
+            _bad(id="L-01", severity="Low", title="Rounding loses one wei"),
+            _bad(id="C-01", severity="Critical", title="Vault can be drained"),
         ]}
         m = write_immunefi_reports(report, tmp_path)
-        assert m["files"][0].startswith("immunefi/C-01")
+        # Filenames are title slugs since #3466, so the ORDER is what carries
+        # the severity ranking now, not the id prefix.
+        assert m["files"][0] == "immunefi/vault-can-be-drained.md"
 
     def test_informationals_excluded_by_default(self, tmp_path):
         report = {"meta": {}, "findings": [GOOD],
@@ -385,7 +390,7 @@ class TestReadinessDrivesTheOutput:
         f = _bad(id="H-01", attackScenario="the operator submits the instruction")
         m = write_immunefi_reports({"meta": {}, "findings": [f]}, tmp_path)
         assert m["written"] == 1 and m["ready"] == 0 and m["needsArgument"] == 1
-        md = next((tmp_path / "immunefi").glob("H-01*.md")).read_text()
+        md = (tmp_path / "immunefi" / m["files"][0].split("/")[-1]).read_text()
         assert "ARGUE THIS BEFORE SENDING" not in md
         assert "Scope and preconditions" in md
         assert "operator" in md
@@ -394,7 +399,7 @@ class TestReadinessDrivesTheOutput:
         m = write_immunefi_reports(
             {"meta": {}, "findings": [dict(PERMISSIONLESS, id="H-09")]}, tmp_path)
         assert m["ready"] == 1 and m["needsArgument"] == 0
-        md = next((tmp_path / "immunefi").glob("H-09*.md")).read_text()
+        md = (tmp_path / "immunefi" / m["files"][0].split("/")[-1]).read_text()
         assert "ARGUE THIS BEFORE SENDING" not in md
         assert "Scope and preconditions" not in md
 
@@ -430,23 +435,26 @@ class TestOrphanedReportsArePruned:
             "description": "line one\nline two\nline three",
         }
 
-    def test_a_report_renamed_by_a_regrade_leaves_no_stale_copy(self, tmp_path):
+    def test_a_report_retitled_by_a_rewrite_leaves_no_stale_copy(self, tmp_path):
+        # Since #3466 the filename is the title slug alone, so a re-grade no
+        # longer renames the file -- a RETITLE does, and that is the case the
+        # pruning has to cover now.
         first = {"meta": {}, "findings": [
             self._finding("H-01", "Merkle leaf does not commit state length", "high")]}
         write_immunefi_reports(first, tmp_path)
-        assert [p.name for p in (tmp_path / "immunefi").glob("H-01*.md")]
+        stale_name = "merkle-leaf-does-not-commit-state-length.md"
+        assert (tmp_path / "immunefi" / stale_name).is_file()
 
-        # p7 re-grades it: same finding, new id.
         second = {"meta": {}, "findings": [
-            self._finding("M-09", "Merkle leaf does not commit state length", "medium")]}
+            self._finding("M-09", "Merkle proof omits the state length", "medium")]}
         result = write_immunefi_reports(second, tmp_path)
 
         names = {p.name for p in (tmp_path / "immunefi").glob("*.md")}
-        assert not [n for n in names if n.startswith("H-01")], (
-            "the pre-regrade report survived; the directory now claims two "
-            "severities for one finding")
-        assert [n for n in names if n.startswith("M-09")]
-        assert any(n.startswith("H-01") for n in result["removedStale"])
+        assert stale_name not in names, (
+            "the pre-rewrite report survived; the directory now holds the same "
+            "finding twice")
+        assert "merkle-proof-omits-the-state-length.md" in names
+        assert stale_name in result["removedStale"]
 
     def test_the_index_is_never_deleted_as_an_orphan(self, tmp_path):
         report = {"meta": {}, "findings": [self._finding("M-01", "t", "medium")]}

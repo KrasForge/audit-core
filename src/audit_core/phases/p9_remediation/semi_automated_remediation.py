@@ -619,9 +619,17 @@ def review_single_fix(
         review.newPrivilegedPaths,
     ) = scan_regression(prod_diff)
 
-    # Proxies: any new storage var risks breaking the storage layout.
-    if upgradeable and review.newStorageVars:
+    # Proxies: any new storage var risks breaking the storage layout. Left as
+    # None ("not assessed") when there was no diff to read -- a `True` default
+    # asserted layout safety for every finding on a run with no fix branch at
+    # all, and `apply_layout_verdicts` copied it back onto remediation.json.
+    # (#3463)
+    if not files:
+        review.storageLayoutSafe = None
+    elif upgradeable and review.newStorageVars:
         review.storageLayoutSafe = False
+    else:
+        review.storageLayoutSafe = True
 
     review.incompleteFixLocations = detect_incomplete_fix(
         finding, triage, files,
@@ -636,9 +644,20 @@ def review_single_fix(
         review.notes = (
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note
         )
-    review.classification = classify_fix_vs_mitigation(
-        review.fixCategory, prod_diff,
-    )
+    # `fix` is a claim about a change that was read. With no diff there is
+    # nothing to classify, and `derive_statuses` consults this field. (#3463)
+    if files:
+        review.classification = classify_fix_vs_mitigation(
+            review.fixCategory, prod_diff,
+        )
+    else:
+        review.classification = "unknown"
+        gap = (
+            f"no diff was available for {fid} (fix status "
+            f"{str(fix.get('status') or 'unknown')!r}, no commit recorded), so "
+            f"nothing about this fix was assessed"
+        )
+        review.notes = f"{review.notes}; {gap}" if review.notes else gap
     return review
 
 
@@ -707,7 +726,9 @@ def run_semi_automated_remediation(
         )
         result.reviews.append(review)
 
-        if not review.storageLayoutSafe:
+        # `is False` -- None means the layout was never assessed (no diff), and
+        # the note below asserts new storage vars were *found*. (#3463)
+        if review.storageLayoutSafe is False:
             result.regressionRiskNotes.append(
                 f"{fid}: new storage var(s) in an upgradeable contract. "
                 f"Verify storage layout compatibility"

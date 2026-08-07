@@ -1,0 +1,243 @@
+"""#3466 — the pipeline's internal ids must not cross the submission boundary.
+
+Measured on Kuiper (Code4rena 2021-09): `report.submission.html` carried 123
+`F-NNN`, 16 `DYN-NNN` and 167 `Exploit_CAND_NNN` occurrences, and 46 of 47
+per-finding reports referenced an `F-NNN` the reader could not open.
+"""
+
+from __future__ import annotations
+
+from audit_core.phases.p8_reporting.immunefi_reports import write_immunefi_reports
+from audit_core.phases.p8_reporting.submission_ids import (
+    UNKNOWN_FINDING,
+    build_alias_map,
+    describe_finding,
+    drop_merge_ledger,
+    poc_contract_name,
+    poc_file_name,
+    scan_internal_ids,
+    scrub_submission,
+    strip_internal_ids,
+    strip_poc_header,
+    submission_slug,
+    unique_name,
+)
+from audit_core.render import render_html
+
+FINDINGS = [
+    {"id": "C-01", "findingId": "F-001", "title": "settleAuction reads an unfloored curve",
+     "severity": "Critical"},
+    {"id": "C-02", "findingId": "F-005", "title": "fee accrual floors ibRatio to zero",
+     "severity": "Critical", "mergedFrom": ["DYN-001", "F-029"]},
+]
+
+
+class TestCrossReferencesResolve:
+    """Point 2: the clause is load-bearing for duplicate assessment, so only the
+    label goes. Deleting the sentence would lose the reasoning."""
+
+    def test_a_known_id_becomes_a_description(self):
+        aliases = build_alias_map(FINDINGS)
+        out = strip_internal_ids(
+            "what makes this distinct from F-001 rather than a variant", aliases)
+        assert "F-001" not in out
+        assert "settleAuction" in out
+        assert "rather than a variant" in out
+
+    def test_an_unknown_id_still_leaves_a_readable_sentence(self):
+        out = strip_internal_ids("this is distinct from F-777.", {})
+        assert out == f"this is distinct from {UNKNOWN_FINDING}."
+
+    def test_a_merged_source_id_resolves_to_the_surviving_finding(self):
+        aliases = build_alias_map(FINDINGS)
+        assert "ibRatio" in strip_internal_ids("corroborated by DYN-001", aliases)
+
+    def test_the_description_comes_from_the_title(self):
+        assert describe_finding(
+            {"title": "an empty pending index makes the check vacuous"}
+        ) == "the empty-pending-index-check finding"
+
+    def test_a_titleless_finding_still_describes(self):
+        assert describe_finding({}) == UNKNOWN_FINDING
+        assert describe_finding(None) == UNKNOWN_FINDING
+
+
+class TestTheTierLabelIsHandledSeparately:
+    """The note at the end of the issue: `C-01` indexes a findings table, which
+    a consolidated report has and a standalone submission does not."""
+
+    def test_a_consolidated_render_keeps_the_tier_label(self):
+        assert "C-01" in strip_internal_ids("see C-01 above", {})
+
+    def test_a_standalone_submission_drops_it(self):
+        out = strip_internal_ids("see C-01 above", build_alias_map(FINDINGS),
+                                 tier_ids=True)
+        assert "C-01" not in out and "settleAuction" in out
+
+    def test_an_l2_reference_is_not_a_tier_label(self):
+        # Two digits minimum, so `L-2` and hyphenated words survive.
+        assert strip_internal_ids("deployed to L-2", {}, tier_ids=True) == \
+            "deployed to L-2"
+
+
+class TestThePoCStopsCarryingCandidateNumbers:
+    """Point 4/5: the attached test is the artefact a judge runs."""
+
+    def test_the_exported_contract_is_named_after_the_bug(self):
+        assert poc_contract_name(FINDINGS[0]) == "PoC_SettleAuctionReadsUnflooredCurve"
+        assert poc_file_name(FINDINGS[0]).endswith(".t.sol")
+
+    def test_the_match_contract_instruction_names_the_export(self):
+        out = strip_internal_ids(
+            "Re-run `forge test --match-contract Exploit_CAND_002` after the fix.",
+            {}, poc_name="PoC_EmptyIndexDrain")
+        assert "Exploit_CAND_002" not in out
+        assert "--match-contract PoC_EmptyIndexDrain" in out
+
+    def test_the_generated_solidity_header_is_dropped(self):
+        source = (
+            "// SPDX-License-Identifier: MIT\n"
+            "// PoC for CAND-002 (F-005): validateWeights has no length floor\n"
+            "pragma solidity ^0.8.0;\n")
+        out = strip_poc_header(source)
+        assert "CAND-002" not in out
+        assert "SPDX" in out and "pragma" in out
+
+    def test_a_consolidated_view_renames_each_poc_to_its_own_finding(self):
+        # One document, many findings, so a single `poc_name` cannot be right
+        # for all of them; the alias map carries a per-finding export name.
+        findings = [
+            {"id": "C-01", "title": "settleAuction reads an unfloored curve",
+             "poc": "Run `forge test --match-contract Exploit_CAND_002`."},
+            {"id": "C-02", "title": "fee accrual floors ibRatio to zero",
+             "poc": "Run `forge test --match-contract Exploit_CAND_007`."},
+        ]
+        aliases = build_alias_map(findings)
+        out = strip_internal_ids(
+            "contract Exploit_CAND_007 is PocHarness", aliases)
+        assert out == "contract PoC_FeeAccrualFloorsIbRatio is PocHarness"
+
+    def test_an_unresolved_poc_reference_is_still_a_valid_identifier(self):
+        # It lands inside fenced Solidity and after --match-contract, where a
+        # noun phrase does not compile.
+        out = strip_internal_ids("contract Exploit_CAND_999 is PocHarness", {})
+        assert out == "contract PoC_Attached is PocHarness"
+
+    def test_the_inner_id_is_not_mangled_out_of_the_contract_name(self):
+        # `Exploit_CAND_002` contains `CAND_002`; resolving the inner id first
+        # would leave a half-rewritten identifier.
+        out = strip_internal_ids("contract Exploit_CAND_002 is PocHarness", {},
+                                 poc_name="PoC_X")
+        assert out == "contract PoC_X is PocHarness"
+
+
+class TestTheMergeLedgerIsNotRendered:
+    """Point 3: an internal dedup ledger is not a submission section."""
+
+    def test_the_sentence_goes_whole(self):
+        # The payload is a list of PoC FILE paths, so it is full of dots that do
+        # not end a sentence. Reading `.sol,` as a terminator used to leave
+        # "The bug is real.sol, F-029 in b.t.sol, ..." behind.
+        text = ("The bug is real. Corroborating PoCs for the findings merged "
+                "into this one: F-004 in test-forge/Exploit_CAND_025.sol, "
+                "F-029 in b.t.sol, DYN-001 in c.sol. Fix it.")
+        assert drop_merge_ledger(text) == "The bug is real. Fix it."
+
+    def test_scrub_runs_both_passes(self):
+        out = scrub_submission(
+            "Corroborating PoCs for the findings merged into this one: F-001.",
+            build_alias_map(FINDINGS))
+        assert out.strip() == ""
+
+
+class TestTheGate:
+    """Point 6: without it this regresses, because the ids are correct
+    everywhere else in the pipeline."""
+
+    def test_a_clean_document_reports_nothing(self):
+        assert scan_internal_ids("no internal ids here", tier_ids=True) == []
+
+    def test_every_pattern_the_issue_measured_is_caught(self):
+        text = "F-001 CAND-002 DYN-006 C-01 Exploit_CAND_002"
+        assert scan_internal_ids(text, tier_ids=True) == [
+            "C-01", "CAND-002", "DYN-006", "Exploit_CAND_002", "F-001"]
+
+    def test_the_tier_label_is_opt_in(self):
+        assert "C-01" not in scan_internal_ids("C-01 and F-001")
+
+
+class TestFilenames:
+    def test_the_slug_carries_no_tier_prefix(self):
+        assert submission_slug("An empty pending index makes it vacuous") == \
+            "an-empty-pending-index-makes-it-vacuous"
+
+    def test_two_findings_sharing_a_title_get_distinct_names(self):
+        taken: set[str] = set()
+        assert unique_name("dup", taken) == "dup.md"
+        assert unique_name("dup", taken) == "dup-2.md"
+
+
+class TestWrittenReportsAreClean:
+    """End to end over the real writer."""
+
+    BASE = {
+        "severity": "Critical", "impact": "Funds are lost.",
+        "attackScenario": "Attacker calls settleAuction().",
+        "recommendation": "Floor the curve.",
+        "poc": "Reproduced. Run `forge test --match-contract Exploit_CAND_002`.",
+    }
+
+    def _report(self):
+        return {"meta": {}, "findings": [
+            {**self.BASE, "id": "C-01", "findingId": "F-001",
+             "title": "settleAuction reads an unfloored curve",
+             "description": ("This is distinct from F-002 rather than a variant "
+                             "of it.\nline two\nline three")},
+            {**self.BASE, "id": "C-02", "findingId": "F-002",
+             "title": "fee accrual floors ibRatio to zero",
+             "description": "line one\nline two\nline three"},
+        ]}
+
+    def test_no_report_carries_an_internal_id(self, tmp_path):
+        res = write_immunefi_reports(self._report(), tmp_path)
+        assert res["written"] == 2
+        assert res["internalIdLeaks"] == []
+        assert res["degraded"] is False
+        for name in res["files"]:
+            body = (tmp_path / name).read_text()
+            assert scan_internal_ids(body, tier_ids=True) == [], name
+
+    def test_the_cross_reference_keeps_its_argument(self, tmp_path):
+        res = write_immunefi_reports(self._report(), tmp_path)
+        body = (tmp_path / res["files"][0]).read_text()
+        assert "rather than a variant of it" in body
+        assert "ibRatio" in body      # F-002 resolved to its description
+
+    def test_the_filename_is_the_title_slug(self, tmp_path):
+        res = write_immunefi_reports(self._report(), tmp_path)
+        assert "immunefi/settleauction-reads-an-unfloored-curve.md" in res["files"]
+
+
+class TestTheSubmissionViewIsScrubbed:
+    def test_the_html_submission_body_drops_internal_ids(self):
+        report = {"meta": {"protocol": "Kuiper"}, "findings": [
+            {"id": "C-01", "severity": "Critical",
+             "title": "settleAuction reads an unfloored curve",
+             "description": "distinct from F-002, not a variant",
+             "impact": "loss", "recommendation": "floor it",
+             "mergedFrom": ["DYN-001"]},
+            {"id": "C-02", "severity": "Critical",
+             "title": "fee accrual floors ibRatio to zero",
+             "findingId": "F-002", "impact": "loss", "recommendation": "cap it"},
+        ]}
+        html = render_html("report.json", report, view="submission")
+        assert scan_internal_ids(html) == []
+        assert "ibRatio" in html
+
+    def test_the_full_view_keeps_every_id(self):
+        report = {"meta": {}, "findings": [
+            {"id": "C-01", "severity": "Critical", "title": "t",
+             "description": "see F-002", "mergedFrom": ["DYN-001"]}]}
+        html = render_html("report.json", report, view="full")
+        assert "F-002" in html
+        assert "DYN-001" in html

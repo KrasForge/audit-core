@@ -7,6 +7,28 @@ from collections.abc import Callable
 from audit_core.redact import redact as _redact
 
 
+def _scrub_submission_ids(data: dict, out: str) -> str:
+    """Resolve the pipeline's internal ids out of a submission-view render.
+
+    The submission body is what gets pasted into a platform's form, one finding
+    at a time, so ``F-001`` / ``CAND-002`` / ``Exploit_CAND_002`` point at
+    records the reader has no way to open. The severity-tier labels stay: this
+    view is still a consolidated document with a findings table, which is
+    exactly where a tier index belongs. Same boundary discipline as ``_redact``,
+    one line below it. (#3466)
+    """
+    from audit_core.phases.p8_reporting.submission_ids import (
+        build_alias_map,
+        scrub_submission,
+    )
+
+    findings = (data.get("findings") or []) if isinstance(data, dict) else []
+    informational = (data.get("informationals") or []) if isinstance(data, dict) else []
+    aliases = build_alias_map(
+        [f for f in [*findings, *informational] if isinstance(f, dict)])
+    return scrub_submission(out, aliases, tier_ids=False)
+
+
 def render(artifact_name: str, data: dict) -> str:
     """Return Markdown for *artifact_name*, or ``""`` if no renderer exists.
 
@@ -4118,16 +4140,26 @@ def _render_remediation(d: dict) -> str:
     # because it answers "which of these first", which is the question the fix
     # table leaves open. (#3376)
     priority = [p for p in _as_list(d.get("mitigationPriority")) if isinstance(p, dict)]
+    priority_notes = str(d.get("mitigationPriorityNotes") or "")
     if priority:
         parts.append(_h2("Mitigation Priority (9A.6)"))
+        # `Findings closed` is the column that makes this table actionable, so it
+        # leads. A row that closes nothing no longer reaches here at all. (#3464)
         parts.append(_table(
-            ["Rank", "Guard", "Paths severed", "Top plausibility",
-             "Sole guard for"],
+            ["Rank", "Guard", "Findings closed", "Finding IDs", "Source",
+             "Paths severed", "Top plausibility"],
             [[str(p.get("rank", "")), p.get("guard", ""),
-              str(p.get("pathsSevered", 0)), p.get("topPlausibility", ""),
-              ", ".join(str(s) for s in _as_list(p.get("soleGuardFor")))]
+              str(p.get("findingsClosed", 0)),
+              ", ".join(str(f) for f in _as_list(p.get("findingIds"))),
+              p.get("source", ""), str(p.get("pathsSevered", 0)),
+              p.get("topPlausibility", "")]
              for p in priority],
         ))
+        if priority_notes:
+            parts.append(f"_{priority_notes}_")
+    elif priority_notes:
+        parts.append(_h2("Mitigation Priority (9A.6)"))
+        parts.append(f"_No fix order was emitted. {priority_notes}_")
 
     # 9B — semi-automated fix-diff review, folded in here: the standalone
     # remediation-review.json carries the same block and is intentionally
@@ -4145,7 +4177,11 @@ def _render_remediation(d: dict) -> str:
                 [[r.get("findingId", ""), r.get("fixCategory", ""),
                   r.get("classification", ""),
                   ", ".join(str(x) for x in _as_list(r.get("filesTouched"))[:3]),
-                  "Yes" if r.get("storageLayoutSafe", True) else "No",
+                  # Tri-state: None is "not assessed", and rendering it as
+                  # "Yes" re-asserted the default the producer stopped
+                  # claiming. (#3463)
+                  {True: "Yes", False: "No"}.get(
+                      r.get("storageLayoutSafe"), "not assessed"),
                   "Yes" if r.get("suspicious") else "No",
                   "Yes" if r.get("incompleteFix") else "No"] for r in reviews],
             ))
@@ -6799,11 +6835,21 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                     tag_bits.append(f"<span class='pill tag'>{parts_tag}</span>")
             if tag_bits:
                 parts.append(f"<div class='tags'>{''.join(tag_bits)}</div>")
+            # The cross-tier merge ledger is internal bookkeeping: a list of
+            # source ids the submission reader cannot resolve, and evidence of
+            # how many other candidates the run produced. It stays in the full
+            # and exec views and is dropped from the submission body. (#3466)
             merged = [str(m) for m in (f.get("mergedFrom") or []) if m]
-            if merged:
+            if merged and view != "submission":
                 parts.append(
                     f"<div class='field'><b>Corroborated by:</b> "
                     f"{_esc(', '.join(merged))}</div>"
+                )
+            elif merged:
+                parts.append(
+                    f"<div class='field'><b>Corroborated by:</b> "
+                    f"{len(merged)} independent finding(s) at the same "
+                    f"code locus</div>"
                 )
             # The narrative body, above the root cause. (#1664, #2199)
             if not condensed and f.get("description"):
@@ -6989,4 +7035,7 @@ def render_html(
     fn = _HTML_RENDERERS.get(artifact_name)
     if fn is None:
         return ""
-    return _redact(fn(data, theme=theme, view=view))
+    out = _redact(fn(data, theme=theme, view=view))
+    if view == "submission":
+        out = _scrub_submission_ids(data, out)
+    return out

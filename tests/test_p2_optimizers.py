@@ -180,10 +180,138 @@ class TestMitigationCutSet:
         assert "2 guard(s) break 4 of 4" in section["summary"]
 
     def test_the_p9_fix_order_is_the_ranked_guard_list(self) -> None:
-        assert remediation_priority(None) == []
-        order = remediation_priority(build_cut_set(self.PATHS).to_dict())
-        assert [row["guard"] for row in order] == ["A", "E"]
-        assert order[0]["rank"] == 1
+        assert remediation_priority(None) == ([], "")
+        # The guards must join to real findings to survive #3464's filter, so
+        # the fixture names them the way a finding title would.
+        paths = _scenarios(
+            _scn("SCN-001", ["reentrant settleAuction callback"], "high"),
+            _scn("SCN-002", ["unbounded fee accrual floors ibRatio"], "low"),
+        )
+        findings = {"findings": [
+            {"id": "H-01", "title": "settleAuction is reentrant",
+             "description": "the callback re-enters settleAuction"},
+            {"id": "H-02", "title": "fee accrual floors ibRatio to zero",
+             "description": "unbounded accrual"},
+        ]}
+        order, notes = remediation_priority(
+            build_cut_set(paths).to_dict(), findings=findings)
+        assert [row["rank"] for row in order] == [1, 2]
+        assert order[0]["findingIds"] and order[1]["findingIds"]
+        assert notes == ""
+
+
+class TestFixOrderIsAboutThisTarget:
+    """#3464 — p9's only machine-readable fix order was fourteen stock guards
+    with no findingId, five of them hardening an upgrade path an EIP-1167 clone
+    factory does not have, while four Criticals appeared nowhere in it."""
+
+    #: A clone factory: an upgrade surface WAS found (Clones + initializer), but
+    #: no family in it can replace the logic behind a live address.
+    CLONE_SCOPE = {"upgradeModel": "MinimalProxy, InitializerBased",
+                   "upgradeSurface": "detected"}
+
+    CUTSET = _scenarios(
+        _scn("SCN-001", ["Storage slot collision after upgrade (shifted layout)"]),
+        _scn("SCN-002", ["Upgrade to malicious implementation (missing access control)"]),
+        _scn("SCN-003", ["Reentrant settleAuction drains the basket"], "high"),
+    )
+    FINDINGS = {"findings": [
+        {"id": "C-01", "severity": "Critical",
+         "title": "settleAuction is reentrant",
+         "rootCause": "state written after the external call",
+         "description": "an attacker re-enters settleAuction mid-settlement"},
+        {"id": "C-02", "severity": "Critical",
+         "title": "fee accrual floors ibRatio to zero",
+         "rootCause": "unbounded accrual", "description": "no attacker needed"},
+    ]}
+
+    def _order(self, **kw):
+        return remediation_priority(
+            build_cut_set(self.CUTSET).to_dict(), findings=self.FINDINGS, **kw)
+
+    def test_a_guard_for_a_surface_the_target_lacks_is_dropped(self) -> None:
+        order, notes = self._order(scope=self.CLONE_SCOPE)
+        guards = " ".join(row["guard"] for row in order)
+        assert "upgrade" not in guards.lower()
+        assert "does not have the surface they harden" in notes
+
+    def test_an_unmeasured_surface_gates_nothing(self) -> None:
+        # No scope at all: "unmeasured" must not read as "absent", so the
+        # upgrade guards survive the gate (they are then dropped by the join,
+        # which is a different and honestly-reported reason).
+        _, notes = self._order()
+        assert "does not have the surface" not in notes
+
+    def test_every_surviving_entry_names_the_findings_it_closes(self) -> None:
+        order, _ = self._order(scope=self.CLONE_SCOPE)
+        assert order, "the reentrancy guard joins C-01 and must survive"
+        assert all(row["findingIds"] for row in order)
+        assert "C-01" in order[0]["findingIds"]
+
+    def test_a_guard_that_closes_no_finding_is_dropped_and_said_so(self) -> None:
+        order, notes = remediation_priority(
+            build_cut_set(_scenarios(
+                _scn("SCN-001", ["Bribe the sequencer to reorder"]))).to_dict(),
+            findings=self.FINDINGS)
+        assert order == [] or all(r["findingIds"] for r in order)
+        assert "close none of this audit's findings" in notes
+
+    def test_the_fallback_order_is_the_audits_own_findings(self) -> None:
+        order, notes = remediation_priority(
+            None, findings=self.FINDINGS, scope=self.CLONE_SCOPE)
+        assert [row["findingIds"] for row in order] == [["C-01"], ["C-02"]]
+        assert all(row["source"] == "findings" for row in order)
+        assert "derived from the audit's own findings" in notes
+
+    def test_the_fallback_groups_findings_that_share_a_root_cause(self) -> None:
+        order, _ = remediation_priority(None, findings={"findings": [
+            {"id": "H-01", "severity": "High", "rootCause": "missing pause check"},
+            {"id": "H-02", "severity": "High", "rootCause": "missing pause check"},
+            {"id": "L-01", "severity": "Low", "rootCause": "typo in event"},
+        ]})
+        assert order[0]["findingIds"] == ["H-01", "H-02"]
+        assert order[0]["findingsClosed"] == 2
+        assert order[1]["findingIds"] == ["L-01"]
+
+    def test_the_fallback_is_severity_ordered(self) -> None:
+        order, _ = remediation_priority(None, findings={"findings": [
+            {"id": "L-01", "severity": "Low", "rootCause": "cosmetic"},
+            {"id": "C-01", "severity": "Critical", "rootCause": "drain"},
+            {"id": "M-01", "severity": "Medium", "rootCause": "griefing"},
+        ]})
+        assert [row["findingIds"][0] for row in order] == ["C-01", "M-01", "L-01"]
+
+    def test_nothing_to_order_emits_nothing_and_says_why(self) -> None:
+        order, notes = remediation_priority(None, findings={"findings": []})
+        assert order == [] and notes == ""
+
+    def test_a_template_path_set_is_not_reported_optimal(self) -> None:
+        # `minimal_cut_set` is exact over the paths it is handed, but minimal
+        # over a protocol-class template is not minimal over this target.
+        template = _scenarios(
+            _scn("SCN-001", ["First depositor inflation attack"], tree="vault"),
+            _scn("SCN-002", ["Donate to vault to move share price"], tree="vault"),
+        )
+        result = build_cut_set(template)
+        assert result.pathProvenance == "template"
+        assert result.optimal is False
+        assert result.method != "exact"
+        assert "minimal over the template and not over the target" in result.notes
+
+    def test_a_target_derived_path_set_keeps_its_exact_claim(self) -> None:
+        result = build_cut_set(TestMitigationCutSet.PATHS)
+        assert result.pathProvenance == "target-derived"
+        assert result.optimal is True and result.method == "exact"
+
+    def test_a_mixed_path_set_names_the_template_share(self) -> None:
+        mixed = _scenarios(
+            _scn("SCN-001", ["Reentrant settleAuction"]),
+            _scn("SCN-002", ["First depositor inflation attack"], tree="vault"),
+        )
+        result = build_cut_set(mixed)
+        assert result.pathProvenance == "mixed"
+        assert result.targetDerivedPaths == 1
+        assert "1 of 2 path(s) are stock scenarios" in result.notes
 
 
 # ── #3377 least privilege ───────────────────────────────────────────────
@@ -496,10 +624,20 @@ class TestDownstreamWiring:
         assert "Mitigation" not in render("report.json", report)
 
     def test_remediation_renders_the_fix_order(self) -> None:
-        order = remediation_priority(build_cut_set(TestMitigationCutSet.PATHS).to_dict())
+        order, _ = remediation_priority(
+            None, findings={"findings": [
+                {"id": "F-1", "title": "reentrancy in settleAuction",
+                 "severity": "High", "rootCause": "state written after call"}]})
         remediation = {"fixes": [{"findingId": "F-1", "status": "fixed"}],
                        "mitigationPriority": order}
         assert "Mitigation Priority" in render("remediation.json", remediation)
+
+    def test_an_empty_order_still_renders_why(self) -> None:
+        # The one case that used to render nothing at all. (#3464)
+        out = render("remediation.json", {
+            "fixes": [], "mitigationPriority": [],
+            "mitigationPriorityNotes": "no cut-set guard survived gating"})
+        assert "no cut-set guard survived gating" in out
 
 
 # ── the declared wiring itself ──────────────────────────────────────────

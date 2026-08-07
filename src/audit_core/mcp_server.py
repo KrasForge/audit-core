@@ -6745,6 +6745,12 @@ async def remediation_check(
     # p2.12 minimal mitigation cut-set — 9A.6's coverage-ranked fix order;
     # absent → clean no-op. (#3376)
     cutset = _upstream(o, "p2_threat_modeling", "mitigation-cutset.json")
+    # The target profile 9A.6 gates those guards against: scope.json's upgrade
+    # model, fingerprint.json's ERCs/dependencies, target-profile.json's protocol
+    # type. Each is optional and an absent one gates nothing. (#3464)
+    p9_scope = _upstream(o, "p0_scoping", "scope.json")
+    p9_fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    p9_profile = _upstream(o, "p0_scoping", "target-profile.json")
     # Degrade like the CLI does: `deployment_info` is optional by construction
     # (`verify_deployment({})` returns an all-unverified block by design,
     # #1223), so a missing or malformed file must not abort the whole phase.
@@ -6775,6 +6781,9 @@ async def remediation_check(
         validated_findings=validated,
         prior_review=(existing_rem or {}).get("review"),
         mitigation_cutset=cutset or None,
+        scope=p9_scope or None,
+        fingerprint=p9_fingerprint or None,
+        target_profile=p9_profile or None,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,

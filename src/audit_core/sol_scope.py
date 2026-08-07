@@ -71,6 +71,17 @@ def _is_dot_dir(segment: str) -> bool:
     return segment.startswith(".") and segment not in (".", "..")
 
 
+def excluded_segment(rel: Path) -> str:
+    """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)
+
+    Public so a scanner outside `select_sol_sources` -- p9's operational
+    readiness scan, which rglobbed straight into `contracts/node_modules/` and
+    `contracts/lib/` -- honours the SAME exclusion rule rather than growing a
+    third list. (#3461)
+    """
+    return _is_excluded_dir(rel)
+
+
 def _is_excluded_dir(rel: Path) -> str:
     """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)"""
     dirs = rel.parts[:-1]

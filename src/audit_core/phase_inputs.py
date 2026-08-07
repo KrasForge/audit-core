@@ -1147,6 +1147,16 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("mitigation_cutset", "p2_threat_modeling",
                      "mitigation-cutset.json",
                      produced_by="mitigation-cutset"),
+            # The target profile 9A.6 gates those guards against. Optional in
+            # the strongest sense: an absent one gates nothing, because a guard
+            # is dropped only when the profile positively establishes the target
+            # lacks the surface it hardens. (#3464)
+            Artifact("scope", "p0_scoping", "scope.json",
+                     produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="fingerprint"),
+            Artifact("target_profile", "p0_scoping", "target-profile.json",
+                     produced_by="target-profile"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
     ),

@@ -2364,6 +2364,13 @@ class MitigationCutSet(_Artefact):
     #: here to degrade on.
     method: str = ""
     optimal: bool = False
+    #: Where the cut paths came from: ``target-derived`` (all from this target's
+    #: own trust boundaries), ``template`` (all stock scenarios for the protocol
+    #: class) or ``mixed``. A set that is provably minimum over a template is not
+    #: provably minimum over the target, so ``template`` forces ``optimal`` false
+    #: and suffixes ``method``. (#3464)
+    pathProvenance: str = ""
+    targetDerivedPaths: int = 0
     cutSetSize: int = 0
     pathsAnalyzed: int = 0
     pathsSevered: int = 0
@@ -6568,6 +6575,16 @@ class ScannerHealth:
     newRulesAdded: int = 0
     hitRate: str = ""
     falsePositiveRate: str = ""
+    #: What the two rates above were computed from. They used to be derived
+    #: from the p6 validated/discarded partition -- an exploit-validation
+    #: outcome over already-triaged findings -- while being labelled as the p3
+    #: DETECTOR precision figure, so a run whose p6 lane recorded confirmations
+    #: without recording rejections printed "101/101 (100%) hit rate, 0/101
+    #: (0%) FP rate" over thousands of discarded raw hits. (#3462)
+    source: str = ""
+    #: Why the rates are blank, when they are. An unmeasurable rate is left
+    #: blank and explained rather than printed as 0%.
+    skippedReason: str = ""
 
 
 # ── Phase 9B — Semi-Automated Remediation Review ─────────────────────────
@@ -6584,13 +6601,21 @@ class FixDiffReview:
     newExternalCalls: list[str] = field(default_factory=list)
     newStorageVars: list[str] = field(default_factory=list)
     newPrivilegedPaths: list[str] = field(default_factory=list)
-    storageLayoutSafe: bool = True
+    #: True / False / None = NOT ASSESSED. A boolean cannot express "I did not
+    #: look", and the `True` default was asserted for all 46 findings on a run
+    #: with no fix branch at all -- then copied back onto
+    #: `remediation.json.fixes[].storageLayoutSafe` by `apply_layout_verdicts`,
+    #: and re-asserted at render time by `"Yes" if r.get(..., True)`. (#3463)
+    storageLayoutSafe: bool | None = None
     incompleteFix: bool = False
     incompleteFixLocations: list[str] = field(default_factory=list)
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
-    classification: str = ""  # fix | mitigation
+    #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
+    #: where nothing was read, which `derive_statuses` then consults. Only
+    #: promoted off `unknown` when a diff was actually read. (#3463)
+    classification: str = "unknown"
     notes: str = ""
 
 
@@ -6649,13 +6674,23 @@ class Remediation(_Artefact):
         default_factory=KnowledgeCaptured,
     )
     scannerHealth: ScannerHealth = field(default_factory=ScannerHealth)
-    # 9A.6 — the p2 mitigation cut-set carried in as a fix ORDER: the guard that
-    # severs the most enumerated attack paths first. Deliberately a separate list
-    # rather than an annotation on `fixes`: a cut-set entry is an attack-tree
-    # leaf, `fixes` is keyed by finding id, and joining two id-spaces that never
-    # intersect is how a 0%-hit-rate join gets shipped. Empty when p2.5 produced
-    # no cut set. (#3376)
+    # 9A.6 — the fix ORDER. Built from the p2 mitigation cut-set when its guards
+    # survive gating on the target profile and join to real findings, and from
+    # the audit's own findings (severity first, grouped by root cause) when they
+    # do not. Every row carries `findingIds`.
+    #
+    # It used to be the cut set passed straight through, unjoined on purpose:
+    # a cut-set entry is an attack-tree leaf, `fixes` is keyed by finding id, and
+    # joining two id-spaces looked like the kind of guess that ships a
+    # 0%-hit-rate join (#3376). But this is the ONLY machine-readable fix order
+    # p9 emits, so unjoined was not neutral -- on one engagement all fourteen
+    # rows were stock guards with no findingId, five of them hardening an upgrade
+    # path an EIP-1167 clone factory does not have, and four Criticals were
+    # absent. (#3464)
     mitigationPriority: list[dict] = field(default_factory=list)
+    #: Why the order above looks the way it does: which guards were gated out,
+    #: which closed no finding, and whether the cut set was usable at all. (#3464)
+    mitigationPriorityNotes: str = ""
     # 9B — semi-automated fix-diff review
     review: RemediationReview = field(default_factory=RemediationReview)
     # 9C — manual finalisation

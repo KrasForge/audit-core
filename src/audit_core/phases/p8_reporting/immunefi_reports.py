@@ -47,6 +47,17 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.phases.p8_reporting.submission_ids import (
+    build_alias_map,
+    poc_contract_name,
+    poc_file_name,
+    scan_internal_ids,
+    scrub_submission,
+    strip_poc_header,
+    submission_slug,
+    unique_name,
+)
+
 __all__ = [
     "immunefi_report",
     "is_submittable",
@@ -70,11 +81,6 @@ _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3,
 
 def _text(value: object) -> str:
     return str(value or "").strip()
-
-
-def _slug(value: str) -> str:
-    out = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return out[:60] or "finding"
 
 
 def _severity(finding: dict) -> str:
@@ -301,15 +307,24 @@ def _details_body(details: str, brief: str) -> str:
 
 def immunefi_report(finding: dict, *, meta: dict | None = None,
                     repo: Path | None = None,
-                    roots: list[Path] | None = None) -> str:
-    """One finding as an Immunefi-structured markdown submission."""
+                    roots: list[Path] | None = None,
+                    aliases: dict[str, str] | None = None) -> str:
+    """One finding as an Immunefi-structured markdown submission.
+
+    *aliases* resolves internal ids into descriptions (:mod:`submission_ids`).
+    This document is read in isolation through a submission form, so a reference
+    to ``F-001`` points at nothing the reader can open, and the tier label
+    ``C-01`` indexes a findings table that is not here either. Both are stripped
+    from the assembled text on the way out. (#3466)
+    """
     meta = meta or {}
-    fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
     severity = _severity(finding)
 
     out: list[str] = []
     # 1. Title — class + impact on one line, which is the form triagers scan.
-    out.append(f"# {fid}: {_text(finding.get('title')) or 'Untitled finding'}\n")
+    # No id prefix: it indexed a table the reader of a standalone submission
+    # does not have.
+    out.append(f"# {_text(finding.get('title')) or 'Untitled finding'}\n")
 
     target = _text(meta.get("protocol") or meta.get("client"))
     line = [f"**Severity:** {severity}"]
@@ -363,7 +378,14 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     out.append(
         "> Test against a mainnet fork only. Testing against mainnet or a "
         "public testnet is grounds for a permanent ban.\n")
-    return "\n".join(out)
+    # The boundary. Applied to the ASSEMBLED text rather than per-field: prose
+    # reaches here from three phases of generators plus agent-authored
+    # narrative, and a per-producer fix covers only the producers that exist
+    # today. (#3466)
+    return scrub_submission(
+        "\n".join(out), aliases, tier_ids=True,
+        poc_name=poc_contract_name(finding),
+    )
 
 
 #: A PoC reference names the file holding the exploit, e.g.
@@ -603,6 +625,25 @@ def _embed_affected_code(
     return "\n\n".join(parts)
 
 
+def _exported_poc_path(rel: str, finding: dict) -> str:
+    """*rel* with its candidate-numbered basename swapped for the export name.
+
+    The attached test is the artefact a judge runs, and both its filename and
+    its ``--match-contract`` argument carried ``Exploit_CAND_002``. Only the
+    basename changes; the directory is left alone so a reader who does have the
+    workspace can still find the original. (#3466)
+    """
+    parent, _, base = rel.rpartition("/")
+    if not _EXPORTED_POC_RE.match(base):
+        return rel
+    exported = poc_file_name(finding)
+    return f"{parent}/{exported}" if parent else exported
+
+
+#: p6's scaffold basename, e.g. ``Exploit_CAND_002.t.sol``.
+_EXPORTED_POC_RE = re.compile(r"Exploit_[A-Za-z]+_\d{1,4}\.(?:t\.)?sol$")
+
+
 def _embed_poc(finding: dict, repo: Path | None) -> str:
     """The PoC section: the exploit's SOURCE, not a reference to it.
 
@@ -633,8 +674,14 @@ def _embed_poc(finding: dict, repo: Path | None) -> str:
                 "carry the exploit code itself: attach it before sending.")
             continue
         lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
+        # The generated `// PoC for CAND-002 (F-005): ...` header sits INSIDE
+        # the Solidity source and carries both namespaces at once, so the scrub
+        # over assembled markdown would rewrite it into a comment that reads as
+        # if it were written by hand. Drop the line instead. (#3466)
+        body = strip_poc_header(source).rstrip()
         parts.append(
-            f"**Exploit code: `{rel}`**\n\n```{lang}\n{source.rstrip()}\n```")
+            f"**Exploit code: `{_exported_poc_path(rel, finding)}`**"
+            f"\n\n```{lang}\n{body}\n```")
     return "\n\n".join(parts)
 
 
@@ -1002,6 +1049,14 @@ def write_immunefi_reports(
         roots.insert(0, Path(source_root) if Path(source_root).is_absolute()
                      else (Path(repo) / source_root if repo else Path(source_root)))
     unread = 0
+    # Resolve cross-references against the WHOLE finding set, not just the
+    # submittable subset: a report may reference a finding that produced no
+    # submission of its own, and that reference still has to say something. The
+    # internal report keeps every id; only these files lose them. (#3466)
+    aliases = build_alias_map(
+        list(report.get("findings") or []) + list(report.get("informationals") or []))
+    taken: set[str] = set()
+    leaked: list[dict] = []
     for finding in findings:
         fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
         # Decided BEFORE readiness, so a report that cites code it cannot show
@@ -1015,9 +1070,19 @@ def write_immunefi_reports(
         if state == "blocked":
             excluded.append({"id": fid, "reasons": blockers})
             continue
-        name = f"{fid}-{_slug(_text(finding.get('title')))}.md"
-        (out_dir / name).write_text(
-            immunefi_report(finding, meta=meta, repo=repo, roots=roots))
+        # The filename no longer carries the tier id, so the title slug is what
+        # makes it unique now. (#3466)
+        name = unique_name(submission_slug(_text(finding.get("title"))), taken)
+        body = immunefi_report(
+            finding, meta=meta, repo=repo, roots=roots, aliases=aliases)
+        # The gate. The scrub above runs over assembled text, so anything that
+        # survives is a pattern this module does not know about yet -- reported
+        # rather than shipped silently, because everywhere else in the pipeline
+        # these ids are correct and the leak WILL come back. (#3466)
+        survivors = scan_internal_ids(body, tier_ids=True)
+        if survivors:
+            leaked.append({"id": fid, "file": name, "ids": survivors})
+        (out_dir / name).write_text(body)
         files.append(name)
         written_findings.append(finding)
         states[fid] = state
@@ -1074,7 +1139,11 @@ def write_immunefi_reports(
             index.append(f"| {e['id']} | {'; '.join(e['reasons'])} |")
 
     index_path = out_dir / "README.md"
-    index_path.write_text("\n".join(index) + "\n")
+    # The index IS a consolidated table, so the tier labels stay -- that is the
+    # column they index. The internal namespaces still go, because the caveat
+    # and exclusion prose is generated upstream and quotes them freely. (#3466)
+    index_path.write_text(
+        scrub_submission("\n".join(index), aliases, tier_ids=False) + "\n")
 
     return {
         "written": len(files),
@@ -1092,5 +1161,16 @@ def write_immunefi_reports(
         # placeholders. (#3455)
         "affectedCodeUnread": unread,
         "sourceRootsTried": [str(r) for r in roots[:6]],
+        # The id-leak gate's verdict. Empty is the expected state; a non-empty
+        # list names the file and the surviving ids, and sets `degraded`, so the
+        # phase says loudly that it shipped the pipeline's own bookkeeping into
+        # a judge-facing document rather than leaving it to be noticed. (#3466)
+        "internalIdLeaks": leaked,
+        "degraded": bool(leaked),
+        "coverageLimitation": (
+            f"{len(leaked)} report(s) still carry internal finding ids after "
+            f"the submission scrub. Read internalIdLeaks, then remove the ids "
+            f"by hand before sending"
+        ) if leaked else "",
         "indexPath": str(index_path),
     }

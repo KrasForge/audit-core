@@ -353,15 +353,35 @@ def test_scanner_health_computes_rates() -> None:
     assert "2/4" in sh.falsePositiveRate
 
 
-def test_scanner_health_all_confirmed() -> None:
+def test_scanner_health_no_rejections_is_unmeasured_not_perfect() -> None:
+    # An empty `discarded` is an ABSENT measurement, not a measured zero. This
+    # shape -- p6 recorded confirmations and recorded no rejections -- printed
+    # "100% hit / 0% FP" over a run whose triage lanes had discarded thousands
+    # of raw hits, which is the most misleading output the function can
+    # produce, emitted by default. (#3462)
     validated = {
         "findings": [{"id": "1"}, {"id": "2"}, {"id": "3"}],
         "discarded": [],
     }
     sh = compute_scanner_health({}, validated)
-    assert "3/3" in sh.hitRate
-    assert "100%" in sh.hitRate
-    assert "0/3" in sh.falsePositiveRate
+    assert sh.hitRate == ""
+    assert sh.falsePositiveRate == ""
+    assert "no rejections at all" in sh.skippedReason
+    assert sh.totalRules == 3
+
+
+def test_scanner_health_prefers_the_p3_detector_rate() -> None:
+    # `falsePositiveRate` names the DETECTOR precision figure, and p3 already
+    # computes it; deriving it from the p6 exploit-validation partition was
+    # measuring a different quantity under that name. (#3462)
+    sh = compute_scanner_health(
+        {"totalFindings": 3762, "confirmedLeads": 101, "dismissed": 3661,
+         "falsePositiveRate": 97.3},
+        {"findings": [{"id": "1"}], "discarded": []},
+    )
+    assert sh.source == "p3 triage"
+    assert sh.falsePositiveRate == "97.3%"
+    assert "101/3762" in sh.hitRate
 
 
 # ── orchestrator ─────────────────────────────────────────────────────────
@@ -651,3 +671,79 @@ def test_cli_fix_set_honours_an_explicit_findings_path(tmp_path: Path) -> None:
     assert _load_fix_set(explicit, out / "p4_manual_review", out / "p7_severity_triage") == {
         "findings": []
     }
+
+
+# ── #3459-#3465: a p9 that decides nothing must not report success ────────
+
+
+class TestOperationalReadinessReadsOnlyTheTarget:
+    """#3461 — `rglob("*.sol")` with no vendored-tree exclusion reported
+    "emergency patterns found" for a protocol whose audit reports a Medium
+    saying it has no pause anywhere. The hits were OpenZeppelin's Pausable and
+    ENS's resolver, under `contracts/node_modules/`."""
+
+    def _repo(self, tmp_path: Path) -> Path:
+        src = tmp_path / "contracts"
+        (src / "node_modules" / "@openzeppelin" / "security").mkdir(parents=True)
+        (src / "node_modules" / "@openzeppelin" / "security" / "Pausable.sol"
+         ).write_text(
+            "contract Pausable is Ownable { "
+            "function pause() public { emit Paused(msg.sender); } }")
+        (src / "lib" / "forge-std" / "src").mkdir(parents=True)
+        (src / "lib" / "forge-std" / "src" / "StdChains.sol").write_text(
+            "contract StdChains is AccessControl { function f() public {} }")
+        (src / "Basket.sol").write_text(
+            "contract Basket is Ownable { "
+            "function bond() public { emit Bonded(msg.sender); } }")
+        return tmp_path
+
+    def test_a_vendored_pause_is_not_this_protocols_pause(self, tmp_path) -> None:
+        op = assess_operational_readiness(self._repo(tmp_path))
+        assert "node_modules" not in op.emergencyProcedures
+        assert "no pause" in op.emergencyProcedures.lower()
+
+    def test_forge_std_is_not_this_protocols_access_control(self, tmp_path) -> None:
+        op = assess_operational_readiness(self._repo(tmp_path))
+        assert "forge-std" not in op.keyManagement
+        assert "Basket.sol" in op.keyManagement
+
+    def test_the_monitor_set_holds_only_the_targets_events(self, tmp_path) -> None:
+        # p10 scaffolds its monitors from this list, so an ENS event here
+        # displaces a real one under the cap.
+        op = assess_operational_readiness(self._repo(tmp_path))
+        assert "Bonded" in op.monitoring
+        assert "Paused" not in op.monitoring
+
+
+class TestTheLogDoesNotOverstateWhatRan:
+    """#3465 — terse mode is on by default, so for an agent-driven run the log
+    line IS the result. "verified 46 fixes" + "deployment verification
+    complete" is the shape of a successful p9; underneath, all 46 were
+    `no-fix-found` and every deployment field was the negative default."""
+
+    def test_the_fix_line_reports_the_partition(self, tmp_path, capsys) -> None:
+        run_automated_remediation(
+            tmp_path,
+            {"findings": [{"id": "C-01", "title": "reentrancy"},
+                          {"id": "C-02", "title": "rounding"}]},
+            skip_tools=True,
+        )
+        err = capsys.readouterr().err
+        assert "verified 0/2 fixes" in err
+        assert "no-fix-found" in err
+
+    def test_an_unverified_deployment_is_not_reported_complete(
+            self, tmp_path, capsys) -> None:
+        run_automated_remediation(tmp_path, {}, skip_tools=True)
+        err = capsys.readouterr().err
+        assert "deployment verification complete" not in err
+        assert "SKIPPED" in err
+
+    def test_a_verbatim_title_copy_is_not_a_captured_pattern(
+            self, tmp_path, capsys) -> None:
+        run_automated_remediation(
+            tmp_path, {"findings": [{"id": "C-01", "title": "reentrancy"}]},
+            skip_tools=True)
+        err = capsys.readouterr().err
+        assert "captured 1 bug pattern" not in err
+        assert "from finding titles" in err

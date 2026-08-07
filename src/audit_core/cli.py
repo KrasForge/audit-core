@@ -123,8 +123,11 @@ def _load_formal_invariants(
     return data
 
 
-def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
-    """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
+def _load_fix_set(
+    explicit: Path | None, p4_dir: Path, p7_dir: Path,
+    p8_dir: Path | None = None,
+) -> dict:
+    """The Phase-9 fix set: the delivered report, else p4, else p7.
 
     `_load_json` returns the first path that *exists*, which is the wrong test
     here: `apply_finding_proposals([])` writes a real `findings.json` holding no
@@ -134,12 +137,32 @@ def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
     the one rule in `p9_remediation.fix_set`; an explicit `--findings` still
     wins outright, since naming a file is naming the fix set. (#2437)
     """
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        resolve_fix_set,
+    )
     from audit_core.phases.p9_remediation.fix_set import select_fix_set
 
     if explicit is not None and explicit.exists():
         return _load_json(explicit, None, None, "findings.json")
-    return select_fix_set(
+    upstream = select_fix_set(
         _load_json(None, p4_dir / "findings.json", None, "findings.json"),
+        _load_json(
+            None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
+        ),
+    )
+    # 9A resolves its fix set with `resolve_fix_set`, which PREFERS the
+    # delivered report -- so `remediation.json.fixes[].findingId` holds report
+    # display ids (`C-02`, `H-08`). This loader never looked at report.json, so
+    # 9C keyed its finding metadata by `CAND-001`..., the two key spaces had
+    # zero overlap, and every residual risk came out with `severity: ""`. That
+    # is the field #1229's "an open critical/high blocks sign-off" gate reads,
+    # so a run leaving four Criticals entirely unfixed signed itself off. The
+    # two phases resolve the same set now, by construction. (#3459)
+    if p8_dir is None:
+        return upstream
+    report = _load_json(None, p8_dir / "report.json", None, "report.json")
+    return resolve_fix_set(
+        report or None, upstream,
         _load_json(
             None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
         ),
@@ -7472,7 +7495,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         getattr(args, "report", None), p8_dir / "report.json",
         None, "report.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json",
         None, "test-results.json",
@@ -7490,6 +7513,21 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     mitigation_cutset = _load_json(
         None, output_dir / "p2_threat_modeling" / "mitigation-cutset.json",
         None, "mitigation-cutset.json",
+    )
+    # The target profile 9A.6 gates those guards against: scope.json's upgrade
+    # model, fingerprint.json's ERCs/dependencies, target-profile.json's protocol
+    # type. Each is optional and an absent one gates nothing. (#3464)
+    scope = _load_json(
+        None, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
+    target_profile = _load_json(
+        None, output_dir / "p0_scoping" / "target-profile.json", None,
+        "target-profile.json",
     )
     deployment_info: dict = {}
     if args.deployment_info and args.deployment_info.exists():
@@ -7514,6 +7552,9 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         validated_findings=validated_findings,
         prior_review=(existing_rem or {}).get("review"),
         mitigation_cutset=mitigation_cutset or None,
+        scope=scope or None,
+        fingerprint=fingerprint or None,
+        target_profile=target_profile or None,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,
@@ -7598,12 +7639,13 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
     p3_dir = output_dir / "p3_automated_triage"
     p4_dir = output_dir / "p4_manual_review"
     p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
     p9_dir = output_dir / "p9_remediation"
 
     remediation = _load_json(
         args.remediation, p9_dir / "remediation.json", None, "remediation.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     triage = _load_json(
         args.triage, p7_dir / "triaged-findings.json",
         p3_dir / "triage.json", "triage.json",
@@ -7642,6 +7684,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
     p0_dir = output_dir / "p0_scoping"
     p4_dir = output_dir / "p4_manual_review"
     p7_dir = output_dir / "p7_severity_triage"
+    p8_dir = output_dir / "p8_reporting"
     p9_dir = output_dir / "p9_remediation"
 
     remediation = _load_json(
@@ -7651,7 +7694,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         args.review, p9_dir / "remediation-review.json",
         None, "remediation-review.json",
     )
-    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir, p8_dir)
     scope = _load_json(
         getattr(args, "scope", None), p0_dir / "scope.json",
         repo / "scope.json", "scope.json",
