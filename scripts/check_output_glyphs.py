@@ -41,6 +41,10 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("phases/p0_scoping/scope_recon.py",
      ")\\]?(?![\\w-])\\*?\\*?\\s*[-:—]?\\s*(.+)"):
         "regex class: PARSES an em dash out of a client scope document",
+    ("phases/p8_reporting/poc_prose.py", "\\s*[—–]\\s*"):
+        "regex class: FINDS the em/en dash in an inlined PoC comment so the "
+        "report's own dash policy can be applied to it. This is the rule that "
+        "removes the glyph, not a string that emits one (#3496)",
     ("phases/p4_manual_review/lane_briefing.py", " → "):
         "split separator: PARSES the arrow out of value-flow.json's "
         "valueCustody.external entries, which value_flow_scan.py writes as "
