@@ -23,6 +23,10 @@ from audit_core.models import (
     ScopeDependency,
     TargetRepo,
 )
+from audit_core.phases.p0_scoping.prior_audits import (
+    detect_linked_audits,
+    fetch_linked_issues,
+)
 from audit_core.redact import redact
 from audit_core.runner import log, run, save_raw
 
@@ -536,6 +540,15 @@ _AUDITOR_HINTS = {
     "chainsecurity": "ChainSecurity", "chain-security": "ChainSecurity",
     "dedaub": "Dedaub", "watchpug": "WatchPug",
     "immunefi": "Immunefi",
+    # Also matched against LINK text and hrefs now, not only filenames, so the
+    # firm named in a README's prose resolves too. (#3493)
+    "coinspect": "Coinspect", "peckshield": "PeckShield",
+    "slowmist": "SlowMist", "hacken": "Hacken", "runtime-verification":
+        "Runtime Verification", "runtimeverification": "Runtime Verification",
+    "nethermind": "Nethermind", "guardian-audits": "Guardian Audits",
+    "oak-security": "Oak Security", "oaksecurity": "Oak Security",
+    "veridise": "Veridise", "otter-sec": "OtterSec", "ottersec": "OtterSec",
+    "beosin": "Beosin", "salus": "Salus", "blocksec": "BlockSec",
 }
 
 # Date patterns in filenames: 2024-01, 2024_01, 202401, Jan-2024, etc.
@@ -899,16 +912,40 @@ def run_scope_recon(
         _log(f"upgrade surface: {scope.upgradeSurface}")
 
     # ── previous audits ─────────────────────────────────────────────────
+    # Vendored reports, then the ones the docs merely LINK to. Discovery only
+    # ever looked at files already in the repo, so a target that links its
+    # prior report -- the common case -- produced `previousAudits: []` and no
+    # known-issue screening at all. (#3493)
     prev_audits = detect_previous_audits(repo)
-    scope.previousAudits = prev_audits
-    if prev_audits:
-        _log(f"previous audits: {len(prev_audits)} report(s) found")
+    linked = detect_linked_audits(repo)
+    scope.previousAudits = prev_audits + linked
+    if scope.previousAudits:
+        _log(
+            f"previous audits: {len(prev_audits)} vendored, "
+            f"{len(linked)} linked"
+        )
 
     # ── known issues ────────────────────────────────────────────────────
     known = detect_known_issues(repo)
-    scope.knownIssues = known
-    if known:
-        _log(f"known issues: {len(known)} acknowledged findings")
+    # Retrieval is opt-in and a no-op by default; it returns the reason either
+    # way. See `prior_audits`: the URL is read out of the audit target, so
+    # following it is an outbound request on attacker-influenceable content.
+    fetched, fetch_limits = fetch_linked_issues(linked)
+    scope.knownIssues = known + fetched
+    if scope.knownIssues:
+        _log(f"known issues: {len(scope.knownIssues)} acknowledged findings "
+             f"({len(fetched)} from a linked report)")
+    # A linked report that was not read is a RECORDED gap, never a silent one:
+    # the alternative is a downstream report stating that duplicate-of-prior-
+    # audit status could not be evaluated, which is a self-inflicted limitation
+    # when the document was one HTTP GET away. (#3493)
+    if fetch_limits:
+        scope.notes = "; ".join(filter(None, [scope.notes, (
+            f"prior audit report(s) are LINKED but their findings were not "
+            f"screened against this target, so known-issue status is UNKNOWN, "
+            f"not clean: {'; '.join(fetch_limits[:3])}"
+        )]))
+        scope.completeness = min(scope.completeness, 0.9)
 
     # ── preserve the engagement source ──────────────────────────────────
     # scope_recon rebuilds scope.json from repo metadata, so without this a

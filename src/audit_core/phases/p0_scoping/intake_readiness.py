@@ -133,6 +133,23 @@ def _safe_repo_path(repo: Path, rel: object) -> Path | None:
 
 # ── kickoff questionnaire scaffold ──────────────────────────────────────────
 
+def _prior_audit_status(scope: dict) -> str:
+    """``found-and-read`` | ``found-but-not-fetched`` | ``none-found``. (#3493)
+
+    "None found" is a measurement claim and was made without a search: a target
+    that links its report rather than vendoring it could not match a discovery
+    surface limited to local ``*known*.md``. The distinction that matters
+    downstream is whether the finding set was screened against a prior audit or
+    merely not screened.
+    """
+    audits = [a for a in _as_list(scope.get("previousAudits")) if isinstance(a, dict)]
+    if not audits:
+        return "none-found"
+    if _as_list(scope.get("knownIssues")):
+        return "found-and-read"
+    return "found-but-not-fetched"
+
+
 def build_questionnaire(scope: dict) -> dict:
     """Seed the kickoff questionnaire from scope; blanks are client to fill."""
     scope = _as_dict(scope)
@@ -159,9 +176,21 @@ def build_questionnaire(scope: dict) -> dict:
                           if isinstance(a, dict)
                           and _as_str(a.get("trustLevel")).lower() == "trusted"],
         "coreInvariants": [],
-        "previousAudits": [a.get("url", "") for a in
-                           _as_list(scope.get("previousAudits"))
-                           if isinstance(a, dict) and a.get("url")],
+        # Both homes: a vendored report carries `reportPath` and no `url`, so
+        # keying on `url` alone reported "no prior audits" for a repo that
+        # ships one. (#3493)
+        "previousAudits": [
+            _as_str(a.get("url")) or _as_str(a.get("reportPath"))
+            for a in _as_list(scope.get("previousAudits"))
+            if isinstance(a, dict) and (a.get("url") or a.get("reportPath"))
+        ],
+        # Three states, not two. With discovery limited to local `*known*.md`
+        # the gate said "no prior audits" when the truthful statement was "not
+        # searched for" -- the same unmeasured-rendered-as-measured pattern the
+        # rest of the pipeline keeps fixing, and it made a downstream report
+        # declare that duplicate-of-prior-audit status could not be evaluated,
+        # which is a self-inflicted limitation. (#3493)
+        "priorAuditStatus": _prior_audit_status(scope),
         "knownIssues": [k.get("title", "") for k in
                         _as_list(scope.get("knownIssues"))
                         if isinstance(k, dict) and k.get("title")],
