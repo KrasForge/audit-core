@@ -82,5 +82,8 @@
       "findings": 0,
       "reason": ""
     }
-  ]
+  ],
+  "coverageUnknownTools": 0,
+  "outOfScopeFindingsDropped": 0,
+  "outOfScopeDropReasons": {}
 }

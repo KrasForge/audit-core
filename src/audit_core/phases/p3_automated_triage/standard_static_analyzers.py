@@ -181,8 +181,16 @@ def _build_filter_paths(scope: dict) -> list[str]:
     made that dependent on how the engagement was scoped: a scope.json listing
     only ``node_modules/`` and ``out/`` left the generated tree in. (#3306)
     """
+    from audit_core.sol_scope import analyzer_exclude_dirs
+
     out = [p for p in scope.get("outOfScope", []) or [] if p]
-    return out + [f"{d}/" for d in sorted(_GENERATED_DIRS) if f"{d}/" not in out]
+    # Derived from `sol_scope`, not from a list maintained here. The two used to
+    # be independent, and this one lacked `node_modules` -- so slither filtered
+    # the mocks correctly and still reported 185 findings from
+    # `node_modules/@balancer-labs/**`, an out-of-scope upstream dependency.
+    # wake and slitherin inherit slither's compilation unit, so they inherited
+    # the same hole (58 and 29 more). (#3479)
+    return out + [f"{d}/" for d in analyzer_exclude_dirs() if f"{d}/" not in out]
 
 
 def _filter_paths_arg(filters: list[str]) -> list[str]:
@@ -251,7 +259,11 @@ def _generated_exclude_args() -> list[str]:
     ``.sol`` selectors (:data:`_GENERATED_DIRS` via :func:`_in_scope_sol_files`)
     already exclude these; the raw-tree scanners did not. (#3306)
     """
-    return [arg for d in sorted(_GENERATED_DIRS) for arg in ("--exclude", d)]
+    from audit_core.sol_scope import analyzer_exclude_dirs
+
+    # Same derivation as `_build_filter_paths`: one source of truth, so a
+    # directory added to the scope rule reaches every analyzer at once. (#3479)
+    return [arg for d in analyzer_exclude_dirs() for arg in ("--exclude", d)]
 
 
 # ── Soroban / Rust path helpers ────────────────────────────────────────────
@@ -1491,6 +1503,43 @@ def _mythril_solc_settings(repo: Path, workdir: Path) -> Path | None:
     return path
 
 
+#: A declaration that yields deployable runtime bytecode. `interface` and a
+#: purely-abstract `contract` do not, but an `abstract contract` is impossible
+#: to tell from a concrete one without compiling, so `contract` is accepted and
+#: the cheap, certain case -- a file that declares nothing at all -- is the one
+#: this rules out.
+_DEPLOYABLE_DECL_RE = re.compile(
+    r"^\s*(?:abstract\s+)?(?:contract|library)\s+\w", re.MULTILINE)
+
+
+def _partition_analysable(
+    sol_files: list[str], repo: Path,
+) -> tuple[list[str], list[str]]:
+    """``(analysable, unanalysable)`` split of *sol_files*. (#3477)
+
+    A file that declares no `contract` or `library` has nothing for a symbolic
+    executor to execute. The reported case is seven lines whose entire body is
+    two imports, with a TODO explaining that it exists to force the build system
+    to emit artifacts for two dependency contracts.
+
+    A file that cannot be read stays in the analysable set: refusing to analyse
+    something because we could not open it would trade a crash for a silent gap.
+    """
+    analysable: list[str] = []
+    unanalysable: list[str] = []
+    for rel in sol_files:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
+            analysable.append(rel)
+            continue
+        if _DEPLOYABLE_DECL_RE.search(strip_noncode(text)):
+            analysable.append(rel)
+        else:
+            unanalysable.append(rel)
+    return analysable, unanalysable
+
+
 def run_mythril(
     repo: Path,
     sol_files: list[str],
@@ -1537,9 +1586,40 @@ def run_mythril(
     # taking the first N in listing order made that an accident of alphabetical
     # position: on one engagement it analysed the first 10 of 31 files and every
     # High lived in the oracle package it never reached. Rank first. (#3280)
-    ordered = prioritise_targets(sol_files, output_dir=output_dir)
+    # An import-only file has no bytecode to execute, so pointing a symbolic
+    # executor at it is a guaranteed crash in `load_code` before analysis
+    # starts -- and that one crash flipped the whole pass to `status: error`.
+    # The shape is a common Hardhat idiom, not an exotic one: a stub that
+    # imports a dependency purely to force artifact generation, usually with a
+    # TODO saying so. Mythril is the most expensive tool in the phase, so the
+    # wasted budget matters on its own. (#3477)
+    ordered, unanalysable = _partition_analysable(sol_files, repo)
+    if unanalysable:
+        _log(
+            f"mythril: {len(unanalysable)} file(s) declare no contract, so they "
+            f"have no deployable bytecode: {', '.join(unanalysable[:5])}"
+            + (", …" if len(unanalysable) > 5 else "")
+        )
+    ordered = prioritise_targets(ordered, output_dir=output_dir)
     targets = ordered[:max_targets]
     if not targets:
+        if unanalysable:
+            # Vacuity, not absence: there WERE in-scope files, and every one of
+            # them declares no contract. Saying "no in-scope contracts" here
+            # would send the operator to fix their scope. (#3416, #3477)
+            vacuous = _no_target_run(
+                "mythril", "myth analyze <contracts>",
+                "in-scope contracts or addresses",
+            )
+            vacuous.skippedReason = (
+                f"all {len(unanalysable)} in-scope file(s) declare no contract, "
+                f"so none holds deployable bytecode and mythril has no "
+                f"analysable contract to execute: "
+                + ", ".join(unanalysable[:8])
+                + (", …" if len(unanalysable) > 8 else "")
+            )
+            vacuous.coverageLimitation = vacuous.skippedReason
+            return vacuous
         return _no_target_run(
             "mythril", "myth analyze <contracts>", "in-scope contracts or addresses",
         )
@@ -1587,6 +1667,7 @@ def run_mythril(
     return _mythril_result(
         worst, all_findings, fatal, solc_notes,
         targets=targets, ordered=ordered, limitation=limitation, empty=empty,
+        unanalysable=unanalysable,
     )
 
 
@@ -1713,9 +1794,11 @@ def _mythril_result(
     ordered: list[str],
     limitation: str,
     empty: list[str] | None = None,
+    unanalysable: list[str] | None = None,
 ) -> StaticAnalysisRun:
     """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
     empty = empty or []
+    unanalysable = unanalysable or []
     # Successes, not attempts. `analysedTargets: 6` / `totalTargets: 6` was
     # reported while 5 of the 6 failed to compile, so any consumer computing
     # coverage from the ratio read 100% for a pass that decided nothing. A
@@ -1741,15 +1824,29 @@ def _mythril_result(
             "compiler not pinned to the source pragma on some targets: "
             + "; ".join(solc_notes[:3])
         )
+    if unanalysable:
+        # Recorded rather than silently absent, so the target count reconciles.
+        limitation = (limitation + " | " if limitation else "") + (
+            f"{len(unanalysable)} file(s) declare no contract, so they have no "
+            f"deployable bytecode and were not analysable: "
+            + ", ".join(unanalysable[:8])
+            + (", …" if len(unanalysable) > 8 else "")
+        )
     # A target mythril could not even compile analysed nothing. Without this the
     # run lands as status "ok" with zero findings — a hard failure filed as a
     # clean pass, which is worse than an error because nothing downstream can
     # tell it from a genuinely clean contract. (#3306)
-    if fatal and not all_findings:
+    #
+    # `>= len(analysable)`, not `fatal and not all_findings`: one crashed target
+    # among six that completed is a coverage gap, not a broken run, and flipping
+    # the whole pass to `error` on it made "6 clean analyses plus 1 unanalysable
+    # stub" indistinguishable from "mythril did not work". Zero findings across
+    # six healthy targets is a legitimate result. (#3477)
+    if fatal and not all_findings and len(fatal) >= len(analysable):
         meta["status"] = "error"
         meta["error"] = (
-            f"mythril failed on {len(fatal)} of {len(analysable)} analysable "
-            f"target(s) and produced no findings. This is UNKNOWN, not clean: "
+            f"mythril failed on all {len(analysable)} analysable target(s) and "
+            f"produced no findings. This is UNKNOWN, not clean: "
             + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
         )
     elif fatal:

@@ -84,7 +84,11 @@ class TestMergeInto:
 
     def test_no_existing_doc_returns_incoming(self):
         incoming = {"runs": [{"tool": "a"}], "degraded": False}
-        assert merge_into(None, incoming) == incoming
+        # Plus the derived summary, which every merge now recomputes from the
+        # final runs rather than trusting whichever producer wrote it. (#3480)
+        assert merge_into(None, incoming) == {
+            **incoming, "degradedTools": [], "coverageUnknownTools": 0,
+            "outOfScopeFindingsDropped": 0, "outOfScopeDropReasons": {}}
 
     def test_does_not_mutate_existing(self):
         existing = {"runs": [{"tool": "a"}], "notes": "keep"}
@@ -159,3 +163,136 @@ class TestMcpEntrypointMergesToo:
         rows = {r["tool"]: r for r in after["runs"]}
         assert "smtchecker" in rows, "the analyzer sweep erased a foreign row"
         assert len(rows["smtchecker"]["findings"]) == 1
+
+
+class TestDegradedToolsIsDerivedFromTheFinalRuns:
+    """#3480 — `degradedTools` was written once by `standard_static_analyzers`
+    over its own runs. `mythril_analysis`, `smtcheck` and 64 `*_scan` producers
+    merge rows in afterwards, so the field named 1 of the 3 tools that errored,
+    and a reader who trusted it treated two crashed analyzers' zeros as
+    coverage."""
+
+    def _run(self, tool, status, reason="", findings=0):
+        return {"tool": tool, "status": status, "returnCode": 1 if status == "error" else 0,
+                "findings": [{"detector": "x"}] * findings,
+                "skippedReason": reason if status == "skipped" else "",
+                "error": reason if status == "error" else ""}
+
+    def test_a_later_producers_error_reaches_the_summary(self):
+        # The exact shape: one producer writes the field, two more merge in.
+        first = {
+            "runs": [self._run("slither", "error", "traceback")],
+            "degradedTools": [{"tool": "slither", "status": "error"}],
+        }
+        merged = merge_into(first, {"runs": [self._run("mythril", "error", "boom")]})
+        merged = merge_into(merged, {"runs": [self._run("smtchecker", "error", "no solc")]})
+        assert [d["tool"] for d in merged["degradedTools"]] == [
+            "slither", "mythril", "smtchecker"]
+
+    def test_it_carries_the_reason_from_either_field(self):
+        merged = merge_into(None, {"runs": [
+            self._run("mythril", "error", "UNKNOWN, not clean"),
+            self._run("codeql", "skipped", "no Solidity extractor"),
+        ]})
+        by_tool = {d["tool"]: d for d in merged["degradedTools"]}
+        assert by_tool["mythril"]["reason"] == "UNKNOWN, not clean"
+        assert by_tool["codeql"]["reason"] == "no Solidity extractor"
+
+    def test_skipped_and_error_stay_distinguishable(self):
+        # An absent binary is not a crash, and only the crash makes coverage
+        # unknown -- so a correctly-skipped tool is visible but not counted.
+        merged = merge_into(None, {"runs": [
+            self._run("mythril", "error", "boom"),
+            self._run("codeql", "skipped", "no extractor"),
+            self._run("slither", "ok", findings=3),
+        ]})
+        assert {d["status"] for d in merged["degradedTools"]} == {"error", "skipped"}
+        assert merged["coverageUnknownTools"] == 1
+
+    def test_a_stale_summary_is_replaced_not_merged(self):
+        # A producer's own written value must not survive a merge that
+        # contradicts it, or the field goes back to being whoever wrote last.
+        merged = merge_into(
+            {"runs": [self._run("slither", "ok", findings=2)],
+             "degradedTools": [{"tool": "ghost", "status": "error"}]},
+            {"runs": [self._run("aderyn", "ok", findings=1)]})
+        assert merged["degradedTools"] == []
+        assert merged["coverageUnknownTools"] == 0
+
+    def test_a_clean_run_reports_an_empty_summary(self):
+        merged = merge_into(None, {"runs": [self._run("slither", "ok", findings=5)]})
+        assert merged["degradedTools"] == []
+        assert merged["coverageUnknownTools"] == 0
+
+
+class TestOutOfScopeFindingsAreDropped:
+    """#3478/#3479 — the 64 native `*_scan` detectors route through `sol_scope`
+    and were exactly clean. The wrapped externals each carry their own filtering
+    (or none) with different holes: slither filtered mocks but not
+    `node_modules` (185), aderyn filtered nothing (60), semgrep filtered nothing
+    (70 in `lib/forge-std`), and `custom_pattern_matching` re-scanned p1's own
+    flattened copies under `audit-output/` (708). 34% of one run's raw findings
+    were about code not under audit."""
+
+    def _run(self, tool, *files):
+        return {"tool": tool, "status": "ok", "findings": [
+            {"detector": "d", "file": f, "line": 1} for f in files]}
+
+    def test_the_reported_buckets_are_all_dropped(self):
+        merged = merge_into(None, {"runs": [
+            self._run("slither", "node_modules/@balancer-labs/v2-vault/Vault.sol"),
+            self._run("aderyn", "contracts/mocks/MockToken.sol"),
+            self._run("semgrep", "lib/forge-std/src/Test.sol"),
+            self._run("semgrep-custom",
+                      "audit-output/p1_fingerprinting/visualizations/"
+                      "flattened/contracts_TempusPool.flat.sol"),
+        ]})
+        assert merged["outOfScopeFindingsDropped"] == 4
+        assert all(not r["findings"] for r in merged["runs"])
+
+    def test_target_source_survives(self):
+        merged = merge_into(None, {"runs": [
+            self._run("slither", "contracts/TempusPool.sol",
+                      "contracts/amm/TempusAMM.sol")]})
+        assert merged["outOfScopeFindingsDropped"] == 0
+        assert len(merged["runs"][0]["findings"]) == 2
+
+    def test_a_targets_own_nested_lib_is_not_a_vendored_one(self):
+        # `contracts/lib/LibAsset.sol` is the target's own library folder;
+        # `lib/openzeppelin/contracts/X.sol` is a dependency root. #3306's
+        # discrimination has to survive the post-filter too.
+        merged = merge_into(None, {"runs": [self._run(
+            "slither", "contracts/lib/LibAsset.sol",
+            "lib/openzeppelin-contracts/contracts/token/ERC20.sol")]})
+        assert [f["file"] for f in merged["runs"][0]["findings"]] == [
+            "contracts/lib/LibAsset.sol"]
+
+    def test_the_reasons_are_tallied(self):
+        merged = merge_into(None, {"runs": [self._run(
+            "slither", "node_modules/a.sol", "node_modules/b.sol",
+            "contracts/mocks/c.sol")]})
+        assert merged["outOfScopeDropReasons"] == {
+            "mocks": 1, "node_modules": 2}
+
+    def test_engagement_level_provenance_is_not_contamination(self):
+        # `process_defect_scan` anchors its readiness rows at the artefact that
+        # evidences them (#3290) so every row carries a non-empty `file`. Those
+        # live under `audit-output/` by construction and are real findings --
+        # dropping them would delete signal to fix a reporting problem.
+        merged = merge_into(None, {"runs": [self._run(
+            "process-defect-scan", "audit-output/p0_scoping/intake.json")]})
+        assert merged["outOfScopeFindingsDropped"] == 0
+        assert len(merged["runs"][0]["findings"]) == 1
+
+    def test_an_absolute_path_is_still_matched(self):
+        merged = merge_into(None, {"runs": [self._run(
+            "wake", "/home/u/target/node_modules/dep/A.sol")]})
+        assert merged["outOfScopeFindingsDropped"] == 1
+
+    def test_a_malformed_finding_does_not_crash(self):
+        merged = merge_into(None, {"runs": [
+            {"tool": "x", "status": "ok", "findings": [None, 3, {"file": None}]},
+            {"tool": "y", "status": "ok", "findings": "nope"},
+            "not-a-run",
+        ]})
+        assert merged["outOfScopeFindingsDropped"] == 0

@@ -19,7 +19,13 @@ from pathlib import Path
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     parse_lcov_to_records,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import (
+    invalidate_build_info,
+    log,
+    run,
+    save_raw,
+    which,
+)
 
 PHASE = "3.3"
 
@@ -956,6 +962,18 @@ def _try_hardhat_coverage(
     )
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "hardhat-coverage", combined)
+    # The second producer of the #3474 poisoning, and the one that proved
+    # enumerating them does not hold: p1's `hardhat_coverage` was cleaned up,
+    # then THIS ran in the same audit and left the cache instrumented again, so
+    # every slither-backed tool in p4/p5 would have hit `InvalidCompilation`
+    # and reported 0. `slither_compile_flags` also detects the state centrally;
+    # this keeps the artifacts correct for anything that does not go through it.
+    dropped = invalidate_build_info(repo)
+    if dropped:
+        _log(
+            f"dropped {', '.join(dropped)}: solidity-coverage instrumented the "
+            f"sources this build describes"
+        )
 
     json_path = repo / "coverage" / "coverage-final.json"
     if result.returncode == 0 and json_path.exists():

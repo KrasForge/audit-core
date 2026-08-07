@@ -16,7 +16,6 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-    _GENERATED_DIRS,
     _RE_EXTERNAL_CALL,
     TOOL_NAMES,
     _build_filter_paths,
@@ -161,14 +160,32 @@ class TestBuildFilterPaths:
 
     @staticmethod
     def _generated():
-        return [f"{d}/" for d in sorted(_GENERATED_DIRS)]
+        # Derived from `sol_scope` since #3479, not from this module's own list.
+        # The two were independent and this one lacked `node_modules`, so
+        # slither filtered the mocks correctly and still reported 185 findings
+        # from an out-of-scope upstream dependency.
+        from audit_core.sol_scope import analyzer_exclude_dirs
+
+        return [f"{d}/" for d in analyzer_exclude_dirs()]
+
+    def test_the_filter_covers_node_modules(self):
+        assert "node_modules/" in _build_filter_paths({})
+
+    def test_a_scope_entry_is_not_duplicated_by_the_derivation(self):
+        got = _build_filter_paths({"outOfScope": ["node_modules/"]})
+        assert got.count("node_modules/") == 1
 
     def test_empty_scope_still_excludes_generated_trees(self):
         assert _build_filter_paths({}) == self._generated()
 
     def test_with_out_of_scope_keeps_scope_entries_first(self):
         scope = {"outOfScope": ["test/", "lib/"]}
-        assert _build_filter_paths(scope) == ["test/", "lib/"] + self._generated()
+        got = _build_filter_paths(scope)
+        assert got[:2] == ["test/", "lib/"]
+        # `test/` is already in the derivation, so it is not repeated; `lib/` is
+        # deliberately absent from it (root-only) and survives from scope alone.
+        assert got.count("test/") == 1
+        assert got.count("lib/") == 1
 
     def test_empty_out_of_scope(self):
         scope = {"outOfScope": []}
@@ -176,7 +193,9 @@ class TestBuildFilterPaths:
 
     def test_filters_empty_strings(self):
         scope = {"outOfScope": ["test/", "", "lib/"]}
-        assert _build_filter_paths(scope) == ["test/", "lib/"] + self._generated()
+        got = _build_filter_paths(scope)
+        assert "" not in got
+        assert got[:2] == ["test/", "lib/"]
 
     def test_generated_tree_is_never_duplicated(self):
         scope = {"outOfScope": ["out/", "custom/"]}
@@ -1207,7 +1226,8 @@ class TestRunMythril:
         dep = tmp_path / "node_modules" / "@openzeppelin" / "contracts"
         dep.mkdir(parents=True)
         (tmp_path / "src").mkdir()
-        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        (tmp_path / "src" / "A.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract A {}\n")
         seen: list[list[str]] = []
         captured: dict = {}
 
@@ -1238,7 +1258,8 @@ class TestRunMythril:
         """A repo that vendors nothing needs no remappings, and passing an empty
         list would be noise rather than a fix."""
         (tmp_path / "src").mkdir()
-        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        (tmp_path / "src" / "A.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract A {}\n")
         seen: list[list[str]] = []
 
         def fake_run(cmd, *args, **kwargs):
@@ -1564,7 +1585,7 @@ class TestRunMythrilMaxTargets:
         sol_files = [f"src/Contract{i}.sol" for i in range(20)]
         for f in sol_files:
             (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / f).write_text("// sol")
+            (tmp_path / f).write_text("contract C { function f() public {} }")
 
         fake_result = type("R", (), {
             "stdout": '{"issues": []}', "stderr": "", "returncode": 0,
@@ -3921,9 +3942,13 @@ class TestMythrilEmptyTargets:
             r = run_mythril(tmp_path, ["IPool.sol"], output_dir=tmp_path)
 
         assert r.status != "error", "vacuity is not failure"
-        # …but it is still stated, and not counted as coverage.
+        # …but it is still stated, and not counted as coverage. Since #3477 the
+        # file is recognised as unanalysable BEFORE mythril is pointed at it --
+        # the crash it would have caused is guaranteed, and mythril is the most
+        # expensive tool in the phase.
         assert "no analysable contract" in (r.coverageLimitation or "")
-        assert r.analysedTargets == 0
+        assert "IPool.sol" in (r.coverageLimitation or "")
+        assert not r.analysedTargets
 
     def test_a_real_compile_failure_still_errors(self, tmp_path: Path):
         (tmp_path / "A.sol").write_text("pragma solidity 0.8.7;\ncontract A {}\n")
@@ -3950,7 +3975,9 @@ class TestMythrilEmptyTargets:
                             output_dir=tmp_path)
 
         assert r.status == "error"
-        assert "1 of 1 analysable target(s)" in (r.error or "")
+        # "all 1" since #3477: the pass errors only when EVERY analysable target
+        # failed, so the denominator is stated as a total rather than a ratio.
+        assert "all 1 analysable target(s)" in (r.error or "")
         # …and the one analysable target FAILED, so nothing was analysed. This
         # assertion read `== 1` before #3416: `analysedTargets` counted attempts,
         # so a run where every target failed to compile still reported
@@ -4430,3 +4457,95 @@ class TestMythrilGetsTheWholeProject:
 
         assert r.totalTargets == 2
         assert r.analysedTargets == 1, "A.sol never compiled, so it was not analysed"
+
+
+class TestMythrilSkipsFilesWithNoBytecode:
+    """#3477 — pointing a symbolic executor at a file that declares no contract
+    is a guaranteed crash in `load_code` before analysis starts, and that one
+    crash flipped the whole pass to `status: error`. The shape is a common
+    Hardhat idiom: a stub importing a dependency purely to force artifact
+    generation, usually with a TODO saying so."""
+
+    SHIM = (
+        "// SPDX-License-Identifier: UNLICENSED\n"
+        "pragma solidity 0.7.6;\n\n"
+        "// TODO: remove once we find a better way to trigger compilation\n\n"
+        'import "@balancer-labs/v2-vault/contracts/Vault.sol";\n'
+        'import "@balancer-labs/v2-vault/contracts/Authorizer.sol";\n'
+    )
+    REAL = "pragma solidity 0.7.6;\ncontract Pool { function f() public {} }\n"
+
+    def test_an_import_only_shim_is_never_a_target(self, tmp_path: Path):
+        (tmp_path / "unusedAMMImportOnly.sol").write_text(self.SHIM)
+        (tmp_path / "Pool.sol").write_text(self.REAL)
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, *a, **kw):
+            seen.append(list(cmd))
+            return _FakeResult(stdout=json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            r = run_mythril(tmp_path, ["unusedAMMImportOnly.sol", "Pool.sol"],
+                            output_dir=tmp_path)
+
+        analysed = " ".join(" ".join(c) for c in seen)
+        assert "unusedAMMImportOnly.sol" not in analysed
+        assert "Pool.sol" in analysed
+        assert r.status != "error"
+
+    def test_the_skip_is_recorded_so_the_count_reconciles(self, tmp_path: Path):
+        (tmp_path / "unusedAMMImportOnly.sol").write_text(self.SHIM)
+        (tmp_path / "Pool.sol").write_text(self.REAL)
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout=json.dumps({"issues": []}))):
+            r = run_mythril(tmp_path, ["unusedAMMImportOnly.sol", "Pool.sol"],
+                            output_dir=tmp_path)
+        assert "declare no contract" in (r.coverageLimitation or "")
+        assert "unusedAMMImportOnly.sol" in (r.coverageLimitation or "")
+
+    def test_a_library_is_analysable(self, tmp_path: Path):
+        (tmp_path / "Lib.sol").write_text(
+            "pragma solidity 0.7.6;\nlibrary L { function f() internal {} }\n")
+        seen: list[list[str]] = []
+        with patch(f"{MOD}.run",
+                   side_effect=lambda cmd, *a, **kw: (
+                       seen.append(list(cmd)),
+                       _FakeResult(stdout=json.dumps({"issues": []})))[1]):
+            run_mythril(tmp_path, ["Lib.sol"], output_dir=tmp_path)
+        assert any("Lib.sol" in " ".join(c) for c in seen)
+
+    def test_a_declaration_in_a_comment_does_not_count(self, tmp_path: Path):
+        (tmp_path / "Doc.sol").write_text(
+            "pragma solidity 0.7.6;\n// contract Example { }\n")
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout=json.dumps({"issues": []}))):
+            r = run_mythril(tmp_path, ["Doc.sol"], output_dir=tmp_path)
+        assert "declare no contract" in (r.coverageLimitation or "")
+
+    def test_one_crash_among_healthy_targets_is_not_a_broken_run(
+            self, tmp_path: Path):
+        # "6 clean analyses plus 1 unanalysable stub" must not be
+        # indistinguishable from "mythril did not work".
+        for i in range(3):
+            (tmp_path / f"C{i}.sol").write_text(self.REAL)
+        broken = json.dumps({"success": False, "error": "Solc fatal error"})
+
+        def by_file(cmd, *a, **kw):
+            return _FakeResult(
+                stdout=broken if "C0.sol" in cmd else json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=by_file):
+            r = run_mythril(tmp_path, ["C0.sol", "C1.sol", "C2.sol"],
+                            output_dir=tmp_path)
+
+        assert r.status != "error", "one failure among three is a gap, not a break"
+        assert "UNKNOWN, not clean" in (r.coverageLimitation or "")
+
+    def test_every_target_failing_is_still_an_error(self, tmp_path: Path):
+        for i in range(2):
+            (tmp_path / f"C{i}.sol").write_text(self.REAL)
+        broken = json.dumps({"success": False, "error": "Solc fatal error"})
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=broken)):
+            r = run_mythril(tmp_path, ["C0.sol", "C1.sol"], output_dir=tmp_path)
+        assert r.status == "error"
+        assert "UNKNOWN, not clean" in (r.error or "")

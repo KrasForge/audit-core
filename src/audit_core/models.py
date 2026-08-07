@@ -3202,6 +3202,19 @@ class StaticAnalysis(_Artefact):
     #: broke — and the phase summary showed "87 runs" with healthy-looking counts
     #: while 4 of the 10 heavyweight analyzers had decided nothing. (#3414)
     degradedTools: list[DegradedTool] = field(default_factory=list)
+    #: How many of those actually CRASHED, as opposed to skipping cleanly. An
+    #: absent binary and a traceback are different things and only the second
+    #: makes coverage unknown, so a phase reconciliation can assert on this
+    #: without re-deriving it from `degradedTools[].status`. (#3480)
+    coverageUnknownTools: int = 0
+    #: Findings dropped because their path is not the target: vendored
+    #: dependencies, out-of-scope mocks, the auditor's own harness, and the
+    #: pipeline's own generated copies. Recorded rather than merely dropped, so
+    #: "we scanned only the target" is a checkable claim. (#3478, #3479)
+    outOfScopeFindingsDropped: int = 0
+    #: ``{excluded segment: count}`` behind that tally, so a future analyzer
+    #: that reintroduces a leak shows up as a number rather than as silence.
+    outOfScopeDropReasons: dict = field(default_factory=dict)
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────

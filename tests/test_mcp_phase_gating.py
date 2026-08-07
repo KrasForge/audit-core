@@ -194,7 +194,12 @@ class TestTerseMode:
         p = tmp_path / "static-analysis.json"
         m._terse = False
         full = asyncio.run(m._write_and_return(p, self._DATA, None))
-        assert full == self._DATA                       # full artifact returned
+        # Full artifact returned, plus the derived scope/degraded summary the
+        # static-analysis write recomputes on every producer (#3478, #3480) —
+        # the in-memory return and the on-disk file must not disagree.
+        assert {k: full[k] for k in self._DATA} == self._DATA
+        assert full["degradedTools"] == [] and full["coverageUnknownTools"] == 0
+        assert full["outOfScopeFindingsDropped"] == 0
         m._terse = True
         terse = asyncio.run(m._write_and_return(p, self._DATA, None))
         assert "summary" in terse and "runs" not in terse   # digest, not full data

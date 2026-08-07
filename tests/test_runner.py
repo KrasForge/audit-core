@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from audit_core.runner import (
     _drop_force_framework,
     _group_timeout_binary,
     _is_stale_cache_failure,
+    build_info_is_instrumented,
     child_env,
     invalidate_build_info,
     result_skip_reason,
@@ -667,3 +669,67 @@ class TestSlitherRecoversFromAStaleCache:
         run_slither_json(["slither", "."], repo, output_dir=None,
                          raw_name="slither-full")
         assert len(calls) == 1
+
+
+class TestPoisonedCacheIsDetectedNotEnumerated:
+    """#3474 follow-up: the poisoning recurred inside ONE run from a second
+    producer (p1 `hardhat_coverage`, then p3 `coverage_analysis`), so a fix that
+    enumerates the tools that run coverage cannot hold. `solidity-coverage`
+    injects `c_0x…` probes, so the surviving build-info records a source longer
+    than the file on disk -- 11,716 vs 11,662 bytes on the reported target.
+    Mtimes cannot see that; a length comparison can."""
+
+    SRC = "contract A { function f() public {} }\n"
+
+    def _repo(self, tmp_path, recorded):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text(self.SRC)
+        info = repo / "artifacts" / "build-info"
+        info.mkdir(parents=True)
+        (info / "x.json").write_text(json.dumps({
+            "solcVersion": "0.8.20", "solcLongVersion": "0.8.20", "input": {
+                "sources": {"contracts/A.sol": {"content": recorded}}},
+            "output": {"contracts": {}},
+        }))
+        return repo
+
+    def test_an_instrumented_build_is_detected(self, tmp_path):
+        # The probe makes the recorded source longer than the file on disk.
+        poisoned = self.SRC.replace("{ function", "{ function c_0x1234();")
+        repo = self._repo(tmp_path, poisoned)
+        assert build_info_is_instrumented(repo) == "contracts/A.sol"
+
+    def test_a_matching_build_is_clean(self, tmp_path):
+        repo = self._repo(tmp_path, self.SRC)
+        assert build_info_is_instrumented(repo) == ""
+
+    def test_a_source_absent_from_disk_is_not_evidence(self, tmp_path):
+        # A build-info legitimately records dependency sources resolved
+        # elsewhere; those are not proof of instrumentation.
+        repo = self._repo(tmp_path, self.SRC)
+        info = repo / "artifacts" / "build-info" / "x.json"
+        data = json.loads(info.read_text())
+        data["input"]["sources"]["node_modules/dep/B.sol"] = {"content": "x" * 999}
+        info.write_text(json.dumps(data))
+        assert build_info_is_instrumented(repo) == ""
+
+    def test_slither_refuses_to_trust_it_and_cleans_up(self, tmp_path):
+        poisoned = self.SRC.replace("{ function", "{ function c_0x1234();")
+        repo = self._repo(tmp_path, poisoned)
+        # Artifacts newer than sources: mtimes say maximally fresh.
+        os.utime(repo / "artifacts" / "build-info" / "x.json", (2 ** 31, 2 ** 31))
+        flags = slither_compile_flags(repo)
+        assert "--ignore-compile" not in flags
+        assert not (repo / "artifacts" / "build-info").exists()
+
+    def test_a_clean_build_is_still_trusted(self, tmp_path):
+        repo = self._repo(tmp_path, self.SRC)
+        os.utime(repo / "artifacts" / "build-info" / "x.json", (2 ** 31, 2 ** 31))
+        assert "--ignore-compile" in slither_compile_flags(repo)
+
+    def test_a_malformed_build_info_is_not_called_instrumented(self, tmp_path):
+        repo = tmp_path / "proto"
+        (repo / "artifacts" / "build-info").mkdir(parents=True)
+        (repo / "artifacts" / "build-info" / "x.json").write_text("not json")
+        assert build_info_is_instrumented(repo) == ""

@@ -793,6 +793,69 @@ def _build_info_file_usable(path: Path) -> bool:
     )
 
 
+#: How many sources to length-check per build-info file. The instrumentation is
+#: applied to every file in the project, so a handful is as conclusive as all of
+#: them and keeps the check cheap enough to run before every slither call.
+_INSTRUMENTATION_PROBE_SOURCES = 12
+
+
+def build_info_is_instrumented(repo: Path | str) -> str:
+    """The first source whose build-info length disagrees with disk, or ``""``.
+
+    The **semantic** freshness check, and the one that catches the whole class.
+    Enumerating the producers that run coverage does not hold: the reported
+    poisoning recurred inside a single run from a second producer (p1
+    ``hardhat_coverage``, then p3 ``coverage_analysis``), and any future caller
+    of ``solidity-coverage`` reintroduces it. (#3474)
+
+    ``solidity-coverage`` injects ``c_0x…`` probes into every ``.sol``, compiles,
+    and restores the originals -- so the surviving build-info records a source
+    LONGER than the file now on disk (11,716 vs 11,662 bytes on the reported
+    target). Mtimes cannot see this: the artifacts are newer than the sources,
+    so they look maximally fresh while describing text that no longer exists,
+    and crytic-compile hands slither an offset past the end of the file.
+
+    Comparing the recorded source length against the file is exact, cheap, and
+    independent of which tool did the instrumenting.
+    """
+    repo = Path(repo)
+    for directory, _ in _BUILD_INFO_PLATFORMS:
+        for path in _build_info_files(repo / directory):
+            mismatch = _instrumented_source(repo, path)
+            if mismatch:
+                return mismatch
+    return ""
+
+
+def _instrumented_source(repo: Path, build_info: Path) -> str:
+    """The first source in *build_info* whose length disagrees with disk."""
+    try:
+        data = json.loads(build_info.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return ""
+    sources = data.get("input", {}).get("sources") if isinstance(data, dict) else None
+    if not isinstance(sources, dict):
+        return ""
+    checked = 0
+    for rel, entry in sources.items():
+        if checked >= _INSTRUMENTATION_PROBE_SOURCES:
+            break
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str):
+            continue
+        path = repo / rel
+        try:
+            on_disk = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            # Absent from disk is not evidence of instrumentation: a build-info
+            # legitimately records dependency sources resolved from elsewhere.
+            continue
+        checked += 1
+        if len(content) != len(on_disk):
+            return str(rel)
+    return ""
+
+
 def _build_info_files(directory: Path) -> list[Path]:
     """The build-info files crytic-compile would try to parse in *directory*."""
     return [
@@ -873,6 +936,20 @@ def slither_compile_flags(repo: Path | str) -> list[str]:
     """
     flags = ["--skip-clean"]
     if _flag(SLITHER_FORCE_COMPILE_VAR):
+        return flags
+    # Semantic staleness, which mtimes cannot express: a build cache left behind
+    # by a coverage run describes instrumented sources that are longer than the
+    # files now on disk. Checked here rather than fixed in each coverage
+    # producer, because the poisoning recurred inside one run from a second
+    # producer and any future caller reintroduces it. (#3474)
+    instrumented = build_info_is_instrumented(repo)
+    if instrumented:
+        log("slither", (
+            f"build cache records a different {instrumented} than the one on "
+            f"disk (a coverage run instrumented it), so recompiling rather "
+            f"than trusting it"
+        ))
+        invalidate_build_info(repo)
         return flags
     platform = current_build_info_platform(repo)
     if platform:
