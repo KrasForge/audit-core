@@ -112,31 +112,100 @@ def _clamp_severity(sev: str, *, floor: int = 0, ceiling: int = 4) -> str:
     return _RANK_TO_SEVERITY.get(rank, sev)
 
 
+#: A finding the audit argued against. Escalating one of these is never right,
+#: and 7B did exactly that: a record titled "REFUTED reentry path, recorded so it
+#: is not re-derived" went from Informational to Critical. (#3443)
+_REFUTED_RE = re.compile(r"\brefut\w*|\bnot a bug\b|\bfalse positive\b",
+                         re.IGNORECASE)
+
+
+def _is_refuted(pf: dict) -> bool:
+    status = str(pf.get("status") or "").strip().lower()
+    if status in ("refuted", "invalid", "rejected", "withdrawn"):
+        return True
+    return bool(_REFUTED_RE.search(str(pf.get("title") or "")))
+
+
 def suggest_severity(
     prep_findings: list[dict],
 ) -> list[SeverityCalibrationFinding]:
-    """7B.1 — Generate severity suggestions from 7A prep data."""
+    """7B.1 — Generate severity suggestions from 7A prep data.
+
+    Reads the upstream grade, which it previously did not: it consulted the
+    platform rubric and `typicalSeverity` and nothing else, so it had no opinion
+    about what the previous phase had decided. It agreed with p6 on 15 of 101
+    findings, emptied the Informational tier (34 records), and promoted three
+    findings graded Informational to Critical -- one of them a refutation. And
+    it defaulted a blank prior to Medium, which turned all 30 underivable
+    records into Mediums indistinguishable from measured ones. (#3443)
+    """
     results: list[SeverityCalibrationFinding] = []
+    moved = 0
 
     for pf in prep_findings:
         finding_id = pf.get("findingId", "")
         title = pf.get("title", "")
+        warnings: list[str] = []
 
         # Start from platform rubric suggestion, fallback to typical severity
         rubric = pf.get("platformRubric") or {}
         suggested = rubric.get("suggestedSeverity") or pf.get("typicalSeverity", "")
+        upstream = str(pf.get("upstreamSeverity") or "").strip()
 
-        # If no suggestion at all, default to Medium
+        # "We could not derive a severity" and "we derived Medium" are different
+        # statements, and the artefact recorded the second. An underived grade
+        # stays empty and says so. (#3443)
         if not suggested:
-            suggested = "Medium"
+            warnings.append(
+                "no severity could be derived: the platform rubric produced no "
+                "suggestion and the finding reached 7A with no typical severity "
+                "and no upstream grade. This is NOT a Medium, it is undecided"
+            )
+
+        # A record the audit refuted must not be escalated. Hold it at the grade
+        # it came in with and say why, rather than letting a classification
+        # prior lift a documented non-bug to the top of the table.
+        if upstream and suggested and _is_refuted(pf):
+            up_rank = _SEVERITY_RANK.get(_norm_severity(upstream))
+            new_rank = _SEVERITY_RANK.get(_norm_severity(suggested))
+            if up_rank is not None and new_rank is not None and new_rank > up_rank:
+                warnings.append(
+                    f"held at the upstream {upstream}: this record is marked "
+                    f"refuted, and the rubric would have escalated it to "
+                    f"{suggested}. A finding the audit argued against is not a "
+                    f"finding to promote"
+                )
+                suggested = upstream
+
+        delta = 0
+        if upstream and suggested:
+            up_rank = _SEVERITY_RANK.get(_norm_severity(upstream))
+            new_rank = _SEVERITY_RANK.get(_norm_severity(suggested))
+            if up_rank is not None and new_rank is not None:
+                delta = new_rank - up_rank
+                if delta:
+                    moved += 1
+                    direction = "up" if delta > 0 else "down"
+                    warnings.append(
+                        f"calibration moved this {abs(delta)} tier(s) {direction}, "
+                        f"from the upstream {upstream} to {suggested}. Review the "
+                        f"move: the upstream grade was the previous phase's "
+                        f"considered judgement"
+                    )
 
         results.append(SeverityCalibrationFinding(
             findingId=finding_id,
             title=title,
             severitySuggestion=suggested,
+            upstreamSeverity=upstream,
+            severityDelta=delta,
+            calibrationWarnings=warnings,
         ))
 
-    _log(f"generated severity suggestions for {len(results)} findings")
+    _log(
+        f"generated severity suggestions for {len(results)} findings "
+        f"({moved} moved from the upstream grade)"
+    )
     return results
 
 
@@ -665,7 +734,12 @@ def check_calibration_mistakes(
     for cf in calibration_findings:
         orig = finding_map.get(cf.findingId, {})
         prep = prep_map.get(cf.findingId, {})
-        warnings: list[str] = []
+        # Seeded, not reset: 7B.1 records the drift from the upstream grade and
+        # the underived-severity case, and this pass used to overwrite both.
+        # Every record then carried the same blanket "Verify severity against
+        # platform-specific definitions", so a record that moved three tiers and
+        # one that did not move at all read identically. (#3443)
+        warnings: list[str] = list(cf.calibrationWarnings)
         sev = cf.severitySuggestion
         title_lower = (orig.get("title") or cf.title or "").lower()
         cls = (orig.get("classification") or

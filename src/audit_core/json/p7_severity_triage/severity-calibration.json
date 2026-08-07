@@ -3,6 +3,8 @@
     {
       "findingId": "",
       "title": "",
+      "upstreamSeverity": "",
+      "severityDelta": 0,
       "severitySuggestion": "",
       "chainDetection": {
         "isChained": false,
