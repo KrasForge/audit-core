@@ -5822,6 +5822,15 @@ class PreFilledFinding:
 
 
 @dataclass
+class MergeGroup:
+    """One cross-tier dedup group: what survived, and what it absorbed. (#3451)"""
+
+    survivorId: str = ""
+    mergedFrom: list[str] = field(default_factory=list)
+    severities: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ReportPrep(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     findingIds: list[FindingIdMapping] = field(default_factory=list)
@@ -5833,6 +5842,13 @@ class ReportPrep(_Artefact):
     #: and RoE verdicts, and any finding falling outside the signed scope. The
     #: verdict travels with the report; it never vetoes it. (#3322)
     engagement: dict = field(default_factory=dict)
+    #: How many findings the cross-tier dedup was handed, and every group it
+    #: collapsed. The drop was reported only in a log line -- invisible in terse
+    #: MCP mode -- and on one run 46 hand-curated findings became 19, hiding two
+    #: Criticals and six Highs inside other findings' `mergedFrom`. A merge that
+    #: changes the client-facing finding count belongs in the artefact. (#3451)
+    findingsBeforeMerge: int = 0
+    mergeGroups: list[MergeGroup] = field(default_factory=list)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -5944,6 +5960,15 @@ class Report(_Artefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     executiveSummary: str = ""
     systemOverview: str = ""
+    #: Summary fields whose current value is the TEMPLATE's, not a human's.
+    #: `report_write` always composes a summary, and `apply_report_writeups`
+    #: only fills blanks so as never to overwrite the auditor -- but the value it
+    #: was protecting was written moments earlier by the same phase, so the
+    #: agent-drafted executive summary and system overview, the two
+    #: highest-value pieces of prose in the deliverable, could never land on a
+    #: first run. Apply overwrites what is listed here and still refuses to
+    #: overwrite human prose. Cleared for each field it replaces. (#3453)
+    generatedSummaryFields: list[str] = field(default_factory=list)
     findings: list[ReportFinding] = field(default_factory=list)
     informationals: list[str] = field(default_factory=list)
     submissionOrder: list[str] = field(default_factory=list)

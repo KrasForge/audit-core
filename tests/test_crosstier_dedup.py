@@ -275,3 +275,41 @@ def test_real_source_locus_still_merges_when_poc_differs():
          "classification": "theft", "severity": "medium",
          "poc": {"file": "test/Exploit_B.t.sol"}}
     assert len(merge_findings_by_locus([a, b])) == 1
+
+
+class TestAFileAloneIsNotALocus:
+    """#3451 — `affectedCode` of the form `file.sol:89` is correctly not parsed
+    as a function, so the fingerprint degenerated to `file :: "" :: class` and
+    46 hand-curated findings collapsed to 19."""
+
+    def _rows(self):
+        return [
+            {"id": "F-001", "affectedCode": "contracts/Auction.sol:89",
+             "classification": "theft", "severity": "critical",
+             "title": "Dutch curve has no floor"},
+            {"id": "F-032", "affectedCode": "contracts/Auction.sol:412",
+             "classification": "theft", "severity": "low",
+             "title": "rebalance bond floors to zero"},
+        ]
+
+    def test_two_line_loci_in_one_file_stay_separate(self):
+        # They share nothing but a filename.
+        assert len(merge_findings_by_locus(self._rows())) == 2
+
+    def test_a_function_locus_still_merges(self):
+        rows = [
+            {"id": "F-1", "affectedCode": "contracts/Auction.sol:settleAuction()",
+             "classification": "theft", "severity": "high"},
+            {"id": "F-2", "affectedCode": "contracts/Auction.sol:settleAuction()",
+             "classification": "theft", "severity": "medium"},
+        ]
+        merged = merge_findings_by_locus(rows)
+        assert len(merged) == 1
+        assert merged[0]["mergedFrom"] == ["F-1", "F-2"]
+
+    def test_a_bare_file_with_no_function_is_unmergeable(self):
+        rows = [
+            {"id": "F-1", "file": "contracts/Basket.sol", "classification": "dos"},
+            {"id": "F-2", "file": "contracts/Basket.sol", "classification": "dos"},
+        ]
+        assert len(merge_findings_by_locus(rows)) == 2
