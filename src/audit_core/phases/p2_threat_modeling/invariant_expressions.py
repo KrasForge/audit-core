@@ -86,6 +86,20 @@ def _rows(source: object) -> list[dict]:
     return invariant_records(source)
 
 
+def locus_from_related(related: list[str]) -> str:
+    """The contract an invariant concerns, from its `related` entries. Pure.
+
+    `related` carries protocol notation — ``MochiVault.borrow``, ``USDM.mint`` —
+    so the contract is the part before the first dot. The first entry that has
+    one wins; a bare function name yields ``""`` rather than a guess. (#3574)
+    """
+    for entry in related or ():
+        head = str(entry).split(".", 1)[0].strip()
+        if head and head != str(entry).strip():
+            return head
+    return ""
+
+
 def prepare_invariant_expression_tasks(
     invariants: dict,
     *,
@@ -110,18 +124,38 @@ def prepare_invariant_expression_tasks(
         if str(r.get("expression") or "").strip():
             already += 1
             continue
+        related = [str(x) for x in (r.get("related") or []) if str(x)]
         tasks.append(InvariantExpressionTask(
             invariantId=inv_id,
             description=str(r.get("description") or ""),
             category=str(r.get("category") or ""),
-            locus=str(r.get("locus") or ""),
+            # `InvariantEntry` has no `locus` attribute, so this was
+            # structurally always "" for anything `spec_reconstruction` wrote —
+            # on every target — and the task could not say which contract the
+            # invariant concerns. The information was already there in
+            # `related`, as `MochiVault.borrow`. (#3574)
+            locus=str(r.get("locus") or "") or locus_from_related(related),
             targetFields=["expression"],
             context={
                 "evidence": r.get("evidence"),
                 "witness": r.get("witness"),
+                # The instruction text points at this list as the guard against
+                # the exact failure it warns about ("a wrong guess costs a real
+                # property"), and it was empty on every task of every target
+                # because `fingerprint.primaryContract` has five readers and no
+                # writer. Prefer the members of the contracts this invariant
+                # actually names. (#3574)
                 "publicMembers": members,
+                "related": related,
             },
-            instructions=_INSTRUCTIONS,
+            instructions=_INSTRUCTIONS + (
+                "" if members else
+                "\n\nNOTE: context.publicMembers is EMPTY for this run, so the "
+                "member list you would normally check an expression against is "
+                "not available. Read the contracts named in context.related "
+                "before naming any member, and leave `expression` empty rather "
+                "than guessing."
+            ),
         ))
 
     note = (
@@ -204,7 +238,18 @@ def _insert_record(invariants: object, fields: dict, inv_id: str) -> dict | None
         fields.get("statement") or fields.get("description") or ""
     ).strip()
     expression = str(fields.get("expression") or "").strip()
-    if not statement or not expression:
+    # A statement is required; an expression is NOT. The empty-expression skip
+    # exists so "having nothing to say cannot erase a real one" — that is about
+    # not OVERWRITING an existing record, and it fired first here and took the
+    # whole new record with it. So the one path that produces an honest,
+    # deliberately-unencoded invariant was unreachable, and `invariants.json`
+    # systematically over-reported its own coverage: everything in it carried an
+    # expression because everything without one was refused entry. This pass
+    # exists to raise the encoded fraction, and it was raising it by deleting the
+    # properties that would lower it — including the case the tool's own
+    # instruction text asks for ("Leave `expression` empty and say why in `notes`
+    # if the property genuinely cannot be stated in code"). (#3567)
+    if not statement:
         return None
     category = str(fields.get("category") or "").strip().lower()
     if category not in INVARIANT_CATEGORIES:
@@ -301,8 +346,9 @@ def apply_invariant_expressions(
                 "invariantId": inv_id,
                 "reason": empty_reason if not by_id else (
                     "unknown invariant id, and the payload cannot be recorded "
-                    "as a new one: a new invariant needs both a statement "
-                    "(statement/description) and an expression"
+                    "as a new one: a new invariant needs a statement "
+                    "(statement/description). An empty expression is fine and "
+                    "is recorded as such"
                 ),
             })
             continue

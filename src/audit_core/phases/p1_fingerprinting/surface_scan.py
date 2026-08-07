@@ -621,6 +621,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     bool,        # assembly
     list[str],   # upgrade patterns
     set[str],    # system-class tokens present
+    str,         # the largest contract (#3574)
 ]:
     """Scan source file contents for bucket signals, ERCs, assembly, upgrades.
 
@@ -636,6 +637,10 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     assembly_found = False
     upgrade_matches: list[str] = []
     system_tokens: set[str] = set()
+    # Tracked here rather than in a second pass, so the "exactly one read of
+    # each source" contract this function exists to keep is not broken. (#3574,
+    # #3195)
+    primary: tuple[int, str] = (0, "")
 
     for f in source_files:
         try:
@@ -650,6 +655,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
         # logic", "how much voting power", "for the use of relayers"). Strings
         # go too, for the same reason — a revert message is prose. (#3311)
         code = strip_noncode(text)
+        primary = max(primary, largest_contract(code))
 
         # Bucket signals
         for bucket, signals in BUCKET_SIGNALS.items():
@@ -683,7 +689,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
 
     return (
         categories, sorted(erc_hits), assembly_found, upgrade_matches,
-        system_tokens,
+        system_tokens, primary[1],
     )
 
 
@@ -730,6 +736,38 @@ _SYSTEM_CLASS_TOKENS: tuple[str, ...] = tuple(
         for tok in toks
     )
 )
+
+
+#: `contract Foo is Bar {` — the declaration, not an interface or a library: a
+#: harness binds to a deployable contract.
+_PRIMARY_CONTRACT_RE = re.compile(
+    r"\b(?:abstract\s+)?contract\s+(\w+)[^{;]*\{")
+
+
+def largest_contract(code: str) -> tuple[int, str]:
+    """``(body size, name)`` of the largest contract in one source. Pure.
+
+    Ties break on name, so the answer is stable across runs. `(0, "")` when the
+    source declares no deployable contract, which is honest: an interface-only
+    file has no primary contract, and a caller falling back is better than one
+    binding to a name that does not exist. (#3574)
+    """
+    best: tuple[int, str] = (0, "")
+    for m in _PRIMARY_CONTRACT_RE.finditer(code or ""):
+        body = code[m.end():]
+        depth, size = 1, 0
+        for ch in body:
+            size += 1
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+        cand = (size, m.group(1))
+        if cand > best:
+            best = cand
+    return best
 
 
 def _derive_system_class(seen_tokens: set[str]) -> str:
@@ -1183,7 +1221,7 @@ def run_surface_scan(
         )
     else:
         (categories, ercs, assembly, upgrades,
-         sys_tokens) = _scan_source_content(source_files)
+         sys_tokens, primary_name) = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""
         fp.ercsDetected = ercs
         fp.assemblyUsed = assembly
@@ -1194,6 +1232,10 @@ def run_surface_scan(
         # not just the DeFi keyword buckets. Derived from the tokens the scan above
         # already harvested — no second read of the tree. (#1966, #3195)
         fp.compositionModel = _derive_system_class(sys_tokens)
+        # The default binding target for every downstream scaffold. Largest
+        # in-scope contract by body size: the one a member lookup, a spec module
+        # or a two-instance harness most usefully binds to. (#3574)
+        fp.primaryContract = primary_name
 
     _disagreement = _category_disagreement(fp.category, repo, output_dir)
     if _disagreement:

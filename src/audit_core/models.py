@@ -943,6 +943,10 @@ class SimilarityMatch:
 class SimilarityFingerprint:
     address: str = ""
     chainId: int = 0
+    #: The SUBJECT of the relation — the contract this entry is about. It lived
+    #: only in free-text `notes`, so a `selector-overlap` entry (whose branch
+    #: never set `cloneOf`) named neither side in a structured field. (#3558)
+    contract: str = ""
     cloneOf: str = ""
     similarTo: list[SimilarityMatch] = field(default_factory=list)
     confidenceScore: float = 0.0
@@ -976,6 +980,19 @@ class Dependency:
     type: str = ""
     files: list[str] = field(default_factory=list)
     bugFamilies: list[str] = field(default_factory=list)
+    #: The range the manifest declares, e.g. ``^4.2.0``. `scope_recon` reads it
+    #: into `ScopeDependency.version` in p0 and `_build_dependencies` used to
+    #: drop it at the p0→p1 seam, so every npm entry reached the artefact as a
+    #: bare name and the known-vulnerable-dependency check could never run.
+    #: (#3564)
+    declaredRange: str = ""
+    #: The version actually on disk, from ``node_modules/<pkg>/package.json``.
+    #: The delta against `declaredRange` is the whole point: on the Mochi target
+    #: `^4.2.0` resolved to 4.9.6 in the audit harness against a contest-era
+    #: ~4.3.x, six minor versions of the library its proxy, access-control and
+    #: math all come from. `_read_lib_package` already read this; it went to a
+    #: raw text file instead of the artefact. (#3564)
+    resolved: str = ""
 
 
 @dataclass
@@ -1002,6 +1019,14 @@ class SuiteScan:
     bulloakTreeFiles: int = 0
     bulloakMissingBranches: list[str] = field(default_factory=list)
     formalSpecs: list[str] = field(default_factory=list)
+    #: Test cases per suite language, e.g. ``{"solidity": 1, "js": 20}``. One
+    #: total hid the shape of the suite: a monorepo's Hardhat cases and the
+    #: harness's own Foundry smoke test summed into a single scalar. (#3563)
+    testsByFramework: dict[str, int] = field(default_factory=dict)
+    #: Why the coverage half of the scan is not a measurement, when it is not.
+    #: "no tests exist" and "tests exist and cannot run" are different findings
+    #: with different remediation, and this used to be a log line. (#3563)
+    coverageLimitation: str = ""
 
 
 @dataclass
@@ -1045,6 +1070,15 @@ class Fingerprint(_Artefact):
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
     upgradeModel: str = ""
+    #: The largest in-scope contract — the one a harness, a spec scaffold or a
+    #: member lookup binds to by default. FIVE readers (`prepare_invariant_
+    #: expressions`, `design_model_check`, `two_instance_harness`,
+    #: `automated_exploit_prep`, the CLI) and NO writer: the field was never
+    #: declared here, so `public_members(repo, "")` returned `[]` on every task
+    #: of every target and `design_model_check` silently scaffolded against the
+    #: literal string "Target". Same dead-field class as #3554's
+    #: `scope.severityRubric`. (#3574)
+    primaryContract: str = ""
     ercsDetected: list[str] = field(default_factory=list)
     assemblyUsed: bool = False
     dependencies: list[Dependency] = field(default_factory=list)
@@ -1134,11 +1168,18 @@ class Actors(_Artefact):
     actors: list[Actor] = field(default_factory=list)
     trustBoundaries: list[str] = field(default_factory=list)
     authModel: str = ""
-    # Soroban/Stellar p1 signal (empty on EVM targets). Populated by the Soroban
-    # branch of Pass 2 Control-Plane Scan with the names of #[contractimpl]
-    # functions that mutate state / move value but lack a require_auth call, so
-    # the "missing require_auth" trust boundary in Phase 2 can fire. (#1268)
+    # Functions that mutate state / move value / grant authority but carry no
+    # access-control guard, so the "missing auth" trust boundary in Phase 2 can
+    # fire. Soroban-only when added (#[contractimpl] functions with no
+    # require_auth) — which meant every EVM target reported a definite `[]` from
+    # a dataclass default, indistinguishable from a genuinely clean contract, and
+    # `trust_boundaries` / `threat_outputs` both branch on `len(...)` alone. The
+    # EVM pass is now real; `coverageLimitation` below records when it is not.
+    # (#1268, #3561)
     missingAuthFunctions: list[str] = field(default_factory=list)
+    #: Why `missingAuthFunctions` is not a measurement, when it is not. Empty on
+    #: a run where the pass genuinely executed. (#3561)
+    coverageLimitation: str = ""
 
 
 # ── value-flow.json ─────────────────────────────────────────────────────────
@@ -1407,6 +1448,19 @@ class ValueFlowCompleteness(_Artefact):
     findingCount: int = 0
     findings: list[NegativeSpaceFinding] = field(default_factory=list)
     suppressed: list[NegativeSpaceFinding] = field(default_factory=list)
+    #: What the analysis structurally cannot reach, stamped on EVERY run rather
+    #: than only the vacuous ones. `status: "run"`, `findingCount: 0` and
+    #: `suppressed: 0` together read as three affirmative signals — checked,
+    #: nothing filtered, nothing found — for a pass that queries three of the
+    #: eleven rules `negative_space.dl` declares, over `uintN` state variables
+    #: only. `suppressed` counts exactly one thing (nodes an expected-policy
+    #: clause declared an intentional burn); everything else dropped is counted
+    #: nowhere. (#3560)
+    coverageLimitation: str = ""
+    #: ``declarations seen → nodes kept → nodes with facts``, so "10 nodes from
+    #: 35 contracts" is visibly a filter result rather than a measurement.
+    #: (#3560)
+    nodeFunnel: dict[str, int] = field(default_factory=dict)
     notes: str = ""
 
 
@@ -2497,6 +2551,11 @@ class PrivilegeMinimization(_Artefact):
 
     status: str = "run"                                 # run | skipped
     skippedReason: str = ""
+    #: Why no excess could be computed, when none could. The gate is a
+    #: file-presence check and `threat-model.json` is always present by the time
+    #: this runs; what is missing is its `privilegeMatrix` KEY, which
+    #: `threat_outputs` writes afterwards. (#3569)
+    coverageLimitation: str = ""
     rolesAnalyzed: int = 0
     roles: list[RoleMinimization] = field(default_factory=list)
     excessiveGrants: list[ExcessiveGrant] = field(default_factory=list)
@@ -7387,6 +7446,12 @@ class CrossChainCodeScanReport(_Artefact):
     oappFeatures: list[OAppFeatureHit] = field(default_factory=list)
     bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
     totalFilesScanned: int = 0
+    #: Why an empty result is not a clean one. `totalFilesScanned: 0` with an
+    #: empty `bugCandidates` and no note is byte-identical to a genuine
+    #: no-cross-chain-surface finding — the verdict and the failure were the same
+    #: bytes. `config_interaction_analysis` embeds this very block and refuses to
+    #: draw a verdict from it; this copies that shape. (#3573, #3510)
+    skippedReason: str = ""
     notes: str = ""
 
 

@@ -209,6 +209,13 @@ class SlotExpr:
     key: str = ""            # mapping key / array index expression
     value: int | None = None
     span: int = 1
+    #: Byte offset within the slot, for a packed variable. `compute_slots`
+    #: computed it and the caller consumed two of the three fields, so
+    #: everything downstream — the artifact, the aliasing check, any
+    #: upgrade-safety consumer — saw slot granularity only. On a beacon-proxy
+    #: target "which variables share slot 0 with the initialization flag" is THE
+    #: upgrade-safety question, and it could not be asked. (#3559)
+    offset: int = 0
     text: str = ""           # the source expression, for an opaque slot
     file: str = ""
     line: int = 0
@@ -248,6 +255,10 @@ class SlotExpr:
         }
         if self.value is not None:
             out["slot"] = f"0x{self.value:x}" if self.is_hashed else str(self.value)
+        if self.kind == CONSTANT:
+            # Always emitted, including 0: an absent key reads as "unpacked",
+            # which is the claim this field exists to stop being implicit.
+            out["offset"] = self.offset
         if self.base:
             out["base"] = self.base
         if self.key:
@@ -262,10 +273,10 @@ class SlotExpr:
 # a `**where` dict of mixed str/int values types as `dict[str, object]`, which
 # mypy then refuses to splat into a `str` parameter — and the looseness bought
 # nothing, since every call site knows both values.
-def constant_slot(owner: str, slot: int, *, span: int = 1, file: str = "",
-                  line: int = 0) -> SlotExpr:
-    return SlotExpr(CONSTANT, owner=owner, value=slot, span=span, file=file,
-                    line=line)
+def constant_slot(owner: str, slot: int, *, span: int = 1, offset: int = 0,
+                  file: str = "", line: int = 0) -> SlotExpr:
+    return SlotExpr(CONSTANT, owner=owner, value=slot, span=span,
+                    offset=offset, file=file, line=line)
 
 
 def mapping_slot(owner: str, base: str, key: str, *, file: str = "",

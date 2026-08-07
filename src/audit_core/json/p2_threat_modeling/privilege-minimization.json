@@ -1,6 +1,7 @@
 {
   "status": "run",
   "skippedReason": "",
+  "coverageLimitation": "",
   "rolesAnalyzed": 0,
   "roles": [
     {

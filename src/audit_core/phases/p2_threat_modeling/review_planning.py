@@ -177,6 +177,13 @@ def _extract_entry_points(
         for abi_entry in af.get("recoveredABI", []):
             name = abi_entry.get("name", "")
             mutability = abi_entry.get("mutability", "")
+            kind = str(abi_entry.get("type") or "function").lower()
+            # An EVENT has no `mutability`, so `"" not in ("view","pure")` let it
+            # through and `Settled` — declared in `ILiquidator.sol`, emitted in
+            # `DutchAuctionLiquidator` — was queued as a review locus and funded
+            # an hour of the budget. An event cannot carry a bug. (#3570)
+            if kind not in ("function", "fallback", "receive"):
+                continue
             if name and mutability not in ("view", "pure"):
                 entries.append({
                     "entryPoint": name,

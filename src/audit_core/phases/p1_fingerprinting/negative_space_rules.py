@@ -8,6 +8,19 @@ negation-as-failure (``not has_drain(N)``), so the templates move from imperativ
 ``logic/rules/negative_space.dl`` ruleset. Adding a missing-mechanism template
 (e.g. required-post-condition-not-performed) becomes adding a rule.
 
+**No pipeline caller. This is a pilot, not a second producer.**
+``derive_negative_space`` takes hand-built :class:`NegativeSpaceFacts`, and
+nothing in ``src/`` constructs them — the shipped path is
+``value_flow_completeness``, which queries four of the ruleset's heads directly.
+So the four predicates surfaced here beyond that set (``read_never_written``,
+``unguarded_sink``, ``oracle_no_staleness``, ``unpausable_mutation``) do not run
+on any target, and the module makes the analysis surface look wider than it is.
+It is kept because it is the table-driven shape the shipped producer should grow
+into, and its tests pin the rule semantics; it is documented as unwired so
+nobody reads ``_SURFACED``'s eight entries as eight live checks.
+``value_flow_completeness.COVERAGE_LIMITATION`` states the same thing in the
+artefact a reader actually sees. (#3560)
+
 Facts come from the value-flow graph; the intent signal (#1979) suppresses
 deliberate sinks. Output reuses the #1980 :class:`NegativeSpaceFinding` shape, so
 this is a drop-in alternative producer, and each finding carries the sites that

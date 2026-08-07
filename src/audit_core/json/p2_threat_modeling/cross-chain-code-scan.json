@@ -46,5 +46,6 @@
     }
   ],
   "totalFilesScanned": 0,
+  "skippedReason": "",
   "notes": ""
 }

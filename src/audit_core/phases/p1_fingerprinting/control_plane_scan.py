@@ -415,6 +415,94 @@ def _function_body_from(text: str, func_start: int) -> str:
     return text[brace:]
 
 
+# ── EVM missing-auth pass (#3561) ───────────────────────────────────────────
+#
+# `missingAuthFunctions` was Soroban-only, so an EVM run emitted the dataclass
+# default `[]` — the same value a genuinely clean contract emits, and the value
+# `trust_boundaries` / `threat_outputs` read as "every state-changing function is
+# guarded". On the Mochi target that hid `MochiVaultFactory.deployVault`, whose
+# CREATE2 output is exactly what `MinterV0.isVault` accepts as USDM mint
+# authority: the protocol's mint-authority granting path, reported as absent.
+#
+# The obvious EVM candidate gate — "external function that mutates state" — is
+# useless: it flags every `deposit`, `withdraw` and `swap` a protocol has. The
+# class that matters is narrower and it is what all three missed functions share:
+# an unguarded external function that **grants authority or assigns value to an
+# address the CALLER chose**. `deployVault` writes an `isVault` authority
+# mapping; `vest(address)` and `addReward(address)` credit a caller-named
+# recipient. That gate is sink-anchored, so the deliberately-safe shape (a
+# `deposit()` crediting `msg.sender`) stays quiet.
+
+#: A function header with its name, params and modifier region, up to the body.
+_EXT_FUNC_RE = re.compile(
+    r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)[{;]", re.MULTILINE | re.DOTALL)
+
+#: An `address`-typed parameter the caller supplies. `address payable` too.
+_ADDR_PARAM_RE = re.compile(r"\baddress\b(?:\s+payable\b)?[^,)]*?\b(\w+)\s*(?:,|$)")
+
+#: State that names an authority rather than a balance: `isVault`, `isMinter`,
+#: `authorized`, `whitelisted`, `operators`, plus the OZ/role granting calls.
+_AUTHORITY_WRITE_RE = re.compile(
+    r"\b(?:is|has)[A-Z]\w*\s*\[[^\]]*\]\s*=|"
+    r"\b(?:authoriz|whitelist|allowlist|operator|minter|admin|owner|guardian)\w*"
+    r"\s*\[[^\]]*\]\s*=|"
+    r"\b(?:grantRole|_grantRole|_setupRole|transferOwnership|_transferOwnership|"
+    r"setMinter|addMinter|addOperator)\s*\(",
+    re.IGNORECASE)
+
+#: Value assigned or moved to a named recipient.
+_VALUE_MOVE_RE = re.compile(
+    r"\b(?:safeTransfer|transfer|transferFrom|safeTransferFrom|mint|_mint|"
+    r"sendValue)\s*\(|\.call\s*\{")
+
+
+def _guarded_header(header: str) -> bool:
+    """True when a function header carries any access-control modifier."""
+    return bool(
+        _MODIFIER_TOKEN_PATTERN.search(header)
+        or re.search(r"\bonly[A-Z]\w*\b", header)
+        or re.search(r"\b(?:initializer|reinitializer)\b", header)
+    )
+
+
+def evm_missing_auth_functions(text: str) -> list[str]:
+    """External/public functions that grant authority or assign value to a
+    caller-supplied address, with no access-control guard. Pure. (#3561)
+
+    Sink-anchored deliberately: "mutates state" would flag every deposit and
+    swap in the protocol, which is how a detector earns being ignored. The
+    anchor is the *caller-chosen recipient* — the shape shared by every function
+    this pass exists to catch.
+    """
+    found: list[str] = []
+    for m in _EXT_FUNC_RE.finditer(text or ""):
+        name, params, header = m.group(1), m.group(2), m.group(3)
+        if _NON_EXTERNAL_VISIBILITY_RE.search(header):
+            continue
+        if re.search(r"\b(?:view|pure)\b", header) or _guarded_header(header):
+            continue
+        body = _function_body_from(text, m.start())
+        if not body or _INLINE_AUTH_PATTERN.search(body):
+            continue
+        grants_authority = bool(_AUTHORITY_WRITE_RE.search(body))
+        # A caller-named recipient: an `address` parameter that the body then
+        # writes state with or moves value to. `msg.sender` as the recipient is
+        # the safe shape and never matches, since it is not a parameter.
+        addr_params = [
+            g for g in _ADDR_PARAM_RE.findall(params or "") if g not in ("payable",)
+        ]
+        names_recipient = any(
+            re.search(rf"\b{re.escape(p)}\b", body)
+            and (re.search(rf"\[\s*{re.escape(p)}\s*\]\s*[-+]?=", body)
+                 or re.search(rf"\(\s*{re.escape(p)}\s*[,)]", body)
+                 and _VALUE_MOVE_RE.search(body))
+            for p in addr_params
+        )
+        if (grants_authority or names_recipient) and name not in found:
+            found.append(name)
+    return found
+
+
 def _strip_cfg_test_modules(text: str) -> str:
     """Remove ``#[cfg(test)] mod <name> { ... }`` blocks by brace-matching the
     body, so non-test code *after* an inline test module is preserved rather than
@@ -1470,10 +1558,30 @@ def run_control_plane_scan(
         save_raw(output_dir, "slither-modifiers", _run_slither_modifiers(repo))
         save_raw(output_dir, "surya-describe", _run_surya_describe(repo, source_root))
 
+    # #3561: this used to fall through to the dataclass default, so every EVM
+    # target reported a definite `missingAuthFunctions: []` that downstream reads
+    # as "every state-changing function is guarded".
+    missing_auth: list[str] = []
+    for f in source_files:
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for fn in evm_missing_auth_functions(text):
+            if fn not in missing_auth:
+                missing_auth.append(fn)
+    limitation = "" if source_files else (
+        "missingAuthFunctions was not computed: no in-scope source file was "
+        "read. Empty is UNKNOWN, not clean"
+    )
+    _log(f"missing-auth functions: {len(missing_auth)}")
+
     return Actors(
         actors=actors,
         trustBoundaries=trust_boundaries,
         authModel=auth_model,
+        missingAuthFunctions=missing_auth,
+        coverageLimitation=limitation,
     )
 
 

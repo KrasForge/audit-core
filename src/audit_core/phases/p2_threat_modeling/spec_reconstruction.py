@@ -892,6 +892,50 @@ def _populate_invariant_expressions(invariants: Invariants) -> Invariants:
 MAX_POWERS_PER_ACTOR = 25
 
 
+#: Words that mark a power as reaching the protocol's price, its money, or its
+#: upgrade authority — the powers a cap must never truncate.
+#:
+#: The cut was a plain source-order slice, so WHICH powers were dropped was
+#: decided by file-walk order rather than by what they can do. On the Mochi
+#: target the walk put `MochiEngine`'s eleven `change*` setters first and pushed
+#: the entire CSSR/adapter surface past the cut: `setPriceSource`,
+#: `setFiatPriceAdapter`, `setLiquiditySource`, `setFeed`, `addKeyCurrency`, …
+#: On a CDP protocol the oracle-configuration authority is the single
+#: highest-leverage privilege — it sets the price every borrow mints against —
+#: and it is exactly what the truncation took. The eleven setters that survived
+#: are important too; they survived by accident. (#3568, #3313)
+_POWER_RISK_WORDS: tuple[tuple[str, int], ...] = (
+    (r"upgrade|implementation|beacon|template|proxy", 5),
+    (r"oracle|price|feed|adapter|source|liquidity|rate|twap", 4),
+    (r"withdraw|transfer|mint|burn|sweep|drain|claim|redeem|treasury|fee", 3),
+    (r"pause|freeze|halt|stop|shutdown|delist|remove|revoke|blacklist", 2),
+)
+_POWER_RISK_RE = tuple(
+    (re.compile(pat, re.IGNORECASE), rank) for pat, rank in _POWER_RISK_WORDS)
+
+
+def power_risk_rank(power: str) -> int:
+    """How much a power reaches, 5 (upgrade) down to 1 (unclassified). Pure.
+
+    The same shape as `privilege_minimization._reach_rank`, keyed on the power
+    name because that is all `actors.json` carries at this point in the phase.
+    A cap that keeps the top 25 by reach is defensible; one that keeps the first
+    25 by filesystem order is not. (#3568)
+    """
+    text = str(power or "")
+    return max((rank for pat, rank in _POWER_RISK_RE if pat.search(text)),
+               default=1)
+
+
+def rank_powers(powers: list) -> list:
+    """*powers* ordered by reach, highest first, ties in source order. Pure.
+
+    Stable, so the ordering within one risk band is still the discovery order a
+    reader can follow back to the tree. (#3568)
+    """
+    return sorted(powers or [], key=lambda p: -power_risk_rank(p))
+
+
 def _contract_of(custody_entry: str) -> str:
     """The contract name from a value-flow custody entry.
 
@@ -1156,8 +1200,18 @@ def _extract_invariants(
         powers = actor.get("powers", [])
         enforced = actor.get("enforcedBy") or {}
         name_slug = name.lower().replace(" ", "-")
+        powers = rank_powers(powers)
         if len(powers) > MAX_POWERS_PER_ACTOR:
-            truncated.append(f"{name} ({len(powers)} powers)")
+            dropped = [str(p) for p in powers[MAX_POWERS_PER_ACTOR:]]
+            # Name the dropped powers, not just the actor and its total: the
+            # limitation was honestly declared and still did not let a reader
+            # tell that the truncation had taken the interesting half. (#3568)
+            truncated.append(
+                f"{name} ({len(powers)} powers; no invariant for "
+                + ", ".join(dropped[:10])
+                + (f" and {len(dropped) - 10} more" if len(dropped) > 10 else "")
+                + ")"
+            )
         for power in powers[:MAX_POWERS_PER_ACTOR]:
             power_slug = str(power).lower().replace(" ", "-")
             # The enforcing modifier is what makes the property checkable: with
@@ -1179,7 +1233,8 @@ def _extract_invariants(
     if truncated:
         coverage_limitation = (
             f"authorization invariants are capped at {MAX_POWERS_PER_ACTOR} per "
-            f"actor; {len(truncated)} actor(s) exceeded it and their remaining "
+            f"actor, keeping the highest-reach powers first; "
+            f"{len(truncated)} actor(s) exceeded it and their remaining "
             f"powers have NO invariant: " + ", ".join(truncated[:8])
             + (" …" if len(truncated) > 8 else "")
         )

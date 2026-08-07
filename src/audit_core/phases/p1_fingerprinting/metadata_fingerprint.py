@@ -647,10 +647,24 @@ def record_fingerprint_coverage(
     clears the key when it is not, so a later re-run against a scope that *does*
     declare an address does not leave a stale excuse behind. Mutates and returns
     *fingerprint*.
+
+    Also appends *field* to ``fingerprintCoverage["stamped"]``. `{}` legitimately
+    means "all five producers reported output" — and it was ALSO what you got
+    when the stamp never ran, because none of the five ``run_*_fingerprint``
+    functions calls this; all ten call sites are in the CLI/MCP wrapper layer. A
+    caller that invokes ``run_abi_fingerprint(...)`` directly — a test, a pack, an
+    orchestrator that bypasses both — got `[]` results and `{}` coverage, so the
+    artefact said "fully covered" when nothing was recorded. With `stamped`, a
+    bare `{}` can only mean "never stamped". (#3566)
     """
     coverage = fingerprint.get("fingerprintCoverage")
     if not isinstance(coverage, dict):
         coverage = {}
+    stamped = coverage.get("stamped")
+    stamped = list(stamped) if isinstance(stamped, list) else []
+    if field not in stamped:
+        stamped.append(field)
+    coverage["stamped"] = sorted(stamped)
     if results:
         coverage.pop(field, None)
     else:

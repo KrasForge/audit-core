@@ -373,10 +373,26 @@ class TestPrivilegeMinimization:
         assert needed[0].enforcedBy == "onlyOwner"
 
     def test_a_tightly_scoped_role_produces_nothing(self) -> None:
-        result = build_privilege_minimization(self.TIGHT, {})
+        result = build_privilege_minimization(
+            self.TIGHT, _matrix(("minter", "mint (src/T.sol)", True)))
         assert result.excessiveGrants == []
         assert result.roles[0].isLeastPrivilege
         assert "already at least privilege" in result.notes
+
+    def test_no_privilege_matrix_is_undecided_not_least_privilege(self) -> None:
+        """`privilegeMatrix` has one producer — `threat_outputs`, the p2
+        CONSOLIDATION step, which runs LAST — so in the documented order this
+        tool always read a threat model that had none, every `blastRadius` came
+        back `[]`, and `needed` is a fixed point by construction (the action
+        model is synthesised from the role's own enforced powers). A single
+        un-timelocked EOA with 35 instant powers including unlimited mint
+        authority read as already minimal. (#3569)"""
+        result = build_privilege_minimization(self.TIGHT, {})
+        assert result.status == "run"
+        assert not result.roles[0].isLeastPrivilege
+        assert "already at least privilege" not in result.notes
+        assert "privilegeMatrix" in result.coverageLimitation
+        assert "UNDECIDED" in result.roles[0].note
 
     def test_a_declared_only_role_is_unverified_not_wholly_excessive(self) -> None:
         # A scope-declared actor has no guard tying any power to it. Reporting

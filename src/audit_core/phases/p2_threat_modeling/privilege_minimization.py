@@ -170,6 +170,16 @@ def build_privilege_minimization(
     for row in _rows(threat_model, "privilegeMatrix"):
         matrix.setdefault(str(row.get("function") or ""), []).append(row)
 
+    # `privilegeMatrix` has exactly one producer — `threat_outputs`, the p2
+    # CONSOLIDATION step, which runs LAST. So in the documented run order this
+    # tool always reads a `threat-model.json` that exists but carries no matrix,
+    # every `blastRadius` comes back `[]`, and the gate does not fire because it
+    # checks file presence and the file is present. On the Mochi target the
+    # matrix written 72 seconds later flagged 7 of 37 rows, `gov | changeMinter`
+    # (canSteal) among them. Same family as #3520: the run order guarantees a
+    # degraded result and the degradation is invisible. (#3569)
+    matrix_absent = not matrix
+
     #: role -> {"actions": {capability: [capability]}, "granted": [...]}, the
     #: shape ``logic.privilege.minimize_all`` consumes.
     spec: dict[str, dict] = {}
@@ -230,8 +240,18 @@ def build_privilege_minimization(
             )
             for capability in granted
         ]
-        over_broad = sorted(result.over_broad) if verified else []
-        if verified:
+        # With no matrix, "needed" is a fixed point by construction: the action
+        # model is synthesised one-to-one from the role's own code-enforced
+        # powers, so `needed == enforced`, `overBroad` is empty and
+        # `isLeastPrivilege` is forced true for exactly the normal case — a role
+        # whose powers are all modifier-guarded. Mochi's `gov` is a single
+        # un-timelocked EOA holding 35 instant powers including `changeMinter`
+        # (unlimited USDM mint authority in one call) and `changeCSSR` (replaces
+        # every price the protocol borrows against), and the pass built to find
+        # over-privilege reported it as already minimal. (#3569, #3510)
+        decidable = verified and not matrix_absent
+        over_broad = sorted(result.over_broad) if decidable else []
+        if decidable:
             for capability in over_broad:
                 excess_candidates.append((
                     _reach_rank(reach[capability]), role, capability,
@@ -245,6 +265,14 @@ def build_privilege_minimization(
                 "would read as excessive. That is a gap in the control-plane scan, "
                 "not a least-privilege result, so no excess is reported here"
             )
+        elif matrix_absent:
+            note = (
+                "threat-model.json carries no privilegeMatrix, so no grant's "
+                "blast radius could be read and no excess can be computed. The "
+                "matrix is written by threat_outputs, which runs after this tool "
+                "in the documented p2 order, so re-run this after it. UNDECIDED, "
+                "not least privilege"
+            )
         elif not over_broad:
             note = "every granted capability is required by a code-enforced path"
         roles.append(RoleMinimization(
@@ -257,7 +285,7 @@ def build_privilege_minimization(
             overBroad=over_broad,
             removableEscalation=(
                 sorted(result.removable_escalation) if verified else []),
-            isLeastPrivilege=verified and not over_broad,
+            isLeastPrivilege=decidable and not over_broad,
             note=note,
         ))
 
@@ -295,11 +323,26 @@ def build_privilege_minimization(
             f"grants are UNKNOWN rather than least-privilege: "
             + ", ".join(unverified)
         )
-    if verified_roles and not excessive:
+    # That sentence is correct engineering practice applied to an UN-COMPUTED
+    # field when the matrix is absent, which converts a missing input into an
+    # affirmative safety claim about the most over-privileged thing in the
+    # target. It is only said when the verdict was actually decidable. (#3569)
+    if verified_roles and not excessive and not matrix_absent:
         notes += (
             ". Every code-enforced role is already at least privilege, which is "
             "a result and not an absence"
         )
+    limitation = ""
+    if matrix_absent:
+        limitation = (
+            "threat-model.json carries no privilegeMatrix, so every grant's "
+            "blastRadius is empty and no excess could be computed. The matrix is "
+            "written by threat_outputs, which runs after this tool in the "
+            "documented p2 order. Re-run privilege_minimization after "
+            "threat_outputs. Until then every role is UNDECIDED, not least "
+            "privilege"
+        )
+        notes += ". " + limitation
 
     return PrivilegeMinimization(
         status="run",
@@ -307,6 +350,7 @@ def build_privilege_minimization(
         roles=roles,
         excessiveGrants=excessive,
         unverifiedRoles=unverified,
+        coverageLimitation=limitation,
         notes=notes,
     )
 

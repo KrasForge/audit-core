@@ -598,9 +598,83 @@ def _collect_source_files(repo: Path, source_root: Path | None = None) -> list[P
 
 # ── build dependencies list ─────────────────────────────────────────────────
 
+#: npm package name → the `_DEP_DEFS` display names it provides.
+#:
+#: The two halves of a dependency reached the artefact as disconnected entries.
+#: `_DEP_DEFS` names are DISPLAY names ("OpenZeppelin AccessControl", "Uniswap
+#: V2"); an npm package is named `@openzeppelin/contracts`. The lookup is exact
+#: name equality, so no npm package name can ever equal a `_DEP_DEFS.name` —
+#: `bugFamilies` was structurally always `[]` for an npm-seeded entry, and
+#: `files` always `[]` for the same reason, while the SAME library detected from
+#: source landed under a second key with files and no npm identity. Version was
+#: never the cause. (#3564)
+_NPM_TO_DEP_DEFS: dict[str, tuple[str, ...]] = {
+    "@openzeppelin/contracts": (
+        "OpenZeppelin AccessControl", "OpenZeppelin ReentrancyGuard",
+        "OpenZeppelin Pausable", "MerkleProof", "EIP-712 / Permit",
+        "Proxy (UUPS)", "Proxy (Transparent)", "Proxy (Beacon)", "ERC-4626",
+    ),
+    "@openzeppelin/contracts-upgradeable": (
+        "OpenZeppelin AccessControl", "OpenZeppelin ReentrancyGuard",
+        "OpenZeppelin Pausable", "Proxy (UUPS)", "Proxy (Transparent)",
+        "Proxy (Beacon)",
+    ),
+    "@chainlink/contracts": ("Chainlink",),
+    "@chainlink/contracts-ccip": ("Chainlink CCIP",),
+    "@pythnetwork/pyth-sdk-solidity": ("Pyth",),
+    "@redstone-finance/evm-connector": ("Redstone",),
+    "@uniswap/v2-core": ("Uniswap V2",),
+    "@uniswap/v2-periphery": ("Uniswap V2",),
+    "@uniswap/v3-core": ("Uniswap V3",),
+    "@uniswap/v3-periphery": ("Uniswap V3",),
+    "@balancer-labs/v2-interfaces": ("Balancer",),
+    "@aave/core-v3": ("Aave",),
+    "@aave/protocol-v2": ("Aave",),
+    "@layerzerolabs/solidity-examples": ("LayerZero",),
+    "@hyperlane-xyz/core": ("Hyperlane",),
+    "@wormhole-foundation/wormhole-solidity-sdk": ("Wormhole",),
+    "@morpho-org/morpho-blue": ("Morpho",),
+    "solmate": ("ERC-4626",),
+    "@solidstate/contracts": ("Proxy (Diamond/EIP-2535)",),
+}
+
+
+def bug_families_for_npm(name: str) -> list[str]:
+    """The bug families an npm package brings in. Pure. (#3564)"""
+    families: list[str] = []
+    for display in _NPM_TO_DEP_DEFS.get(name, ()):
+        d = next((x for x in _DEP_DEFS if x.name == display), None)
+        for bf in (d.bugFamilies if d else ()):
+            if bf not in families:
+                families.append(bf)
+    return families
+
+
+def _resolved_versions(repo: Path) -> dict[str, str]:
+    """Package name → the version actually installed, across every project root.
+
+    `_read_lib_package` already reads this; it only ever fed a `< fixed_in`
+    advisory comparison whose output went to a raw text file. (#3564)
+    """
+    out: dict[str, str] = {}
+    roots = [repo]
+    try:
+        from audit_core.phases.p0_scoping.scope_recon import project_roots
+        roots = project_roots(repo) or [repo]
+    except Exception:  # pragma: no cover - defensive, never blocks the scan
+        pass
+    for root in roots:
+        for sub in _vendored_package_dirs(root):
+            name, version = _read_lib_package(sub)
+            if name and version and name not in out:
+                out[name] = version
+    return out
+
+
 def _build_dependencies(
     scan_results: list[_FileScanResult],
     scope_deps: list[dict],
+    resolved: dict[str, str] | None = None,
 ) -> list[Dependency]:
     """Assemble dependency list from scan results, merging files per dep."""
     dep_map: dict[str, Dependency] = {}
@@ -617,10 +691,16 @@ def _build_dependencies(
             bug_families = list(sd.get("bugFamilies") or [])
             if not bug_families and dep_def:
                 bug_families = list(dep_def.bugFamilies)
+            # The npm↔display alias, so an `@openzeppelin/contracts` entry can
+            # reach the registry it could never match by name. (#3564)
+            if not bug_families:
+                bug_families = bug_families_for_npm(name)
             dep_map[name] = Dependency(
                 name=name,
                 type=sd.get("type", "") or (dep_def.type if dep_def else ""),
                 bugFamilies=bug_families,
+                declaredRange=str(sd.get("version") or ""),
+                resolved=resolved.get(name, "") if resolved else "",
             )
 
     # Build from scan results
@@ -638,6 +718,20 @@ def _build_dependencies(
             if dep_name in dep_map:
                 if res.path not in dep_map[dep_name].files:
                     dep_map[dep_name].files.append(res.path)
+
+    # The npm-declared half carries the identity and version; the source-detected
+    # half carries the files. Cross the alias so the npm entry names the files
+    # its own library was imported in, instead of the artefact shipping two
+    # disconnected entries for one dependency. (#3564)
+    for npm_name, displays in _NPM_TO_DEP_DEFS.items():
+        entry = dep_map.get(npm_name)
+        if entry is None:
+            continue
+        for display in displays:
+            other = dep_map.get(display)
+            for f in (other.files if other else ()):
+                if f not in entry.files:
+                    entry.files.append(f)
 
     return sorted(dep_map.values(), key=lambda d: d.name)
 
@@ -943,7 +1037,7 @@ def run_dependency_scan(
     # TypeError, aborting Phase 1.2.4 instead of degrading — the same
     # present-but-null class already guarded for ``target`` above. (#3017)
     scope_deps = scope.get("dependencies") or []
-    deps = _build_dependencies(scan_results, scope_deps)
+    deps = _build_dependencies(scan_results, scope_deps, _resolved_versions(repo))
 
     # Collect OZ imports for raw output
     oz_imports = _collect_oz_imports(scan_results)

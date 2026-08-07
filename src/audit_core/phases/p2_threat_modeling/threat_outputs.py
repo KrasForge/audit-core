@@ -47,6 +47,20 @@ _DANGEROUS_POWER_KEYWORDS: dict[str, tuple[bool, bool, bool]] = {
     "setprice": (True, False, False),
     "setoracle": (True, False, False),
     "blacklist": (False, True, False),
+    # Oracle/price-source authority beyond the two literal spellings. On a CDP
+    # protocol this is the highest-leverage privilege there is: it sets the price
+    # every borrow mints against. `changeCSSR` — which swaps Mochi's ENTIRE price
+    # feed in one call — came back canSteal/canFreeze/canBrick all false, and
+    # `setPriceSource` matched only because `setprice` happens to be a prefix of
+    # it. (#3569)
+    "cssr": (True, False, False),
+    "pricesource": (True, False, False),
+    "priceadapter": (True, False, False),
+    "pricefeed": (True, False, False),
+    "setfeed": (True, False, False),
+    "liquiditysource": (True, False, False),
+    "delistadapter": (True, True, False),
+    "setadapter": (True, False, False),
 }
 
 # Some dangerous keywords are substrings of *non*-dangerous powers; a negative

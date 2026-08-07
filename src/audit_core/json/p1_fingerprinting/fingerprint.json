@@ -12,10 +12,14 @@
   },
   "compiler": {
     "versions": [],
-    "optimizer": { "enabled": false, "runs": 0 },
+    "optimizer": {
+      "enabled": false,
+      "runs": 0
+    },
     "viaIR": false
   },
   "upgradeModel": "",
+  "primaryContract": "",
   "ercsDetected": [],
   "assemblyUsed": false,
   "dependencies": [],
@@ -38,7 +42,9 @@
     "untestedPaths": [],
     "bulloakTreeFiles": 0,
     "bulloakMissingBranches": [],
-    "formalSpecs": []
+    "formalSpecs": [],
+    "testsByFramework": {},
+    "coverageLimitation": ""
   },
   "metadataFingerprints": [],
   "selectorFingerprints": [],
