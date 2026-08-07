@@ -784,6 +784,9 @@ def build_briefing(
     zk_provenance: dict | None = None,
     monotonicity: dict | None = None,
     scope: dict | None = None,
+    #: How many in-scope sources the structural walk actually read. `None` when
+    #: the caller did not measure it. (#3525)
+    sourcesRead: int | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
@@ -881,6 +884,15 @@ def build_briefing(
     }
 
     notes: list[str] = []
+    if sourcesRead == 0:
+        notes.append(
+            "the structural walk read 0 in-scope source files, so "
+            "structuralFacts is 0 by construction rather than by analysis. This "
+            "is the tool's only independent contribution -- everything else is "
+            "pass-through aggregation -- so with it empty the briefing is a "
+            "router, not an analyser. Check scope.json inScope against the "
+            "paths the sources actually live under (#3499, #3514)."
+        )
     if not facts and not wired:
         notes.append(
             "no structural fact fired and no upstream artifact contributed, so the "
@@ -998,6 +1010,9 @@ def build_briefing(
         "profitabilitySeeds": profitability_seeds(adversary),
         "summary": {
             "factCount": len(facts),
+            # `structuralFacts: 0` from 15 files and from 0 files are very
+            # different results, and were indistinguishable. (#3525)
+            "sourcesRead": sourcesRead,
             "factKinds": dict(sorted(kinds.items())),
             "lanesBriefed": [e["lane"] for e in lanes if e["leadCount"]],
             # Every lane the briefing could have addressed, so "this lane got
@@ -1013,6 +1028,10 @@ def build_briefing(
         # digest truncates: a briefing built without its same-phase feeds is
         # DEGRADED, and an empty lane in it is not a recorded N/A. (#3520)
         "coverageLimitation": (
+            "the structural walk read 0 in-scope source files: structuralFacts "
+            "is 0 by construction, not by analysis. Check scope.json inScope "
+            "against where the sources live (#3499, #3514)."
+            if sourcesRead == 0 else
             "built without " + ", ".join(missing_same_phase)
             + " (p4 artifacts produced later in this phase). An empty lane here "
             "is UNDECIDED, not 'no surface': re-run lane_briefing after "
@@ -1031,26 +1050,24 @@ class _Sources:
 
 
 def collect_sources(repo: Path, scope: dict | None) -> list[tuple[str, str]]:
-    """Read the in-scope Solidity sources as ``(rel, text)``."""
-    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
-        _collect_source_files,
-    )
+    """Read the in-scope Solidity sources as ``(rel, text)``.
 
-    in_scope = [
-        s for s in ((scope or {}).get("inScope") or []) if isinstance(s, str) and s
-    ]
-    out_scope = [
-        s for s in ((scope or {}).get("outOfScope") or []) if isinstance(s, str) and s
-    ]
+    Routed through :func:`sol_scope.select_sol_sources`, the one selector that
+    applies the whole scope rule including the ``inScope`` override. The private
+    p1 walk this used before dropped every `test/` path BEFORE the scope was
+    consulted, so on a project whose contracts live under `test/` the structural
+    walk read 0 files and reported `structuralFacts: 0` — indistinguishable from
+    having read 15 and found nothing. The walk is this tool's only independent
+    contribution; everything else is pass-through aggregation, so with it at
+    zero `lane_briefing` is a router, not an analyser. (#3499, #3514, #3525)
+    """
+    from audit_core.sol_scope import select_sol_sources
+
     acc = _Sources()
-    for f in _collect_source_files(repo):
-        rel = str(f.relative_to(repo))
-        if in_scope and not any(rel.startswith(s) for s in in_scope):
-            continue
-        if any(rel.startswith(s) for s in out_scope):
-            continue
+    for rel in select_sol_sources(Path(repo), scope).files:
         try:
-            acc.rows.append((rel, f.read_text(errors="replace")))
+            acc.rows.append(
+                (rel, (Path(repo) / rel).read_text(errors="replace")))
         except OSError:
             continue
     return acc.rows
@@ -1085,7 +1102,12 @@ def run_lane_briefing(
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
     _log("deriving lane briefing from source + upstream artifacts")
-    facts = extract_structural_facts(collect_sources(repo, scope))
+    sources = collect_sources(repo, scope)
+    facts = extract_structural_facts(sources)
+    # `structuralFacts: 0` from 15 files and from 0 files are very different
+    # results and were indistinguishable. Report what the walk actually read.
+    # (#3525)
+    _log(f"structural walk read {len(sources)} in-scope source file(s)")
     model = build_protocol_model(
         fingerprint=fingerprint, actors=actors, value_flow=value_flow,
         policies=policies, recon=recon,
@@ -1105,6 +1127,7 @@ def run_lane_briefing(
         scope=scope,
         zk_provenance=zk_provenance,
         monotonicity=monotonicity,
+        sourcesRead=len(sources),
     )
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "

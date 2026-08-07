@@ -6199,6 +6199,15 @@ class ReviewPrep(_Artefact):
     gasPatterns: list[GasPattern] = field(default_factory=list)
     synthesisLeads: list[dict] = field(default_factory=list)
     laneRouting: LaneRouting = field(default_factory=lambda: LaneRouting())
+    #: Why the work queue below is not this target's. The p4C finding-proposals
+    #: path takes its ENTIRE queue from `synthesisLeads`; with that field empty
+    #: the queue silently became the generic 12-objective checklist, containing
+    #: nothing about this target, and `synthesisLeads: 0` was the only trace —
+    #: which reads as "p3 found no leads worth carrying forward". On the target
+    #: that surfaced this, p3 had produced 25 triaged true positives including
+    #: the audit's Critical, and none of them reached the proposals path.
+    #: (#3524)
+    coverageLimitation: str = ""
     notes: str = ""
 
 

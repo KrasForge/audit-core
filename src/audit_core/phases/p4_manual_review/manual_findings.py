@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
-from audit_core.exploit_chaining import canonical_severity
+from audit_core.exploit_chaining import SEVERITY_ALIASES, canonical_severity
 from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
@@ -381,6 +381,49 @@ def _overlay(model_cls: type, supplied: dict, *, fid: str, is_new: bool) -> dict
 
 
 
+
+#: The severity ladder every recorder writes onto. p7 keys off it, so a value
+#: outside the enum is a data error, not free-form text.
+_SEVERITY_LADDER: tuple[str, ...] = (
+    "critical", "high", "medium", "low", "informational",
+)
+
+#: Off-ladder labels a lane may legitimately record: they are NOT tiers, and
+#: promoting them onto the ladder would be worse than leaving them visible.
+_OFF_LADDER: frozenset[str] = frozenset({"qa", "gas", "invalid", "undetermined"})
+
+
+def _validated_severity(severity: str | None) -> str | None:
+    """*severity* folded to its canonical spelling. Raises on a typo. (#3523)
+
+    The recorders are the SINGLE write path for a finding, so normalising here
+    eliminates the whole class at one site for every current and future lane
+    agent. Eight lane specialists write through them, each making an independent
+    choice about capitalisation, and `Info` vs `Informational` is a genuine
+    ambiguity -- both are natural and nothing at the write path said which is
+    canonical. One engagement produced 30 `validate` warnings that way, from
+    `Critical`/`High`/`Medium`/`Low`/`Info`/`Informational` in mixed case.
+
+    The alternative -- telling each of the ten lane agents the exact casing --
+    is the arrangement that produced the 30 warnings, and it regresses the
+    moment a new lane is added.
+
+    Raising on an unmatched value is as load-bearing as the folding: silent
+    acceptance is why this reached `validate` at all, thirty findings later.
+    """
+    if severity is None:
+        return None
+    label = canonical_severity(severity)
+    if not label or label in _SEVERITY_LADDER or label in _OFF_LADDER:
+        return label
+    raise ValueError(
+        f"severity {severity!r} is not on the ladder. Accepted: "
+        + ", ".join(_SEVERITY_LADDER)
+        + " (aliases are folded: " + ", ".join(sorted(SEVERITY_ALIASES)) + ")"
+        + ", or an off-ladder label: " + ", ".join(sorted(_OFF_LADDER))
+    )
+
+
 def add_finding(
     output_dir: Path,
     *,
@@ -475,7 +518,7 @@ def _add_finding_locked(
         # certified every one of them, and p7's ladder then rejected `info`
         # outright -- so four findings graded at the lowest VALID tier were
         # handled like the non-payable `qa`/`invalid` labels. (#3450)
-        "severity": canonical_severity(severity) if severity is not None else None,
+        "severity": _validated_severity(severity),
         "title": title,
         "file": file,
         "line": line,
@@ -557,7 +600,8 @@ def _add_suspicious_site_locked(
 
     supplied = {
         "file": file, "function": function, "reason": reason, "lane": lane,
-        "severity": severity, "hypothesis": hypothesis, "riskCluster": riskCluster,
+        "severity": _validated_severity(severity),
+        "hypothesis": hypothesis, "riskCluster": riskCluster,
     }
 
     # Idempotency: the same (file, function, reason) site updates in place. (#1084)
@@ -656,7 +700,8 @@ def _promote_to_exploit_candidate_locked(
 
     supplied = {
         "findingId": findingId, "lane": lane, "title": title,
-        "severity": severity, "attackPath": attackPath, "readyForPoc": readyForPoc,
+        "severity": _validated_severity(severity),
+        "attackPath": attackPath, "readyForPoc": readyForPoc,
     }
 
     # Idempotency: never promote the same findingId twice — update in place.

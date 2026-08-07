@@ -7140,10 +7140,16 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     fd = _load_json(None, fd_path, None, "fork-delta.json") or None
     tm = _load_json(None, tm_path, None, "threat-model.json") or None
 
+    # The synthesis artefact is the ranking step, not the data: fall back to
+    # the triaged findings rather than a generic checklist. (#3524)
+    sa = _load_json(
+        None, output_dir / "p3_automated_triage" / "static-analysis.json",
+        None, "static-analysis.json",
+    )
     result = run_automated_review_prep(
         repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp,
-        graph_analysis=ga, phase3_synthesis=syn, fork_delta=fd, threat_model=tm,
-        environment=env, scope=scope,
+        graph_analysis=ga, phase3_synthesis=syn, static_analysis=sa,
+        fork_delta=fd, threat_model=tm, environment=env, scope=scope,
     )
 
     out_path = p4_dir / "review-prep.json"

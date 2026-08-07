@@ -382,7 +382,7 @@ def test_add_suspicious_site_idempotent(tmp_path: Path) -> None:
     result = add_suspicious_site(tmp_path, file="V.sol", function="f", reason="r",
                                  severity="High")
     assert len(result.sites) == 1
-    assert result.sites[0].severity == "High"
+    assert result.sites[0].severity == "high"   # folded at the write path (#3523)
 
 
 def test_add_untested_invariant_idempotent(tmp_path: Path) -> None:
@@ -537,8 +537,10 @@ def test_partial_re_add_preserves_sites_candidates_and_invariants(tmp_path: Path
         severity="Critical",
     )
     site = json.loads((tmp_path / "suspicious-sites.json").read_text())["sites"][0]
+    # Severity is folded at the write path, so eight lane agents cannot produce
+    # eight spellings of one tier. (#3523)
     assert (site["severity"], site["lane"], site["hypothesis"]) == (
-        "Critical", "4.2", "drain",
+        "critical", "4.2", "drain",
     )
 
     promote_to_exploit_candidate(
@@ -548,7 +550,7 @@ def test_partial_re_add_preserves_sites_candidates_and_invariants(tmp_path: Path
     promote_to_exploit_candidate(tmp_path, findingId="F-001", severity="Critical")
     cand = json.loads((tmp_path / "exploit-candidates.json").read_text())["candidates"][0]
     assert (cand["severity"], cand["title"], cand["attackPath"], cand["readyForPoc"]) == (
-        "Critical", "Drain", "deposit→withdraw", True,
+        "critical", "Drain", "deposit→withdraw", True,
     )
 
     add_untested_invariant(

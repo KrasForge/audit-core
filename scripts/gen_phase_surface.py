@@ -99,7 +99,9 @@ def _build() -> str:
         cli = _NAME_MAP.get(tool, tool.replace("_", "-"))
         if cli not in cli_names:
             cli = ""
-        rows.append((tool, cli, _phase_of_group(group)))
+        # `gate_phase`, not the group: the ORDER gate takes the earliest
+        # phase a multi-phase tool may legitimately run in. (#3522)
+        rows.append((tool, cli, mcp_phases.gate_phase(tool, group)))
         if group.startswith("p3-scan:"):
             scan_tools.append(tool)
 
