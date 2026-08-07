@@ -192,3 +192,82 @@ class TestScopeReconRecordsTheGap:
         # silent gap when it was not read.
         assert "UNKNOWN, not clean" in scope.notes
         assert scope.completeness < 1.0
+
+
+class TestPriorFixesReachTheReviewQueue:
+    """#3493 item 6 — the highest-value use of prior-audit data.
+
+    A fix is applied by a human under time pressure to the sites they happened
+    to think of, so the question worth asking is not "does this bug still
+    exist" but "did the fix reach everywhere the bug did". On the target that
+    prompted this, one prior Medium's remediation shipped to two of three
+    adapters; another added the recommended fee ceiling and never bounded the
+    ceiling itself; a third's second recommendation was never implemented.
+    """
+
+    KNOWN = {"knownIssues": [
+        {"id": "TEM-1", "title": "Function deposit mints more tokens than it should",
+         "severity": "medium", "status": "fixed",
+         "source": "https://x/report.pdf", "note": "fix reference: #310"},
+        {"id": "TEM-2", "title": "Lack of reentrancy protection mechanisms",
+         "severity": "medium", "status": "fixed"},
+        {"id": "TEM-3", "title": "Pool owner can set arbitrary fees",
+         "severity": "medium", "status": "acknowledged"},
+    ]}
+
+    def test_only_the_fixed_findings_become_leads(self):
+        from audit_core.phases.p4_manual_review.lane_briefing import (
+            incomplete_fix_leads,
+        )
+
+        leads = incomplete_fix_leads(self.KNOWN)
+        # TEM-3 is acknowledged-and-unfixed: a limitation the client already
+        # accepted, not a candidate regression.
+        assert [lead["factIds"][0] for lead in leads] == ["TEM-1", "TEM-2"]
+
+    def test_each_lead_routes_to_the_lane_that_can_check_it(self):
+        from audit_core.phases.p4_manual_review.lane_briefing import (
+            incomplete_fix_leads,
+        )
+
+        by_id = {
+            lead["factIds"][0]: lead for lead in incomplete_fix_leads(self.KNOWN)
+        }
+        assert by_id["TEM-1"]["lane"] == "accounting"
+        assert by_id["TEM-2"]["lane"] == "reentrancy-composition"
+
+    def test_the_question_asks_about_coverage_of_the_fix_not_the_bug(self):
+        from audit_core.phases.p4_manual_review.lane_briefing import (
+            incomplete_fix_leads,
+        )
+
+        lead = incomplete_fix_leads(self.KNOWN)[0]
+        assert "EVERY site" in lead["question"]
+        assert "itself bounded" in lead["question"]
+        assert "regression" in lead["why"]
+        # The fix reference travels so the reviewer can read the diff.
+        assert "#310" in lead["why"]
+        assert lead["evidence"][0]["file"] == "https://x/report.pdf"
+
+    def test_no_known_issues_yields_no_leads(self):
+        from audit_core.phases.p4_manual_review.lane_briefing import (
+            incomplete_fix_leads,
+        )
+
+        assert incomplete_fix_leads(None) == []
+        assert incomplete_fix_leads({}) == []
+        assert incomplete_fix_leads({"knownIssues": "malformed"}) == []
+
+    def test_they_reach_the_briefing_through_scope(self, tmp_path):
+        from audit_core.phases.p4_manual_review.lane_briefing import (
+            build_briefing,
+        )
+
+        briefing = build_briefing([], {}, scope=self.KNOWN)
+        routed = [
+            lead
+            for lane in briefing.get("laneBriefings") or []
+            for lead in (lane.get("leads") or [])
+            if str(lead.get("factKind")) == "prior-audit-fix"
+        ]
+        assert {lead["factIds"][0] for lead in routed} == {"TEM-1", "TEM-2"}
