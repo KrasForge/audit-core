@@ -210,13 +210,13 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p0_scoping", "sbom.json"): Sbom,
     ("p1_fingerprinting", "erc-compliance.json"): ErcComplianceMatrix,
     ("p1_fingerprinting", "graph-analysis.json"): GraphAnalysis,
-    ("p1_fingerprinting", "known-exploit-matches.json"): KnownExploitReport,
+    ("p3_automated_triage", "known-exploit-matches.json"): KnownExploitReport,
     ("p1_fingerprinting", "storage-layout-diff.json"): StorageLayoutDiffReport,
     ("p1_fingerprinting", "value-flow-completeness.json"): ValueFlowCompleteness,
     ("p2_threat_modeling", "assumption-liveness.json"): AssumptionLivenessReport,
     ("p2_threat_modeling", "attack-scenarios.json"): AttackScenarios,
     ("p2_threat_modeling", "config-interactions.json"): ConfigInteractionReport,
-    ("p2_threat_modeling", "correlation.json"): Correlation,
+    ("p3_automated_triage", "correlation.json"): Correlation,
     ("p2_threat_modeling", "cross-instance-invariants.json"): CrossInstanceInvariants,
     ("p2_threat_modeling", "expected-policies.json"): ExpectedPolicies,
     ("p2_threat_modeling", "message-catalog.json"): MessageCatalog,
@@ -285,6 +285,10 @@ _NO_MODEL = {
     #
     # Their templates document the real persisted shape, which is what
     # `validate` checks. (#3313)
+    # The end-of-phase-3 consolidation: `run_phase3_synthesis` assembles a
+    # plain dict from ~20 cross-artefact helpers rather than returning a
+    # model, so the template documents that persisted shape. (#3482)
+    ("p3_automated_triage", "phase3-synthesis.json"),
     ("p6_exploit_development", "refutations-applied.json"),
     ("p9_remediation", "rootcause-verdicts-applied.json"),
     ("p1_fingerprinting", "composability.json"),

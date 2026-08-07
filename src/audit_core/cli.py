@@ -12,7 +12,7 @@ from typing import Any
 
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
-from audit_core.phase_inputs import load_phase_artifacts
+from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
 
 DEFAULT_OUTPUT_DIR = "audit-output"
@@ -3907,9 +3907,55 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(triage_path,
-          _stamped("triage_output", output_dir, result.to_dict()),
-          markdown=getattr(args, "markdown", False))
+    stamp = _stamped("triage_output", output_dir, result.to_dict())
+    _emit(triage_path, stamp, markdown=getattr(args, "markdown", False))
+
+    # `triage.json` is written FIRST and the synthesis is best-effort after it:
+    # the queue is the artifact p4 cannot proceed without, and a synthesis that
+    # raises on an odd upstream must not take it down. (#3482)
+    _run_phase3_synthesis(output_dir, result.to_dict(), stamp)
+
+
+def _run_phase3_synthesis(
+    output_dir: Path, triage: dict, stamp: dict,
+) -> None:
+    """Write ``phase3-synthesis.json`` beside ``triage.json``. (#3482)
+
+    Shared by the CLI handler and the MCP tool so the two cannot drift; the
+    parity test checks the declared filenames appear in each handler, not that
+    they read them the same way, and this producer has seven of them.
+
+    The gate stamp is carried onto the synthesis as well as onto
+    ``triage.json``. That is what keeps this fix from being worse than the bug:
+    a synthesis built on absent upstreams would otherwise ship
+    ``reviewPriorityQueue: []``, `review_workspace` would stop degrading, and
+    `prepare_finding_proposals` would take an empty queue as authoritative
+    instead of saying it had none. ``artifact_incompleteness`` propagates the
+    stamp, so an incomplete synthesis still reaches p4 as incomplete.
+    """
+    from audit_core.phases.p3_automated_triage.triage_output import (
+        run_phase3_synthesis,
+    )
+
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p3 = output_dir / "p3_automated_triage"
+    synthesis = run_phase3_synthesis(
+        triage,
+        _read_json_or_none(p3 / "static-analysis.json") or {},
+        _read_json_or_none(p3 / "known-exploit-matches.json") or {},
+        _read_json_or_none(p3 / "coverage-analysis.json") or {},
+        _read_json_or_none(p2 / "threat-model.json") or {},
+        _read_json_or_none(p2 / "invariants.json") or {},
+        _read_json_or_none(p1 / "value-flow.json") or {},
+        graph_analysis=_read_json_or_none(p1 / "graph-analysis.json"),
+        output_dir=p3,
+    )
+    if INCOMPLETE_KEY in stamp:
+        synthesis[INCOMPLETE_KEY] = stamp[INCOMPLETE_KEY]
+    # `run_phase3_synthesis` already wrote the artifact; re-emit so the stamp
+    # lands and so the file goes through the same writer as every other one.
+    _emit(p3 / "phase3-synthesis.json", synthesis, markdown=False)
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -7149,7 +7195,9 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         # (#3316-#3319, #3324, #3368, #3370, #3377, #3378, #3391, #3396)
         surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
         async_composition=_read_json_or_none(p4 / "async-composition.json"),
-        known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
+        known_exploits=_read_json_or_none(
+            output_dir / "p3_automated_triage" / "known-exploit-matches.json",
+        ),
         adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
         taint=_read_json_or_none(
             output_dir / "p3_automated_triage" / "taint.json",

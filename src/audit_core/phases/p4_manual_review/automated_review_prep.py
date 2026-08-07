@@ -2230,8 +2230,12 @@ def _synthesis_lead_note(phase3_synthesis: dict | None, leads: list) -> str:
         return ""
     if not phase3_synthesis:
         return (
+            # `triage-synthesis` never existed as a subcommand or a tool, so an
+            # operator following this instruction had nothing to run -- and
+            # nothing else produced the artifact either, which is why the
+            # message fired on every run. `triage-output` writes it now. (#3482)
             "synthesisLeads is empty because p3_automated_triage/"
-            "phase3-synthesis.json was not read: run `triage-synthesis` first. "
+            "phase3-synthesis.json was not read: run `triage-output` first. "
             "The p4C finding-proposals path takes its whole work-queue from "
             "this field, so it has nothing to do. This is UNKNOWN about what "
             "needs reviewing, not a target with no leads"

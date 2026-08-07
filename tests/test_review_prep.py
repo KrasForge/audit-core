@@ -2771,7 +2771,12 @@ class TestAnEmptySynthesisLeadsSaysWhy:
     def test_an_absent_upstream_names_the_producer(self):
         note = self._note(None, [])
         assert "phase3-synthesis.json" in note
-        assert "triage-synthesis" in note
+        # `triage-output`, the command that actually writes it. The note used
+        # to name `triage-synthesis`, which was neither a subcommand nor an MCP
+        # tool -- and nothing else produced the artifact either, so this branch
+        # fired on every run and the instruction led nowhere. (#3482)
+        assert "triage-output" in note
+        assert "triage-synthesis" not in note
         assert "UNKNOWN" in note
 
     def test_an_empty_queue_is_distinguished_from_a_wiring_break(self):

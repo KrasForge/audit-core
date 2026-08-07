@@ -1,0 +1,51 @@
+{
+  "meta": {
+    "date": "",
+    "triageStats": {
+      "confirmedLeads": 0,
+      "suspicious": 0,
+      "dismissed": 0,
+      "extraReviewTargets": 0
+    }
+  },
+  "reviewPriorityQueue": [],
+  "auditSynopsis": {
+    "confirmedCount": 0,
+    "suspiciousCount": 0,
+    "dismissedCount": 0,
+    "clusterCoverage": {},
+    "clusterCoverageRate": 0.0,
+    "hypothesisValidationRate": 0.0,
+    "invariantsThreatened": 0,
+    "topPriorityEntries": [],
+    "highConfKexMatches": [],
+    "blindSpotClusters": [],
+    "unvalidatedHypotheses": 0,
+    "specDriftConfirmed": 0
+  },
+  "unvalidatedHypotheses": [],
+  "uncoveredRiskClusters": [],
+  "attackTreeCoverage": {},
+  "specDriftCorrelations": [],
+  "custodyLeadCrossRef": [],
+  "threatenedInvariants": [],
+  "prioritizedExploitMatches": [],
+  "uncoveredCustodyContracts": [],
+  "bytecodeCrossRef": [],
+  "metamorphicCustodyRisks": [],
+  "dangerousOpcodeInCustody": [],
+  "upgradeDiffRisks": [],
+  "highEntropyContracts": [],
+  "transientStorageRisks": [],
+  "deadCodeInCustody": [],
+  "gasCliffFunctions": [],
+  "cfgHotspotsWithTriage": [],
+  "hookCustodyRisks": [],
+  "taintedFlowsToCustody": [],
+  "roReentrancyWithTriage": [],
+  "externalCallCycles": [],
+  "unprotectedFanInCustody": [],
+  "taintFlowsCorroborated": [],
+  "deadCodeSecurityContext": [],
+  "notes": ""
+}

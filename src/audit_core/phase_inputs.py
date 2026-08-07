@@ -243,7 +243,17 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      required=True, produced_by="value-flow-scan"),
             Artifact("recon", "p1_fingerprinting", "recon.json",
                      required=True, produced_by="doc-recon"),
-            Artifact("known_exploits", "p1_fingerprinting",
+            # p3, not p1. `known_exploit_matcher` lives under
+            # `p3_automated_triage/`, its docstring says it produces this, both
+            # entrypoints write it there and `phase_surface` tags the tool p3 --
+            # every signal agreed except the three places that READ it, which
+            # agreed with each other and were all wrong. So `lane_briefing`
+            # recorded it `missingUpstream` on every run and shipped
+            # `priorArtAppendix: []`, which reads as "no historical exploit
+            # resembles this protocol" rather than "the file was looked for in
+            # the wrong directory". Nothing has ever written the p1 path, so
+            # there is no back-compat read to keep. (#3483)
+            Artifact("known_exploits", "p3_automated_triage",
                      "known-exploit-matches.json",
                      required=True, produced_by="known-exploits"),
             Artifact("policies", "p2_threat_modeling", "expected-policies.json",
@@ -490,9 +500,17 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
                      required=True, produced_by="return-value-assumptions"),
             Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
                      required=True, produced_by="value-flow-scan"),
+            # `token-compatibility-matrix`, not `token-compatibility`: the
+            # latter is not a subcommand, and this string is printed to an
+            # operator as `audit-core <cmd> <repo>` when the gate trips. The
+            # other declaration of this same artifact (the `matrix` one-of
+            # group, #3400) already had it right. Naming a command that does
+            # not exist is worse than naming none -- it sends the reader to a
+            # dead end instead of to the docs. Found by the registry
+            # consistency test, not reported. (#3482)
             Artifact("token_compatibility", "p1_fingerprinting",
                      "token-compatibility.json",
-                     required=True, produced_by="token-compatibility"),
+                     required=True, produced_by="token-compatibility-matrix"),
             Artifact("assumption_liveness", "p2_threat_modeling",
                      "assumption-liveness.json",
                      required=True, produced_by="assumption-liveness"),
@@ -630,6 +648,43 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         artifacts=(
             Artifact("correlation", "p3_automated_triage", "correlation.json",
                      required=True, produced_by="correlate"),
+            # The seven inputs of `run_phase3_synthesis`, which this producer
+            # now also runs. It was written, tested and fixed once (#2596 made
+            # it write the real artifact rather than only a `raw/` digest) and
+            # called from nowhere -- `grep run_phase3_synthesis src/` returned
+            # its own `def` and nothing else. So `phase3-synthesis.json` could
+            # never exist, `review_workspace` degraded on every run, and p4C's
+            # `prepare_finding_proposals` fell back to the generic 12-objective
+            # checklist: 40 tasks pointing at no located loci. (#3482)
+            #
+            # Wired into `triage-output` rather than given its own subcommand
+            # because that makes it a DATA dependency instead of a process
+            # step: p4 already requires `triage.json`, so whatever produces
+            # that now produces the synthesis too. A separate tool would be
+            # enforced only by phase reconciliation, and the run that reported
+            # this closed p3 at 88/92 with four tools waived -- a 93rd could be
+            # waived the same way. It also makes the `produced_by` below true
+            # rather than requiring it to change.
+            Artifact("static_analysis", "p3_automated_triage",
+                     "static-analysis.json",
+                     required=True, produced_by="scan-all"),
+            Artifact("known_exploits", "p3_automated_triage",
+                     "known-exploit-matches.json",
+                     required=True, produced_by="known-exploits"),
+            Artifact("coverage_analysis", "p3_automated_triage",
+                     "coverage-analysis.json",
+                     required=True, produced_by="coverage-analysis"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            # Optional, matching `run_phase3_synthesis`'s own signature: the
+            # graph-derived sections degrade to empty and the rest of the
+            # synthesis is unaffected.
+            Artifact("graph_analysis", "p1_fingerprinting",
+                     "graph-analysis.json", produced_by="graph-analysis"),
         ),
         gate=GATE_DEGRADE,
     ),

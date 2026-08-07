@@ -331,7 +331,12 @@ def test_artifact_map_completeness() -> None:
     # from the map is one whose finding-level detail is unreachable over MCP.
     assert "lane-shard-merge.json" in _ARTIFACT_MAP
     assert "invariant-kill-rate.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 131
+    # The end-of-phase-3 consolidation, unregistered because it had no producer
+    # to register: `run_phase3_synthesis` was called from nowhere, so the
+    # risk-ordered queue p4C works from was both absent from disk and
+    # unreachable by URI. (#3482)
+    assert "phase3-synthesis.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 132
 
 
 def test_read_artifact_unknown() -> None:
