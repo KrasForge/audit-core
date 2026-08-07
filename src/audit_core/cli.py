@@ -4613,6 +4613,7 @@ def _cmd_monotonicity(args: argparse.Namespace) -> None:
 def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        coverage_sources,
         run_concolic_seeds,
     )
 
@@ -4623,10 +4624,13 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-    coverage = _load_json(
-        args.coverage, output_dir / "p8_reporting" / "coverage.json",
-        None, "coverage.json",
-    )
+    # `--coverage` still points at an explicit file; without it the producer
+    # walks the p8 dashboard AND the p3/p4 artefacts the dashboard reduces,
+    # because the dashboard is a phase-8 tool and this is a phase-5 one. (#3432)
+    coverage = _load_json(args.coverage, None, None, "coverage.json") \
+        if args.coverage else None
+    fallback = coverage_sources(
+        output_dir, lambda p: _load_json(None, p, None, p.name) or None)
     # None and [] are different: None is "no history was supplied", which the
     # producer reports as `no-history` rather than as a plateau that did not
     # happen. Only an explicit flag produces a list. (#3367, #2112)
@@ -4638,7 +4642,10 @@ def _cmd_concolic_seeds(args: argparse.Namespace) -> None:
         ]
     result = run_concolic_seeds(
         coverage or None, gather_sources(repo),
-        coverage_history=history, skip_tools=args.skip_tools,
+        coverage_history=history, fallback_coverage=fallback,
+        previous=_load_json(None, p5_dir / "concolic-seeds.json", None,
+                            "concolic-seeds.json") or None,
+        skip_tools=args.skip_tools,
     )
     _emit(p5_dir / "concolic-seeds.json",
           _stamped("concolic_seeds", output_dir, result.to_dict()),

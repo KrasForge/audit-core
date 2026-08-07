@@ -2948,10 +2948,19 @@ def _render_test_workspace(d: dict) -> str:
     if fuzz:
         parts.append(_h2(f"Fuzz Campaigns ({len(fuzz)})"))
         parts.append(_table(
-            ["Tool", "Targets", "Status"],
+            ["Tool", "Targets", "Status", "Command"],
             [[f.get("tool", ""), ", ".join(f.get("targets", [])[:3]),
-              f.get("status", "")] for f in fuzz],
+              f.get("status", ""),
+              _code(" ".join(f.get("command") or [])) if f.get("command") else ""]
+             for f in fuzz],
         ))
+        # A campaign whose engine is on PATH but whose compiler driver is not is
+        # configured and still cannot compile. Saying so beside the table is
+        # what stops the phase reading as ready. (#3433)
+        for f in fuzz:
+            if f.get("missingDependency"):
+                parts.append(
+                    f"> WARNING: {f.get('tool', '')}: {f['missingDependency']}")
 
     invs = d.get("triagedInvariants", [])
     if invs:
@@ -6257,10 +6266,32 @@ def _render_concolic_seeds(d: dict) -> str:
         f"**Seeds:** {len(_as_list(d.get('seeds')))} | "
         f"**Unreached functions:** {len(_as_list(d.get('uncoveredFunctions')))}"
     )
+    # Which upstream named the unreached set, and which were looked for. The
+    # tool used to read only the p8 dashboard, which a p5 run never has, so
+    # naming the source is what makes the fallback visible. (#3432)
+    seen = _as_list(d.get("coverageSourcesSeen"))
+    if d.get("coverageSource") or seen:
+        parts.append(
+            f"**Unreached set from:** {d.get('coverageSource') or 'nothing'} "
+            f"(looked at: {', '.join(str(s) for s in seen) or 'nothing'})")
     history = _as_list(d.get("coverageHistory"))
     if history:
         parts.append(
             "**Coverage per round:** " + " -> ".join(str(x) for x in history))
+    observations = _as_list(d.get("coverageObservations"))
+    if observations:
+        parts.append(_h2(f"Coverage observations ({len(observations)})"))
+        parts.append(
+            "_One row per DISTINCT upstream measurement. Re-reading a file "
+            "nobody regenerated is not a round, so a plateau is never inferred "
+            "from one that never happened._"
+        )
+        parts.append(_table(
+            ["Measurement", "Source", "Unreached", "Newly reached"],
+            [[o.get("measurementId", ""), o.get("source", ""),
+              str(o.get("uncovered", 0)), str(o.get("reached", 0))]
+             for o in observations if isinstance(o, dict)],
+        ))
     if d.get("skippedReason"):
         parts.append(f"> WARNING: {d['skippedReason']}")
     parts.append(_notes(d))

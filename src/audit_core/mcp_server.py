@@ -4574,20 +4574,27 @@ async def concolic_seeds(
     The invariant fuzzer stalls at a guard it will not stumble onto (a magic
     value, a tight bound), the code behind it stays unexercised, and the
     campaign still reports "no violations" from in front of the wall. This reads
-    the functions the coverage dashboard marks unreached, extracts each guard
-    that compares one parameter against a literal, and solves it, so the next
-    round starts from an input that crosses.
+    the functions the pipeline marks unreached, extracts each guard that
+    compares one parameter against a literal, and solves it, so the next round
+    starts from an input that crosses.
 
-    A plateau is a fact about a SERIES and nothing in the pipeline records a
-    per-round coverage series, so pass coverage_history after two or more fuzz
-    rounds. Without it the run reports `no-history`, which is deliberately not
-    the same as "coverage is still growing". An empty interval is reported as a
-    dead branch (unreachable code, a finding about the contract) and a guard
-    outside the interval fragment is reported for halmos / hevm rather than
-    dropped. Writes p5_dynamic_analysis/concolic-seeds.json. (#3367, #2112)
+    The unreached set comes from the p8 coverage dashboard when a re-run has
+    one, else from the p3 coverage analysis and the p4 review workspace that the
+    dashboard reduces, which are the artefacts that actually exist during phase
+    5; `coverageSource` records which answered. A plateau is a fact about a
+    SERIES, so each run appends an observation to `coverageObservations` and a
+    plateau is only called once the series holds enough DISTINCT measurements
+    (re-reading a file nobody regenerated is not a round). Until then the run
+    reports `no-history`, which is deliberately not the same as "coverage is
+    still growing"; pass coverage_history to skip the wait. An empty interval is
+    reported as a dead branch (unreachable code, a finding about the contract)
+    and a guard outside the interval fragment is reported for halmos / hevm
+    rather than dropped. Writes p5_dynamic_analysis/concolic-seeds.json.
+    (#3367, #2112, #3432)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.concolic_seeds import (
+        coverage_sources,
         run_concolic_seeds,
     )
 
@@ -4595,9 +4602,11 @@ async def concolic_seeds(
     p5 = o / "p5_dynamic_analysis"
     history = _int_series(coverage_history)
     result = run_concolic_seeds(
-        _upstream(o, "p8_reporting", "coverage.json") or None,
+        None,
         gather_sources(r),
         coverage_history=history,
+        fallback_coverage=coverage_sources(o, lambda p: _load_json_file(p) or None),
+        previous=_load_json_file(p5 / "concolic-seeds.json") or None,
         skip_tools=skip_tools,
     )
     return await _write_and_return(

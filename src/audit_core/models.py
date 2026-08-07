@@ -3692,6 +3692,16 @@ class FuzzCampaign:
     resultsPath: str = ""
     #: Why no real campaign was configured. Empty for a real one. (#2284)
     skippedReason: str = ""
+    #: The invocation to run this campaign with. echidna and medusa both shell
+    #: out to crytic-compile, whose foundry backend skips the test directory the
+    #: generated harness lives in (so the engine cannot find the contract) and
+    #: runs `forge clean` first (so it wipes the sibling Foundry campaign's
+    #: cache). The bypass flags are not guessable, and a config file alone
+    #: cannot carry them, so the campaign states its own command. (#3433)
+    command: list[str] = field(default_factory=list)
+    #: A dependency the tool needs and does not ship. Non-empty means the
+    #: campaign is configured but will not compile until it is installed.
+    missingDependency: str = ""
 
 
 @dataclass
@@ -4900,6 +4910,25 @@ class UnsolvedBranch:
 
 
 @dataclass
+class CoverageObservation:
+    """One measurement of the unreached-function set, for the plateau series.
+
+    ``measurementId`` identifies the upstream artefact *as written* (its name
+    plus its last-write time), which is what separates a genuine re-measurement
+    from re-reading a file nobody regenerated. Only a new id extends the series,
+    so a plateau is never inferred from a round that never happened. ``reached``
+    counts how many of the first observation's unreached functions have since
+    been covered, so the series grows in the direction ``plateaued()`` reads.
+    (#3432)
+    """
+
+    measurementId: str = ""
+    source: str = ""
+    uncovered: int = 0
+    reached: int = 0
+
+
+@dataclass
 class ConcolicSeeds(_Artefact):
     """Inputs solved for the branches a fuzz campaign never reached.
 
@@ -4914,6 +4943,19 @@ class ConcolicSeeds(_Artefact):
     skippedReason: str = ""
     plateaued: bool = False
     coverageHistory: list[int] = field(default_factory=list)
+    #: Which producer's artefact named the unreached functions, and every
+    #: producer that was looked for. Gating on the p8 dashboard alone made this
+    #: tool skip on every correctly ordered run, so it now reads the p3/p4
+    #: artefacts the dashboard reduces; recording which one answered keeps that
+    #: fallback visible instead of silent. (#3432)
+    coverageSource: str = ""
+    coverageSourcesSeen: list[str] = field(default_factory=list)
+    #: The per-round coverage series this tool accumulates in its own artefact,
+    #: because nothing else in the pipeline records one. An observation is
+    #: appended only when the upstream artefact was re-written since the last
+    #: run, so "re-measured and unchanged" (a real plateau) stays distinct from
+    #: "nobody re-measured" (not a plateau at all). (#3432)
+    coverageObservations: list[CoverageObservation] = field(default_factory=list)
     uncoveredFunctions: list[str] = field(default_factory=list)
     candidateBranches: list[str] = field(default_factory=list)
     seeds: list[SolvedSeed] = field(default_factory=list)

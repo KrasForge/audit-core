@@ -570,10 +570,19 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         gate=GATE_DEGRADE,
     ),
-    # Phase 5B.9 — concolic seeds. GATE_DEGRADE with the coverage dashboard
-    # required: without it there is no list of unreached functions, and a run
-    # that solved nothing would be indistinguishable from a campaign with no
-    # walls left. (#3367, #2112)
+    # Phase 5B.9 — concolic seeds. GATE_DEGRADE with the p3 coverage analysis
+    # required: without a list of unreached functions there are no walls to
+    # solve past, and a run that solved nothing would be indistinguishable from
+    # a campaign with no walls left.
+    #
+    # That required input used to be `p8_reporting/coverage.json`. The coverage
+    # dashboard is a PHASE 8 tool and this is a phase 5 one, so in a correctly
+    # ordered run the artefact does not exist and this tool skipped every single
+    # time. The dashboard measures nothing itself: it reduces the p3 coverage
+    # analysis and the p4 review workspace's coverage gaps, both of which are on
+    # disk before p5 opens. Those are the required/optional inputs now, and the
+    # p8 artefact stays as an optional preference for a re-run that has one.
+    # (#3432)
     "concolic_seeds": PhaseInputSpec(
         key="concolic_seeds",
         output_phase="p5_dynamic_analysis",
@@ -581,8 +590,12 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_concolic_seeds",
         mcp_tool="concolic_seeds",
         artifacts=(
-            Artifact("coverage", "p8_reporting", "coverage.json",
-                     required=True, produced_by="coverage-dashboard"),
+            Artifact("coverage_analysis", "p3_automated_triage",
+                     "coverage-analysis.json",
+                     required=True, produced_by="coverage-analysis"),
+            Artifact("review_workspace", "p4_manual_review",
+                     "review-workspace.json"),
+            Artifact("coverage", "p8_reporting", "coverage.json"),
         ),
         scalar_args=("coverage_history", "skip_tools"),
         gate=GATE_DEGRADE,
