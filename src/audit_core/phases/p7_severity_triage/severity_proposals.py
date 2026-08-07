@@ -257,18 +257,43 @@ def apply_severity_decisions(
                 "reason": empty_reason if no_records else "unknown finding id",
             })
             continue
-        if f.get("finalSeverity"):
-            skipped.append({"findingId": fid,
-                            "reason": "finalSeverity already set by auditor"})
+        correction = str(fields.get("correctionReason") or "").strip()
+        if f.get("finalSeverity") and not correction:
+            skipped.append({
+                "findingId": fid,
+                "refused": True,
+                "reason": (
+                    "finalSeverity already set by auditor, and this proposal "
+                    "carries no correctionReason. Your changes were NOT "
+                    "written. Re-submit with correctionReason to record a "
+                    "correction with provenance"
+                ),
+            })
             continue
         set_keys: list[str] = []
         for key in ("finalSeverity", "justification", "overrides"):
             if not fields.get(key):
                 continue
-            if f.get(key):  # never clobber a value the auditor already wrote
+            if f.get(key) and not correction:
                 skipped.append({"findingId": fid, "field": key,
-                                "reason": "already set by auditor"})
+                                "refused": True,
+                                "reason": (
+                                    "already set by auditor and no "
+                                    "correctionReason was supplied; NOT written"
+                                )})
                 continue
+            if f.get(key) and f[key] != fields[key]:
+                # Correction with provenance, not silent overwrite. The prior
+                # text is kept, so the accountability the write-once guard
+                # exists for survives. (#3491)
+                history = f.setdefault("justificationHistory", [])
+                if isinstance(history, list):
+                    history.append({
+                        "field": key,
+                        "supersededText": f[key],
+                        "correctionReason": correction,
+                        "supersededBy": str(fields.get("supersedes") or fid),
+                    })
             f[key] = fields[key]
             set_keys.append(key)
         # Write the accepted grade into `severity` as well, folded to the
@@ -289,11 +314,28 @@ def apply_severity_decisions(
             applied.append({"findingId": fid, "setKeys": set_keys,
                             "finalSeverity": f.get("finalSeverity", "")})
 
+    # "no change requested" and "changes requested and REFUSED" are different
+    # outcomes, and `applied: 0, skipped: 6` read as the first. The pipeline is
+    # designed so later phases refute earlier conclusions -- p4 has a refutation
+    # lane, p6 validates or retracts, p5 disputes properties the fuzzers thought
+    # held -- so a p6 correction reaching p7 is the intended direction, and a
+    # refusal that reads like a no-op sends the operator to p8 believing it
+    # landed. On the reported run the retracted prose ("zero capital", and a
+    # hedge conceding a proven High might be QA) would have shipped to the
+    # client report. (#3491)
+    refused = [s for s in skipped if s.get("refused")]
     notes = (f"applied {len(applied)} severity decision(s); "
              f"{len(skipped)} skipped")
+    if refused:
+        notes += (
+            f". WARNING: {len(refused)} of those were REFUSED, not no-ops -- "
+            f"a correction was requested and discarded. Re-submit with "
+            f"correctionReason to record it with provenance"
+        )
     _log(notes)
     result = SeverityDecisionApplyResult(
-        applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+        applied=applied, skipped=skipped, appliedCount=len(applied),
+        refusedCount=len(refused), notes=notes,
         proposals=props,
     )
     if output_dir is not None:

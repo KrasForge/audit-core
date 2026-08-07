@@ -4652,6 +4652,25 @@ class PoCInfo:
     file: str = ""
     command: str = ""
     expectedOutput: str = ""
+    #: True only when the command was actually executed and the test passed.
+    #: A populated `command` used to be the whole claim, and it was stamped from
+    #: the candidate's *scaffold* path -- a test whose body is
+    #: `revert("PoC not implemented")`. So a report shipped claiming
+    #: demonstration for findings that were never demonstrated, and `validate`
+    #: passed clean because the field was populated and the file existed. This
+    #: is the framework's central promise ("every reported bug ships with a
+    #: runnable PoC"), so the claim has to be checkable rather than asserted.
+    #: (#3487)
+    verified: bool = False
+    #: True when `file` points at a generated scaffold that is still
+    #: unimplemented. Recorded rather than blanked: the reviewer needs the path
+    #: to go and write the exploit. It is the `command` that must not exist,
+    #: because a command is an invitation to run it.
+    scaffold: bool = False
+    #: Why a runnable exploit is genuinely N/A for this finding (informational,
+    #: gas/QA, trusted-admin, no-loss-path, latent). Set means "correctly has no
+    #: PoC"; empty with no command means "unproven". (#3488)
+    notApplicableReason: str = ""
 
 
 @dataclass
@@ -4670,6 +4689,14 @@ class FindingEconomics:
     determined: bool = False
     #: What decided them, when something did (e.g. `incentive-screen`).
     source: str = ""
+    #: `extraction` | `destruction` | `transfer` | `""`. A profit-keyed boolean
+    #: cannot express DESTRUCTION: a permanent freeze of 100% of AMM TVL has
+    #: exactly zero attacker profit and is legitimately High on impact, so
+    #: `profitable: false` is literally true there and means the opposite of
+    #: what a consumer infers. Naming the outcome lets a zero-profit freeze rank
+    #: on impact instead of being scored unprofitable and losing confidence for
+    #: it. (#3492)
+    outcome: str = ""
     notes: str = ""
 
 
@@ -4746,6 +4773,17 @@ class ExploitChain:
     combinedImpact: str = ""
     rationale: str = ""
     pocScaffoldPath: str = ""
+    #: How many of this chain's step transitions were VERIFIED — an earlier
+    #: step's postcondition actually supplies the later step's precondition —
+    #: versus assumed from the initial world state, versus unchecked because
+    #: the finding carried no structured precondition at all.
+    #: `{"verified": N, "assumed": N, "unconstrained": N, "transitions": N}`.
+    #: Escalating severity is a claim that step N enables step N+1; with every
+    #: step unconstrained that claim has no basis, and 22 of 23 chains were
+    #: rated critical while `optimal_exploit_chains`, which does check
+    #: capability validity, returned 0 chains from the same 70 findings.
+    #: (#3490)
+    linkage: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4819,6 +4857,16 @@ class LedgerEntry:
     inputs: dict = field(default_factory=dict)
     confidence: str = "low"  # low | medium | high
     flagged: bool = False
+    #: The exploit candidate this row prices, when it prices one. The ledger
+    #: emitted a single generic "drain direct custody" row regardless of finding
+    #: count -- one row on a 70-finding run -- so every downstream ranker had
+    #: nothing to order and `exploit_frontier` returned 0 entries from 23
+    #: chains. A ranking needs one row per thing being ranked. (#3489)
+    findingId: str = ""
+    #: `extraction` | `destruction` | `transfer` | `""`. A ledger keyed on
+    #: profit alone cannot express a freeze: zero attacker profit, 100% of TVL
+    #: destroyed permanently, legitimately High on impact. (#3489, #3492)
+    outcome: str = ""
 
 
 @dataclass
@@ -5414,6 +5462,12 @@ class SeverityDecisionApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
+    #: Proposals that asked to change something and were DISCARDED, as opposed
+    #: to ones with nothing to do. `applied: 0, skipped: 6` reads as a no-op and
+    #: was a refusal, so a correction the pipeline is designed to produce (p6
+    #: retracting a p7 claim) vanished silently and the retracted prose shipped
+    #: to the report. (#3491)
+    refusedCount: int = 0
     notes: str = ""
     #: The proposals this apply step consumed, keyed by finding id. The
     #: orchestrator wrote these into the artefact for provenance ("proposed !=

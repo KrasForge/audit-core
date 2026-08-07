@@ -85,6 +85,11 @@ def _has_real_poc(finding: dict) -> bool:
     """
     poc = finding.get("poc")
     if isinstance(poc, dict):
+        # An unimplemented scaffold is not a PoC. It used to satisfy this by
+        # having a `file`, so a finding that had never been demonstrated scored
+        # the PoC signal and reached the report claiming one. (#3487)
+        if poc.get("scaffold"):
+            return False
         return bool(poc.get("file") or poc.get("command"))
     return bool(poc)
 

@@ -105,6 +105,11 @@ def _has_real_poc(finding: dict) -> bool:
     """
     poc = finding.get("poc")
     if isinstance(poc, dict):
+        # An unimplemented scaffold is not a PoC. It used to satisfy this by
+        # having a `file`, so a finding that had never been demonstrated scored
+        # the PoC signal and reached the report claiming one. (#3487)
+        if poc.get("scaffold"):
+            return False
         return bool(poc.get("file") or poc.get("command"))
     return bool(poc)
 
@@ -204,19 +209,42 @@ def _economic_score(finding: dict) -> tuple[float, bool]:
     if isinstance(econ, dict):
         if "profitable" in econ:
             verdict = _truthy(econ.get("profitable"))
-        # An economics block with content means p6 actually assessed it, so a
-        # False verdict is a real "not profitable" — not just an empty default.
-        # A bare ``{"profitable": False}`` is NOT treated as assessed: the
-        # ``FindingEconomics`` dataclass defaults ``profitable`` to False, so
-        # every finding whose economics phase never ran still serialises that
-        # key — a real "not profitable" verdict always carries capitalRequired /
-        # notes / repeatable alongside it (see test_empty_economics_is_unobserved).
-        assessed = bool(
-            econ.get("profitable")
-            or econ.get("capitalRequired")
-            or econ.get("notes")
-            or econ.get("repeatable")
-        )
+        # `determined` is the authority when the block carries it: it exists
+        # precisely to say whether the booleans hold a verdict (#3439).
+        #
+        # The heuristic below inferred "assessed" from any adjacent content —
+        # including `notes`. But `_build_economics` writes a note saying
+        # "profitability is undetermined ... these are defaults and not a
+        # verdict" on exactly the runs where nothing was measured, so the
+        # sentence disclaiming the verdict was the thing that made it count as
+        # one. Every finding then scored `economic = 0.25` ("assessed and
+        # unprofitable"), which is a constant across the run rather than a
+        # signal: it cannot discriminate, so it only subtracts. On the reported
+        # run all 47 findings were capped at `medium`, including one whose PoC
+        # measured +1833 bps ROI in a single bundle. (#3492)
+        if "determined" in econ:
+            assessed = bool(econ.get("determined"))
+        else:
+            # A bare ``{"profitable": False}`` is NOT treated as assessed: the
+            # ``FindingEconomics`` dataclass defaults ``profitable`` to False,
+            # so every finding whose economics phase never ran still serialises
+            # that key — a real "not profitable" verdict always carries
+            # capitalRequired / notes / repeatable alongside it (see
+            # test_empty_economics_is_unobserved).
+            assessed = bool(
+                econ.get("profitable")
+                or econ.get("capitalRequired")
+                or econ.get("notes")
+                or econ.get("repeatable")
+            )
+        # A destruction outcome has zero attacker profit BY CONSTRUCTION -- a
+        # permanent freeze of 100% of TVL is legitimately High on impact and
+        # `profitable: false` is literally true of it. Scoring that as
+        # "assessed and unprofitable" penalises the finding for the shape of
+        # its impact, so profit is simply not the right axis and the term is
+        # dropped. (#3492)
+        if str(econ.get("outcome") or "").strip().lower() == "destruction":
+            return 0.0, False
     top = finding.get("profitable")
     if top is not None:
         top_verdict = _truthy(top)
