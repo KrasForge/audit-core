@@ -40,7 +40,8 @@ class TestTheDefaultIsOutsideTheRepo:
 
     def test_two_targets_do_not_collide(self, tmp_path: Path):
         a, b = tmp_path / "alpha", tmp_path / "beta"
-        a.mkdir(); b.mkdir()
+        a.mkdir()
+        b.mkdir()
         assert default_output_dir(a) != default_output_dir(b)
 
     def test_the_directory_name_constant_is_unchanged(self):

@@ -382,6 +382,74 @@ def _scope_filter(
     return kept, note
 
 
+
+#: A `view`/`pure` declaration in a function's tail. A function that writes
+#: nothing is not surface, whatever it reads.
+_VIEW_RE = re.compile(r"\b(?:view|pure)\b")
+
+
+def _is_view(tail: str) -> bool:
+    return bool(_VIEW_RE.search(tail or ""))
+
+
+#: How far to follow internal dispatch. One level catches the dominant shape --
+#: a public entrypoint looping over an array and calling a same-contract helper
+#: that does the transfer -- without turning the sweep into a call-graph
+#: analysis whose cost is unbounded on a large contract.
+_CALLEE_DEPTH = 2
+
+
+def _internal_bodies(text: str) -> dict[str, _Func]:
+    """Same-file functions an entrypoint can dispatch to, by name. (#3519)"""
+    out: dict[str, _Func] = {}
+    for fn in _func_bodies(text):
+        if fn.name and fn.name not in out:
+            out[fn.name] = fn
+    return out
+
+
+#: A bare same-contract call: `initiateZcTokenFillingZcTokenInitiate(...)`, i.e.
+#: an identifier followed by `(` with no receiver before it.
+_INTERNAL_CALL_RE = re.compile(r"(?<![.\w])([a-z_]\w*)\s*\(")
+
+
+def _callee_consequences(
+    fn: _Func, text: str, bodies: dict[str, _Func],
+    contract_typed: frozenset[str], depth: int = _CALLEE_DEPTH,
+) -> list[SurfaceConsequence]:
+    """The sinks *fn* reaches through same-contract internal calls. (#3519)
+
+    Each consequence keeps the CALLEE's own file line, so the evidence still
+    points at the code that does the thing, and its note names the hop so a
+    reader is not left wondering why a line outside the entrypoint is attributed
+    to it.
+    """
+    out: list[SurfaceConsequence] = []
+    seen: set[str] = {fn.name}
+    frontier = [(fn, 0)]
+    while frontier:
+        current, level = frontier.pop()
+        if level >= depth:
+            continue
+        for m in _INTERNAL_CALL_RE.finditer(current.body):
+            name = m.group(1)
+            callee = bodies.get(name)
+            if callee is None or name in seen:
+                continue
+            seen.add(name)
+            for con in _consequences(
+                callee.body, _line_of(text, callee.brace_pos), contract_typed,
+            ):
+                if con.kind == _GUARD_KIND:
+                    continue
+                out.append(SurfaceConsequence(
+                    kind=con.kind, line=con.line, snippet=con.snippet,
+                    note=f"{con.note} (reached via {current.name} -> {name})",
+                ))
+            frontier.append((callee, level + 1))
+    return out
+
+
 def run_surface_sweep(
     repo: Path,
     *,
@@ -402,11 +470,13 @@ def run_surface_sweep(
         _log(scope_note)
 
     entrypoints: list[EntrypointSweep] = []
+    considered = 0
     for path, raw in sources or ():
         if not isinstance(raw, str):
             continue
         text = strip_noncode(raw)
         contract_typed = _contract_typed_names(text)
+        internal_bodies = _internal_bodies(text)
         for fn in _func_bodies(text):
             vis = ""
             if re.search(r"\bexternal\b", fn.tail):
@@ -420,18 +490,35 @@ def run_surface_sweep(
                 vis = "external"
             else:
                 continue  # internal/private — not a direct entrypoint
+            considered += 1
             pnames = _param_names(fn.params)
             guards = _modifier_guards(text, fn)
             cons = _consequences(
                 fn.body, _line_of(text, fn.brace_pos), contract_typed)
+            # An entrypoint's consequences include its CALLEES' consequences.
+            # `Swivel.initiate` and `Swivel.exit` — the orderbook, through which
+            # 100% of that protocol's value flows — contain only a loop and
+            # internal dispatch; every external sink lives one level down in the
+            # eight `initiateZcTokenFilling*` / `exitVaultFilling*` helpers. A
+            # sink extractor that looks only at the body found none and dropped
+            # both. (#3519)
+            cons += _callee_consequences(
+                fn, text, internal_bodies, contract_typed)
             privileged = bool(
                 guards or any(c.kind == _GUARD_KIND for c in cons))
-            # Guards are reported but never counted: only a real sink makes an
-            # entrypoint worth enumerating, and only sinks decide
+            # Guards are reported but never counted, and only sinks decide
             # ``multiConsequence``. (#2482)
             sinks = [c for c in cons if c.kind != _GUARD_KIND]
-            if not sinks:
-                continue  # no security-relevant sink — nothing to enumerate
+            # Enumerate on REACHABILITY AND MUTABILITY, not on sink presence. A
+            # state-writing function with no external call is still surface:
+            # `setFee` writes an unbounded fee denominator, makes no call, and a
+            # sink-driven enumeration never saw it — nor did any other
+            # privileged setter in the protocol. The tool's stated job is every
+            # consequence per attacker-controlled or privileged entrypoint, and
+            # dropping the mutating functions inverts it. (#3519)
+            mutating = not _is_view(fn.tail)
+            if not sinks and not (mutating and (pnames or guards or fn.special)):
+                continue
             # Attacker-controlled: a permissionless entrypoint taking params —
             # or a receive/fallback, whose attacker input is msg.value/msg.data
             # rather than a declared parameter list. (#2403)
@@ -462,12 +549,16 @@ def run_surface_sweep(
     )
     multi = sum(1 for e in entrypoints if e.multiConsequence)
     note = (
-        f"{len(entrypoints)} entrypoint(s) with security-relevant consequences; "
-        f"{multi} have >1 distinct consequence: enumerate ALL of each, not just "
-        f"the first (the under-enumeration gap #1968)"
+        f"{len(entrypoints)} of {considered} external/public function(s) "
+        f"enumerated; {multi} have >1 distinct consequence: enumerate ALL of "
+        f"each, not just the first (the under-enumeration gap #1968)"
         if entrypoints else
-        "no external/public entrypoints with security-relevant consequences found"
+        f"no external/public entrypoint enumerated out of {considered} "
+        f"considered"
     )
+    # The considered-vs-emitted ratio makes a large drop visible. It was not
+    # reported, and the run that omitted a protocol's two primary entrypoints
+    # looked like a complete sweep of 26. (#3519)
     # An empty sweep of a scope-narrowed file set is not the same result as an
     # empty sweep of the whole repo — say which one it was. (#2483)
     if scope_note:

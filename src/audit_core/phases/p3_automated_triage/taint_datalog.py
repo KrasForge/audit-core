@@ -168,6 +168,13 @@ def run_taint_analysis(
         result["unmatchedNames"] = {
             "sources": sorted(src_unmatched), "sinks": sorted(sink_unmatched),
         }
+    # The graph's size is what tells a NAMING mismatch from an EMPTY graph, and
+    # it is in hand right here. Without it the unmatched-name message blamed the
+    # calling convention on a run where slither had compiled 0 contracts, so no
+    # name could have matched — bare, qualified or otherwise — and the operator
+    # was sent to rewrite arguments that were already correct. (#3516)
+    result["graphSize"] = len(graph_vars)
+    result["graphSample"] = sorted(graph_vars)[:8]
     return result
 
 
@@ -241,6 +248,56 @@ def normalise_taint_spec(spec: object) -> tuple[
                 f'{{"variable": ..., "label": ...}}, got {raw!r}'
             )
     return sources, sinks
+
+
+
+def unmatched_name_note(
+    un_src: list, un_sink: list,
+    graph_size: object = None, graph_sample: list | None = None,
+) -> str:
+    """Why the supplied names matched nothing, branching on the GRAPH. (#3516)
+
+    The calling convention here is strict and easy to get wrong, which makes a
+    convention-blaming message extremely credible -- and it is exactly what an
+    operator acts on. On a run where slither compiled 0 contracts they rewrite
+    correct arguments, try both forms, and still get UNDECIDED, because the
+    graph is empty for an unrelated reason two phases upstream. An empty graph
+    and a naming mismatch are trivially distinguishable, and the graph's size is
+    in hand at the point the message is written.
+    """
+    if not (un_src or un_sink):
+        return ""
+    parts = []
+    if un_src:
+        parts.append(f"sources {list(un_src)}")
+    if un_sink:
+        parts.append(f"sinks {list(un_sink)}")
+    subject = " and ".join(parts)
+    if graph_size == 0:
+        return (
+            f"{subject} matched nothing because the dependency graph is EMPTY: "
+            f"slither compiled 0 contracts, so no name could have matched, "
+            f"whatever its form. This is not a naming problem. Check that "
+            f"in-scope sources were collected (scope.json inScope vs the paths "
+            f"the sources live under) and that slither's --filter-paths did not "
+            f"exclude them"
+        )
+    # The old text named `Contract.function:var`, a third form that does not
+    # work -- it cost three attempts on a real run to discover the actual
+    # convention. State both forms and give a correct example. (#3324)
+    from audit_core.phases.p3_automated_triage.taint_default_spec import (
+        SPEC_CONVENTION,
+    )
+
+    note = (
+        f"{subject} matched no variable in the dependency graph, so those names "
+        f"decided nothing. {SPEC_CONVENTION}"
+    )
+    sample = [str(s) for s in (graph_sample or [])]
+    if sample:
+        # Showing the available names turns a guess into a lookup.
+        note += f" The graph does contain, for example: {', '.join(sample)}."
+    return note
 
 
 def run_taint_scan(
@@ -328,24 +385,8 @@ def run_taint_scan(
     undecided = ran and (
         not (sources or sinks) or all_src_unmatched or all_sink_unmatched
     )
-    unmatched_note = ""
-    if un_src or un_sink:
-        parts = []
-        if un_src:
-            parts.append(f"sources {un_src}")
-        if un_sink:
-            parts.append(f"sinks {un_sink}")
-        # The old text named `Contract.function:var`, a third form that does not
-        # work — it cost three attempts on a real run to discover the actual
-        # convention. State both forms and give a correct example. (#3324)
-        from audit_core.phases.p3_automated_triage.taint_default_spec import (
-            SPEC_CONVENTION,
-        )
-
-        unmatched_note = (
-            f"{' and '.join(parts)} matched no variable in the dependency graph, "
-            f"so those names decided nothing. {SPEC_CONVENTION}"
-        )
+    unmatched_note = unmatched_name_note(
+        un_src, un_sink, raw.get("graphSize"), raw.get("graphSample"))
     if not ran:
         note = skipped_reason
     elif derived and not (sources or sinks):

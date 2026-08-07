@@ -1225,6 +1225,30 @@ def run_slither_json(
         result, raw_json = _slither_once(retry, repo, timeout)
         cmd = retry
 
+    # A third-party detector that raises takes the whole detector loop with it,
+    # including the 101 builtins that had already run. `slither_detector_exclusions`
+    # (#3311) keeps the plugins out of the general run, but it depends on
+    # `--list-detectors-json` succeeding and on the plugin naming its detectors
+    # with a known prefix, and it demonstrably still lets one through: one
+    # slitherin detector raising `TypeError: 'LibraryCall' object is not
+    # subscriptable` cost a run that, re-run with an explicit builtin `--detect`
+    # list, produced 125 findings. A plugin is a moving dependency and any of its
+    # detectors can fail on any future target, so the recovery belongs here
+    # rather than in the exclusion list. Cost: one detector, never the other 101.
+    # (#3517)
+    crashed = _crashed_detector(result)
+    if crashed and not _has_detect_flag(cmd):
+        builtins = slither_builtin_detectors()
+        if builtins:
+            log("slither", (
+                f"detector '{crashed}' raised and aborted the run; retrying "
+                f"with the {len(builtins)} builtin detectors only"
+            ))
+            retry = cmd + ["--detect", ",".join(builtins)]
+            result, raw_json = _slither_once(retry, repo, timeout)
+            cmd = retry
+            _stamp_plugin_drop(result, crashed)
+
     save_raw(output_dir, raw_name, "\n".join((
         result.stdout or "",
         "--- stderr ---",
@@ -1246,6 +1270,85 @@ def _slither_once(
         except OSError:
             raw_json = ""
     return result, raw_json
+
+
+#: The detector name in slither's own traceback frame. slither loads each
+#: detector from ``<package>/detectors/<name>.py``, so the failing module names
+#: the failing detector even when the exception itself does not.
+_DETECTOR_FRAME_RE = re.compile(
+    r'File "[^"]*?/([\w.-]+)/detectors/([\w]+)\.py"')
+
+#: The traceback marker. A slither run that exits non-zero with no traceback
+#: died for some other reason (a compile failure), and re-running it with a
+#: narrower detector list would not help.
+_TRACEBACK_RE = re.compile(r"^Traceback \(most recent call last\)", re.MULTILINE)
+
+
+def _crashed_detector(result: object) -> str:
+    """The plugin detector whose exception aborted the run, or ``""``. (#3517)"""
+    # Newline-joined: the traceback marker is line-anchored, and a space join
+    # put the second stream's first line mid-line where ^ cannot match.
+    blob = "\n".join(
+        str(getattr(result, name, "") or "") for name in ("stdout", "stderr")
+    )
+    if getattr(result, "returncode", 0) == 0 or not _TRACEBACK_RE.search(blob):
+        return ""
+    hits = _DETECTOR_FRAME_RE.findall(blob)
+    for package, module in hits:
+        if package != "slither":       # a PLUGIN's detectors directory
+            return f"{package}/{module}"
+    return ""
+
+
+def _has_detect_flag(cmd: list[str]) -> bool:
+    return "--detect" in cmd
+
+
+@lru_cache(maxsize=1)
+def slither_builtin_detectors() -> tuple[str, ...]:
+    """slither's OWN detector names — every one that is not from a plugin.
+
+    The explicit ``--detect`` list is what makes the recovery in
+    :func:`run_slither_json` deterministic: naming the builtins is the only way
+    to guarantee no plugin detector is loaded, whatever prefix it uses. (#3517)
+    """
+    if not which("slither"):
+        return ()
+    proc = run(["slither", "--list-detectors-json"], cwd=Path.home(), timeout=120)
+    if proc.returncode != 0:
+        return ()
+    try:
+        listed = json.loads(proc.stdout or "")
+    except ValueError:
+        return ()
+    if not isinstance(listed, list):
+        return ()
+    return tuple(sorted({
+        name
+        for entry in listed
+        if isinstance(entry, dict)
+        and isinstance(name := entry.get("check"), str)
+        and not name.startswith(SLITHER_PLUGIN_PREFIXES)
+    }))
+
+
+#: Appended to a recovered run's stderr so the wrapper's `_run_meta` records the
+#: narrowed coverage rather than reporting the retry as an ordinary clean run.
+PLUGIN_DROPPED_NOTE = (
+    "audit-core: the slitherin plugin detector set was DROPPED for this run "
+    "because one of its detectors raised and aborted slither's whole detector "
+    "loop. The builtin detectors below did run. The plugin detectors are "
+    "UNDECIDED for this target, not clean"
+)
+
+
+def _stamp_plugin_drop(result: object, detector: str) -> None:
+    """Record the dropped plugin set on *result*'s stderr. (#3517)"""
+    note = f"{PLUGIN_DROPPED_NOTE} (the detector that raised: {detector})."
+    try:
+        result.stderr = f"{getattr(result, 'stderr', '') or ''}\n{note}"  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
+        pass
 
 
 #: crytic-compile's own wording when a cached source map outruns the file it

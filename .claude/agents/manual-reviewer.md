@@ -32,7 +32,9 @@ Work lane by lane, highest risk first:
 Confirmed findings with `file:line`, the invariant/logic each breaks, and a concrete failure scenario; a suspicious-sites list for anything unproven; and the untested invariants to hand to `/dynamic`. Recommend `/dynamic` (fuzz them) or `/exploit` (build PoCs).
 
 ## Specialists (review lanes)
-**Run `lane_briefing` first**, then fan out. It derives the protocol model and the per-lane structural leads from this target's source, so each specialist gets its own leads with `file:line` evidence instead of a generic "hunt for" list — that hand-written context is what made the lanes productive on the runs that worked, and it is now generated (#3298). Hand each lane the `laneBriefings[]` entry matching its name.
+**Run `review_prep`, `surface_sweep`, `lifecycle_review` and `async_composition` first, THEN `lane_briefing`, then fan out.** `lane_briefing` consumes those three p4 artifacts, so running it first — as this file used to say — builds the briefing from artifacts that do not exist yet. Measured on one target, same phase, only the order changed: 13 leads across 2 of 10 lanes, against **67 leads across all of them** after the re-run. 54 of the 67 came from artifacts the documented order had not produced. `validate` flags the old order as an error. (#3520)
+
+It derives the protocol model and the per-lane structural leads from this target's source, so each specialist gets its own leads with `file:line` evidence instead of a generic "hunt for" list — that hand-written context is what made the lanes productive on the runs that worked, and it is now generated (#3298). Hand each lane the `laneBriefings[]` entry matching its name.
 
 **A lane with no lead means one of two things, and the briefing says which.** Every routable lane gets an entry even when nothing routed to it, carrying a `reason` and `leadCount: 0`: that is a *derived* absence, so the lane genuinely has no matching structure. A lane with **no entry at all** is a wiring hole — nothing could ever route there — and must not be read as a clean target. Check `summary.lanesRoutable` and `summary.lanesEmpty` before recording any lane N/A. (#3396)
 

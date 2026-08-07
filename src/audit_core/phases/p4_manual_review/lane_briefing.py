@@ -893,13 +893,41 @@ def build_briefing(
             "protocol model is partial. Absent upstream artifact(s): "
             + ", ".join(protocol_model["missing"])
         )
-    absent = [k for k, v in sources_used.items() if v == 0]
+    # "The artifact does not exist" and "it ran and found nothing" are different
+    # facts and the lead needs them apart. The three same-phase feeds are the
+    # ones that matter: `lane_briefing` consumes surface-sweep.json,
+    # lifecycle-review.json and async-composition.json, all produced LATER in
+    # p4, so the documented run order guaranteed they were absent. Measured on
+    # one target, only the order changed: 13 leads across 2 of 10 lanes, against
+    # 67 across all of them after the re-run -- 54 of the 67 from artifacts that
+    # did not exist yet. An empty lane is then indistinguishable from "this
+    # target has no surface for that lane", and the natural response is to skip
+    # it. (#3520)
+    same_phase = {
+        "surface-sweep": surface_sweep,
+        "lifecycle-review": lifecycle_review,
+        "async-composition": async_composition,
+    }
+    missing_same_phase = sorted(k for k, v in same_phase.items() if not v)
+    absent = [
+        k for k, v in sources_used.items()
+        if v == 0 and k not in missing_same_phase
+    ]
     if absent:
         notes.append(
             "contributed no lead: " + ", ".join(sorted(absent))
             + ". Either the producer did not run, or it genuinely found nothing. "
             "Read its own artifact to tell those apart; the briefing does not "
             "invent a lead to fill the gap."
+        )
+    if missing_same_phase:
+        notes.append(
+            "BUILT WITHOUT " + ", ".join(missing_same_phase)
+            + " - these are p4 artifacts produced LATER in this phase, so the "
+            "briefing was built before they existed. Any lane that is empty may "
+            "be empty for that reason, NOT because the target has no surface for "
+            "it. Run review_prep, surface_sweep, lifecycle_review and "
+            "async_composition, then re-run lane_briefing before fanning out."
         )
     # The per-feed cap is deliberate, but silently dropping the tail would make
     # "12 leads" read as "12 items existed". Say what was capped and where the
@@ -981,6 +1009,16 @@ def build_briefing(
             "leadsBySource": sources_used,
             "notes": notes,
         },
+        # A field the coverage reconciliation reads, not just a note the terse
+        # digest truncates: a briefing built without its same-phase feeds is
+        # DEGRADED, and an empty lane in it is not a recorded N/A. (#3520)
+        "coverageLimitation": (
+            "built without " + ", ".join(missing_same_phase)
+            + " (p4 artifacts produced later in this phase). An empty lane here "
+            "is UNDECIDED, not 'no surface': re-run lane_briefing after "
+            "surface_sweep, lifecycle_review and async_composition."
+            if missing_same_phase else ""
+        ),
     }
 
 

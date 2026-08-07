@@ -4549,3 +4549,132 @@ class TestMythrilSkipsFilesWithNoBytecode:
             r = run_mythril(tmp_path, ["C0.sol", "C1.sol"], output_dir=tmp_path)
         assert r.status == "error"
         assert "UNKNOWN, not clean" in (r.error or "")
+
+
+# ── the cap is filled by rank, not alphabetically (#3518) ──────────────────
+
+class TestTheBudgetGoesToTheBiggestContract:
+    """Filling a budget alphabetically spends it on whichever directory sorts
+    first, which is uncorrelated with where the risk is: the six mythril slots
+    went to `marketplace/` and the run never reached `swivel/Swivel.sol` -- 490
+    lines, all the fund custody, the primary subject of the audit -- because
+    `m` < `s`."""
+
+    def _repo(self, tmp_path, sizes):
+        for rel, size in sizes.items():
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("contract C {}\n" + "// pad\n" * size)
+        return tmp_path
+
+    def test_nsloc_descending_beats_alphabetical(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            prioritise_targets,
+        )
+        files = ["marketplace/MarketPlace.sol", "marketplace/ZcToken.sol",
+                 "swivel/Swivel.sol"]
+        repo = self._repo(tmp_path, {
+            "marketplace/MarketPlace.sol": 40,
+            "marketplace/ZcToken.sol": 20,
+            "swivel/Swivel.sol": 490,
+        })
+        assert prioritise_targets(files, repo=repo)[0] == "swivel/Swivel.sol"
+
+    def test_the_engagement_ordering_wins_over_size(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            prioritise_targets,
+        )
+        files = ["marketplace/MarketPlace.sol", "swivel/Swivel.sol"]
+        repo = self._repo(tmp_path, {
+            "marketplace/MarketPlace.sol": 40, "swivel/Swivel.sol": 490,
+        })
+        scope = {"inScope": ["marketplace/MarketPlace.sol", "swivel/Swivel.sol"]}
+        out = prioritise_targets(files, repo=repo, scope=scope)
+        assert out == ["marketplace/MarketPlace.sol", "swivel/Swivel.sol"]
+
+    def test_an_upstream_review_order_still_wins(self, tmp_path):
+        import json
+
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            prioritise_targets,
+        )
+        out_dir = tmp_path / "out" / "p1_fingerprinting"
+        out_dir.mkdir(parents=True)
+        (out_dir / "fork-delta.json").write_text(
+            json.dumps({"reviewOrder": ["marketplace/ZcToken.sol:1-2"]}))
+        repo = self._repo(tmp_path, {
+            "marketplace/ZcToken.sol": 20, "swivel/Swivel.sol": 490,
+        })
+        out = prioritise_targets(
+            ["marketplace/ZcToken.sol", "swivel/Swivel.sol"],
+            output_dir=tmp_path / "out", repo=repo)
+        assert out[0] == "marketplace/ZcToken.sol"
+
+    def test_nothing_is_dropped_by_the_ranking(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            prioritise_targets,
+        )
+        files = ["a/A.sol", "b/B.sol", "c/C.sol"]
+        repo = self._repo(tmp_path, dict.fromkeys(files, 10))
+        assert sorted(prioritise_targets(files, repo=repo)) == sorted(files)
+
+    def test_no_repo_is_not_an_error(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            prioritise_targets,
+        )
+        files = ["a/A.sol", "b/B.sol"]
+        assert prioritise_targets(files) == files
+
+
+# ── a crashing plugin detector costs one detector, not 101 (#3517) ─────────
+
+_PLUGIN_TRACEBACK = """\
+Traceback (most recent call last):
+  File "/usr/lib/python3/site-packages/slither/__main__.py", line 100, in main
+    detect()
+  File "/usr/lib/python3/site-packages/slitherin/detectors/nft_approve_warning.py", line 35, in _detect
+    x = node[0]
+TypeError: 'LibraryCall' object is not subscriptable
+"""
+
+
+class TestAPluginCrashIsRecovered:
+    def _result(self, out="", err="", rc=1):
+        class _R:
+            def __init__(self):
+                self.stdout = out
+                self.stderr = err
+                self.returncode = rc
+        return _R()
+
+    def test_the_failing_plugin_detector_is_identified(self):
+        from audit_core.runner import _crashed_detector
+
+        assert _crashed_detector(self._result(err=_PLUGIN_TRACEBACK)) == \
+            "slitherin/nft_approve_warning"
+
+    def test_a_slither_internal_traceback_is_not_a_plugin(self):
+        from audit_core.runner import _crashed_detector
+
+        internal = _PLUGIN_TRACEBACK.replace("slitherin/detectors", "slither/detectors")
+        assert _crashed_detector(self._result(err=internal)) == ""
+
+    def test_a_clean_run_names_nothing(self):
+        from audit_core.runner import _crashed_detector
+
+        assert _crashed_detector(self._result(err=_PLUGIN_TRACEBACK, rc=0)) == ""
+
+    def test_a_compile_failure_is_not_a_detector_crash(self):
+        from audit_core.runner import _crashed_detector
+
+        assert _crashed_detector(
+            self._result(err="Error: Source file requires different compiler")) == ""
+
+    def test_the_dropped_plugin_set_is_recorded(self):
+        from audit_core.runner import PLUGIN_DROPPED_NOTE, _stamp_plugin_drop
+
+        result = self._result(err="some output")
+        _stamp_plugin_drop(result, "slitherin/nft_approve_warning")
+        assert PLUGIN_DROPPED_NOTE in result.stderr
+        assert "nft_approve_warning" in result.stderr
+        assert "UNDECIDED for this target, not clean" in result.stderr

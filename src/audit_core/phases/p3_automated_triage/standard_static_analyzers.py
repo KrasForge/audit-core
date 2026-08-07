@@ -190,7 +190,13 @@ def _build_filter_paths(scope: dict) -> list[str]:
     # `node_modules/@balancer-labs/**`, an out-of-scope upstream dependency.
     # wake and slitherin inherit slither's compilation unit, so they inherited
     # the same hole (58 and 29 more). (#3479)
-    return out + [f"{d}/" for d in analyzer_exclude_dirs() if f"{d}/" not in out]
+    # `scope` is passed through so a segment an explicit `inScope` path
+    # traverses stops being an exclusion. Without it, a project whose audited
+    # contracts live under `test/` handed slither `--filter-paths test/` and
+    # slither analysed 0 contracts. (#3514)
+    return out + [
+        f"{d}/" for d in analyzer_exclude_dirs(scope) if f"{d}/" not in out
+    ]
 
 
 def _filter_paths_arg(filters: list[str]) -> list[str]:
@@ -250,7 +256,7 @@ def _coverage_verdict(
     return notes, bool(errored) or not any(r.status == "ok" for r in runs)
 
 
-def _generated_exclude_args() -> list[str]:
+def _generated_exclude_args(scope: dict | None = None) -> list[str]:
     """``--exclude`` args keeping a whole-tree scanner out of generated trees.
 
     semgrep is pointed at ``.`` and walks everything, so without these it
@@ -263,7 +269,7 @@ def _generated_exclude_args() -> list[str]:
 
     # Same derivation as `_build_filter_paths`: one source of truth, so a
     # directory added to the scope rule reaches every analyzer at once. (#3479)
-    return [arg for d in analyzer_exclude_dirs() for arg in ("--exclude", d)]
+    return [arg for d in analyzer_exclude_dirs(scope) for arg in ("--exclude", d)]
 
 
 # ── Soroban / Rust path helpers ────────────────────────────────────────────
@@ -529,12 +535,60 @@ def run_slither(
     findings = _parse_slither_json(raw_json)
     _log(f"slither: {len(findings)} findings")
 
-    return StaticAnalysisRun(
+    run_row = StaticAnalysisRun(
         **_run_meta(result, parsed_ok=bool(findings), raw_name="slither-full"),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
         findings=findings,
+    )
+    _mark_if_nothing_compiled(run_row, result, path_filters)
+    return run_row
+
+
+#: What slither prints when its compilation unit came back empty. Every one of
+#: these means "analysed nothing"; none means "found nothing".
+_NOTHING_COMPILED = (
+    "no contract was analyzed",
+    "no contract found",
+    "nothing to analyze",
+)
+
+
+def _mark_if_nothing_compiled(
+    row: StaticAnalysisRun, result: object, path_filters: list[str],
+) -> None:
+    """Record an empty compilation unit as ERRORED, not as a clean run. (#3514)
+
+    slither logged ``No contract was analyzed … 0 result(s) found`` and the row
+    was stored as ``status: ok, findings: 0, skippedReason: ''``. Nothing
+    downstream can tell "this target is clean" from "nothing was analysed", and
+    on the reported target the cause was a ``--filter-paths test/`` that excluded
+    100% of the audited code. That is the whole "empty != clean" contract, at the
+    one tool whose zero is most likely to be believed.
+
+    The filters are named in the message because they are the usual cause and
+    they are in hand here.
+    """
+    if row.findings:
+        return
+    text = (
+        (getattr(result, "stdout", "") or "")
+        + (getattr(result, "stderr", "") or "")
+    ).lower()
+    if not any(marker in text for marker in _NOTHING_COMPILED):
+        return
+    row.status = "error"
+    if not row.error:
+        row.error = "slither compiled 0 contracts"
+    row.analysedTargets = 0
+    row.coverageLimitation = (
+        "slither analysed 0 contracts, so its 0 findings are UNDECIDED, not "
+        "clean. Nothing was compiled, so no detector executed. The most common "
+        "cause is that --filter-paths excluded the whole in-scope tree"
+        + (f" (filters: {', '.join(path_filters[:8])})" if path_filters else "")
+        + ". Check scope.json inScope against the paths the sources actually "
+        "live under"
     )
 
 
@@ -1237,6 +1291,7 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
 
 def prioritise_targets(
     sol_files: list[str], *, output_dir: Path | None = None,
+    repo: Path | None = None, scope: dict | None = None,
 ) -> list[str]:
     """Order files most-worth-analysing first, for a pass that must cap.
 
@@ -1253,10 +1308,25 @@ def prioritise_targets(
     Files absent from both keep their original relative order behind those that
     rank, so this only ever reorders — nothing is dropped here. Missing or
     unreadable artefacts leave the input untouched. (#3280)
+
+    When neither artefact ranks anything — a fresh run, or one where p1/p2 came
+    back empty — two more signals apply, in this order:
+
+    * ``scope.inScope`` order, the engagement's own stated ordering. A sponsor
+      README usually lists the headline contract first.
+    * **nSLOC descending.** Filling a budget alphabetically spends it on
+      whichever directory sorts first, which is uncorrelated with where the risk
+      is: on one target the six mythril slots went to ``marketplace/`` and the
+      run never reached ``swivel/Swivel.sol`` — 490 lines, all the fund custody,
+      and the primary subject of the audit — because ``m`` < ``s``. The phase's
+      most expensive analysis was spent entirely on the simpler contracts.
+      (#3518)
     """
     files = [f for f in (sol_files or []) if f]
-    if not files or output_dir is None:
+    if not files:
         return files
+    if output_dir is None:
+        return _rank_by_scope_then_size(files, repo, scope)
 
     def _locators(rel: str, artefact: str, key: str) -> list[str]:
         try:
@@ -1278,7 +1348,7 @@ def prioritise_targets(
         or _locators("p2_threat_modeling", "threat-model.json", "reviewQueue")
     )
     if not ranked:
-        return files
+        return _rank_by_scope_then_size(files, repo, scope)
 
     # Locators are `file:start-end`; match on the path, earliest rank wins.
     rank: dict[str, int] = {}
@@ -1297,6 +1367,39 @@ def prioritise_targets(
         return (1, files.index(f))
 
     return sorted(files, key=_key)
+
+
+
+def _rank_by_scope_then_size(
+    files: list[str], repo: Path | None, scope: dict | None,
+) -> list[str]:
+    """The fallback ranking when no upstream artefact ordered anything. (#3518)
+
+    ``scope.inScope`` order first — it is the engagement's own statement of what
+    matters — then size descending, which is the cheapest proxy for "where the
+    risk is" and the one that would have put the reported target's 490-line
+    custody contract in the first slot instead of nowhere.
+    """
+    in_scope = [str(s) for s in ((scope or {}).get("inScope") or []) if s]
+    scope_rank: dict[str, int] = {}
+    for i, entry in enumerate(in_scope):
+        for f in files:
+            if entry in f and f not in scope_rank:
+                scope_rank[f] = i
+
+    def _size(f: str) -> int:
+        if repo is None:
+            return 0
+        try:
+            return (Path(repo) / f).stat().st_size
+        except OSError:
+            return 0
+
+    order = {f: i for i, f in enumerate(files)}
+    return sorted(
+        files,
+        key=lambda f: (scope_rank.get(f, len(in_scope)), -_size(f), order[f]),
+    )
 
 
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
@@ -1548,6 +1651,7 @@ def run_mythril(
     max_targets: int = 10,
     timeout_per_target: int = 600,
     addresses: list[str] | None = None,
+    scope: dict | None = None,
 ) -> StaticAnalysisRun:
     """Run ``myth analyze`` on contracts and parse findings.
 
@@ -1600,7 +1704,8 @@ def run_mythril(
             f"have no deployable bytecode: {', '.join(unanalysable[:5])}"
             + (", …" if len(unanalysable) > 5 else "")
         )
-    ordered = prioritise_targets(ordered, output_dir=output_dir)
+    ordered = prioritise_targets(
+        ordered, output_dir=output_dir, repo=repo, scope=scope)
     targets = ordered[:max_targets]
     if not targets:
         if unanalysable:
@@ -1907,10 +2012,11 @@ def run_semgrep(
     repo: Path,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep --config p/smart-contracts --json`` and parse findings."""
     cmd = ["semgrep", "--config", "p/smart-contracts", "--json"]
-    cmd += _generated_exclude_args()
+    cmd += _generated_exclude_args(scope)
     cmd += ["."]
 
     _log("semgrep --config p/smart-contracts")
@@ -2264,14 +2370,31 @@ _BARE_IMPORT_RE = re.compile(
 
 def _has_bare_imports(repo: Path, sol_files: list[str]) -> bool:
     """Whether any of *sol_files* imports through a remapping prefix."""
+    return bool(_bare_import_examples(repo, sol_files, limit=1))
+
+
+def _bare_import_examples(
+    repo: Path, sol_files: list[str], limit: int = 4,
+) -> list[str]:
+    """The non-relative import paths in *sol_files*, up to *limit*. (#3515)
+
+    Evidence rather than an assertion: a remappings diagnosis that cannot name
+    one prefixed import is provably wrong, and the message that carries the
+    examples is checkable by the operator in one grep.
+    """
+    seen: list[str] = []
     for rel in sol_files:
         try:
             text = (repo / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if _BARE_IMPORT_RE.search(text):
-            return True
-    return False
+        for m in _BARE_IMPORT_RE.finditer(text):
+            path = m.group("path")
+            if path not in seen:
+                seen.append(path)
+            if len(seen) >= limit:
+                return seen
+    return seen
 
 
 def _absolutise_remappings(repo: Path, lines: Iterable[str]) -> list[str]:
@@ -2333,8 +2456,14 @@ def run_pyrometer(
     worst = None
     targets = sol_files[:20]
     if not targets:
+        # Distinguish "0 sources were collected" from "sources were collected
+        # and their imports could not be resolved". Only the second warrants a
+        # remappings message. (#3515)
         return _no_target_run(
-            "pyrometer", "pyrometer analyze <contracts>", "in-scope contracts",
+            "pyrometer", "pyrometer <contracts>",
+            "in-scope contracts (0 Solidity sources were collected, so nothing "
+            "was analysed; this is UNKNOWN, not clean. Check scope.json inScope "
+            "against the paths the sources actually live under)",
         )
 
     # `pyrometer` takes the source path as its sole positional argument —
@@ -2349,16 +2478,25 @@ def run_pyrometer(
         # the process *panics* on the miss, taking every target with it. That
         # is a missing input, not a defect in the code under analysis, so say
         # so rather than filing 20 crashed runs as a failed analyzer. (#3311)
-        if remappings is None and _has_bare_imports(repo, targets):
+        # Name the imports that actually carry a prefix. The diagnosis used to
+        # be issued without them, and on a target whose every import is a
+        # `./`-relative local path it told the operator to add a remappings.txt
+        # — which cannot help, because there is nothing to remap. An operator
+        # following it writes an empty file, re-runs, sees the same message and
+        # concludes the target is malformed. A skip with a WRONG cause costs
+        # more time than a skip with no cause at all. (#3515)
+        prefixed = _bare_import_examples(repo, targets)
+        if remappings is None and prefixed:
             _log("pyrometer: no remappings for non-relative imports, skipping")
             return StaticAnalysisRun(
                 returnCode=None,
                 status="skipped",
-                error="sources import through remapping prefixes (e.g. "
-                      "@openzeppelin/) but no remappings could be resolved, and "
-                      "pyrometer panics on an unresolvable import (fix: add "
-                      "remappings.txt, or install foundry so `forge remappings` "
-                      "can derive them)",
+                error="sources import through remapping prefixes but no "
+                      "remappings could be resolved, and pyrometer panics on an "
+                      "unresolvable import. The prefixed imports are: "
+                      + ", ".join(prefixed)
+                      + " (fix: add remappings.txt, or install foundry so "
+                      "`forge remappings` can derive them)",
                 tool="pyrometer",
                 command="pyrometer -r <remappings> <contracts>",
                 pathFilters=[],
@@ -2874,10 +3012,11 @@ def run_semgrep_rust(
     repo: Path,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep`` with Rust rules and parse findings."""
     cmd = ["semgrep", "--config", "p/rust", "--json"]
-    cmd += _generated_exclude_args()
+    cmd += _generated_exclude_args(scope)
     cmd += ["."]
 
     _log("semgrep --config p/rust")
@@ -3036,10 +3175,11 @@ def run_semgrep_custom(
     rules_path: Path,
     *,
     output_dir: Path | None = None,
+    scope: dict | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep`` with a custom rules file and parse findings."""
     cmd = ["semgrep", "--config", str(rules_path), "--json"]
-    cmd += _generated_exclude_args()
+    cmd += _generated_exclude_args(scope)
     cmd += ["."]
 
     _log(f"semgrep --config {rules_path.name}")
@@ -4065,7 +4205,7 @@ def run_standard_static_analyzers(
             _log("cargo not found, skipping audit")
 
         if which("semgrep"):
-            runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir))
+            runs.append(run_semgrep_rust(cargo_root, output_dir=output_dir, scope=scope))
             custom_rule_sets.append("p/rust")
         else:
             _log("semgrep not found, skipping")
@@ -4145,7 +4285,7 @@ def run_standard_static_analyzers(
 
         # Layer 4: meta-frameworks
         if which("semgrep"):
-            runs.append(run_semgrep(sol_root, output_dir=output_dir))
+            runs.append(run_semgrep(sol_root, output_dir=output_dir, scope=scope))
             custom_rule_sets.append("p/smart-contracts")
         else:
             _log("semgrep not found, skipping")

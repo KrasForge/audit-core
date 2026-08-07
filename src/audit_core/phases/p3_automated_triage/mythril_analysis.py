@@ -92,6 +92,9 @@ def run_mythril_analysis(
         output_dir=output_dir,
         max_targets=max_targets,
         timeout_per_target=timeout_per_target,
+        # The cap decides what the pass can find, so the ORDER it is filled in
+        # matters as much as the cap itself. (#3518)
+        scope=scope,
     ))
 
     return StaticAnalysis(runs=runs, notes=notes)

@@ -244,16 +244,25 @@ def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
         from audit_core.phases.p3_automated_triage._sa_merge import (
             drop_out_of_scope_findings,
             recompute_degraded_tools,
+            scope_beside,
         )
 
         # Scope first, then the summary. (#3478, #3479, #3480)
-        data = recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
+        # The engagement's scope.json is read beside the artefact so an explicit
+        # `inScope` entry outranks the directory-name guess. (#3514)
+        data = recompute_degraded_tools(
+            drop_out_of_scope_findings(dict(data), scope_beside(path)))
     # A diagnostic run's output must never be mistaken for engagement output.
     # Stamped at the write, which is the one place every producer passes
     # through, so skipping the phase gate is not free. (#3505)
     from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
+    from audit_core.scope_guard import stamp_scope_violations
 
     data = stamp_diagnostic(data)
+    # No artifact may point at a path the engagement excluded. Checked here
+    # because three separate modules made that mistake independently. (#3521)
+    data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2))
     print(json.dumps(data, indent=2))
@@ -4113,9 +4122,16 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
 
+    # scope.json outranks the test/mock path guess: it dismissed 1732 of 1732
+    # findings on a project whose audited contracts live under `test/`. (#3514)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
     result = run_triage_workflow(
         static_analysis, threat_model, fingerprint, attack_surface,
-        output_dir=triage_dir,
+        output_dir=triage_dir, scope=scope,
     )
 
     triage_path = triage_dir / "triage.json"
@@ -6192,9 +6208,16 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
         args.review_workspace, p4_dir / "review-workspace.json", None,
         "review-workspace.json",
     )
+    # Validate the anchors this step inherits: 40 of 40 tasks once pointed at
+    # the tree scope.json excludes. (#3521)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
-        max_tasks=args.max_tasks, output_dir=p4_dir,
+        max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))

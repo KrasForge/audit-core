@@ -341,12 +341,16 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
 
 async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
     from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
+    from audit_core.scope_guard import stamp_scope_violations
 
     data = _finalise_static_analysis(path, data)
     # A diagnostic run's output must never be mistaken for engagement output.
     # Stamped at the write, which is the one place every producer passes
     # through, so skipping the phase gate is not free. (#3505)
     data = stamp_diagnostic(data)
+    # No artifact may point at a path the engagement excluded. (#3521)
+    data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
     return await _return_persisted(path, data, ctx)
@@ -367,11 +371,15 @@ def _finalise_static_analysis(path: Path, data: dict) -> dict:
     from audit_core.phases.p3_automated_triage._sa_merge import (
         drop_out_of_scope_findings,
         recompute_degraded_tools,
+        scope_beside,
     )
 
     # Scope first, then the summary: a tool whose findings were ALL out of scope
     # must not still look like it contributed. (#3478, #3479, #3480)
-    return recompute_degraded_tools(drop_out_of_scope_findings(dict(data)))
+    # The engagement's scope.json is read beside the artefact so an explicit
+    # `inScope` entry outranks the directory-name guess. (#3514)
+    return recompute_degraded_tools(
+        drop_out_of_scope_findings(dict(data), scope_beside(path)))
 
 
 def _csv(value: str | None) -> list[str] | None:
@@ -3372,7 +3380,11 @@ async def triage_workflow(
             custom_rules = None
 
     # 3.2.1 — Triage workflow (sort, dedup, classify)
-    triage_result = run_triage_workflow(sa, tm, fp, atk, output_dir=p3)
+    # scope.json outranks the test/mock path guess. (#3514)
+    triage_result = run_triage_workflow(
+        sa, tm, fp, atk, output_dir=p3,
+        scope=_upstream(o, "p0_scoping", "scope.json"),
+    )
     triage_dict = triage_result.to_dict()
 
     # 3.2.2 — Cross-referencing (enrich with Slither printers, hypotheses)
@@ -5945,6 +5957,8 @@ async def prepare_finding_proposals(
     workspace = _upstream(o, "p4_manual_review", "review-workspace.json")
     result = prepare_finding_proposal_tasks(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
+        # Validate the anchors this step inherits. (#3521)
+        scope=_upstream(o, "p0_scoping", "scope.json"),
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
