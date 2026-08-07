@@ -99,6 +99,38 @@ RUN_SCOPED: dict[str, tuple[str, str]] = {
     "smtcheck": ("p3_automated_triage/static-analysis.json", "smtchecker"),
 }
 
+#: Producer → the ``runs[].tool`` names it OWNS, for the aggregate passes that
+#: share one artefact: ``{producer: (artefact, (tool, …))}``.
+#:
+#: :data:`COVERAGE_CRITICAL` maps all four p3 aggregates to the SAME file and
+#: reads the SAME file-level `degraded` boolean, so once any producer set it,
+#: every one of the four that ran AFTERWARDS was recorded ERRORED regardless of
+#: its own outcome. The order-dependence proves it: on the Mochi run `scan_all`
+#: ran at 20:28 and is `ran`; `standard_static_analyzers` ran at 20:31 and set
+#: `degraded: true`; `custom_pattern_matching` (289 findings) and
+#: `mythril_analysis` ran after and are `errored`. Same tool, same target, same
+#: outcome, different verdict depending on when it ran.
+#:
+#: `ERRORED` is deliberately outside `ACCOUNTED`, so p3 reported `expected 92 ·
+#: accounted 85 · open 7` on a run where ~85 of 92 tools succeeded — and an
+#: uninformative gate gets waived by habit. The mechanism to fix it already
+#: existed for `smtcheck` (#3313), applied to one tool of four. (#3585)
+RUN_OWNED: dict[str, tuple[str, tuple[str, ...]]] = {
+    "standard_static_analyzers": (
+        "p3_automated_triage/static-analysis.json",
+        ("slither", "slitherin", "aderyn", "wake", "solhint", "4naly3er",
+         "c4udit", "pyrometer", "olympix", "cargo-audit", "cargo-clippy",
+         "semgrep-rust"),
+    ),
+    "custom_pattern_matching": (
+        "p3_automated_triage/static-analysis.json",
+        ("semgrep", "semgrep-custom", "codeql"),
+    ),
+    "mythril_analysis": (
+        "p3_automated_triage/static-analysis.json", ("mythril",),
+    ),
+}
+
 
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
@@ -119,7 +151,12 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """
     key = canonical_tool(tool)
     scoped = RUN_SCOPED.get(key or "")
-    relative = scoped[0] if scoped else COVERAGE_CRITICAL.get(key or "")
+    owned = RUN_OWNED.get(key or "")
+    relative = (
+        scoped[0] if scoped
+        else owned[0] if owned
+        else COVERAGE_CRITICAL.get(key or "")
+    )
     if relative is None:
         return default
     try:
@@ -133,6 +170,20 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
         for run in body.get("runs") or []:
             if not isinstance(run, dict) or run.get("tool") != scoped[1]:
                 continue
+            if str(run.get("status") or "") == "error" or run.get("error"):
+                return ERRORED
+        return default
+    if owned:
+        # A producer is errored when ITS OWN rows failed, never when the shared
+        # artefact carries a flag someone else set. When it wrote NO rows at
+        # all, there is no per-producer evidence, so the file-level flag is the
+        # only signal there is and #3311's contract still applies. (#3585)
+        mine = set(owned[1])
+        rows = [r for r in (body.get("runs") or [])
+                if isinstance(r, dict) and r.get("tool") in mine]
+        if not rows:
+            return ERRORED if body.get("degraded") is True else default
+        for run in rows:
             if str(run.get("status") or "") == "error" or run.get("error"):
                 return ERRORED
         return default

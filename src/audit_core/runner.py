@@ -1407,6 +1407,25 @@ _DIAGNOSTIC_LINE_RE = re.compile(
 )
 
 
+def _fit_lines(lines: list[str], budget: int) -> str:
+    """Join *lines* within *budget* chars, dropping whole lines from the FRONT.
+
+    A line that alone exceeds the budget is truncated from its right and marked,
+    so the identifying head of the message always survives. Pure. (#3578)
+    """
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        cost = len(line) + (1 if kept else 0)
+        if used + cost > budget:
+            if kept:
+                break
+            return line[:max(budget - 1, 1)] + "…"
+        kept.append(line)
+        used += cost
+    return "\n".join(reversed(kept))
+
+
 def describe_process_failure(
     result: object, *, raw_name: str = "", tail: int = 200
 ) -> str:
@@ -1445,7 +1464,14 @@ def describe_process_failure(
             if _DIAGNOSTIC_LINE_RE.search(line)
         ]
         if diagnostic:
-            return "\n".join(diagnostic[-5:])[-tail:]
+            # Truncate PER LINE, never across the joined block. The slice used
+            # to run after the join, so the first surviving line was decapitated
+            # mid-word — an artefact read `"ocations:"` because "Searched the
+            # following l" had been cut off, and with it the line naming the
+            # missing file. Taking lines from the tail is deliberate (#3414);
+            # cutting one of them from the left destroys exactly the part of a
+            # diagnostic that says WHAT was missing. (#3578)
+            return _fit_lines(diagnostic[-5:], tail)
         return text[-tail:]
 
     rc = getattr(result, "returncode", None)

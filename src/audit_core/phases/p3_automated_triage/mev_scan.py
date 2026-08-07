@@ -19,10 +19,36 @@ _SWAP_RE = re.compile(
     r"\b(swap\w*|exactInput\w*|exactOutput\w*|addLiquidity\w*|removeLiquidity\w*)"
     r"\s*(?:\{[^}]*\})?\s*\(")
 # Named minimum-out fields (Uniswap V3 struct, 1inch, custom routers).
+#: A minimum-out that is a LITERAL INTEGER CONSTANT, whatever its value.
+#:
+#: This tested `== "0"` and the Mochi target passes `1`. A hardcoded constant
+#: minimum-out is never a real slippage bound: it cannot scale with the trade
+#: size, so it is a no-bound sentinel at 1 exactly as much as at 0. Three
+#: permissionless swaps routed the protocol's fee and treasury balances through
+#: a Uniswap V2 pair with no output floor, `mev_scan` located the call site and
+#: the correct argument, and the check failed on a one-character comparison.
+#: `slippage_scan` correctly stayed silent — its charter is a bound COMPUTED
+#: from a manipulable spot read — so a non-zero constant fell between the two
+#: charters and was covered by nothing. (#3579)
+_LITERAL_INT_RE = re.compile(
+    r"^(?:0|[1-9]\d{0,29})(?:\s*(?:wei|gwei|ether))?$")
+
+#: A deadline that cannot expire. `type(uint256).max` is more common in the wild
+#: than `block.timestamp`, and only the latter was checked. (#3579)
+_UNBOUNDED_DEADLINE_RE = re.compile(
+    r"^(?:block\.timestamp"
+    r"|type\s*\(\s*uint(?:256)?\s*\)\s*\.\s*max"
+    r"|uint(?:256)?\s*\(\s*-\s*1\s*\)"
+    r"|2\s*\*\*\s*256\s*-\s*1"
+    r"|1157920892373161954235709850086879078532699846656405640394575840079131296399\d*"
+    r")$")
+
 _MIN_OUT_FIELD_RE = re.compile(
     r"\b(?:amountOutMinimum|amountOutMin|minAmountOut|minReturn|"
-    r"minReturnAmount|minOut|minTokensOut)\s*:\s*0\b")
-_DEADLINE_FIELD_RE = re.compile(r"\bdeadline\s*:\s*block\.timestamp\b")
+    r"minReturnAmount|minOut|minTokensOut)\s*:\s*(0|[1-9]\d{0,29})\b")
+_DEADLINE_FIELD_RE = re.compile(
+    r"\bdeadline\s*:\s*(block\.timestamp"
+    r"|type\s*\(\s*uint(?:256)?\s*\)\s*\.\s*max)\b")
 # Known router / AMM signatures mapped to the positional index(es) of their
 # slippage / minimum-out bound. A bare literal 0 in another position — e.g.
 # Uniswap V3-core `pool.swap(recipient, zeroForOne, amt, 0, data)` where the 0 is
@@ -133,28 +159,45 @@ def find_mev_issues(sources: list[tuple[str, str]]) -> list[MevIssue]:
             line = _line_of(text, m.start())
             name = m.group(1)
             min_out_idxs = _MIN_OUT_ARG_INDEX.get(name, ())
-            if any(i < len(arglist) and arglist[i] == "0" for i in min_out_idxs):
+            literal = next(
+                (arglist[i] for i in min_out_idxs
+                 if i < len(arglist) and _LITERAL_INT_RE.match(arglist[i].strip())),
+                None,
+            )
+            if literal is not None:
                 issues.append(MevIssue(
                     "missing-slippage", path, line, f"{name}(...)",
-                    f"{name} passes 0 as its slippage / minimum-out bound; the "
-                    "trade accepts any output and is trivially sandwiched"))
-            if any(a == "block.timestamp" for a in arglist):
+                    f"{name} passes the literal constant {literal.strip()} as its "
+                    "slippage / minimum-out bound; a hardcoded bound cannot scale "
+                    "with the trade size, so the trade accepts any output and is "
+                    "trivially sandwiched"))
+            unbounded = next(
+                (a for a in arglist
+                 if _UNBOUNDED_DEADLINE_RE.match(a.strip())), None)
+            if unbounded is not None:
+                spelled = unbounded.strip()
                 issues.append(MevIssue(
                     "unprotected-deadline", path, line, f"{name}(...)",
-                    f"{name} uses block.timestamp as the deadline; the proposer "
-                    "sets block.timestamp, so a held transaction still passes and "
-                    "can execute later at a worse price"))
+                    f"{name} uses {spelled} as the deadline, which provides no "
+                    "protection: "
+                    + ("the proposer sets block.timestamp, so a held transaction "
+                       "still passes and can execute later at a worse price"
+                       if spelled == "block.timestamp" else
+                       "the deadline never expires, so a held transaction can "
+                       "execute at any future price")))
 
         for m in _MIN_OUT_FIELD_RE.finditer(text):
             issues.append(MevIssue(
                 "missing-slippage", path, _line_of(text, m.start()),
-                m.group(0).strip(), "minimum-out set to 0; the trade accepts any "
-                "output and is trivially sandwiched"))
+                m.group(0).strip(),
+                f"minimum-out set to the literal constant {m.group(1)}; a "
+                "hardcoded bound cannot scale with the trade size, so the trade "
+                "accepts any output and is trivially sandwiched"))
         for m in _DEADLINE_FIELD_RE.finditer(text):
             issues.append(MevIssue(
                 "unprotected-deadline", path, _line_of(text, m.start()),
-                m.group(0).strip(), "deadline set to block.timestamp; the proposer "
-                "sets block.timestamp, so it provides no protection"))
+                m.group(0).strip(),
+                f"deadline set to {m.group(1)}, which provides no protection"))
     return issues
 
 

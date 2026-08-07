@@ -344,4 +344,7 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "vyper_scan",
         "xerc20_scan",
     ),
+    "triage_output": (
+        "cross_referencing",
+    ),
 }

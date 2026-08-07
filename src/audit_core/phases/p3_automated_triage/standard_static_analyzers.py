@@ -169,6 +169,35 @@ def _normalize_severity(tool: str, raw: str) -> str:
 
 # ── path-filter helpers ────────────────────────────────────────────────────
 
+#: Seconds of headroom between mythril's own budget and the subprocess kill.
+#:
+#: `--execution-timeout` was hardcoded to 300 at every call site while
+#: `timeout_per_target` (default 600) drove only the kill timer. So
+#: `--timeout-per-target 240` produced `timeout -k 10 240 myth analyze …
+#: --execution-timeout 300`: the wrapper killed the process 60 seconds before
+#: mythril intended to stop exploring and serialise. A target that used its full
+#: budget was killed with NO OUTPUT AT ALL rather than receiving mythril's own
+#: graceful partial report, and the resulting `returnCode: 124` was recorded for
+#: the whole run even though most targets had succeeded.
+#:
+#: The parameter reads as "how long mythril gets on each target" and did the
+#: opposite below ~330: lowering it did not shorten the analysis, it discarded
+#: it. One knob, one meaning. (#3584)
+MYTHRIL_KILL_HEADROOM = 30
+
+#: Never below this, or mythril has no time to reach a single branch.
+MYTHRIL_MIN_EXECUTION_TIMEOUT = 30
+
+
+def mythril_execution_timeout(timeout_per_target: int) -> int:
+    """Mythril's own budget, always inside the kill timer. Pure. (#3584)"""
+    try:
+        budget = int(timeout_per_target)
+    except (TypeError, ValueError):
+        budget = 600
+    return max(MYTHRIL_MIN_EXECUTION_TIMEOUT, budget - MYTHRIL_KILL_HEADROOM)
+
+
 def _build_filter_paths(scope: dict) -> list[str]:
     """Build ``--filter-paths`` list from scope.json ``outOfScope``.
 
@@ -199,10 +228,45 @@ def _build_filter_paths(scope: dict) -> list[str]:
     ]
 
 
-def _filter_paths_arg(filters: list[str]) -> list[str]:
+def anchored_filters(filters: list[str], repo: Path) -> list[str]:
+    """Path filters anchored inside *repo*. Pure-ish (resolves the path). (#3576)
+
+    slither's `valid_result` matches each `--filter-paths` entry as an
+    UNANCHORED regex against the resolved ABSOLUTE path of every result. The
+    filter list holds bare directory names, `test/` among them — so a repository
+    checked out under a directory whose own name contains `test` matched every
+    finding in the tree and slither reported `0 result(s) found`, `returnCode:
+    0`, `status: ok`, no `coverageLimitation`.
+
+    That is not hypothetical: `042_mochi-contest/` contains the substring
+    `test/`, and all 43 in-scope files were dropped. Same repo, same audit-core,
+    moved one directory up: 380 findings instead of 0. slither was the sole
+    detector for three real bugs on that target.
+
+    Prefixing each entry with the escaped repo root makes `test/` mean "the
+    repo's `test/` directory" rather than "any path containing those four
+    characters followed by a slash", which is what the filter always meant.
+    An entry that is already absolute is left alone. This is the fourth site of
+    the `test/` path-segment family (#3498 / #3499 / #3514) and the first where
+    the match happens OUTSIDE the repository.
+    """
+    root = re.escape(str(Path(repo).resolve()).rstrip("/"))
+    out: list[str] = []
+    for f in filters:
+        if not f:
+            continue
+        out.append(f if f.startswith("/") else f"{root}/(?:.*/)?{f}")
+    return out
+
+
+def _filter_paths_arg(filters: list[str], repo: Path | None = None) -> list[str]:
     """Return slither ``--filter-paths`` args or empty list."""
     if not filters:
         return []
+    if repo is not None:
+        filters = anchored_filters(filters, repo)
+        if not filters:
+            return []
     return ["--filter-paths", "|".join(filters)]
 
 
@@ -518,7 +582,7 @@ def run_slither(
         )
 
     cmd = ["slither", "."]
-    cmd += _filter_paths_arg(path_filters)
+    cmd += _filter_paths_arg(path_filters, repo)
     cmd += ["--no-fail"]
     cmd += slither_compile_flags(repo)
     # Keep third-party detectors out of the general run: one of them raising
@@ -543,7 +607,44 @@ def run_slither(
         findings=findings,
     )
     _mark_if_nothing_compiled(run_row, result, path_filters)
+    _mark_if_all_filtered(run_row, result, path_filters)
     return run_row
+
+
+#: `. analyzed (91 contracts with 101 detectors), 0 result(s) found`
+_ANALYZED_RE = re.compile(r"analyzed\s*\((\d+)\s+contracts?", re.IGNORECASE)
+
+
+def _mark_if_all_filtered(
+    row: StaticAnalysisRun, result: object, path_filters: list[str],
+) -> None:
+    """A zero reached through a filter is not the same zero. (#3576)
+
+    `_mark_if_nothing_compiled` covers the case where slither compiled nothing.
+    The Mochi failure is the other one: slither compiled 91 contracts, ran 101
+    detectors, produced 380 results, and `--filter-paths` dropped every one — so
+    the row read `findings: []`, `returnCode: 0`, `status: ok`, no limitation.
+    The anchoring above stops that particular cause, but a filter list is a
+    filter list: whenever one is in force and the answer is zero, say so.
+    """
+    if row.findings or not path_filters:
+        return
+    text = (
+        (getattr(result, "stdout", "") or "")
+        + (getattr(result, "stderr", "") or "")
+    )
+    m = _ANALYZED_RE.search(text)
+    if not m or int(m.group(1)) <= 0:
+        return  # nothing compiled — `_mark_if_nothing_compiled` owns that
+    row.analysedTargets = int(m.group(1))
+    if row.coverageLimitation:
+        return
+    row.coverageLimitation = (
+        f"slither analysed {m.group(1)} contract(s) and reported 0 result(s) "
+        f"with {len(path_filters)} path filter(s) in force. A zero reached "
+        f"through a filter is not the same zero as a zero without one: confirm "
+        f"the filters do not cover the audited tree"
+    )
 
 
 #: What slither prints when its compilation unit came back empty. Every one of
@@ -846,6 +947,38 @@ _WAKE_STAGE_SKIP_PARTS = frozenset({
 _DEP_ROOTS = ("node_modules", "lib")
 
 
+#: `remappings = [ "a/=b/", … ]` inside a `foundry.toml` profile table.
+_FOUNDRY_REMAPPINGS_RE = re.compile(
+    r"^\s*remappings\s*=\s*\[(.*?)\]", re.MULTILINE | re.DOTALL)
+_REMAP_ENTRY_RE = re.compile(r"[\"\']([^\"\']+?)=([^\"\']+?)[\"\']")
+
+
+def foundry_remappings(repo: Path) -> list[tuple[str, str]]:
+    """``(prefix, target)`` pairs declared in ``foundry.toml``. Pure. (#3578)
+
+    Parsed with a regex rather than a TOML reader on purpose: this must not add
+    a dependency, and it must not fail closed on a profile table shape it does
+    not model. Every `remappings = [...]` array in the file contributes, first
+    declaration of a prefix wins.
+    """
+    toml = Path(repo) / "foundry.toml"
+    if not toml.is_file():
+        return []
+    try:
+        text = toml.read_text(errors="replace")
+    except OSError:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for block in _FOUNDRY_REMAPPINGS_RE.finditer(text):
+        for m in _REMAP_ENTRY_RE.finditer(block.group(1)):
+            prefix, target = m.group(1).strip(), m.group(2).strip()
+            if prefix and target and prefix not in seen:
+                seen.add(prefix)
+                out.append((prefix, target))
+    return out
+
+
 def _dependency_remappings(repo: Path) -> list[str]:
     """The target's import remappings, rewritten against *repo*'s absolute path.
 
@@ -858,6 +991,24 @@ def _dependency_remappings(repo: Path) -> list[str]:
     """
     remaps: list[str] = []
     seen: set[str] = set()
+
+    # `foundry.toml` is a THIRD source, and on a monorepo it is the only one
+    # that can carry the mappings that matter: `@mochifi/library/=projects/
+    # mochi-library/` maps a prefix onto the target's OWN source tree, not onto
+    # a vendored dependency root, so the `node_modules/`/`lib/` synthesiser
+    # below structurally cannot produce it. This target ships no
+    # `remappings.txt` at all, so wake and 4naly3er both died at import
+    # resolution and contributed nothing to a 3587-finding run — for a reason
+    # with nothing to do with the code under review. Any project that remaps a
+    # prefix to a sibling package inside the repo hits it. (#3578, #3306)
+    for prefix, target in foundry_remappings(repo):
+        if prefix in seen:
+            continue
+        resolved = (repo / target).resolve()
+        if not resolved.exists():
+            continue
+        remaps.append(f"{prefix}={resolved}/")
+        seen.add(prefix)
 
     txt = repo / "remappings.txt"
     if txt.is_file():
@@ -1338,7 +1489,23 @@ def prioritise_targets(
             if isinstance(entry, str):
                 out.append(entry)
             elif isinstance(entry, dict):
-                loc = entry.get("file") or entry.get("locator") or ""
+                # `entryPoint` is what `ReviewQueueEntry` actually declares —
+                # the dataclass has no `file` and no `locator`, and never has.
+                # So `_locators(... "reviewQueue")` returned `[]` on every EVM
+                # target, `ranked` was falsy, and this fell through to the
+                # alphabetical `_rank_by_scope_then_size`: exactly the failure
+                # #3518 was opened and closed to fix. On the Mochi target the
+                # six files mythril analysed were the alphabetical head of
+                # `scope.inScope`, so `MochiVault.sol` (375 lines, all the
+                # collateral custody and debt math), `UniswapV2CSSR.sol` and
+                # `DutchAuctionLiquidator.sol` were never symbolically
+                # executed. (#3577, #3518)
+                loc = (
+                    entry.get("file")
+                    or entry.get("locator")
+                    or entry.get("entryPoint")
+                    or ""
+                )
                 if loc:
                     out.append(str(loc))
         return out
@@ -1665,7 +1832,8 @@ def run_mythril(
     if not sol_files and addresses:
         for address in addresses[:max_targets]:
             cmd = ["myth", "analyze", "-a", address,
-                   "--execution-timeout", "300",
+                   "--execution-timeout",
+                   str(mythril_execution_timeout(timeout_per_target)),
                    "--solver-timeout", "60", "-o", "json"]
             _log(f"myth analyze -a {address}")
             result = run(cmd, cwd=repo, timeout=timeout_per_target)
@@ -1791,7 +1959,8 @@ def _run_mythril_project(
     resolve. Returns the same tuple shape as :func:`_run_mythril_targets` so the
     caller can choose between them.
     """
-    cmd = ["myth", "analyze", *targets, "--execution-timeout", "300",
+    cmd = ["myth", "analyze", *targets,
+           "--execution-timeout", str(mythril_execution_timeout(timeout_per_target)),
            "--solver-timeout", "60", "-o", "json"]
     if settings is not None:
         cmd += ["--solc-json", str(settings)]
@@ -1838,7 +2007,8 @@ def _run_mythril_targets(
     # Read once: it is a per-project fact, not a per-file one.
     project_pin = _project_solc_pin(repo)
     for sol in targets:
-        cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
+        cmd = ["myth", "analyze", sol,
+               "--execution-timeout", str(mythril_execution_timeout(timeout_per_target)),
                "--solver-timeout", "60", "-o", "json"]
         # Without the project's remappings solc cannot resolve a single
         # dependency import, so every target dies at ParserError before any
@@ -2293,13 +2463,24 @@ def _parse_c4udit_text(raw: str) -> list[StaticAnalysisFinding]:
 
 def run_c4udit(
     repo: Path,
+    sol_files: list[str] | None = None,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``c4udit`` and parse findings."""
-    cmd = ["c4udit", str(repo)]
+    """Run ``c4udit`` and parse findings.
 
-    _log("c4udit")
+    The last wrapper with no scope. It was handed the repo root and walked
+    everything — `lib/`, `node_modules/`, the pipeline's own generated trees —
+    and reported `pathFilters: []` by construction, so nothing in the artefact
+    said the findings included vendored dependency code. Every sibling analyzer
+    has taken the `sol_scope` file list since #3478/#3479; this one did not.
+    c4udit accepts explicit paths, so the in-scope list is passed directly and
+    `pathFilters` records what was applied. (#3587)
+    """
+    targets = [f for f in (sol_files or []) if f]
+    cmd = ["c4udit", *(targets or [str(repo)])]
+
+    _log(f"c4udit ({len(targets) or 'whole tree'})")
     result = run(cmd, cwd=repo)
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -2308,13 +2489,20 @@ def run_c4udit(
     findings = _parse_c4udit_text(combined)
     _log(f"c4udit: {len(findings)} findings")
 
-    return StaticAnalysisRun(
+    row = StaticAnalysisRun(
         **_run_meta(result, parsed_ok=bool(findings)),
         tool="c4udit",
-        command=" ".join(cmd),
-        pathFilters=[],
+        command=" ".join(cmd[:4] + (["..."] if len(cmd) > 4 else [])),
+        pathFilters=["<sol_scope in-scope file list>"] if targets else [],
         findings=findings,
     )
+    if not targets:
+        row.coverageLimitation = (
+            "c4udit was handed the repo root with no in-scope file list, so it "
+            "walked every .sol in the tree including vendored dependencies. "
+            "Findings may not be about the audited code"
+        )
+    return row
 
 
 # ── pyrometer ──────────────────────────────────────────────────────────────
@@ -2324,6 +2512,9 @@ _PYRO_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: How many contracts pyrometer is given. Whole-program range analysis is slow.
+_PYROMETER_TARGET_CAP = 20
+
 _PYRO_SEV_MAP: dict[str, str] = {
     "error": "High",
     "warn": "Medium",
@@ -2331,9 +2522,62 @@ _PYRO_SEV_MAP: dict[str, str] = {
 }
 
 
+#: Any ANSI CSI / SGR escape. pyrometer wraps EVERY character in colour codes,
+#: so the severity token and the file path never sit adjacent in the raw bytes.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: pyrometer's box-drawing location line: `╭─[/abs/path/File.sol:29:90]`.
+_PYRO_BOX_LOC_RE = re.compile(r"[╭├]\s*─*\s*\[([^\]\s]+\.sol):(\d+)(?::\d+)?\]")
+
+#: The severity header that precedes it, on its OWN line.
+_PYRO_HEADER_RE = re.compile(
+    r"^\s*(Error|Warning|Warn|Info)\s*:\s*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+#: pyrometer telling us its own analysis failed, while still exiting 0.
+_PYRO_INTERNAL_ERROR_RE = re.compile(r"This is a bug\.", re.IGNORECASE)
+
+
+def parse_pyrometer_box(raw: str) -> list[StaticAnalysisFinding]:
+    """Parse pyrometer's ANSI box-drawing diagnostics. Pure. (#3588)
+
+    `_PYRO_LINE_RE` expects `error: path.sol:29` on one line. pyrometer emits
+    the severity and the location on DIFFERENT lines, with every character
+    individually wrapped in colour escapes, so that pattern cannot match its
+    output under any input — 900 KB of diagnostics parsed to zero findings and
+    the row read `status: ok, findings: []`. This is the same failure already
+    found and fixed for wake ("the old text parser did not understand wake 4.x's
+    box-drawing output"); pyrometer was left on the text parser.
+
+    Strip ANSI first, then pair each location line with the nearest preceding
+    severity header.
+    """
+    text = _ANSI_RE.sub("", raw or "")
+    headers = [(m.start(), m.group(1), m.group(2).strip())
+               for m in _PYRO_HEADER_RE.finditer(text)]
+    out: list[StaticAnalysisFinding] = []
+    for m in _PYRO_BOX_LOC_RE.finditer(text):
+        native, desc = "info", ""
+        for pos, sev, msg in headers:
+            if pos < m.start():
+                native, desc = sev.lower().rstrip("ing"), msg
+            else:
+                break
+        native = {"warn": "warn", "error": "error"}.get(native, "info")
+        canon = _PYRO_SEV_MAP.get(native, "Low")
+        out.append(StaticAnalysisFinding(
+            detector="pyrometer",
+            severity=_normalize_severity("pyrometer", canon),
+            rawSeverity=native,
+            file=m.group(1),
+            line=int(m.group(2)),
+            description=desc or "pyrometer diagnostic",
+        ))
+    return out
+
+
 def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
     """Parse pyrometer text output into findings."""
-    findings: list[StaticAnalysisFinding] = []
+    findings: list[StaticAnalysisFinding] = list(parse_pyrometer_box(raw))
     for m in _PYRO_LINE_RE.finditer(raw):
         # Get description from the rest of the line. `find` returns -1 on the
         # last line of an unterminated buffer, and the old `end > start` guard
@@ -2454,7 +2698,14 @@ def run_pyrometer(
     """Run ``pyrometer`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
     worst = None
-    targets = sol_files[:20]
+    # Ranked before the cap, the way mythril's already is. The 20 slots used to
+    # be the first 20 in path-sorted order, so 13 of them were interfaces and
+    # mocks while `MochiVault.sol` (375 lines, all the collateral custody and
+    # debt math), `UniswapV2CSSR.sol` and `DutchAuctionLiquidator.sol` were
+    # never given to the tool at all. (#3588, #3191)
+    ranked = prioritise_targets(
+        list(sol_files), output_dir=output_dir, repo=repo)
+    targets = ranked[:_PYROMETER_TARGET_CAP]
     if not targets:
         # Distinguish "0 sources were collected" from "sources were collected
         # and their imports could not be resolved". Only the second warrants a
@@ -2471,6 +2722,8 @@ def run_pyrometer(
     # one made `analyze` bind to <PATH> and the real file land as an extra
     # positional, so every invocation died with "unexpected argument ... found"
     # and the tool contributed nothing while still being counted as a run.
+    raw_total = 0
+    internal_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="audit-core-pyrometer-") as tmp:
         remappings = _pyrometer_remappings(repo, Path(tmp))
         # pyrometer has no dependency resolution of its own: an unmapped
@@ -2519,17 +2772,52 @@ def run_pyrometer(
             safe_name = Path(sol).stem
             save_raw(output_dir, f"pyrometer-{safe_name}", combined)
 
+            raw_total += len(combined.strip())
+            if _PYRO_INTERNAL_ERROR_RE.search(combined):
+                internal_errors.append(sol)
+
             all_findings.extend(_parse_pyrometer_text(combined))
 
     _log(f"pyrometer: {len(all_findings)} findings across {len(targets)} files")
 
-    return StaticAnalysisRun(
+    row = StaticAnalysisRun(
         **_run_meta(worst, raw_name="pyrometer-*"),
         tool="pyrometer",
         command="pyrometer -r <remappings> <contracts>",
         pathFilters=[],
         findings=all_findings,
+        analysedTargets=len(targets),
+        totalTargets=len(sol_files),
     )
+    limits: list[str] = []
+    # Three independent silences used to stack into one clean-looking row: the
+    # tool ran, hit an internal error, produced output the parser could not
+    # read, on two thirds of a codebase it was never shown — and the artefact
+    # said `status: ok, findings: [], coverageLimitation: ""`. (#3588)
+    if internal_errors:
+        row.status = "error"
+        if not row.error:
+            row.error = (
+                f"pyrometer reported an internal error ('This is a bug.') on "
+                f"{len(internal_errors)} target(s) while still exiting 0"
+            )
+        limits.append(row.error)
+    if raw_total and not all_findings:
+        limits.append(
+            f"pyrometer produced {raw_total} byte(s) of output and the parser "
+            f"extracted 0 finding(s). That is a parse failure, not a clean run"
+        )
+    if len(targets) < len(sol_files):
+        dropped = [f for f in sol_files if f not in set(targets)]
+        limits.append(
+            f"analysed {len(targets)} of {len(sol_files)} in-scope file(s); "
+            f"{len(dropped)} not analysed (pyrometer target cap). Absence of "
+            f"findings in those files is UNKNOWN, not clean: "
+            + ", ".join(dropped[:5]) + (" …" if len(dropped) > 5 else "")
+        )
+    if limits and not row.coverageLimitation:
+        row.coverageLimitation = "; ".join(limits)
+    return row
 
 
 # ── slitherin (extra slither detectors) ────────────────────────────────────
@@ -2622,7 +2910,7 @@ def run_slitherin(
         )
     def _slitherin_cmd(names: tuple[str, ...]) -> list[str]:
         cmd = ["slither", ".", "--detect", ",".join(names)]
-        cmd += _filter_paths_arg(path_filters)
+        cmd += _filter_paths_arg(path_filters, repo)
         cmd += ["--no-fail"]
         cmd += slither_compile_flags(repo)
         return cmd
@@ -4264,7 +4552,8 @@ def run_standard_static_analyzers(
             _log("4naly3er not found, skipping")
 
         if which("c4udit"):
-            runs.append(run_c4udit(sol_root, output_dir=output_dir))
+            runs.append(run_c4udit(
+                sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("c4udit not found, skipping")
 

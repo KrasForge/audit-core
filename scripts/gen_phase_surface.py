@@ -55,6 +55,21 @@ _NAME_MAP: dict[str, str] = {
     "apply_report_writeups": "report-writeups-apply",
 }
 
+#: Producers that invoke another phase tool INTERNALLY, rather than the operator
+#: invoking it.
+#:
+#: `triage_output` imports and calls `cross_referencing` (Phase 3.2.2) directly,
+#: and its note — "Phase 3.2.2 promoted N suspicious to confirmed" — proves it
+#: ran. But ledger recording happens at the CLI/MCP dispatch layer (`via: "cli"`
+#: / `via: "mcp"` on every entry), so nothing stamps the ledger for a tool
+#: reached that way and the p3 surface could never reconcile. That is a
+#: different bug from a wrong STATUS: this is NO RECORD for a tool that ran.
+#: `SATISFIED_BY` already expresses "running X accounts for Y" for `scan_all`
+#: and its detectors; this is the same relation. (#3585)
+_INTERNAL_RUNNERS: dict[str, tuple[str, ...]] = {
+    "triage_output": ("cross_referencing",),
+}
+
 _HEADER = '''"""The per-phase tool surface the phase-order gate holds a phase to.
 
 GENERATED FILE — do not edit by hand. Regenerate with:
@@ -128,6 +143,10 @@ def _build() -> str:
     out.append('    "scan_all": (')
     out += [f'        "{t}",' for t in sorted(scan_tools)]
     out.append("    ),")
+    for runner, subsumed in sorted(_INTERNAL_RUNNERS.items()):
+        out.append(f'    "{runner}": (')
+        out += [f'        "{s}",' for s in subsumed]
+        out.append("    ),")
     out.append("}")
     out.append("")
     return "\n".join(out)
