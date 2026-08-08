@@ -4232,6 +4232,12 @@ class MutationResults(_Artefact):
     filesAnalyzed: int = 0
     operators: list[str] = field(default_factory=list)
     totalMutants: int = 0
+    #: Mutants the plan GENERATED before the per-file cap. `totalMutants` is the
+    #: post-truncation number, so on a target where 179 candidates were cut to
+    #: 40 every consumer read a 40-mutant plan with no indication that 78% of it
+    #: was discarded by a default. The pre-truncation figure survived only
+    #: inside `truncatedFiles`, which nothing surfaces. (#3660)
+    candidateMutants: int = 0
     killed: int = 0
     survived: int = 0
     timeout: int = 0
@@ -7902,6 +7908,15 @@ class ScenarioHarnessReport(_Artefact):
     scenarios: list[HarnessScenario] = field(default_factory=list)
     validationErrors: list[str] = field(default_factory=list)
     summary: str = ""
+    #: Per-generator ``{generator, scenarios}``. Eight generators run and which
+    #: of them found no input was never recorded, so a bare `0` could not be
+    #: told from "6 of 8 inputs were absent". (#3659)
+    byGenerator: list[dict] = field(default_factory=list)
+    #: Set when the count is zero AND the generators had nothing to read. The
+    #: p5 seeded-fuzzing lane this feeds then reports a skip rather than an
+    #: empty result nobody can trace. (#3659)
+    skippedReason: str = ""
+    degraded: bool = False
     notes: str = ""
 
 

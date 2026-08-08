@@ -572,3 +572,68 @@ class TestTheGradedLedgerIsChecked:
         issues = [i for i in res["issues"] if "triaged-findings" in i["artefact"]]
         assert any(i["severity"] == "warning"
                    and "canonical spelling" in i["message"] for i in issues)
+
+
+# ── #3658: a correct N/A reported as a validation failure ───────────────────
+
+
+def test_a_not_applicable_artifact_with_a_stamp_is_not_an_error(tmp_path):
+    """The incompleteness backstop treated EVERY surviving stamp as an error,
+    with no exemption. On a target with no cross-chain surface at all,
+    `bridge_contracts` correctly concluded "not applicable" -- and `validate`
+    reported that conclusion as a defect. The two "missing" upstream artifacts
+    are missing BECAUSE the target has no cross-chain surface, which is the
+    same fact that produced the N/A. An operator who sees `validate` flag a
+    correct N/A learns to discount `validate`. (#3658)"""
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "bridge-interface-contracts.json").write_text(json.dumps({
+        "status": "not-applicable", "channel": 0, "pairs": 0, "findings": 0,
+        "residualTrustAssumptions": 0,
+        "skippedReason": "no cross-chain packet fields on record",
+        "incomplete": {
+            "phase": "bridge_contracts",
+            "missingUpstream": ["p2_threat_modeling/message-lifecycle.json"],
+        },
+    }))
+    issues = _check_incompleteness_stamps(tmp_path)
+    assert not [i for i in issues if i.severity == "error"]
+    assert [i.severity for i in issues] == ["info"]
+
+
+def test_a_stamped_artifact_that_asserts_content_is_still_an_error(tmp_path):
+    """The backstop keeps its teeth: a degraded run can be finished, but never
+    reported as clean. The exemption is only for a producer that built nothing.
+    """
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "bridge-interface-contracts.json").write_text(json.dumps({
+        "status": "not-applicable", "pairs": 0, "findings": 3,
+        "incomplete": {"phase": "bridge_contracts",
+                       "missingUpstream": ["p2_threat_modeling/x.json"]},
+    }))
+    errors = [i for i in _check_incompleteness_stamps(tmp_path)
+              if i.severity == "error"]
+    assert errors
+
+
+def test_a_run_status_with_a_stamp_is_still_an_error(tmp_path):
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "x.json").write_text(json.dumps({
+        "status": "run", "pairs": 0,
+        "incomplete": {"phase": "x", "missingUpstream": ["y.json"]},
+    }))
+    assert [i.severity for i in _check_incompleteness_stamps(tmp_path)] == ["error"]

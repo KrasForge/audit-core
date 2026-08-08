@@ -303,3 +303,59 @@ def test_digit_leading_label_is_a_valid_identifier(tmp_path, monkeypatch):
     names = re.findall(r"address internal constant (\w+) =", code)
     assert names == ["A_1INCH_ROUTER"]
     assert not any(n[0].isdigit() for n in names)
+
+
+# ── #3657: `oracleRisks` is always truthy ───────────────────────────────────
+
+
+_EMPTY_ORACLE_RISKS = {"oracleRisks": {k: [] for k in (
+    "multiOracleNoDeviation", "decimalMismatches", "twapShortWindows",
+    "roundCompletenessGaps", "timeStalenessGaps", "unvalidatedZeroPrice",
+    "l2GracePeriodMissing", "hasOracleFallback")}}
+
+
+def test_all_empty_oracle_risks_produces_no_oracle_scenario():
+    """`models.OracleRisks` is a dataclass of eight lists, serialised
+    unconditionally, so the block is present-and-empty on EVERY target and
+    `bool(...)` answers "is the field there". A delegated-PoS staking contract
+    with no price feed got an invented oracle-staleness scenario as the only
+    entry in its artifact, targeting "the price oracle" -- the fallback string,
+    reached because no bound address has role `oracle`. The tool had already
+    established there is no oracle. (#3657)"""
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import _scenarios
+
+    assert not [s for s in _scenarios(_EMPTY_ORACLE_RISKS, [])
+                if s.kind == "oracle-staleness"]
+
+
+def test_one_populated_risk_still_yields_the_scenario():
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import _scenarios
+
+    vf = {"oracleRisks": dict(_EMPTY_ORACLE_RISKS["oracleRisks"],
+                              timeStalenessGaps=["no staleness check at L44"])}
+    assert [s.kind for s in _scenarios(vf, []) if s.kind == "oracle-staleness"]
+
+
+def test_a_bound_oracle_role_still_yields_the_scenario():
+    from audit_core.phases.p5_dynamic_analysis.fork_testing import (
+        BoundAddress,
+        _scenarios,
+    )
+
+    bound = [BoundAddress(name="ChainlinkFeed", address="0x" + "11" * 20,
+                          role="oracle")]
+    got = [s for s in _scenarios(_EMPTY_ORACLE_RISKS, bound)
+           if s.kind == "oracle-staleness"]
+    assert got and got[0].target == "ChainlinkFeed"
+
+
+def test_the_p6_price_capability_uses_the_same_test():
+    """The identical expression, second site. A `price-move` capability was
+    admitted on every target too."""
+    import inspect
+
+    from audit_core.phases.p6_exploit_development import economic_paths
+
+    src = inspect.getsource(economic_paths)
+    assert "bool(oracle_risks)" not in src
+    assert "any(oracle_risks.values())" in src

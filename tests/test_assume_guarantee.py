@@ -710,3 +710,44 @@ def test_the_report_deduplicates_an_overlapping_caveat() -> None:
 
 def test_no_contracts_means_no_report_section() -> None:
     assert build_residual_trust_assumptions(None, None) == []
+
+
+# ── #3661: candidates that can never be discharged ─────────────────────────
+
+
+def test_liveness_rows_with_no_resolvable_callee_are_not_interface_contracts():
+    """Discharge needs a callee body, so a candidate with `calleeKind:
+    "unknown"` and a `site` that resolves to no source location is guaranteed
+    to become a residual -- an interface contract about no interface. On a
+    one-file target that admitted 77 `assumption_liveness` rows whose `site` was
+    the assumption id itself (`A-001`), producing 142 contracts, 0 discharged,
+    142 residual trust assumptions, every one carried into the client report.
+    (#3661; NOT the #3479 scope bypass -- the source read here is scope-clean.)
+    """
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        build_contracts,
+    )
+
+    al = {"ledger": [{"id": "A-001", "owner": "unspecified",
+                      "statement": "the network keeps producing blocks"}]}
+    cs = build_contracts(assumption_liveness=al,
+                         sources={"C.sol": "contract C {}"})
+    assert not [c for c in cs if c.calleeKind == "unknown"]
+
+
+def test_a_row_naming_a_real_caller_site_stays_admitted():
+    """"We could not resolve this callee" is a genuine residual, and it is a
+    different statement from "there is no callee here"."""
+    from audit_core.logic.assume_guarantee import _TOKEN_GUARANTEES
+    from audit_core.phases.p5_dynamic_analysis.interface_contracts import (
+        build_contracts,
+    )
+
+    dimension = next(iter(_TOKEN_GUARANTEES))
+    rows = [{"file": "contracts/DelegatedStaking.sol",
+             "function": "_transferToContract",
+             dimension: {"status": "unsafe"}}]
+    kept = build_contracts(
+        token_compatibility={"tokenCompatibilityMatrix": rows},
+        sources={"contracts/DelegatedStaking.sol": "contract D {}"})
+    assert len(kept) == 1

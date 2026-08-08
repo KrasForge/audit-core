@@ -504,3 +504,46 @@ def test_only_non_object_artifacts_yields_empty_report(tmp_path):
         ScenarioHarnessInput(priorArtifacts=[str(bad)]))
     assert result.scenarios == []
     assert "0 harness scenario(s) from 0 artifact(s)" in result.summary
+
+
+# ── #3659: a non-diagnostic zero that deleted the p5 seeded-fuzzing lane ────
+
+
+def test_zero_scenarios_from_an_empty_p2_dir_is_reported_as_a_skip(tmp_path):
+    """The generator globs whatever p2 artifacts exist, declares no upstream
+    precondition, and reported a bare `0` with empty notes and no
+    skippedReason. Run before the p2 producers it consumes -- an INTRA-phase
+    dependency the phase-order gate does not model -- it emitted a clean-looking
+    zero and the p5 seeded-fuzzing lane it feeds silently never existed. Re-run
+    against the finished directory the same code yields 40 scenarios. (#3659)"""
+    from audit_core.models import ScenarioHarnessInput
+    from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
+        generate_scenario_harnesses,
+    )
+
+    inp = ScenarioHarnessInput(
+        protocol="", framework="", priorArtifacts=[], focusCategories=[],
+        notes="")
+    r = generate_scenario_harnesses(inp, output_dir=tmp_path)
+    assert not r.scenarios
+    assert r.skippedReason
+    assert "zero BY ABSENCE" in r.skippedReason
+    assert r.degraded is True
+
+
+def test_every_generator_is_accounted_for(tmp_path):
+    """`0 scenarios because 6 of 8 inputs were absent` is a different statement
+    from `0 scenarios`, and which generator found nothing was never recorded."""
+    from audit_core.models import ScenarioHarnessInput
+    from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
+        _GENERATORS,
+        generate_scenario_harnesses,
+    )
+
+    inp = ScenarioHarnessInput(
+        protocol="", framework="", priorArtifacts=[], focusCategories=[],
+        notes="")
+    r = generate_scenario_harnesses(inp, output_dir=tmp_path)
+    assert len(r.byGenerator) == len(_GENERATORS)
+    assert all(row["scenarios"] == 0 for row in r.byGenerator)
+    assert all(row["generator"] for row in r.byGenerator)

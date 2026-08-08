@@ -929,3 +929,76 @@ class TestDemoteUncompilableInvariants:
         )
         assert m["machineChecked"] == ["acc-3"]
         assert m["demotedInvariants"] == []
+
+
+# ── #3654: the shared formal reader blanked every statement sequence ────────
+
+
+def test_statement_sequence_expression_survives_the_formal_reader():
+    """`invariants_from_artefacts` is the single entry point for certora_prep,
+    scribble_arm, halmos_check and formal_verify, and it re-gated every
+    expression through `_looks_checkable`, which requires the WHOLE string to be
+    one boolean expression. Every expression p5 asks anyone to author is a
+    statement sequence -- that is the format `invariant_suite` consumes -- so 63
+    of 64 authored expressions were deleted and all three formal backends
+    reported "no machine-checkable expression was available" about properties
+    that had been written. (#3654)"""
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        invariants_from_artefacts,
+    )
+
+    data = {"invariants": [{
+        "id": "INV-001",
+        "expression": ("vm.prank(alice); target.stake(1); "
+                       "assertEq(target.staked(alice), 1);"),
+        "description": "stake credits the staker",
+    }]}
+    inv, = invariants_from_artefacts(data)
+    assert inv.expression
+
+
+def test_a_plain_boolean_expression_still_survives():
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        invariants_from_artefacts,
+    )
+
+    data = {"invariants": [{
+        "id": "INV-002",
+        "expression": "target.totalAssets() >= target.totalDebt()",
+        "description": "solvent",
+    }]}
+    inv, = invariants_from_artefacts(data)
+    assert inv.expression == "target.totalAssets() >= target.totalDebt()"
+
+
+def test_prose_is_still_blanked():
+    """Loosening the gate must not reintroduce #2243: free-form prose that
+    merely contains a semicolon and the word target is not an expression, and
+    asserting it verbatim is a ParserError that takes the whole suite out."""
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        invariants_from_artefacts,
+    )
+
+    data = {"invariants": [{
+        "id": "INV-003",
+        "expression": ("At all times target.totalAssets() must cover debt; "
+                       "see docs section 4: solvency."),
+        "description": "solvency prose",
+    }]}
+    inv, = invariants_from_artefacts(data)
+    assert inv.expression == ""
+
+
+def test_a_statement_sequence_needs_an_assertion_and_a_target_access():
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _is_statement_sequence,
+    )
+
+    assert _is_statement_sequence(
+        "vm.prank(a); target.f(); assertEq(target.g(), 1);")
+    # setup only, no assertion
+    assert not _is_statement_sequence("vm.prank(a); target.f();")
+    # an assertion about nothing in the target
+    assert not _is_statement_sequence("assertEq(1, 1);")
+    # unbalanced
+    assert not _is_statement_sequence("assertEq(target.g(, 1);")

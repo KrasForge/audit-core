@@ -5464,7 +5464,7 @@ async def formal_verify(
 async def mutation_test(
     repo: str,
     output_dir: str | None = None,
-    max_per_file: int = 40,
+    max_per_file: int | None = None,
     skip_tools: bool = False,
     max_mutants: int = 100,
     campaign: bool = True,

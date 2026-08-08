@@ -2165,6 +2165,51 @@ def _looks_checkable(text: str) -> bool:
     return depth == 0
 
 
+#: The character set of a Solidity STATEMENT SEQUENCE: `_EXPR_ONLY_RE`'s set
+#: plus the statement punctuation. Sentence punctuation (`:`, `?`, section
+#: marks) still means prose.
+_STMT_ONLY_RE = re.compile(r"^[A-Za-z0-9_\s.,;{}()\[\]+\-*/%<>=!&|^~'\"]+$")
+
+#: What makes a statement sequence an assertion rather than a setup snippet.
+_ASSERTION_CALL_RE = re.compile(
+    r"\b(?:assert|assertEq|assertTrue|assertFalse|assertGe|assertGt|assertLe"
+    r"|assertLt|assertNotEq|assertApproxEqAbs|assertApproxEqRel|require"
+    r"|expectRevert)\s*\(")
+
+
+def _is_statement_sequence(text: str) -> bool:
+    """True when *text* is an authored Solidity statement sequence. (#3654)
+
+    Not a boolean expression — that is `_looks_checkable`, and loosening THAT
+    would put a statement sequence inside `assertTrue(...)` and reintroduce the
+    ParserError that #2243 / #2259 fixed. This is the separate question a
+    statement-lowering backend needs answered: did somebody write executable
+    Solidity here, or is this prose?
+
+    Requires a statement separator, a real `target.` member access, and an
+    assertion call, so a description that merely contains a semicolon does not
+    qualify.
+    """
+    e = (text or "").strip()
+    if not e or ";" not in e:
+        return False
+    if _TARGET_MEMBER_RE.search(e) is None:
+        return False
+    if not _ASSERTION_CALL_RE.search(e):
+        return False
+    if not _STMT_ONLY_RE.match(e):
+        return False
+    depth = 0
+    for ch in e:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 @dataclass(frozen=True, slots=True)
 class P4Verdicts:
     """What Phase 4 already decided about the stated properties. (#3429)
@@ -2267,9 +2312,32 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                 # `invariant_suite` solved this with `rebind_expression`; the
                 # same translation belongs on this path, which is the one the
                 # Certora/Scribble/Halmos generators read. (#3313, #3348)
+                # ...and keep a STATEMENT SEQUENCE rather than blanking it.
+                # `_looks_checkable` requires the whole string to be one boolean
+                # expression, and every expression p5 asks anyone to author is a
+                # statement sequence (`vm.prank(x); target.f(); assertEq(...)`)
+                # because that is the format `invariant_suite` consumes. So on a
+                # real target 63 of 64 authored expressions were deleted here,
+                # and `certora_prep` / `scribble_arm` / `halmos_check` all
+                # reported "no machine-checkable expression was available" about
+                # properties that HAD been written. The CVL lowering already
+                # handles statement sequences (`_cvl_expression` ends in
+                # `unwrap_assertions`, #3485); it was simply never reached.
+                #
+                # A backend that cannot express one says so for itself. Blanking
+                # here made every backend say the wrong thing, and the wrong
+                # thing was "nobody authored this" — which sends a reader to
+                # redo work that is already done. (#3654)
                 if str(expr).strip() and not _looks_checkable(str(expr)):
                     rebound = _qualify_bare_calls(str(expr))
-                    expr = rebound if _looks_checkable(rebound) else ""
+                    if _looks_checkable(rebound):
+                        expr = rebound
+                    elif _is_statement_sequence(str(expr)):
+                        pass
+                    elif _is_statement_sequence(rebound):
+                        expr = rebound
+                    else:
+                        expr = ""
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
                 # p2's InvariantEntry has no expression/solidity/check field: the

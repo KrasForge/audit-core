@@ -236,7 +236,26 @@ def _resolve_length_aliases(condition: str, scope: str) -> str:
     return condition
 
 
-def _growth_class(condition: str, growable: set[str]) -> str:
+#: `i < n` / `i <= n` where the bound is a bare identifier rather than a
+#: literal or a `.length`.
+_IDENT_BOUND_RE = re.compile(r"[<>]=?\s*([A-Za-z_]\w*)\s*(?:;|\)|&|\||$)")
+
+#: `n += 1` / `n++` / `n = n + 1` — the counter grows.
+def _counter_grows(text: str, name: str) -> bool:
+    esc = re.escape(name)
+    return bool(re.search(
+        rf"(?<![\w.]){esc}\s*(?:\+\+|\+=)|(?<![\w.]){esc}\s*=\s*{esc}\s*\+", text))
+
+
+def _counter_capped(text: str, name: str) -> bool:
+    """Whether a ``require``/``if``-revert bounds *name* from above."""
+    esc = re.escape(name)
+    return bool(re.search(
+        rf"\brequire\s*\([^;)]*(?<![\w.]){esc}\s*[<>]=?", text)
+        or re.search(rf"\brequire\s*\([^;)]*[<>]=?\s*{esc}\b", text))
+
+
+def _growth_class(condition: str, growable: set[str], text: str = "") -> str:
     # An explicit numeric upper bound (`i < arr.length && i < 100`) caps the
     # iteration count regardless of any `.length` term — it never scales with
     # caller input, so classify it constant before the `.length` heuristic.
@@ -254,6 +273,17 @@ def _growth_class(condition: str, growable: set[str]) -> str:
     # A bare numeric bound (`i < 8`) is constant; anything else scales with input.
     if re.search(r"[<>]=?\s*\d+\b", condition):
         return "O(1)"
+    # A loop bounded by a mutable STATE COUNTER that some externally-reachable
+    # function increments, and that nothing caps, is unbounded — and it used to
+    # land in `O(n)-bounded`, which emits no hotspot at all unless the body also
+    # writes storage or makes an external call. On a staking target the two
+    # `for (i = 0; i < validatorsN; ++i)` read paths — the protocol's ONLY read
+    # paths, over a counter `addValidator` increments with no cap — produced
+    # silence, because their bodies only fill memory arrays. An uncapped counter
+    # was indistinguishable from a genuinely bounded one. (#3656)
+    for bound in _IDENT_BOUND_RE.findall(condition):
+        if text and _counter_grows(text, bound) and not _counter_capped(text, bound):
+            return "O(n)-state"
     return "O(n)-bounded"
 
 
@@ -363,6 +393,7 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
         growth = _growth_class(
             _resolve_length_aliases(condition, text[fn_start:lm.start()]),
             loop_growable,
+            text,
         )
         header_snip = text[lm.start():open_idx].strip()[:160]
 
@@ -391,6 +422,17 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
                 severity="medium",
                 rationale="loop bound is a caller-growable collection; gas is unbounded",
             ))
+        elif growth == "O(n)-state":
+            hotspots.append(GasHotspot(
+                file=rel, line=line, kind="unbounded-loop",
+                growthClass=growth, function=fn, snippet=header_snip,
+                severity="medium",
+                rationale=(
+                    "loop bound is a mutable state counter that an "
+                    "externally-reachable function increments and nothing caps; "
+                    "gas grows without limit"
+                ),
+            ))
 
     # Uncapped growth: a public/external fn pushes to a state array with no
     # length cap *on that array* (a `require(...other.length...)` elsewhere must
@@ -401,9 +443,15 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
     for arr in sorted(growable):
         if _array_length_capped(text, arr):
             continue
+        # The SAME pattern the growth attribution used. This lookup was
+        # index-INtolerant while `_PUSH` (#3306) is index-tolerant, so every
+        # per-key collection — `v.unstakings[msg.sender].push(...)`, the
+        # textbook attacker-inflatable queue — was detected as growable and then
+        # silently dropped because the location could not be re-found. The tool
+        # decided the array was uncapped and threw the decision away. (#3656)
         push_m = next(
-            (m for m in re.finditer(rf"\b{re.escape(arr)}\.push\s*\(", text)
-             if _externally_reachable_at(text, m.start())),
+            (m for m in _PUSH.finditer(text)
+             if m.group(1) == arr and _externally_reachable_at(text, m.start())),
             None,
         )
         if push_m is None:

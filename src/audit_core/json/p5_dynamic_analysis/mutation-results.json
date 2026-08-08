@@ -8,6 +8,7 @@
     ""
   ],
   "totalMutants": 0,
+  "candidateMutants": 0,
   "killed": 0,
   "survived": 0,
   "timeout": 0,

@@ -22,6 +22,7 @@ is labelled ``origin: declared``; it never sets ``verified``.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from audit_core.logic.assume_guarantee import (
@@ -108,7 +109,43 @@ def build_contracts(
     out.extend(contracts_from_assumption_ledger(_rows(assumption_liveness, "ledger")))
     out.extend(contracts_from_boundary_assumptions(
         _rows(threat_model, "trustBoundaries")))
-    return tuple(out)
+    return tuple(_admissible(out, by_file))
+
+
+def _admissible(
+    candidates: Sequence[InterfaceContract], sources: Mapping[str, str],
+) -> list[InterfaceContract]:
+    """Drop candidates that can never be discharged. (#3661)
+
+    Discharge needs a callee body. A candidate whose `calleeKind` is `unknown`
+    AND whose `site` resolves to no in-scope source location has neither a
+    callee nor a location, so it is guaranteed to become a residual — an
+    interface contract about no interface.
+
+    On a one-file target that admitted 77 `assumption_liveness` rows whose
+    `site` was the assumption id itself (`A-001`) with `component:
+    "unspecified"`, producing **142 contracts, 0 discharged, 142 residual trust
+    assumptions**, every one of them carried into the client report. Nothing
+    was wrong; everything was undecided. The cost is that the handful of real
+    dependency assumptions is buried under rows that name nothing.
+
+    A row that names a real caller site stays admitted whatever its
+    `calleeKind`: "we could not resolve this callee" is a genuine residual, and
+    it is a different statement from "there is no callee here".
+    """
+    kept: list[InterfaceContract] = []
+    for c in candidates:
+        site = str(getattr(c, "site", "") or "")
+        caller = str(getattr(c, "caller", "") or "")
+        located = any(
+            ref and (ref in sources
+                     or any(ref.split("::")[0] == path for path in sources))
+            for ref in (site.split("::")[0], caller.split("::")[0])
+        )
+        if str(getattr(c, "calleeKind", "")) == UNKNOWN_CALLEE and not located:
+            continue
+        kept.append(c)
+    return kept
 
 
 def _callee_bodies(

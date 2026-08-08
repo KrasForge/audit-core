@@ -11141,8 +11141,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mt.add_argument("repo", type=Path, help="Path to the target repository")
     p_mt.add_argument("--scope", type=Path, default=None)
     p_mt.add_argument(
-        "--max-per-file", type=int, default=40, dest="max_per_file",
-        help="Cap on candidate mutants generated per file (default: 40)",
+        "--max-per-file", type=int, default=None, dest="max_per_file",
+        help=("Cap on candidate mutants generated per file. Default: derived "
+              "from a total budget of 400, so a single-file target is not the "
+              "worst-served case"),
     )
     p_mt.add_argument(
         "--skip-tools", action="store_true",

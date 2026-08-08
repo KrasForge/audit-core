@@ -148,7 +148,8 @@ class TestGenerateSpec:
 
     def test_pure_getter_envfree_without_env_todo(self):
         # A pure getter provably cannot read env, so it is envfree with no
-        # "reads env" caveat; a view getter carries the confirm TODO.
+        # caveat. With NO source there is no body to check, so a view getter
+        # keeps envfree and is LABELLED as the guess it is.
         eps = [
             EntryPoint("previewDeposit", ("uint256",), "pure", ("uint256",)),
             EntryPoint("balanceOf", ("address",), "view", ("uint256",)),
@@ -159,6 +160,30 @@ class TestGenerateSpec:
         view_line = next(ln for ln in spec.splitlines() if "balanceOf" in ln)
         assert "envfree;" in pure_line and "block/msg env" not in pure_line
         assert "envfree;" in view_line and "block/msg env" in view_line
+
+    def test_a_view_getter_that_reads_block_is_not_envfree(self):
+        """`certora_prep` declared EVERY view getter envfree and appended its
+        own warning that this may be wrong, instead of checking the body it had
+        in hand. `envfreeFuncsStaticCheck` is a hard gate that runs before rule
+        verification, so one wrong envfree costs the whole spec rather than one
+        rule -- and the TODO asking the auditor to fix it has to be actioned
+        before the tool that wrote it can start. (#3655)"""
+        src = ("contract Vault { uint256 e; "
+               "function f() public view returns (uint256) "
+               "{ return block.number < e ? block.number : e; } "
+               "function g() public view returns (uint256) { return e; } }")
+        eps = [
+            EntryPoint("f", (), "view", ("uint256",)),
+            EntryPoint("g", (), "view", ("uint256",)),
+        ]
+        spec = cs.generate_cvl_spec([], "Vault", eps, source_text=src)
+        f_line = next(ln for ln in spec.splitlines() if "function f(" in ln)
+        g_line = next(ln for ln in spec.splitlines() if "function g(" in ln)
+        assert "envfree;" not in f_line
+        assert "NOT envfree" in f_line and "aborts the prover" in f_line
+        # ...and the fix must not blanket-drop envfree, which would make every
+        # invariant take an env argument.
+        assert "envfree;" in g_line
 
     def test_return_types_flow_from_source_to_spec(self):
         # extract_entry_points parses the `returns (...)` clause from source, so
