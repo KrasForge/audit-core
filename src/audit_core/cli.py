@@ -161,19 +161,6 @@ def _load_fix_set(
     the one rule in `p9_remediation.fix_set`; an explicit `--findings` still
     wins outright, since naming a file is naming the fix set. (#2437)
     """
-    from audit_core.phases.p9_remediation.automated_remediation import (
-        resolve_fix_set,
-    )
-    from audit_core.phases.p9_remediation.fix_set import select_fix_set
-
-    if explicit is not None and explicit.exists():
-        return _load_json(explicit, None, None, "findings.json")
-    upstream = select_fix_set(
-        _load_json(None, p4_dir / "findings.json", None, "findings.json"),
-        _load_json(
-            None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
-        ),
-    )
     # 9A resolves its fix set with `resolve_fix_set`, which PREFERS the
     # delivered report -- so `remediation.json.fixes[].findingId` holds report
     # display ids (`C-02`, `H-08`). This loader never looked at report.json, so
@@ -182,14 +169,23 @@ def _load_fix_set(
     # is the field #1229's "an open critical/high blocks sign-off" gate reads,
     # so a run leaving four Criticals entirely unfixed signed itself off. The
     # two phases resolve the same set now, by construction. (#3459)
-    if p8_dir is None:
-        return upstream
-    report = _load_json(None, p8_dir / "report.json", None, "report.json")
-    return resolve_fix_set(
-        report or None, upstream,
-        _load_json(
-            None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
-        ),
+    #
+    # The COMPOSITION moved into `p9_remediation.fix_set.phase9_fix_set`,
+    # because #3459 fixed it here and left the MCP 9C path on the pre-fix
+    # loader -- the same defect, on the entrypoint an agent-driven audit uses.
+    # One implementation, two callers. (#3682)
+    from audit_core.phases.p9_remediation.fix_set import phase9_fix_set
+
+    if explicit is not None and explicit.exists():
+        return _load_json(explicit, None, None, "findings.json")
+    p7_triaged = _load_json(
+        None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
+    )
+    return phase9_fix_set(
+        _load_json(None, p4_dir / "findings.json", None, "findings.json"),
+        p7_triaged,
+        None if p8_dir is None
+        else _load_json(None, p8_dir / "report.json", None, "report.json"),
     )
 
 
@@ -7803,6 +7799,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
+    p1_dir = output_dir / "p1_fingerprinting"
     p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
     p6_dir = output_dir / "p6_exploit_development"
@@ -7876,6 +7873,12 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         scope=scope or None,
         fingerprint=fingerprint or None,
         target_profile=target_profile or None,
+        # 9A.7's input. The diff used to be computed in the MCP wrapper only,
+        # so this entrypoint never produced it and the two emitted different
+        # artefacts from the same inputs. (#3680)
+        storage_baseline=_load_json(
+            None, p1_dir / "storage-layout-baseline.json", None,
+            "storage-layout-baseline.json") or None,
         fix_branch=args.fix_branch or "",
         base_branch=args.base_branch or "",
         output_dir=p9_dir,

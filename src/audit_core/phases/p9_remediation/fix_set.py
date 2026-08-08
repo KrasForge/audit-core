@@ -26,3 +26,32 @@ def select_fix_set(primary: dict, fallback: dict) -> dict:
     ``triaged-findings.json`` payload; either may be ``{}`` for absent.
     """
     return primary if primary.get("findings") else fallback
+
+
+def phase9_fix_set(
+    p4_findings: dict | None,
+    p7_triaged: dict | None,
+    report: dict | None,
+) -> dict:
+    """The fix set EVERY Phase-9 sub-phase resolves. (#3682)
+
+    :func:`select_fix_set` picks between p4 and p7; ``resolve_fix_set`` then
+    prefers the delivered report, whose ``findings[]`` carry the display ids
+    (``H-01``) that 9A writes into ``remediation.json.fixes[].findingId``.
+    Composing the two is the whole rule, and #3459 fixed it in the CLI handler
+    only. 9C on the MCP path kept a p4-else-p7 loader, so its key space was
+    ``F-*`` against a fix set keyed ``H-*``: zero overlap, every residual risk
+    back with ``severity: ""`` and ``description: ""``, and #1229's
+    "an open critical/high blocks sign-off" gate reading four Highs as blank.
+    Inert, in the silent direction, on the entrypoint an LLM-driven audit uses.
+
+    Takes already-loaded artefacts so each entrypoint keeps its own loading
+    conventions and neither can drift on the rule. Any argument may be ``{}``
+    or ``None`` for absent.
+    """
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        resolve_fix_set,
+    )
+
+    upstream = select_fix_set(p4_findings or {}, p7_triaged or {})
+    return resolve_fix_set(report or None, upstream, p7_triaged or {})

@@ -42,7 +42,8 @@ def test_fix_verification_defaults() -> None:
     assert f.commitHash == ""
     assert f.status == ""
     assert f.rootCauseAddressed is False
-    assert f.storageLayoutSafe is True
+    # NOT ASSESSED, not safe: nothing measured the layout here. (#3681)
+    assert f.storageLayoutSafe is None
     assert f.notes == ""
 
 

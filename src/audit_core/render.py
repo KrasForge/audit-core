@@ -4272,11 +4272,33 @@ def _render_remediation(d: dict) -> str:
     fixes = [f for f in _as_list(d.get("fixes")) if isinstance(f, dict)]
     if fixes:
         parts.append(_h2(f"Fix Verification ({len(fixes)})"))
+        # `not run` on every cell of a fix that records no fix. The table used
+        # to pass `regressionResult` straight through, so a run with no fix
+        # branch printed `Regression | fail` on all 29 rows -- and #3542's guard,
+        # which suppresses exactly that, was a local inside `derive_statuses`
+        # and never reached here. So `remediation.md` said "acknowledged, no
+        # verdict" in one section and "fail" three sections above, about the
+        # same finding. (#3681)
+        from audit_core.phases.p9_remediation.manual_remediation import (
+            fix_is_unverifiable,
+        )
+
+        def _cell(f: dict, key: str) -> str:
+            if fix_is_unverifiable(f):
+                return "not run"
+            return str(f.get(key) or "")
+
+        def _layout(f: dict) -> str:
+            if fix_is_unverifiable(f) or f.get("storageLayoutSafe") is None:
+                return "not assessed"
+            return "Yes" if f.get("storageLayoutSafe") else "No"
+
         parts.append(_table(
-            ["Finding ID", "Status", "Root Cause Addressed", "PoC Result", "Regression"],
+            ["Finding ID", "Status", "Root Cause Addressed", "PoC Result",
+             "Regression", "Layout Safe"],
             [[f.get("findingId", ""), f.get("status", ""),
               "Yes" if f.get("rootCauseAddressed") else "No",
-              f.get("pocResult", ""), f.get("regressionResult", "")]
+              _cell(f, "pocResult"), _cell(f, "regressionResult"), _layout(f)]
              for f in fixes],
         ))
 
@@ -4432,6 +4454,32 @@ def _render_remediation(d: dict) -> str:
         parts.append(f"- **FP Rate:** {scanner.get('falsePositiveRate', '')}")
 
     # 9C.4 / 9C.5 — auditor sign-off + fix-review letter (feeds the p8 addendum).
+    # 9A.7 — the phase's only MECHANICAL upgrade-safety check. It was computed,
+    # written into `remediation.json` by 9A, deleted by 9C's dataclass
+    # round-trip, and rendered nowhere: the cost was paid and the answer thrown
+    # away, a breaking layout change dropped exactly like a clean one. (#3680)
+    layout = _as_dict(d.get("storageLayoutDiff"))
+    if layout:
+        status = str(layout.get("status") or "")
+        breaking = int(layout.get("breakingCount") or 0)
+        parts.append(_h2("Upgrade Safety: Storage Layout"))
+        verdict = (
+            f"**{breaking} breaking layout change(s)**" if breaking
+            else "no breaking layout change" if status == "run"
+            else f"**NOT CHECKED** ({status})"
+        )
+        parts.append(f"{verdict}. {layout.get('reason', '')}")
+        rows = [
+            [name, str((row or {}).get("baseCommit") or "?")[:12],
+             str((row or {}).get("headCommit") or "?")[:12],
+             "No" if (row or {}).get("breakingChanges")
+             or (row or {}).get("isBreaking") else "Yes"]
+            for name, row in (layout.get("diffs") or {}).items()
+            if isinstance(row, dict)
+        ]
+        if rows:
+            parts.append(_table(["Contract", "Base", "Head", "Safe"], rows))
+
     signoff = _as_dict(d.get("signoff"))
     if signoff:
         parts.append(_h2("Sign-off"))

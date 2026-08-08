@@ -1818,11 +1818,45 @@ def _write_baseline(output_dir: Path | None, payload: dict) -> None:
     )
 
 
+def _no_head_to_diff(
+    repo: Path, baseline: dict | None, fix_branch: str
+) -> dict | None:
+    """A ``skipped`` payload when there is no head distinct from the baseline.
+
+    Three ways to have nothing to compare, each reported by name so the
+    operator can tell "not checked" from "checked and clean". (#3679)
+    """
+    base_commit = str((baseline or {}).get("commit") or "").strip()
+    head_commit = _git_commit(Path(repo))
+    if not str(fix_branch or "").strip():
+        reason = (
+            "no fix branch was supplied, so the working tree IS the audited "
+            "commit and this would diff the baseline against itself. NOT "
+            "CHECKED, not 'layout unchanged'"
+        )
+    elif not head_commit:
+        reason = (
+            "the target has no git commit to name as the diff head (no "
+            "repository, or a detached snapshot), so a layout diff cannot be "
+            "attributed to a change. NOT CHECKED"
+        )
+    elif base_commit and head_commit == base_commit:
+        reason = (
+            f"the fix branch {str(fix_branch).strip()!r} resolves to the "
+            f"audited commit {head_commit[:12]}, so there is no change to "
+            f"diff. NOT CHECKED"
+        )
+    else:
+        return None
+    return {"status": "skipped", "reason": reason, "diffs": {}}
+
+
 def diff_against_baseline(
     repo: Path,
     baseline: dict | None,
     *,
     skip_tools: bool = False,
+    fix_branch: str = "",
 ) -> dict:
     """Diff the working tree's layout against the audited baseline. (#3312)
 
@@ -1830,6 +1864,17 @@ def diff_against_baseline(
     stays not-applicable — an immutable target's layout may shift freely — and an
     absent baseline is reported as such rather than as an empty (clean-looking)
     diff.
+
+    *fix_branch* is what makes the diff a diff. Without one the working tree IS
+    the audited commit, so this compared the baseline against itself and
+    returned ``status: "run"``, ``breakingCount: 0``, ``safe: true`` and
+    "diffed 1 contract(s) against the audited baseline" — a populated,
+    confident, false upgrade-safety pass. #3312's own comment states the intent
+    ("never an empty diff that reads as 'layout unchanged'") and covered only
+    the absent-baseline case; a self-diff is worse than an empty one, because it
+    carries a contract count. The tell was already in the output and unchecked:
+    `baseCommit` and `headCommit` both empty. A diff whose two endpoints are
+    unnamed is not a diff. (#3679)
     """
     status = (baseline or {}).get("status")
     if status == "notApplicable":
@@ -1849,6 +1894,11 @@ def diff_against_baseline(
             ),
             "diffs": {},
         }
+    # Before the `forge` check, so the honest answer does not depend on a
+    # binary being installed. (#3679)
+    declined = _no_head_to_diff(repo, baseline, fix_branch)
+    if declined:
+        return declined
     if skip_tools or not which("forge"):
         return {
             "status": "skipped",

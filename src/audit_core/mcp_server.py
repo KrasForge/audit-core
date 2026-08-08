@@ -206,12 +206,19 @@ def _load_findings_with_fallback(output_dir: Path) -> dict:
     produce a different remediation verdict depending on the entrypoint, so the
     rule itself lives in ``p9_remediation.fix_set`` and both entrypoints call
     it; this wrapper only supplies the MCP server's output-dir loading. (#2437)
-    """
-    from audit_core.phases.p9_remediation.fix_set import select_fix_set
 
-    return select_fix_set(
+    It now also prefers the DELIVERED report, which is the half #3459 fixed on
+    the CLI and not here: 9A keys `remediation.json.fixes[]` by report display
+    id (`H-01`), so a p4-else-p7 loader hands 9C an `F-*` key space with zero
+    overlap and every residual risk comes back blank — disabling the #1229
+    sign-off gate on the agent-driven entrypoint. (#3682)
+    """
+    from audit_core.phases.p9_remediation.fix_set import phase9_fix_set
+
+    return phase9_fix_set(
         _upstream(output_dir, "p4_manual_review", "findings.json"),
         _upstream(output_dir, "p7_severity_triage", "triaged-findings.json"),
+        _upstream(output_dir, "p8_reporting", "report.json"),
     )
 
 
@@ -7189,6 +7196,12 @@ async def remediation_check(
         scope=p9_scope or None,
         fingerprint=p9_fingerprint or None,
         target_profile=p9_profile or None,
+        # The upgrade-safety diff used to be computed HERE, in the wrapper, so
+        # the CLI never produced it at all and the two entrypoints emitted
+        # different artefacts from the same inputs. It is in the orchestrator
+        # now; this passes it the p1 baseline. (#3680)
+        storage_baseline=_upstream(
+            o, "p1_fingerprinting", "storage-layout-baseline.json") or None,
         fix_branch=fix_branch,
         base_branch=base_branch,
         output_dir=p9,
@@ -7196,22 +7209,6 @@ async def remediation_check(
     )
     # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
-    # Upgrade safety, mechanically: diff the fix branch's storage layout against
-    # the baseline p1 captured at the audited commit. A storage collision
-    # introduced by a remediation is invisible in the source diff and
-    # catastrophic on deploy, and this is the only check for it that does not
-    # require reading the diff by hand. An immutable target reports
-    # notApplicable; an absent baseline reports skipped — never an empty diff
-    # that reads as "layout unchanged". (#3312)
-    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
-        diff_against_baseline,
-    )
-
-    merged_rem["storageLayoutDiff"] = diff_against_baseline(
-        r,
-        _upstream(o, "p1_fingerprinting", "storage-layout-baseline.json"),
-        skip_tools=skip_tools,
-    )
     if dep_info_note:
         # "unreadable" must not read as "not supplied". (#2231, #1279)
         notes = str(merged_rem.get("notes") or "").strip()

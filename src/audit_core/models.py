@@ -7146,7 +7146,18 @@ class FixVerification:
     #: consuming one as the other reported "the regression suite fails after the
     #: fix" on 37 findings that had no fix to regress. (#3542)
     regressionResult: str = ""
-    storageLayoutSafe: bool = True
+    #: ``True`` | ``False`` | ``None``. ``None`` is NOT ASSESSED, and it is the
+    #: default, because #3542's argument applies unchanged to this field three
+    #: lines down from where it was made: an unmeasured value is
+    #: indistinguishable from a measured one, and there is no default that is
+    #: right. `bool(None) -> False` was already rejected here as a false
+    #: negative claim (see `_apply_storage_layout_safe`); leaving `True` was the
+    #: same error in the optimistic direction, and it is the dangerous one — 29
+    #: findings with no fix at all reported the upgrade layout-safe, while the
+    #: 9B review reported `null` for the same 29 and the two artefacts
+    #: contradicted each other. `None` matches the 9B shape (#3463) so they
+    #: agree. (#3681)
+    storageLayoutSafe: bool | None = None
     notes: str = ""
 
 
@@ -7274,6 +7285,12 @@ class RemediationSignoff:
     verifiedCommitRange: str = ""
     fixReviewLetter: str = ""
     signed: bool = False
+    #: Every condition that refused the signature, in words. `signed: false`
+    #: carried no reason, so an operator had to bisect the inputs to find which
+    #: of five gates fired — and the one that fired most often was a truthiness
+    #: test on a free-text field, which is exactly the kind of gate you cannot
+    #: guess at. Empty when signed. (#3683)
+    blockedBy: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -7306,6 +7323,16 @@ class Remediation(_Artefact):
     #: Why the order above looks the way it does: which guards were gated out,
     #: which closed no finding, and whether the cut set was usable at all. (#3464)
     mitigationPriorityNotes: str = ""
+    #: The phase's only MECHANICAL upgrade-safety check: the fix branch's
+    #: storage layout diffed against the baseline p1 captured at the audited
+    #: commit. It had no model field, so 9A wrote the key straight into the JSON
+    #: and 9C's dataclass round-trip deleted it — the check's cost was paid and
+    #: its answer thrown away, a breaking layout change dropped exactly like a
+    #: clean one. Same shape as #1219 and #3542, a later writer zeroing an
+    #: earlier writer's output. `status` is `run` | `skipped` | `notApplicable`;
+    #: `skipped` is the honest answer when there is no head distinct from the
+    #: baseline (#3679). (#3680)
+    storageLayoutDiff: dict = field(default_factory=dict)
     # 9B — semi-automated fix-diff review
     review: RemediationReview = field(default_factory=RemediationReview)
     # 9C — manual finalisation

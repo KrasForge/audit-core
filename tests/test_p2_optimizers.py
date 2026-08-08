@@ -197,7 +197,12 @@ class TestMitigationCutSet:
             build_cut_set(paths).to_dict(), findings=findings)
         assert [row["rank"] for row in order] == [1, 2]
         assert order[0]["findingIds"] and order[1]["findingIds"]
-        assert notes == ""
+        # Nothing was gated or dropped, but the notes still say the join is a
+        # keyword heuristic: `findingsClosed` is a number the reader is invited
+        # to trust and it was never a count of verified closures. (#3685)
+        assert "gated out" not in notes and "were dropped" not in notes
+        assert "heuristic count" in notes
+        assert all(row["joinConfidence"] == "keyword" for row in order)
 
 
 class TestFixOrderIsAboutThisTarget:
