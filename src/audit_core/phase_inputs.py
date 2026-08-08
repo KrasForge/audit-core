@@ -601,9 +601,13 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # ranking on one run — p7 had to rank 37 findings from the PoC magnitudes
     # directly. Optional, so a target with chains and no promoted findings still
     # ranks. (#3546)
+    # Phase 7E — the exploit frontier. #3546 moved the TOOL to p7 and left its
+    # output directory in p6, so a p7 ranking was filed under the phase that
+    # produced the evidence. Its inputs stay p6 on purpose: p7 ranks what p6
+    # measured, which is the split #3548 describes. (#3548)
     "exploit_frontier": PhaseInputSpec(
         key="exploit_frontier",
-        output_phase="p6_exploit_development",
+        output_phase="p7_severity_triage",
         output_file="exploit-frontier.json",
         cli_handler="_cmd_exploit_frontier",
         mcp_tool="exploit_frontier",

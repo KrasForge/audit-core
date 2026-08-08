@@ -5961,14 +5961,19 @@ async def exploit_frontier(
     proxy over the chain's own steps and every row carries the basis for its
     score. A chain with no ledger row is reported as unranked, never priced at
     zero, because a free attack dominates every real one. Writes
-    p6_exploit_development/exploit-frontier.json. (#3367, #2095)
+    p7_severity_triage/exploit-frontier.json -- #3546 moved the tool to p7,
+    where ranking belongs, and its OUTPUT DIRECTORY stayed in p6. A p7 tool
+    writing into p6's directory means a run that stopped at p6 has a p7
+    artefact, and one that reached p7 has its ranking filed under the phase
+    that produced the evidence rather than the phase that ranked it. Its
+    inputs stay p6 by design: p7 ranks what p6 measured. (#3548)
     """
     from audit_core.phases.p6_exploit_development.exploit_frontier import (
         run_exploit_frontier,
     )
 
     _, o = _resolve(repo, output_dir)
-    p6 = o / "p6_exploit_development"
+    p7 = o / "p7_severity_triage"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
     # A PoC-proven single-step finding is on the exploit frontier too. (#3546)
@@ -5976,7 +5981,7 @@ async def exploit_frontier(
     result = run_exploit_frontier(
         chains or None, ledger or None, validated or None)
     return await _write_and_return(
-        p6 / "exploit-frontier.json",
+        p7 / "exploit-frontier.json",
         _stamped("exploit_frontier", o, result.to_dict()), ctx)
 
 
@@ -6004,18 +6009,21 @@ async def economic_optimum(
     net profit subject to the attacker's capital budget — flash-loanable attacks
     exempt from the constraint (their principal is borrowed within the tx). Reads
     profitability-ledger.json. No-ops with a skippedReason when clingo is absent.
-    Writes p6_exploit_development/economic-optimum.json. (#2012)
+    Writes p7_severity_triage/economic-optimum.json -- the output directory
+    followed the tool when #3546 moved it to p7. Reads p6's ledger, which is
+    the point: rank in p7 on what p6 measured. (#3548, #2012)
     """
     from audit_core.phases.p6_exploit_development.economic_portfolio_asp import (
         run_economic_portfolio,
     )
 
     _, o = _resolve(repo, output_dir)
-    p6 = o / "p6_exploit_development"
+    p7 = o / "p7_severity_triage"
     ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
     result = run_economic_portfolio(
         ledger or None, capital_budget_usd=capital_budget_usd)
-    return await _write_and_return(p6 / "economic-optimum.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p7 / "economic-optimum.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -6040,8 +6048,11 @@ async def economic_attack_paths(
     alone. A later re-run, after p6 has produced PoCs, additionally ingests
     their measured balance deltas as a value sink (#3533) — the same
     enumerate-then-drive shape p2's invariants have with p5's fuzz campaign. The
-    artefact still lands under p6_exploit_development/ so its p7 consumer
-    (`severity_prep`) is unaffected.
+    artefact lands under p2_threat_modeling/ with the tool: it used to stay in
+    p6, so a run that stopped after p2 grew a `p6_exploit_development/`
+    directory holding one file, which `validate` counts as p6 having partly
+    run. Its p7 consumer (`severity_prep`) reads the new location and falls
+    back to the old, so an existing run still resolves. (#3548)
 
     Extracts economic capabilities (flash-loan surface, manipulable price,
     reentrancy re-entry, mint lever, drainable value sink) from the upstream
@@ -6055,7 +6066,7 @@ async def economic_attack_paths(
 
     Offline-first: with no economics params it degrades to documented default
     pool depths / capacities at low confidence. Writes
-    p6_exploit_development/economic-attack-paths.json (+ economic-paths/ PoC
+    p2_threat_modeling/economic-attack-paths.json (+ economic-paths/ PoC
     scaffolds). Reads value-flow.json, fingerprint.json, validated-findings.json,
     and scope.json (for an optional ``economics`` params block).
     """
@@ -6064,7 +6075,7 @@ async def economic_attack_paths(
     )
 
     r, o = _resolve(repo, output_dir)
-    p6 = o / "p6_exploit_development"
+    p2 = o / "p2_threat_modeling"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     config = _upstream(o, "p0_scoping", "scope.json")
@@ -6073,9 +6084,9 @@ async def economic_attack_paths(
     result = run_economic_paths(
         vf or None, fp or None, config or None,
         findings if isinstance(findings, list) else None,
-        output_dir=p6,
+        output_dir=p2,
     )
-    return await _write_and_return(p6 / "economic-attack-paths.json", result, ctx)
+    return await _write_and_return(p2 / "economic-attack-paths.json", result, ctx)
 
 
 @mcp.tool()
@@ -6728,7 +6739,11 @@ async def severity_prep(
     except Exception:  # corpus is optional — degrade gracefully
         corpus = []
 
-    econ_paths = _upstream(o, "p6_exploit_development", "economic-attack-paths.json")
+    # p2 since #3545 moved the tool; the p6 fallback keeps an audit-output
+    # written before that readable. (#3548)
+    econ_paths = (
+        _upstream(o, "p2_threat_modeling", "economic-attack-paths.json")
+        or _upstream(o, "p6_exploit_development", "economic-attack-paths.json"))
     # Cross-engagement known-issue matching (#1295): resolve a prior
     # engagement's findings from a conventional location, degrading to None when
     # absent — the same optional-upstream pattern the phase already uses. Before
@@ -7799,7 +7814,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "reference-differential.json": ("p5_dynamic_analysis", "Reference-implementation differential: the target's math re-implemented independently in exact arithmetic and diffed, so the oracle is the other implementation and no invariant is needed"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
-    "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
+    "economic-optimum.json": ("p7_severity_triage", "Profit-maximising attack parameters"),
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),
     "provenance.json": ("p0_scoping", "Provenance: commit verification, submodules, build"),
     "environment.json": ("p1_fingerprinting", "Environment: compiler, framework, build, tests"),
@@ -7864,10 +7879,10 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "economic-modeling.json": ("p6_exploit_development", "Economic modeling: profitability, cascade, governance cost, MEV, emission, ERC properties, radCAD"),
     "profitability-ledger.json": ("p6_exploit_development", "Profitability ledger: attack-cost vs attack-profit margin per trust assumption"),
     "exploit-frontier.json": (
-        "p6_exploit_development",
+        "p7_severity_triage",
         "Pareto frontier over the exploit set (profit, capital, detectability)",
     ),
-    "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
+    "economic-attack-paths.json": ("p2_threat_modeling", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
     "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),

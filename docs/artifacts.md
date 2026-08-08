@@ -453,6 +453,21 @@ dedicated top-level `_Artefact` class, see [phases](phases.md)).
 
 ---
 
+### `economic-attack-paths.json`: `EconomicAttackPaths`
+Ranked, sized multi-step flash-loan/oracle/reentrancy paths with net profit.
+
+| Field | Type | Notes |
+|---|---|---|
+| `paths` | `list[EconomicAttackPath]` | Each: `steps`, `grossProfitUsd`/`netProfitUsd`, `optimalSizeUsd`, `profitable`, `determined`, `severity`, `poc` |
+| `pathsReachingSink` | `int` | Structural: how many paths reached a sink, whatever the profit verdict |
+| `profitableCount` / `maxSeverity` | `int` / `str` | Roll-up over the DETERMINED paths only. With every sizing input a parametric default the dollar fields are suppressed rather than emitted (#3606) |
+| `patternsConsidered` / `coverageLimitations` | `list[str]` | Search coverage |
+
+> Written by a tool that runs in this phase and used to land in
+> `p6_exploit_development/`. The tool moved with #3545 / #3546 and its
+> output directory did not, so a run that stopped here grew a
+> `p6_exploit_development/` directory holding one file. (#3548)
+
 ## p3: Automated triage (`p3_automated_triage/`)
 
 Run the wrapped analyzers + the source-level `*_scan` detectors, fold into
@@ -821,17 +836,6 @@ Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011): searc
 | `status` | `str` | `run` / `skipped` (clingo absent) |
 | `findingsConsidered` | `int` | Candidate findings the solver saw |
 
-### `economic-optimum.json`: `EconomicOptimum`
-The capital-feasible attack portfolio maximising net profit (#2012): a clingo knapsack over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
-
-| Field | Type | Notes |
-|---|---|---|
-| `selectedAttacks` | `list[EconomicOptimumEntry]` | The profit-maximal portfolio |
-| `totalNetProfitUsd` | `float` | Combined net profit |
-| `determined` / `valueSource` | `bool` / `str` | Whether the total rests on anything measured. With every selected ledger row `confidence: low` and `default`-sourced, `status` is `undetermined` and no total is emitted (#3606) |
-| `capitalUsedUsd` / `capitalBudgetUsd` | `float` | Upfront capital used vs budget |
-| `attacksConsidered` | `int` | Ledger rows the solver saw |
-
 ### `economic-modeling.json`: `EconomicModelingReport`
 Aggregate economic model. Each field is a sub-report (none get their own file).
 
@@ -845,16 +849,6 @@ Aggregate economic model. Each field is a sub-report (none get their own file).
 | `ercProperties` | `ErcPropertiesReport` | `harnesses`, `failedProperties` |
 | `radCadSimulation` | `RadCadSimulationReport` | `runs`, `invariantViolationCount`, `criticalParameters` |
 | `tokenSinkSource` | `TokenSinkSourceReport` | cadCAD/TokenSPICE runs, `insolventScenarios` |
-
-### `economic-attack-paths.json`: `EconomicAttackPaths`
-Ranked, sized multi-step flash-loan/oracle/reentrancy paths with net profit.
-
-| Field | Type | Notes |
-|---|---|---|
-| `paths` | `list[EconomicAttackPath]` | Each: `steps`, `grossProfitUsd`/`netProfitUsd`, `optimalSizeUsd`, `profitable`, `determined`, `severity`, `poc` |
-| `pathsReachingSink` | `int` | Structural: how many paths reached a sink, whatever the profit verdict |
-| `profitableCount` / `maxSeverity` | `int` / `str` | Roll-up over the DETERMINED paths only. With every sizing input a parametric default the dollar fields are suppressed rather than emitted (#3606) |
-| `patternsConsidered` / `coverageLimitations` | `list[str]` | Search coverage |
 
 ### `profitability-ledger.json`: `ProfitabilityLedger`
 Attack-cost vs attack-profit margin per trust assumption.
@@ -907,6 +901,35 @@ Impact × likelihood, chain severity, condition annotation, payout bands.
 | `findings` | `list[SeverityCalibrationFinding]` | Calibrated per-finding decisions. `chainDetection.chainRationale` names the constituents behind every chain escalation. **Removed in #2223:** `llmSeverity` / `severityReasoning`, residue from a posture-A LLM path the framework no longer has. No producer ever wrote them |
 
 ---
+
+### `economic-optimum.json`: `EconomicOptimum`
+The capital-feasible attack portfolio maximising net profit (#2012): a clingo knapsack over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
+
+| Field | Type | Notes |
+|---|---|---|
+| `selectedAttacks` | `list[EconomicOptimumEntry]` | The profit-maximal portfolio |
+| `totalNetProfitUsd` | `float` | Combined net profit |
+| `determined` / `valueSource` | `bool` / `str` | Whether the total rests on anything measured. With every selected ledger row `confidence: low` and `default`-sourced, `status` is `undetermined` and no total is emitted (#3606) |
+| `capitalUsedUsd` / `capitalBudgetUsd` | `float` | Upfront capital used vs budget |
+| `attacksConsidered` | `int` | Ledger rows the solver saw |
+
+### `exploit-frontier.json`: `ExploitFrontier`
+The non-dominated exploit set over (profit, capital, detectability) -- the
+trade-off surface rather than one arbitrary point on it. Ranks PoC-proven
+single-step findings beside the composed chains; a chain with no ledger row
+is reported UNRANKED rather than priced at zero, because a free attack
+dominates every real one (#3546, #2095).
+
+| Field | Type | Notes |
+|---|---|---|
+| `frontier` | `list[dict]` | The non-dominated set, each row carrying the basis for its detectability score |
+| `unranked` | `list[dict]` | Exploits with no profitability row, named rather than priced |
+| `notes` | `str` | Why the surface looks the way it does |
+
+> Written by a tool that runs in this phase and used to land in
+> `p6_exploit_development/`. The tool moved with #3545 / #3546 and its
+> output directory did not, so a run that stopped here grew a
+> `p6_exploit_development/` directory holding one file. (#3548)
 
 ## p8: Reporting (`p8_reporting/`)
 

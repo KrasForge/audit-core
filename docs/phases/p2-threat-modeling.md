@@ -149,6 +149,7 @@ full field-level schema of every file.
 | `review-allocation.json` | `ReviewAllocation` | `allocations` (every locus, funded or deferred, with the drivers behind its weight), `laneBudget`, `deferred`, `coverageLimitation` |
 | `adversary-hypotheses.json` | `AdversaryHypotheses` | `lensesEvaluated`, `topK`, `hypotheses` |
 | `expected-policies.json` | `ExpectedPolicies` | `policies`, `policyCount`, `valueAffectingCount`: the intended behaviour the p4 spec-conformance lane diffs against |
+| `economic-attack-paths.json` | `EconomicAttackPaths` | 2.15: ranked, size-optimised economic attack paths with gross/net profit, `optimalSizeUsd`, `profitable` and a severity. Moved here with the tool (#3545); its output directory followed in #3548 |
 | `checklist.json` | *(no top-level class)* | Protocol-specific historical-findings checklist localised to the code |
 | **Conditional lanes** | `CrossChainCodeScanReport`, `MessageLifecycleReport`, `VmSemanticDiffReport`, `ConfigInteractionReport`, `OAppIntegrationReport`, `AssumptionLivenessReport`, `MessageCatalog`, `CrossInstanceInvariants`, `StateMachineReport`, `ScenarioHarnessReport` | Cross-chain / state-machine outputs: schema per file in [artifacts](../artifacts.md) |
 

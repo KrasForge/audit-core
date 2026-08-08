@@ -438,9 +438,11 @@ doing."
 **Consumes:** candidate findings from `p4_manual_review/` and the dynamically-confirmed
 ones from `p5_dynamic_analysis/test-results.json`, and the value-flow/custody map from p1.
 **Produces:** `exploit-prep.json`, `exploit-validation.json`, `exploit-chains.json`,
-`validated-findings.json`, `economic-modeling.json`, `economic-attack-paths.json`,
-`profitability-ledger.json`. See [artifacts](artifacts.md) for the schema of every file this
-phase reads and writes.
+`validated-findings.json`, `economic-modeling.json`, `profitability-ledger.json`. See
+[artifacts](artifacts.md) for the schema of every file this phase reads and writes.
+(`economic-attack-paths.json` moved to `p2_threat_modeling/` and
+`economic-optimum.json` / `exploit-frontier.json` to `p7_severity_triage/` with the
+tools that write them, #3548.)
 
 **Subagents.** `exploit-dev` fans out to `poc-author` (complete the scaffolds into running PoCs),
 `exploit-chain-composer` (combine findings into chains), `economic-viability-modeler`
