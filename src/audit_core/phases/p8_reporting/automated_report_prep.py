@@ -23,6 +23,7 @@ from pathlib import Path
 from audit_core.dedup import merge_findings_by_locus
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
+    ExcludedRecord,
     FindingIdMapping,
     MergeGroup,
     PreFilledFinding,
@@ -153,15 +154,75 @@ def generate_report_skeleton(
 
 # ── 8A.2  Finding ID Assignment ─────────────────────────────────────────
 
-_SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "Informational"]
+# `QA` and `Gas` are real tiers, not unknown labels. Code4rena and CodeHawks
+# grade High / Medium / QA / Gas, and `manual_severity_judgment`'s
+# `_PLATFORM_LABEL_MAP` writes `qa` itself for those platforms — so with no
+# bucket here, an entire C4 tier fell through the unknown-severity fallback and
+# was renumbered `I-`. The reporting-side face of the same vocabulary drift
+# #3610 fixed in the validator. (#3613)
+_SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "QA", "Gas",
+                   "Informational"]
 
 _SEVERITY_PREFIX: dict[str, str] = {
     "Critical": "C",
     "High": "H",
     "Medium": "M",
     "Low": "L",
+    "QA": "Q",
+    "Gas": "G",
     "Informational": "I",
 }
+
+#: ``recordKind`` values that are not a defect. ``TriagedFinding.recordKind``
+#: documents the contract — "only ``finding`` may be counted, graded or
+#: reported" (#3348) — and ``TriagedFindings.realFindings`` enforces it, but 8A
+#: reads the raw ``findings`` list from JSON and never applied it. (#3613)
+_REPORTABLE_RECORD_KIND = "finding"
+
+#: Severity labels that are a CLOSURE verdict about the record rather than a
+#: grade. p7 now routes these to ``recordKind`` (#3610), so they appear here
+#: only on an artefact written before that, or by another writer — which is
+#: exactly when a status filter has to be defensive rather than trusting.
+_TERMINAL_VERDICTS: frozenset[str] = frozenset({
+    "duplicate", "not-a-finding", "not a finding", "invalid-finding", "invalid",
+})
+
+
+def partition_reportable(
+    triaged_findings: list[dict],
+) -> tuple[list[dict], list[ExcludedRecord]]:
+    """Split p7's records into the reportable set and the closures. (#3613)
+
+    A record is reportable when p7 left it a ``finding`` and did not close it
+    with a verdict. Everything else — the duplicates its own dedup collapsed,
+    the properties that HELD, the scaffold artefacts, the leads 7A refused to
+    grade, and anything marked not-a-finding or invalid — is excluded here
+    rather than being renumbered ``I-NN`` by the unknown-severity fallback.
+
+    Excluded, not dropped: each one comes back as an :class:`ExcludedRecord`
+    with the label that closed it, so the decision is auditable and arguable.
+    """
+    keep: list[dict] = []
+    excluded: list[ExcludedRecord] = []
+    for f in triaged_findings:
+        if not isinstance(f, dict):
+            continue
+        kind = str(f.get("recordKind") or _REPORTABLE_RECORD_KIND).strip()
+        sev = str(effective_severity(f) or f.get("typicalSeverity") or "").strip()
+        if kind and kind != _REPORTABLE_RECORD_KIND:
+            reason, label = "recordKind", kind
+        elif sev.lower() in _TERMINAL_VERDICTS:
+            reason, label = "verdict", sev
+        else:
+            keep.append(f)
+            continue
+        excluded.append(ExcludedRecord(
+            findingId=canonical_finding_id(f),
+            title=str(f.get("title") or ""),
+            reason=reason,
+            label=label,
+        ))
+    return keep, excluded
 
 
 def assign_finding_ids(
@@ -170,6 +231,10 @@ def assign_finding_ids(
     """8A.2 — Auto-assign platform-style IDs grouped by severity."""
     # Group by severity
     groups: dict[str, list[dict]] = {s: [] for s in _SEVERITY_ORDER}
+    #: Labels that matched no bucket, counted so the absorb is stated rather
+    #: than silent. 90 records once reached `Informational` this way without a
+    #: line of output saying anything had been reinterpreted. (#3613)
+    unrecognised: dict[str, int] = {}
 
     for f in triaged_findings:
         # The calibrated finalSeverity (p7C) is authoritative over the triage-time
@@ -186,8 +251,23 @@ def assign_finding_ids(
                 matched = True
                 break
         if not matched:
-            # Unknown severity → put in Informational
+            # Unknown severity → put in Informational, and SAY SO. Absorbing an
+            # unrecognised label into a real report tier is a reinterpretation
+            # of the auditor's grade; it must not be the quietest branch in the
+            # function. (#3613)
+            key = sev or "(blank)"
+            unrecognised[key] = unrecognised.get(key, 0) + 1
             groups["Informational"].append(f)
+
+    if unrecognised:
+        detail = ", ".join(
+            f"{label} x{n}" for label, n in sorted(unrecognised.items()))
+        _log(
+            f"WARNING: {sum(unrecognised.values())} record(s) carried a "
+            f"severity label with no bucket and were numbered as "
+            f"Informational: {detail}. Accepted tiers: "
+            + ", ".join(_SEVERITY_ORDER)
+        )
 
     # Sort within each group: confidence desc, then title asc
     def _sort_key(f: dict) -> tuple[int, str]:
@@ -343,6 +423,34 @@ def _poc_texts(validated_findings: dict | None) -> dict[str, str]:
     return out
 
 
+#: A PoC path that names an unimplemented scaffold, whatever the flag says.
+#: The `scaffold` boolean is the primary signal; this catches a record whose
+#: flag was lost in transit but whose path still ends in the reserved suffix.
+#:
+#: #3614 also proposed matching p6's `Exploit_CAND_*` basename. That is wrong
+#: here and would be a worse bug than the one it closes: #3608 made the WRITTEN
+#: PoC the same path minus `.scaffold`, so `Exploit_CAND_001.t.sol` is what a
+#: *completed* proof is called. Matching the basename would suppress every real
+#: PoC the pipeline produces. The reserved suffix is the only part of the name
+#: that actually means "unimplemented". (#3614, #3532, #3608)
+_SCAFFOLD_PATH_RE = re.compile(r"\.scaffold$")
+
+
+def is_scaffold_poc(poc: object) -> bool:
+    """Whether *poc* names an unimplemented scaffold. Pure. (#3614)
+
+    One implementation, so the finding body and the traceability table cannot
+    disagree about whether a PoC exists.
+    """
+    if isinstance(poc, str):
+        return bool(_SCAFFOLD_PATH_RE.search(poc))
+    if not isinstance(poc, dict):
+        return False
+    if poc.get("scaffold"):
+        return True
+    return bool(_SCAFFOLD_PATH_RE.search(str(poc.get("file") or "")))
+
+
 def _poc_to_text(poc: object) -> str:
     """Flatten a PoC record to the text the report carries.
 
@@ -361,13 +469,45 @@ def _poc_to_text(poc: object) -> str:
         return poc.strip()
     if not isinstance(poc, dict):
         return ""
-    if poc.get("scaffold"):
+    if is_scaffold_poc(poc):
         return ""
     parts = [
         str(poc.get(key) or "").strip()
         for key in ("file", "command", "expectedOutput")
     ]
     return " ".join(p for p in parts if p).strip()
+
+
+#: The `_FINDING_FIELDS` the posture-B writeup handshake can author. Kept here
+#: as the set 8A checks for inheritance, so the two cannot drift silently.
+_AUTHORABLE_FIELDS = (
+    "title", "impact", "description", "attackScenario", "recommendation",
+    "poc", "rootCause",
+)
+
+
+def _seeded_fields(f: dict, scenario: str, poc_text: str) -> list[str]:
+    """Which authorable fields 8A copied from upstream rather than authored.
+
+    A field counts as seeded when 8A gave it a value that came from an upstream
+    artefact. That is the whole set the authoring handshake may overwrite; a
+    field the auditor writes into report.json afterwards is not in it, because
+    8A never sees that value. (#3623)
+    """
+    seeded: list[str] = []
+    values = {
+        "title": f.get("title", ""),
+        "impact": f.get("impact", ""),
+        "description": f.get("description") or f.get("summary") or "",
+        "attackScenario": scenario,
+        "recommendation": f.get("recommendation", ""),
+        "poc": poc_text,
+        "rootCause": f.get("rootCause", ""),
+    }
+    for key in _AUTHORABLE_FIELDS:
+        if str(values.get(key) or "").strip():
+            seeded.append(key)
+    return seeded
 
 
 def prefill_finding_templates(
@@ -487,8 +627,14 @@ def prefill_finding_templates(
             # `polish_findings`' "carry the 8A-drafted narrative forward"
             # (#1664) described a source that did not exist and the only writer
             # was the posture-B `apply_report_writeups`. Seed it from whatever
-            # narrative the upstream finding already carries; the posture-B
-            # writeup pass still overwrites it with authored prose. (#2199)
+            # narrative the upstream finding already carries. (#2199)
+            #
+            # The rest of that comment used to claim "the posture-B writeup
+            # pass still overwrites it with authored prose", and it did not:
+            # `apply_report_writeups` only fills a field that is *blank*, so
+            # this seed made `description` permanently unreachable. It is
+            # recorded in `seededFields` below, which is what makes the claim
+            # true. (#3623)
             description=f.get("description") or f.get("summary") or "",
             poc=poc_text,
             # recommendation has no upstream source on TriagedFinding or
@@ -512,9 +658,20 @@ def prefill_finding_templates(
             # finding backed by the union of static/manual/dynamic evidence and
             # never re-lists the collapsed duplicates. (#1305)
             mergedFrom=list(f.get("mergedFrom") or []),
+            # Which of those prose fields are INHERITED rather than authored.
+            # `apply_report_writeups` fills only a blank field, so a seeded one
+            # was structurally unreachable by the authoring handshake — and
+            # `description`, always seeded from p4, was never once filled
+            # across 57 findings while the tool reported `skipped: 0`. Marking
+            # it lets the authored draft win without letting it overwrite
+            # genuine auditor prose. (#3623)
+            seededFields=_seeded_fields(f, scenario, poc_text),
         ))
 
-    _log(f"pre-filled {len(results)} finding templates")
+    seeded_total = sum(1 for r in results if r.seededFields)
+    _log(f"pre-filled {len(results)} finding templates"
+         + (f"; {seeded_total} carry inherited prose (seededFields) the "
+            f"authoring pass may replace" if seeded_total else ""))
     return results
 
 
@@ -681,6 +838,21 @@ def run_automated_report_prep(
     # `report.informationals`, with the discard reason attached, which
     # `_extract_informationals` (8C) builds. (#2198)
 
+    # p7's OWN closures needed the same rule and never got it, because they
+    # arrive inside `findings` rather than in a separate list. (#3613)
+    findings, excluded = partition_reportable(findings)
+    if excluded:
+        by_reason: dict[str, int] = {}
+        for row in excluded:
+            by_reason[row.label or row.reason] = (
+                by_reason.get(row.label or row.reason, 0) + 1)
+        _log(
+            f"── status filter: {len(excluded)} closed record(s) excluded from "
+            f"the numbered set, {len(findings)} finding(s) remain ("
+            + ", ".join(f"{k} x{v}" for k, v in sorted(by_reason.items()))
+            + ") ──"
+        )
+
     # Cross-tier dedup/merge — collapse duplicate findings that the static
     # (p3), manual (p4) and dynamic (p5) tiers reported for the same code locus
     # + classification into one finding carrying the union of their evidence,
@@ -772,6 +944,7 @@ def run_automated_report_prep(
         engagement=engagement,
         findingsBeforeMerge=pre_merge,
         mergeGroups=merge_groups,
+        excludedRecords=excluded,
     )
 
     if output_dir:

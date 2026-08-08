@@ -377,7 +377,8 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
                         missing="no references recorded"))
 
     # 7. Proof of Concept — the exploit CODE, never a pointer to it.
-    out.append("## Proof of Concept\n\n" + _embed_poc(finding, repo) + "\n")
+    out.append(
+        "## Proof of Concept\n\n" + _embed_poc(finding, repo, roots) + "\n")
     out.append(
         "> Test against a mainnet fork only. Testing against mainnet or a "
         "public testnet is grounds for a permanent ban.\n")
@@ -647,7 +648,41 @@ def _exported_poc_path(rel: str, finding: dict) -> str:
 _EXPORTED_POC_RE = re.compile(r"Exploit_[A-Za-z]+_\d{1,4}\.(?:t\.)?sol$")
 
 
-def _embed_poc(finding: dict, repo: Path | None) -> str:
+#: Path-shaped PoC references this run could not read, accumulated across the
+#: renders of one `bug_reports` call. A stub in a submission is a real problem
+#: worth flagging, and "0 stubs emitted" versus "15 stubs emitted" was only
+#: recoverable by grepping the markdown. (#3619)
+_POC_UNREAD: list[str] = []
+
+
+def poc_file_references(poc: str) -> list[str]:
+    """Path-shaped file references in PoC prose. Pure. (#3619)
+
+    A genuine PoC reference produced by this pipeline always carries a
+    directory component — `test/p6/P6_Emission.t.sol`,
+    `test/audit-core-poc/…`. A BARE filename is the contract the exploit
+    attacks, which every well-written PoC narrative names, and treating it as a
+    path put "the PoC file `FeePoolV0.sol` could not be read from the audit
+    workspace" into 15 Immunefi submissions — telling a triager the exploit code
+    is missing while it is inlined three paragraphs up.
+
+    Resolving against `source_roots` does NOT fix that case, and it is worth
+    stating before someone tries: `_resolve_source` joins `root / rel`, and a
+    bare filename resolves under none of the roots because the real path is
+    `projects/mochi-core/contracts/feePool/FeePoolV0.sol` and no root is that
+    deep. The fix is to stop treating it as a path.
+    """
+    out: list[str] = []
+    for rel in dict.fromkeys(_POC_PATH_RE.findall(str(poc or ""))):
+        if "/" not in rel:
+            continue  # a bare filename is prose about a contract, not a path
+        out.append(rel)
+    return out
+
+
+def _embed_poc(
+    finding: dict, repo: Path | None, roots: list[Path] | None = None,
+) -> str:
     """The PoC section: the exploit's SOURCE, not a reference to it.
 
     Immunefi requires runnable exploit code *in the submission* — a triager
@@ -666,11 +701,16 @@ def _embed_poc(finding: dict, repo: Path | None) -> str:
         parts.append(f"**Reproduce**\n\n```bash\n{cmd.group(1)}\n```")
     parts.append(f"**Observed result**\n\n{poc}")
 
-    for rel in dict.fromkeys(_POC_PATH_RE.findall(poc)):
-        path = (Path(repo) / rel) if repo else Path(rel)
+    # Resolved through `source_roots` like `_embed_affected_code` does, so the
+    # two readers of a repo-relative path agree. (#3619, #3455)
+    candidates = roots if roots is not None else source_roots(repo)
+    for rel in poc_file_references(poc):
+        resolved = _resolve_source(rel, candidates)
+        path = resolved or ((Path(repo) / rel) if repo else Path(rel))
         try:
             source = path.read_text()
         except OSError:
+            _POC_UNREAD.append(rel)
             parts.append(
                 f"> The PoC file `{rel}` could not be read from the audit "
                 "workspace, so its source is not inlined. A submission must "
@@ -1163,6 +1203,7 @@ def write_immunefi_reports(
         roots.insert(0, Path(source_root) if Path(source_root).is_absolute()
                      else (Path(repo) / source_root if repo else Path(source_root)))
     unread = 0
+    _POC_UNREAD.clear()
     # Resolve cross-references against the WHOLE finding set, not just the
     # submittable subset: a report may reference a finding that produced no
     # submission of its own, and that reference still has to say something. The
@@ -1287,6 +1328,8 @@ def write_immunefi_reports(
         # so in the artefact rather than only inside 46 identical
         # placeholders. (#3455)
         "affectedCodeUnread": unread,
+        # The PoC-side counterpart. (#3619)
+        "pocFilesUnread": sorted(set(_POC_UNREAD)),
         "sourceRootsTried": [str(r) for r in roots[:6]],
         # The id-leak gate's verdict. Empty is the expected state; a non-empty
         # list names the file and the surviving ids, and sets `degraded`, so the

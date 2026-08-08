@@ -33,7 +33,8 @@
       "findingId": "",
       "sourceId": "",
       "classification": "",
-      "mergedFrom": []
+      "mergedFrom": [],
+      "seededFields": []
     }
   ],
   "platformTemplate": "",
@@ -45,6 +46,14 @@
       "survivorId": "",
       "mergedFrom": [],
       "severities": []
+    }
+  ],
+  "excludedRecords": [
+    {
+      "findingId": "",
+      "title": "",
+      "reason": "recordKind | verdict",
+      "label": ""
     }
   ]
 }

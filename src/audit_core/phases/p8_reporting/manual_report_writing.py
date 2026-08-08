@@ -31,6 +31,9 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     report_section as mitigation_report_section,
 )
+from audit_core.phases.p8_reporting.automated_report_prep import (
+    is_scaffold_poc,
+)
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
@@ -101,12 +104,28 @@ def build_traceability(
         v = v_by_id.get(src_id) or v_by_title.get(title_key) or {}
         tr = t_by_id.get(src_id) or t_by_title.get(title_key) or {}
 
+        # #3532's scaffold guard, honoured HERE too. It lives in 8A's
+        # `_poc_to_text` and this reader went straight to `poc["file"]`, so
+        # every path the finding body correctly suppressed came back in the
+        # traceability table: 57 of 57 rows named an unimplemented
+        # `Exploit_CAND_*.t.sol.scaffold` as that finding's PoC, and
+        # `Exploit_CAND` appeared 57 times in report.md while the bodies
+        # carried no PoC at all. That is the prior-audit failure the ship-gate
+        # exists to catch. (#3614)
         poc = v.get("poc") or {}
         if isinstance(poc, str):
-            poc_file, poc_cmd = poc, ""
+            poc_file, poc_cmd, poc_status = poc, "", "present" if poc else "none"
+        elif is_scaffold_poc(poc):
+            # An explicit status, not a blank cell. The traceability table is
+            # the report's coverage statement, so "suppressed because the PoC
+            # is an unimplemented stub" and "this finding needs no PoC" must
+            # not render identically.
+            poc_file, poc_cmd = "", ""
+            poc_status = "none (unimplemented scaffold)"
         else:
             poc_file = poc.get("file", "")
             poc_cmd = poc.get("command", "")
+            poc_status = "present" if (poc_file or poc_cmd) else "none"
 
         invariant = v.get("invariantViolated", "") or tr.get("invariantViolated", "")
         source_phase = tr.get("sourcePhase", "") or v.get("sourcePhase", "")
@@ -122,6 +141,7 @@ def build_traceability(
             sourceId=source_id,
             pocFile=poc_file,
             pocCommand=poc_cmd,
+            pocStatus=poc_status,
             invariantViolated=invariant,
             monitorRef=invariant,
         ))
@@ -131,7 +151,22 @@ def build_traceability(
 # ── 8C.1  Executive Summary & System Overview ───────────────────────────
 
 
-def tools_from_ledger(output_dir: Path | str | None) -> tuple[list[str], list[str]]:
+#: Tools whose ledger entry cannot describe the run the reader is holding,
+#: because `_record_phase_run` writes it only AFTER the tool returns. On a
+#: re-run `report_write` read its OWN previous entry and told the reader it was
+#: degraded; a newly-degraded run would report itself clean. The status is
+#: structurally one run behind, so it is not a coverage fact about this
+#: document. Its siblings that run after it are excluded for the same
+#: reason. (#3617)
+_SELF_REFERENTIAL_TOOLS = frozenset({
+    "report_write", "report_validation", "disclosure", "bug_reports",
+    "export_sarif", "validate",
+})
+
+
+def tools_from_ledger(
+    output_dir: Path | str | None, *, exclude: frozenset[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """``(tools that ran, limitation notes)`` from ``phase-ledger.json``. (#3538)
 
     The report shipped with **no tools appendix at all** — ``meta.toolsUsed``,
@@ -157,18 +192,33 @@ def tools_from_ledger(output_dir: Path | str | None) -> tuple[list[str], list[st
     runs = data.get("runs") if isinstance(data, dict) else None
     if not isinstance(runs, dict):
         return [], []
+    skip = _SELF_REFERENTIAL_TOOLS if exclude is None else exclude
     ran: list[str] = []
     impaired: dict[str, list[str]] = {}
+    reasons: dict[str, str] = {}
     for tool, entry in sorted(runs.items()):
         status = str((entry or {}).get("status") or "") if isinstance(entry, dict) else ""
         ran.append(str(tool))
+        if str(tool) in skip:
+            # Still listed as having RUN — that part is true and useful. Only
+            # its status is one run behind, so it contributes no limitation.
+            continue
         if status and status != "ran":
             impaired.setdefault(status, []).append(str(tool))
-    notes = [
-        f"{len(names)} tool(s) recorded as '{status}' rather than a clean run, "
-        f"so their absences are UNKNOWN, not clean: {', '.join(sorted(names))}"
-        for status, names in sorted(impaired.items())
-    ]
+            why = str((entry or {}).get("reason") or "") if isinstance(
+                entry, dict) else ""
+            if why:
+                reasons[str(tool)] = why
+    notes = []
+    for status, names in sorted(impaired.items()):
+        # The reason, where the ledger has one. A bare label is a coverage
+        # claim the reader cannot judge; the auditor on the reported run
+        # hand-wrote the explanation this now carries. (#3617)
+        detail = ", ".join(
+            f"{n} ({reasons[n]})" if n in reasons else n for n in sorted(names))
+        notes.append(
+            f"{len(names)} tool(s) recorded as '{status}' rather than a clean "
+            f"run, so their absences are UNKNOWN, not clean: {detail}")
     return ran, notes
 
 
@@ -354,6 +404,9 @@ def polish_findings(
             disputeNotes="",
             # Carry the upstream identity forward so 8C.6 traceability joins on
             # a stable id without re-deriving via report-prep.findingIds. (#1281)
+            # Which prose fields 8A inherited rather than authored, so the
+            # posture-B writeup pass can replace them. (#3623)
+            seededFields=list(f.get("seededFields") or []),
             findingId=f.get("findingId", ""),
             sourceId=f.get("sourceId", ""),
             # 8A.6 CWE/SWC tags + per-finding status. (#1208)
@@ -407,55 +460,119 @@ _PLATFORM_FORMATS = PLATFORM_TEMPLATES
 _DEFAULT_FORMAT = DEFAULT_TEMPLATE
 
 
+#: The tags this pass prefixes onto every note it generates. They are what makes
+#: a machine-written compliance note distinguishable from the auditor's own
+#: `platformNotes` prose, which matters twice: the recompute below strips only
+#: its own previous output (so a re-run neither duplicates a note nor freezes a
+#: stale one), and a deliberately-cleared `platformNotes` stays cleared instead
+#: of being indistinguishable from the empty default. (#3616)
+_COMPLIANCE_TAGS = ("C4", "Cantina", "Sherlock", "Immunefi", "CodeHawks", "Hats")
+_COMPLIANCE_NOTE_RE = re.compile(
+    r"^\[(?:" + "|".join(_COMPLIANCE_TAGS) + r")\]\s"
+)
+
+
+def _compliance_notes(f: dict, platform: str) -> list[str]:
+    """The platform's per-finding submission-requirement gaps. Pure.
+
+    Reads a finding as a plain dict so the same rules can run over a
+    ``ReportFinding`` and over the merged ``report.json`` view that carries the
+    auditor's authored content.
+    """
+    notes: list[str] = []
+    sev = str(f.get("severity") or "").lower()
+    poc = f.get("poc") or ""
+    impact = f.get("impact") or ""
+
+    if platform in ("code4rena", "c4", "cantina"):
+        # C4 and Cantina both require an inline PoC for High/Critical; tag the
+        # note with the actual platform, not always "[C4]". (#1209)
+        if sev in ("critical", "high") and not poc:
+            tag = "Cantina" if platform == "cantina" else "C4"
+            notes.append(f"[{tag}] Missing required inline PoC for High/Critical")
+    elif platform == "sherlock":
+        if not f.get("attackScenario"):
+            notes.append("[Sherlock] Missing required detailed attack scenario")
+    elif platform == "immunefi":
+        if not poc:
+            notes.append("[Immunefi] Missing required working PoC")
+        if not impact or "$" not in impact:
+            notes.append("[Immunefi] Impact should lead with dollar amount at risk")
+    elif platform in ("codehawks", "hats"):
+        # CodeHawks/Hats had 8A templates and a format here but no note
+        # logic, so their findings carried no platform guidance at all.
+        # CodeHawks wants a PoC on High/Critical; both want root cause,
+        # impact and recommendation. (#2204, #1209)
+        tag = "CodeHawks" if platform == "codehawks" else "Hats"
+        if platform == "codehawks" and sev in ("critical", "high") and not poc:
+            notes.append(f"[{tag}] Missing required PoC for High/Critical")
+        if not f.get("rootCause"):
+            notes.append(f"[{tag}] Missing required root cause")
+        if not impact:
+            notes.append(f"[{tag}] Missing required impact")
+        if not f.get("recommendation"):
+            notes.append(f"[{tag}] Missing required recommendation")
+    return notes
+
+
+def _authored_note_parts(existing: object) -> list[str]:
+    """The segments of ``platformNotes`` this pass did not write."""
+    return [
+        seg for seg in (s.strip() for s in str(existing or "").split(";"))
+        if seg and not _COMPLIANCE_NOTE_RE.match(seg)
+    ]
+
+
 def apply_platform_format(
     findings: list[ReportFinding],
     scope: dict,
 ) -> tuple[list[ReportFinding], str]:
-    """8C.3 — Apply platform-specific formatting rules."""
+    """8C.3 — resolve the platform's format. Compliance notes are NOT written here.
+
+    This runs on the *rebuild*, before ``merge_report`` overlays the auditor's
+    authored `poc` / `rootCause` / `impact` / `recommendation` prose. Judging
+    submission compliance from that view answers about a document nobody ships:
+    on the reported run all 13 Highs carried a hand-written inline PoC and all
+    13 were flagged "Missing required inline PoC", because the rebuild's `poc`
+    was blank (#3532 also blanks a scaffold path) and the merge that fills it in
+    had not happened yet. The check now runs post-merge in
+    :func:`apply_platform_compliance`. (#3616)
+    """
     # Shared resolver: a truthy non-dict `scope["engagement"]` used to raise
     # here, taking down report-write *after* 8A had already succeeded. (#1781, #2195)
     platform, fmt = resolve_template(scope)
-
-    for f in findings:
-        notes: list[str] = []
-        if f.platformNotes:
-            notes.append(f.platformNotes)
-
-        if platform in ("code4rena", "c4", "cantina"):
-            # C4 and Cantina both require an inline PoC for High/Critical; tag the
-            # note with the actual platform, not always "[C4]". (#1209)
-            sev = (f.severity or "").lower()
-            if sev in ("critical", "high") and not f.poc:
-                tag = "Cantina" if platform == "cantina" else "C4"
-                notes.append(f"[{tag}] Missing required inline PoC for High/Critical")
-        elif platform == "sherlock":
-            if not f.attackScenario:
-                notes.append("[Sherlock] Missing required detailed attack scenario")
-        elif platform == "immunefi":
-            if not f.poc:
-                notes.append("[Immunefi] Missing required working PoC")
-            if not f.impact or "$" not in f.impact:
-                notes.append("[Immunefi] Impact should lead with dollar amount at risk")
-        elif platform in ("codehawks", "hats"):
-            # CodeHawks/Hats had 8A templates and a format here but no note
-            # logic, so their findings carried no platform guidance at all.
-            # CodeHawks wants a PoC on High/Critical; both want root cause,
-            # impact and recommendation. (#2204, #1209)
-            tag = "CodeHawks" if platform == "codehawks" else "Hats"
-            sev = (f.severity or "").lower()
-            if platform == "codehawks" and sev in ("critical", "high") and not f.poc:
-                notes.append(f"[{tag}] Missing required PoC for High/Critical")
-            if not f.rootCause:
-                notes.append(f"[{tag}] Missing required root cause")
-            if not f.impact:
-                notes.append(f"[{tag}] Missing required impact")
-            if not f.recommendation:
-                notes.append(f"[{tag}] Missing required recommendation")
-
-        f.platformNotes = "; ".join(notes) if notes else f.platformNotes
-
     _log(f"applied platform format '{fmt}' for '{platform or 'unknown'}'")
     return findings, fmt
+
+
+def apply_platform_compliance(report: dict, scope: dict) -> dict:
+    """8C.3 (post-merge) — check submission compliance against the shipped report.
+
+    Recomputes every `[Platform] Missing required …` note from the merged
+    finding, which is the document the client actually receives, and writes them
+    to the machine-owned ``complianceNotes`` rather than sharing ``platformNotes``
+    with the auditor's prose. Because the field is rebuilt wholesale, a gap that
+    has since been filled stops being reported instead of freezing in place
+    behind ``merge_report``'s "auditor prose wins" rule.
+
+    Notes an older version of this pass wrote *into* ``platformNotes`` are
+    stripped on the way through, so an existing report.json migrates rather than
+    carrying both copies.
+    """
+    if not isinstance(report, dict):
+        return report
+    platform, _fmt = resolve_template(scope)
+    flagged = 0
+    for f in report.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        f["platformNotes"] = "; ".join(_authored_note_parts(f.get("platformNotes")))
+        gaps = _compliance_notes(f, platform)
+        flagged += len(gaps)
+        f["complianceNotes"] = gaps
+    _log(f"platform compliance for '{platform or 'unknown'}': "
+         f"{flagged} unmet requirement(s) across the merged report")
+    return report
 
 
 # ── 8C.4  Submission Ordering ────────────────────────────────────────────
@@ -823,7 +940,19 @@ def _merge_report_finding(existing: dict, rebuilt: dict) -> dict:
     falling back to the existing value only when the rebuild produced a blank. Any
     key the rebuild doesn't produce at all is preserved (auditor-added extras)."""
     merged = dict(rebuilt)
+    # `seededFields` shrinks, never grows. 8A re-derives it from the p4 finding
+    # every run, so a field the authoring pass already replaced would be marked
+    # machine-seeded again and become overwritable a second time. The on-disk
+    # copy is the record of what has since been authored, so the intersection
+    # is the truth. (#3623)
+    if "seededFields" in merged:
+        merged["seededFields"] = sorted(
+            set(merged.get("seededFields") or [])
+            & set(existing.get("seededFields") or [])
+        ) if "seededFields" in existing else merged["seededFields"]
     for k, v in existing.items():
+        if k == "seededFields":
+            continue
         if k not in merged:
             # rebuild never produced this key — keep the auditor's value
             merged[k] = v
@@ -839,7 +968,14 @@ def _merge_report_finding(existing: dict, rebuilt: dict) -> dict:
 
 # Top-level prose the rebuild regenerates non-blank (so it isn't caught by the
 # "keys absent from the rebuild" rule); preserve the auditor's edits explicitly.
-_PRESERVE_TOP = ("executiveSummary", "systemOverview")
+_PRESERVE_TOP = ("executiveSummary", "systemOverview", "informationals")
+
+#: The subset of `_PRESERVE_TOP` that is a LIST of entries rather than one
+#: string, and is merged as a union keyed on the entry text. The rebuild's
+#: p6-discard entries and the auditor's held-back-candidate entries are
+#: different populations and both belong in the section, so `existing wins`
+#: would be as wrong as `rebuild wins`. (#3615)
+_PRESERVE_TOP_LISTS = frozenset({"informationals"})
 
 
 def _report_finding_key(f: dict) -> str:
@@ -896,10 +1032,38 @@ def merge_report(existing: dict | None, rebuilt: dict) -> dict:
         ev = existing.get(k)
         if isinstance(ev, str) and ev.strip():
             out[k] = ev
+        # `informationals` met `_PRESERVE_TOP`'s own stated rule — "top-level
+        # prose the rebuild regenerates non-blank" — and was simply not
+        # enumerated; and the string-only guard would have skipped it anyway,
+        # because it is a list. `run_manual_report_writing` rebuilds it
+        # wholesale from the p6 `discarded` set, so on a run that discarded
+        # nothing the rebuild is `[]` and every re-run silently deleted the
+        # auditor's held-back-candidate entries. The catch-all below cannot
+        # help: the rebuild always produces the key. (#3615)
+        elif k in _PRESERVE_TOP_LISTS and isinstance(ev, list) and ev:
+            rebuilt_list = out.get(k)
+            merged = list(ev)
+            seen_entries = {_entry_key(e) for e in merged}
+            for entry in rebuilt_list if isinstance(rebuilt_list, list) else []:
+                if _entry_key(entry) not in seen_entries:
+                    merged.append(entry)
+                    seen_entries.add(_entry_key(entry))
+            out[k] = merged
     for k, v in existing.items():
         if k not in out:
             out[k] = v
     return out
+
+
+def _entry_key(entry: object) -> str:
+    """A stable identity for one `informationals` entry. Pure. (#3615)"""
+    if isinstance(entry, dict):
+        for key in ("id", "findingId", "title", "text"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return json.dumps(entry, sort_keys=True)
+    return str(entry).strip()
 
 
 def finalize_report_hygiene(
@@ -1136,10 +1300,15 @@ def run_manual_report_writing(
     )
 
     if output_dir:
-        save_raw(
-            output_dir, "report-summary",
-            json.dumps(result.to_dict(), indent=2),
-        )
+        # Relativize before the raw dump. `finalize_report_hygiene` scrubs
+        # report.json, but it runs in the CLI/MCP caller *after* this, so the
+        # raw copy shipped the absolute `/home/<user>/…` PoC and source paths
+        # that p6 recorded. Same shape as #3457. (#3614)
+        from audit_core.redact import relativize_paths
+
+        raw = relativize_paths(
+            result.to_dict(), [str(p) for p in (output_dir, repo) if p])
+        save_raw(output_dir, "report-summary", json.dumps(raw, indent=2))
 
     _log("manual report writing complete")
     return result

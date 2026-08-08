@@ -29,6 +29,11 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.handshake import (
+    reconciliation_note,
+    task_count,
+    unanswered,
+)
 from audit_core.models import (
     InvariantExpressionApplyResult,
     InvariantExpressionTask,
@@ -392,8 +397,15 @@ def apply_invariant_expressions(
         f"Phase 5 compiles each and drops the ones that do not build, so this "
         f"count is what was proposed, not what will be asserted."
     )
+    tasks = task_count(output_dir, "invariant-expression-tasks.json")
+    left = unanswered(tasks, len(props))
+    reconciled = reconciliation_note(
+        tasks, len(props), noun="invariant-expression task", subject="invariant")
+    if reconciled:
+        notes += f" {reconciled}"
     _log(notes)
     result = InvariantExpressionApplyResult(
+        taskCount=tasks, unansweredCount=left,
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
         proposals=dict(props), inserted=inserted,
     )

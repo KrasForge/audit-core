@@ -921,10 +921,10 @@ The final report: executive summary, per-finding write-ups, traceability. Render
 |---|---|---|
 | `meta` | `ReportMeta` | Client, scope, dates. `coverageLimitations` carries the #1279 degradation notes through 8A to 8C, so a degraded run cannot render as a clean pass (#2194) |
 | `executiveSummary` / `systemOverview` | `str` | Prose sections |
-| `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom`, the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199) |
+| `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom`, the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199). `complianceNotes` holds the platform's unmet submission requirements, machine-owned and recomputed post-merge so a filled gap stops being reported (#3616); `seededFields` names the prose 8A inherited from upstream rather than anyone authoring it, which is what lets the posture-B writeup pass reach `description` (#3623) |
 | `informationals` | `list[str]` | Items deliberately not in the numbered finding set: the p6 *discarded* candidates, each with its discard reason. An informational-severity finding keeps its `I-` id and stays in `findings`, so nothing is listed twice (#2198) |
 | `submissionOrder` | `list[str]` | Platform submission sort |
-| `traceability` | `list[TraceLink]` | Claim to artifact/code |
+| `traceability` | `list[TraceLink]` | Claim to artifact/code. `pocStatus` says WHY the PoC column reads as it does — a blank cell was ambiguous between "no PoC needed" and "the PoC is an unimplemented scaffold and was suppressed", which is how `Exploit_CAND` appeared 57 times in a report whose finding bodies carried no PoC (#3614) |
 | `chainedExploits` / `tokenCompatibility` | `list[dict]` / `dict` | Cross-refs |
 | `provenance` | `RunProvenance` | Degradation stamp (below) |
 
@@ -947,6 +947,8 @@ Marshalled findings + scope into the report skeleton with assigned IDs.
 | `preFilled` | `list[PreFilledFinding]` | Pre-populated write-ups (incl. `description` and `mergedFrom`) |
 | `platformTemplate` | `str` | Target platform format |
 | `submissionPreSort` | `list[str]` | Draft submission order, each entry carrying its 8A.5 flags (`low-confidence-review`, `low-value-pattern`, `possible-duplicate:<id>`). `build_submission_order` strips the flags for `report.json.submissionOrder`, so `report-prep.md` is where they are read (#2200) |
+| `findingsBeforeMerge` / `mergeGroups` | `int` / `list[MergeGroup]` | What the cross-tier dedup was handed, and every group it collapsed (#3451) |
+| `excludedRecords` | `list[ExcludedRecord]` | Every p7 record kept OUT of the numbered set, with the `recordKind` or severity verdict that closed it. Without the filter, 131 records became 131 numbered findings where 57 were real (#3613) |
 
 ### `report-validation.json`: `ReportValidation`
 Completeness/hardening/compliance checks before a report ships.
@@ -958,6 +960,7 @@ Completeness/hardening/compliance checks before a report ships.
 | `packagingWarnings` | `list[PackagingWarning]` | Packaging issues |
 | `platformCompliance` | `list[PlatformComplianceCheck]` | Rubric compliance |
 | `disputePrep` | `list[DisputePrep]` | Dispute material |
+| `styleCoverage` | `list[SectionStyle]` | 8B.6 per-section em-dash density of `report.md`, each section compared against the rest of the document. A coverage signal for the ste-plain-writing pass, deliberately not a score: the pass was attested and never measured, and one section once held all 200 of a report's em dashes while every other held zero (#3623) |
 
 ### `coverage.json`: `CoverageDashboard`
 Per-contract coverage matrix over static/manual/fuzz/invariant/mutation/monitor tiers.

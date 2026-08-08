@@ -1990,6 +1990,39 @@ def _run_mythril_project(
     return result, findings, fatal, solc_notes, []
 
 
+#: Path segments that mark the start of the RULE's own identity. Everything to
+#: their left in a `check_id` is where the rules happen to live on this machine.
+_RULES_ROOT_SEGMENTS = ("semgrep-rules", "semgrep_rules", "rules")
+
+
+def normalize_check_id(check_id: object) -> str:
+    """A semgrep ``check_id`` with the local rules path stripped. Pure. (#3621)
+
+    Run against a local ``--config`` directory, semgrep derives a rule id from
+    the rules FILE PATH:
+    ``/home/ik/audit-core/semgrep-rules/solidity/access-control/x.yaml``
+    becomes ``home.ik.audit-core.semgrep-rules.solidity.access-control.x``.
+    Both parsers stored that verbatim, `coverage_dashboard` copied it into the
+    published dashboard, and `coverage.md` — handed to the client beside
+    `report.md` — listed the operator's home directory and username 60 times.
+
+    The redaction guard could not have caught it: ``_HOMEDIR_RE`` matches a
+    SLASH-separated ``/home/<user>/``, and this shape has been flattened to dots
+    with the leading slash already gone. Fixing it at the parser is both the
+    cheapest place and the most useful one — the absolute prefix is noise in
+    `static-analysis.json` too.
+    """
+    text = str(check_id or "").strip()
+    if not text:
+        return ""
+    parts = text.split(".")
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] in _RULES_ROOT_SEGMENTS:
+            tail = parts[i + 1:]
+            return ".".join(tail) if tail else text
+    return text
+
+
 def _run_mythril_targets(
     repo: Path,
     targets: list[str],
@@ -2167,7 +2200,9 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
         extra = _as_dict(r.get("extra"))
         raw_sev = extra.get("severity", "")
         findings.append(StaticAnalysisFinding(
-            detector=r.get("check_id", ""),
+            # Not verbatim: a local `--config` run flattens the rules PATH into
+            # the id, and it reaches the published coverage dashboard. (#3621)
+            detector=normalize_check_id(r.get("check_id")),
             severity=_normalize_severity("semgrep", raw_sev),
             rawSeverity=raw_sev,
             file=r.get("path", ""),

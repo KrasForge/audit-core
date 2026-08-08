@@ -594,12 +594,25 @@ def _relativize(text: str, roots: list[str]) -> str:
         # A bare reference to the root itself (no trailing slash) → "."
         text = text.replace(root, ".") if text == root else text
     text = _HOMEDIR_RE.sub("~/", text)
+    # A path a tool flattened into an identifier is still a path. semgrep
+    # derives a `check_id` from the rules FILE PATH when run against a local
+    # `--config`, so `/home/ik/audit-core/semgrep-rules/…` arrives as
+    # `home.ik.audit-core.semgrep-rules.…` — the leading slash gone and every
+    # separator a dot, which `_HOMEDIR_RE` cannot see. That reached the client's
+    # coverage dashboard 60 times. (#3621)
+    text = _FLAT_HOMEDIR_RE.sub("~.", text)
     return text
 
 
 # ``/home/alice/…`` or ``/Users/alice/…`` — a machine-local absolute path whose
 # first segment leaks a username. Collapsed to ``~/`` in outward-facing output.
 _HOMEDIR_RE = re.compile(r"/(?:home|Users)/[^/\s]+/")
+
+# The same leak after a tool has flattened the path into a dotted identifier:
+# ``home.alice.…`` / ``Users.alice.…``. Anchored at a token boundary so an
+# ordinary sentence ("… at home. Alice then …") cannot match — the segment
+# after the username must itself be an identifier, not a capitalised word. (#3621)
+_FLAT_HOMEDIR_RE = re.compile(r"\b(?:home|Users)\.[A-Za-z0-9_-]+\.(?=[a-z0-9_-])")
 
 
 def relativize_paths(obj: object, roots: list[str] | tuple[str, ...]) -> object:

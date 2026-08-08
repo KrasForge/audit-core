@@ -34,5 +34,14 @@
       "likelyCounterarguments": [],
       "rebuttalTemplates": []
     }
+  ],
+  "styleCoverage": [
+    {
+      "section": "Findings (57)",
+      "words": 0,
+      "emDashes": 0,
+      "density": 0.0,
+      "outlierNote": ""
+    }
   ]
 }

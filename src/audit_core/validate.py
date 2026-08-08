@@ -778,6 +778,54 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
+    """A traceability row must not name an unimplemented scaffold as its PoC.
+
+    #3532 established the rule — an unimplemented PoC scaffold is never
+    presented as a proof — and enforced it in 8A's ``_poc_to_text``. 8C's
+    ``build_traceability`` read ``poc["file"]`` directly, so every path the
+    finding body correctly suppressed came back in the traceability table: on
+    one run 57 of 57 rows named an ``Exploit_CAND_*.t.sol.scaffold``, and
+    ``Exploit_CAND`` appeared 57 times in ``report.md`` while the bodies carried
+    no PoC at all. ``validate()`` passed clean over it, because nothing compared
+    the traceability PoC column against the scaffold flag.
+
+    That is the prior-audit failure mode this ship-gate exists to catch: a
+    report that names a PoC per finding when the PoC does not exist. An error,
+    not a warning — it is a false claim of evidence in the deliverable. (#3614)
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        is_scaffold_poc,
+    )
+
+    path = output_dir / "p8_reporting" / "report.json"
+    if not path.is_file():
+        return []
+    data, err = _load_json(path)
+    if err or not isinstance(data, dict):
+        return []
+    issues: list[ValidationIssue] = []
+    for idx, row in enumerate(data.get("traceability") or []):
+        if not isinstance(row, dict):
+            continue
+        for key in ("pocFile", "pocCommand"):
+            value = str(row.get(key) or "")
+            if not value or not is_scaffold_poc(value):
+                continue
+            issues.append(ValidationIssue(
+                severity="error",
+                artefact="p8_reporting/report.json",
+                path=f"traceability[{idx}].{key}",
+                message=(
+                    f"{row.get('findingId') or '(unnamed)'} names an "
+                    f"unimplemented PoC scaffold ({value}) as its proof. A "
+                    f"scaffold is a reservation, not evidence. Complete the "
+                    f"PoC, or leave the row's pocStatus stating there is none"
+                ),
+            ))
+    return issues
+
+
 def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     """A safety claim and a passing PoC at the same locus cannot both stand.
 
@@ -813,9 +861,15 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
             v for v in data.get("verdicts") or [] if isinstance(v, dict)
         ]
 
+    # `warning`, not `error`. #3535's own framing is "reports the pair, decides
+    # nothing", which is a warning's job — errors are for things that block. It
+    # shipped as an error and fired 38 times out of 50 on a clean run, so the
+    # one true positive sat 39 lines down a list of noise. The precision fixes
+    # in `claim_polarity` (#3618) remove those 38; the severity now matches what
+    # the check actually knows. (#3618, #3535)
     return [
         ValidationIssue(
-            severity="error",
+            severity="warning",
             artefact="p7_severity_triage/triaged-findings.json",
             path=f"contradiction[{hit['claimId']}]",
             message=(
@@ -842,6 +896,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         shape_issues
         + _check_invariants(output_dir)
         + _check_incompleteness_stamps(output_dir)
+        + _check_scaffold_poc_paths(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (

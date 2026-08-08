@@ -4159,7 +4159,8 @@ def _render_report(d: dict) -> str:
                 f"{t.get('findingId', '')} "
                 f"{live.get(t.get('findingId', ''), t.get('title', ''))}".strip(),
                 " ".join(x for x in (t.get("sourcePhase", ""), t.get("sourceId", "")) if x),
-                t.get("pocFile", "") or t.get("pocCommand", ""),
+                (t.get("pocFile", "") or t.get("pocCommand", "")
+                 or t.get("pocStatus", "")),
                 t.get("invariantViolated", ""),
             ] for t in trace],
         ))
@@ -7052,7 +7053,11 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
             )
             fid = t.get("findingId", "")
             label = f"{fid} {live.get(fid, t.get('title', ''))}".strip()
-            poc = t.get("pocFile", "") or t.get("pocCommand", "")
+            # A blank PoC cell hid whether the row means "no PoC needed" or
+            # "the PoC was an unimplemented scaffold and was suppressed"; the
+            # status carries the difference. (#3614)
+            poc = (t.get("pocFile", "") or t.get("pocCommand", "")
+                   or t.get("pocStatus", ""))
             rows.append(
                 "<tr>"
                 f"<td>{_esc(label)}</td>"

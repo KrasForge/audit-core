@@ -5604,6 +5604,12 @@ class AuthorFieldApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
+    #: How many tasks `prepare` emitted, and how many of them nobody proposed
+    #: on. `apply` counted only its own input, so a handshake answering 12 of
+    #: its own 131 tasks reported `appliedCount: 12, skipped: 0` and closed the
+    #: phase — indistinguishable from one that covered everything. (#3620)
+    taskCount: int = 0
+    unansweredCount: int = 0
     notes: str = ""
     #: The proposals this apply step consumed, keyed by finding id. The
     #: orchestrator wrote these into the artefact for provenance ("proposed !=
@@ -5653,6 +5659,9 @@ class InvariantExpressionApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
+    #: The prepare side's denominator, and what it leaves unanswered. (#3620)
+    taskCount: int = 0
+    unansweredCount: int = 0
     notes: str = ""
     #: What this apply step consumed, keyed by invariant id, so "proposed is not
     #: confirmed" stays auditable from the artefact alone.
@@ -5691,6 +5700,9 @@ class SeverityDecisionApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
+    #: The prepare side's denominator, and what it leaves unanswered. (#3620)
+    taskCount: int = 0
+    unansweredCount: int = 0
     #: Proposals that asked to change something and were DISCARDED, as opposed
     #: to ones with nothing to do. `applied: 0, skipped: 6` reads as a no-op and
     #: was a refusal, so a correction the pipeline is designed to produce (p6
@@ -5736,6 +5748,19 @@ class ReportWriteupApplyResult(_Artefact):
     applied: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
+    #: How many tasks `prepare` emitted, and how many of them nobody proposed
+    #: on. `apply` counted only its own input, so a handshake answering 12 of
+    #: its own 131 tasks reported `appliedCount: 12, skipped: 0` and closed the
+    #: phase — indistinguishable from one that covered everything. (#3620)
+    taskCount: int = 0
+    unansweredCount: int = 0
+    #: How many findings kept prose this pass DECLINED to overwrite. The
+    #: declines used to collapse into nothing, so a finding where 5 of 7 fields
+    #: filled looked exactly like one where all 7 did — which is how
+    #: ``description`` came out un-authored on all 57 findings of a run this
+    #: tool reported as a clean apply. Per-finding detail lives in each row's
+    #: ``retainedFields``. (#3623)
+    retainedCount: int = 0
     notes: str = ""
     #: The proposals this apply step consumed, keyed by finding id. The
     #: orchestrator wrote these into the artefact for provenance ("proposed !=
@@ -6168,6 +6193,18 @@ class PreFilledFinding:
     # merged source id so the report shows one finding carrying the union of the
     # evidence. Trailing-optional — a lone finding is unchanged.
     mergedFrom: list[str] = field(default_factory=list)
+    #: Prose fields 8A copied verbatim from an upstream artefact rather than
+    #: anyone authoring them here. Inherited text is not the auditor's Phase-8
+    #: prose, and ``apply_report_writeups`` only ever filled a *blank* field —
+    #: so ``description``, which 8A always seeds from the p4 finding, was
+    #: unreachable by the authoring handshake on every p4-sourced finding. It
+    #: was filled 0 times across 57 findings while the tool reported
+    #: ``skipped: 0``, and it ended up carrying 105 of the report's 200 em
+    #: dashes: the one field the ste-plain-writing pass could not touch.
+    #: Same contract as ``Report.generatedSummaryFields`` — machine-seeded, so
+    #: an authored draft may replace it; genuine auditor prose still may
+    #: not. (#3623, #2199)
+    seededFields: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -6177,6 +6214,21 @@ class MergeGroup:
     survivorId: str = ""
     mergedFrom: list[str] = field(default_factory=list)
     severities: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExcludedRecord:
+    """A p7 record 8A kept out of the numbered finding set, and why. (#3613)"""
+
+    findingId: str = ""
+    title: str = ""
+    #: ``recordKind`` (``duplicate`` / ``property-held`` / ``scaffold-artifact``
+    #: / ``lead`` / …) or ``verdict`` when the closure arrived as the record's
+    #: severity label instead.
+    reason: str = ""
+    #: The exact ``recordKind`` or severity label that closed it, verbatim, so
+    #: the exclusion can be argued with rather than only counted.
+    label: str = ""
 
 
 @dataclass
@@ -6198,6 +6250,18 @@ class ReportPrep(_Artefact):
     #: changes the client-facing finding count belongs in the artefact. (#3451)
     findingsBeforeMerge: int = 0
     mergeGroups: list[MergeGroup] = field(default_factory=list)
+    #: Every p7 record that did NOT enter the numbered finding set, with the
+    #: reason. p7 closes records on purpose — ``recordKind`` marks the
+    #: duplicates, held properties, scaffold artefacts and ungradeable leads,
+    #: and a ``duplicate`` / ``not-a-finding`` / ``invalid`` verdict closes the
+    #: rest — but 8A read the raw ``findings`` list and had no status filter, so
+    #: all of them fell through ``assign_finding_ids``' unknown-severity
+    #: fallback into ``Informational`` and were handed real ``I-NN`` report ids.
+    #: One run turned 131 records into 131 numbered findings where 57 were real:
+    #: the pipeline's own dedup and refutation work, returned to the client as
+    #: numbered informationals. They are excluded, and the exclusion is recorded
+    #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
+    excludedRecords: list[ExcludedRecord] = field(default_factory=list)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -6240,12 +6304,39 @@ class DisputePrep:
 
 
 @dataclass
+class SectionStyle:
+    """One ``## `` section of ``report.md``, measured against the whole. (#3623)"""
+
+    section: str = ""
+    words: int = 0
+    emDashes: int = 0
+    #: Em dashes per 1000 words, rounded to two places.
+    density: float = 0.0
+    #: Set when this section's density diverges sharply from the document's own
+    #: mean — the shape of a prose pass that skipped one section. Empty when the
+    #: section is in line with the rest, which is the answer, not silence.
+    outlierNote: str = ""
+
+
+@dataclass
 class ReportValidation(_Artefact):
     hardeningFlags: list[HardeningFlag] = field(default_factory=list)
     completenessChecks: list[CompletenessCheck] = field(default_factory=list)
     packagingWarnings: list[PackagingWarning] = field(default_factory=list)
     platformCompliance: list[PlatformComplianceCheck] = field(default_factory=list)
     disputePrep: list[DisputePrep] = field(default_factory=list)
+    #: Per-section prose-coverage measurement of ``report.md``. The Phase-8
+    #: ste-plain-writing pass was ATTESTED and never measured: on one run the
+    #: lead reported it applied and the section holding 83% of the report by
+    #: word count went through untouched, carrying all 200 of the document's em
+    #: dashes while every other section held zero. None of 8B's five check
+    #: families looks at prose at all, and 8B never opened ``report.md``.
+    #:
+    #: A coverage signal, deliberately NOT a score: the skill's own measurement
+    #: on this repo found the draft that scored better read worse, so a
+    #: threshold would make the report worse and still not detect a skipped
+    #: section. This compares the document against itself. (#3623)
+    styleCoverage: list[SectionStyle] = field(default_factory=list)
 
 
 # ── Phase 8C — Manual Report Writing ────────────────────────────────────
@@ -6267,6 +6358,14 @@ class ReportFinding:
     poc: str = ""
     recommendation: str = ""
     platformNotes: str = ""
+    #: The platform's unmet submission requirements, re-derived every run from
+    #: the *merged* report by ``apply_platform_compliance``. Machine-owned and
+    #: deliberately separate from ``platformNotes``: while the two shared one
+    #: field, an auditor clearing a stale note left "", which is blank, so the
+    #: rebuild's note won on the next run — clearing it was the one edit the
+    #: prose merge could not preserve. Empty means the merged finding meets the
+    #: platform's requirements, not that nothing was checked. (#3616)
+    complianceNotes: list[str] = field(default_factory=list)
     disputeStatus: str = "none"
     disputeNotes: str = ""
     # Upstream identity carried from PreFilledFinding so 8C.6 traceability
@@ -6283,6 +6382,10 @@ class ReportFinding:
     cwe: str = ""
     swc: str = ""
     status: str = "open"
+    #: Carried from ``PreFilledFinding.seededFields`` — the prose fields 8A
+    #: copied from upstream rather than anyone authoring here, which the
+    #: posture-B writeup pass is therefore allowed to replace. (#3623)
+    seededFields: list[str] = field(default_factory=list)
     # Source finding ids folded into this record by the 8A cross-tier
     # code-locus dedup/merge pass, carried through 8C so a consumer reading
     # only report.json can see the finding was independently corroborated by
@@ -6299,6 +6402,12 @@ class TraceLink:
     sourceId: str = ""           # id in the upstream artifact
     pocFile: str = ""            # PoC that proved it (from validated-findings)
     pocCommand: str = ""
+    #: Why the PoC column reads the way it does. A blank cell is ambiguous
+    #: between "this finding needs no PoC" and "the PoC was suppressed because
+    #: it is an unimplemented scaffold" — and the table is the report's coverage
+    #: statement, so the difference is the whole point of the row. Set to
+    #: ``present``, ``none (unimplemented scaffold)`` or ``none``. (#3614)
+    pocStatus: str = ""
     invariantViolated: str = ""
     # join key into p10 monitoring.invariantCoverage → the watching monitor
     monitorRef: str = ""

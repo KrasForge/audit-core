@@ -6942,6 +6942,7 @@ async def report_write(
         merge_embargo_into_report,
     )
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        apply_platform_compliance,
         finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
@@ -6983,6 +6984,12 @@ async def report_write(
     merged_rw = merge_embargo_into_report(
         merged_rw, _upstream(o, "p8_reporting", "disclosure.json") or None
     )
+    # 8C.3 compliance runs HERE, not inside the rebuild: the platform's
+    # submission requirements are a property of the merged document the client
+    # receives, and the rebuild's `poc` is blank whenever p6 left scaffolds
+    # (#3532), which flagged all 13 Highs as missing a PoC each of them had.
+    # (#3616)
+    merged_rw = apply_platform_compliance(merged_rw, scope)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     merged_rw = finalize_report_hygiene(merged_rw, r, o)
     return await _write_and_return(p8 / "report.json", merged_rw, ctx)
@@ -7571,7 +7578,16 @@ async def coverage_dashboard(
         invariant_manifest=_upstream(o, "p5_dynamic_analysis", "test-prep.json"),
     )
     cov_path = o / "p8_reporting" / "coverage.json"
-    return await _write_and_return(cov_path, dashboard.to_dict(), ctx)
+    # `coverage.md` is handed to the client beside `report.md`, so it is
+    # outward-facing and gets the same hygiene `report.json` does. It had none:
+    # 60 semgrep detector ids carrying the operator's home directory and
+    # username shipped in the published dashboard. (#3621)
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
+
+    clean = finalize_report_hygiene(dashboard.to_dict(), repo=r, output_dir=o)
+    return await _write_and_return(cov_path, dict(clean), ctx)
 
 
 @mcp.tool()
@@ -9277,12 +9293,21 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     ).strip():
         status = "skipped"
     spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
-    if status == "ran" and spec is not None and not check_preconditions(
-        spec.key, output_dir, reader=_load_json_file,
-    ).ok():
-        status = "degraded"
+    reason = ""
+    if status == "ran" and spec is not None:
+        report = check_preconditions(
+            spec.key, output_dir, reader=_load_json_file)
+        if not report.ok():
+            status = "degraded"
+            # The call site tested `.ok()` and discarded `.unmet` — the precise
+            # list of which required upstream artefacts were missing. That is
+            # the whole content of the degradation, and without it `phase_status`
+            # shows a bare label and the report renders it into a client
+            # deliverable as an unjudgeable coverage claim. (#3617)
+            reason = "unmet upstream: " + ", ".join(
+                str(u) for u in report.unmet) if report.unmet else ""
     try:
-        record_run(output_dir, key, via="mcp", status=status)
+        record_run(output_dir, key, via="mcp", status=status, reason=reason)
     except OSError:
         pass
 

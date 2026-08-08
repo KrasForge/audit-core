@@ -25,6 +25,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _as_str,
     _normalize_severity,
     _run_meta,
+    normalize_check_id,
 )
 from audit_core.runner import (
     log,
@@ -372,7 +373,6 @@ DEFAULT_SEMGREP_RULES_DIR = os.path.expanduser("~/semgrep-rules")
 #: Bundled rules shipped with the package (fallback).
 _BUNDLED_SEMGREP_RULES_DIR = Path(__file__).resolve().parents[4] / "semgrep-rules"
 
-
 def _slither_plugin_installed() -> bool:
     """Return True if slither-audit-core plugin is importable."""
     try:
@@ -490,7 +490,7 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
         extra = _as_dict(r.get("extra"))
         raw_sev = extra.get("severity", "")
         findings.append(StaticAnalysisFinding(
-            detector=r.get("check_id", ""),
+            detector=normalize_check_id(r.get("check_id")),
             severity=_normalize_severity("semgrep", raw_sev),
             rawSeverity=raw_sev,
             file=r.get("path", ""),
