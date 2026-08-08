@@ -1714,6 +1714,119 @@ def run_dispatcher_topology_analysis(
     )
 
 
+# ── inbound callback signature (pure Python) ───────────────────────────────
+#
+# The dispatcher pass already recovers the full exposed selector set from
+# deployed bytecode. Crossing it against the table of selectors OTHER protocols
+# invoke on you is a set intersection, and it answers a question no source pass
+# can on a bytecode-only target: is this contract a callee in somebody else's
+# control flow?
+#
+# `integration_version_packs` holds the version-specific hazard knowledge — that
+# a v3 callback must verify the caller is the canonical pool — but it is regex
+# over `.sol`, so none of it reaches a target with no source. The table lives
+# beside those packs so the two cannot drift; this is the bytecode reader for
+# it. (#3635)
+
+
+def run_callback_signature_analysis(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Which well-known callbacks this bytecode exposes, and what they oblige.
+
+    The presence of one of these in deployed bytecode is a hard, source-free
+    signal: the caller is untrusted by default, and every one of them needs
+    caller verification.
+    """
+    from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+        CALLBACK_ENTRIES,
+        match_callback_selectors,
+    )
+
+    all_findings: list[StaticAnalysisFinding] = []
+    analysed = 0
+    lanes: set[str] = set()
+
+    for target in bytecodes:
+        label = target["label"]
+        raw_hex = _code_hex(target.get("bytecode") or "")
+        if not raw_hex:
+            continue
+        try:
+            bc = bytes.fromhex(raw_hex)
+        except ValueError:
+            continue
+        opcodes = _disassemble_opcodes(raw_hex)
+        if not opcodes:
+            continue
+        analysed += 1
+        selectors = [e["selector"] for e in _extract_dispatcher_selectors(opcodes, bc)]
+        matches = match_callback_selectors(selectors)
+
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"callback-signature-{safe_label}",
+            "\n".join(
+                f"  {e.integration}: {e.signature} (risk={e.risk}) -> "
+                f"{e.requiredGuard}" for e in matches
+            ) or "(no known inbound callback in the dispatched selector set)",
+        )
+        if not matches:
+            continue
+
+        for entry in matches:
+            lanes.update(entry.lanes)
+            all_findings.append(StaticAnalysisFinding(
+                detector="inbound-callback-surface",
+                severity=entry.risk.capitalize(),
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] exposes `{entry.signature.split('(')[0]}` "
+                    f"({entry.integration}), so this contract is a callee in "
+                    f"that protocol's control flow and the caller is untrusted "
+                    f"by default. Required guard: {entry.requiredGuard}. "
+                    f"Recovered from deployed bytecode, so it holds with no "
+                    f"source in scope"
+                ),
+                confidence="High",
+            ))
+
+    unverified = [e for e in CALLBACK_ENTRIES if not e.verified]
+    note = ""
+    if unverified:
+        # A table entry whose signature is subtly wrong matches nothing, which
+        # reads exactly like "this contract exposes no such callback".
+        note = (
+            f"{len(unverified)} of {len(CALLBACK_ENTRIES)} table entries carry "
+            f"a selector derived from an UNVERIFIED signature "
+            + ", ".join(sorted({e.integration for e in unverified}))
+            + "; a wrong signature matches nothing, so absence of those is not "
+              "evidence of absence"
+        )
+    if lanes:
+        note = (note + ". " if note else "") + (
+            "review lanes implied by the recovered callbacks: "
+            + ", ".join(sorted(lanes))
+        )
+
+    return StaticAnalysisRun(
+        tool="callback-signature",
+        command="audit-core bytecode-evm-analysis (inbound callback surface)",
+        returnCode=0,
+        status="ok" if analysed else "skipped",
+        error=(note if analysed else
+               "no bytecode target was disassembled, so whether this contract "
+               "is composed into another protocol is UNKNOWN, not no"),
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
 # ── outbound call surface (pure Python) ────────────────────────────────────
 #
 # The dispatcher pass recovers the CALL-IN surface in real depth — every
@@ -3189,6 +3302,8 @@ def run_bytecode_evm_analysis(
         ("dispatcher-topology", run_dispatcher_topology_analysis),
         # The call-OUT surface beside the call-IN one. (#3633)
         ("outbound-call-surface", run_outbound_call_surface),
+        # ...and which of the call-IN selectors mean somebody else calls US. (#3635)
+        ("callback-signature", run_callback_signature_analysis),
         ("transient-storage", run_transient_storage_analysis),
         ("jumpdest-dead-code", run_jumpdest_dead_code_analysis),
         ("bytecode-upgrade-diff", run_bytecode_upgrade_diff),

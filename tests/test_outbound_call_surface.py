@@ -172,3 +172,122 @@ class TestTheRun:
         self._run(tmp_path, Pure="6000")
         raw = Path(tmp_path) / "raw" / "outbound-calls-Pure.txt"
         assert "(no outbound call sites)" in raw.read_text()
+
+
+# ── #3635 [compos 3]: the inbound callback surface ────────────────────────
+
+
+class TestCallbackSelectorTable:
+    """A table plus a set intersection against selectors the dispatcher pass
+    already produces — and it answers a question no source pass can on a
+    bytecode-only target: is this contract a callee in somebody else's control
+    flow?"""
+
+    def _table(self):
+        from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+            callback_selector_table,
+        )
+        return callback_selector_table()
+
+    def test_the_selectors_match_the_published_canonical_values(self):
+        """Derived from signatures, not stored as hex, so a typo yields a
+        selector that matches nothing instead of somebody else's function.
+        These are the values the ecosystem actually dispatches on."""
+        canonical = {
+            "0x10d1e85c": "uniswapV2Call",
+            "0xfa461e33": "uniswapV3SwapCallback",
+            "0xd3487997": "uniswapV3MintCallback",
+            "0xe9cbafb0": "uniswapV3FlashCallback",
+            "0x23e30c8b": "onFlashLoan",
+            "0x920f5c84": "executeOperation",
+            "0xf04f2707": "receiveFlashLoan",
+            "0x150b7a02": "onERC721Received",
+            "0xf23a6e61": "onERC1155Received",
+            "0xbc197c81": "onERC1155BatchReceived",
+            "0x0023de29": "tokensReceived",
+            "0x3a871cdd": "validateUserOp",
+            "0xf465c77e": "validatePaymasterUserOp",
+        }
+        table = self._table()
+        for sel, name in canonical.items():
+            assert sel in table, f"{name} ({sel}) missing from the table"
+            assert table[sel].signature.startswith(name + "(")
+
+    def test_every_entry_states_its_required_guard(self):
+        assert all(e.requiredGuard.strip() for e in self._table().values())
+
+    def test_every_entry_routes_at_least_one_review_lane(self):
+        assert all(e.lanes for e in self._table().values())
+
+    def test_an_unverified_entry_is_marked_not_silently_shipped(self):
+        """A signature that is subtly wrong matches nothing, which reads
+        exactly like "this contract exposes no such callback"."""
+        from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+            CALLBACK_ENTRIES,
+        )
+
+        unverified = [e for e in CALLBACK_ENTRIES if not e.verified]
+        assert all("uniswap v4" in e.integration for e in unverified)
+
+    def test_matching_is_case_insensitive_and_tolerates_junk(self):
+        from audit_core.phases.p1_fingerprinting.integration_version_packs import (
+            match_callback_selectors,
+        )
+
+        assert [e.integration for e in match_callback_selectors(["0X10D1E85C"])] \
+            == ["uniswap v2 flash swap"]
+        assert match_callback_selectors(None) == []
+        assert match_callback_selectors("0x10d1e85c") == []   # a str, not a list
+
+
+class TestCallbackSignatureRun:
+    def _run(self, tmp_path, monkeypatch, selectors):
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as m
+
+        monkeypatch.setattr(
+            m, "_extract_dispatcher_selectors",
+            lambda opcodes, bc: [{"selector": s, "jumpdest": 0, "payable": False}
+                                 for s in selectors])
+        return m.run_callback_signature_analysis(
+            [{"label": "T", "bytecode": CONST_CALLEE}],
+            Path(tmp_path), output_dir=Path(tmp_path))
+
+    def test_a_recovered_callback_names_its_integration_and_guard(
+            self, tmp_path, monkeypatch):
+        run = self._run(tmp_path, monkeypatch, ["0xfa461e33"])
+        [f] = run.findings
+        assert f.severity == "Critical"
+        assert "uniswap v3 swap" in f.description
+        assert "canonical pool" in f.description
+        assert "no source in scope" in f.description
+
+    def test_the_implied_review_lanes_are_reported(self, tmp_path, monkeypatch):
+        run = self._run(tmp_path, monkeypatch, ["0xfa461e33"])
+        assert "oracle-pricing-reviewer" in run.error
+        assert "reentrancy-composition-reviewer" in run.error
+
+    def test_a_contract_that_is_nobodys_callee_reports_none(
+            self, tmp_path, monkeypatch):
+        run = self._run(tmp_path, monkeypatch, ["0xa9059cbb"])
+        assert run.findings == []
+
+    def test_the_unverified_fraction_of_the_table_is_declared(
+            self, tmp_path, monkeypatch):
+        run = self._run(tmp_path, monkeypatch, ["0xa9059cbb"])
+        assert "UNVERIFIED signature" in run.error
+        assert "absence of those is not evidence of absence" in run.error
+
+    def test_no_bytecode_is_unknown_not_no(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            run_callback_signature_analysis,
+        )
+
+        run = run_callback_signature_analysis([], Path(tmp_path),
+                                              output_dir=Path(tmp_path))
+        assert run.status == "skipped"
+        assert "UNKNOWN, not no" in run.error
+
+    def test_the_raw_dump_records_the_match(self, tmp_path, monkeypatch):
+        self._run(tmp_path, monkeypatch, ["0x23e30c8b"])
+        raw = (Path(tmp_path) / "raw" / "callback-signature-T.txt").read_text()
+        assert "ERC-3156 flash lender" in raw
