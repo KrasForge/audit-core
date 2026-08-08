@@ -556,6 +556,20 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
     if skip_tools or not which("forge") or not (repo / "foundry.toml").exists():
         return REGRESSION_NOT_RUN
     result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
+    # An un-run suite is not a failing suite. #3530's gate, on this side of the
+    # pipeline: a tree with no collectable tests, or one where `forge test` could
+    # not get as far as running any, is NOT-RUN — and a `fail` here fans out to
+    # every finding, so a snapshot with no runnable suite printed "Regression |
+    # fail" on all 29 rows of a client deliverable. #3542's argument, one layer
+    # up from the field it fixed. (#3681)
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        executed_test_count,
+    )
+
+    executed = executed_test_count(
+        f"{result.stdout or ''}\n{result.stderr or ''}")
+    if executed == 0:
+        return REGRESSION_NOT_RUN
     return "pass" if result.returncode == 0 else "fail"
 
 
@@ -1014,6 +1028,7 @@ def run_automated_remediation(
     scope: dict | None = None,
     fingerprint: dict | None = None,
     target_profile: dict | None = None,
+    storage_baseline: dict | None = None,
     fix_branch: str = "",
     base_branch: str = "",
     output_dir: Path | None = None,
@@ -1042,6 +1057,11 @@ def run_automated_remediation(
     hardening a surface the target does not have is dropped rather than ranked.
     All three are optional and an absent one gates nothing, because unmeasured is
     not absent. (#3464)
+
+    ``storage_baseline`` is p1's ``storage-layout-baseline.json``, and 9A.7 diffs
+    the fix branch's layout against it. That call used to live in the MCP
+    wrapper, so the CLI never produced it and the two entrypoints emitted
+    different artefacts from the same inputs. (#3680)
     """
     _log("starting automated remediation verification")
 
@@ -1115,6 +1135,27 @@ def run_automated_remediation(
             rem.mitigationPriorityNotes
             or "no mitigation cut-set and no findings to order"
         ))
+
+    # 9A.7 — upgrade safety, mechanically: diff the fix branch's storage layout
+    # against the baseline p1 captured at the audited commit. A storage
+    # collision introduced by a remediation is invisible in the source diff and
+    # catastrophic on deploy, and this is the only check for it that does not
+    # require reading the diff by hand. An immutable target reports
+    # notApplicable; an absent baseline, or no head distinct from the baseline,
+    # reports skipped -- never a diff that reads as "layout unchanged".
+    # (#3312, #3679, #3680)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_against_baseline,
+    )
+
+    rem.storageLayoutDiff = diff_against_baseline(
+        repo, storage_baseline,
+        skip_tools=skip_tools, fix_branch=fix_branch,
+    )
+    _log(
+        f"9A.7 storage-layout diff: {rem.storageLayoutDiff.get('status')} -- "
+        + str(rem.storageLayoutDiff.get("reason") or "")
+    )
 
     _log("done")
     return rem

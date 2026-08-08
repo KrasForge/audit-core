@@ -442,6 +442,42 @@ def _tokens(text: str) -> set[str]:
     } - _JOIN_STOPWORDS
 
 
+#: Above this share of the finding set, a word is the protocol's own vocabulary
+#: rather than a description of one place. Matched on `claim_polarity`'s
+#: `discriminating` and `exploit_chaining`'s `corpus_terms`: the same
+#: "co-location is worth nothing when everything shares it" argument. (#3685)
+_COMMON_TOKEN_SHARE = 0.30
+
+#: Below this many findings there is no frequency to measure, so every token
+#: counts as distinctive. Same floor as `corpus_terms`.
+_MIN_ROWS_FOR_FREQUENCY = 4
+
+
+def _common_tokens(rows: list[dict]) -> frozenset[str]:
+    """The words too common across *rows* to identify a place. (#3685)"""
+    if len(rows) < _MIN_ROWS_FOR_FREQUENCY:
+        return frozenset()
+    counts: dict[str, int] = {}
+    for row in rows:
+        for token in _tokens(_finding_text(row)):
+            counts[token] = counts.get(token, 0) + 1
+    limit = len(rows) * _COMMON_TOKEN_SHARE
+    return frozenset(tok for tok, n in counts.items() if n > limit)
+
+
+def _joins(
+    guard_tokens: set[str], finding_tokens: set[str], common: frozenset[str]
+) -> bool:
+    """Whether a guard and a finding share enough to be the same place. (#3685)
+
+    Two shared significant words AND at least one of them distinctive. The
+    second clause is what the count alone cannot express: two coincidences are
+    still two coincidences.
+    """
+    overlap = guard_tokens & finding_tokens
+    return len(overlap) >= 2 and bool(overlap - common)
+
+
 def _finding_rows(findings: object) -> list[dict]:
     """The finding dicts in a ``{"findings": [...]}`` payload or a bare list."""
     rows = findings.get("findings") if isinstance(findings, dict) else findings
@@ -558,12 +594,25 @@ def remediation_priority(
             gated.append(f"{fix.get('id') or leaf} ({precondition})")
             continue
         guard_tokens = _tokens(leaf)
+        # Two shared significant words, the same bar `_annotate_defenses` holds
+        # a boundary defense to. One shared word joins "upgrade to malicious
+        # implementation" to every finding that says "upgrade".
+        #
+        # ...and the same argument holds at two. `_finding_text` concatenates
+        # title, description, impact and root cause, so a finding of any length
+        # hits two of a six-token guard by coincidence: "Storage slot collision
+        # after upgrade (shifted layout)" collected a share-flooring drain, an
+        # accounting Medium and ten Lows on `storage`/`slot`/`upgrade` alone,
+        # in an audit of a NON-UPGRADEABLE snapshot. Not one of the matched
+        # tokens was `collision` or `shifted` -- the words carrying the guard's
+        # actual meaning. So the overlap must also contain something
+        # DISTINCTIVE: a word this finding set does not use everywhere. On a
+        # storage-heavy protocol `storage` and `slot` self-eliminate and
+        # `collision` survives. (#3685)
+        common = _common_tokens(rows)
         joined = [
             _finding_id(row) for row in rows
-            # Two shared significant words, the same bar `_annotate_defenses`
-            # holds a boundary defense to. One shared word joins "upgrade to
-            # malicious implementation" to every finding that says "upgrade".
-            if len(guard_tokens & _tokens(_finding_text(row))) >= 2
+            if _joins(guard_tokens, _tokens(_finding_text(row)), common)
             and _finding_id(row)
         ]
         if not joined:
@@ -577,6 +626,10 @@ def remediation_priority(
             "findingsClosed": len(joined),
             "severity": "",
             "source": "cut-set",
+            # The join is a keyword heuristic, not a verified closure, and
+            # `findingsClosed` is a number the reader is invited to trust.
+            # Saying so in the row is cheaper than being right. (#3685)
+            "joinConfidence": "keyword",
             "pathsSevered": int(fix.get("pathsSevered") or 0),
             "topPlausibility": str(fix.get("topPlausibility") or ""),
             "soleGuardFor": list(fix.get("soleGuardFor") or []),
@@ -609,4 +662,12 @@ def remediation_priority(
     kept.sort(key=lambda r: (r["rank"] or 10**6, r["id"]))
     for rank, row in enumerate(kept, start=1):
         row["rank"] = rank
+    # Say that `findingIds` is a guess. The notes already explain gating and
+    # drops and said nothing about the join, so `findingsClosed` read as a count
+    # of verified closures. (#3685)
+    dropped_note += (
+        " Each guard's findingIds are joined to it by shared distinctive "
+        "wording, not by a verified causal link, so findingsClosed is a "
+        "heuristic count: check a row before quoting it."
+    )
     return kept, dropped_note.strip()

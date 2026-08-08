@@ -88,6 +88,12 @@ def _remediation_from_dict(d: dict) -> Remediation:
     notes = d.get("mitigationPriorityNotes")
     if isinstance(notes, str):
         rem.mitigationPriorityNotes = notes
+    # The upgrade-safety diff, for the same reason. It had no model field at
+    # all, so this round-trip deleted it on every finalize and the phase's only
+    # mechanical layout check never reached the deliverable. (#3680)
+    layout = d.get("storageLayoutDiff")
+    if isinstance(layout, dict):
+        rem.storageLayoutDiff = layout
     return rem
 
 
@@ -172,6 +178,48 @@ _LEGACY_POC_RESULT: dict[str, str] = {
 }
 
 
+#: Fix statuses under which NOTHING about the fix was measured, so neither the
+#: PoC re-run nor the regression suite nor the layout diff is a result.
+_UNVERIFIABLE_STATUSES = frozenset({"no-fix-found"})
+
+
+def fix_is_unverifiable(fix: object) -> bool:
+    """Whether *fix* records no fix, so its signals are not measurements.
+
+    #3542's guard lived as a local inside :func:`derive_statuses`, which
+    suppressed the derived status and note and never reached the renderer. So 9C
+    wrote "acknowledged, no verdict" in one section of `remediation.md` while
+    the fix table three sections above printed `Regression | fail` for the same
+    finding, 29 times — a client reading it goes looking for a regression they
+    did not introduce. Lifted here so both consumers read one predicate and it
+    cannot drift out of one of them again. (#3681, #3542)
+    """
+    status = ""
+    if isinstance(fix, dict):
+        status = str(fix.get("status") or "").strip()
+    elif fix is not None:
+        status = str(getattr(fix, "status", "") or "").strip()
+    return status in _UNVERIFIABLE_STATUSES
+
+
+def _with_rootcause_hint(note: str, rc: object) -> str:
+    """*note* plus the adverse root-cause verdict, when there is one. (#3684)
+
+    A hint only: it never changes the derived status or accept/reject, because
+    the accountable decision stays with the auditor and their
+    ``status_overrides``. Which is exactly why it has to survive beside one.
+    """
+    if not isinstance(rc, dict) or rc.get("rootCauseVerdict") not in (
+        "symptom-only", "new-issue"
+    ):
+        return note
+    hint = f"root-cause review: {rc['rootCauseVerdict']}"
+    rationale = str(rc.get("rootCauseRationale", "")).strip()
+    if rationale:
+        hint += f", {rationale}"
+    return f"{note}; {hint}" if note else hint
+
+
 def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
     """Index the fix-review overlay (``{"verdicts": [...]}`` or a bare list/map)
     by findingId, so ``derive_statuses`` can look up a verdict per finding."""
@@ -225,7 +273,18 @@ def derive_statuses(
                 findingId=fid,
                 status=override.get("status", ""),
                 verdict=override.get("verdict", ""),
-                note=override.get("note", ""),
+                # The overlay applies HERE too. This branch `continue`d before
+                # reaching it, so the two 9C overlays were mutually exclusive
+                # per finding and an override silently deleted the finding's
+                # `symptom-only` / `new-issue` verdict: 16 of them on the
+                # reported run, folded back in by hand. `status_overrides` is
+                # the phase's only manual lever (#1228) and therefore the NORMAL
+                # path, so the overlay was disabled exactly when it was in use --
+                # and the verdicts it dropped are the two adverse ones, which are
+                # what a reader most needs beside an "accepted" status. It stays
+                # non-authoritative: it only appends to `note`. (#3684)
+                note=_with_rootcause_hint(
+                    override.get("note", ""), verdicts.get(fid)),
             ))
             continue
         if override is not None:
@@ -271,7 +330,7 @@ def derive_statuses(
         # regression they introduced. A pessimistic default in a
         # boolean-shaped field is indistinguishable from a measured negative,
         # which is the whole defect. (#3542)
-        unverifiable = fix_status == "no-fix-found"
+        unverifiable = fix_is_unverifiable(fix)
         poc_refutes = not unverifiable and poc == "exploit-still-works"
         regression_fails = not unverifiable and regression == "fail"
 
@@ -326,15 +385,7 @@ def derive_statuses(
 
         # Surface a concerning agent fix-review verdict as a note hint, without
         # changing the derived status/verdict. (posture-B fix-review overlay)
-        rc = verdicts.get(fid)
-        if isinstance(rc, dict) and rc.get("rootCauseVerdict") in (
-            "symptom-only", "new-issue"
-        ):
-            hint = f"root-cause review: {rc['rootCauseVerdict']}"
-            rationale = str(rc.get("rootCauseRationale", "")).strip()
-            if rationale:
-                hint += f", {rationale}"
-            note = f"{note}; {hint}" if note else hint
+        note = _with_rootcause_hint(note, verdicts.get(fid))
 
         statuses.append(RemediationStatus(
             findingId=fid, status=status, verdict=verdict, note=note,
@@ -458,8 +509,13 @@ def run_manual_remediation(
     # Sign-off is not merely "an auditor name was supplied": a rejected fix or an
     # open critical/high residual risk blocks engagement sign-off. (#1229)
     has_reject = any((s.verdict or "").lower() == "reject" for s in rem.statuses)
+    # A residual risk whose severity did not resolve is UNRESOLVED, not low.
+    # #3682's namespace mismatch blanked all 29 severities on the MCP path, and
+    # this gate then read four Highs as harmless. A lookup that failed must
+    # refuse to sign, so the next drift is loud instead of silent. (#3682)
     open_high_risk = any(
-        (r.severity or "").lower() in ("critical", "high") for r in rem.residualRisks
+        (r.severity or "").strip().lower() in ("critical", "high", "")
+        for r in rem.residualRisks
     )
     # "46 acknowledged, 0 verified" is not a signable fix review whatever the
     # severities say, and it is exactly what a run against a frozen dataset with
@@ -469,17 +525,44 @@ def run_manual_remediation(
     # No `and rem.statuses` qualifier: an EMPTY fix set verified even less than
     # 46 acknowledged ones, and "No fixes were submitted for review." was being
     # signed as a completed fix review.
-    nothing_verified = (
-        not verified_commit_range
-        and not any(s.status == "fixed" for s in rem.statuses)
-    )
+    #
+    # It no longer consults `verified_commit_range`. That was a truthiness test
+    # on an auditor-authored FREE-TEXT field, so it asked "did the auditor leave
+    # the box empty" rather than the question the paragraph above asks. Writing
+    # the truthful string "none - no fix branch (historical contest snapshot)"
+    # flipped `signed` from false to true; so did "n/a", "TBD", a ticket URL and
+    # a branch name that does not exist. The guard fired only for the LEAST
+    # informative way of recording the same fact, which is a guard that punishes
+    # precision. A run with zero verified fixes is unsignable whatever the range
+    # says, and a run with verified fixes does not need the range as
+    # corroboration. (#3683)
+    nothing_verified = not any(s.status == "fixed" for s in rem.statuses)
+    # A breaking storage-layout change is the one mechanical upgrade-safety
+    # finding p9 produces, and nothing gated on it. (#3680)
+    layout_breaks = int(
+        (rem.storageLayoutDiff or {}).get("breakingCount") or 0) > 0
+    blockers: list[str] = []
+    if not auditor:
+        blockers.append("no auditor recorded")
+    if has_reject:
+        blockers.append("a fix was rejected")
+    if open_high_risk:
+        blockers.append(
+            "an open critical/high residual risk, or one whose severity did "
+            "not resolve")
+    if nothing_verified:
+        blockers.append("no fix reached status 'fixed', so nothing was verified")
+    if layout_breaks:
+        blockers.append("the fix branch breaks the audited storage layout")
     rem.signoff = RemediationSignoff(
         auditor=auditor,
         date=date,
         verifiedCommitRange=verified_commit_range,
         fixReviewLetter=letter,
-        signed=(bool(auditor) and not has_reject and not open_high_risk
-                and not nothing_verified),
+        signed=not blockers,
+        # Machine-readable, so an operator can tell WHICH condition fired
+        # without bisecting the inputs. (#3683)
+        blockedBy=blockers,
     )
 
     if output_dir:

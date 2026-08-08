@@ -331,7 +331,7 @@ def test_onchain_initializer_false_stays_unverified(tmp_path: Path) -> None:
 # flow, 9B writes its per-fix storage-layout verdict only to the standalone
 # ``remediation-review.json``; the embedded ``review`` block the 9A caller passes
 # as ``prior_review`` stays empty until 9C. Without reading the standalone file
-# ``fixes[].storageLayoutSafe`` kept its ``True`` default even for a fix 9B
+# ``fixes[].storageLayoutSafe`` stayed unassessed even for a fix 9B
 # flagged unsafe. ``run_automated_remediation`` must resolve the on-disk review
 # (via ``_load_prior_review``) so the verdict lands on ``fixes[]`` in one pass.
 
@@ -367,8 +367,13 @@ def test_disk_review_flags_fix_unsafe_after_run(tmp_path: Path) -> None:
     assert _fix_for(rem, "F-1").storageLayoutSafe is False
 
 
-def test_no_review_file_keeps_safe_default(tmp_path: Path) -> None:
-    """With no remediation-review.json on disk the safe ``True`` default stands."""
+def test_no_review_file_leaves_the_verdict_unassessed(tmp_path: Path) -> None:
+    """With no remediation-review.json on disk the verdict is NOT ASSESSED.
+
+    It used to be `True`, which is #3542's defect in the optimistic direction:
+    on a run with no fix branch at all, 29 findings reported the upgrade
+    layout-safe while the 9B review reported `null` for the same 29. (#3681)
+    """
     output_dir = tmp_path / "p9_remediation"
     output_dir.mkdir()
 
@@ -376,11 +381,11 @@ def test_no_review_file_keeps_safe_default(tmp_path: Path) -> None:
         tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
     )
 
-    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+    assert _fix_for(rem, "F-1").storageLayoutSafe is None
 
 
-def test_empty_review_file_keeps_safe_default(tmp_path: Path) -> None:
-    """A remediation-review.json with an empty ``reviews`` keeps the safe default."""
+def test_empty_review_file_leaves_the_verdict_unassessed(tmp_path: Path) -> None:
+    """An empty ``reviews`` list assessed nothing, so the verdict stays None."""
     output_dir = tmp_path / "p9_remediation"
     _write_review(output_dir, json.dumps({"reviews": []}))
 
@@ -388,11 +393,11 @@ def test_empty_review_file_keeps_safe_default(tmp_path: Path) -> None:
         tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
     )
 
-    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+    assert _fix_for(rem, "F-1").storageLayoutSafe is None
 
 
-def test_corrupt_review_file_keeps_safe_default_no_crash(tmp_path: Path) -> None:
-    """A corrupt remediation-review.json degrades to the safe default, no crash."""
+def test_corrupt_review_file_leaves_it_unassessed_no_crash(tmp_path: Path) -> None:
+    """A corrupt remediation-review.json degrades to NOT ASSESSED, no crash."""
     output_dir = tmp_path / "p9_remediation"
     _write_review(output_dir, "{ this is not valid json")
 
@@ -400,7 +405,7 @@ def test_corrupt_review_file_keeps_safe_default_no_crash(tmp_path: Path) -> None
         tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
     )
 
-    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+    assert _fix_for(rem, "F-1").storageLayoutSafe is None
 
 
 def test_embedded_prior_review_used_when_no_disk_file(tmp_path: Path) -> None:

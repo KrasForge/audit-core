@@ -1016,14 +1016,15 @@ Terminal remediation artifact: per-fix verification, deployment, readiness, sign
 
 | Field | Type | Notes |
 |---|---|---|
-| `fixes` | `list[FixVerification]` | Per-finding fix check |
+| `fixes` | `list[FixVerification]` | Per-finding fix check. `regressionResult` and `storageLayoutSafe` are both TRI-STATE: `""` / `None` is NOT ASSESSED, because an unmeasured value is indistinguishable from a measured one and no default is right. On a run with no fix branch the layout verdict used to default to `True` while the 9B review reported `null` for the same findings, so the two artefacts contradicted each other (#3542, #3681) |
 | `deployment` | `DeploymentVerification` | Deployed-fix match |
 | `operationalReadiness` | `OperationalReadiness` | Ops posture |
 | `review` | `RemediationReview` | Embedded fix-diff review (below) |
 | `statuses` | `list[RemediationStatus]` | fixed / partial / mitigated / acknowledged / disputed |
 | `residualRisks` | `list[ResidualRisk]` | Remaining risk |
-| `signoff` | `RemediationSignoff` | Terminal sign-off |
-| `mitigationPriority` / `mitigationPriorityNotes` | `list[dict]` / `str` | 9A.6's fix order: cut-set guards gated on the target profile and joined to `findingIds`, or a severity-ordered fallback over the findings. The notes say which guards were dropped and why (#3464) |
+| `signoff` | `RemediationSignoff` | Terminal sign-off. `blockedBy` names every condition that refused the signature: a rejected fix, an open critical/high residual risk (or one whose severity did not resolve), nothing reaching `fixed`, a breaking storage-layout change. It no longer consults `verifiedCommitRange`, which was a truthiness test on free text — writing the truthful "none, no fix branch" flipped `signed` to true (#3683, #1229) |
+| `mitigationPriority` / `mitigationPriorityNotes` | `list[dict]` / `str` | 9A.6's fix order: cut-set guards gated on the target profile and joined to `findingIds`, or a severity-ordered fallback over the findings. The notes say which guards were dropped and why (#3464), and that the join is a keyword heuristic — each row carries `joinConfidence: "keyword"`, so `findingsClosed` is not read as a count of verified closures (#3685) |
+| `storageLayoutDiff` | `dict` | 9A.7 — the phase's only MECHANICAL upgrade-safety check: the fix branch's storage layout against p1's baseline at the audited commit. `status` is `run` \| `skipped` \| `notApplicable`; `skipped` when there is no head distinct from the baseline, because diffing a commit against itself returned a confident false pass (#3679). It had no model field, so 9C's round-trip deleted it and the answer never reached the deliverable (#3680, #3312) |
 
 *(+1 more, see `models.py`)*
 

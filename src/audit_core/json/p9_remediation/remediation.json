@@ -7,7 +7,7 @@
       "rootCauseAddressed": false,
       "pocResult": "",
       "regressionResult": "",
-      "storageLayoutSafe": true,
+      "storageLayoutSafe": null,
       "notes": ""
     }
   ],
@@ -87,11 +87,13 @@
       "mitigation": ""
     }
   ],
+  "storageLayoutDiff": {},
   "signoff": {
     "auditor": "",
     "date": "",
     "verifiedCommitRange": "",
     "fixReviewLetter": "",
-    "signed": false
+    "signed": false,
+    "blockedBy": []
   }
 }
