@@ -1714,6 +1714,330 @@ def run_dispatcher_topology_analysis(
     )
 
 
+# ── outbound call surface (pure Python) ────────────────────────────────────
+#
+# The dispatcher pass recovers the CALL-IN surface in real depth — every
+# dispatched selector, its JUMPDEST and its payability. For the CALL-OUT
+# surface the whole capability was counting opcodes: a ">8 external calls"
+# threshold, a call-site delta for the upgrade diff, and `has_delegatecall` as
+# a boolean. Nothing recovered WHO is called, WHAT is called on them, or
+# whether the result is checked, and there was no PUSH20 extraction anywhere in
+# the repo.
+#
+# That is exactly where composability lives. The source-level composability
+# detectors are regex over in-scope `.sol`, and composability is by definition
+# the part where the counterparty's source is not in scope — bytecode is the
+# only view that covers both sides. (#3633)
+
+#: The four call opcodes, and how many stack items sit between the top of stack
+#: and the callee address. `CALL`/`CALLCODE` take (gas, addr, value, argsOff,
+#: argsLen, retOff, retLen); `DELEGATECALL`/`STATICCALL` have no `value`.
+_CALL_OPS: dict[int, str] = {
+    0xf1: "CALL", 0xf2: "CALLCODE", 0xf4: "DELEGATECALL", 0xfa: "STATICCALL",
+}
+
+#: How the callee address got onto the stack. This ladder IS the trust model of
+#: the integration: a hardcoded router and a caller-supplied target are
+#: different protocols, and today both read as "an external call".
+_CALLEE_CONST = "const"
+_CALLEE_IMMUTABLE = "immutable"
+_CALLEE_STORAGE = "storage"
+_CALLEE_CALLDATA = "calldata"
+_CALLEE_SELF = "self"
+_CALLEE_UNKNOWN = "unknown"
+
+#: How far back to walk from a call site looking for its operands. A basic
+#: block in solc output puts the address push within a few dozen instructions;
+#: past that the answer is `unknown`, which is the honest result.
+_OUTBOUND_WALK_LIMIT = 64
+
+#: An address mask solc emits before an untrusted address reaches a call.
+_ADDRESS_MASK = (1 << 160) - 1
+
+
+def _instruction_stream(bc: bytes) -> list[tuple[int, int, int | None]]:
+    """``(pc, opcode, push_value)`` for every instruction. Pure.
+
+    `push_value` is the immediate for a PUSH1..PUSH32 and ``None`` otherwise.
+    One linear pass, so a PUSH's data bytes can never be decoded as opcodes.
+    """
+    out: list[tuple[int, int, int | None]] = []
+    pos = 0
+    while pos < len(bc):
+        op = bc[pos]
+        if 0x60 <= op <= 0x7f:
+            size = op - 0x5f
+            end = pos + 1 + size
+            val = int.from_bytes(bc[pos + 1:end], "big") if end <= len(bc) else None
+            out.append((pos, op, val))
+            pos = end
+        else:
+            out.append((pos, op, None))
+            pos += 1
+    return out
+
+
+def _classify_callee(
+    stream: list[tuple[int, int, int | None]], idx: int,
+) -> tuple[str, str]:
+    """``(mode, value)`` for the callee of the call at *stream[idx]*. Pure.
+
+    Best-effort and deliberately local: this walks backwards over the preceding
+    instructions looking for the shape that produced the address, and answers
+    `unknown` the moment it cannot tell. A WRONG callee is worse than an absent
+    one — it would name a specific counterparty the contract never calls — so
+    every branch here requires a positive signal.
+    """
+    start = max(0, idx - _OUTBOUND_WALK_LIMIT)
+    for j in range(idx - 1, start - 1, -1):
+        _pc, op, val = stream[j]
+        # PUSH20 of a plausible address: the hardcoded-counterparty case.
+        if op == 0x73 and val:
+            return _CALLEE_CONST, f"0x{val:040x}"
+        # A PUSH32 immediate masked to 160 bits is how solc materialises an
+        # `immutable` address — the value is patched into the code at deploy.
+        if op == 0x7f and val and 0 < (val & _ADDRESS_MASK) == val:
+            return _CALLEE_IMMUTABLE, f"0x{val:040x}"
+        if op == 0x54:  # SLOAD — the slot is whatever was pushed just before
+            slot = next(
+                (v for k in range(j - 1, max(-1, j - 4), -1)
+                 if (v := stream[k][2]) is not None), None)
+            return _CALLEE_STORAGE, (
+                f"slot 0x{slot:x}" if slot is not None else "slot unknown")
+        if op in (0x35, 0x37):  # CALLDATALOAD / CALLDATACOPY
+            return _CALLEE_CALLDATA, "caller-supplied"
+        if op == 0x30:  # ADDRESS
+            return _CALLEE_SELF, "address(this)"
+        if op in _CALL_OPS:
+            break   # a previous call site: we walked out of this block
+    return _CALLEE_UNKNOWN, ""
+
+
+def _outbound_selector(
+    stream: list[tuple[int, int, int | None]], idx: int,
+) -> str:
+    """The 4-byte selector this call site writes into its argument buffer.
+
+    solc materialises it as `PUSH4 <sel>; PUSH1 0xe0; SHL` (or a PUSH32 of the
+    left-aligned word) before the MSTORE. Empty when not statically known —
+    a router forwarding caller-supplied calldata genuinely has no static
+    selector, and inventing one would misdescribe the integration.
+    """
+    start = max(0, idx - _OUTBOUND_WALK_LIMIT * 2)
+    for j in range(idx - 1, start - 1, -1):
+        _pc, op, val = stream[j]
+        if op == 0x63 and val:              # PUSH4
+            return f"0x{val:08x}"
+        if op == 0x7f and val and val >> 224 and not (val & ((1 << 224) - 1)):
+            return f"0x{val >> 224:08x}"    # left-aligned in a PUSH32 word
+        if op in _CALL_OPS:
+            break
+    return ""
+
+
+def _return_is_checked(
+    stream: list[tuple[int, int, int | None]], idx: int, window: int = 24,
+) -> bool:
+    """Whether the call's success flag reaches a branch rather than a POP.
+
+    This is the ground truth `run_return_value_assumptions` needs: that pass is
+    a source regex, so it cannot see through a router or multicall abstraction,
+    and it cannot see a callee whose source is not in scope at all.
+    """
+    for j in range(idx + 1, min(len(stream), idx + 1 + window)):
+        _pc, op, _val = stream[j]
+        if op in (0x15, 0x57, 0xfd):   # ISZERO / JUMPI / REVERT
+            return True
+        if op == 0x50:                  # POP — the flag is discarded
+            return False
+        if op in _CALL_OPS:
+            break
+    return False
+
+
+def _gas_is_capped(
+    stream: list[tuple[int, int, int | None]], idx: int,
+) -> bool:
+    """Whether a fixed gas stipend is pushed instead of forwarding via GAS.
+
+    Gas is the TOP stack item at a call, so it is produced by the instruction
+    immediately before it: `GAS` for the 63/64 forward, or a literal push for a
+    stipend. Only that adjacent slot is read — scanning a window would call the
+    `PUSH1 0x00` that sets up an unrelated operand a gas cap.
+    """
+    if idx == 0:
+        return False
+    _pc, op, val = stream[idx - 1]
+    return bool(0x60 <= op <= 0x7f and val is not None)
+
+
+def outbound_calls(hex_bc: str) -> list[dict]:
+    """Every outbound call site in *hex_bc*, with what could be recovered. Pure.
+
+    Returns one record per CALL / CALLCODE / DELEGATECALL / STATICCALL:
+    ``{pc, kind, callee: {mode, value}, selector, retChecked, gasCapped,
+    returndataCopied}``. An operand this cannot resolve is reported
+    ``mode: "unknown"`` and an empty selector, never a guess. (#3633)
+    """
+    try:
+        bc = bytes.fromhex(_code_hex(hex_bc))
+    except ValueError:
+        return []
+    if not bc:
+        return []
+    stream = _instruction_stream(bc)
+    out: list[dict] = []
+    for idx, (pc, op, _val) in enumerate(stream):
+        kind = _CALL_OPS.get(op)
+        if not kind:
+            continue
+        mode, value = _classify_callee(stream, idx)
+        out.append({
+            "pc": pc,
+            "kind": kind,
+            "callee": {"mode": mode, "value": value},
+            "selector": _outbound_selector(stream, idx),
+            "retChecked": _return_is_checked(stream, idx),
+            "gasCapped": _gas_is_capped(stream, idx),
+            "returndataCopied": any(
+                stream[j][1] == 0x3e            # RETURNDATACOPY
+                for j in range(idx + 1, min(len(stream), idx + 25))),
+        })
+    return out
+
+
+def run_outbound_call_surface(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Recover each target's call-OUT surface from its bytecode. (#3633)
+
+    The enabler for the rest of the composability series: who this contract
+    calls, what it calls on them, and whether it checks the answer.
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+    analysed = 0
+
+    for target in bytecodes:
+        label = target["label"]
+        calls = outbound_calls(target.get("bytecode") or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"outbound-calls-{safe_label}",
+            "\n".join(
+                f"  pc={c['pc']:<6} {c['kind']:<12} callee={c['callee']['mode']}"
+                f"({c['callee']['value'] or '-'}) selector={c['selector'] or '-'} "
+                f"retChecked={c['retChecked']} gasCapped={c['gasCapped']}"
+                for c in calls
+            ) or "(no outbound call sites)",
+        )
+        if not calls:
+            continue
+        analysed += 1
+
+        # A caller-supplied callee is the arbitrary-call shape. Reported as a
+        # lead, not a verdict: a router legitimately takes its target from
+        # calldata, and whether that is a defect depends on the auth on the
+        # path — which is [compos 2]'s job.
+        attacker_chosen = [c for c in calls
+                           if c["callee"]["mode"] == _CALLEE_CALLDATA]
+        if attacker_chosen:
+            all_findings.append(StaticAnalysisFinding(
+                detector="outbound-callee-caller-supplied",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(attacker_chosen)} call site(s) take "
+                    f"the callee from calldata (pc "
+                    + ", ".join(str(c["pc"]) for c in attacker_chosen[:6])
+                    + "). A caller-chosen callee is the arbitrary-call "
+                    "primitive when no authorization gates the path; confirm "
+                    "the guard"
+                ),
+                confidence="Medium",
+            ))
+
+        unchecked = [c for c in calls
+                     if c["kind"] in ("CALL", "STATICCALL")
+                     and not c["retChecked"]]
+        if unchecked:
+            all_findings.append(StaticAnalysisFinding(
+                detector="outbound-return-unchecked",
+                severity="Low",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(unchecked)} call site(s) discard the "
+                    f"success flag (pc "
+                    + ", ".join(str(c["pc"]) for c in unchecked[:6])
+                    + "). Recovered from bytecode, so this sees through router "
+                    "and multicall abstractions a source regex cannot"
+                ),
+                confidence="Medium",
+            ))
+
+        delegates = [c for c in calls if c["kind"] in ("DELEGATECALL", "CALLCODE")]
+        untrusted_delegate = [
+            c for c in delegates
+            if c["callee"]["mode"] in (_CALLEE_CALLDATA, _CALLEE_UNKNOWN)
+        ]
+        if untrusted_delegate:
+            all_findings.append(StaticAnalysisFinding(
+                detector="outbound-delegatecall-unresolved-callee",
+                severity="High",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(untrusted_delegate)} DELEGATECALL "
+                    f"site(s) whose callee is caller-supplied or unresolvable "
+                    f"(pc "
+                    + ", ".join(str(c["pc"]) for c in untrusted_delegate[:6])
+                    + "). A delegatecall runs in THIS contract's storage and "
+                    "with its balance, so the callee is part of the trusted "
+                    "computing base"
+                ),
+                confidence="Medium",
+            ))
+
+        # The inventory itself, so a reader gets the integration surface even
+        # when nothing above fires.
+        modes: dict[str, int] = {}
+        for c in calls:
+            modes[c["callee"]["mode"]] = modes.get(c["callee"]["mode"], 0) + 1
+        all_findings.append(StaticAnalysisFinding(
+            detector="outbound-call-surface",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=(
+                f"[composability] {len(calls)} outbound call site(s); callee "
+                f"provenance: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(modes.items()))
+                + f"; {sum(1 for c in calls if c['selector'])} with a "
+                f"statically-known selector"
+            ),
+            confidence="High",
+        ))
+
+    return StaticAnalysisRun(
+        tool="outbound-call-surface",
+        command="audit-core bytecode-evm-analysis (outbound call surface)",
+        returnCode=0,
+        status="ok" if analysed else "skipped",
+        error=("" if analysed else
+               "no bytecode target yielded an outbound call site, so the "
+               "call-out surface is UNKNOWN rather than empty. p3 collects "
+               "bytecode from local Foundry/Hardhat artifacts; with none "
+               "built, nothing reached this pass"),
+        pathFilters=[],
+        findings=all_findings,
+    )
+
+
 # ── TLOAD / TSTORE (EIP-1153) security pass (pure Python) ──────────────────
 
 def run_transient_storage_analysis(
@@ -2863,6 +3187,8 @@ def run_bytecode_evm_analysis(
         ("bytecode-similarity", run_bytecode_similarity),
         ("create2-metamorphic", run_create2_metamorphic_scan),
         ("dispatcher-topology", run_dispatcher_topology_analysis),
+        # The call-OUT surface beside the call-IN one. (#3633)
+        ("outbound-call-surface", run_outbound_call_surface),
         ("transient-storage", run_transient_storage_analysis),
         ("jumpdest-dead-code", run_jumpdest_dead_code_analysis),
         ("bytecode-upgrade-diff", run_bytecode_upgrade_diff),

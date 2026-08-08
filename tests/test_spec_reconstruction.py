@@ -1494,3 +1494,86 @@ class TestAnEmptyExtractionExplainsItself:
         _explain_an_empty_spec(inv, {}, {}, {}, {})
         assert inv.coverageLimitation.startswith("prior note")
         assert "UNKNOWN about the target's properties" in inv.coverageLimitation
+
+
+# ── #3642: actors.json is templated into invariants without validation ────
+
+
+class TestAuthorizationInvariantsValidateTheirActor:
+    """#3631 fixed the MINT (`control_plane_scan` inventing an `_rescuer` from
+    a function name). This is the second consumer: `spec_reconstruction` reads
+    the raw actor artifact, so whatever lands there becomes an authorization
+    invariant regardless — on the reported run the lead HAD excluded
+    `_rescuer` from the threat model and `invariants.json` carried it anyway.
+    """
+
+    ACTORS = {"actors": [
+        {"name": "owner",
+         "powers": ["pause", "pause (contracts/A.sol)"],
+         "enforcedBy": {"pause": "onlyOwner"}},
+        {"name": "_rescuer",
+         "powers": ["emergency fund movement: recoverUnstaking"]},
+        {"name": "operator",
+         "powers": ["none enforced in code - never read by any "
+                    "authorization check"]},
+    ]}
+
+    #: A threat model that HAS an actor set and excludes `_rescuer` — the
+    #: reported scenario. An empty one means p2 has not spoken, which is not
+    #: the same as p2 rejecting the actor.
+    TM = {"actors": [{"name": "owner"}, {"name": "operator"}]}
+
+    def _auth(self, threat_model=None):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _extract_invariants,
+        )
+        return _extract_invariants(
+            {}, {}, self.ACTORS,
+            self.TM if threat_model is None else threat_model, {})
+
+    def test_a_provenance_suffixed_duplicate_collapses(self):
+        """`f` and `f (contracts/X.sol)` are the same property written twice;
+        each became its own id and inflated the tier by ~24%."""
+        ids = [e.id for e in self._auth().authorization if "owner" in e.id]
+        assert ids == ["auth-owner-pause"]
+
+    def test_a_phantom_role_is_marked_not_asserted(self):
+        [e] = [x for x in self._auth().authorization if "_rescuer" in x.id]
+        assert e.confidence == "low"
+        assert "UNVERIFIED ROLE" in e.description
+
+    def test_a_role_the_threat_model_kept_is_not_marked(self):
+        """The threat model is how a lead's correction reaches this producer."""
+        tm = {"actors": [{"name": "_rescuer"}]}
+        [e] = [x for x in self._auth(tm).authorization if "_rescuer" in x.id]
+        assert e.confidence == ""
+        assert "UNVERIFIED" not in e.description
+
+    def test_an_empty_threat_model_is_silence_not_exclusion(self):
+        """p2 not having run yet must not mark every real actor low."""
+        assert all(e.confidence == "" for e in self._auth({}).authorization)
+
+    def test_prose_about_an_actor_is_not_templated_as_a_power(self):
+        """"none enforced in code …" is correct and useful upstream, and in an
+        `Only X can Y` template it asserts the opposite of what it says."""
+        import re
+
+        auth = self._auth().authorization
+        assert not [e for e in auth
+                    if re.match(r"^Only \w+ can none\b", e.description)]
+        assert not [e for e in auth if e.id.startswith("auth-operator-")]
+
+    def test_no_invariant_id_is_a_sentence(self):
+        assert all(len(e.id) <= 80 for e in self._auth().authorization)
+
+    def test_the_dilution_is_declared(self):
+        """`coverageLimitation` shipped empty, so nothing warned that the
+        authorization tier had been diluted."""
+        limitation = self._auth().coverageLimitation
+        assert "resolves to nothing" in limitation
+        assert "prose about the actor" in limitation
+
+    def test_an_enforced_power_still_produces_its_invariant(self):
+        [e] = [x for x in self._auth().authorization if x.id == "auth-owner-pause"]
+        assert "enforced by onlyOwner" in e.description
+        assert e.confidence == ""

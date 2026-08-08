@@ -9,6 +9,7 @@ the phase that was always supposed to consume it.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -517,3 +518,123 @@ class TestStateVarsAreCheckedAgainstRealMembers:
         result = _run(repo, tmp_path, fingerprint=fingerprint)
         assert result.modelSources["rejectedStateVars"]
         assert "does not have" in result.skippedReason
+
+
+# ── #3641: the emitted .qnt must be something quint can parse ─────────────
+
+
+class TestTheGeneratedSpecIsValidQuint:
+    """quint 0.32.0 was installed, selected, and returned `status: "error"`
+    for all 19 properties: a TLA `[]` operator took the whole module down on a
+    parse error, and the survivors named `enabled(...)` arguments and
+    `Policy_*` predicates the spec never declares. The summary counted the 19
+    errors as `checked` with `violated: 0, holds: 0, skipped: 0`, so an
+    all-error run was arithmetically indistinguishable from a clean one.
+    """
+
+    POLICIES = {"policies": [
+        {"id": "EP-001", "statement": "fees accrue to the treasury",
+         "valueAffecting": True},
+        {"id": "EP-002", "statement": "shares never inflate",
+         "valueAffecting": True},
+    ]}
+    MACHINE = {"machines": [{
+        "enumName": "S", "states": ["idle", "live"],
+        "transitions": [{"action": "go", "from": "idle", "to": "live"}],
+    }]}
+
+    def _spec(self):
+        from audit_core.modelcheck.model_check import ordering_independent
+        from audit_core.modelcheck.properties import no_deadlock
+        from audit_core.phases.p2_threat_modeling.design_model_check import (
+            policy_properties,
+            quint_spec,
+        )
+
+        props = [
+            ordering_independent("price"),
+            no_deadlock(["go", "getMetadata"], declared={"go", "init", "step"}),
+            *policy_properties(self.POLICIES),
+        ]
+        return quint_spec(self.MACHINE, props, ())
+
+    def _temporal_defs(self, text):
+        return re.findall(r"^\s*temporal\s+(\w+)\s*=\s*(.+)$", text, re.M)
+
+    def test_no_tla_box_operator_reaches_the_module(self):
+        """`[]` is TLA; Quint spells it `always(...)`, which every other
+        property in the same file already did. Quint aborts on the first parse
+        error, so this one line returned `error` for all 19."""
+        assert "[](" not in self._spec()
+
+    def test_every_enabled_argument_is_a_declared_action(self):
+        text = self._spec()
+        declared = set(re.findall(r"^\s*action\s+(\w+)\s*=", text, re.M))
+        used = set()
+        for _name, formula in self._temporal_defs(text):
+            used |= set(re.findall(r"enabled\((\w+)\)", formula))
+        assert used <= declared, f"undeclared: {sorted(used - declared)}"
+
+    def test_no_temporal_def_references_an_undefined_predicate(self):
+        """`always(Policy_EP_001)` with `Policy_EP_001` undefined is a QNT404;
+        17 of one run's 19 results were exactly this."""
+        text = self._spec()
+        defined = set(re.findall(r"^\s*(?:val|def|pure def)\s+(\w+)", text, re.M))
+        referenced = set()
+        for _name, formula in self._temporal_defs(text):
+            referenced |= set(
+                re.findall(r"\b(Policy_\w+|OrderingIndependent)\b", formula))
+        assert referenced <= defined, f"undefined: {sorted(referenced - defined)}"
+
+    def test_an_uncheckable_property_survives_as_a_comment(self):
+        """Omitted from the module so it cannot break the parse, kept visible
+        so a human reading the spec still sees the question was asked."""
+        text = self._spec()
+        assert "NOT CHECKED:" in text
+        assert "Policy_EP_001" in text  # present, but commented
+
+    def test_uncheckable_properties_are_skipped_not_sent_to_the_checker(self):
+        from audit_core.modelcheck.model_check import (
+            check_properties,
+            ordering_independent,
+        )
+
+        [res] = check_properties("/nonexistent.qnt", [ordering_independent("p")])
+        assert res.status == "skipped"
+        assert "OrderingIndependent" in res.skipped_reason
+
+
+class TestTheSummaryHasADenominatorForError:
+    def test_errors_are_counted(self):
+        from audit_core.modelcheck.driver import ModelCheckResult
+        from audit_core.modelcheck.model_check import _summarise
+
+        results = [ModelCheckResult(tool="quint", status="error", invariant=f"p{i}")
+                   for i in range(19)]
+        summary = _summarise(results)
+        assert summary["checked"] == 19
+        assert summary["errors"] == 19
+
+    def test_the_parts_add_up_to_checked(self):
+        """`{checked: 19, violated: 0, holds: 0, skipped: 0}` — 19 checked and
+        0 accounted for — read exactly like a clean sheet."""
+        from audit_core.modelcheck.driver import ModelCheckResult
+        from audit_core.modelcheck.model_check import _summarise
+
+        results = [
+            ModelCheckResult(tool="quint", status="holds", invariant="a"),
+            ModelCheckResult(tool="quint", status="violated", invariant="b"),
+            ModelCheckResult(tool="quint", status="skipped", invariant="c"),
+            ModelCheckResult(tool="quint", status="error", invariant="d"),
+        ]
+        s = _summarise(results)
+        assert s["violated"] + s["holds"] + s["skipped"] + s["errors"] == s["checked"]
+        assert s["unaccounted"] == 0
+
+    def test_an_unnamed_status_shows_up_as_unaccounted(self):
+        """The backstop: a new status cannot silently reopen the same hole."""
+        from audit_core.modelcheck.driver import ModelCheckResult
+        from audit_core.modelcheck.model_check import _summarise
+
+        s = _summarise([ModelCheckResult(tool="x", status="weird", invariant="a")])
+        assert s["unaccounted"] == 1

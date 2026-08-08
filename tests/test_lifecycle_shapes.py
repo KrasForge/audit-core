@@ -337,3 +337,85 @@ class TestDetectedLifecyclesReachAConsumer:
         # …and the side field still carries the same lifecycles, so nothing that
         # read `nonEnumLifecycles` regresses.
         assert report.nonEnumLifecycles
+
+
+# ── #3639: a "0 means enabled" sentinel is a lifecycle too ────────────────
+
+
+class TestBothSentinelPolarities:
+    """`_SENTINEL_GUARD` recognised only `> 0` / `!= 0`.
+
+    A sentinel encoded the other way round — 0 means ENABLED, non-zero means
+    retired — matched nothing and was never a candidate. On a staking target
+    whose `disabledEpoch` carries a comment saying exactly that,
+    `state-machine-analysis.json` reported `machines: []` and said "none
+    found", which vacated `design_model_check`: all 19 actions came out
+    `guard: TRUE` with no effect, and both `AG(EF exit)` reachability
+    properties went unasked.
+    """
+
+    ZERO_IS_LIVE = """contract T {
+    struct V { uint128 disabledEpoch; }
+    mapping(uint256 => V) validators;
+    function disable(uint256 id) external {
+        V storage v = validators[id];
+        require(v.disabledEpoch == 0, "already disabled");
+        v.disabledEpoch = uint128(block.number);
+    }
+    function isLive(uint256 id) external {
+        require(validators[id].disabledEpoch == 0, "dead");
+    }
+}"""
+
+    NONZERO_IS_LIVE = """contract T {
+    struct D { uint256 preparedBlockNumber; }
+    mapping(bytes32 => uint256) prepared;
+    function fulfill(D calldata txData) external {
+        require(txData.preparedBlockNumber > 0, "not prepared");
+        prepared[keccak256("x")] = 0;
+    }
+    function cancel(D calldata txData) external {
+        require(txData.preparedBlockNumber > 0, "not prepared");
+    }
+}"""
+
+    def _shapes(self, src):
+        return [s for s in find_lifecycle_shapes(src, "x.sol")
+                if s.shape == "sentinel-field"]
+
+    def test_a_zero_is_enabled_sentinel_is_found(self):
+        [shape] = self._shapes(self.ZERO_IS_LIVE)
+        assert shape.stateVariable == "disabledEpoch"
+
+    def test_its_states_are_not_the_inverse_of_the_code(self):
+        """Reporting the wrong polarity inverts the state machine every
+        consumer downstream then reasons about."""
+        [shape] = self._shapes(self.ZERO_IS_LIVE)
+        assert shape.states == ("initial (zero)", "retired (non-zero)")
+        assert "zero-valued require" in shape.note
+
+    def test_an_index_qualified_read_counts_as_qualified(self):
+        """`validators[id].disabledEpoch` is how a struct-member sentinel is
+        read in practice; the old qualifier group could not match across `]`,
+        so the read fell through as unqualified and was dropped for not being
+        contract storage — which a struct member deliberately is not."""
+        src = """contract T {
+    struct V { uint128 d; }
+    mapping(uint256 => V) vs;
+    function a(uint256 i) external { require(vs[i].d == 0, "x"); vs[i].d = 1; }
+    function b(uint256 i) external { require(vs[i].d == 0, "y"); }
+}"""
+        assert [s.stateVariable for s in self._shapes(src)] == ["d"]
+
+    def test_the_original_polarity_still_works(self):
+        [shape] = self._shapes(self.NONZERO_IS_LIVE)
+        assert shape.stateVariable == "preparedBlockNumber"
+        assert shape.states == ("active (non-zero)", "completed (zero)")
+
+    def test_a_lone_input_check_is_still_not_a_lifecycle(self):
+        """The structural gates carry the zero-false-positive load: storage or
+        qualified, AND either a clear or two guard sites."""
+        src = """contract T {
+    function deposit(uint256 amount) external { require(amount == 0, "no"); }
+}"""
+        assert self._shapes(src) == []

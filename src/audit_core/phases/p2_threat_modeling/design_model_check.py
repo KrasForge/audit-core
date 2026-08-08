@@ -66,7 +66,10 @@ from audit_core.modelcheck.properties import (
     funds_recoverable,
     no_permanent_lock,
 )
-from audit_core.modelcheck.scaffold import scaffold_from_artifact
+from audit_core.modelcheck.scaffold import (
+    declared_action_names,
+    scaffold_from_artifact,
+)
 from audit_core.models import DesignModelCheck
 from audit_core.phase_inputs import audit_root
 from audit_core.phases.p2_threat_modeling.target_surface import target_members
@@ -366,6 +369,17 @@ def policy_properties(expected_policies: object) -> list[TemporalProperty]:
             kind="conformance",
             formula=f"always(Policy_{_ident(pid or statement[:24])})",
             description=statement,
+            # The docstring above says a checker cannot evaluate this, and the
+            # property was written into the spec and handed to the checker by
+            # name anyway: `Policy_EP_001` is undefined, so 17 of one run's 19
+            # results were this `QNT404`. Saying it here is what makes the
+            # reasoning and the behaviour agree. (#3641)
+            uncheckable=(
+                "the predicate is the policy text, deliberately not invented: "
+                "a checker cannot evaluate it, and pretending otherwise would "
+                "manufacture a property nobody wrote. Check it by hand in p4's "
+                "spec-conformance lane"
+            ),
         ))
     return props
 
@@ -513,8 +527,14 @@ def run_design_model_check(
         attack_surface=attack_surface,
         fingerprint=fingerprint,
     )
+    # The action names the emitted spec will actually declare, so `no_deadlock`
+    # cannot be built over `enabled(<undefined>)`. Only the first machine is
+    # scaffolded (see `quint_spec`), so that is the one to read. (#3641)
+    _machines = [m for m in ((state_machine or {}).get("machines") or [])
+                 if isinstance(m, dict)] if isinstance(state_machine, dict) else []
+    declared = declared_action_names(_machines[0] if _machines else {})
     properties = dedup_properties(
-        property_library(model)
+        property_library(model, declared_actions=declared)
         + liveness_properties(model)
         + policy_properties(expected_policies)
     )
