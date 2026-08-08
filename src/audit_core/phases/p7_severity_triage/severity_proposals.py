@@ -112,6 +112,23 @@ def _index(source: dict) -> dict[str, dict]:
     return out
 
 
+#: What to say when there is nothing to weigh.
+#:
+#: `_INSTRUCTIONS` asks the agent to "weigh the 7A prep + 7B calibration
+#: signals for this finding", and for a record that reached the graded ledger
+#: by another route every one of those thirteen context fields is `None`. #3534
+#: put the condition in a summary NOTE; the diagnostic has to travel with the
+#: record, because the note is not what the agent reading this task sees.
+#: (#3668)
+_NO_SIGNALS_INSTRUCTIONS = (
+    "No 7A prep or 7B calibration signals exist for this record: it reached "
+    "the graded ledger without passing through them, so every context field "
+    "below is null. Grade it from the finding text itself, and state in the "
+    "justification that the calibration signals were unavailable rather than "
+    "that they were weighed."
+)
+
+
 def prepare_severity_decision_tasks(
     severity_prep: dict,
     severity_calibration: dict,
@@ -169,7 +186,9 @@ def prepare_severity_decision_tasks(
                     "calibrationWarnings": c.get("calibrationWarnings"),
                 },
             },
-            instructions=_INSTRUCTIONS,
+            instructions=(
+                _INSTRUCTIONS if (p or c) else _NO_SIGNALS_INSTRUCTIONS
+            ),
         ))
 
     note = (

@@ -295,3 +295,41 @@ class TestACorrectionCanBeRecorded:
             "finalSeverity": "medium", "justification": "because"}})
         assert res["apply"]["appliedCount"] == 1 and res["apply"]["refusedCount"] == 0
         assert "justificationHistory" not in findings["findings"][0]
+
+
+# ── #3668: a task with no signals must refuse, not ask ──────────────────────
+
+
+def test_a_task_with_no_prep_or_calibration_says_so():
+    """`_INSTRUCTIONS` asks the agent to "weigh the 7A prep + 7B calibration
+    signals", and for an orphan record every one of the thirteen context
+    fields is null. #3534 put the condition in a summary note; the diagnostic
+    has to travel with the record, because the note is not what the agent
+    reading the task sees. (#3668)"""
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    res = prepare_severity_decision_tasks(
+        severity_prep={"findings": []},
+        severity_calibration={"findings": []},
+        triaged_findings={"findings": [{"id": "F-001", "title": "no gap reserve"}]},
+    )
+    task = next(t for t in res["tasks"] if t["findingId"] == "F-001")
+    assert "No 7A prep or 7B calibration signals exist" in task["instructions"]
+    assert "weighed" in task["instructions"]
+
+
+def test_a_task_with_signals_keeps_the_normal_instructions():
+    from audit_core.phases.p7_severity_triage.severity_proposals import (
+        prepare_severity_decision_tasks,
+    )
+
+    res = prepare_severity_decision_tasks(
+        severity_prep={"findings": [
+            {"findingId": "F-002", "title": "t", "typicalSeverity": "High"}]},
+        severity_calibration={"findings": []},
+        triaged_findings={"findings": []},
+    )
+    task = next(t for t in res["tasks"] if t["findingId"] == "F-002")
+    assert "No 7A prep" not in task["instructions"]

@@ -282,27 +282,37 @@ class TestExtractCodeTokens:
         assert "src" not in tokens  # 3 chars — not > 3
         assert "sol" not in tokens
 
-    def test_extracts_from_multiple_fields(self):
+    def test_extracts_from_multiple_code_fields(self):
         tokens = _extract_code_tokens({
             "affectedCode": "src/Vault.sol",
-            "rootCause": "balanceOf returns wrong value",
+            "affectedFunction": "previewRedeem",
+            "callSequence": ["vault.deposit(1)", "vault.redeem(1)"],
         })
-        assert "vault" in tokens
-        assert "balanceof" in tokens
-        assert "returns" in tokens
-        assert "wrong" in tokens
-        # "value" is a shared STOPWORD — stripped so it can't cause a spurious
-        # chain (delegates to exploit_chaining.rich_tokens).
-        assert "value" not in tokens
+        assert {"vault", "previewredeem", "deposit", "redeem"} <= tokens
+
+    def test_narrative_fields_are_not_chain_substrate(self):
+        """`rootCause`, `title` and `preconditions` are auditor narrative, and
+        with a one-shared-token edge predicate over them the chain graph went
+        complete: 625 of 630 pairs linked on a single-file target. The top
+        tokens by frequency were `never`, `that`, `with`, `holds`, `only`,
+        `cannot`, `while`, `once`, `every`, `from` -- a stopword blacklist
+        cannot enumerate English. (#3666)"""
+        tokens = _extract_code_tokens({
+            "rootCause": "the rate is never updated once the epoch holds",
+            "title": "validator cannot exit while stake remains",
+            "preconditions": ["the owner has not paused the contract"],
+        })
+        assert tokens == set()
 
     def test_empty_finding(self):
         assert _extract_code_tokens({}) == set()
 
     def test_stopwords_stripped(self):
-        # #1182: shared STOPWORDS must not survive as chain tokens (delegates to
-        # the p6.7 rich_tokens filter), or 7B chains what p6 treats as unrelated.
+        # #1182: shared STOPWORDS must not survive as chain tokens, or 7B
+        # chains what p6 treats as unrelated. Read from a CODE field now:
+        # `rootCause` is no longer substrate at all. (#3666)
         tokens = _extract_code_tokens(
-            {"rootCause": "transfer balance owner deposit"})
+            {"affectedCode": "transfer balance owner deposit"})
         assert "transfer" not in tokens
         assert "balance" not in tokens
         assert "owner" not in tokens
@@ -325,7 +335,12 @@ class TestDetectChains:
         assert cfs[1].chainDetection.isChained is True
         assert "F-1" in cfs[1].chainDetection.chainedWith
 
-    def test_complementary_classifications(self):
+    def test_complementary_alone_is_not_an_edge(self):
+        """`chainable()` (#1152) requires a shared code token for ANY edge, and
+        7B's `shared_roots or complementary` made it strictly more permissive
+        than the shared core it is supposed to agree with: a complementary pair
+        with nothing in common chained on the classification table alone.
+        (#3666)"""
         cfs = [
             SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Low"),
             SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
@@ -333,6 +348,21 @@ class TestDetectChains:
         findings = [
             {"id": "F-1", "classification": "misconfiguration"},
             {"id": "F-2", "classification": "theft"},
+        ]
+        detect_chains(cfs, findings, [])
+        assert cfs[0].chainDetection.isChained is False
+        assert cfs[1].chainDetection.isChained is False
+
+    def test_complementary_with_a_shared_locus_is_an_edge(self):
+        cfs = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Low"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="Medium"),
+        ]
+        findings = [
+            {"id": "F-1", "classification": "misconfiguration",
+             "affectedCode": "src/Vault.sol:setFee()"},
+            {"id": "F-2", "classification": "theft",
+             "affectedCode": "src/Vault.sol:withdraw()"},
         ]
         detect_chains(cfs, findings, [])
         assert cfs[0].chainDetection.isChained is True
@@ -420,13 +450,17 @@ class TestDetectChains:
         detect_chains([], [], [])  # should not crash
 
     def test_oracle_theft_complementary(self):
+        # The oracle-abuse -> theft pairing still links these; it needs the
+        # shared locus every other pair needs. (#1152, #3666)
         cfs = [
             SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
             SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
         ]
         findings = [
-            {"id": "F-1", "classification": "oracle-abuse"},
-            {"id": "F-2", "classification": "theft"},
+            {"id": "F-1", "classification": "oracle-abuse",
+             "affectedCode": "src/Pricer.sol:spotPrice()"},
+            {"id": "F-2", "classification": "theft",
+             "affectedCode": "src/Pricer.sol:redeem()"},
         ]
         detect_chains(cfs, findings, [])
         assert cfs[0].chainDetection.isChained is True
@@ -434,22 +468,37 @@ class TestDetectChains:
 
     def test_shared_pair_table_extends_detection(self):
         """access-control → theft is in the canonical pair table (shared with
-        phase 6.7) but was absent from phase 7's old local list. With distinct
-        files (no shared token), only the complementary-pair signal can link
-        these — so this asserts the unified table is in effect."""
+        phase 6.7) but was absent from phase 7's old local list. The table
+        still upgrades a link -- it just no longer FORMS one on its own, so
+        these two findings need a shared locus like every other pair. (#1152,
+        #3666)"""
         cfs = [
             SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
             SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
         ]
         findings = [
             {"id": "F-1", "classification": "access-control",
-             "affectedCode": "src/Admin.sol:setOwner()"},
+             "affectedCode": "src/Vault.sol:setOwner()"},
             {"id": "F-2", "classification": "theft",
              "affectedCode": "src/Vault.sol:withdraw()"},
         ]
         detect_chains(cfs, findings, [])
         assert cfs[0].chainDetection.isChained is True
         assert cfs[1].chainDetection.isChained is True
+
+        # ...and with genuinely distinct loci, the pair table alone does not.
+        apart = [
+            {"id": "F-1", "classification": "access-control",
+             "affectedCode": "src/Admin.sol:setOwner()"},
+            {"id": "F-2", "classification": "theft",
+             "affectedCode": "src/Vault.sol:withdraw()"},
+        ]
+        cfs2 = [
+            SeverityCalibrationFinding(findingId="F-1", severitySuggestion="Medium"),
+            SeverityCalibrationFinding(findingId="F-2", severitySuggestion="High"),
+        ]
+        detect_chains(cfs2, apart, [])
+        assert cfs2[0].chainDetection.isChained is False
 
 
 # ── 7B.3  Condition Annotation ───────────────────────────────────────────
@@ -1224,3 +1273,108 @@ class TestCalibrationReadsTheUpstreamGrade:
             "findingId": "F-1", "title": "REFUTED: not a DoS",
             "upstreamSeverity": "High", "typicalSeverity": "Low"}])
         assert r.severitySuggestion == "Low"
+
+
+# ── #3666: the chain graph degenerated to all-pairs ─────────────────────────
+
+
+class TestChainGraphDoesNotDegenerate:
+    """7B linked a pair on ANY single shared token, drawn from prose fields
+    filtered by a 28-word stopword list. On a single-protocol target every pair
+    shares something, so 625 of 630 pairs linked and 33 of 36 findings listed
+    all 35 others. With a complete graph the "conditional/privileged combines
+    with permissionless fund loss" rule stops being a property of a PAIR and
+    becomes a property of the whole run: one permissionless-loss finding
+    anywhere made every on-ladder finding Critical, including one suggested
+    Informational. (#3666)"""
+
+    @staticmethod
+    def _single_protocol_set(n: int = 12):
+        """*n* findings that share only the protocol's own vocabulary."""
+        cfs, findings = [], []
+        for i in range(n):
+            fid = f"F-{i:02d}"
+            cfs.append(SeverityCalibrationFinding(
+                findingId=fid, severitySuggestion="Medium"))
+            findings.append({
+                "id": fid,
+                "classification": "misconfiguration",
+                # Every finding names the one in-scope contract, as they must.
+                "affectedCode": f"contracts/DelegatedStaking.sol:fn{i}()",
+                "rootCause": (
+                    "the validator that holds stake is never updated once the "
+                    "epoch ends, so the rate cannot change while it is frozen"
+                ),
+                "preconditions": ["the owner has not paused the contract"],
+            })
+        # Exactly one permissionless fund-loss finding, as on the real run.
+        findings[0]["classification"] = "theft"
+        findings[0]["requiredActor"] = "attacker"
+        return cfs, findings
+
+    def test_a_single_protocol_set_is_not_all_pairs(self):
+        cfs, findings = self._single_protocol_set()
+        detect_chains(cfs, findings, [])
+        widest = max(len(c.chainDetection.chainedWith) for c in cfs)
+        assert widest < len(cfs) - 1, (
+            f"all-pairs component: one finding chains to {widest} of "
+            f"{len(cfs) - 1} others")
+
+    def test_one_loss_finding_does_not_escalate_the_whole_run(self):
+        cfs, findings = self._single_protocol_set()
+        detect_chains(cfs, findings, [])
+        criticals = [c.findingId for c in cfs
+                     if c.chainDetection.chainedSeverity == "Critical"]
+        assert not criticals, f"escalated to Critical on chain math: {criticals}"
+
+    def test_a_component_larger_than_the_cap_is_a_detection_failure(self):
+        """`exploit_chaining` has MAX_CHAIN_STEPS = 6 for exactly this reason
+        and 7B had no cap, so a degenerate component produced 36-member
+        "chains" whose rationales each named the same 36 ids in a rotated
+        order."""
+        from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
+            _MAX_CHAIN_MEMBERS,
+        )
+
+        n = _MAX_CHAIN_MEMBERS + 4
+        cfs, findings = [], []
+        for i in range(n):
+            fid = f"G-{i:02d}"
+            cfs.append(SeverityCalibrationFinding(
+                findingId=fid, severitySuggestion="Medium"))
+            # A locus token deliberately shared by every member.
+            findings.append({"id": fid, "classification": "misconfiguration",
+                             "affectedFunction": "sharedHelperFn"})
+        detect_chains(cfs, findings, [])
+        assert all(not c.chainDetection.isChained for c in cfs)
+
+
+def test_corpus_terms_suppress_the_protocols_own_vocabulary():
+    """A token present in most findings is a corpus term, not a locus. On a
+    target with one in-scope file, co-location is worth nothing. (#3666)"""
+    from audit_core.exploit_chaining import corpus_terms
+
+    per_finding = {
+        "a": {"delegatedstaking", "stake", "unstake"},
+        "b": {"delegatedstaking", "stake", "redeem"},
+        "c": {"delegatedstaking", "stake", "claim"},
+        "d": {"delegatedstaking", "transferout"},
+    }
+    common = corpus_terms(per_finding)
+    assert "delegatedstaking" in common
+    assert "unstake" not in common
+
+
+def test_a_two_finding_set_has_no_corpus_to_measure():
+    """The threshold is scale-aware, not simply raised: with two findings there
+    is no frequency to measure and no degeneracy to prevent."""
+    from audit_core.exploit_chaining import corpus_terms
+
+    assert corpus_terms({"a": {"vault"}, "b": {"vault"}}) == set()
+
+
+def test_prose_never_reaches_the_chain_substrate():
+    from audit_core.exploit_chaining import locus_tokens
+
+    assert "never" not in locus_tokens({"rootCause": "the rate is never updated"})
+    assert locus_tokens({"title": "validator cannot exit while stake remains"}) == set()

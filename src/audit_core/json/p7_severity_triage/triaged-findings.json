@@ -31,6 +31,8 @@
         "capitalRequired": "",
         "repeatable": false,
         "scalesWithTVL": false,
+        "determined": false,
+        "outcome": "",
         "notes": ""
       },
       "sourcePhase": "",

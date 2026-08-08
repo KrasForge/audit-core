@@ -6091,6 +6091,24 @@ class TriagedEconomics:
     capitalRequired: str = ""
     repeatable: bool = False
     scalesWithTVL: bool = False
+    #: Whether the three booleans above were MEASURED, carried through from
+    #: `FindingEconomics`. #3439 added it and #3492 added `outcome` so an
+    #: unresolved profitability screen could not read as a measured "not
+    #: profitable" -- and neither survived the p6 -> p7C copy, because this
+    #: dataclass had nowhere to put them. `triaged-findings.json` is what p8,
+    #: p9, p10 and `sarif` consume, so the bare `profitable: false` those two
+    #: issues removed was being re-created one artifact downstream, on the
+    #: flagship PoC-verified drain among others.
+    #:
+    #: `confidence._economic_score` has a fallback for artifacts lacking this
+    #: field which reads `capitalRequired` / `notes` as evidence of assessment
+    #: -- and both are non-empty here, so the fallback returned "assessed, not
+    #: profitable". That is #3492 exactly: the sentence disclaiming the verdict
+    #: was the thing that made it count as one. (#3667)
+    determined: bool = False
+    #: What the screen concluded, when it concluded anything. A zero-profit
+    #: FREEZE is not the same finding as an unprofitable theft.
+    outcome: str = ""
     notes: str = ""
 
 

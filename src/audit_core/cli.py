@@ -6735,6 +6735,11 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
         repo, validated_findings, test_results, scope, threat_model,
         output_dir=p7_dir, corpus=corpus, economic_paths=economic_paths or None,
         prior_findings=prior_findings or None, engagement=engagement_label,
+        # See the MCP twin: without p4's findings, 7A and 7B grade only the
+        # subset p6 built exploits for. (#3668)
+        manual_findings=_load_json(
+            None, output_dir / "p4_manual_review" / "findings.json", None,
+            "findings.json"),
     )
 
     sp_path = p7_dir / "severity-prep.json"

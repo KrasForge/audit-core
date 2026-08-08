@@ -1625,3 +1625,49 @@ class TestAnUnknownPlatformIsALimitation:
         lookup_platform_rubric(prep, {"engagement": {"platform": "code4rena"}},
                                limits)
         assert limits == []
+
+
+# ── #3668: 7A graded only the subset p6 built exploits for ──────────────────
+
+
+def test_a_p4_finding_p6_never_promoted_still_gets_a_prep_row(tmp_path):
+    """7A and 7B read `validated-findings.json` only; 7C additionally reads p4
+    `findings.json` (#3290). So a confirmed p4 finding p6 never promoted to a
+    CAND-* reached the graded ledger with no impact category, no access level,
+    no platform rubric, no confidence score and no calibration row at all --
+    and #3444's decision task then asked an agent to weigh thirteen nulls.
+
+    The findings this hits are not a random sample: they are the trusted-admin,
+    centralization, upgrade-safety and dead-state class, which correctly ship
+    without a runnable exploit and whose grade therefore rests entirely on a
+    written rationale. p6 PoC promotion was an implicit precondition for being
+    calibrated at all. (#3668)"""
+    from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+        run_automated_severity_prep,
+    )
+
+    prep = run_automated_severity_prep(
+        tmp_path,
+        {"findings": [{"id": "CAND-001", "sourceId": "F-007",
+                       "title": "share inflation drain"}]},
+        {}, {}, {},
+        manual_findings={"findings": [
+            # Promoted: must NOT be duplicated.
+            {"id": "F-007", "severity": "critical", "title": "share inflation"},
+            # Never promoted: the class this issue is about.
+            {"id": "F-020", "severity": "low",
+             "title": "owner can redirect 99.9999% of emissions"},
+        ]},
+    )
+    ids = {f.findingId for f in prep.findings}
+    assert ids == {"CAND-001", "F-020"}
+
+
+def test_no_manual_findings_is_unchanged(tmp_path):
+    from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+        run_automated_severity_prep,
+    )
+
+    prep = run_automated_severity_prep(
+        tmp_path, {"findings": [{"id": "CAND-001", "title": "t"}]}, {}, {}, {})
+    assert {f.findingId for f in prep.findings} == {"CAND-001"}

@@ -6741,6 +6741,9 @@ async def severity_prep(
         r, vf, test_results, scope, tm, output_dir=p7, corpus=corpus,
         economic_paths=econ_paths or None,
         prior_findings=prior or None, engagement=label,
+        # 7C's third record source, so 7A and 7B cover the same set it grades.
+        # (#3290, #3668)
+        manual_findings=_upstream(o, "p4_manual_review", "findings.json"),
     )
     return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
