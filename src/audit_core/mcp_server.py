@@ -8893,6 +8893,108 @@ def phase_waive(
 
 
 @mcp.tool()
+def record_tool_defect(
+    repo: str,
+    tool: str,
+    symptom: str,
+    diagnosis: str,
+    output_dir: str | None = None,
+    phase: str = "",
+    verdict: str = "framework-defect",
+    files_changed: str = "",
+    regression_test: str = "",
+    rerun: str = "not-rerun",
+    rerun_via: str = "",
+    artifacts_invalidated: str = "",
+    reported_by: str = "",
+) -> dict:
+    """Record an audit-core defect found — and fixed — while this audit ran.
+
+    A core utility, not a phase tool: any phase can hit one. Written by the
+    `tool-debugger` agent after it reproduces a defect, patches the framework
+    and re-runs the corrected tool.
+
+    The record exists because a mid-run fix makes the run's provenance
+    non-trivial: afterwards the artifacts on disk came from two versions of
+    audit-core, and nothing else says which came from which. `validate` reads
+    this and refuses to call the run clean while a fixed tool has not been
+    re-run, or an artifact it invalidated has not been regenerated.
+
+    **Re-run through the CLI, not through this server.** This process imported
+    `audit_core` at startup, so a patch on disk has not changed the code it
+    executes: calling the MCP tool again re-runs the DEFECT and returns an
+    artifact that looks corrected only because the source is. The returned
+    `rerunCommand` is the argv that runs the fix in a fresh interpreter, and
+    `serverRestartRequired` says whether this server is now stale for every
+    other tool too.
+
+    *verdict* is the honest half. Only `framework-defect` may carry a code
+    change; a report that turns out to describe the TARGET is
+    `target-property`, with no edit. Loosening a zero-false-positive detector
+    until an agent's expected finding appears is the failure mode this
+    vocabulary exists to make visible.
+    """
+    from audit_core.phase_closure import _now
+    from audit_core.tool_defects import (
+        ToolDefect,
+        framework_rev,
+        record_defect,
+        rerun_command,
+        server_is_stale,
+        validation_issues,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+
+    def _split(raw: str) -> list[str]:
+        return [x.strip() for x in str(raw or "").split(",") if x.strip()]
+
+    stale = server_is_stale() or bool(_split(files_changed))
+    defect = ToolDefect(
+        tool=tool,
+        phase=phase or (mcp_phases.group_for(tool, "") or ""),
+        symptom=symptom,
+        diagnosis=diagnosis,
+        verdict=verdict,
+        filesChanged=_split(files_changed),
+        regressionTest=regression_test,
+        rerun=rerun,
+        rerunVia=rerun_via,
+        artifactsInvalidated=_split(artifacts_invalidated),
+        revBefore=framework_rev(),
+        revAfter=framework_rev(),
+        serverRestartRequired=stale,
+        reportedBy=reported_by,
+        at=_now(),
+    )
+    record_defect(o, defect)
+    issues = validation_issues(o)
+    out: dict = {
+        "recorded": defect.to_dict(),
+        "defectCount": len(load_tool_defects(o).get("defects") or []),
+        "rerunCommand": " ".join(rerun_command(tool, repo, output_dir)),
+        "serverRestartRequired": stale,
+        "issues": [{"severity": s, "message": m} for s, m in issues],
+    }
+    if stale:
+        out["note"] = (
+            "This MCP server is running the PRE-FIX modules and will keep "
+            "doing so until it is restarted; a source edit cannot reach an "
+            "already-imported module. Re-run the corrected tool with "
+            "`rerunCommand` (a fresh interpreter), and restart/reconnect the "
+            "server before making further MCP calls that touch the changed "
+            "code."
+        )
+    return out
+
+
+def load_tool_defects(output_dir: Path) -> dict:
+    from audit_core.tool_defects import load_defects
+
+    return load_defects(output_dir)
+
+
+@mcp.tool()
 def list_tool_groups(ctx: Context | None = None) -> dict:
     """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
     are active.
@@ -9431,6 +9533,16 @@ def main() -> None:
     """Run the MCP server (stdio transport)."""
     import os
     import sys
+
+    from audit_core.tool_defects import pin_process_rev
+
+    # Pin the revision this SERVER is executing, before anything can change on
+    # disk. A mid-run framework fix (the `tool-debugger` agent) edits source
+    # this process has already imported, so afterwards the server is running
+    # code the repo no longer contains — and the natural way to verify a fix,
+    # "call the tool again", would re-run the defect. Comparing this pin
+    # against the working tree is how `server_is_stale` says so. (tool-debugger)
+    pin_process_rev()
 
     # Allow --output-dir to set the resource root
     global _resource_root, _active_groups, _default_groups, _terse

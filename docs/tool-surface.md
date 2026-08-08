@@ -8,10 +8,10 @@ The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **260 core subcommands** (413 with the 11 packs; 540 counting dash-aliases + packs) | humans, CI, `subprocess` |
-| MCP | `mcp__audit-core__<tool>` | **261 tools** | an LLM agent (Claude Code) |
+| CLI | `audit-core <subcommand>` | **261 core subcommands** (414 with the 11 packs; 540 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| MCP | `mcp__audit-core__<tool>` | **262 tools** | an LLM agent (Claude Code) |
 
-The two headline counts, `260 CLI subcommands` and `261 MCP tools`, are not
+The two headline counts, `261 CLI subcommands` and `262 MCP tools`, are not
 hand-maintained. `tests/test_readme_counts.py` recomputes them by introspecting
 the registered surface, and fails CI if the README or AGENTS numbers drift.
 
@@ -66,7 +66,7 @@ Subcommand families:
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
   `_register_language_packs` registers the packs, and they are excluded from the
   "192 core" count (`build_parser(include_packs=False)`). With the 11 packs the
-  surface is 260 subcommands. See [ecosystem-packs.md](ecosystem-packs.md).
+  surface is 261 subcommands. See [ecosystem-packs.md](ecosystem-packs.md).
 
 Redaction is a module (`audit_core.redact`), not a subcommand. The renderer
 applies it automatically, and any outward-facing path can use it.
@@ -122,7 +122,7 @@ sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate
 set_phase("p3")           → p3 orchestration + core  (the 73 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
-set_phase("all")          → restore the full 261-tool surface
+set_phase("all")          → restore the full 262-tool surface
 ```
 
 Semantics:
@@ -235,8 +235,8 @@ two guard tests:
   the reverse. CLI names are dash-cased and MCP names snake-cased, so both are
   normalized before comparison. This is the guard that catches a scan added on
   one side only.
-- **`tests/test_readme_counts.py`** holds the README/AGENTS `260 CLI subcommands`
-  / `261 MCP tools` headline numbers to the introspected surface.
+- **`tests/test_readme_counts.py`** holds the README/AGENTS `261 CLI subcommands`
+  / `262 MCP tools` headline numbers to the introspected surface.
 
 Because both counters introspect what is actually registered rather than source
 literals, table-driven registration cannot make the docs understate the surface.

@@ -112,7 +112,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **261 MCP tools + 260 core CLI subcommands**, plus per-ecosystem pack
+- **262 MCP tools + 261 core CLI subcommands**, plus per-ecosystem pack
   subcommands, which is 391 counting packs. Pick the *phase* by where you are,
   then run the full applicable surface within that phase rather than
   hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
@@ -132,7 +132,7 @@ slash commands intentionally name only the load-bearing tools.
   owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase. Call `set_phase("p3")` (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you are in. p3 drops the 261-tool surface to 35, and the
+  visible set to the phase you are in. p3 drops the 262-tool surface to 36, and the
   73 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups. Nothing is removed, it is one `set_phase` away. You can also
@@ -161,15 +161,22 @@ slash commands intentionally name only the load-bearing tools.
   bug-hunting review lanes keep full reasoning. Do not downgrade those.) Each
   subagent is scoped to least-privilege `tools:`, meaning read/search plus its
   audit-core surface and nothing else: no external MCP servers, no `Edit`/
-  `Write` unless it authors code, no on-chain/GitHub write, the subagent-spawn
-  tool (`Agent`) only on the leads that fan out. That is for safety and focus,
-  **not** tokens. MCP schemas load on demand, so unused ones were never in the
-  prompt prefix anyway.
+  `Write` unless it authors code, no on-chain/GitHub write. That is for safety
+  and focus, **not** tokens. MCP schemas load on demand, so unused ones were
+  never in the prompt prefix anyway.
   The audit-core half of that grant is coarse on the leads and fine on the
   specialists: a lead holds the whole `mcp__audit-core` server (it sequences
   a phase, and `set_phase` is what narrows what it actually sees at runtime),
   while each domain specialist is granted only the named
   `mcp__audit-core__*` tools it needs.
+  **The one grant every agent holds is `Agent` + `record_tool_defect`, so any
+  of them can reach `tool-debugger`.** The spawn tool used to be leads-only, and
+  the effect was that the agents who actually *hit* a framework bug — the
+  specialists, reading the artifact a broken tool produced — had no way to
+  report it except upward through prose. `Agent` is an all-or-nothing grant, so
+  the narrowing is by instruction instead: every specialist's brief says
+  `tool-debugger` is the only agent it may spawn. See **Fixing audit-core
+  mid-run** below.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   `skeleton` tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md`, listing every contract/module, its declarations,
@@ -197,6 +204,44 @@ slash commands intentionally name only the load-bearing tools.
   step-by-step scenario) plus a one-line reason a runnable exploit does not apply.
   **"I couldn't build the PoC" is *unproven*, not a carve-out.** It stays a
   candidate, not a reported bug.
+
+## Fixing audit-core mid-run: the `tool-debugger` agent
+
+An audit finds bugs in the target. It also, routinely, finds bugs in audit-core
+— a wrapper calling a subcommand that does not exist, a detector whose regex
+cannot see the declaration in front of it, a producer reporting `[]` because its
+vocabulary is a closed list. Every agent can escalate one: spawn
+**`tool-debugger`** with the tool name, the output verbatim, and the target
+evidence that contradicts it. It reproduces the defect, patches the framework,
+re-runs the corrected tool, and the audit continues on the corrected artefact.
+
+Three things make that safe rather than reckless, and all three are enforced,
+not just documented:
+
+- **Triage before repair.** `verdict` is one of `framework-defect`,
+  `target-property`, `unreproducible`, `wont-fix`, and only the first may carry
+  a code change. A narrow detector reporting nothing is usually *right*, and
+  loosening one until an agent's expected finding appears would trade a
+  precision tool for noise on every future audit. `validate` reports a
+  non-defect verdict that changed source as an **error**.
+- **The re-run must go through the CLI.** The MCP server imported `audit_core`
+  at startup, so a source edit has not changed the code that process executes:
+  calling the tool again re-runs the *defect* and returns an artefact that looks
+  corrected only because the source is. `record_tool_defect` hands back the
+  `python -m audit_core.cli …` argv that runs it in a fresh interpreter, and
+  flags `serverRestartRequired` — the server is stale for every *other* tool
+  too, and only a restart clears that. A `clean` re-run recorded as
+  `rerun_via="mcp"` on a stale server is an error.
+- **The change is on the record.** `tool-defects.json` names the tool, both
+  framework revisions, the regression test, and every artefact the fix
+  invalidated; `validate` refuses to call the run clean until each has been
+  regenerated, and Phase 8 puts "this audit's artifacts were produced by more
+  than one version of audit-core" into `coverageLimitations`. An unrecorded
+  mid-run framework change makes every artefact in the run unattributable.
+
+Reproduce with `AUDIT_CORE_DIAGNOSTIC=1` against a scratch tree: the phase gate
+does not apply, and everything it writes is stamped `diagnostic: true` so it can
+never be read as engagement output.
 
 ## Artifacts
 

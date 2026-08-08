@@ -778,6 +778,35 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
+    """A framework fixed mid-run must have been re-run, or the fix is cosmetic.
+
+    `tool-defects.json` records an audit-core defect found and repaired while
+    the audit was running. That is a good outcome and it leaves the run with a
+    provenance problem: the artifacts came from two versions of the framework.
+    The checks are in :func:`audit_core.tool_defects.validation_issues` —
+    a fix that was never re-run, a re-run that is still wrong, a re-run done
+    through an MCP server that was still holding the pre-fix modules, an
+    invalidated artifact nobody regenerated, and a non-defect verdict that
+    changed source anyway.
+
+    That last one is the guard that matters most. "The tool was right and I
+    edited it until it agreed with me" is the failure mode a self-repairing
+    pipeline invites, and it is an error here.
+    """
+    from audit_core.tool_defects import validation_issues
+
+    return [
+        ValidationIssue(
+            severity=sev,
+            artefact="tool-defects.json",
+            path=msg.split(":", 1)[0],
+            message=msg.split(": ", 1)[-1],
+        )
+        for sev, msg in validation_issues(output_dir)
+    ]
+
+
 def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
     """A traceability row must not name an unimplemented scaffold as its PoC.
 
@@ -897,6 +926,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_invariants(output_dir)
         + _check_incompleteness_stamps(output_dir)
         + _check_scaffold_poc_paths(output_dir)
+        + _check_tool_defects(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (

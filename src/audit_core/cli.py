@@ -19,6 +19,8 @@ from audit_core.output_location import (
 )
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
+from audit_core.tool_defects import RERUN_STATES as _TOOL_DEFECT_RERUNS
+from audit_core.tool_defects import VERDICTS as _TOOL_DEFECT_VERDICTS
 
 #: What the help text calls the default location. (#3509)
 _SIBLING_HELP = _SIBLING_SUFFIX
@@ -523,6 +525,55 @@ def _cmd_phase_waive(args: argparse.Namespace) -> None:
     except ValueError as exc:
         sys.exit(f"error: {exc}")
     print(json.dumps(result, indent=2))
+
+
+def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import _now
+    from audit_core.tool_defects import (
+        ToolDefect,
+        framework_rev,
+        record_defect,
+        rerun_command,
+        validation_issues,
+    )
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+
+    def _split(values: list[str]) -> list[str]:
+        return [x.strip() for raw in values
+                for x in str(raw).split(",") if x.strip()]
+
+    changed = _split(args.file_changed)
+    defect = ToolDefect(
+        tool=args.tool,
+        phase=args.phase or "",
+        symptom=args.symptom,
+        diagnosis=args.diagnosis,
+        verdict=args.verdict,
+        filesChanged=changed,
+        regressionTest=args.regression_test or "",
+        rerun=args.rerun,
+        rerunVia=args.rerun_via or "",
+        artifactsInvalidated=_split(args.invalidated),
+        revBefore=args.rev_before or framework_rev(),
+        revAfter=framework_rev(),
+        # The CLI is a fresh interpreter, so THIS process is never stale. A
+        # long-lived MCP server elsewhere may well be, and only the caller
+        # knows whether one is attached.
+        serverRestartRequired=bool(changed) and args.mcp_server_running,
+        reportedBy=args.reported_by or "cli",
+        at=_now(),
+    )
+    record_defect(output_dir, defect)
+    print(json.dumps({
+        "recorded": defect.to_dict(),
+        "rerunCommand": " ".join(
+            rerun_command(args.tool, str(args.repo), str(output_dir))),
+        "issues": [{"severity": s, "message": m}
+                   for s, m in validation_issues(output_dir)],
+    }, indent=2))
 
 
 def _stamped(
@@ -8554,6 +8605,55 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_pwaive.set_defaults(func=_cmd_phase_waive)
+
+    p_tdefect = sub.add_parser(
+        "record-tool-defect",
+        help="Record an audit-core defect found (and fixed) while an audit ran, "
+             "so the run's two framework revisions are on the record",
+    )
+    p_tdefect.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tdefect.add_argument(
+        "--tool", required=True, help="The audit-core tool that was defective")
+    p_tdefect.add_argument(
+        "--symptom", required=True,
+        help="What was actually observed: the wrong output, verbatim where short")
+    p_tdefect.add_argument(
+        "--diagnosis", required=True,
+        help="The root cause in audit-core's own source, named concretely")
+    p_tdefect.add_argument("--phase", default="", help="Phase it was hit in")
+    p_tdefect.add_argument(
+        "--verdict", default="framework-defect",
+        choices=sorted(_TOOL_DEFECT_VERDICTS),
+        help="What the investigation concluded. Only framework-defect may "
+             "carry a code change")
+    p_tdefect.add_argument(
+        "--file-changed", action="append", default=[], metavar="PATH",
+        help="Source file the fix touched; repeatable or comma-separated")
+    p_tdefect.add_argument(
+        "--regression-test", default="",
+        help="The test that now pins the corrected behaviour")
+    p_tdefect.add_argument(
+        "--rerun", default="not-rerun", choices=sorted(_TOOL_DEFECT_RERUNS),
+        help="Whether the corrected tool was re-run, and what came back")
+    p_tdefect.add_argument(
+        "--rerun-via", default="", choices=["", "cli", "mcp"],
+        help="How it was re-run. Only `cli` proves the fix was exercised: an "
+             "`mcp` re-run inside a server started before the fix re-ran the "
+             "defect")
+    p_tdefect.add_argument(
+        "--invalidated", action="append", default=[], metavar="ARTIFACT",
+        help="Artifact written before the fix that is now stale; repeatable")
+    p_tdefect.add_argument("--rev-before", default="", help="Framework rev before")
+    p_tdefect.add_argument("--reported-by", default="", help="Who reported it")
+    p_tdefect.add_argument(
+        "--mcp-server-running", action="store_true",
+        help="An MCP server was up when the fix landed, so it holds the "
+             "pre-fix modules and must be restarted")
+    p_tdefect.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_tdefect.set_defaults(func=_cmd_record_tool_defect)
 
     p_tools = sub.add_parser(
         "tools",

@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 260 subcommands (260 core +
+The complete `audit-core` command surface: 261 subcommands (261 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -408,6 +408,7 @@ run hygiene. These are where a run usually starts and ends.
 | `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
+| `record-tool-defect` | none | Record an audit-core defect found (and fixed) while an audit ran (`--tool`, `--symptom`, `--diagnosis`, `--verdict`, `--file-changed`, `--rerun`, `--rerun-via`, `--invalidated`). Written by the `tool-debugger` agent; `validate` refuses to call the run clean until every fixed tool has been re-run. MCP: `record_tool_defect` |
 
 ---
 

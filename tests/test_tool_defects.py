@@ -1,0 +1,231 @@
+"""The mid-run framework-defect record, and the staleness trap under it.
+
+An audit that fixes audit-core while it runs produces artefacts from two
+framework versions. These tests pin the two things that keeps honest: the
+record itself, and the fact that the MCP server holding the pre-fix modules
+cannot be the thing that verifies the fix.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from audit_core.tool_defects import (
+    RERUN_STATES,
+    VERDICTS,
+    ToolDefect,
+    coverage_note,
+    load_defects,
+    record_defect,
+    rerun_command,
+    validation_issues,
+)
+
+
+def _fixed(**over) -> ToolDefect:
+    base = {
+        "tool": "value_flow_scan",
+        "phase": "p1",
+        "symptom": "valueCustody.ledgers: [] on a share-accounting contract",
+        "diagnosis": "the scalar decl regex requires a visibility keyword",
+        "verdict": "framework-defect",
+        "filesChanged": ["src/audit_core/phases/p1_fingerprinting/x.py"],
+        "regressionTest": "tests/test_x.py::test_bare_scalar",
+        "rerun": "clean",
+        "rerunVia": "cli",
+        "revBefore": "aaaaaaa",
+        "revAfter": "bbbbbbb",
+    }
+    base.update(over)
+    return ToolDefect(**base)
+
+
+class TestTheRecord:
+    def test_a_defect_round_trips(self, tmp_path):
+        record_defect(tmp_path, _fixed())
+        rows = load_defects(tmp_path)["defects"]
+        assert len(rows) == 1
+        assert rows[0]["tool"] == "value_flow_scan"
+        assert rows[0]["revBefore"] != rows[0]["revAfter"]
+
+    def test_defects_accumulate(self, tmp_path):
+        record_defect(tmp_path, _fixed())
+        record_defect(tmp_path, _fixed(tool="erc_compliance"))
+        assert [r["tool"] for r in load_defects(tmp_path)["defects"]] == [
+            "value_flow_scan", "erc_compliance"]
+
+    def test_a_missing_record_is_empty_not_an_error(self, tmp_path):
+        assert load_defects(tmp_path) == {"defects": []}
+        assert load_defects(None) == {"defects": []}
+
+    def test_a_corrupt_record_degrades(self, tmp_path):
+        (tmp_path / "tool-defects.json").write_text("{not json")
+        assert load_defects(tmp_path) == {"defects": []}
+
+    def test_a_clean_fix_raises_nothing(self, tmp_path):
+        record_defect(tmp_path, _fixed())
+        assert validation_issues(tmp_path) == []
+
+
+class TestTheGuardAgainstEditingACorrectTool:
+    """The failure mode a self-repairing pipeline invites: loosen a
+    zero-false-positive detector until the finding an agent expected appears."""
+
+    def test_a_non_defect_verdict_that_changed_source_is_an_error(self, tmp_path):
+        record_defect(tmp_path, _fixed(
+            verdict="target-property", rerun="not-rerun", rerunVia=""))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("must not be edited" in m for m in errors)
+
+    def test_a_target_property_verdict_with_no_edit_is_fine(self, tmp_path):
+        record_defect(tmp_path, _fixed(
+            verdict="target-property", filesChanged=[], regressionTest="",
+            rerun="not-rerun", rerunVia=""))
+        assert validation_issues(tmp_path) == []
+
+    def test_a_framework_defect_with_no_edit_is_a_contradiction(self, tmp_path):
+        record_defect(tmp_path, _fixed(filesChanged=[]))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("changed no source file" in m for m in errors)
+
+    @pytest.mark.parametrize("bad", ["fixed", "", "FRAMEWORK-DEFECT"])
+    def test_an_unknown_verdict_is_rejected(self, tmp_path, bad):
+        record_defect(tmp_path, _fixed(verdict=bad))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("unknown verdict" in m for m in errors)
+
+    def test_the_vocabularies_are_closed(self):
+        assert "framework-defect" in VERDICTS
+        assert "clean" in RERUN_STATES
+
+
+class TestAFixMustActuallyReachTheRun:
+    def test_a_fix_that_was_never_rerun_is_an_error(self, tmp_path):
+        record_defect(tmp_path, _fixed(rerun="not-rerun", rerunVia=""))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("never re-run" in m for m in errors)
+
+    def test_a_rerun_that_is_still_wrong_is_an_error(self, tmp_path):
+        record_defect(tmp_path, _fixed(rerun="still-wrong"))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("STILL wrong" in m for m in errors)
+
+    def test_a_fix_with_no_regression_test_warns(self, tmp_path):
+        record_defect(tmp_path, _fixed(regressionTest=""))
+        warns = [m for sev, m in validation_issues(tmp_path) if sev == "warning"]
+        assert any("regression test" in m for m in warns)
+
+    def test_an_invalidated_artifact_that_is_missing_warns(self, tmp_path):
+        record_defect(tmp_path, _fixed(
+            artifactsInvalidated=["p3_automated_triage/triage.json"]))
+        warns = [m for sev, m in validation_issues(tmp_path) if sev == "warning"]
+        assert any("triage.json" in m for m in warns)
+
+    def test_a_regenerated_artifact_does_not_warn(self, tmp_path):
+        (tmp_path / "p3_automated_triage").mkdir()
+        (tmp_path / "p3_automated_triage" / "triage.json").write_text("{}")
+        record_defect(tmp_path, _fixed(
+            artifactsInvalidated=["p3_automated_triage/triage.json"]))
+        assert validation_issues(tmp_path) == []
+
+
+class TestTheStaleServerTrap:
+    """The MCP server imported audit-core at startup, so a source edit does not
+    change what it executes. "Call the tool again" re-runs the DEFECT and hands
+    back an artefact that looks corrected only because the source is."""
+
+    def test_a_clean_rerun_through_a_stale_server_is_an_error(self, tmp_path):
+        record_defect(tmp_path, _fixed(
+            rerun="clean", rerunVia="mcp", serverRestartRequired=True))
+        errors = [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+        assert any("exercised the DEFECT" in m for m in errors)
+
+    def test_a_cli_rerun_through_a_stale_server_is_accepted(self, tmp_path):
+        """A fresh interpreter loads from disk, so the CLI re-run is real —
+        the server being stale is a separate (warned) problem."""
+        record_defect(tmp_path, _fixed(
+            rerun="clean", rerunVia="cli", serverRestartRequired=True))
+        assert not [m for sev, m in validation_issues(tmp_path) if sev == "error"]
+
+    def test_a_stale_server_warns_regardless_of_the_rerun(self, tmp_path):
+        record_defect(tmp_path, _fixed(
+            rerun="clean", rerunVia="cli", serverRestartRequired=True))
+        warns = [m for sev, m in validation_issues(tmp_path) if sev == "warning"]
+        assert any("Restart it" in m for m in warns)
+
+    def test_the_rerun_command_targets_the_cli_in_dash_case(self):
+        argv = rerun_command("value_flow_scan", "/repo", "/out")
+        assert argv[:3] == ["python", "-m", "audit_core.cli"]
+        assert argv[3] == "value-flow-scan"
+        assert argv[-2:] == ["--output-dir", "/out"]
+
+    def test_the_rerun_command_omits_an_absent_output_dir(self):
+        assert "--output-dir" not in rerun_command("validate", "/repo")
+
+
+class TestTheReportCarriesIt:
+    def test_a_fixed_run_states_it_ran_on_two_framework_versions(self, tmp_path):
+        record_defect(tmp_path, _fixed())
+        note = coverage_note(tmp_path)
+        assert "framework defect" in note
+        assert "value_flow_scan" in note
+        assert "more than one version of audit-core" in note
+
+    def test_an_unrerun_fix_is_named_in_the_note(self, tmp_path):
+        record_defect(tmp_path, _fixed(rerun="not-rerun", rerunVia=""))
+        assert "was not re-run clean" in coverage_note(tmp_path)
+
+    def test_a_run_with_no_defects_says_nothing(self, tmp_path):
+        assert coverage_note(tmp_path) == ""
+
+    def test_a_rejected_report_is_not_a_framework_change(self, tmp_path):
+        """A `target-property` verdict changed no code, so the run still used
+        one framework version and the report owes no caveat."""
+        record_defect(tmp_path, _fixed(
+            verdict="target-property", filesChanged=[], regressionTest="",
+            rerun="not-rerun", rerunVia=""))
+        assert coverage_note(tmp_path) == ""
+
+
+class TestValidateSurfacesIt:
+    def test_validate_reports_a_fix_that_was_never_rerun(self, tmp_path):
+        from audit_core.validate import _check_tool_defects
+
+        record_defect(tmp_path, _fixed(rerun="not-rerun", rerunVia=""))
+        issues = _check_tool_defects(tmp_path)
+        assert any(i.severity == "error" for i in issues)
+        assert all(i.artefact == "tool-defects.json" for i in issues)
+
+    def test_validate_is_quiet_with_no_record(self, tmp_path):
+        from audit_core.validate import _check_tool_defects
+
+        assert _check_tool_defects(tmp_path) == []
+
+
+class TestTheCliAndMcpSurfacesAgree:
+    def test_the_cli_subcommand_exists_and_writes_the_record(self, tmp_path):
+        from audit_core.cli import build_parser
+
+        parser = build_parser(include_packs=False)
+        args = parser.parse_args([
+            "record-tool-defect", str(tmp_path),
+            "--tool", "erc_compliance",
+            "--symptom", "graded a staking contract as a broken ERC-20",
+            "--diagnosis", "_INTERFACE_ANCHORS has no ERC-20 key",
+            "--verdict", "framework-defect",
+            "--file-changed", "src/audit_core/x.py",
+            "--regression-test", "tests/test_x.py::t",
+            "--rerun", "clean", "--rerun-via", "cli",
+            "--output-dir", str(tmp_path),
+        ])
+        args.func(args)
+        rows = json.loads((tmp_path / "tool-defects.json").read_text())["defects"]
+        assert rows[0]["tool"] == "erc_compliance"
+        assert rows[0]["rerunVia"] == "cli"
+
+    def test_the_mcp_tool_is_registered_in_the_core_group(self):
+        from audit_core import mcp_phases
+
+        assert mcp_phases.group_for("record_tool_defect", "Record a defect") == "core"
