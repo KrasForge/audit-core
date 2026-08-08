@@ -35,6 +35,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     Invariant,
     P4Verdicts,
     _augment_with_library,
+    _blank_sol,
     _contract_body,
     _ident,
     _primary_contract,
@@ -260,6 +261,24 @@ def _spec_block(
             f"// invariant {ident}()",
             f"//     {expr};",
         ], False
+    # "No machine-checkable expression was available" is the wrong sentence
+    # when one WAS authored and this backend could not lower it: it tells the
+    # reader the property is outstanding, and they redo work that is done. Say
+    # which of the two it is. (#3654)
+    authored = str(getattr(inv, "expression", "") or "").strip()
+    if authored:
+        return [
+            f"// UNLOWERED INVARIANT: {desc or _cvl_safe(inv.id)}",
+            "// An expression WAS authored, and this generator could not lower",
+            "// it to CVL. It is reproduced below so the property is not lost:",
+            *[f"//   {line}" for line in authored.splitlines()[:6]],
+            "// Left commented out deliberately: a rule body that asserts a",
+            "// tautology is discharged by the prover and reported as a PASS,",
+            "// which counts an unwritten property as a proven one.",
+            f"// rule {ident}() {{",
+            "//     assert <the CVL form of the above>;",
+            "// }",
+        ], False
     return [
         f"// UNENCODED INVARIANT: {desc or _cvl_safe(inv.id)}",
         "// No machine-checkable expression was available. Write the assertion,",
@@ -408,17 +427,64 @@ def _public_state_getters(
     return out
 
 
+#: `function name(...)` — the head of a definition, wherever it sits.
+_FN_HEAD_RE = re.compile(r"\bfunction\s+([A-Za-z_]\w*)\s*\(")
+
+#: Reading any of these makes a function environment-dependent, so `envfree`
+#: is a lie about it.
+_ENV_READ_RE = re.compile(r"\b(?:block|msg|tx)\s*\.")
+
+
+def env_reading_functions(source_text: str) -> frozenset[str]:
+    """Names whose body reads ``block.`` / ``msg.`` / ``tx.``. Pure. (#3655)
+
+    `certora_prep` declared every `view` getter `envfree` and appended its own
+    warning that this may be wrong, instead of checking the body it already had
+    in hand. Certora's `envfreeFuncsStaticCheck` is a hard gate that runs BEFORE
+    rule verification, so one wrong `envfree` costs the whole spec rather than
+    one rule -- and a `// TODO` that has to be actioned before the tool that
+    wrote it can start is not a note to a human, it is a defect.
+
+    Conservative in the safe direction: a false positive here costs nothing (the
+    rule takes an `env` argument), a false negative aborts the prover.
+    """
+    if not isinstance(source_text, str) or not source_text:
+        return frozenset()
+    text = _blank_sol(source_text)
+    out: set[str] = set()
+    for m in _FN_HEAD_RE.finditer(text):
+        open_brace = text.find("{", m.end())
+        if open_brace < 0:
+            continue
+        # A `;` before the brace means this is a declaration, not a definition.
+        if ";" in text[m.end():open_brace]:
+            continue
+        depth, end = 0, len(text)
+        for i in range(open_brace, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if _ENV_READ_RE.search(text[open_brace:end]):
+            out.add(m.group(1))
+    return frozenset(out)
+
+
 def _methods_block(
     entry_points: list[EntryPoint],
     enums: frozenset[str] | set[str] = frozenset(),
+    source_text: str = "",
 ) -> tuple[list[str], set[str]]:
     """``(lines, declared)`` — the CVL ``methods`` block and the names in it.
 
     Zero-arg *and* arg-taking getters are declared with their real return
     types. ``pure`` getters are provably env-independent and marked ``envfree``.
-    ``view`` getters are marked ``envfree`` too (invariant expressions call them
-    bare, which requires it) but flagged with a TODO since a view function may
-    read ``block.*``/``msg.*``; drop ``envfree`` there if it does.
+    A ``view`` getter is marked ``envfree`` only when its body does NOT read
+    ``block.``/``msg.``/``tx.`` -- see :func:`env_reading_functions`. One that
+    does is declared without it, with the reason in band.
 
     Every type is gated through :func:`cvl_type` first, and a getter carrying a
     type CVL cannot name is DROPPED with an in-band comment rather than declared
@@ -432,6 +498,7 @@ def _methods_block(
     getters = [ep for ep in entry_points if ep.mutability in ("view", "pure")]
     if not getters:
         return [], set()
+    env_readers = env_reading_functions(source_text)
     lines = ["methods {"]
     declared: set[str] = set()
     dropped = 0
@@ -452,17 +519,29 @@ def _methods_block(
                 "it by hand."
             )
             continue
+        envfree = ep.name not in env_readers
         decl = (
-            f"    function {ep.name}({params}) external {returns} envfree;"
+            f"    function {ep.name}({params}) external {returns}"
+            + (" envfree;" if envfree else ";")
         )
         declared.add(ep.name)
         notes = []
         if not ep.return_types:
             notes.append("confirm return type")
-        if ep.mutability == "view":
-            notes.append("drop envfree if it reads block/msg env")
+        if not envfree:
+            notes.append(
+                "NOT envfree: the body reads block/msg/tx, and "
+                "envfreeFuncsStaticCheck aborts the prover before any rule "
+                "runs. Rules calling it take an env argument")
+        elif ep.mutability == "view" and not source_text:
+            # No body to read, so this is the old optimistic guess and it is
+            # labelled as one. A `pure` getter needs no caveat: the compiler
+            # already proves it env-independent.
+            notes.append(
+                "TODO: no source was available to check; drop envfree if it "
+                "reads block/msg env")
         if notes:
-            decl += "  // TODO: " + "; ".join(notes)
+            decl += "  // " + "; ".join(notes)
         lines.append(decl)
     lines.append("}")
     if dropped:
@@ -510,7 +589,7 @@ def generate_cvl_spec(
         "// OUT. Do not 'complete' one with a tautology: the prover discharges it",
         "// and reports a PASS, which counts an unwritten property as proven.",
     ]
-    methods, declared_names = _methods_block(eps, enums)
+    methods, declared_names = _methods_block(eps, enums, source_text)
     if methods:
         lines.append("")
         lines += methods

@@ -15,7 +15,7 @@ Also invocable via the ``integration-packs-scan`` CLI command and MCP tool.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from audit_core.models import IntegrationHazard
@@ -519,3 +519,141 @@ def run_integration_packs_scan(
             "hazardProtocols": hazard_protocols,
         },
     }
+
+
+# ── the callback surface, recoverable from bytecode alone (#3635) ──────────
+#
+# The hazard packs above are regex over `.sol`, so a bytecode-only target gets
+# none of this knowledge — and composability is precisely where the source is
+# missing. But one half of it needs no source at all: the presence of a
+# well-known CALLBACK selector in a deployed dispatcher is a hard signal that
+# this contract is a callee in somebody else's control flow. The caller is
+# untrusted by default, and every one of these needs caller verification.
+#
+# Keyed by SIGNATURE, not by hex: the selector is derived, so a typo produces a
+# selector that matches nothing rather than one that silently matches the wrong
+# function. Kept in this module, beside the packs, so the two bodies of
+# integration knowledge cannot drift apart.
+
+@dataclass(frozen=True)
+class CallbackEntry:
+    """One inbound callback and what composing into it obliges you to check."""
+
+    signature: str
+    integration: str
+    requiredGuard: str
+    risk: str          # critical | high | medium | low
+    #: Phase-4 review lanes this callback puts on the target, whatever the
+    #: source scan concluded.
+    lanes: tuple[str, ...] = ()
+    #: Whether the derived selector has been checked against the published
+    #: canonical value. An entry whose signature is subtly wrong yields a
+    #: selector that matches NOTHING — a silent hole in a table that reads as
+    #: complete — so the unverified ones are counted and reported rather than
+    #: left to look like coverage. (#3635)
+    verified: bool = True
+
+
+_CALLER_IS_POOL = "verify msg.sender is the canonical pool for the claimed pair"
+_CALLER_IS_LENDER = "verify msg.sender is the expected lender, and that this " \
+                    "contract initiated the loan"
+
+CALLBACK_ENTRIES: tuple[CallbackEntry, ...] = (
+    # Uniswap v2/v3 pay-back callbacks: an unauthenticated caller invokes them
+    # with a forged amount-owed and the contract pays out.
+    CallbackEntry("uniswapV2Call(address,uint256,uint256,bytes)",
+                  "uniswap v2 flash swap", _CALLER_IS_POOL, "critical",
+                  ("reentrancy-composition-reviewer", "oracle-pricing-reviewer")),
+    CallbackEntry("uniswapV3SwapCallback(int256,int256,bytes)",
+                  "uniswap v3 swap", _CALLER_IS_POOL, "critical",
+                  ("reentrancy-composition-reviewer", "oracle-pricing-reviewer")),
+    CallbackEntry("uniswapV3MintCallback(uint256,uint256,bytes)",
+                  "uniswap v3 mint", _CALLER_IS_POOL, "critical",
+                  ("reentrancy-composition-reviewer",)),
+    CallbackEntry("uniswapV3FlashCallback(uint256,uint256,bytes)",
+                  "uniswap v3 flash", _CALLER_IS_POOL, "critical",
+                  ("reentrancy-composition-reviewer",)),
+    # Uniswap v4 hooks run INSIDE the PoolManager's control flow.
+    # The v4 hook encodings depend on the released PoolKey / SwapParams struct
+    # layout, which is not verified here — so they are marked, and the run
+    # reports how much of the table is unverified rather than presenting a
+    # possibly-inert entry as coverage.
+    CallbackEntry("beforeSwap(address,(address,address,uint24,int24,address),"
+                  "(bool,int256,uint160),bytes)",
+                  "uniswap v4 hook",
+                  "verify msg.sender is the PoolManager", "critical",
+                  ("reentrancy-composition-reviewer", "mev-ordering-reviewer"),
+                  verified=False),
+    CallbackEntry("afterSwap(address,(address,address,uint24,int24,address),"
+                  "(bool,int256,uint160),int256,bytes)",
+                  "uniswap v4 hook",
+                  "verify msg.sender is the PoolManager", "critical",
+                  ("reentrancy-composition-reviewer", "mev-ordering-reviewer"),
+                  verified=False),
+    # Flash-loan callbacks.
+    CallbackEntry("onFlashLoan(address,address,uint256,uint256,bytes)",
+                  "ERC-3156 flash lender", _CALLER_IS_LENDER, "critical",
+                  ("reentrancy-composition-reviewer", "accounting-reviewer")),
+    CallbackEntry("executeOperation(address[],uint256[],uint256[],address,bytes)",
+                  "aave flash loan", _CALLER_IS_LENDER, "critical",
+                  ("reentrancy-composition-reviewer", "accounting-reviewer")),
+    CallbackEntry("receiveFlashLoan(address[],uint256[],uint256[],bytes)",
+                  "balancer flash loan", _CALLER_IS_LENDER, "critical",
+                  ("reentrancy-composition-reviewer", "accounting-reviewer")),
+    # Token-transfer callbacks: the classic reentrancy window.
+    CallbackEntry("onERC721Received(address,address,uint256,bytes)",
+                  "ERC-721 safeTransfer",
+                  "treat the caller as untrusted; do not trust the token "
+                  "address or the tokenId without checking", "high",
+                  ("reentrancy-composition-reviewer",)),
+    CallbackEntry("onERC1155Received(address,address,uint256,uint256,bytes)",
+                  "ERC-1155 safeTransfer",
+                  "treat the caller as untrusted", "high",
+                  ("reentrancy-composition-reviewer",)),
+    CallbackEntry("onERC1155BatchReceived(address,address,uint256[],uint256[],bytes)",
+                  "ERC-1155 batch safeTransfer",
+                  "treat the caller as untrusted", "high",
+                  ("reentrancy-composition-reviewer",)),
+    CallbackEntry("tokensReceived(address,address,address,uint256,bytes,bytes)",
+                  "ERC-777 hook",
+                  "the hook fires DURING the transfer, before balances settle: "
+                  "assume reentrancy", "critical",
+                  ("reentrancy-composition-reviewer",)),
+    # Account abstraction: the EntryPoint calls you.
+    CallbackEntry("validateUserOp((address,uint256,bytes,bytes,uint256,uint256,"
+                  "uint256,uint256,uint256,bytes,bytes),bytes32,uint256)",
+                  "ERC-4337 account",
+                  "verify msg.sender is the canonical EntryPoint", "critical",
+                  ("account-abstraction-reviewer", "access-control-reviewer")),
+    CallbackEntry("validatePaymasterUserOp((address,uint256,bytes,bytes,uint256,"
+                  "uint256,uint256,uint256,uint256,bytes,bytes),bytes32,uint256)",
+                  "ERC-4337 paymaster",
+                  "verify msg.sender is the canonical EntryPoint, and bound "
+                  "what you will pay for", "critical",
+                  ("account-abstraction-reviewer",)),
+)
+
+
+def callback_selector_table() -> dict[str, CallbackEntry]:
+    """``{selector_hex: entry}`` for every known inbound callback. Pure.
+
+    Derived from the signatures at call time rather than stored as hex, so a
+    typo yields a selector that matches nothing instead of one that silently
+    matches somebody else's function.
+    """
+    from audit_core.keccak import function_selector
+
+    return {f"0x{function_selector(e.signature)}": e for e in CALLBACK_ENTRIES}
+
+
+def match_callback_selectors(selectors: object) -> list[CallbackEntry]:
+    """The known callbacks among *selectors*, in table order. Pure. (#3635)
+
+    *selectors* is any iterable of `0x`-prefixed 4-byte hex strings — the shape
+    `_extract_dispatcher_selectors` already produces from deployed bytecode.
+    """
+    if not isinstance(selectors, (list, tuple, set, frozenset)):
+        return []
+    have = {str(s).strip().lower() for s in selectors}
+    table = callback_selector_table()
+    return [e for sel, e in table.items() if sel in have]

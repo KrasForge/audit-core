@@ -29,8 +29,30 @@ class TestProperties:
         assert "enabled(deposit) or enabled(withdraw)" in p.formula
 
     def test_no_deadlock_empty(self):
+        """No actions is an UNANSWERED question, not a deadlock.
+
+        This used to emit `always(false)` — a property that always fails — so a
+        run that extracted no actions reported the protocol deadlocked on the
+        strength of having found nothing. That is the vacuous-pass problem with
+        its sign flipped, and it is worse: it manufactures a violation. (#3641)
+        """
         p = no_deadlock([])
-        assert "always(false)" in p.formula
+        assert p.uncheckable
+        assert "always(false)" not in p.formula
+
+    def test_no_deadlock_drops_actions_the_spec_does_not_declare(self):
+        """`enabled(<name the spec never declares>)` is a QNT404, and Quint
+        aborts the whole module on the first error. (#3641)"""
+        p = no_deadlock(["mint", "getMetadata"], declared={"mint", "init"})
+        assert "enabled(mint)" in p.formula
+        assert "getMetadata" not in p.formula
+        assert "getMetadata" in p.description  # the drop is stated
+        assert not p.uncheckable
+
+    def test_no_deadlock_is_uncheckable_when_nothing_intersects(self):
+        p = no_deadlock(["getMetadata"], declared={"init", "step"})
+        assert p.uncheckable
+        assert "enabled(" not in p.formula
 
     def test_eventually_reaches(self):
         p = eventually_reaches("settled")

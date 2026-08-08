@@ -95,6 +95,15 @@ _OPERATORS = ["AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"]
 # always reported (never a silent truncation).
 _DEFAULT_MAX_PER_FILE = 40
 
+# The TOTAL plan budget. The per-file cap was the only control, so the budget
+# scaled WITH file count and the smallest target got the smallest sample: a
+# one-file contract had 179 candidates truncated to 40 (78% dropped) while a
+# 100-file target got a 4,000-mutant plan from the same default. The effective
+# per-file cap is now `max(_DEFAULT_MAX_PER_FILE, budget // files)`, which
+# leaves a large target exactly where it was and lifts a single-file target to
+# the whole budget. (#3660)
+_DEFAULT_TOTAL_BUDGET = 400
+
 # ── Static mutation-plan generation ──────────────────────────────────────
 
 # Arithmetic binary operators (spaced, to avoid ++, +=, //, /*, unary -).
@@ -289,9 +298,21 @@ def _blank_block_comments(text: str) -> str:
 
 
 def _generate_plan(
-    repo: Path, sol_files: list[str], max_per_file: int,
+    repo: Path, sol_files: list[str], max_per_file: int | None,
+    total_budget: int = _DEFAULT_TOTAL_BUDGET,
 ) -> tuple[list[Mutant], list[TruncatedFile]]:
-    """Generate candidate mutants for every in-scope file, capped per file."""
+    """Generate candidate mutants for every in-scope file, capped per file.
+
+    ``max_per_file=None`` means "no explicit cap": derive one from the total
+    budget so the per-file default does not make a single-file target the
+    worst-served case. An explicit cap always wins -- a caller that asked for 3
+    gets 3.
+    """
+    if max_per_file is None:
+        max_per_file = (
+            max(_DEFAULT_MAX_PER_FILE, total_budget // len(sol_files))
+            if sol_files and total_budget > 0 else _DEFAULT_MAX_PER_FILE
+        )
     mutants: list[Mutant] = []
     truncated: list[TruncatedFile] = []
     counter = 0
@@ -639,7 +660,7 @@ def run_mutation_testing(
     scope: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
-    max_per_file: int = _DEFAULT_MAX_PER_FILE,
+    max_per_file: int | None = None,
     max_mutants: int = DEFAULT_MAX_MUTANTS,
     run_campaign: bool = False,
 ) -> dict:
@@ -782,6 +803,18 @@ def run_mutation_testing(
             f"Install vertigo / gambit / universalmutator to score the suite."
         )
 
+    # The truncation was recorded only inside `truncatedFiles`, which nothing
+    # surfaces. A reader of `totalMutants` saw a 40-mutant plan and no sign that
+    # 78% of the candidates had been dropped by a per-file default. (#3660)
+    dropped_total = sum(t.dropped for t in truncated)
+    if dropped_total:
+        notes = (notes + ". " if notes else "") + (
+            f"the plan was truncated: {dropped_total} of "
+            f"{len(mutants) + dropped_total} candidate mutant(s) dropped by the "
+            f"per-file cap, in line order. Adequacy is measured against the "
+            f"{len(mutants)} that remain"
+        )
+
     result = MutationResults(
         engine=engine,
         engineAvailable=available,
@@ -793,6 +826,7 @@ def run_mutation_testing(
         ],
         operators=list(_OPERATORS),
         totalMutants=len(mutants),
+        candidateMutants=len(mutants) + sum(t.dropped for t in truncated),
         killed=counts["killed"],
         survived=counts["survived"],
         timeout=counts["timeout"],

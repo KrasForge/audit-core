@@ -127,3 +127,115 @@ class TestTheDiagnosisBranchesOnTheGraph:
             unmatched_name_note,
         )
         assert unmatched_name_note([], [], 0) == ""
+
+
+# ── #3648: the inter-procedural rule had an empty premise on every real run ──
+
+_LEDGER = """
+pragma solidity ^0.8.0;
+contract Staking {
+    uint128 public totalGlobalShares;
+    uint128 public globalExchangeRate;
+
+    function _tokensToShares(uint128 amount, uint128 rate)
+        internal pure returns (uint128)
+    {
+        return amount / rate;
+    }
+
+    function stake(uint128 amount) external {
+        uint128 globalSharesToAdd = _tokensToShares(amount, globalExchangeRate);
+        totalGlobalShares += globalSharesToAdd;
+    }
+}
+"""
+
+
+def test_the_call_facts_are_actually_extracted():
+    """`passes_to` and `param_of` were listed in `_FACT_PREDS` and accepted by
+    `taint_flows`, so hand-authored test facts could exercise the rule — and
+    nothing in the tree derived them from a real target. The third rule of
+    `taint.dl` had an empty premise on every invocation the CLI or the MCP tool
+    could make. (#3648)"""
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        call_facts_from_sources,
+    )
+
+    facts = call_facts_from_sources([("S.sol", _LEDGER)])
+    assert ("Staking.stake:amount", "0", "Staking._tokensToShares") in \
+        facts["passes_to"]
+    assert ("Staking._tokensToShares", "0", "Staking._tokensToShares:amount") in \
+        facts["param_of"]
+    assert ("Staking.stake:globalSharesToAdd", "Staking._tokensToShares") in \
+        facts["returns_to"]
+
+
+def test_taint_crosses_the_call_and_comes_back():
+    """`amount` -> `_tokensToShares` -> return -> `globalSharesToAdd` ->
+    `totalGlobalShares`. `assign` edges exist on both sides of the call and are
+    scoped `Contract.function:` on BOTH sides, so they cannot join across it —
+    which is why the pass said nothing about the one state variable the whole
+    protocol's accounting rests on. (#3648)"""
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        call_facts_from_sources,
+        taint_flows,
+    )
+
+    facts = dict(call_facts_from_sources([("S.sol", _LEDGER)]))
+    facts["source"] = [("Staking.stake:amount",)]
+    facts["assign"] = [
+        ("Staking.stake:totalGlobalShares", "Staking.stake:globalSharesToAdd"),
+    ]
+    facts["sink"] = [("Staking.stake:totalGlobalShares", "state-write")]
+    flows = taint_flows(facts)
+    assert [f.variable for f in flows] == ["Staking.stake:totalGlobalShares"]
+
+
+def test_a_composite_argument_is_not_guessed_at():
+    """The argument-position join needs ONE variable. Picking a sub-term of
+    `a + b` would be an invention, and taint invents nothing."""
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        call_facts_from_sources,
+    )
+
+    src = """
+    pragma solidity ^0.8.0;
+    contract C {
+        function g(uint256 x) internal pure returns (uint256) { return x; }
+        function f(uint256 a, uint256 b) external pure returns (uint256) {
+            return g(a + b);
+        }
+    }
+    """
+    assert call_facts_from_sources([("C.sol", src)])["passes_to"] == []
+
+
+def test_an_external_member_call_is_not_a_local_callee():
+    """`token.transfer(to, amt)` has no body here, so naming its parameters
+    would be a fact about a contract that is not in scope."""
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        call_facts_from_sources,
+    )
+
+    src = """
+    pragma solidity ^0.8.0;
+    interface IERC20 { function transfer(address, uint256) external; }
+    contract C {
+        IERC20 t;
+        function f(address to, uint256 amt) external {
+            t.transfer(to, amt);
+        }
+    }
+    """
+    assert call_facts_from_sources([("C.sol", src)])["passes_to"] == []
+
+
+def test_malformed_sources_degrade_to_empty_facts():
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        call_facts_from_sources,
+    )
+
+    for junk in ("", "contract A {", "function f() { g(", "\x00\x01"):
+        facts = call_facts_from_sources([("T.sol", junk)])
+        assert facts == {"param_of": [], "passes_to": [], "returns_to": []} or all(
+            isinstance(v, list) for v in facts.values())

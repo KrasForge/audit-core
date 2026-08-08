@@ -751,8 +751,22 @@ def generate_scenario_harnesses(
     _log(f"Loaded {len(artifacts)} prior artifacts")
 
     scenarios: list[HarnessScenario] = []
+    # Per-generator counts. This is an INTRA-phase dependency the phase-order
+    # gate does not model: the generator sits inside p2 and consumes p2
+    # siblings, via a glob with no declared precondition. Run before the
+    # producers it reads, it emitted `0 harness scenario(s) from 9 artifact(s)`
+    # with empty notes and no skippedReason -- and the p5 seeded-fuzzing lane it
+    # feeds silently never existed. Re-running the same code against the
+    # finished directory yields 40 scenarios. `0 scenarios because 6 of 8 inputs
+    # were absent` is a different statement from `0 scenarios`. (#3659)
+    by_generator: list[dict] = []
     for gen in _GENERATORS:
-        scenarios.extend(gen(artifacts, inp))
+        produced = list(gen(artifacts, inp))
+        by_generator.append({
+            "generator": getattr(gen, "__name__", "").removeprefix("_gen_from_"),
+            "scenarios": len(produced),
+        })
+        scenarios.extend(produced)
     # Apply the focus-category filter centrally so it governs all generators,
     # not only liveness. (#993)
     if inp.focusCategories:
@@ -764,10 +778,25 @@ def generate_scenario_harnesses(
     if errors:
         summary = f"{summary}; {len(errors)} validation error(s)"
 
+    silent = [row["generator"] for row in by_generator if not row["scenarios"]]
+    skipped_reason = ""
+    if not scenarios:
+        skipped_reason = (
+            f"no generator found input: {len(silent)} of {len(by_generator)} "
+            f"read nothing from the {len(artifacts)} p2 artifact(s) available "
+            f"when this ran ({', '.join(silent[:8])}"
+            + (" ..." if len(silent) > 8 else "")
+            + "). This is a zero BY ABSENCE, not a target with no scenarios: "
+            "re-run after the p2 producers this consumes have written theirs"
+        )
+
     report = ScenarioHarnessReport(
         scenarios=scenarios,
         validationErrors=errors,
         summary=summary,
+        byGenerator=by_generator,
+        skippedReason=skipped_reason,
+        degraded=bool(skipped_reason),
         notes=inp.notes,
     )
 

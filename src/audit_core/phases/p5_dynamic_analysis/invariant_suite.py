@@ -62,6 +62,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_bindings import (
 from audit_core.phases.p5_dynamic_analysis.invariant_families import IERC20_LIKE
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     DischargeGate,
+    _blank_sol,
     _contract_body,
     gate_on_discharge,
 )
@@ -101,6 +102,26 @@ _UNSUPPORTED_NOTATION: tuple[tuple[str, str], ...] = (
 
 #: A bare identifier, so a rebind can find the ones that name a target member.
 _BARE_IDENT_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)")
+
+#: Solidity's reserved and keyword vocabulary. A binder named from one of these
+#: is not a fixture variable, it is a `solc` error — `Error (2314): Expected
+#: identifier but got reserved keyword 'after'` — and one of them anywhere in
+#: the file costs every property in it. Emitting the declaration and finding
+#: out at `solc` is the wrong order. (#3653)
+_SOLIDITY_RESERVED = frozenset({
+    "abstract", "after", "alias", "anonymous", "apply", "as", "assembly",
+    "auto", "break", "byte", "case", "catch", "constructor", "continue",
+    "contract", "copyof", "days", "default", "define", "delete", "do", "else",
+    "enum", "ether", "event", "external", "fallback", "final", "finney", "for",
+    "from", "function", "gwei", "hex", "hours", "if", "immutable", "implements",
+    "import", "in", "indexed", "inline", "interface", "internal", "is", "let",
+    "library", "macro", "mapping", "match", "minutes", "modifier", "mutable",
+    "new", "null", "of", "override", "partial", "private", "promise", "public",
+    "pure", "receive", "reference", "relocatable", "return", "returns",
+    "revert", "sealed", "seconds", "sizeof", "static", "struct", "supports",
+    "switch", "szabo", "throw", "try", "typedef", "typeof", "unchecked",
+    "using", "var", "view", "virtual", "weeks", "wei", "while", "years",
+})
 #: Words that look like identifiers but are Solidity syntax, never members.
 _NOT_A_MEMBER = frozenset({
     "address", "uint", "uint256", "int", "int256", "bool", "bytes", "bytes32",
@@ -396,9 +417,25 @@ def free_bindings(
     for m in _ACTOR_ARG_RE.finditer(expr):
         forced_address.add(m.group(1))
 
-    for m in _BARE_IDENT_RE.finditer(expr):
+    # The identifier scan runs over CODE, not prose. Every authored property
+    # carries English inside its `assert*` message and its
+    # `vm.expectRevert('...')` reason, and tokenising the whole string turned
+    # each of those words into a fixture binding: on one real target, 233
+    # binders of which 210 occurred ONLY inside string literals, seven of them
+    # Solidity reserved words. The unit did not parse, no subset of it parsed —
+    # the compile-isolation search drops offending PROPERTIES while the bad
+    # binders are the union over all kept ones — and all 55 encoded properties
+    # were lost.
+    #
+    # `_blank_sol` is length-preserving, so `expr[m.end():]` below still indexes
+    # the original text. This is the same lesson `gas_dos_testing` learned at
+    # #2263: the generator knows the difference between code and prose
+    # everywhere else it looks. (#3653, root cause of #3484)
+    code = _blank_sol(expr)
+
+    for m in _BARE_IDENT_RE.finditer(code):
         name = m.group(1)
-        if not name or name in known:
+        if not name or name in known or name in _SOLIDITY_RESERVED:
             continue
         # A capitalised name is a contract, interface or library; the shell
         # resolves an import for it rather than declaring a variable.

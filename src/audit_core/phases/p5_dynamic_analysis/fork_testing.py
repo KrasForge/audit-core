@@ -115,12 +115,32 @@ def _bound_addresses(scope: dict, deployment_set: dict | None) -> list[BoundAddr
     return out
 
 
+def _has_oracle_risk(value_flow: object) -> bool:
+    """Whether ANY oracle-risk list actually has an entry. Pure. (#3657)
+
+    `models.OracleRisks` is a dataclass of eight lists, serialised
+    unconditionally, so the block is present-and-empty on every target and
+    truthiness answers "is the field there", not "did we find anything".
+    """
+    risks = value_flow.get("oracleRisks") if isinstance(value_flow, dict) else None
+    return isinstance(risks, dict) and any(risks.values())
+
+
 def _scenarios(value_flow: dict, bound: list[BoundAddress]) -> list[ForkScenario]:
     scenarios: list[ForkScenario] = []
     text = json.dumps(value_flow).lower()
     roles = {b.role for b in bound}
 
-    if "oracle" in roles or value_flow.get("oracleRisks"):
+    # `oracleRisks` is a dataclass with eight LIST fields, serialised
+    # unconditionally, so the value is always a dict with eight keys and
+    # `bool(...)` is always True. The `or` branch therefore always fired, and a
+    # delegated-PoS staking contract with no price feed at all got an invented
+    # oracle-staleness scenario as the ONLY entry in its artifact — with
+    # `target: "the price oracle"`, the fallback string reached because no
+    # bound address has role `oracle`. The tool had already established there
+    # is no oracle and invented one anyway. `automated_monitoring` (#1236) is
+    # the reference implementation. (#3657)
+    if "oracle" in roles or _has_oracle_risk(value_flow):
         target = next((b.name for b in bound if b.role == "oracle"), "the price oracle")
         scenarios.append(ForkScenario(
             kind="oracle-staleness", target=target,

@@ -572,3 +572,126 @@ class TestTheGradedLedgerIsChecked:
         issues = [i for i in res["issues"] if "triaged-findings" in i["artefact"]]
         assert any(i["severity"] == "warning"
                    and "canonical spelling" in i["message"] for i in issues)
+
+
+# ── #3658: a correct N/A reported as a validation failure ───────────────────
+
+
+def test_a_not_applicable_artifact_with_a_stamp_is_not_an_error(tmp_path):
+    """The incompleteness backstop treated EVERY surviving stamp as an error,
+    with no exemption. On a target with no cross-chain surface at all,
+    `bridge_contracts` correctly concluded "not applicable" -- and `validate`
+    reported that conclusion as a defect. The two "missing" upstream artifacts
+    are missing BECAUSE the target has no cross-chain surface, which is the
+    same fact that produced the N/A. An operator who sees `validate` flag a
+    correct N/A learns to discount `validate`. (#3658)"""
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "bridge-interface-contracts.json").write_text(json.dumps({
+        "status": "not-applicable", "channel": 0, "pairs": 0, "findings": 0,
+        "residualTrustAssumptions": 0,
+        "skippedReason": "no cross-chain packet fields on record",
+        "incomplete": {
+            "phase": "bridge_contracts",
+            "missingUpstream": ["p2_threat_modeling/message-lifecycle.json"],
+        },
+    }))
+    issues = _check_incompleteness_stamps(tmp_path)
+    assert not [i for i in issues if i.severity == "error"]
+    assert [i.severity for i in issues] == ["info"]
+
+
+def test_a_stamped_artifact_that_asserts_content_is_still_an_error(tmp_path):
+    """The backstop keeps its teeth: a degraded run can be finished, but never
+    reported as clean. The exemption is only for a producer that built nothing.
+    """
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "bridge-interface-contracts.json").write_text(json.dumps({
+        "status": "not-applicable", "pairs": 0, "findings": 3,
+        "incomplete": {"phase": "bridge_contracts",
+                       "missingUpstream": ["p2_threat_modeling/x.json"]},
+    }))
+    errors = [i for i in _check_incompleteness_stamps(tmp_path)
+              if i.severity == "error"]
+    assert errors
+
+
+def test_a_run_status_with_a_stamp_is_still_an_error(tmp_path):
+    import json
+
+    from audit_core.validate import _check_incompleteness_stamps
+
+    d = tmp_path / "p5_dynamic_analysis"
+    d.mkdir(parents=True)
+    (d / "x.json").write_text(json.dumps({
+        "status": "run", "pairs": 0,
+        "incomplete": {"phase": "x", "missingUpstream": ["y.json"]},
+    }))
+    assert [i.severity for i in _check_incompleteness_stamps(tmp_path)] == ["error"]
+
+
+# ── #3665: a contradiction filed against an artifact that does not exist ────
+
+
+def test_a_contradiction_names_the_artifact_the_record_came_from(tmp_path):
+    """`_check_claim_contradictions` reads findings from a union of three
+    artifacts (p7, p6, p4) and filed every hit against a hardcoded
+    `p7_severity_triage/triaged-findings.json`. On a run that has not reached
+    p7 the operator gets a warning pointing at a file that does not exist,
+    about a record that lives in p4 -- and the first thing an operator does is
+    open the named artifact. The check is right; the attribution made it
+    unactionable. (#3665)"""
+    import json
+
+    from audit_core.validate import validate_audit_output
+
+    d = tmp_path / "p4_manual_review"
+    d.mkdir(parents=True)
+    (d / "findings.json").write_text(json.dumps({"findings": [{
+        "id": "F-016",
+        "title": "the withdraw path cannot underflow",
+        "file": "contracts/V.sol", "line": 40,
+        "description": "the guard makes underflow unreachable, so this is safe",
+    }]}))
+    (d / "refutations.json").write_text(json.dumps({"verdicts": [{
+        "claimId": "F-016", "verdict": "refuted",
+        "file": "contracts/V.sol", "line": 40,
+        "pocStatus": "passing",
+        "rationale": "the PoC reaches the path at contracts/V.sol:40",
+    }]}))
+    res = validate_audit_output(tmp_path)
+    hits = [i for i in res["issues"]
+            if str(i["path"]).startswith("contradiction[")]
+    for hit in hits:
+        assert hit["artefact"] != "p7_severity_triage/triaged-findings.json"
+        assert (tmp_path / hit["artefact"]).exists(), hit["artefact"]
+
+
+def test_no_validation_issue_names_an_absent_artifact(tmp_path):
+    """The cheap general guard: an issue whose artifact is not on disk cannot
+    be acted on, whatever the check that raised it."""
+    import json
+
+    from audit_core.validate import validate_audit_output
+
+    d = tmp_path / "p4_manual_review"
+    d.mkdir(parents=True)
+    (d / "findings.json").write_text(json.dumps({"findings": []}))
+    res = validate_audit_output(tmp_path)
+    for issue in res["issues"]:
+        artefact = str(issue["artefact"])
+        if not artefact or "/" not in artefact:
+            continue
+        # A "missing artefact" issue names the file it is about, by design.
+        if "not found" in str(issue["message"]) or "missing" in str(issue["message"]):
+            continue
+        assert (tmp_path / artefact).exists(), f"{artefact}: {issue['message']}"

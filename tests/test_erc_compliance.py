@@ -302,16 +302,53 @@ def test_conformance_inherited_base_not_false_flagged():
     assert "inherit" in conf.detail.lower()
 
 
-def test_conformance_standalone_incomplete_still_flagged():
+def test_conformance_standalone_incomplete_is_withheld_not_guessed():
+    """A contract declaring NO ERC-721 selector and inheriting nothing is a
+    consumer, so the diff is withheld rather than guessed.
+
+    This test used to assert the opposite — that "no inheritance clause →
+    absence is real, still non-conformant" — which is #3233's rule inverted.
+    #3233 had been implemented for ERC-4626/1155/2612 only, so ERC-20 and
+    ERC-721 kept the old guess-from-absence behaviour, and an `IERC20*.sol`
+    import alone graded a staking contract as a broken ERC-20 with eight
+    fabricated missing items. The withhold is recorded, not silent:
+    `unchecked_conformance` emits a `not-applicable` check naming the standard
+    and the reason, so it still cannot read as clean. (#3628)
+    """
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+        unchecked_conformance,
+    )
+
+    assert build_erc_conformance(
+        "ERC-721", _ERC721_STANDALONE_INCOMPLETE, "Bar") is None
+    withheld = unchecked_conformance(
+        "ERC-721", _ERC721_STANDALONE_INCOMPLETE, "Bar")
+    assert withheld.ercStandard == "ERC-721"
+    assert "consumer, not an implementation" in withheld.detail
+
+
+def test_an_erc20_consumer_is_not_graded_as_a_broken_token():
+    """An `IERC20*.sol` import is a consumer signal, not a claim to be one.
+
+    A staking contract that only *uses* an ERC-20 collected eight fabricated
+    non-conformance items, which then routed the p4 spec-conformance lane at
+    "this ERC-20 is missing `transfer`". (#3628)
+    """
     from audit_core.phases.p1_fingerprinting.erc_compliance import (
         build_erc_conformance,
     )
 
-    conf = build_erc_conformance("ERC-721", _ERC721_STANDALONE_INCOMPLETE, "Bar")
-    assert conf is not None
-    # No inheritance clause → absence is real, still non-conformant.
-    assert conf.conformant is False
-    assert conf.missingSelectors  # populated
+    consumer = (
+        'import "@openzeppelin/contracts-upgradeable/token/ERC20/'
+        'IERC20Upgradeable.sol";\n'
+        "contract S is OwnableUpgradeable { function stake(uint256 a) external {} }"
+    )
+    assert build_erc_conformance("ERC-20", consumer, "S") is None
+    # ...and a contract that actually declares the interface still IS graded.
+    token = ("contract T is ERC20 { function transfer(address to, uint256 a) "
+             "public returns (bool) {} }")
+    assert build_erc_conformance("ERC-20", token, "T") is not None
 
 
 # ── #1814: over-broad idiom regexes (ERC-4626 ceil / ERC-2612 nonce) ─────

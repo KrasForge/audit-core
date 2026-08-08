@@ -394,25 +394,40 @@ class TestRunStorageLayoutViz:
         )
         mock_oz.assert_not_called()
 
-    @patch(f"{MOD}.run_oz_upgrades_validate", return_value=None)
+    @patch(f"{MOD}.run_oz_upgrades_validate")
     @patch(f"{MOD}.run_slither_storage_order", return_value=None)
     @patch(f"{MOD}.run_hardhat_storage_layout", return_value=[])
     @patch(f"{MOD}.run_sol2uml_storage")
-    def test_upgrade_baseline_flag(
+    def test_upgrade_baseline_is_per_entry_not_per_target(
         self, mock_sol2uml, mock_hh, mock_sl, mock_oz, tmp_path,
     ):
+        """A diagram is not a validated upgrade baseline.
+
+        This used to assert `all(sm.upgradeBaseline …)` — the flag was stamped
+        over every entry whenever the TARGET was upgradeable, so a sol2uml SVG
+        was labelled a validated baseline. #3166 fixed that shape one layer
+        down, at the per-runner return sites; the blanket loop above them put
+        it back. The entries that genuinely are a baseline set the flag
+        themselves. (#3629)
+        """
         _make_sol(tmp_path)
         out = tmp_path / "out"
         mock_sol2uml.return_value = [
             StorageMapEntry(tool="sol2uml", contract="Vault", format="svg",
                             path="x.svg"),
         ]
+        mock_oz.return_value = StorageMapEntry(
+            tool="oz-upgrades-validate", contract="Vault", format="txt",
+            path="oz.txt", upgradeBaseline=True,
+        )
         result = run_storage_layout_viz(
             tmp_path, scope={}, environment={},
             fingerprint={"upgradeModel": "transparent"},
             existing_viz={}, output_dir=out,
         )
-        assert all(sm.upgradeBaseline for sm in result.storageMaps)
+        by_tool = {sm.tool: sm.upgradeBaseline for sm in result.storageMaps}
+        assert by_tool["oz-upgrades-validate"] is True
+        assert by_tool["sol2uml"] is False
 
     @patch(f"{MOD}.run_oz_upgrades_validate", return_value=None)
     @patch(f"{MOD}.run_slither_storage_order", return_value=None)

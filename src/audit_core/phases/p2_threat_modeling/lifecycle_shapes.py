@@ -85,13 +85,35 @@ _BOOL_DECL = re.compile(
     r"\bbool\s+((?:\w+\s+)*?)(\w+)\s*[;=]"
     r"|\bmapping\s*\([^)]*=>\s*bool\s*\)\s*((?:\w+\s+)*?)(\w+)\s*;",
 )
-#: A field guarded as `> 0` / `!= 0` — the sentinel test. The qualifier is its
-#: own group: `txData.preparedBlockNumber` reads a struct field through a
-#: variable and is a real lifecycle (#3309); a bare `amount` may be a function
+#: A field guarded against 0 — the sentinel test. The qualifier is its own
+#: group: `txData.preparedBlockNumber` reads a struct field through a variable
+#: and is a real lifecycle (#3309); a bare `amount` may be a function
 #: parameter, and a require on an argument is input validation (#3411).
+#:
+#: **Both polarities.** This used to be `> 0 | != 0` only, so a sentinel encoded
+#: the other way round — `0` means ENABLED, non-zero means retired — matched
+#: nothing and was never even a candidate. On a staking target whose
+#: `disabledEpoch` carries a comment saying exactly that ("if set to 0,
+#: validator is enabled"), `state-machine-analysis.json` reported `machines: []`
+#: and said "none found", which then vacated `design_model_check`: all 19
+#: actions came out `guard: TRUE` with no effect and both `AG(EF exit)`
+#: reachability properties went unasked. Changing only the comparison polarity
+#: in the source made the shape fire. (#3639)
+#:
+#: The qualifier also accepts an INDEX expression. `validators[id].disabledEpoch`
+#: is how a struct-member sentinel is read in practice, and `(\w+\s*\.\s*)?`
+#: cannot match across the `]` — so such a read fell through as *unqualified*
+#: and was then dropped for not being contract storage, which a struct member
+#: is deliberately not (#3571). Two gates, one root cause.
 _SENTINEL_GUARD = re.compile(
-    r"\brequire\s*\([^;]*?\b(\w+\s*\.\s*)?(\w+)\s*(?:>\s*0|!=\s*0)",
+    r"\brequire\s*\([^;]*?\b(\w+\s*(?:\[[^\]]*\]\s*)*\.\s*)?(\w+)\s*"
+    r"(>\s*0|!=\s*0|==\s*0)",
 )
+
+#: The `== 0` polarity: the gate says "must still be in the INITIAL state", so
+#: zero is the live state and non-zero is the terminal one. Recorded per name so
+#: `states` describes the lifecycle the code has rather than the inverse of it.
+_INITIAL_IS_ZERO_OP = "=="
 #: `modifier onlyOpen() { require(!closed); _; }` — a guard lives here as
 #: readily as in a function body, and nothing used to read modifier bodies at
 #: all, so a lifecycle gated by a modifier could not be detected. (#3411)
@@ -281,6 +303,8 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
     clears: dict[str, list[str]] = {}
     writes: dict[str, list[str]] = {}
     qualified: set[str] = set()
+    #: Names whose gate is `== 0`, i.e. zero is the LIVE state. (#3639)
+    zero_is_initial: dict[str, list[str]] = {}
     for fname, body in funcs:
         # A `view`/`pure` callable writes nothing, so it cannot hold a
         # transition — and `require(f.denominator != 0)` inside `Float.multiply`
@@ -293,7 +317,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             continue
         own_params = params.get(fname, set())
         for g in _SENTINEL_GUARD.finditer(body):
-            qualifier, name = g.group(1), g.group(2)
+            qualifier, name, op = g.group(1), g.group(2), g.group(3)
             if qualifier:
                 qualified.add(name)
             # An unqualified name that is this callable's own parameter is an
@@ -301,6 +325,8 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             if not qualifier and name in own_params:
                 continue
             guards.setdefault(name, []).append(fname)
+            if op.startswith(_INITIAL_IS_ZERO_OP):
+                zero_is_initial.setdefault(name, []).append(fname)
         for c in _SENTINEL_CLEAR.finditer(body):
             clears.setdefault(c.group(1), []).append(fname)
         for w in re.finditer(r"\b(\w+)\s*(?:\[[^\]]*\]\s*)*=(?!=)", body):
@@ -350,25 +376,55 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             if re.search(rf"\b{re.escape(name)}\b", body)
             and re.search(r"[(,]\s*0\s*[),]", body)
         ]
-        if not cleared_in and len(distinct_guards) < 2:
-            continue
+        # Which way round is this sentinel? A `== 0` gate says "must still be
+        # in the initial state", so ZERO is live and the completion write sets
+        # it to something. A `> 0` / `!= 0` gate says the opposite. Reporting
+        # the wrong one inverts the state machine every consumer then reasons
+        # about, so the polarity is read off the guards rather than assumed.
+        # A field guarded both ways (`== 0` to enter, `!= 0` to act on the
+        # retired state) is the zero-is-initial shape: the `== 0` gate is the
+        # one that admits the transition. (#3639)
+        zero_initial = bool(zero_is_initial.get(name))
+        if zero_initial:
+            # The completion write sets it to a NON-zero value, so a clear is
+            # not the signal — any write is.
+            set_in = [f for f in writes.get(name, []) if f not in cleared_in]
+            completing_src = list(dict.fromkeys(set_in))
+            if not completing_src and len(distinct_guards) < 2:
+                continue
+            states = ("initial (zero)", "retired (non-zero)")
+            gate_desc = "a zero-valued require"
+            completion_desc = (
+                f" and is set to a non-zero value in "
+                f"{', '.join(completing_src[:3])}"
+                if completing_src else
+                f" in {len(distinct_guards)} functions, the shape of one entry "
+                f"gate shared by several completing paths"
+            )
+        else:
+            completing_src = list(dict.fromkeys([*cleared_in, *zeroed_in]))
+            if not cleared_in and len(distinct_guards) < 2:
+                continue
+            states = ("active (non-zero)", "completed (zero)")
+            gate_desc = "a non-zero require"
+            completion_desc = (
+                f" and is explicitly set to 0 in {', '.join(cleared_in[:3])}"
+                if cleared_in else
+                f" in {len(distinct_guards)} functions, the shape of one entry "
+                f"gate shared by several completing paths"
+            )
         seen.add(name)
-        completing = tuple(dict.fromkeys([*cleared_in, *zeroed_in])) or tuple(
-            distinct_guards,
-        )
+        completing = tuple(completing_src) or tuple(distinct_guards)
         out.append(LifecycleShape(
             contract=contract, shape="sentinel-field", stateVariable=name,
             file=rel_path,
             entryGuards=tuple(distinct_guards),
             completingWrites=completing,
-            states=("active (non-zero)", "completed (zero)"),
+            states=states,
             **_hdr,
             note=(
-                f"`{name}` gates entry via a non-zero require"
-                + (f" and is explicitly set to 0 in {', '.join(cleared_in[:3])}"
-                   if cleared_in else
-                   f" in {len(distinct_guards)} functions, the shape of one entry "
-                   f"gate shared by several completing paths")
+                f"`{name}` gates entry via {gate_desc}"
+                + completion_desc
                 + ": a state machine encoded in a field and a sentinel, not an "
                   "enum"
             ),

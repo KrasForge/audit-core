@@ -736,6 +736,33 @@ def _check_ton(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
     return _check_pack(output_dir, TON_DIR, ARTEFACTS, templates_root())
 
 
+#: Statuses that mean "this producer reached no conclusion about the target".
+_NO_CLAIM_STATUS = frozenset({"not-applicable", "skipped"})
+
+
+def _declined_to_conclude(data: dict) -> bool:
+    """Whether *data* is an artifact that asserts nothing at all. (#3658)
+
+    Both halves are required. The status alone is not enough — a producer can
+    report `skipped` and still carry findings from a partial pass — so every
+    integer it counts must also be zero, and every list it holds empty. That
+    keeps the backstop's teeth: a stamped artifact with content in it is still
+    an error.
+    """
+    if str(data.get("status") or "") not in _NO_CLAIM_STATUS:
+        return False
+    for key, value in data.items():
+        if key in ("status", "skippedReason", "notes", "incomplete"):
+            continue
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value:
+            return False
+        if isinstance(value, (list, dict)) and value:
+            return False
+    return True
+
+
 def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
     """Every surviving ``incomplete`` stamp is an error.
 
@@ -764,6 +791,28 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
             missing = list(stamp.get("missingUpstream") or []) if isinstance(stamp, dict) else []
             inherited = list(stamp.get("inheritedFrom") or []) if isinstance(stamp, dict) else []
             gaps = ", ".join(missing + inherited) or "unspecified upstream"
+            # A producer that DECLINED to build anything, and said so, has no
+            # absence to be unknown about — there is no claim. The rule above
+            # is right for a producer that built a map on partial input; it was
+            # applied to a correct `not-applicable` too, so `bridge_contracts`
+            # concluding "no cross-chain surface here" was reported as a defect.
+            # An operator who sees `validate` flag a correct N/A learns to
+            # discount `validate`, which costs more than the check earns.
+            #
+            # A stamped artifact that DOES assert content stays an error. (#3658)
+            if _declined_to_conclude(data):
+                issues.append(ValidationIssue(
+                    severity="info",
+                    artefact=f"{phase}/{path.name}",
+                    path=INCOMPLETE_KEY,
+                    message=(
+                        f"produced on an incomplete upstream phase ({gaps}) and "
+                        f"concluded {str(data.get('status'))!r} with nothing "
+                        f"counted, so there is no claim whose absences could be "
+                        f"unknown"
+                    ),
+                ))
+                continue
             issues.append(ValidationIssue(
                 severity="error",
                 artefact=f"{phase}/{path.name}",
@@ -776,6 +825,35 @@ def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
                 ),
             ))
     return issues
+
+
+def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
+    """A framework fixed mid-run must have been re-run, or the fix is cosmetic.
+
+    `tool-defects.json` records an audit-core defect found and repaired while
+    the audit was running. That is a good outcome and it leaves the run with a
+    provenance problem: the artifacts came from two versions of the framework.
+    The checks are in :func:`audit_core.tool_defects.validation_issues` —
+    a fix that was never re-run, a re-run that is still wrong, a re-run done
+    through an MCP server that was still holding the pre-fix modules, an
+    invalidated artifact nobody regenerated, and a non-defect verdict that
+    changed source anyway.
+
+    That last one is the guard that matters most. "The tool was right and I
+    edited it until it agreed with me" is the failure mode a self-repairing
+    pipeline invites, and it is an error here.
+    """
+    from audit_core.tool_defects import validation_issues
+
+    return [
+        ValidationIssue(
+            severity=sev,
+            artefact="tool-defects.json",
+            path=msg.split(":", 1)[0],
+            message=msg.split(": ", 1)[-1],
+        )
+        for sev, msg in validation_issues(output_dir)
+    ]
 
 
 def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
@@ -839,6 +917,14 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     from audit_core.claim_polarity import contradictions
 
     records: list[dict] = []
+    # Where each record came from, so a hit can name the artifact an operator
+    # should open. Every hit used to be filed against a hardcoded
+    # `p7_severity_triage/triaged-findings.json`, so on a run that has not
+    # reached p7 the warning pointed at a file that does not exist, about a
+    # record that lives in p4. The check itself was right and the attribution
+    # made it unactionable: the first thing an operator does is open the named
+    # artifact. (#3665)
+    source_of: dict[str, str] = {}
     for rel in (
         "p7_severity_triage/triaged-findings.json",
         "p6_exploit_development/validated-findings.json",
@@ -847,7 +933,14 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
         data, err = _load_json(output_dir / rel)
         if err or not isinstance(data, dict):
             continue
-        records += [f for f in data.get("findings") or [] if isinstance(f, dict)]
+        rows = [f for f in data.get("findings") or [] if isinstance(f, dict)]
+        for row in rows:
+            ident = str(row.get("id") or row.get("findingId") or "").strip()
+            # First writer wins: the loop runs latest-phase first, and the
+            # latest artifact holding a record is the one to open.
+            if ident and ident not in source_of:
+                source_of[ident] = rel
+        records += rows
 
     verdicts: list[dict] = []
     for rel in (
@@ -870,7 +963,8 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     return [
         ValidationIssue(
             severity="warning",
-            artefact="p7_severity_triage/triaged-findings.json",
+            artefact=source_of.get(
+                str(hit["claimId"]), "p4_manual_review/findings.json"),
             path=f"contradiction[{hit['claimId']}]",
             message=(
                 f"{hit['claimId']} asserts safety at {hit['locus']} "
@@ -897,6 +991,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_invariants(output_dir)
         + _check_incompleteness_stamps(output_dir)
         + _check_scaffold_poc_paths(output_dir)
+        + _check_tool_defects(output_dir)
         + _check_claim_contradictions(output_dir)
     )
     for pack_check in (

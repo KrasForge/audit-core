@@ -296,3 +296,104 @@ class TestOutOfScopeFindingsAreDropped:
             "not-a-run",
         ]})
         assert merged["outOfScopeFindingsDropped"] == 0
+
+
+class TestTheDropCountSurvivesAReMerge:
+    """`drop_out_of_scope_findings` is documented Idempotent, and it is — for
+    the findings. For the counters it was destructive: the second application
+    saw an already-cleaned artefact, dropped 0, and wrote 0 over the real
+    count. Every detector that folds into static-analysis.json re-enters
+    `merge_static_analysis`, so on a 103-run phase the recorded number was
+    whatever the LAST fold happened to drop. It was 0 by construction on
+    essentially every real run, while 128 findings had in fact been dropped.
+    (#3652)"""
+
+    @staticmethod
+    def _artifact():
+        return {"runs": [{"tool": "pyrometer", "findings": [
+            {"file": "node_modules/@openzeppelin/x.sol", "line": 1},
+            {"file": "contracts/T.sol", "line": 2},
+        ]}]}
+
+    def test_the_count_accumulates_across_applications(self):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            drop_out_of_scope_findings,
+        )
+
+        first = drop_out_of_scope_findings(self._artifact(), None)
+        assert first["outOfScopeFindingsDropped"] == 1
+        second = drop_out_of_scope_findings(first, None)
+        assert second["outOfScopeFindingsDropped"] == 1, (
+            "a re-merge that drops nothing must not erase the real count")
+
+    def test_the_reason_histogram_merges(self):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            drop_out_of_scope_findings,
+        )
+
+        data = drop_out_of_scope_findings(self._artifact(), None)
+        reasons = dict(data["outOfScopeDropReasons"])
+        assert sum(reasons.values()) == 1
+        # A second artefact folding in adds to the same histogram.
+        data["runs"].append({"tool": "aderyn", "findings": [
+            {"file": "node_modules/@openzeppelin/y.sol", "line": 3}]})
+        data = drop_out_of_scope_findings(data, None)
+        assert data["outOfScopeFindingsDropped"] == 2
+        assert sum(data["outOfScopeDropReasons"].values()) == 2
+
+    def test_a_malformed_prior_count_does_not_crash(self):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            drop_out_of_scope_findings,
+        )
+
+        for junk in (None, "seven", -3, {}, [1]):
+            data = self._artifact()
+            data["outOfScopeFindingsDropped"] = junk
+            data["outOfScopeDropReasons"] = junk
+            assert drop_out_of_scope_findings(
+                data, None)["outOfScopeFindingsDropped"] == 1
+
+
+class TestTheProvenanceAnchorResolves:
+    """#3586 added `provenance_path` so a readiness row points at the run's
+    REAL output dir, and NEITHER caller passed one — so the
+    `audit-output/p0_scoping/intake.json` fallback was the only branch any run
+    took. With the sibling output default (#3509) that path resolves to nothing
+    from either the repo root or the output root, which is exactly the "answers
+    'where did this come from?' with a WRONG answer" the code comments warn
+    against. (#3652)"""
+
+    def test_the_row_is_anchored_at_the_supplied_output_dir(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.process_defect_scan import (
+            scan_repo,
+        )
+
+        out = tmp_path / "target-audit-output"
+        (tmp_path / "repo").mkdir()
+        findings = scan_repo(
+            tmp_path / "repo",
+            readiness={"items": [{"item": "spec/whitepaper", "passed": False}]},
+            output_dir=out,
+        )
+        anchored = [f for f in findings if f.file]
+        assert anchored, "expected at least one readiness provenance row"
+        for f in anchored:
+            assert not f.file.startswith("audit-output/"), f.file
+
+    def test_both_entrypoints_pass_it(self):
+        """The fallback stays for a caller that has no output dir; what must
+        not recur is a caller that HAS one and drops it."""
+        import inspect
+
+        from audit_core import cli, mcp_server
+
+        for mod in (cli, mcp_server):
+            src = inspect.getsource(mod)
+            idx = src.find("scan_repo(r, readiness=readiness")
+            if idx < 0:
+                idx = src.find("scan_repo(repo, readiness=readiness")
+            assert idx >= 0, f"{mod.__name__}: call site moved"
+            assert "output_dir" in src[idx:idx + 260], (
+                f"{mod.__name__} calls process_defect_scan.scan_repo without "
+                f"output_dir, so its provenance rows point at a path that does "
+                f"not exist")

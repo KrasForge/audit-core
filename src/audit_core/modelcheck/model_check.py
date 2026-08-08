@@ -83,11 +83,27 @@ def ordering_independent(observable: str) -> TemporalProperty:
     Its counterexample under the H1 adversary is a concrete front-run / sandwich
     sequence — the ordering bug expressed as a temporal property.
     """
+    # `[]` is TLA syntax; Quint spells it `always(...)`, which every other
+    # property in the same emitted file already does. Because Quint aborts on
+    # the first parse error, this ONE line returned `error` for all 19
+    # properties in the module. (#3641)
+    #
+    # Fixing the operator is not enough on its own: `OrderingIndependent` is
+    # never defined in the emitted spec either, so the line would then fail
+    # `QNT404`. Order-independence over an abstract state machine is not
+    # something this can define from what it has, so the property is carried as
+    # a named, visible, UNCHECKED one rather than as a def that breaks the file.
     return TemporalProperty(
         name="ordering_independent",
         kind="safety",
-        formula=f"[](OrderingIndependent({observable}))",
+        formula=f"always(OrderingIndependent({observable}))",
         description=f"{observable} is invariant under adversarial transaction ordering.",
+        uncheckable=(
+            "`OrderingIndependent` is not defined in the emitted spec, and "
+            "order-independence is not expressible over this abstraction. The "
+            "MEV surface it names is real; check it in p4's mev-ordering lane "
+            "rather than here"
+        ),
     )
 
 
@@ -97,7 +113,9 @@ _LIAB_HINTS = ("liab", "debt", "borrow", "owed", "totalsupply")
 _PAUSE_HINTS = ("paused", "frozen", "halted", "locked")
 
 
-def property_library(model: ProtocolModel) -> list[TemporalProperty]:
+def property_library(
+    model: ProtocolModel, *, declared_actions: set[str] | None = None,
+) -> list[TemporalProperty]:
     """A curated default property set for *model*, keyed off its state vars.
 
     Emits solvency when an asset/liability pair is present, pause-reachability
@@ -123,7 +141,9 @@ def property_library(model: ProtocolModel) -> list[TemporalProperty]:
 
     action_names = [a.name for a in model.actions]
     if action_names:
-        props.append(no_deadlock(action_names))
+        # `declared` is filled in by the caller that knows what the emitted
+        # spec contains; with it unset the disjunction keeps its old shape.
+        props.append(no_deadlock(action_names, declared=declared_actions))
     return props
 
 
@@ -219,11 +239,24 @@ def check_properties(
 
     Each property is checked by name via the single :func:`run_check` seam, so
     "is a checker installed?" stays a one-place decision.
+
+    An `uncheckable` property is not sent to the checker at all: its formula
+    names a predicate the spec does not define, so the only outcome available
+    is a `QNT404`, and an error is not an answer. It is reported `skipped` with
+    the reason, which is the honest result and keeps the summary's arithmetic
+    meaningful. (#3641)
     """
-    return [
-        run_check(spec_path, p.name, skip_tools=skip_tools, timeout=timeout)
-        for p in properties
-    ]
+    out: list[ModelCheckResult] = []
+    for p in properties:
+        if p.uncheckable:
+            out.append(ModelCheckResult(
+                tool="", status="skipped", invariant=p.name,
+                skipped_reason=p.uncheckable,
+            ))
+            continue
+        out.append(
+            run_check(spec_path, p.name, skip_tools=skip_tools, timeout=timeout))
+    return out
 
 
 def model_check(
@@ -256,10 +289,30 @@ def model_check(
         "properties": [p.to_dict() for p in props],
         "results": [r.to_dict() for r in results],
         "scenarios": [s.to_dict() for s in scenarios],
-        "summary": {
-            "checked": len(results),
-            "violated": sum(1 for r in results if r.violated),
-            "holds": sum(1 for r in results if r.holds),
-            "skipped": sum(1 for r in results if r.status == "skipped"),
-        },
+        "summary": _summarise(results),
+    }
+
+
+def _summarise(results: list[ModelCheckResult]) -> dict:
+    """The result counts, with a denominator for `error`. (#3641)
+
+    There was no `errors` key, so a run where the checker errored on every
+    single property reported `{checked: 19, violated: 0, holds: 0, skipped: 0}`
+    — 19 checked and 0 accounted for, arithmetically indistinguishable from a
+    clean sheet. `unaccounted` is the backstop: any status this does not name
+    still has to show up somewhere, so a new one cannot silently reopen the
+    same hole.
+    """
+    violated = sum(1 for r in results if r.violated)
+    holds = sum(1 for r in results if r.holds)
+    skipped = sum(1 for r in results if r.status == "skipped")
+    errors = sum(1 for r in results if r.status == "error")
+    return {
+        "checked": len(results),
+        "violated": violated,
+        "holds": holds,
+        "skipped": skipped,
+        "errors": errors,
+        "unaccounted": max(
+            len(results) - violated - holds - skipped - errors, 0),
     }

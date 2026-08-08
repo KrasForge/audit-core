@@ -3456,7 +3456,13 @@ async def process_defect_scan(
     existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
     data = fold_into_static_analysis(
         existing,
-        scan_repo(r, readiness=readiness, business_logic_review=blr),
+        # `output_dir` anchors the provenance rows at the run's REAL output dir.
+        # #3586 added `provenance_path` for exactly this and neither caller
+        # passed it, so the `audit-output/p0_scoping/intake.json` fallback was
+        # the only branch any run took — and with the sibling default (#3509)
+        # that path resolves to nothing from either root. (#3652)
+        scan_repo(r, readiness=readiness, business_logic_review=blr,
+                  output_dir=o),
     )
     return await _write_and_return(sa_path, data, ctx)
 
@@ -5458,7 +5464,7 @@ async def formal_verify(
 async def mutation_test(
     repo: str,
     output_dir: str | None = None,
-    max_per_file: int = 40,
+    max_per_file: int | None = None,
     skip_tools: bool = False,
     max_mutants: int = 100,
     campaign: bool = True,
@@ -5812,8 +5818,13 @@ async def exploit_validation(
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # p4's LIVE candidate records. `exploit-prep.json` is a frozen copy taken
+    # when 6A ran, so a `promote_to_exploit_candidate --poc-path` issued after
+    # it could never reach the validator. (#3662, the 6B half of #3531)
+    rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
+        review_candidates=rc,
     )
     return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 
@@ -8893,6 +8904,108 @@ def phase_waive(
 
 
 @mcp.tool()
+def record_tool_defect(
+    repo: str,
+    tool: str,
+    symptom: str,
+    diagnosis: str,
+    output_dir: str | None = None,
+    phase: str = "",
+    verdict: str = "framework-defect",
+    files_changed: str = "",
+    regression_test: str = "",
+    rerun: str = "not-rerun",
+    rerun_via: str = "",
+    artifacts_invalidated: str = "",
+    reported_by: str = "",
+) -> dict:
+    """Record an audit-core defect found — and fixed — while this audit ran.
+
+    A core utility, not a phase tool: any phase can hit one. Written by the
+    `tool-debugger` agent after it reproduces a defect, patches the framework
+    and re-runs the corrected tool.
+
+    The record exists because a mid-run fix makes the run's provenance
+    non-trivial: afterwards the artifacts on disk came from two versions of
+    audit-core, and nothing else says which came from which. `validate` reads
+    this and refuses to call the run clean while a fixed tool has not been
+    re-run, or an artifact it invalidated has not been regenerated.
+
+    **Re-run through the CLI, not through this server.** This process imported
+    `audit_core` at startup, so a patch on disk has not changed the code it
+    executes: calling the MCP tool again re-runs the DEFECT and returns an
+    artifact that looks corrected only because the source is. The returned
+    `rerunCommand` is the argv that runs the fix in a fresh interpreter, and
+    `serverRestartRequired` says whether this server is now stale for every
+    other tool too.
+
+    *verdict* is the honest half. Only `framework-defect` may carry a code
+    change; a report that turns out to describe the TARGET is
+    `target-property`, with no edit. Loosening a zero-false-positive detector
+    until an agent's expected finding appears is the failure mode this
+    vocabulary exists to make visible.
+    """
+    from audit_core.phase_closure import _now
+    from audit_core.tool_defects import (
+        ToolDefect,
+        framework_rev,
+        record_defect,
+        rerun_command,
+        server_is_stale,
+        validation_issues,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+
+    def _split(raw: str) -> list[str]:
+        return [x.strip() for x in str(raw or "").split(",") if x.strip()]
+
+    stale = server_is_stale() or bool(_split(files_changed))
+    defect = ToolDefect(
+        tool=tool,
+        phase=phase or (mcp_phases.group_for(tool, "") or ""),
+        symptom=symptom,
+        diagnosis=diagnosis,
+        verdict=verdict,
+        filesChanged=_split(files_changed),
+        regressionTest=regression_test,
+        rerun=rerun,
+        rerunVia=rerun_via,
+        artifactsInvalidated=_split(artifacts_invalidated),
+        revBefore=framework_rev(),
+        revAfter=framework_rev(),
+        serverRestartRequired=stale,
+        reportedBy=reported_by,
+        at=_now(),
+    )
+    record_defect(o, defect)
+    issues = validation_issues(o)
+    out: dict = {
+        "recorded": defect.to_dict(),
+        "defectCount": len(load_tool_defects(o).get("defects") or []),
+        "rerunCommand": " ".join(rerun_command(tool, repo, output_dir)),
+        "serverRestartRequired": stale,
+        "issues": [{"severity": s, "message": m} for s, m in issues],
+    }
+    if stale:
+        out["note"] = (
+            "This MCP server is running the PRE-FIX modules and will keep "
+            "doing so until it is restarted; a source edit cannot reach an "
+            "already-imported module. Re-run the corrected tool with "
+            "`rerunCommand` (a fresh interpreter), and restart/reconnect the "
+            "server before making further MCP calls that touch the changed "
+            "code."
+        )
+    return out
+
+
+def load_tool_defects(output_dir: Path) -> dict:
+    from audit_core.tool_defects import load_defects
+
+    return load_defects(output_dir)
+
+
+@mcp.tool()
 def list_tool_groups(ctx: Context | None = None) -> dict:
     """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
     are active.
@@ -9240,16 +9353,34 @@ def _groups_exposing(name: str) -> list[str]:
     return [*out, "all"]
 
 
-def _gate_output_root(arguments: dict) -> Path | None:
+def _gate_output_root(
+    arguments: dict, *, allow_output_only: bool = False,
+) -> Path | None:
     """The audit-output root a tool call will write under, or ``None``.
 
     Resolved from the call's own arguments with the same rule the tools use, so
     the gate reads the ledger the tool is about to write to. A call with no
     resolvable repo is left alone — it will fail on its own terms, and a
     bookkeeping check must not be the thing that reports it.
+
+    *allow_output_only* falls back to a bare ``output_dir``. That reasoning
+    above is right for the ORDER gate, which must not block a call it cannot
+    place; it is wrong for the RECORDER, which is bookkeeping about a call that
+    already succeeded. `detector_benchmark` scores every detector against the
+    built-in labeled corpus, so it correctly has no ``repo`` — and was
+    therefore the one phase-gated MCP tool that could never be recorded, while
+    the same tool recorded normally through the CLI. `phase_status` showed a p3
+    tool open after it ran, the gate held p4, and the operator's exits were a
+    re-run or a false N/A. (#3651)
     """
     repo = arguments.get("repo")
     if not isinstance(repo, str) or not repo:
+        out = arguments.get("output_dir")
+        if allow_output_only and isinstance(out, str) and out:
+            try:
+                return Path(out).expanduser().resolve()
+            except (OSError, ValueError):
+                return None
         return None
     try:
         return _resolve(repo, arguments.get("output_dir"))[1]
@@ -9282,7 +9413,7 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     key = canonical_tool(name)
     if key is None:
         return
-    output_dir = _gate_output_root(arguments)
+    output_dir = _gate_output_root(arguments, allow_output_only=True)
     if output_dir is None:
         return
     # An analyzer whose own runs failed does not account for the tool: the phase
@@ -9431,6 +9562,16 @@ def main() -> None:
     """Run the MCP server (stdio transport)."""
     import os
     import sys
+
+    from audit_core.tool_defects import pin_process_rev
+
+    # Pin the revision this SERVER is executing, before anything can change on
+    # disk. A mid-run framework fix (the `tool-debugger` agent) edits source
+    # this process has already imported, so afterwards the server is running
+    # code the repo no longer contains — and the natural way to verify a fix,
+    # "call the tool again", would re-run the defect. Comparing this pin
+    # against the working tree is how `server_is_stale` says so. (tool-debugger)
+    pin_process_rev()
 
     # Allow --output-dir to set the resource root
     global _resource_root, _active_groups, _default_groups, _terse

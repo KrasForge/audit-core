@@ -19,6 +19,8 @@ from audit_core.output_location import (
 )
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
+from audit_core.tool_defects import RERUN_STATES as _TOOL_DEFECT_RERUNS
+from audit_core.tool_defects import VERDICTS as _TOOL_DEFECT_VERDICTS
 
 #: What the help text calls the default location. (#3509)
 _SIBLING_HELP = _SIBLING_SUFFIX
@@ -447,10 +449,24 @@ def _gate_phase_order(args: argparse.Namespace) -> Path | None:
         return None
     if getattr(args, "allow_open_phases", False):
         return output_dir
-    report = check_phase_order(getattr(args, "command", "") or "", output_dir)
+    report = check_phase_order(_canonical_command(args), output_dir)
     if report is not None:
         sys.exit(report.message(cli=True))
     return output_dir
+
+
+def _canonical_command(args: argparse.Namespace) -> str:
+    """The canonical subcommand name, whatever spelling the operator typed.
+
+    ``args.command`` is the alias as typed; ``_canonical`` is stamped on every
+    subparser by :func:`_stamp_canonical_names`. Both the order gate and the
+    recorder read it, so an alias no longer resolves to an unledgered run.
+    (#3649)
+    """
+    canonical = getattr(args, "_canonical", "")
+    if isinstance(canonical, str) and canonical:
+        return canonical
+    return str(getattr(args, "command", "") or "")
 
 
 def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
@@ -464,8 +480,7 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
 
     if output_dir is None:
         return
-    command = getattr(args, "command", "") or ""
-    key = canonical_tool(command)
+    key = canonical_tool(_canonical_command(args))
     if key is None:
         return
     # A producer that ran on an unmet upstream is recorded as such: it counts as
@@ -523,6 +538,55 @@ def _cmd_phase_waive(args: argparse.Namespace) -> None:
     except ValueError as exc:
         sys.exit(f"error: {exc}")
     print(json.dumps(result, indent=2))
+
+
+def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import _now
+    from audit_core.tool_defects import (
+        ToolDefect,
+        framework_rev,
+        record_defect,
+        rerun_command,
+        validation_issues,
+    )
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+
+    def _split(values: list[str]) -> list[str]:
+        return [x.strip() for raw in values
+                for x in str(raw).split(",") if x.strip()]
+
+    changed = _split(args.file_changed)
+    defect = ToolDefect(
+        tool=args.tool,
+        phase=args.phase or "",
+        symptom=args.symptom,
+        diagnosis=args.diagnosis,
+        verdict=args.verdict,
+        filesChanged=changed,
+        regressionTest=args.regression_test or "",
+        rerun=args.rerun,
+        rerunVia=args.rerun_via or "",
+        artifactsInvalidated=_split(args.invalidated),
+        revBefore=args.rev_before or framework_rev(),
+        revAfter=framework_rev(),
+        # The CLI is a fresh interpreter, so THIS process is never stale. A
+        # long-lived MCP server elsewhere may well be, and only the caller
+        # knows whether one is attached.
+        serverRestartRequired=bool(changed) and args.mcp_server_running,
+        reportedBy=args.reported_by or "cli",
+        at=_now(),
+    )
+    record_defect(output_dir, defect)
+    print(json.dumps({
+        "recorded": defect.to_dict(),
+        "rerunCommand": " ".join(
+            rerun_command(args.tool, str(args.repo), str(output_dir))),
+        "issues": [{"severity": s, "message": m}
+                   for s, m in validation_issues(output_dir)],
+    }, indent=2))
 
 
 def _stamped(
@@ -4489,7 +4553,11 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
             blr = None
     _fold_scan_into_static_analysis(
         args,
-        scan_repo(repo, readiness=readiness, business_logic_review=blr),
+        # See the MCP twin: without `output_dir` the provenance rows point at
+        # `audit-output/p0_scoping/intake.json`, which resolves to nothing under
+        # the sibling output default. (#3652)
+        scan_repo(repo, readiness=readiness, business_logic_review=blr,
+                  output_dir=output_dir),
         "process-defect-scan",
     )
 
@@ -5808,6 +5876,7 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
+    p4_dir = output_dir / "p4_manual_review"
     p6_dir = output_dir / "p6_exploit_development"
 
     exploit_prep = _load_json(
@@ -5820,10 +5889,16 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
 
+    # See the MCP twin: without the live p4 records, 6B reads a frozen
+    # snapshot and a PoC bound after 6A ran is invisible to it. (#3662)
+    review_candidates = _load_json(
+        None, p4_dir / "exploit-candidates.json", None, "exploit-candidates.json",
+    )
     result = run_semi_automated_validation(
         repo, exploit_prep, threat_model, scope,
         output_dir=p6_dir,
         skip_tools=args.skip_tools,
+        review_candidates=review_candidates,
     )
 
     ev_path = p6_dir / "exploit-validation.json"
@@ -8555,6 +8630,55 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pwaive.set_defaults(func=_cmd_phase_waive)
 
+    p_tdefect = sub.add_parser(
+        "record-tool-defect",
+        help="Record an audit-core defect found (and fixed) while an audit ran, "
+             "so the run's two framework revisions are on the record",
+    )
+    p_tdefect.add_argument("repo", type=Path, help="Path to the target repository")
+    p_tdefect.add_argument(
+        "--tool", required=True, help="The audit-core tool that was defective")
+    p_tdefect.add_argument(
+        "--symptom", required=True,
+        help="What was actually observed: the wrong output, verbatim where short")
+    p_tdefect.add_argument(
+        "--diagnosis", required=True,
+        help="The root cause in audit-core's own source, named concretely")
+    p_tdefect.add_argument("--phase", default="", help="Phase it was hit in")
+    p_tdefect.add_argument(
+        "--verdict", default="framework-defect",
+        choices=sorted(_TOOL_DEFECT_VERDICTS),
+        help="What the investigation concluded. Only framework-defect may "
+             "carry a code change")
+    p_tdefect.add_argument(
+        "--file-changed", action="append", default=[], metavar="PATH",
+        help="Source file the fix touched; repeatable or comma-separated")
+    p_tdefect.add_argument(
+        "--regression-test", default="",
+        help="The test that now pins the corrected behaviour")
+    p_tdefect.add_argument(
+        "--rerun", default="not-rerun", choices=sorted(_TOOL_DEFECT_RERUNS),
+        help="Whether the corrected tool was re-run, and what came back")
+    p_tdefect.add_argument(
+        "--rerun-via", default="", choices=["", "cli", "mcp"],
+        help="How it was re-run. Only `cli` proves the fix was exercised: an "
+             "`mcp` re-run inside a server started before the fix re-ran the "
+             "defect")
+    p_tdefect.add_argument(
+        "--invalidated", action="append", default=[], metavar="ARTIFACT",
+        help="Artifact written before the fix that is now stale; repeatable")
+    p_tdefect.add_argument("--rev-before", default="", help="Framework rev before")
+    p_tdefect.add_argument("--reported-by", default="", help="Who reported it")
+    p_tdefect.add_argument(
+        "--mcp-server-running", action="store_true",
+        help="An MCP server was up when the fix landed, so it holds the "
+             "pre-fix modules and must be restarted")
+    p_tdefect.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_tdefect.set_defaults(func=_cmd_record_tool_defect)
+
     p_tools = sub.add_parser(
         "tools",
         help="Report which optional external tools are installed on PATH",
@@ -11024,8 +11148,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mt.add_argument("repo", type=Path, help="Path to the target repository")
     p_mt.add_argument("--scope", type=Path, default=None)
     p_mt.add_argument(
-        "--max-per-file", type=int, default=40, dest="max_per_file",
-        help="Cap on candidate mutants generated per file (default: 40)",
+        "--max-per-file", type=int, default=None, dest="max_per_file",
+        help=("Cap on candidate mutants generated per file. Default: derived "
+              "from a total budget of 400, so a single-file target is not the "
+              "worst-served case"),
     )
     p_mt.add_argument(
         "--skip-tools", action="store_true",
@@ -12809,7 +12935,40 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     if include_packs:
         _register_language_packs(sub)
 
+    _stamp_canonical_names(sub)
     return parser
+
+
+def _stamp_canonical_names(sub: argparse._SubParsersAction) -> None:
+    """Record each subparser's canonical name so an alias can resolve. (#3649)
+
+    ``argparse`` sets ``dest="command"`` to **the alias the operator typed**,
+    and ``CLI_TO_TOOL`` is built from the ``TOOLS`` table's single canonical
+    spelling per tool. So `canonical_tool("ssa")` returned ``None``,
+    `_record_phase_run` returned before `record_run`, and running a phase tool
+    through its own documented alias completed the tool, wrote its artefact and
+    recorded **nothing**. 164 of the 174 aliases registered here were affected.
+
+    The operator's exits were both bad: re-run under the canonical name (and
+    for `standard_static_analyzers` that is the phase's most expensive tool), or
+    `phase_waive` it, which writes a false N/A for a tool that ran successfully.
+    Several of the aliases are not even obviously aliases — `least-privilege`,
+    `missing-checks`, `economic-attack-paths` and `vm-semantic-diff` are the MCP
+    tool's own name hyphenated, which is exactly what an operator translating
+    from `docs/mcp-reference.md` types.
+
+    Stamped from the parser rather than from a second hand-kept table: the
+    canonical name and the alias list are read from the same object, so the two
+    cannot drift as subcommands are added.
+    """
+    seen: dict[int, str] = {}
+    for name, parser in sub._name_parser_map.items():
+        # `add_parser(name, aliases=[...])` builds `prog` from *name*, so the
+        # canonical spelling is the last word of every alias's own prog.
+        canonical = str(getattr(parser, "prog", "") or "").split()[-1:]
+        seen[id(parser)] = canonical[0] if canonical else name
+    for name, parser in sub._name_parser_map.items():
+        parser.set_defaults(_canonical=seen.get(id(parser), name))
 
 
 def _register_language_packs(sub: argparse._SubParsersAction) -> None:

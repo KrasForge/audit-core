@@ -771,7 +771,28 @@ _INTERFACE_SPEC: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 #: base that could supply one, withhold the diff rather than emit the guess;
 #: the orchestrator records the withheld standard as `not-applicable` so it
 #: still cannot read as clean. (#3233)
+#:
+#: ERC-20 and ERC-721 were MISSING from this table, so the guard below — which
+#: is written as `if anchors and …` — short-circuited false and never ran for
+#: the two most common standards in the world. #3233 was implemented for three
+#: standards and not for the two it most needed to cover. A staking contract
+#: that merely `import`s `IERC20Upgradeable.sol` was graded a broken ERC-20 with
+#: eight fabricated non-conformance items, which then routed the p4
+#: spec-conformance lane at "this ERC-20 is missing `transfer`". (#3628)
+#:
+#: The anchor set is the standard's own accessors as well as its transfer half.
+#: Narrowing ERC-20 to `transfer`/`approve` alone — on the theory that only
+#: those are a claim to BE the token — withholds the diff from
+#: `contract MyToken is Ownable { function totalSupply() … }`, which is the
+#: shape #1814 added a test for. The staking contract that motivated this
+#: declares NONE of the four, so the wider set still withholds there; the
+#: `totalSupply`+`balanceOf`-only shape a rewards contract exposes is rejected
+#: earlier, by #2656's discriminator in `detect_standards`.
 _INTERFACE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "ERC-20": ("totalSupply", "balanceOf", "transfer", "transferFrom",
+               "approve", "allowance"),
+    "ERC-721": ("ownerOf", "balanceOf", "safeTransferFrom",
+                "setApprovalForAll", "getApproved"),
     "ERC-4626": ("convertToShares", "convertToAssets", "totalAssets"),
     "ERC-1155": ("balanceOfBatch", "safeBatchTransferFrom"),
     "ERC-2612": ("permit",),

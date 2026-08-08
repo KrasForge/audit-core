@@ -64,3 +64,78 @@ def strip_noncode(src: str, *, strings: bool = True) -> str:
         return re.sub(r"[^\n]", " ", span)
 
     return _NONCODE_RE.sub(_repl, src)
+
+
+def decl_start(text: str, at: int) -> int:
+    """First non-whitespace offset at or after *at*.
+
+    A statement-anchored declaration pattern spells its anchor
+    ``(?:^|(?<=[;{}]))\\s*``: the anchor itself is zero-width, but the ``\\s*``
+    that follows it is not, so ``m.start()`` lands on the newline **ending the
+    previous line** and every declaration reports one line early. Skipping the
+    whitespace is what turns the match offset back into the declaration's own
+    position. (#3625)
+    """
+    i = max(0, int(at))
+    while i < len(text) and text[i].isspace():
+        i += 1
+    return i
+
+
+def brace_end(text: str, open_brace: int) -> int:
+    """Offset of the ``}`` closing the ``{`` at *open_brace*, or ``len(text)``."""
+    depth = 0
+    for i in range(open_brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+#: Anything that opens a brace-delimited scope which is NOT contract scope. A
+#: declaration inside one of these is a local, a parameter or a struct member,
+#: never a state variable.
+_MEMBER_KEYWORD_RE = re.compile(
+    r"\b(?:function|modifier|constructor|struct|enum|receive|fallback"
+    r"|event|error)\b"
+)
+
+
+def blank_member_bodies(body: str) -> str:
+    """*body* with every function / struct / enum body blanked, offsets kept.
+
+    The structural way to tell a **state variable** from a local: only what is
+    left after the member bodies are blanked sits at contract scope. Length- and
+    line-preserving, so every offset and ``line_of`` result still lines up with
+    the original.
+
+    Lifted out of ``storage_slot_map`` (which has done it correctly since #2586)
+    because two other readers of the same shape were solving it the wrong way —
+    by requiring an explicit visibility keyword, on the stated theory that
+    "locals never carry one". True, but neither do state variables have to:
+    Solidity defaults a state variable to ``internal``. On a real Code4rena
+    target that declared all eleven of its accounting scalars bare, both
+    value-flow producers reported a zero value surface and one of them wrote
+    "this contract keeps no internal accounting state in scope" — a positive
+    claim its own funnel had seen nothing to support. (#3625)
+    """
+    out = list(body)
+    pos = 0
+    while True:
+        m = _MEMBER_KEYWORD_RE.search(body, pos)
+        if m is None:
+            break
+        brace = body.find("{", m.end())
+        semi = body.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            pos = m.end()   # an abstract/interface declaration — no body
+            continue
+        end = brace_end(body, brace)
+        for i in range(brace + 1, end):
+            if out[i] != "\n":
+                out[i] = " "
+        pos = end
+    return "".join(out)

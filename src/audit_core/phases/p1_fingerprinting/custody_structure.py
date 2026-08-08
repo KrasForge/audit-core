@@ -37,17 +37,42 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from audit_core.phases.p3_automated_triage._solparse import (
+    blank_member_bodies,
+)
+from audit_core.phases.p3_automated_triage.stuck_value_scan import (
+    _mapping_holds_value,
+    value_struct_names,
+)
+
 #: `mapping(K => V) [visibility] name;`, including the nested form. Captures the
 #: whole declaration so the key path can be read back off it.
+#:
+#: The leaf type is captured, not pinned to `uint`/`int`. Requiring a numeric
+#: leaf made `mapping(id => Position)` / `mapping(user => Account)` — the
+#: standard shape once a ledger carries more than one number per key —
+#: completely invisible, and a real staking target kept its entire accounting
+#: model in one of them. Resolved against the struct's own members by
+#: `value_struct_names`; a `mapping(address => bool)` still does not count.
+#: (#3626)
 _MAPPING_DECL = re.compile(
     r"\bmapping\s*\(\s*([\w.]+)\s*=>\s*"
     r"(?:mapping\s*\(\s*([\w.]+)\s*=>\s*)?"
-    r"(uint\d*|int\d*)\s*\)\s*\)?\s*"
+    r"([\w.]+)\s*(?:\[\s*\])?\s*\)\s*\)?\s*"
     r"(?:public|internal|private)?\s*(?:immutable\s+)?(\w+)\s*;",
 )
 #: A scalar value holder: `uint256 [visibility] totalDeposits;`
+#:
+#: Visibility is OPTIONAL, and the local-versus-state question is answered
+#: structurally by `blank_member_bodies` at the call site instead. Requiring the
+#: keyword made a default-visibility contract report an empty `ledgers` list —
+#: on a share-accounting staking target that removed the subject of the audit's
+#: central bug class. The same defect had two independent copies; the other was
+#: in `stuck_value_scan`. (#3625)
 _SCALAR_DECL = re.compile(
-    r"\b(uint\d*|int\d*)\s+(?:public|internal|private)\s+(?:immutable\s+)?(\w+)\s*;",
+    r"(?:^|(?<=[;{}]))\s*\b(uint\d*|int\d*)\s+"
+    r"(?:(?:public|internal|private)\s+)?(?:immutable\s+)?(\w+)\s*(?:=[^;]*)?;",
+    re.MULTILINE,
 )
 _FUNC_DECL = re.compile(r"\bfunction\s+(\w+)\s*\(([^)]*)\)([^{;]*)\{")
 
@@ -177,17 +202,25 @@ def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
     is accurate: ``fulfill`` genuinely does both.
     """
     src = _blank_comments(text)
+    # Contract scope only, for the scalar pass: without a mandatory visibility
+    # keyword a local `uint256 amount = x;` reads exactly like a state variable.
+    # Length-preserving, so `_line_of(scoped, …)` gives the real line. (#3625)
+    scoped = blank_member_bodies(src)
+
+    structs = value_struct_names(src)
 
     decls: list[tuple[str, str, tuple[str, ...], int]] = []
     for m in _MAPPING_DECL.finditer(src):
         outer, inner, leaf, name = m.group(1), m.group(2), m.group(3), m.group(4)
+        if not _mapping_holds_value(leaf, structs):
+            continue   # mapping(K => bool) / (K => address): not a ledger
         declared = (
             f"mapping({outer} => mapping({inner} => {leaf}))"
             if inner else f"mapping({outer} => {leaf})"
         )
         decls.append((name, declared, _key_path(outer, inner), _line_of(src, m.start())))
-    for m in _SCALAR_DECL.finditer(src):
-        decls.append((m.group(2), m.group(1), (), _line_of(src, m.start())))
+    for m in _SCALAR_DECL.finditer(scoped):
+        decls.append((m.group(2), m.group(1), (), _line_of(scoped, m.start())))
 
     credits: dict[str, list[str]] = {}
     debits: dict[str, list[str]] = {}

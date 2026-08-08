@@ -92,6 +92,22 @@ def transitions_from_artifact(artifact: dict) -> list[Transition]:
     return out
 
 
+def declared_action_names(artifact: dict) -> set[str]:
+    """The action names `scaffold_from_artifact` will declare for *artifact*.
+
+    `no_deadlock` builds `enabled(a) or enabled(b) or …` from the MODEL's
+    action list, which comes from the state machine plus `attack-surface.json`
+    names; the spec declares one action per state-machine TRANSITION. Nothing
+    reconciled the two, so every `enabled(...)` argument could be — and on one
+    run all 19 were — a name the spec never declares, which is a `QNT404`.
+    This is the set to intersect against. (#3641)
+    """
+    names = {_ident(t.action) for t in transitions_from_artifact(artifact)}
+    # `init` and `step` are always emitted; `step` is the disjunction of the
+    # transition actions, and with no transitions `init` is the only one.
+    return names | {"init", "step"}
+
+
 def scaffold_from_artifact(artifact: dict, *, name: str = "Protocol") -> str:
     """Scaffold a Quint spec directly from a p2 state-machine artifact."""
     states = [str(s) for s in (artifact.get("states") or [])]

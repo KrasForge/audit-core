@@ -1620,10 +1620,14 @@ def run_storage_layout_viz(
         else:
             _log("not upgradeable, skipping OZ upgrades validate")
 
-        # Mark all entries as upgrade baseline if upgradeable
-        if upgradeable:
-            for sm in storage_maps:
-                sm.upgradeBaseline = True
+        # `upgradeBaseline` is a property of the ENTRY, not of the target.
+        # This used to stamp every map in the list whenever the target happened
+        # to be upgradeable, so a sol2uml diagram and a Hardhat inspector dump
+        # were both labelled a validated upgrade baseline. #3166 fixed exactly
+        # that shape one layer down, at the per-runner return sites; the two
+        # entries that genuinely ARE a baseline (the OZ upgrades-validate run
+        # and the ERC-7201 namespace inventory) set the flag themselves, which
+        # is where the claim can actually be justified. (#3629)
     else:
         _log("skip-tools: all external tools skipped")
 

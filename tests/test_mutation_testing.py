@@ -667,3 +667,52 @@ class TestToolScratchIsNotMutated:
         d.mkdir(parents=True)
         (d / "Basket.sol").write_text("contract Basket {}")
         assert self._select(tmp_path).files == []
+
+
+# ── #3660: the per-file cap was the only budget ────────────────────────────
+
+
+def test_truncation_is_visible_in_the_headline_counts(tmp_path, monkeypatch):
+    """`totalMutants` is the POST-truncation number, and the pre-truncation
+    figure survived only inside `truncatedFiles`, which nothing surfaces. A
+    consumer read a 40-mutant plan with no indication that 78% of the
+    candidates had been discarded by a default. (#3660)"""
+    _no_tools(monkeypatch)
+    lines = "\n".join(f"        uint x{i} = a + b;" for i in range(6))
+    body = ("contract C {\n"
+            "    function f(uint a, uint b) public pure {\n"
+            f"{lines}\n"
+            "    }\n}\n")
+    repo = _repo(tmp_path, body=body)
+    res = run_mutation_testing(repo, skip_tools=True, max_per_file=3)
+    assert res["totalMutants"] == 3
+    assert res["candidateMutants"] == 6
+    assert "dropped by the per-file cap" in res["notes"]
+
+
+def test_a_single_file_target_gets_the_whole_budget(tmp_path, monkeypatch):
+    """The per-file cap WAS the total plan on a one-file target, so the budget
+    scaled with file count and the smallest target got the smallest sample.
+    With no explicit cap the budget now decides. (#3660)"""
+    _no_tools(monkeypatch)
+    lines = "\n".join(f"        uint x{i} = a + b;" for i in range(60))
+    body = ("contract C {\n"
+            "    function f(uint a, uint b) public pure {\n"
+            f"{lines}\n"
+            "    }\n}\n")
+    repo = _repo(tmp_path, body=body)
+    res = run_mutation_testing(repo, skip_tools=True)
+    assert res["totalMutants"] == 60, "the 40-per-file default must not bind"
+    assert res["truncatedFiles"] == []
+
+
+def test_an_explicit_cap_still_wins(tmp_path, monkeypatch):
+    _no_tools(monkeypatch)
+    lines = "\n".join(f"        uint x{i} = a + b;" for i in range(60))
+    body = ("contract C {\n"
+            "    function f(uint a, uint b) public pure {\n"
+            f"{lines}\n"
+            "    }\n}\n")
+    repo = _repo(tmp_path, body=body)
+    res = run_mutation_testing(repo, skip_tools=True, max_per_file=5)
+    assert res["totalMutants"] == 5

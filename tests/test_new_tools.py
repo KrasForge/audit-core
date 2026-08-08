@@ -290,44 +290,44 @@ class TestEtherface:
 
 
 class TestPyrometer:
-    """Tests for _run_pyrometer in structural_fingerprint.py."""
+    """p3 owns pyrometer; the p1 wrapper is gone.
 
-    def test_no_binary(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_pyrometer,
-        )
-        with patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=False):
-            result = _run_pyrometer(tmp_path, "Vault.sol", None)
-        assert result == ""
+    These used to exercise `structural_fingerprint._run_pyrometer`, which
+    invoked `pyrometer analyze <path>` — a subcommand that does not exist, so
+    clap rejected every call — and whose result p1 discarded anyway. (#3630)
+    """
 
-    def test_run_success(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_pyrometer,
+    def test_the_p1_wrapper_is_gone(self) -> None:
+        from audit_core.phases.p1_fingerprinting import structural_fingerprint
+
+        assert not hasattr(structural_fingerprint, "_run_pyrometer")
+
+    def test_no_targets_is_skipped_not_clean(self, tmp_path: Path) -> None:
+        """p3's wrapper gates on TARGETS, not on `which` — availability is the
+        caller's probe. "0 sources collected" is UNKNOWN, not a clean scan."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_pyrometer,
         )
-        out_dir = tmp_path / "out"
-        out_dir.mkdir()
-        with (
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=True),
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.run") as m,
-        ):
-            m.return_value = _cp(0, "x: [0, 1000]")
-            result = _run_pyrometer(tmp_path, "Vault.sol", out_dir)
-        assert "x:" in result
+        result = run_pyrometer(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert result.error
+        assert result.findings == []
 
     def test_run_saves_raw(self, tmp_path: Path) -> None:
-        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
-            _run_pyrometer,
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_pyrometer,
         )
+        (tmp_path / "Vault.sol").write_text("contract Vault {}")
         out_dir = tmp_path / "out"
         out_dir.mkdir()
+        MODP = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
         with (
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.which", return_value=True),
-            patch("audit_core.phases.p1_fingerprinting.structural_fingerprint.run") as m,
+            patch(f"{MODP}.which", side_effect=lambda t: t == "pyrometer"),
+            patch(f"{MODP}.run") as m,
         ):
             m.return_value = _cp(0, "range output")
-            _run_pyrometer(tmp_path, "Vault.sol", out_dir)
-        raw_file = out_dir / "raw" / "pyrometer-Vault.txt"
-        assert raw_file.exists()
+            run_pyrometer(tmp_path, ["Vault.sol"], output_dir=out_dir)
+        assert (out_dir / "raw" / "pyrometer-Vault.txt").exists()
 
 
 # ── diffyscan ────────────────────────────────────────────────────────────

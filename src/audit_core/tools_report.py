@@ -308,7 +308,11 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
              install="go install github.com/byterocket/c4udit@latest",
              role="Fast gas/QA detector (Code4rena-style)"),
-    ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
+    # p3 only. The p1 wrapper called a subcommand that does not exist, so every
+    # invocation was rejected by clap, and p1 discarded the result anyway — no
+    # p1 code parses `raw/pyrometer-*`. p3 owns the tool, with the remappings
+    # resolution and panic guard p1's duplicate never had. (#3630)
+    ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p3",),
              install="cargo install --git https://github.com/nascentxyz/pyrometer",
              role="Data-flow / value-range analysis for Solidity"),
     ToolSpec("Olympix", "olympix", "Static analysis", ("p3",),

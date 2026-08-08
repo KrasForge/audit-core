@@ -26,6 +26,7 @@ its own build check.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
@@ -73,6 +74,78 @@ _INSTRUCTIONS = (
     "expression that does not compile is dropped, so a wrong guess costs a real "
     "property."
 )
+
+
+#: An unresolved authoring placeholder that survived into a machine field —
+#: `<the caller's stake>`, `<amount | shares>`. Angle brackets ALONE are not the
+#: signal: `for (uint128 i = 0; i < n; ++i)` and `a > b` are ordinary Solidity
+#: and appear in perfectly valid expressions. What distinguishes a placeholder
+#: is prose inside the brackets: a space or a `|`. (#3643)
+_PLACEHOLDER_RE = re.compile(r"<[^<>\n]*[ |][^<>\n]*>")
+
+#: An expression asserts something, or it cannot fail. `assertGe(...)`,
+#: `assertTrue(...)`, a bare `assert(...)`, or `require(...)`.
+_ASSERTION_RE = re.compile(r"\b(?:assert\w*|require)\s*\(")
+
+_DELIMITERS = (("(", ")"), ("{", "}"), ("[", "]"))
+
+
+def expression_defect(expression: str) -> str:
+    """Why *expression* is not machine-checkable, or ``""``. Pure. (#3643)
+
+    ``apply_invariant_expressions`` used to validate nothing: non-empty was the
+    entire predicate. So an expression carrying `<the validator's own shares>`
+    was accepted, counted towards `alreadyEncoded`, and thereby removed from the
+    worklist `prepare_invariant_expression_tasks` builds — which re-asks only
+    about invariants whose expression is EMPTY. An unanswered invariant stays on
+    the list until someone answers it; a placeholder was silently retired as
+    done, so the handshake could not self-heal.
+
+    That is strictly worse than the empty case it sits beside, because it also
+    *reports as covered*: `alreadyEncoded`, the CLI's "N/M invariants carry a
+    machine-checkable expression", and `certora_spec`'s prover count are all
+    built on the same non-empty test.
+
+    p5 compiles each expression and drops what does not build, which is a real
+    backstop but the wrong seam for this: it is one phase and one order-gate
+    later, it never runs at all if the harness fails to build for an unrelated
+    reason, and it reports a `ParserError` on an expression whose actual defect
+    is that nobody finished writing it. Rejecting here keeps the author in the
+    loop in the same turn.
+    """
+    expr = str(expression or "")
+    m = _PLACEHOLDER_RE.search(expr)
+    if m:
+        return (
+            f"unresolved authoring placeholder {m.group(0)!r}: this is a note "
+            f"to a human that reached a machine field. Replace it with the "
+            f"concrete member (the prepare step lists them in "
+            f"`context.publicMembers`), or leave the expression empty and say "
+            f"why in `notes`"
+        )
+    for open_c, close_c in _DELIMITERS:
+        if expr.count(open_c) != expr.count(close_c):
+            return (
+                f"unbalanced {open_c}{close_c}: {expr.count(open_c)} "
+                f"{open_c!r} against {expr.count(close_c)} {close_c!r}. It "
+                f"cannot compile as written"
+            )
+    # Two legitimate shapes, and the rule differs between them. A bare
+    # PREDICATE (`target.totalAssets() == target.totalSupply()`) is the
+    # canonical form — `halmos_harness` wraps it in `assertTrue(expr, id)`, so
+    # it needs no assertion of its own. A STATEMENT SEQUENCE (anything with a
+    # `;`) is spliced in as written, so `uint256 x = t.f();` would be wrapped
+    # into `assertTrue(uint256 x = t.f();, …)` and cannot compile. Only the
+    # second shape has to carry its own assertion.
+    if ";" in expr and not _ASSERTION_RE.search(expr):
+        return (
+            "a multi-statement expression must carry its own assertion (no "
+            "`assert*(` and no `require(` found), because the harness splices "
+            "it in as written rather than wrapping it. Either end it with an "
+            "`assert*` over what it computed, or state the property as a "
+            "single boolean predicate the harness can wrap"
+        )
+    return ""
 
 
 def _log(msg: str) -> None:
@@ -336,6 +409,22 @@ def apply_invariant_expressions(
     for inv_id, fields in props.items():
         row = by_id.get(inv_id)
         if row is None:
+            # A malformed expression on a NEW record is dropped rather than
+            # rejecting the record: an invariant with a statement and no
+            # expression is an honest, deliberately-unencoded property (#3567)
+            # and stays on the prepare worklist. Storing the placeholder would
+            # retire it as done. (#3643)
+            new_defect = expression_defect(
+                str(fields.get("expression") or "").strip())
+            if new_defect:
+                fields = {**fields, "expression": ""}
+                skipped.append({
+                    "invariantId": inv_id,
+                    "reason": (
+                        "expression rejected as not machine-checkable, and the "
+                        f"invariant recorded without one: {new_defect}"
+                    ),
+                })
             record = _insert_record(invariants, fields, inv_id)
             if record is not None:
                 inserted.append({
@@ -363,6 +452,15 @@ def apply_invariant_expressions(
                 "invariantId": inv_id,
                 "reason": "no expression proposed"
                           + (f": {fields['notes']}" if fields.get("notes") else ""),
+            })
+            continue
+        # Rejected, not stored. Storing it would count it as encoded and take
+        # the invariant off the prepare worklist forever. (#3643)
+        defect = expression_defect(expr)
+        if defect:
+            skipped.append({
+                "invariantId": inv_id,
+                "reason": f"expression rejected as not machine-checkable: {defect}",
             })
             continue
         existing = str(row.get("expression") or "").strip()

@@ -222,6 +222,30 @@ def _rescue_function_names(scan_results: list[_FileScanResult]) -> list[str]:
     privilege matrix, a trust boundary, and a p2 attack tree. (#3306)
     """
     declared = {fn for r in scan_results for fn in r.state_changing_functions}
+    # A name is not a permission. #3306 filtered out `internal pure` ECDSA
+    # helpers and prose words, then took every surviving name as evidence of
+    # privilege — and "declared and state-changing" is not "restricted". On a
+    # staking contract the permissionless delegator function `recoverUnstaking`
+    # (no modifier, operates only on `msg.sender`'s own record) minted an
+    # `_rescuer` actor holding "emergency fund movement", plus a matching trust
+    # boundary, while the SAME artefact correctly listed it under the
+    # `delegator` actor's powers. p2 then inherits the phantom principal into
+    # the privilege matrix with an attack tree beneath it.
+    #
+    # The evidence needed was already on the record this reads:
+    # `guarded_functions` is populated and used twenty lines later to attribute
+    # the pause power. Names are compared case-insensitively because
+    # `emergency_functions` is lowercased at collection and the guard lists keep
+    # source case. (#3631, #3306)
+    guarded = {
+        fn.lower()
+        for r in scan_results
+        for pairs in (r.guarded_functions, r.role_guarded_functions,
+                      r.custom_guarded_functions)
+        for fn, _how in pairs
+    }
+    guarded |= {fn.lower() for r in scan_results
+                for fn in getattr(r, "inline_auth_functions", ())}
     return sorted({
         fn for r in scan_results for fn in r.emergency_functions
         if "pause" not in fn
@@ -232,6 +256,10 @@ def _rescue_function_names(scan_results: list[_FileScanResult]) -> list[str]:
         # what the file declares. (#3306)
         and (not declared or fn in declared)
         and not _SIG_RECOVERY_RE.search(fn)
+        # ...and likewise fail OPEN when the file yielded no guard evidence at
+        # all: a parse that found nothing must not silence a genuine admin
+        # drain path. When guards WERE found, an unguarded name is not one.
+        and (not guarded or fn in guarded)
     })
 _MODIFIER_TOKEN_PATTERN = re.compile(
     r"\b(?:" + "|".join(re.escape(m) for m in MODIFIER_ACTORS) + r")\b"
@@ -356,6 +384,12 @@ class _FileScanResult:
     upgrade_present: bool = False
     custom_modifiers: list[str] = field(default_factory=list)  # declared onlyX (not in MODIFIER_ACTORS)
     custom_guarded_functions: list[tuple[str, str]] = field(default_factory=list)  # (func, onlyX)
+    #: Functions whose BODY carries an authorization check (`require(msg.sender
+    #: == owner)`, `hasRole(...)`, `_checkOwner()`) rather than a header
+    #: modifier. A guard is a guard wherever it is written, and the rescue
+    #: filter has to see it or it re-invents the false positive one spelling
+    #: over. (#3631)
+    inline_auth_functions: list[str] = field(default_factory=list)
 
 
 #: A real function DECLARATION, as opposed to `Address.functionCall(...)`. (#2789)
@@ -572,6 +606,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if re.search(r"\b(view|pure)\b", tail):
             continue
         result.state_changing_functions.append(fm.group(1).lower())
+        # An in-body authorization check guards just as well as a modifier, and
+        # the rescue filter needs both or it calls a hand-rolled
+        # `require(msg.sender == owner)` unguarded. (#3631)
+        body = _function_body_from(text, fm.start())
+        if body and _INLINE_AUTH_PATTERN.search(body):
+            result.inline_auth_functions.append(fm.group(1))
 
     # Timelock
     if TIMELOCK_PATTERN.search(text):

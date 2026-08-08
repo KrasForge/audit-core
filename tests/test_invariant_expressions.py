@@ -531,3 +531,97 @@ class TestPrepareTellsTheTwoEmptiesApart:
     def test_no_limitation_still_points_at_the_producer(self):
         out = prepare_invariant_expression_tasks({"accounting": []})
         assert "has most likely not run yet" in out["notes"]
+
+
+# ── #3643: apply validated nothing, so a placeholder counted as encoded ────
+
+
+class TestMalformedExpressionsAreRejectedNotStored:
+    """Non-empty was the entire predicate.
+
+    So `uint256 b = t.x(); <mutate the pool>; assertGe(…)` was accepted,
+    counted towards `alreadyEncoded`, and thereby removed from the worklist
+    `prepare_invariant_expression_tasks` builds — which re-asks only about
+    invariants whose expression is EMPTY. An unanswered invariant stays on the
+    list; a placeholder was retired as done, so the handshake could not
+    self-heal. It also reported as covered in the CLI's "N/M carry a
+    machine-checkable expression" and in certora_spec's prover count.
+    """
+
+    PLACEHOLDER = ("uint256 b = t.x(); <mutate the pool>; "
+                   "assertGe(t.x(), b, 'fell');")
+    LEGIT_LOOP = ("uint128 n = t.n(); for (uint128 i = 0; i < n; ++i) "
+                  "assertLe(t.g(i), t.T(), 'over');")
+
+    def _rows(self):
+        return [
+            {"id": "inv-a", "description": "s", "category": "accounting",
+             "expression": ""},
+            {"id": "inv-b", "description": "s", "category": "accounting",
+             "expression": ""},
+        ]
+
+    def test_a_placeholder_is_skipped_with_a_reason(self):
+        rows = self._rows()
+        out = apply_invariant_expressions(_art(rows), {"proposals": [
+            {"invariantId": "inv-a", "expression": self.PLACEHOLDER},
+            {"invariantId": "inv-b", "expression": self.LEGIT_LOOP},
+        ]})
+        reasons = {s["invariantId"]: s["reason"] for s in out["skipped"]}
+        assert "inv-a" in reasons
+        assert "placeholder" in reasons["inv-a"]
+        assert [a["invariantId"] for a in out["applied"]] == ["inv-b"]
+
+    def test_the_placeholder_is_not_written_onto_the_record(self):
+        rows = self._rows()
+        apply_invariant_expressions(_art(rows), {"proposals": [
+            {"invariantId": "inv-a", "expression": self.PLACEHOLDER},
+        ]})
+        assert rows[0]["expression"] == ""
+
+    def test_the_rejected_invariant_stays_on_the_prepare_worklist(self):
+        rows = self._rows()
+        apply_invariant_expressions(_art(rows), {"proposals": [
+            {"invariantId": "inv-a", "expression": self.PLACEHOLDER},
+            {"invariantId": "inv-b", "expression": self.LEGIT_LOOP},
+        ]})
+        tasks = prepare_invariant_expression_tasks(_art(rows))
+        assert [t["invariantId"] for t in tasks["tasks"]] == ["inv-a"]
+
+    def test_an_ordinary_comparison_is_not_read_as_a_placeholder(self):
+        """`i < n` and `a > b` are Solidity, not authoring notes — a naive
+        angle-bracket grep is exactly the wrong check."""
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            expression_defect,
+        )
+
+        assert expression_defect(self.LEGIT_LOOP) == ""
+        assert expression_defect("target.a() > target.b()") == ""
+        assert expression_defect("target.totalSupply() == 1") == ""
+
+    def test_unbalanced_delimiters_are_rejected(self):
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            expression_defect,
+        )
+
+        assert "unbalanced" in expression_defect('assertGe(t.f(, 0, "x");')
+
+    def test_a_statement_sequence_that_asserts_nothing_is_rejected(self):
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            expression_defect,
+        )
+
+        assert "assertion" in expression_defect("uint256 x = t.f();")
+        # ...but a bare predicate needs none: halmos wraps it in assertTrue.
+        assert expression_defect("t.a() == t.b()") == ""
+
+    def test_a_new_record_is_inserted_without_the_bad_expression(self):
+        """An invariant with a statement and no expression is honest (#3567)
+        and stays on the worklist; storing the placeholder would retire it."""
+        rows: list = []
+        out = apply_invariant_expressions(_art(rows), {"proposals": [
+            {"invariantId": "inv-new", "statement": "shares never shrink",
+             "category": "accounting", "expression": self.PLACEHOLDER},
+        ]})
+        assert out["inserted"][0]["expression"] == ""
+        assert any("rejected" in s["reason"] for s in out["skipped"])

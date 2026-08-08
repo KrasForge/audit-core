@@ -804,3 +804,55 @@ class TestACrossPragmaTypeSkipsItsPropertyNotTheSuite:
         assert "Found incompatible versions" in reason
         # The rest of the suite survives — that is the whole point.
         assert result.status != "compile-failed"
+
+
+# ── #3653: prose inside a string literal became a fixture binding ───────────
+
+
+def test_free_bindings_ignores_string_literals():
+    """Every authored property carries English inside its `assert*` message,
+    and the extractor tokenised the whole string. On one real target that
+    emitted 233 binders of which 210 occurred ONLY inside string literals --
+    194 `address` + 26 `uint256` declarations, seven of them Solidity reserved
+    words. The unit did not parse, no subset of it parsed, and all 55 encoded
+    properties were lost. (#3653, root cause of #3484)"""
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        binder_names,
+        free_bindings,
+    )
+
+    expr = ("assertEq(target.staked(id), 0, "
+            "'validator could not exit even after the freeze');")
+    decls, _ghosts = free_bindings(expr, members=["staked"])
+    assert binder_names(decls) == {"id"}
+
+
+def test_no_emitted_binder_is_a_solidity_keyword():
+    """`address internal after;` is `Error (2314): Expected identifier but got
+    reserved keyword 'after'`, and one of them anywhere in the file costs every
+    property in it. Emitting the declaration and discovering it at solc is the
+    wrong order."""
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        _SOLIDITY_RESERVED,
+        binder_names,
+        free_bindings,
+    )
+
+    expr = ("vm.prank(actor); target.exit(id); "
+            "assertTrue(target.done(id), 'state before and after the contract "
+            "is unchecked from any of these');")
+    decls, _ghosts = free_bindings(expr, members=["exit", "done"])
+    assert not binder_names(decls) & _SOLIDITY_RESERVED
+
+
+def test_a_real_binder_outside_a_string_survives():
+    """The fix must not become "declare nothing": a free name used in CODE is
+    still a fixture binding."""
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        binder_names,
+        free_bindings,
+    )
+
+    decls, _ghosts = free_bindings(
+        "vm.prank(notOwner); target.setFee(newFee);", members=["setFee"])
+    assert binder_names(decls) == {"notOwner", "newFee"}

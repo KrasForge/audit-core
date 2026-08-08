@@ -112,7 +112,7 @@ tool listed for several phases is reused across them.
 | Semgrep | `semgrep` | 3 | Pattern-based static analysis (custom Solidity rules) |
 | 4naly3er | `4naly3er` | 3 | Gas + QA/security report generator (needs a launcher: no `bin` entry, writes `report.md`) |
 | c4udit | `c4udit` | 3 | Fast gas/QA detector (Code4rena-style) |
-| Pyrometer | `pyrometer` | 1, 3 | Data-flow / value-range analysis for Solidity |
+| Pyrometer | `pyrometer` | 3 | Data-flow / value-range analysis for Solidity |
 | Olympix | `olympix` | 3 | AI-assisted vulnerability detection |
 | CodeQL | `codeql` | 3 | Semantic code-query engine (data-flow queries) |
 

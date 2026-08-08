@@ -1592,7 +1592,7 @@ class TestFoundryArtifactConfidence:
         assert sfs[0].confidence == "low"
 
 
-# ── #3187: pyrometer raw-output collisions ────────────────────────────────
+# ── #3630: p3 owns pyrometer; p1 no longer runs it ────────────────────────
 
 
 class _FakeRun:
@@ -1604,40 +1604,39 @@ class _FakeRun:
         self.stderr = ""
 
 
-class TestPyrometerRawLabels:
-    def test_same_basename_files_do_not_overwrite_each_other(
-        self, tmp_path, monkeypatch
-    ):
-        # The label came from Path(target).stem, so src/vault/Token.sol and
-        # src/staking/Token.sol both wrote raw/pyrometer-Token.txt and
-        # save_raw's unconditional write_text dropped the first file's findings
-        # from the audit record with no warning. (#3187)
-        outputs = iter(["vault range warning", "staking range warning"])
+class TestP1DoesNotRunPyrometer:
+    """The p1 wrapper called `pyrometer analyze <path>`, and there is no
+    `analyze` subcommand, so clap rejected every invocation — while p1 threw
+    the result away regardless. The identical argv bug had already been fixed
+    in the p3 wrapper, so one binary had two wrappers with no test tying them
+    together. p3 keeps it (it resolves remappings and guards the panic-on-
+    unresolvable-import); p1 drops it. (#3630, was #3187/#3191)
+    """
+
+    def test_the_p1_wrapper_is_gone(self):
+        assert not hasattr(sfmod, "_run_pyrometer")
+        assert not hasattr(sfmod, "_PYROMETER_FILE_CAP")
+
+    def test_p1_never_shells_out_to_pyrometer(self, tmp_path, monkeypatch):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("// solidity")
         monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        calls: list[list[str]] = []
         monkeypatch.setattr(
-            sfmod, "run", lambda *a, **k: _FakeRun(next(outputs))
+            sfmod, "run",
+            lambda cmd, *a, **k: calls.append(list(cmd)) or _FakeRun(""),
         )
-        out_dir = tmp_path / "output"
-        sfmod._run_pyrometer(tmp_path, "src/vault/Token.sol", out_dir)
-        sfmod._run_pyrometer(tmp_path, "src/staking/Token.sol", out_dir)
+        run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}
+        )
+        assert not [c for c in calls if c and "pyrometer" in c[0]]
 
-        raw = out_dir / "raw"
-        assert sorted(p.name for p in raw.glob("pyrometer-*.txt")) == [
-            "pyrometer-src_staking_Token.txt",
-            "pyrometer-src_vault_Token.txt",
-        ]
-        assert "vault range warning" in (
-            raw / "pyrometer-src_vault_Token.txt"
-        ).read_text()
+    def test_the_tool_registry_tags_pyrometer_p3_only(self):
+        from audit_core.tools_report import TOOLS
 
-    def test_bare_filename_label_unchanged(self, tmp_path, monkeypatch):
-        # #3187 guard: a target with no directory component keeps its old,
-        # stem-shaped label.
-        monkeypatch.setattr(sfmod, "which", lambda tool: True)
-        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _FakeRun("out"))
-        out_dir = tmp_path / "output"
-        sfmod._run_pyrometer(tmp_path, "Vault.sol", out_dir)
-        assert (out_dir / "raw" / "pyrometer-Vault.txt").exists()
+        spec = next(t for t in TOOLS if t.binary == "pyrometer")
+        assert spec.phases == ("p3",)
 
 
 # ── #3189: no bytecode fetched ≠ nothing dangerous found ──────────────────
@@ -1709,57 +1708,6 @@ class TestOnchainWithoutBytecode:
         assert sfs[0].source == "bytecode-analysis"
         assert sfs[0].confidence == "low"
         assert "bytecode not fetched" not in sfs[0].notes
-
-
-# ── #3191: pyrometer target selection must be deterministic ───────────────
-
-
-class TestPyrometerTargetOrder:
-    def _stub_repo(self, tmp_path, monkeypatch, names, shuffled):
-        src = tmp_path / "src"
-        src.mkdir()
-        for n in names:
-            (src / n).write_text("// solidity")
-        monkeypatch.setattr(
-            Path, "rglob", lambda self, pat: iter([src / n for n in shuffled])
-        )
-        monkeypatch.setattr(
-            sfmod, "which", lambda tool: tool == "pyrometer"
-        )
-        seen: list[str] = []
-        monkeypatch.setattr(
-            sfmod, "_run_pyrometer",
-            lambda repo, target, out: seen.append(target) or "",
-        )
-        return seen
-
-    def test_targets_are_sorted(self, tmp_path, monkeypatch):
-        # rglob yields os.scandir order, which is filesystem-dependent, so the
-        # same repo analysed on an ext4 laptop and in an overlayfs CI container
-        # fed pyrometer a different order — and, past the cap, a different
-        # arbitrary subset of files. (#3191)
-        names = ["Alpha.sol", "Mid.sol", "Zeta.sol"]
-        seen = self._stub_repo(
-            tmp_path, monkeypatch, names, ["Zeta.sol", "Mid.sol", "Alpha.sol"]
-        )
-        run_structural_fingerprint(
-            tmp_path, scope={}, fingerprint={}, environment={}
-        )
-        assert seen == ["src/Alpha.sol", "src/Mid.sol", "src/Zeta.sol"]
-
-    def test_capped_subset_is_deterministic(self, tmp_path, monkeypatch):
-        # #3191: with more files than the cap, which ones get analysed was
-        # decided by directory-entry order — a range-analysis warning present in
-        # one run was silently absent in the next.
-        monkeypatch.setattr(sfmod, "_PYROMETER_FILE_CAP", 2)
-        names = ["Alpha.sol", "Mid.sol", "Zeta.sol"]
-        seen = self._stub_repo(
-            tmp_path, monkeypatch, names, ["Zeta.sol", "Mid.sol", "Alpha.sol"]
-        )
-        run_structural_fingerprint(
-            tmp_path, scope={}, fingerprint={}, environment={}
-        )
-        assert seen == ["src/Alpha.sol", "src/Mid.sol"]
 
 
 # ── #3255: the dangerous-opcode mapping must drive the output ─────────────

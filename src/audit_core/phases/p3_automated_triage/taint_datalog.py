@@ -13,6 +13,7 @@ with hand-authored facts (no toolchain needed).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,7 +27,8 @@ from audit_core.runner import run, slither_compile_flags, which
 RULESET = "taint"
 
 # Fact predicates the ruleset consumes. A caller passes any subset.
-_FACT_PREDS = ("source", "assign", "passes_to", "param_of", "sink")
+_FACT_PREDS = (
+    "source", "assign", "passes_to", "param_of", "returns_to", "sink")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,127 @@ def assign_facts_from_dfg(dfg_facts: list[DfgFact]) -> list[tuple[Const, ...]]:
             u = f"{scope}:{dep}" if scope else dep
             out.append((v, u))
     return out
+
+
+#: A call site: `callee(a, b)`. The negative lookbehind keeps `x.f(...)` and
+#: `Lib.f(...)` out — only a same-contract call has a body whose parameters we
+#: can name.
+_CALLSITE_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\(")
+
+#: `uint256 shares = ` / `shares = ` immediately before a call site.
+_LHS_RE = re.compile(
+    r"(?:^|[;{}])\s*(?:[\w\[\]]+(?:\s+(?:memory|storage|calldata))?\s+)?"
+    r"([A-Za-z_]\w*)\s*=(?!=)\s*$")
+
+#: A bare identifier argument. A composite expression (`a + b`, `f(x)`) is not
+#: emitted: the argument-position join needs one variable, and guessing which
+#: sub-term carries the taint would be an invention rather than a fact.
+_BARE_ARG_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*$")
+
+
+def _split_args(text: str, open_paren: int) -> tuple[list[str], int]:
+    """The top-level comma-separated arguments of the call at *open_paren*."""
+    depth = 0
+    args: list[str] = []
+    cur: list[str] = []
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+            if depth == 1:
+                i += 1
+                continue
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append("".join(cur))
+                return ([a for a in args if a.strip()], i)
+        elif ch == "," and depth == 1:
+            args.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        if depth >= 1:
+            cur.append(ch)
+        i += 1
+    return ([], len(text))
+
+
+def call_facts_from_sources(
+    sources: list[tuple[str, str]],
+) -> dict[str, list[tuple[Const, ...]]]:
+    """``param_of`` / ``passes_to`` / ``returns_to`` facts from the AST. (#3648)
+
+    `taint.json` is titled "Inter-procedural Taint" and `taint.dl` carries an
+    inter-procedural rule, and **no real invocation could ever fire it**: the
+    Slither adapter built `assign` / `source` / `sink` and nothing else, so the
+    only rule that crosses a call boundary had an empty premise on every run.
+    Every flow the pass could report was a parameter reaching a state write
+    inside the same function — nine admin setters on the reported run, and zero
+    coverage of the share ledger the whole protocol's accounting rests on.
+
+    The scoping made it structural rather than merely missing: both sides of an
+    `assign` edge get the same `Contract.function:` prefix (correctly, #3301 —
+    identically-named locals must not collide), so an `assign` edge cannot
+    connect two functions even in principle. `passes_to` / `param_of` were the
+    only available mechanism and they were never built.
+
+    They are read from audit-core's own frontend rather than from a Slither
+    printer: `--print call-graph` gives edges but not argument positions, and
+    the AST has the parameter list in hand. Variables are qualified exactly as
+    :func:`assign_facts_from_dfg` qualifies them, so the two fact sets join.
+
+    `returns_to(Lhs, Callee)` is the fourth edge shape the ruleset needed:
+    `taint.dl` had no rule for a callee's return flowing back to the caller's
+    LHS, and that is precisely the edge `shares = _tokensToShares(amount, rate)`
+    needs before `totalGlobalShares += shares` can ever be reached.
+    """
+    from audit_core.frontend import parse_sources
+    from audit_core.kernel import strip_noncode
+
+    param_of: list[tuple[Const, ...]] = []
+    passes_to: list[tuple[Const, ...]] = []
+    returns_to: list[tuple[Const, ...]] = []
+    try:
+        units = list(parse_sources(sources))
+    except (ValueError, TypeError):
+        return {"param_of": [], "passes_to": [], "returns_to": []}
+    for unit in units:
+        for contract in unit.contracts:
+            callees = {
+                fn.name: fn for fn in contract.functions
+                if fn.name and fn.kind in ("function", "modifier")
+            }
+            for fn in callees.values():
+                key = f"{contract.name}.{fn.name}"
+                for i, p in enumerate(fn.params):
+                    if p.name:
+                        param_of.append((key, str(i), f"{key}:{p.name}"))
+            for fn in contract.functions:
+                if not fn.name or not fn.body.strip():
+                    continue
+                scope = f"{contract.name}.{fn.name}"
+                body = strip_noncode(fn.body)
+                for m in _CALLSITE_RE.finditer(body):
+                    name = m.group(1)
+                    target = callees.get(name)
+                    if target is None or name == fn.name:
+                        continue
+                    args, _end = _split_args(body, m.end() - 1)
+                    for i, arg in enumerate(args):
+                        bare = _BARE_ARG_RE.match(arg)
+                        if bare:
+                            passes_to.append(
+                                (f"{scope}:{bare.group(1)}", str(i),
+                                 f"{contract.name}.{name}"))
+                    lhs = _LHS_RE.search(body[:m.start(1)])
+                    if lhs:
+                        returns_to.append(
+                            (f"{scope}:{lhs.group(1)}",
+                             f"{contract.name}.{name}"))
+    return {"param_of": param_of, "passes_to": passes_to,
+            "returns_to": returns_to}
 
 
 def taint_flows(
@@ -149,13 +272,21 @@ def run_taint_analysis(
 
     dfg = parse_slither_data_dependency(text)
     assign = assign_facts_from_dfg(dfg)
+    # The inter-procedural half. Without it `taint.dl`'s third rule has an empty
+    # premise and the pass is a LOCAL dataflow analysis wearing an
+    # inter-procedural name. (#3648)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    calls = call_facts_from_sources(gather_sources(repo))
     graph_vars = {str(v) for row in assign for v in row}
+    graph_vars |= {str(row[2]) for row in calls["param_of"]}
     src_facts, src_unmatched = _expand_against_graph(sources, graph_vars)
     sink_facts, sink_unmatched = _expand_against_graph(sinks, graph_vars)
     facts = {
         "assign": assign,
         "source": src_facts,
         "sink": sink_facts,
+        **calls,
     }
     flows = taint_flows(facts)
     result["ran"] = True
@@ -175,6 +306,20 @@ def run_taint_analysis(
     # was sent to rewrite arguments that were already correct. (#3516)
     result["graphSize"] = len(graph_vars)
     result["graphSample"] = sorted(graph_vars)[:8]
+    # An operator reading "Inter-procedural Taint ... 9 flows" had no way to
+    # know the ceiling. State how many cross-call edges the run actually had:
+    # zero means every reported flow is same-function, whatever the title says.
+    result["interproceduralFacts"] = {
+        "passesTo": len(calls["passes_to"]),
+        "paramOf": len(calls["param_of"]),
+        "returnsTo": len(calls["returns_to"]),
+    }
+    if not calls["passes_to"] and not calls["returns_to"]:
+        result["coverageLimitation"] = (
+            "no inter-procedural fact was extracted, so no flow could cross a "
+            "call boundary. Every flow reported here is a same-function edge, "
+            "and absence of a cross-call flow is UNKNOWN rather than clean"
+        )
     return result
 
 

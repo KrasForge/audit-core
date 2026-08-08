@@ -27,8 +27,8 @@ from dataclasses import dataclass
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
 
+from ._solparse import blank_member_bodies, decl_start, strip_noncode
 from ._solparse import line_of as _line_of
-from ._solparse import strip_noncode
 
 # A state variable whose name marks it as holding *recoverable, credited* value.
 # Deliberately narrow on the generic words — a bare ``balance`` is too broad
@@ -86,20 +86,80 @@ def _is_accumulator(name: str) -> bool:
 _DECL_MODIFIERS = r"(?:(?:override|immutable|constant|transient)\s+)*"
 _VISIBILITY = r"(?:public|private|internal|external)"
 
-# A ``mapping( ... => uintN )[)…] [visibility] [modifiers] NAME ;`` declaration —
+# A ``mapping( ... => T )[)…] [visibility] [modifiers] NAME ;`` declaration —
 # mappings are always state variables, so no local-vs-state disambiguation is
-# needed. The value type must be a uint (it holds value). Nested mappings are
-# allowed (the inner ``=> uint`` matches; trailing ``)`` are consumed first).
+# needed. Nested mappings are allowed (the inner ``=> T`` matches; trailing
+# ``)`` are consumed first).
+#
+# The value type used to be pinned to ``uint\d*``, on the reasoning that "the
+# value type must be a uint (it holds value)". True of ``mapping(address =>
+# uint256)`` and false as a general rule: once a ledger carries more than one
+# number per key it becomes ``mapping(id => Position)`` /
+# ``mapping(user => Account)``, which holds value just as directly. A real
+# staking target kept its ENTIRE per-validator and per-delegator accounting in
+# one ``mapping(uint128 => Validator)`` and both value-flow producers recorded
+# nothing. The type is captured instead and resolved by
+# :func:`value_struct_names` below, so a struct with at least one numeric member
+# counts and a ``mapping(address => bool)`` still does not. (#3626)
 _MAPPING_DECL_RE = re.compile(
-    r"\bmapping\s*\([^;{}]*?=>\s*uint\d*\s*\)[\s)]*"
-    rf"(?:{_VISIBILITY}\s+)?{_DECL_MODIFIERS}(\w+)\s*;",
+    r"\bmapping\s*\([^;{}]*?=>\s*(?P<value>[\w.]+)\s*(?:\[\s*\])?\s*\)[\s)]*"
+    rf"(?:{_VISIBILITY}\s+)?{_DECL_MODIFIERS}(?P<name>\w+)\s*;",
 )
 
-# A scalar ``uintN <visibility> [modifiers] NAME ;`` state variable. The explicit
-# visibility keyword is what distinguishes a state variable from a local (locals
-# never carry one), keeping the pass off in-function temporaries.
+#: A ``struct Name { ... }`` body, so a struct-valued mapping can be resolved
+#: against what the struct actually holds. Non-greedy to the first ``}``: a
+#: nested struct definition inside a struct is not legal Solidity, so the first
+#: close is the right one, and a nested MAPPING member (``mapping(a => b) m;``)
+#: contains no brace. (#3626)
+_STRUCT_DECL_RE = re.compile(r"\bstruct\s+(\w+)\s*\{([^{}]*)\}")
+
+#: A numeric member inside a struct body — what makes the struct a value holder.
+_NUMERIC_MEMBER_RE = re.compile(r"(?:^|;)\s*u?int\d*\s+\w+\s*;", re.MULTILINE)
+
+
+def value_struct_names(text: str) -> set[str]:
+    """Structs in *text* that hold value, i.e. declare a numeric member. Pure.
+
+    Deliberately shallow: a struct whose only numeric content sits inside
+    another struct it embeds is not resolved, and is therefore not counted. That
+    under-counts rather than over-counts, which is the right direction for a
+    zero-false-positive pass — and unlike the old blanket ``uint``-only rule it
+    is recorded as a *decision* about a named type rather than an invisible
+    drop. (#3626)
+    """
+    out: set[str] = set()
+    for m in _STRUCT_DECL_RE.finditer(text):
+        body = m.group(2)
+        if _NUMERIC_MEMBER_RE.search(";" + body):
+            out.add(m.group(1))
+    return out
+
+
+#: Mapping value types that hold value on their own, without a struct lookup.
+_NUMERIC_VALUE_TYPE_RE = re.compile(r"^u?int\d*$")
+
+
+def _mapping_holds_value(value_type: str, structs: set[str]) -> bool:
+    """Whether a ``mapping(K => value_type)`` is a value ledger. Pure."""
+    t = (value_type or "").rsplit(".", 1)[-1]
+    return bool(_NUMERIC_VALUE_TYPE_RE.match(t)) or t in structs
+
+# A scalar ``uintN [visibility] [modifiers] NAME ;`` state variable.
+#
+# Visibility is OPTIONAL. It used to be mandatory, on the stated theory that
+# "the explicit visibility keyword is what distinguishes a state variable from a
+# local (locals never carry one)". Locals indeed never carry one — but neither
+# must a state variable: Solidity defaults it to `internal`. On a real Code4rena
+# staking target that declared all eleven of its accounting scalars bare
+# (`uint128 totalGlobalShares;`), this matched nothing, and the phase reported
+# "this contract keeps no internal accounting state in scope" over a funnel that
+# had seen zero declarations. The local-versus-state question is answered
+# structurally instead, by `blank_member_bodies` in `_candidate_text` — the way
+# `storage_slot_map` has always done it. (#3625, was #3290)
 _SCALAR_DECL_RE = re.compile(
-    rf"\buint\d*\s+{_VISIBILITY}\s+{_DECL_MODIFIERS}(\w+)\s*(?:=[^;]*)?;",
+    rf"(?:^|(?<=[;{{}}]))\s*\buint\d*\s+(?:{_VISIBILITY}\s+)?{_DECL_MODIFIERS}"
+    r"(?P<name>\w+)\s*(?:=[^;]*)?;",
+    re.MULTILINE,
 )
 
 # Tokens that mean value is leaving via this variable — its presence in a
@@ -261,10 +321,14 @@ def _decl_line(text: str, contract: _Contract, name: str) -> int:
     already tolerate an ``= …`` initializer, so re-run them and take the match
     that actually captures this name. (#2680)
     """
+    scoped = blank_member_bodies(contract.body)
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
-        for m in rx.finditer(contract.body):
-            if m.group(1) == name:
-                return _line_of(text, contract.brace + m.start())
+        for m in rx.finditer(scoped):
+            if m.group("name") == name:
+                # `decl_start` skips the anchor's leading whitespace, without
+                # which every scalar reports one line early. (#3625)
+                at = decl_start(scoped, m.start())
+                return _line_of(text, contract.brace + at)
     return _line_of(text, contract.start)
 
 
@@ -282,11 +346,22 @@ def value_holding_names(text: str) -> list[str]:
     ledger reported "0 value node(s)" — a vacuous map that read as a clean
     survey. (#3306)
     """
+    # Contract scope only. The scalar pattern no longer demands a visibility
+    # keyword (#3625), so a local `uint256 amount = x;` would otherwise read as
+    # a state variable; blanking the member bodies is the structural answer and
+    # is length-preserving, so `_decl_line`'s offsets still hold.
+    scoped = blank_member_bodies(text)
+    # Struct bodies are blanked by `blank_member_bodies`, so resolve the
+    # struct-valued mappings against the ORIGINAL text. (#3626)
+    structs = value_struct_names(text)
     names: list[str] = []
     seen: set[str] = set()
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
-        for m in rx.finditer(text):
-            name = m.group(1)
+        for m in rx.finditer(scoped):
+            if "value" in (rx.groupindex or {}) and not _mapping_holds_value(
+                    m.group("value"), structs):
+                continue   # mapping(K => bool) / (K => address): not a ledger
+            name = m.group("name")
             if name in seen:
                 continue
             if _is_accumulator(name):

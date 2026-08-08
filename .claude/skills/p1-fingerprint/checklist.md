@@ -39,7 +39,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (28)
+## External binaries this phase invokes (27)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -63,7 +63,6 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `heimdall` (Heimdall) — **only when:** the target ships no source (bytecode-only or unverified deployment) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `npm` (npm) — install: `install Node.js 18+, npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
-- [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2seq` (sol2seq)

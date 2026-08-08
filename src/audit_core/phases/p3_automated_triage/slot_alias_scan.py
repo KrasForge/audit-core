@@ -46,6 +46,7 @@ from audit_core.logic.storage_slots import (
 )
 from audit_core.phases.p1_fingerprinting.storage_slot_map import (
     ContractSlots,
+    contract_index,
     contract_slots,
 )
 
@@ -133,7 +134,16 @@ def _proxy_clashes(rows: list[ContractSlots], text_by_file: dict[str, str],
 
 
 def _assembly_in_declared(row: ContractSlots) -> list[AliasIssue]:
-    """An ``sstore`` whose reduced slot lands inside a declared variable's region."""
+    """An ``sstore`` whose reduced slot lands inside a declared variable's region.
+
+    Skipped when a base could not be read: the assembly literal is an absolute
+    slot and the declared regions would then be relative to an unknown offset,
+    so `may_alias` would be comparing two different units. A wrong overlap
+    claim here is worse than a missing one — it names a specific variable the
+    assembly supposedly clobbers. (#3629)
+    """
+    if row.unresolvedBases:
+        return []
     declared = [a for a in row.accesses if not _assembly(a)]
     out: list[AliasIssue] = []
     for access in row.accesses:
@@ -238,6 +248,7 @@ def find_alias_issues(sources: list[tuple[str, str]] | None) -> list[AliasIssue]
         return []
     rows: list[ContractSlots] = []
     text_by_file: dict[str, str] = {}
+    pairs: list[tuple[str, str]] = []
     for entry in entries:
         try:
             path, raw = entry
@@ -246,7 +257,19 @@ def find_alias_issues(sources: list[tuple[str, str]] | None) -> list[AliasIssue]
         if not isinstance(raw, str):
             continue
         text_by_file[str(path)] = raw
-        rows.extend(contract_slots(str(path), raw))
+        pairs.append((str(path), raw))
+
+    # The cross-file index, which this used to omit entirely. Without it every
+    # declared region is numbered from 0 relative to the derived contract —
+    # and `_assembly_in_declared` compares those against an assembly literal,
+    # which is ABSOLUTE. That is the detector's whole premise (the two numbers
+    # coincide) being false for any contract with an in-scope base. The index
+    # cannot resolve a base outside the source set either, which is why the
+    # aliasing comparison is now skipped for those contracts rather than run on
+    # mismatched units. (#3629, #3559)
+    index = contract_index(pairs)
+    for path, raw in pairs:
+        rows.extend(contract_slots(path, raw, index))
 
     out: list[AliasIssue] = []
     out.extend(_proxy_clashes(rows, text_by_file))

@@ -168,3 +168,180 @@ def test_findings_carry_their_source_file():
         assert f.file == "contracts/Vault.sol", (
             f"finding must name its source file, got {f.file!r}"
         )
+
+
+# ── #3647: the pass reported a clean CEI result it never computed ───────────
+
+INTERPROCEDURAL = """
+pragma solidity ^0.8.0;
+interface IERC20 { function transfer(address, uint256) external returns (bool); }
+contract C {
+    uint256 public total;
+    bool locked;
+    IERC20 t;
+
+    modifier onlyOwner() {
+        _;
+    }
+
+    modifier nonReentrant() {
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    function _pay(address to, uint256 a) internal {
+        t.transfer(to, a);
+    }
+
+    function withdraw(uint256 a) external {
+        _pay(msg.sender, a);
+        total -= a;
+    }
+
+    function adminWithdraw(uint256 a) external onlyOwner {
+        _pay(msg.sender, a);
+        total -= a;
+    }
+
+    function guarded(uint256 a) external nonReentrant {
+        _pay(msg.sender, a);
+        total -= a;
+    }
+}
+"""
+
+
+def _flagged(src: str) -> set[str]:
+    from audit_core.phases.p3_automated_triage.effect_scan import (
+        find_effect_violations,
+    )
+    return {v.function for v in find_effect_violations([("C.sol", src)])}
+
+
+def test_the_transfer_effect_crosses_an_internal_call():
+    """`lower_function` lowers ONE body, so a contract that routes all token
+    movement through internal helpers had TRANSFER trapped in the helper and
+    stripped from every caller — and the `EXTCALL not in effects()` guard then
+    discarded the callers as call-free. On a 27-function staking contract not
+    one function reached `extcall_before_write()`. (#3647)"""
+    assert "withdraw" in _flagged(INTERPROCEDURAL)
+
+
+def test_only_owner_is_not_a_reentrancy_guard():
+    """`if fn.modifiers` exempted any modifier at all. `onlyOwner` restricts
+    WHO may call, not whether the call may re-enter — it discharges nothing
+    about CEI, and it exempted the two functions that move tokens under admin
+    control. (#3647)"""
+    assert "adminWithdraw" in _flagged(INTERPROCEDURAL)
+
+
+def test_the_access_modifier_is_named_so_triage_can_downgrade_it():
+    from audit_core.phases.p3_automated_triage.effect_scan import (
+        find_effect_violations,
+    )
+    v = next(v for v in find_effect_violations([("C.sol", INTERPROCEDURAL)])
+             if v.function == "adminWithdraw")
+    assert "onlyOwner" in v.detail
+    assert "does not prevent re-entry" in v.detail
+
+
+def test_a_real_mutex_still_discharges_it():
+    """The half of the old rule that was right. A modifier that assigns the
+    same slot on both sides of its `_;` placeholder is holding a lock across
+    the call, and that is structural evidence rather than a name list."""
+    assert "guarded" not in _flagged(INTERPROCEDURAL)
+
+
+def test_a_mutex_is_recognised_by_its_body_not_only_its_name():
+    from audit_core.phases.p3_automated_triage.effect_scan import (
+        _modifier_is_mutex,
+    )
+    assert _modifier_is_mutex("require(!entered); entered = true; _; entered = false;")
+    assert _modifier_is_mutex("_status = 2; _; _status = 1;")
+    assert not _modifier_is_mutex("require(msg.sender == owner); _;")
+    assert not _modifier_is_mutex("uint256 x = 1;")
+
+
+def test_an_unresolved_interface_call_is_an_external_call():
+    """`_classify` knows `.call` / `.transfer` / `safeTransfer` and nothing
+    else, so `oracle.latestRoundData()` read as PURE and the write after it was
+    not a CEI violation at all. (#3647)"""
+    src = """
+    pragma solidity ^0.8.0;
+    interface IOracle { function latestRoundData() external returns (uint256); }
+    contract C {
+        uint256 public price;
+        IOracle oracle;
+        function poke() external {
+            price = oracle.latestRoundData();
+        }
+    }
+    """
+    assert "poke" in _flagged(src)
+
+
+def test_recursion_does_not_hang_the_inline_walk():
+    src = """
+    pragma solidity ^0.8.0;
+    contract C {
+        uint256 public n;
+        function a(uint256 x) internal {
+            b(x);
+        }
+        function b(uint256 x) internal {
+            a(x);
+            n = x;
+        }
+        function go(uint256 x) external {
+            a(x);
+        }
+    }
+    """
+    assert _flagged(src) == set()
+
+
+def test_curated_clean_contracts_raise_no_cei_alarm():
+    """The clean corpus is the repo's false-positive floor. Propagating a
+    `view` helper's external call would flag every correctly-ordered vault:
+    `_sharesFromAssets()` -> `totalAssets()` -> `asset.balanceOf(this)` is a
+    STATICCALL by compiler enforcement and cannot re-enter. (#3647)"""
+    from tests.evm_clean import CLEAN
+
+    for idx, src in enumerate(CLEAN):
+        alarms = scan_findings([(f"Clean{idx}.sol", src)])
+        assert alarms == [], f"CLEAN[{idx}] tripped effect_scan: {alarms}"
+
+
+def test_a_contract_that_moves_value_with_no_recovered_effect_says_so(tmp_path):
+    """A clean CEI result that was never computed. (#3647)"""
+    from audit_core.phases.p3_automated_triage.effect_scan import (
+        coverage_limitation_for,
+    )
+
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "T.sol").write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Blind {\n"
+        "    uint256 public total;\n"
+        "    function f() external {\n"
+        "        total = 1;\n"
+        "    }\n"
+        "}\n")
+    assert coverage_limitation_for(tmp_path) == ""
+
+    # `Address.sendValue` moves ether and `_classify` reads it as PURE, so the
+    # contract's whole effect signature comes back call-free and the CEI rule
+    # is never evaluated. That is UNKNOWN, not clean.
+    (tmp_path / "contracts" / "T.sol").write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Blind {\n"
+        "    uint256 public total;\n"
+        "    function f(address to) external {\n"
+        "        Address.sendValue(payable(to), 1);\n"
+        "        total = 1;\n"
+        "    }\n"
+        "}\n")
+    note = coverage_limitation_for(tmp_path)
+    assert "Blind" in note
+    assert "UNKNOWN rather than clean" in note

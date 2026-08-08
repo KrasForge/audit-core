@@ -936,6 +936,87 @@ def rank_powers(powers: list) -> list:
     return sorted(powers or [], key=lambda p: -power_risk_rank(p))
 
 
+#: A trailing ` (path/to/File.sol)` provenance suffix, and a trailing `()`.
+#: `actors.json` lists both `depositRewardTokens` and
+#: `depositRewardTokens (contracts/DelegatedStaking.sol)` as separate powers, so
+#: each became its own invariant id and the authorization tier came out ~24%
+#: inflated with the same property written twice. (#3642)
+_POWER_PROVENANCE_RE = re.compile(r"\s*\([^()]*\.(?:sol|rs|cairo|move)\)\s*$")
+_POWER_CALL_SUFFIX_RE = re.compile(r"\s*\(\s*\)\s*$")
+
+#: A power that is PROSE ABOUT the actor rather than a member it can call.
+#: `actors.json` legitimately records "none enforced in code - the operator
+#: address is stored on the Validator struct and never read by any
+#: authorization check" — correct and useful, and pasted into an `Only X can Y`
+#: template it asserts the exact opposite of what it says. (#3642)
+_POWER_NEGATION_RE = re.compile(
+    r"^\s*(?:none|no\b|not\b|nothing|n/?a\b|unknown|unenforced)", re.IGNORECASE)
+
+#: How long a power may be before it is prose. A member reference is a name,
+#: optionally qualified and optionally with a short note; a sentence is not.
+_MAX_POWER_WORDS = 8
+_MAX_POWER_CHARS = 80
+
+
+def normalise_power(power: object) -> str:
+    """*power* with its provenance suffix and trailing ``()`` stripped. Pure."""
+    text = str(power or "").strip()
+    text = _POWER_PROVENANCE_RE.sub("", text)
+    return _POWER_CALL_SUFFIX_RE.sub("", text).strip()
+
+
+def power_is_member_reference(power: object) -> bool:
+    """Whether *power* names something callable, rather than describing the actor.
+
+    A negation ("none enforced in code …") is a finding ABOUT the actor, and a
+    sentence is prose; neither belongs on the right-hand side of "Only X can".
+    (#3642)
+    """
+    text = normalise_power(power)
+    if not text or _POWER_NEGATION_RE.match(text):
+        return False
+    return len(text) <= _MAX_POWER_CHARS and len(text.split()) <= _MAX_POWER_WORDS
+
+
+def actor_is_corroborated(
+    actor: dict, threat_model: dict, source_names: set[str],
+) -> bool:
+    """Whether this role resolves to anything outside the actor artifact. (#3642)
+
+    #3631 fixed the MINT — `control_plane_scan` inventing an `_rescuer` actor
+    from a function name with no access-control check. This is the second
+    consumer, and fixing the mint is necessary but not sufficient: this producer
+    reads the raw actor artifact, so whatever lands there becomes an
+    authorization invariant regardless.
+
+    Corroboration is any of: the actor names the modifier or role that enforces
+    it, the name appears in the target's own member set, or the threat model
+    kept it.
+
+    The threat model is evidence only when it HAS an actor set. That is the
+    channel through which a lead's correction reaches this producer — on the
+    run that exposed this the lead had explicitly excluded `_rescuer` and
+    `invariants.json` carried it anyway — but an absent or empty actor list
+    means p2 has not spoken, not that it rejected everything. Treating silence
+    as rejection marks every real actor low on any run where the threat model
+    is not yet written, which is most of them.
+    """
+    name = str(actor.get("name") or "").strip()
+    if not name:
+        return False
+    if any(str(v).strip() for v in (actor.get("enforcedBy") or {}).values()):
+        return True
+    if name.lstrip("_").lower() in source_names:
+        return True
+    tm_actors = {
+        str(a.get("name") or a).strip().lower()
+        for a in (threat_model.get("actors") or [])
+    }
+    if not tm_actors:
+        return True   # p2 has not spoken; silence is not exclusion
+    return name.lower() in tm_actors
+
+
 def _contract_of(custody_entry: str) -> str:
     """The contract name from a value-flow custody entry.
 
@@ -1250,12 +1331,42 @@ def _extract_invariants(
     # downstream consumers (invariant_harness id-dedup, Scribble/Certora/Halmos
     # id lists) key by id, so a name-only id would collapse them into one.
     truncated: list[str] = []
+    # The names the target itself declares — what an actor name is checked
+    # against before "Only <role> can …" is asserted about it. (#3642)
+    source_names = {
+        str(n).lstrip("_").lower()
+        for n in (
+            [*(fingerprint.get("roles") or []),
+             *(fingerprint.get("modifiers") or []),
+             *(a.get("name") or "" for a in (actors.get("actors") or [])
+               if (a.get("enforcedBy") or {}))]
+        )
+        if str(n).strip()
+    }
+    unverified: list[str] = []
+    prose_powers: list[str] = []
     for actor in actors.get("actors", []):
         name = actor.get("name") or ""
         powers = actor.get("powers", [])
         enforced = actor.get("enforcedBy") or {}
         name_slug = name.lower().replace(" ", "-")
-        powers = rank_powers(powers)
+        corroborated = actor_is_corroborated(actor, threat_model, source_names)
+        if not corroborated and name:
+            unverified.append(name)
+        # Prose is a finding ABOUT the actor, not a power it holds. Dropped
+        # BEFORE the cap, so an unusable entry cannot displace a real
+        # authorization property under `MAX_POWERS_PER_ACTOR`. (#3642, #3568)
+        kept: list = []
+        for p_raw in powers or []:
+            if power_is_member_reference(p_raw):
+                kept.append(p_raw)
+            elif str(p_raw).strip():
+                prose_powers.append(f"{name}: {str(p_raw)[:60]}")
+        # Collapse `f` and `f (contracts/X.sol)` to one property.
+        by_norm: dict[str, object] = {}
+        for p_raw in kept:
+            by_norm.setdefault(normalise_power(p_raw), p_raw)
+        powers = rank_powers(list(by_norm.values()))
         if len(powers) > MAX_POWERS_PER_ACTOR:
             dropped = [str(p) for p in powers[MAX_POWERS_PER_ACTOR:]]
             # Name the dropped powers, not just the actor and its total: the
@@ -1281,20 +1392,46 @@ def _extract_invariants(
                 id=f"auth-{name_slug}-{power_slug}",
                 description=(
                     f"Only {name} can {power}"
-                    + (f", enforced by {guard}" if guard else "")),
+                    + (f", enforced by {guard}" if guard else "")
+                    + ("" if corroborated else
+                       " (UNVERIFIED ROLE: this name resolves to nothing in "
+                       "the target, so the property may be unfalsifiable)")),
                 category="authorization",
+                # Marked, not dropped. An authorization invariant naming a
+                # nonexistent role can never hold and can never be violated,
+                # and the tell on the run that exposed this was that it was the
+                # only one of 65 with an empty `expression` — the authoring
+                # pass could not write a check for a role with nothing to
+                # check. Making that visible on the entry beats both silently
+                # emitting it and silently deleting it. (#3642)
+                confidence="" if corroborated else "low",
                 related=related,
             ))
+    limits: list[str] = []
     if truncated:
-        coverage_limitation = (
+        limits.append(
             f"authorization invariants are capped at {MAX_POWERS_PER_ACTOR} per "
             f"actor, keeping the highest-reach powers first; "
             f"{len(truncated)} actor(s) exceeded it and their remaining "
             f"powers have NO invariant: " + ", ".join(truncated[:8])
             + (" …" if len(truncated) > 8 else "")
         )
-    else:
-        coverage_limitation = ""
+    # `coverageLimitation` shipped empty on the run that exposed this, so
+    # nothing warned that the authorization tier had been diluted. (#3642)
+    if unverified:
+        limits.append(
+            f"{len(unverified)} actor(s) name a role that resolves to nothing "
+            f"in the target ({', '.join(sorted(set(unverified))[:8])}); their "
+            f"authorization invariants are marked confidence=low and are "
+            f"likely unfalsifiable"
+        )
+    if prose_powers:
+        limits.append(
+            f"{len(prose_powers)} 'power' entr(ies) were prose about the actor "
+            f"rather than a member it can call, so no invariant was templated "
+            f"from them ({'; '.join(prose_powers[:4])})"
+        )
+    coverage_limitation = ". ".join(limits)
 
     upgrade_model = (fingerprint.get("upgradeModel") or "").lower()
     if upgrade_model and upgrade_model != "none":

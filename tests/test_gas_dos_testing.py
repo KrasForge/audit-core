@@ -652,3 +652,64 @@ class TestScopeFilterSegments2318:
         res = run_gas_dos_testing(repo, skip_tools=True)
         assert res["filesAnalyzed"] == 1
         assert any("test/Vault.t.sol" in e for e in res["excludedFiles"])
+
+
+# ── #3656: two uncapped loops and a caller-growable array, 0 hotspots ───────
+
+
+def test_state_counter_loop_bound_is_a_hotspot():
+    """A loop bounded by a mutable state counter was classified
+    `O(n)-bounded`, and that class emits NO hotspot unless the body also writes
+    storage or makes an external call. On a staking target the two
+    `for (i = 0; i < validatorsN; ++i)` read paths -- the protocol's only read
+    paths, over a counter `addValidator` increments with no cap -- produced
+    silence, because their bodies only fill memory arrays. (#3656)"""
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import _scan_file
+
+    src = ("contract C { uint128 n; "
+           "function add() public { unchecked { n += 1; } } "
+           "function read() public view returns (uint128) "
+           "{ uint128 s; for (uint128 i = 0; i < n; ++i) { s += i; } return s; } }")
+    hs = _scan_file("C.sol", src)
+    assert [h.growthClass for h in hs] == ["O(n)-state"]
+
+
+def test_a_capped_counter_is_not_a_hotspot():
+    """The class must not fire on a counter something bounds -- otherwise every
+    loop over a state variable becomes a finding."""
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import _scan_file
+
+    src = ("contract C { uint128 n; "
+           "function add() public { require(n < 100); unchecked { n += 1; } } "
+           "function read() public view returns (uint128) "
+           "{ uint128 s; for (uint128 i = 0; i < n; ++i) { s += i; } return s; } }")
+    assert _scan_file("C.sol", src) == []
+
+
+def test_a_never_incremented_bound_is_not_a_hotspot():
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import _scan_file
+
+    src = ("contract C { uint128 immutable n; "
+           "function read() public view returns (uint128) "
+           "{ uint128 s; for (uint128 i = 0; i < n; ++i) { s += i; } return s; } }")
+    assert _scan_file("C.sol", src) == []
+
+
+def test_push_through_a_mapping_key_keeps_its_hotspot():
+    """Growth was attributed with an index-TOLERANT pattern (#3306) and the
+    push site was then located with an index-INtolerant one, so every per-key
+    collection was detected as attacker-growable and silently dropped for want
+    of a line number. The tool decided the array was uncapped and threw the
+    decision away. (#3656)"""
+    from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import _scan_file
+
+    src = """contract C {
+    struct V {
+        mapping(address => uint256[]) q;
+    }
+    mapping(uint256 => V) vs;
+    function push(uint256 id) public {
+        vs[id].q[msg.sender].push(1);
+    }
+}"""
+    assert any(h.kind == "unbounded-growth" for h in _scan_file("C.sol", src))

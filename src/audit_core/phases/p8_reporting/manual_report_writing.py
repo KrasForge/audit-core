@@ -1213,6 +1213,15 @@ def run_manual_report_writing(
     # 37/37 complete. Only fills what 8A left empty, so a hand-authored list
     # still wins. (#3538)
     ledger_tools, ledger_notes = tools_from_ledger(output_dir)
+    # An audit whose TOOLING changed while it ran is a coverage fact about the
+    # audit, so it belongs beside the other limitations rather than only in a
+    # side file. `output_dir` here is the p8 directory; the defect record sits
+    # at the audit-output root. (tool-debugger)
+    from audit_core.tool_defects import coverage_note as _defect_note
+
+    defect_note = _defect_note(Path(output_dir).parent if output_dir else None)
+    if defect_note:
+        ledger_notes = [*ledger_notes, defect_note]
     if ledger_tools and not meta.toolsUsed:
         meta.toolsUsed = ledger_tools
     for note in ledger_notes:

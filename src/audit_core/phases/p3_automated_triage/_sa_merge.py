@@ -227,9 +227,28 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
                 continue
             kept.append(finding)
         run["findings"] = kept
-    data["outOfScopeFindingsDropped"] = dropped
-    data["outOfScopeDropReasons"] = dict(sorted(reasons.items()))
+    # ACCUMULATED, not assigned. This is idempotent for the findings — a second
+    # application sees an already-cleaned artefact and drops nothing — and
+    # plain assignment made it destructive for the counters: that second call
+    # wrote 0 over the real count. Every detector that folds into
+    # static-analysis.json re-enters `merge_static_analysis`, so on a 103-run
+    # phase the recorded number was whatever the LAST fold happened to drop,
+    # which is 0 by construction on essentially every real run. The field's
+    # whole purpose is that "we scanned only the target" be a CHECKABLE claim,
+    # and it was reporting silence on a run that dropped 128. (#3652)
+    data["outOfScopeFindingsDropped"] = (
+        _as_count(data.get("outOfScopeFindingsDropped")) + dropped)
+    merged = dict(data.get("outOfScopeDropReasons") or {}) \
+        if isinstance(data.get("outOfScopeDropReasons"), dict) else {}
+    for key, count in reasons.items():
+        merged[key] = _as_count(merged.get(key)) + count
+    data["outOfScopeDropReasons"] = dict(sorted(merged.items()))
     return data
+
+
+def _as_count(value: object) -> int:
+    """*value* as a non-negative count, tolerating a malformed artefact."""
+    return value if isinstance(value, int) and value >= 0 else 0
 
 
 def recompute_degraded_tools(data: dict) -> dict:

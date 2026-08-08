@@ -2,5 +2,8 @@
   "scenarios": [],
   "validationErrors": [],
   "summary": "",
+  "byGenerator": [],
+  "skippedReason": "",
+  "degraded": false,
   "notes": ""
 }

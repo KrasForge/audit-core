@@ -9,6 +9,7 @@
 //   assign(V, U)                   // V's value derives from U (V := ... U ...)
 //   passes_to(U, Arg, Callee)      // U is passed as the Arg-th argument to Callee
 //   param_of(Callee, Arg, P)       // Callee's Arg-th parameter is variable P
+//   returns_to(L, Callee)          // L := Callee(...) — the caller's LHS
 //   sink(V, Label)                 // V reaching here is a sink of kind Label
 //
 // Derived:
@@ -20,6 +21,14 @@ taint(V) :- source(V).
 taint(V) :- assign(V, U), taint(U).
 // Inter-procedural: a tainted argument taints the callee's parameter.
 taint(P) :- passes_to(U, Arg, Callee), taint(U), param_of(Callee, Arg, P).
+// ...and back out again: the caller's LHS carries whatever the callee's
+// parameters carried. Without this the chain stops at the callee's body, so
+// `shares = _tokensToShares(amount, rate)` followed by `totalShares += shares`
+// — the shape a share ledger is made of — was unreachable even once the
+// forward edge existed. A callee that ignores its arguments and returns a
+// constant is over-approximated here, which is the standard summary-based
+// trade: taint may over-report, and a missed flow reads as clean. (#3648)
+taint(L) :- returns_to(L, Callee), param_of(Callee, _, P), taint(P).
 
 // A tainted value reaching a sink is a flagged flow.
 flags(V, Label) :- taint(V), sink(V, Label).

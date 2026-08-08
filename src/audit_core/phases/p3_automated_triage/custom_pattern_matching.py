@@ -665,8 +665,13 @@ def run_codeql(
         return StaticAnalysisRun(
             returnCode=None,
             status="skipped",
-            error="CodeQL has no Solidity extractor (no supported one exists), "
-                  "so it cannot analyse this target",
+            # `skippedReason`, not `error`. A permanently-inapplicable tool that
+            # filled BOTH fields graded its parent `custom_pattern_matching`
+            # errored on every run, forever, because the closure check read the
+            # error text without consulting the status. `status` carries #2580's
+            # contract on its own. (#3650)
+            skippedReason="CodeQL has no Solidity extractor (no supported one "
+                          "exists), so it cannot analyse this target",
             tool="codeql",
             command="codeql database create --language=solidity",
             pathFilters=[],

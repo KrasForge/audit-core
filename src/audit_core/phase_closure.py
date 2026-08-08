@@ -132,6 +132,29 @@ RUN_OWNED: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+def _row_errored(run: dict) -> bool:
+    """Whether one analyzer row represents a FAILURE. (#3650)
+
+    The test was ``status == "error" or run.get("error")``, and the second
+    disjunct ignored the status entirely — so a sub-tool that is correctly
+    skipped and polite enough to explain itself in two fields was graded the
+    same as a crashed one. `codeql` sets `status: "skipped"` with an `error`
+    duplicating its `skippedReason`, and the reason is that **no Solidity
+    extractor for CodeQL exists**: the condition is permanent by construction,
+    so `custom_pattern_matching` was graded `errored` on every run despite
+    contributing 50 findings, the phase-order gate held p4 on it, and the only
+    exit was a waiver recording a false N/A.
+
+    The `error`-text disjunct still catches the shape #2580 fixed — a row that
+    sets `error` and forgets `status` — it just no longer overrides a status
+    that was set deliberately.
+    """
+    status = str(run.get("status") or "")
+    if status == "error":
+        return True
+    return bool(run.get("error")) and status not in ("skipped", "ok")
+
+
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
 
@@ -170,7 +193,7 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
         for run in body.get("runs") or []:
             if not isinstance(run, dict) or run.get("tool") != scoped[1]:
                 continue
-            if str(run.get("status") or "") == "error" or run.get("error"):
+            if _row_errored(run):
                 return ERRORED
         return default
     if owned:
@@ -184,7 +207,7 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
         if not rows:
             return ERRORED if body.get("degraded") is True else default
         for run in rows:
-            if str(run.get("status") or "") == "error" or run.get("error"):
+            if _row_errored(run):
                 return ERRORED
         return default
     if body.get("degraded") is True:
