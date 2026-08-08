@@ -306,11 +306,58 @@ def _binder_type(name: str) -> str:
     return "address"
 
 
+#: A type declared by the TARGET's own sources: struct / contract / interface /
+#: library / enum. Read from source, because a fixture binding that collides
+#: with one is a compile error and the extractor cannot see it any other way.
+_DECLARED_TYPE_RE = re.compile(
+    r"\b(?:struct|contract|interface|library|enum)\s+(\w+)")
+
+#: `float memory f = …`, `uint256 before = …` — a local DECLARED inside the
+#: expression being hoisted. It is bound, not free.
+_LOCAL_DECL_RE = re.compile(
+    r"\b(?:[A-Za-z_]\w*(?:\s*\[\s*\])*)"
+    r"(?:\s+(?:memory|storage|calldata))?"
+    r"\s+(\w+)\s*=(?!=)")
+
+
+def declared_type_names(sources: Sequence[tuple[str, str]] | None) -> frozenset[str]:
+    """Every type name the target's own sources declare. Pure. (#3592)
+
+    A generated fixture binding that collides with one does not compile, and it
+    is the purest form of the namespace assumption this generator keeps making:
+    `address internal float;` against Mochi's `struct float { … }` produced
+    `Error (6933): Expected primary expression` and cost all 51 encoded
+    properties. A lowercase struct name is legal Solidity, and `float` is the
+    type Mochi's whole fee and factor surface returns.
+    """
+    out: set[str] = set()
+    for entry in (sources or ()):
+        try:
+            _path, raw = entry
+        except (TypeError, ValueError):
+            continue
+        if isinstance(raw, str):
+            out.update(_DECLARED_TYPE_RE.findall(raw))
+    return frozenset(out)
+
+
+def expression_locals(expr: str) -> frozenset[str]:
+    """Names DECLARED inside *expr*, which are bound rather than free. (#3592)
+
+    The hoister treated a local declared inside the expression it was hoisting
+    as a free variable needing a fixture binding, so `uint256 before = …` in 16
+    authorization scenarios produced `address internal before;` at file scope
+    and shadowed all of them.
+    """
+    return frozenset(_LOCAL_DECL_RE.findall(expr or ""))
+
+
 def free_bindings(
     expr: str,
     members: Sequence[str],
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
+    declared_types: frozenset[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """``(declarations, ghost names)`` for what *expr* names but nothing declares.
 
@@ -331,7 +378,15 @@ def free_bindings(
     constrains. *ghost_hints* type an indexed ghost as the mapping it is
     rather than as the ``uint256`` every ghost used to get. (#3312)
     """
-    known = set(members) | _NEVER_A_BINDER | set(BOUND_RECEIVERS)
+    # Three things a free-variable extractor could not tell apart from an
+    # unbound fixture name, each needing a different action and all four taking
+    # the same path: a TYPE the target declares (skip), a local declared INSIDE
+    # the expression (skip), and a caller-supplied argument used verbatim as a
+    # type (rejected at the call site). (#3592)
+    known = (
+        set(members) | _NEVER_A_BINDER | set(BOUND_RECEIVERS)
+        | set(declared_types or ()) | set(expression_locals(expr))
+    )
     forced_address: set[str] = set()
     names: list[str] = []
     ghosts: list[str] = []
@@ -455,6 +510,7 @@ def encodable(
     members: Sequence[str] = (),
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
+    declared_types: frozenset[str] | None = None,
 ) -> tuple[list[Property], list[dict]]:
     """Split consolidated entries into encodable properties and skipped ones.
 
@@ -483,7 +539,8 @@ def encodable(
                 "evidence": str(e.get("evidence") or ""),
             })
             continue
-        binders, ghosts = free_bindings(expr, members, type_hints, ghost_hints)
+        binders, ghosts = free_bindings(
+            expr, members, type_hints, ghost_hints, declared_types)
         if not _TARGET_CALL_RE.search(expr):
             # Say WHY it cannot be encoded. "Does not call through target" reads
             # as an authoring mistake even when the expression is perfectly
@@ -511,7 +568,7 @@ def encodable(
                     continue
                 expr = rebound
                 binders, ghosts = free_bindings(
-                    expr, members, type_hints, ghost_hints)
+                    expr, members, type_hints, ghost_hints, declared_types)
             elif not _CAST_BINDER_RE.search(expr):
                 # Not the single-target form, and not the multi-contract form
                 # either: nothing here names a receiver anyone could bind.
@@ -1384,6 +1441,7 @@ def build(
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
     discharge: Mapping | None = None,
+    declared_types: frozenset[str] | None = None,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1397,10 +1455,26 @@ def build(
     classified degenerate is never encoded, and a contingent one is encoded
     first; without it the pool is unchanged. (#3369)
     """
+    # A caller-supplied `target_type` reached the emitter as a Solidity type
+    # name with NO validation that it names a declared contract, so
+    # `target_type="vault"` emitted `vault internal target;` against a tree
+    # whose contract is `MochiVault` — already imported two lines above.
+    # (#3592)
+    if (target_type and declared_types
+            and target_type not in declared_types):
+        match = next(
+            (n for n in sorted(declared_types)
+             if n.lower().endswith(target_type.lower())
+             or target_type.lower().endswith(n.lower())),
+            "",
+        )
+        target_type = match or ""
+
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
     gated, gate = gate_entries(entries, discharge)
-    props, skipped = encodable(gated, members, type_hints, ghost_hints)
+    props, skipped = encodable(
+        gated, members, type_hints, ghost_hints, declared_types)
     # A dropped property is REPORTED, not deleted: `skipped` is what tells a
     # reader that the suite decided not to check something and why, and a
     # degenerate candidate vanishing without trace reads as one that was never
@@ -1721,6 +1795,16 @@ def _quarantine(
     return dest
 
 
+def _target_sources(repo: Path) -> list[tuple[str, str]]:
+    """The target's in-scope Solidity, for the declared-type sweep. (#3592)"""
+    try:
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        return gather_sources(Path(repo))
+    except Exception:  # noqa: BLE001 — a missing sweep must not lose the suite
+        return []
+
+
 def run_invariant_suite(
     repo: Path,
     consolidated: Mapping,
@@ -1809,6 +1893,11 @@ def run_invariant_suite(
         expressions, type_hints,
         resolve_return_types(repo, expressions, target_type=inferred))
 
+    # Every type the target itself declares, so a fixture binding can never
+    # shadow one and a caller-supplied `target_type` can be validated against
+    # them. (#3592)
+    declared = declared_type_names(_target_sources(repo))
+
     def _make(exclude: frozenset[str]) -> tuple[InvariantSuite, dict[str, str]]:
         suite, srcs = build(
             consolidated, target_type=inferred, pragma=pragma,
@@ -1816,6 +1905,7 @@ def run_invariant_suite(
             members=members, extra_imports=extra_imports,
             exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
+            declared_types=declared,
         )
         suite.skipped = list(suite.skipped) + [
             {"id": pid, "reason": f"dropped: {why}", "evidence": ""}

@@ -1103,6 +1103,12 @@ def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
 _SIBLING_SUMMARY_KEYS: tuple[str, ...] = (
     "gasDosSummary", "forkSummary", "mutationSummary", "differentialSummary",
     "invariantKillRate", "concolicSummary",
+    # A lane's "I decided nothing" verdict is evidence exactly as much as a
+    # summary is, and `test_results` rebuilt the document from scratch and
+    # erased both — leaving `degraded: false` beside an empty
+    # `provenProperties`, which is precisely the shape the p5 skill says must
+    # never read as clean. (#3597, #3425)
+    "undecidedLanes", "skippedReason",
 )
 
 
@@ -1117,8 +1123,14 @@ def preserve_sibling_summaries(existing: dict | None, result: dict) -> dict:
         return result
     merged = dict(result)
     for key in _SIBLING_SUMMARY_KEYS:
-        if merged.get(key) in (None, {}, []) and existing.get(key) not in (None, {}, []):
+        if merged.get(key) in (None, {}, "", []) and existing.get(key) not in (
+                None, {}, "", []):
             merged[key] = existing[key]
+    # `degraded` is a BOOLEAN, so the emptiness test above cannot carry it: a
+    # rebuilt `False` is not "unset". A lane that recorded it stays recorded —
+    # this tool never clears a degradation another one earned. (#3597)
+    if existing.get("degraded") is True:
+        merged["degraded"] = True
     return merged
 
 def run_manual_dynamic_analysis(

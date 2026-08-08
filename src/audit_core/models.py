@@ -2899,6 +2899,10 @@ class ReferenceDifferential(_Artefact):
 
     status: str = "scaffolded"        # run | scaffolded | no-target
     targetContract: str = ""
+    #: The contract the caller ASKED for, echoed however selection resolved. An
+    #: unmatched name used to leave `targetContract: ""` and a codebase-wide
+    #: N/A, so the mistake was unrecoverable from the artefact alone. (#3595)
+    requestedTarget: str = ""
     fragment: list[MathFragment] = field(default_factory=list)
     #: Functions deliberately not cross-checked, each with the reason — a
     #: side-effecting function is not something a pure reference can be an
@@ -3926,6 +3930,20 @@ class DynamicAnalysisResults(_Artefact):
     # violations/provenProperties set caused by a skipped runner from a genuinely
     # clean run, so p6/p8 do not read absence as a positive result. (#1279)
     degraded: bool = False
+    #: ``[{tool, reason}]`` — why each lane decided nothing, when one did not.
+    #:
+    #: This used to be an ad-hoc flat `skippedReason` STRING that
+    #: `record_undecided` wrote onto the shared `test-results.json`. Eleven
+    #: producers fold into that document and every one of them returns the
+    #: MERGED dict, so a certora skip was copied forward and returned verbatim
+    #: as `incentive_sim`'s, `fork_test`'s and `gas_dos_test`'s own — none of
+    #: which invokes Certora. And because no schema owned the key, the next
+    #: `test_results` run rebuilt the document and erased it, along with
+    #: `degraded`. So the field did two opposite wrong things in one run: it
+    #: leaked to three tools that never earned it, then vanished from the
+    #: artefact where it was true. A list keyed by tool cannot be mistaken for
+    #: the caller's own. (#3597, #3562)
+    undecidedLanes: list[dict] = field(default_factory=list)
 
 
 # ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
@@ -4953,6 +4971,17 @@ class ExploitChain:
     #: capability validity, returned 0 chains from the same 70 findings.
     #: (#3490)
     linkage: dict = field(default_factory=dict)
+    #: Whether the chain's severity is a CHAIN verdict or an inherited member
+    #: grade. #3490's guard holds an entirely-unconstrained chain at max member
+    #: severity, correctly — but `combinedSeverity` stayed a plain severity
+    #: string, so 46 chains read "high" and the only disclaimer lived inside a
+    #: free-text `rationale` no structured consumer parses. p7 is the intended
+    #: reader of exactly this field. (#3607)
+    escalated: bool = False
+    #: How `combinedSeverity` was arrived at: `capability-to-impact`,
+    #: `enabler-unlocks-extractor`, `max-member-severity`,
+    #: `max-member-severity (linkage unverified)`. (#3607)
+    severityBasis: str = ""
 
 
 @dataclass
@@ -5437,6 +5466,12 @@ class EconomicAttackPath(_Artefact):
     netProfitUsd: float = 0.0
     optimalSizeUsd: float = 0.0
     profitable: bool = False
+    #: Whether the dollar fields rest on anything measured. #3313's gate wrote
+    #: "profit is UNDETERMINED" into the container's `notes` and touched none of
+    #: the per-path numbers, so each path still shipped `profitable: true` and a
+    #: `netProfitUsd` up to `99946.0` from four parametric defaults. Prose is not
+    #: a field a consumer reads. (#3606)
+    determined: bool = True
     severity: str = "info"
     confidence: str = "low"
     crossRefs: list[str] = field(default_factory=list)
@@ -5461,6 +5496,10 @@ class EconomicAttackPaths(_Artefact):
     """
 
     paths: list[EconomicAttackPath] = field(default_factory=list)
+    #: How many paths REACHED A SINK. Named separately from `profitableCount`
+    #: because the two diverge exactly when nothing was measured: reaching a
+    #: sink is a structural fact, profit is a claim about money. (#3606)
+    pathsReachingSink: int = 0
     profitableCount: int = 0
     maxSeverity: str = "info"
     unit: str = "USD"
@@ -5494,9 +5533,17 @@ class EconomicOptimum(_Artefact):
     capital constraint. No-ops (status ``skipped``) when clingo is absent.
     """
 
-    status: str = "run"                            # run | skipped
+    status: str = "run"                    # run | skipped | undetermined
     solver: str = "clingo"
     skippedReason: str = ""
+    #: Whether `totalNetProfitUsd` rests on anything measured. The ledger row it
+    #: is computed from carries its own `confidence` and `inputs.<name>Source`,
+    #: and this tool read neither — so a `$3,000` default became a `$2,970`
+    #: headline with the shape of a measurement, and there was no field in which
+    #: a consumer could tell the difference without parsing prose. Mirrors
+    #: `ValidatedFinding.economics`'s `determined` / `source` pair. (#3606)
+    determined: bool = True
+    valueSource: str = ""                  # measured | default | mixed
     selectedAttacks: list[EconomicOptimumEntry] = field(default_factory=list)
     totalNetProfitUsd: float = 0.0
     capitalUsedUsd: float = 0.0
@@ -7672,6 +7719,14 @@ class HarnessScenario:
     setupSteps: list[str] = field(default_factory=list)
     actionSteps: list[str] = field(default_factory=list)
     assertionSteps: list[str] = field(default_factory=list)
+    #: The machine-readable half of ``actionSteps``: ``{contract, function,
+    #: args, fromStep}`` rows a lowerer can consume without parsing English.
+    #: p5's ``scenario_seeds`` matched the prose against the handler's driven
+    #: ABI names, and every scenario opens with `Deploy …` / `Initialize …` /
+    #: `Configure state to violate: …` — so the two shapes never intersected and
+    #: the lowering rate was 0 by construction on any target. The prose stays
+    #: for humans; this is what the lowerer reads. (#3599)
+    calls: list[dict] = field(default_factory=list)
     preConditions: list[str] = field(default_factory=list)
     postConditions: list[str] = field(default_factory=list)
     sourcePhase: str = ""

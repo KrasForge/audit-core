@@ -107,8 +107,24 @@ def record_undecided(
             "notes": f"[lane: {lane or tool}] decided NO property. {reason}",
         })
     data["degraded"] = True
-    prior = str(data.get("skippedReason") or "")
-    entry = f"{tool}: {reason}"
-    if entry not in prior:
-        data["skippedReason"] = "; ".join(x for x in (prior, entry) if x)
+    # Per-tool, so no single string can be read as the caller's own. The flat
+    # `skippedReason` this replaces was an ad-hoc key on a document eleven
+    # producers share, and every folding tool returns that merged document.
+    # (#3597)
+    lanes = data.get("undecidedLanes")
+    if not isinstance(lanes, list):
+        lanes = []
+    row = {"tool": tool, "lane": lane or tool, "reason": reason}
+    if not any(
+        isinstance(x, dict) and x.get("tool") == tool and x.get("reason") == reason
+        for x in lanes
+    ):
+        lanes.append(row)
+    data["undecidedLanes"] = lanes
+    # Kept for readers that still look for it, but scoped to THIS tool rather
+    # than accumulated across every producer that touched the file.
+    data["skippedReason"] = "; ".join(
+        f"{x.get('tool')}: {x.get('reason')}"
+        for x in lanes if isinstance(x, dict)
+    )
     return dedupe_dynamic_results(data)

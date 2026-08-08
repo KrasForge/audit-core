@@ -5421,6 +5421,7 @@ def _cmd_formal_verify(args: argparse.Namespace) -> None:
         engine=args.engine,
         output_dir=output_dir,
         skip_tools=args.skip_tools,
+        target_name=getattr(args, "target", None) or "",
     )
 
     _print_formal_verify_table(summary)
@@ -10973,6 +10974,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--tools", type=str, default=None,
         help="Comma-separated tool filter (halmos,certora,scribble,smtcheck); "
              "default: all",
+    )
+    p_fv.add_argument(
+        "--target", type=str, default=None,
+        help="Contract certora and scribble verify (default: the busiest "
+             "in-scope contract, which the artefact then records as chosen)",
     )
     p_fv.add_argument(
         "--engine", choices=["chc", "bmc"], default="chc",

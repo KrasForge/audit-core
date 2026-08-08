@@ -590,6 +590,124 @@ def write_annotated_source(
     return rel
 
 
+#: Any Solidity import, whatever its form (`import "x";`, `import {A} from "x";`).
+_IMPORT_SPEC_RE = re.compile(r"""^\s*import\s+[^\n;]*?["']([^"']+)["']""",
+                             re.MULTILINE)
+
+
+def _remap_pairs(repo: Path) -> list[tuple[str, str]]:
+    """``(prefix, repo-relative target)`` for every resolvable remapping.
+
+    Longest prefix first, so ``@openzeppelin/contracts-upgradeable/`` wins over
+    ``@openzeppelin/``. A target outside the repo cannot be mirrored into the
+    workspace and is dropped. (#3603)
+    """
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _dependency_remappings,
+    )
+
+    root = Path(repo).resolve()
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for entry in _dependency_remappings(root):
+        prefix, _, target = entry.partition("=")
+        if not prefix or not target or prefix in seen:
+            continue
+        path = Path(target)
+        try:
+            rel = str((path if path.is_absolute() else root / path)
+                      .resolve().relative_to(root))
+        except ValueError:
+            continue
+        seen.add(prefix)
+        out.append((prefix, rel.rstrip("/")))
+    out.sort(key=lambda kv: -len(kv[0]))
+    return out
+
+
+def _resolve_spec(
+    repo: Path, importer_rel: str, spec: str, pairs: list[tuple[str, str]],
+) -> str:
+    """The repo-relative file *spec* names from *importer_rel*, or ``""``."""
+    from posixpath import normpath
+
+    if spec.startswith("./") or spec.startswith("../"):
+        parent = str(Path(importer_rel).parent).replace("\\", "/")
+        cand = normpath(f"{parent}/{spec}")
+        return cand if (Path(repo) / cand).is_file() else ""
+    for prefix, target in pairs:
+        if spec.startswith(prefix):
+            cand = normpath(f"{target}/{spec[len(prefix):]}")
+            if (Path(repo) / cand).is_file():
+                return cand
+    cand = normpath(spec)
+    return cand if (Path(repo) / cand).is_file() else ""
+
+
+def stage_import_closure(repo: Path, entry_rel: str) -> tuple[list[str], list[str]]:
+    """Mirror everything *entry_rel* transitively imports into the workspace.
+
+    Returns ``(staged repo-relative paths, unresolved import specs)``.
+
+    #2274 made the annotated copy MIRROR its source's path under ``scribble/``
+    so relative imports resolve from the right directory. That preserved the
+    path's shape but not its siblings: exactly one file was ever written, so
+    ``../interfaces/IMochiVault.sol`` resolved to a directory that does not
+    exist and the two remapped prefixes had no resolver at all. ``scribble
+    --arm`` therefore could not parse the staged file, and 0 annotations could
+    arm however many were derived. Staging the closure — plus a workspace-local
+    ``remappings.txt`` whose targets are mirrored the same way — makes the
+    workspace self-contained. (#3603)
+    """
+    repo = Path(repo)
+    ws = repo / _WORKSPACE_REL_DIR
+    pairs = _remap_pairs(repo)
+    staged: list[str] = []
+    unresolved: list[str] = []
+    seen = {entry_rel}
+    queue = [entry_rel]
+    used_prefixes: set[str] = set()
+    while queue:
+        current = queue.pop()
+        # The entry is the ANNOTATED copy; every dependency is read from the
+        # original tree, where the entry itself also still lives.
+        try:
+            text = (repo / current).read_text(errors="replace")
+        except OSError:
+            continue
+        for m in _IMPORT_SPEC_RE.finditer(text):
+            spec = m.group(1)
+            target = _resolve_spec(repo, current, spec, pairs)
+            if not target:
+                if spec not in unresolved:
+                    unresolved.append(spec)
+                continue
+            for prefix, prefix_target in pairs:
+                if spec.startswith(prefix) and target.startswith(prefix_target):
+                    used_prefixes.add(prefix)
+                    break
+            if target in seen:
+                continue
+            seen.add(target)
+            queue.append(target)
+            dest = ws / target
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                dest.write_text((repo / target).read_text(errors="replace"))
+            except OSError:
+                continue
+            staged.append(f"{_WORKSPACE_REL_DIR}/{target}")
+    if used_prefixes:
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "remappings.txt").write_text(
+            "".join(
+                f"{prefix}={target}/\n" for prefix, target in pairs
+                if prefix in used_prefixes),
+            encoding="utf-8")
+        staged.append(f"{_WORKSPACE_REL_DIR}/remappings.txt")
+    return sorted(staged), unresolved
+
+
 def _arm_test_run(contract: str, ok: bool, ran: bool, parsed: dict) -> dict:
     return {
         "method": "instrumentation",
@@ -669,19 +787,37 @@ def run_scribble(
 
     repo = Path(repo)
     result: dict = {
-        "tool": "scribble", "available": False, "ran": False, "ok": False,
-        "skippedReason": "", "contract": "", "annotationCount": 0,
+        # `available` is a fact about the BINARY, decided here and not moved
+        # again. It used to be initialised False and set True on the last
+        # statement before the subprocess, so it actually meant "we reached the
+        # point of invoking scribble" — False for four unrelated causes
+        # (skip_tools, no binary, no target, nothing armed). An operator reading
+        # `available: false` on a formal tool installs the tool; on the reported
+        # run scribble was installed and the real problem was 97 invariants that
+        # armed nothing. The boolean pointed somewhere the fix was not, and it
+        # also kept scribble out of the phase's `available:` list. (#3603)
+        "tool": "scribble", "available": shutil.which("scribble") is not None,
+        "ran": False, "ok": False,
+        "skippedReason": "", "skipReasonKind": "", "contract": "",
+        "annotationCount": 0,
         "todoCount": 0, "generatedFiles": [], "instrumentedFiles": [],
         "annotations": [], "testRuns": [],
     }
 
     selected = _select_target(gather_sources(repo), target_name)
     if selected is None:
-        result["skippedReason"] = "no suitable target contract found"
+        result["skippedReason"] = (
+            f"requested contract '{target_name}' exposes no state-changing "
+            f"entry point, or is not declared anywhere in scope"
+            if target_name else "no suitable target contract found")
+        result["skipReasonKind"] = "no-target"
         return result
 
     path, text, eps = selected
     contract = _primary_contract(text, Path(path).stem)
+    result["contractSelection"] = (
+        f"requested target {target_name}" if target_name else
+        "busiest in-scope contract (no target requested)")
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:
@@ -718,24 +854,36 @@ def run_scribble(
         result["generatedFiles"] = [
             write_annotated_source(repo, contract, annotated, path),
         ]
+        # A one-file workspace cannot be parsed: the staged file's own imports
+        # have no siblings and no resolver. (#3603)
+        staged, unresolved = stage_import_closure(repo, path)
+        result["stagedFiles"] = staged
+        if unresolved:
+            result["coverageLimitation"] = (
+                f"{len(unresolved)} import(s) of the staged source could not be "
+                f"resolved to a file in the repository, so the workspace is not "
+                f"self-contained and scribble may fail to parse it: "
+                f"{', '.join(unresolved[:6])}")
 
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
+        result["skipReasonKind"] = "skipped-by-flag"
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
-    if shutil.which("scribble") is None:
+    if not result["available"]:
         # Ordered before the nothing-armed check so an absent binary keeps
         # naming itself: it is the one an operator can act on, and the two are
         # independent failures.
         result["skippedReason"] = "scribble not found on PATH"
+        result["skipReasonKind"] = "not-installed"
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
     if manifest["count"] == 0:
         result["skippedReason"] = _nothing_armed(invs, manifest)
+        result["skipReasonKind"] = "nothing-to-check"
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
 
-    result["available"] = True
     proc = run(
         ["scribble", "--arm", result["generatedFiles"][0]],
         cwd=repo, timeout=timeout,

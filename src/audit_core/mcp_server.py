@@ -279,8 +279,16 @@ _terse: bool = False
 #: tools return the same bytes. (#3469, #3562)
 _DEGRADATION_KEYS: tuple[str, ...] = (
     "degraded", "skippedReason", "coverageLimitation", "error", "reconciliation",
-    "source",
+    "source", "verdict",
 )
+
+#: Booleans that carry a verdict when FALSE. `ran: false` / `executed: false`
+#: mean "this was never measured", and they were one level too deep to survive
+#: the digest: `differential_harness` returned `divergences: 0` from a harness
+#: that never compiled, with `campaign.skippedReason` and `summary.verdict` both
+#: saying exactly the right thing and neither reaching the caller. Terse returns
+#: are the default here, so the digest is what gets read. (#3594, #3562)
+_FALSE_IS_A_VERDICT: tuple[str, ...] = ("ran", "executed", "compiled", "ok")
 
 
 def _nested_digest(value: dict) -> dict:
@@ -293,7 +301,35 @@ def _nested_digest(value: dict) -> dict:
             out[k] = v if len(v) <= 200 else v[:197] + "..."
         elif v is True:
             out[k] = True
+    for k in _FALSE_IS_A_VERDICT:
+        if value.get(k) is False:
+            out[k] = False
     return out
+
+
+#: Row fields that carry an OUTCOME rather than a label. Checked in order, so a
+#: row with both `verdict` and `status` is summarised by its verdict.
+_OUTCOME_KEYS = ("verdict", "status", "result")
+
+
+def _verdict_distribution(rows: list) -> dict[str, int]:
+    """``{outcome: count}`` for a list of verdict-bearing rows, else ``{}``.
+
+    Only when EVERY row is a dict carrying the same outcome field: a partial
+    match would report a distribution over a subset and read as one over the
+    whole list, which is the mistake this exists to fix. (#3605)
+    """
+    if not rows or not all(isinstance(r, dict) for r in rows):
+        return {}
+    for key in _OUTCOME_KEYS:
+        if not all(isinstance(r.get(key), str) and r.get(key) for r in rows):
+            continue
+        counts: dict[str, int] = {}
+        for r in rows:
+            value = str(r[key])
+            counts[value] = counts.get(value, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {}
 
 
 def _digest(data: object) -> object:
@@ -312,6 +348,13 @@ def _digest(data: object) -> object:
     for k, v in data.items():
         if isinstance(v, list):
             out[k] = len(v)
+            # A row count is not an outcome. `validatedCandidates: 131` reads as
+            # "131 validated" when the content is `investigate 131, discard 0`,
+            # and `pocRuns: 131` reads as 131 tests run when every row is
+            # `not-implemented, testsExecuted: 0`. Both are list lengths. (#3605)
+            dist = _verdict_distribution(v)
+            if dist:
+                out[f"{k}ByOutcome"] = dist
         elif isinstance(v, dict):
             out[k] = _nested_digest(v)
         elif isinstance(v, str):
@@ -379,7 +422,45 @@ async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict
     return data
 
 
-async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+def _own_lane_view(merged: dict, tool: str) -> dict:
+    """*merged*, with another lane's "decided nothing" verdict removed. (#3597)
+
+    Eleven p5 producers fold into one `test-results.json`, and every one of them
+    used to RETURN that merged document. So a certora skip was copied forward
+    and returned verbatim as `incentive_sim`'s, `fork_test`'s and
+    `gas_dos_test`'s own `skippedReason` — none of which invokes Certora — and
+    beside `violations: 0, provenProperties: 0` each read as a clean pass for a
+    tool that decided nothing, blaming a binary it never ran.
+
+    The FILE keeps every lane's verdict; only the RETURN is scoped. Same shape
+    as #3562 at the p1 coverage pair: a per-tool result must be derived from the
+    tool's own outcome, not from a shared artefact.
+    """
+    lanes = merged.get("undecidedLanes")
+    if not isinstance(lanes, list):
+        return merged
+    mine = [
+        x for x in lanes
+        if isinstance(x, dict) and str(x.get("tool") or "") == tool
+    ]
+    if len(mine) == len(lanes):
+        return merged
+    out = dict(merged)
+    out["undecidedLanes"] = mine
+    out["skippedReason"] = "; ".join(
+        f"{x.get('tool')}: {x.get('reason')}" for x in mine)
+    others = sorted({
+        str(x.get("tool") or "") for x in lanes
+        if isinstance(x, dict) and str(x.get("tool") or "") != tool
+    })
+    if others:
+        out["otherLanesUndecided"] = others
+    return out
+
+
+async def _write_and_return(
+    path: Path, data: dict, ctx: Context | None = None, *, own_tool: str = "",
+) -> dict:
     from audit_core.phase_closure import stamp_diagnostic
     from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.scope_guard import stamp_scope_violations
@@ -393,7 +474,10 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
-    return await _return_persisted(path, data, ctx)
+    # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
+    # own, so no tool reports a skip it never earned. (#3597)
+    return await _return_persisted(
+        path, _own_lane_view(data, own_tool) if own_tool else data, ctx)
 
 
 def _finalise_static_analysis(path: Path, data: dict) -> dict:
@@ -5182,7 +5266,9 @@ async def halmos_check(
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="halmos")
 
 
 @mcp.tool()
@@ -5225,7 +5311,9 @@ async def certora_prep(
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="certora")
 
 
 @mcp.tool()
@@ -5265,7 +5353,9 @@ async def scribble_arm(
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="scribble")
 
 
 @mcp.tool()
@@ -5317,6 +5407,7 @@ async def formal_verify(
     repo: str,
     output_dir: str | None = None,
     tools: str | None = None,
+    target: str | None = None,
     engine: str = "chc",
     skip_tools: bool = False,
     ctx: Context | None = None,
@@ -5326,8 +5417,11 @@ async def formal_verify(
     Runs whichever of the four EVM formal tools are available — Halmos, the
     Certora Prover, Scribble and solc's SMTChecker — over the protocol, loading
     the shared invariants once. tools is an optional comma-separated name filter
-    (halmos,certora,scribble,smtcheck); engine picks the SMTChecker engine (chc
-    or bmc). Each tool's result is folded into test-results.json and a merged
+    (halmos,certora,scribble,smtcheck); target names the contract certora and
+    scribble verify, matching certora_prep and scribble_arm (left unset, each
+    picks the busiest in-scope contract and records that it did so); engine picks
+    the SMTChecker engine (chc or bmc). Each tool's result is folded into
+    test-results.json and a merged
     formal-verification.json summary (deduped provenProperties + violations,
     per-tool availability and proven/violation counts) is written under
     p5_dynamic_analysis/. A tool that raises or is absent degrades gracefully;
@@ -5348,6 +5442,7 @@ async def formal_verify(
         engine=engine,
         output_dir=o,
         skip_tools=skip_tools,
+        target_name=target or "",
     )
     return await _write_and_return(p5 / "formal-verification.json", summary, ctx)
 
@@ -5400,7 +5495,9 @@ async def mutation_test(
     await _write_and_return(p5 / "mutation-results.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="mutation")
 
 
 @mcp.tool()
@@ -5501,7 +5598,9 @@ async def gas_dos_test(
     await _write_and_return(p5 / "gas-dos.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="gas-dos")
 
 
 @mcp.tool()
@@ -5543,7 +5642,9 @@ async def incentive_sim(
     await _write_and_return(p5 / "incentive-simulation.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="incentive-sim")
 
 
 @mcp.tool()
@@ -5581,7 +5682,9 @@ async def fork_test(
     await _write_and_return(p5 / "fork-testing.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    return await _write_and_return(
+        p5 / "test-results.json", tr, ctx,
+        own_tool="fork-test")
 
 
 @mcp.tool()

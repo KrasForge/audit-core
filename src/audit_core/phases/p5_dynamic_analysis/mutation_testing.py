@@ -811,6 +811,21 @@ def run_mutation_testing(
 _MAX_FOLDED_SURVIVORS = 5
 
 
+#: How much of the engine's own error is carried into `mutationSummary`.
+_ENGINE_ERROR_CHARS = 300
+
+
+def _engine_error(result: dict) -> str:
+    """The engine's own failure text, truncated. Pure. (#3596)"""
+    for key in ("error", "notes"):
+        text = str((result or {}).get(key) or "").strip()
+        if text:
+            return (
+                text if len(text) <= _ENGINE_ERROR_CHARS
+                else text[:_ENGINE_ERROR_CHARS - 1] + "…"
+            )
+    return ""
+
 def summarize_for_test_results(result: dict | None) -> dict | None:
     """Compact mutation-adequacy summary for folding into ``test-results.json``.
 
@@ -834,12 +849,19 @@ def summarize_for_test_results(result: dict | None) -> dict | None:
         # mutant was ever executed, so the suite's adequacy is UNMEASURED, not
         # zero. Say which, with the engine's own error when there is one. (#3279)
         "notRun": status != "run",
-        # The engine's own error lands in `notes` on the full result, which the
-        # artefact keeps; this stays a short verdict rather than duplicating it.
+        # This summary is folded into `test-results.json`, and "see notes"
+        # pointed at THAT file's `notes` — which is the collector's message
+        # ("Collected from 1 result files. Violations: 11…"), written by a
+        # different producer and saying nothing about a mutation engine. The
+        # engine's error lives in `mutation-results.json`. The whole reason
+        # `mutationSummary` exists is so p7/p8 do not have to open a second
+        # file (#1277), and a pointer that requires opening it gives that up.
+        # Carry a truncated copy. (#3596)
         "notRunReason": (
             "" if status == "run" else
             f"{total} mutant(s) enumerated, none executed: mutation adequacy is "
-            f"unmeasured, not zero; see notes for the engine's own error"
+            f"unmeasured, not zero. Engine: "
+            + (_engine_error(result) or "no error recorded")
         ),
         "mutationScore": result.get("mutationScore"),
         "totalMutants": total,

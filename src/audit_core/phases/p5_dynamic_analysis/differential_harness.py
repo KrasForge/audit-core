@@ -866,8 +866,19 @@ def generate_suite(
         for d in [BASELINE, *dimensions]
     )
     ctor_args = ""
-    deploy_a = f"new {target_contract}()"
-    deploy_b = f"new {target_contract}()"
+    # A no-arg `new Target()` against a constructor that REQUIRES arguments does
+    # not compile, and the whole suite is quarantined for it: on the Mochi
+    # target `MochiVault`'s only constructor takes `address _engine`. The
+    # constructor-injection branch below already knows how to fill the argument
+    # list; the default path did not use it. Fill placeholders whenever the
+    # parser recovered a signature. (#3594)
+    default_args = [
+        _arg_for(ty, token_expr="address(0)", amount_expr="1")
+        for ty in (injection.ctor_types or ())
+    ]
+    default_ctor = f"({', '.join(default_args)})" if default_args else "()"
+    deploy_a = f"new {target_contract}{default_ctor}"
+    deploy_b = f"new {target_contract}{default_ctor}"
     if injection.kind == "constructor":
         a_args = [
             _arg_for(t, token_expr="address(a)", amount_expr="1")

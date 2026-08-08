@@ -961,6 +961,53 @@ def _template(entries: list[InvariantEntry]) -> list[InvariantEntry]:
 
 _MEMBER_CALL_RE = re.compile(r"target\.(\w+)\s*\(")
 
+#: An arrow written into a state name: `Uninitialized -> Initialized`,
+#: `Open --> Closed`. It is an edge, not a node. (#3604)
+_TRANSITION_ARROW_RE = re.compile(r"-{1,2}>|=>")
+#: The state a generated lifecycle description is *about*, e.g.
+#: ``Terminal state 'Status.Liquidated' has no exit transitions``.
+_DESCRIBED_STATE_RE = re.compile(r"\bstate\s+'([^']+)'", re.IGNORECASE)
+
+
+def _is_transition_label(state: str) -> bool:
+    """Whether *state* is an arrow-notation transition rather than a state."""
+    return bool(_TRANSITION_ARROW_RE.search(str(state or "")))
+
+
+def _lifecycle_expression_mismatch(entry: InvariantEntry) -> str:
+    """Why *entry*'s expression is not about the state it describes, or ``""``.
+
+    A lifecycle description is a claim about one named state; an expression that
+    never mentions that state is a claim about something else. On the reported
+    target ``Terminal state 'Uninitialized -> Initialized' has no exit
+    transitions`` shipped beside ``MochiVault(v).debtIndex() >= 1e18``, and both
+    survived consolidation as ``machineCheckable: true``.
+
+    Substituting a *different, true* expression is worse than a tautology: a
+    tautology is recognisable as vacuous, whereas the debt-index floor will PASS
+    and its pass reads as evidence for the terminal-state claim. So the
+    expression is dropped back to prose, where the p2E prepare/apply pass asks
+    for a real one — the same treatment #3410 gave a template expression naming
+    a member the target does not have. (#3604)
+    """
+    if entry.category != "lifecycle" or not entry.expression.strip():
+        return ""
+    m = _DESCRIBED_STATE_RE.search(entry.description or "")
+    if not m:
+        return ""
+    state = m.group(1).strip()
+    # `Status.Liquidated` binds on either half; a bare `Paused` on itself.
+    tokens = [t for t in re.split(r"[^\w]+", state) if t]
+    if not tokens:
+        return ""
+    expr = entry.expression.lower()
+    if any(t.lower() in expr for t in tokens):
+        return ""
+    return (
+        f"lifecycle expression dropped: the description is about state "
+        f"'{state}' and the expression never mentions it"
+    )
+
 
 def _verified_expression(expression: str, members: set[str]) -> tuple[str, str]:
     """``(expression, reason)`` — the expression, or ``""`` and why it was dropped.
@@ -1016,10 +1063,18 @@ def _finalise_invariants(
             if reason:
                 entry.expression = verified
                 dropped.append(f"{entry.id} ({reason})")
+                continue
+            # A lifecycle expression that is not about the state its description
+            # names is a substitution, and a passing substitution reads as
+            # evidence for the claim it is not about. (#3604)
+            mismatch = _lifecycle_expression_mismatch(entry)
+            if mismatch:
+                entry.expression = ""
+                dropped.append(f"{entry.id} ({mismatch})")
     if dropped:
         note = (
-            f"dropped {len(dropped)} template expression(s) naming members this "
-            f"target does not have: " + "; ".join(dropped)
+            f"dropped {len(dropped)} expression(s) that this target cannot bear: "
+            + "; ".join(dropped)
         )
         _log(note)
         invariants.coverageLimitation = (
@@ -1297,6 +1352,13 @@ def _extract_invariants(
         # feeding the same empty shape through. (#3470)
         if not entries and not exits:
             continue
+        # A candidate carrying `->` is a transition EDGE that leaked into the
+        # state set, not a state. #3604 fixed the producer that wrote one
+        # (`Uninitialized -> Initialized`); this keeps any other producer's leak
+        # from becoming an invariant, because a pseudo-state has no enum member
+        # to bind and every template built over it is unencodable. (#3604)
+        if _is_transition_label(state):
+            continue
         if state:
             entries_str = ", ".join(entries[:3]) if entries else "unknown"
             exits_str = ", ".join(exits[:3]) if exits else "none"
@@ -1311,6 +1373,8 @@ def _extract_invariants(
                 if isinstance(ls, dict) and not ls.get("exitFunctions")]
     for ts in terminal:
         st = str(ts.get("state") or "")
+        if _is_transition_label(st):
+            continue
         if st:
             lifecycle.append(InvariantEntry(
                 id=f"lc-terminal-{st[:20].lower().replace(' ', '-')}",
