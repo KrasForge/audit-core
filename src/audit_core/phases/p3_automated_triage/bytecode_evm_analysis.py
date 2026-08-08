@@ -50,6 +50,7 @@ _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 
 def _collect_bytecodes(
     repo: Path, scope: dict, fingerprint: dict,
+    *, output_dir: Path | None = None, skip_tools: bool = False,
 ) -> list[dict]:
     """Collect bytecode targets from scope and local artifacts.
 
@@ -62,20 +63,38 @@ def _collect_bytecodes(
     """
     targets: list[dict] = []
 
-    # From scope.json chains[].addresses
-    for chain in scope.get("chains", []):
-        for addr in chain.get("addresses", []):
-            if isinstance(addr, dict):
-                adr = addr.get("address", "")
-                label = addr.get("name", adr)
-                bc = addr.get("bytecode", "")
-            else:
-                adr = addr
-                label = str(addr)
-                bc = ""
-            if bc:
-                targets.append({"label": label, "bytecode": bc,
-                                "source": "scope", "path": ""})
+    # From scope.json's deployed addresses.
+    #
+    # This used to iterate `chain["addresses"]` as a LIST of dicts carrying an
+    # inline `bytecode` key, and nothing in the pipeline writes that shape: the
+    # canonical template ships `addresses: {}` and every other reader in the
+    # tree treats it as `{name: address}`. So on a deployed-target engagement
+    # with no local build, p3 collected zero targets and every bytecode tool
+    # no-opped — on exactly the engagement they exist for. `scope_addresses`
+    # accepts all three shapes and `resolve_bytecode` fetches what is not
+    # already inline, through a shared on-disk cache. (#3644)
+    from audit_core import bytecode_source
+
+    deployed = bytecode_source.scope_addresses(scope)
+    wanted = fetched = 0
+    for row in deployed:
+        bc = row["bytecode"]
+        if not bc:
+            wanted += 1
+            bc = bytecode_source.resolve_bytecode(
+                row["address"], row["chainId"],
+                output_dir=output_dir, skip_tools=skip_tools)
+            fetched += 1 if bc else 0
+        if bc:
+            targets.append({
+                "label": row["name"] or row["address"],
+                "bytecode": bc, "source": "scope", "path": "",
+                "address": row["address"], "chainId": row["chainId"],
+            })
+    note = bytecode_source.acquisition_note(
+        wanted, fetched, skip_tools=skip_tools)
+    if note:
+        _log(note)
 
     # From local build artifacts (Foundry out/ or Hardhat artifacts/)
     for artifacts_dir in (repo / "out", repo / "artifacts"):
@@ -1525,6 +1544,199 @@ def _block_opcodes(bc: bytes, start: int, limit: int) -> list[tuple[int, int]]:
     return out
 
 
+# ── per-selector authorization (the inbound composition surface, #3640) ────
+#
+# `run_dispatcher_topology_analysis` reported ONE global signal: "CALLER check
+# before the first JUMPDEST". That is all-or-nothing, and a contract with three
+# admin functions and twelve open ones — the normal shape — got no per-selector
+# answer at all. The ungated set is the surface any external contract can
+# compose against, which is the input to most composition attacks, and it is the
+# correct attacker entry set for a reachability analysis: running one from EVERY
+# selector overstates blast radius.
+
+#: How far the guard walk follows a dispatched function before giving up.
+_GUARD_WALK_LIMIT = 96
+
+#: Guard kinds, most specific first, keyed by the opcode evidence that names
+#: them. `role-mapping` is OpenZeppelin AccessControl: the role slot is
+#: `keccak256(role, account)`, so the CALLER reaches a SHA3 before the SLOAD.
+_GUARD_UNKNOWN = "unknown"
+
+
+def _caller_guard(bc: bytes, target: int) -> tuple[object, str]:
+    """``(gated, guardKind)`` for one dispatched function's entry block.
+
+    ``gated`` is ``True`` / ``False`` / ``"unknown"``, and the third state is
+    load-bearing rather than tidy. A guard behind an internal helper this local
+    walk cannot follow is not the same as no guard, and collapsing the two turns
+    a safe contract into a false High. So a block that leaves via JUMP without
+    having checked CALLER is ``"unknown"``; only a block that terminates on its
+    own terms with no CALLER is ``False``.
+
+    The walk is `_has_callvalue_guard`'s shape (#1037, #2621): stop at the block
+    terminator rather than running a fixed window into the next function's
+    prologue.
+    """
+    if target < 0 or target >= len(bc):
+        return _GUARD_UNKNOWN, ""
+    seg = _block_opcodes(bc, target, _GUARD_WALK_LIMIT)
+    if not seg:
+        return _GUARD_UNKNOWN, ""
+    ops = [op for op, _pc in seg]
+    for i, op in enumerate(ops):
+        if op != 0x33:                       # CALLER
+            continue
+        tail = ops[i:i + 24]
+        # The comparison. `EQ` is the ordinary `msg.sender == x`; `SUB` is what
+        # solc emits for the same test at some optimiser settings.
+        if not any(o in (0x14, 0x03) for o in tail):
+            continue
+        if 0x20 in tail and 0x54 in tail:    # SHA3 then SLOAD
+            return True, "role-mapping"
+        if 0x54 in tail:                     # SLOAD
+            return True, "caller-eq-sload"
+        if any(0x60 <= o <= 0x7F for o in tail):
+            return True, "caller-eq-const"
+        return True, ""
+    # No CALLER in this block. If control left it by JUMP, the guard may be in
+    # the callee.
+    if ops and ops[-1] == 0x56:              # JUMP
+        return _GUARD_UNKNOWN, ""
+    if ops and ops[-1] not in _BLOCK_TERMINATORS:
+        # The walk hit its limit rather than a terminator.
+        return _GUARD_UNKNOWN, ""
+    return False, ""
+
+
+def selector_auth_surface(hex_bc: str) -> list[dict]:
+    """``[{selector, jumpdest, gated, guardKind}]`` for every dispatched
+    selector. Pure. (#3640)"""
+    try:
+        raw = _code_hex(hex_bc)
+        bc = bytes.fromhex(raw)
+    except ValueError:
+        return []
+    if not bc:
+        return []
+    opcodes = _disassemble_opcodes(raw)
+    if not opcodes:
+        return []
+    out: list[dict] = []
+    for entry in _extract_dispatcher_selectors(opcodes, bc):
+        gated, kind = _caller_guard(bc, int(entry.get("jumpdest", -1)))
+        out.append({
+            "selector": entry.get("selector", ""),
+            "jumpdest": entry.get("jumpdest", -1),
+            "gated": gated,
+            "guardKind": kind,
+        })
+    return out
+
+
+def run_inbound_composition_surface(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """The set of selectors anyone can call, recovered per dispatch branch.
+
+    The inverse edge of the outbound work (#3633). Reported as an inventory
+    rather than as a per-selector alarm: an ungated selector is the normal case
+    for most of a contract's surface, and filing 12 Informational rows for the
+    12 open functions of a 15-function contract is noise. What an auditor needs
+    is the SET, and the honest size of the residue the walk could not decide.
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+    analysed = 0
+
+    for target in bytecodes:
+        label = target["label"]
+        rows = selector_auth_surface(target.get("bytecode") or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"inbound-composition-{safe_label}",
+            "\n".join(
+                f"  {r['selector']} gated={r['gated']} kind={r['guardKind'] or '-'}"
+                for r in rows) or "(no dispatched selectors found)",
+        )
+        if not rows:
+            continue
+        analysed += 1
+        ungated = [r["selector"] for r in rows if r["gated"] is False]
+        gated = [r for r in rows if r["gated"] is True]
+        unknown = [r["selector"] for r in rows if r["gated"] == _GUARD_UNKNOWN]
+
+        if ungated:
+            all_findings.append(StaticAnalysisFinding(
+                detector="inbound-composition-surface",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"{len(ungated)} of {len(rows)} dispatched selector(s) reach "
+                    f"their body with no msg.sender check: "
+                    + ", ".join(f"0x{s}" for s in ungated[:12])
+                    + (" ..." if len(ungated) > 12 else "")
+                    + ". This is the surface any external contract can compose "
+                    "against, and the correct attacker entry set for a "
+                    "reachability analysis"
+                ),
+                confidence="Medium",
+            ))
+        if gated:
+            kinds = sorted({r["guardKind"] for r in gated if r["guardKind"]})
+            all_findings.append(StaticAnalysisFinding(
+                detector="inbound-gated-selector",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"{len(gated)} of {len(rows)} dispatched selector(s) are "
+                    f"msg.sender-gated"
+                    + (f" ({', '.join(kinds)})" if kinds else "")
+                    + ": " + ", ".join(f"0x{r['selector']}" for r in gated[:12])
+                    + (" ..." if len(gated) > 12 else "")
+                ),
+                confidence="Medium",
+            ))
+        if unknown:
+            all_findings.append(StaticAnalysisFinding(
+                detector="inbound-composition-undecided",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"{len(unknown)} of {len(rows)} dispatched selector(s) could "
+                    f"not be decided: the entry block leaves by JUMP, so any "
+                    f"guard is in a helper this local walk does not follow. "
+                    f"These are UNKNOWN, not ungated: "
+                    + ", ".join(f"0x{s}" for s in unknown[:12])
+                    + (" ..." if len(unknown) > 12 else "")
+                ),
+                confidence="Medium",
+            ))
+
+    _log(f"inbound-composition: {len(all_findings)} findings across "
+         f"{len(bytecodes)} targets")
+    row = StaticAnalysisRun(
+        tool="inbound-composition",
+        command="(built-in inbound composition surface)",
+        pathFilters=[],
+        findings=all_findings,
+        analysedTargets=analysed,
+        totalTargets=len(bytecodes),
+    )
+    if bytecodes and not analysed:
+        row.status = "skipped"
+        row.skippedReason = (
+            "no target exposed a recoverable ABI dispatcher, so which selectors "
+            "are callable by anyone is UNKNOWN rather than empty"
+        )
+    return row
+
+
 def _has_hoisted_callvalue_guard(bc: bytes) -> bool:
     """Whether the contract-wide non-payable guard sits in the global prologue.
 
@@ -2184,6 +2396,727 @@ def run_outbound_call_surface(
         pathFilters=[],
         findings=all_findings,
     )
+
+
+# ── the arbitrary-call primitive (#3634) ───────────────────────────────────
+#
+# A CALL whose CALLEE and CALLDATA both trace back to the caller, with no
+# authorization on the path. That is the approval-drain primitive: anyone can
+# make the contract call anything with any arguments, so every allowance ever
+# granted to it and every token it holds is reachable.
+#
+# It has to be read from bytecode. Source detectors lose it behind indirection —
+# multicall dispatchers, executor/relayer patterns, `Address.functionCall`
+# wrappers, assembly blocks — and the closest source-level neighbours
+# (`tba_scan`, the executor patterns in `standard_static_analyzers`) are regex
+# over Solidity scoped to specific ERC surfaces rather than the general shape.
+# In bytecode the dataflow is short and local: the callee operand and the memory
+# region handed to the call either trace to calldata or they do not.
+
+#: How far back from a call site to look for the CALLDATACOPY that filled its
+#: argument region, and for a CALLER-based guard.
+_ARBITRARY_LOOKBACK = 96
+
+#: `PUSH1 0x01` + a call op: the ECRECOVER precompile. An ERC-4337 account or a
+#: Safe gates execution on a SIGNATURE rather than on `msg.sender`, so it is
+#: gated — just not by a CALLER compare. Getting this right is what separates a
+#: usable detector from one that fires on every account-abstraction target.
+_ECRECOVER_ADDRESS = 0x01
+
+
+def _args_from_calldata(stream: list[tuple[int, int, int | None]], idx: int) -> bool:
+    """Whether the call at *idx* was handed a calldata-derived argument region.
+
+    CALLDATACOPY (0x37) writes calldata into memory; a call that hands over a
+    region written that way is passing the caller's own bytes through. A
+    CALLDATALOAD (0x35) feeding the same window is the single-word form.
+    """
+    lo = max(0, idx - _ARBITRARY_LOOKBACK)
+    return any(stream[j][1] in (0x37, 0x35) for j in range(lo, idx))
+
+
+def _caller_compare_before(
+    stream: list[tuple[int, int, int | None]], idx: int,
+) -> bool:
+    """Whether a CALLER reaches a comparison anywhere before the call site."""
+    for j in range(idx):
+        if stream[j][1] != 0x33:                     # CALLER
+            continue
+        if any(stream[k][1] in (0x14, 0x03)          # EQ / SUB
+               for k in range(j, min(idx, j + 24))):
+            return True
+    return False
+
+
+def _signature_gated(stream: list[tuple[int, int, int | None]]) -> bool:
+    """Whether the contract calls the ECRECOVER precompile at all.
+
+    A push of the literal 1 immediately followed (within a short window) by a
+    call op is the precompile invocation. Deliberately whole-contract rather
+    than per-site: the check is on the validation path and the execution is
+    elsewhere, so demanding local dominance would miss every real account.
+    """
+    for j, (_pc, op, val) in enumerate(stream):
+        if op < 0x60 or op > 0x7F or val != _ECRECOVER_ADDRESS:
+            continue
+        if any(stream[k][1] in _CALL_OPS for k in range(j, min(len(stream), j + 10))):
+            return True
+    return False
+
+
+def arbitrary_call_sites(hex_bc: str) -> list[dict]:
+    """Call sites where the callee AND the calldata are caller-controlled.
+
+    Returns ``[{pc, kind, argsFromCalldata, selectorKnown, callerGuard,
+    signatureGated}]``. Pure. (#3634)
+    """
+    try:
+        bc = bytes.fromhex(_code_hex(hex_bc))
+    except ValueError:
+        return []
+    if not bc:
+        return []
+    stream = _instruction_stream(bc)
+    sig_gated = _signature_gated(stream)
+    out: list[dict] = []
+    for idx, (pc, op, _val) in enumerate(stream):
+        kind = _CALL_OPS.get(op)
+        if not kind:
+            continue
+        mode, _value = _classify_callee(stream, idx)
+        if mode != _CALLEE_CALLDATA:
+            # A multicall onto `address(this)` resolves to `self`, not
+            # `calldata`, and is excluded here by construction.
+            continue
+        selector = _outbound_selector(stream, idx)
+        if not _args_from_calldata(stream, idx) and selector:
+            # A fixed selector with a fixed argument region is a specific call
+            # to a caller-chosen target, not the general primitive.
+            continue
+        out.append({
+            "pc": pc,
+            "kind": kind,
+            "argsFromCalldata": _args_from_calldata(stream, idx),
+            "selectorKnown": bool(selector),
+            "callerGuard": _caller_compare_before(stream, idx),
+            "signatureGated": sig_gated,
+        })
+    return out
+
+
+def run_arbitrary_call_primitive(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Flag the approval-drain shape, with the guard evidence that grades it."""
+    all_findings: list[StaticAnalysisFinding] = []
+    analysed = 0
+
+    for target in bytecodes:
+        label = target["label"]
+        sites = arbitrary_call_sites(target.get("bytecode") or "")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"arbitrary-call-{safe_label}",
+            "\n".join(
+                f"  pc={s['pc']:<6} {s['kind']:<12} args={s['argsFromCalldata']} "
+                f"callerGuard={s['callerGuard']} sigGated={s['signatureGated']}"
+                for s in sites) or "(no caller-controlled call site)",
+        )
+        if not sites:
+            continue
+        analysed += 1
+
+        signature_gated = [s for s in sites if s["signatureGated"]]
+        unguarded = [s for s in sites
+                     if not s["signatureGated"] and not s["callerGuard"]]
+        inconclusive = [s for s in sites
+                        if not s["signatureGated"] and s["callerGuard"]]
+
+        if unguarded:
+            all_findings.append(StaticAnalysisFinding(
+                detector="arbitrary-call-primitive",
+                severity="High",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(unguarded)} call site(s) take BOTH "
+                    f"the callee and the calldata from the caller, with no "
+                    f"msg.sender compare and no ECRECOVER anywhere in the "
+                    f"contract (pc "
+                    + ", ".join(str(s["pc"]) for s in unguarded[:6])
+                    + "). This is the approval-drain primitive: every allowance "
+                    "granted to this contract, and every token it holds, is "
+                    "reachable by anyone"
+                ),
+                confidence="High",
+            ))
+        if inconclusive:
+            all_findings.append(StaticAnalysisFinding(
+                detector="arbitrary-call-guard-unresolved",
+                severity="Medium",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(inconclusive)} call site(s) take both "
+                    f"the callee and the calldata from the caller (pc "
+                    + ", ".join(str(s["pc"]) for s in inconclusive[:6])
+                    + "). A msg.sender compare exists in this contract, but "
+                    "this pass cannot show it dominates the call site. That is "
+                    "UNRESOLVED, not safe: confirm the guard covers this path"
+                ),
+                confidence="Medium",
+            ))
+        if signature_gated:
+            all_findings.append(StaticAnalysisFinding(
+                detector="arbitrary-call-signature-gated",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(signature_gated)} caller-controlled "
+                    f"call site(s), in a contract that invokes the ECRECOVER "
+                    f"precompile. This is the ERC-4337 / Safe execution shape: "
+                    "gated by a signature rather than by msg.sender. Review the "
+                    "signature scheme (replay, chainid, nonce) rather than the "
+                    "call itself"
+                ),
+                confidence="Medium",
+            ))
+
+    _log(f"arbitrary-call: {len(all_findings)} findings across "
+         f"{len(bytecodes)} targets")
+    return StaticAnalysisRun(
+        tool="arbitrary-call-primitive",
+        command="audit-core bytecode-evm-analysis (arbitrary-call primitive)",
+        returnCode=0,
+        status="ok" if bytecodes else "skipped",
+        error=("" if bytecodes else
+               "no bytecode target reached this pass, so whether an "
+               "arbitrary-call primitive exists is UNKNOWN rather than absent"),
+        pathFilters=[],
+        findings=all_findings,
+        analysedTargets=analysed,
+        totalTargets=len(bytecodes),
+    )
+
+
+# ── delegatecall composition depth (#3638) ─────────────────────────────────
+#
+# DELEGATECALL is the sharpest composability edge there is: the callee's code
+# runs against YOUR storage and with YOUR balance. The bytecode pass treated it
+# as a boolean — `has_delegatecall` fed two combination rules and nothing else,
+# so a hardcoded linked library and a caller-supplied delegate produced the same
+# output. With [compos 1]'s callee resolution the provenance ladder IS the risk
+# story.
+
+#: Delegate provenance to (severity, what it means).
+_DELEGATE_LADDER: dict[str, tuple[str, str]] = {
+    _CALLEE_CONST: ("Informational", "a linked library, fixed in the code"),
+    _CALLEE_IMMUTABLE: ("Informational", "fixed at deploy time"),
+    _CALLEE_STORAGE: (
+        "Medium",
+        "read from storage, so it is upgradeable or a settable module. The risk "
+        "is whoever can write that slot"),
+    _CALLEE_CALLDATA: (
+        "High",
+        "taken from calldata, so the CALLER picks the code that runs in this "
+        "contract's storage"),
+    _CALLEE_SELF: ("Informational", "this contract"),
+    _CALLEE_UNKNOWN: (
+        "High",
+        "unresolvable, so the code that runs in this contract's storage cannot "
+        "be named. That is UNKNOWN, not benign"),
+}
+
+#: Slots whose whole purpose is to sit outside the sequential layout, so both
+#: sides writing one is by design rather than a collision. EIP-1967's are
+#: `keccak256(...) - 1`; ERC-7201's are `keccak256(...) & ~0xff`, which always
+#: ends in two zero nibbles.
+_EIP1967_SLOTS = frozenset({
+    # implementation, admin, beacon
+    "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+    "b53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103",
+    "a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50",
+})
+
+
+def _is_namespaced_slot(slot: str) -> bool:
+    """Whether *slot* is a deliberate out-of-layout namespace rather than a
+    sequential storage variable."""
+    key = slot.lstrip("0").lower() or "0"
+    if key in _EIP1967_SLOTS:
+        return True
+    # ERC-7201: `keccak256(id) & ~bytes32(uint256(0xff))`, so the low byte is 0
+    # and the value is otherwise large. A short sequential slot (0x00..0xff) is
+    # not one of these.
+    return len(key) > 32 and slot.endswith("00")
+
+
+def delegate_sites(hex_bc: str) -> list[dict]:
+    """Every DELEGATECALL / CALLCODE with its target's provenance. Pure. (#3638)"""
+    return [
+        {"pc": c["pc"], "kind": c["kind"], "mode": c["callee"]["mode"],
+         "value": c["callee"]["value"]}
+        for c in outbound_calls(hex_bc)
+        if c["kind"] in ("DELEGATECALL", "CALLCODE")
+    ]
+
+
+def constant_write_slots(hex_bc: str) -> tuple[set[str], int]:
+    """``(constant slots written, count of writes whose slot did not resolve)``.
+
+    The unresolved count is what stops a low overlap from reading as "no
+    collision": a mapping base and a dynamic-array slot never reduce to a
+    constant, so the intersection is a lower bound by construction. (#3638)
+    """
+    try:
+        bc = bytes.fromhex(_code_hex(hex_bc))
+    except ValueError:
+        return set(), 0
+    if not bc:
+        return set(), 0
+    slots = _sstore_slots_from_bytecode(bc)
+    total = sum(1 for _pc, op, _v in _instruction_stream(bc) if op == 0x55)
+    return slots, max(0, total - len(slots))
+
+
+def run_delegatecall_composition(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Delegate provenance, and the layout collision across the boundary.
+
+    Part B needs no source on EITHER side, which is the point:
+    `slot_alias_scan` covers the same bug class at source level, so it cannot
+    check a target against a third-party module or a delegate whose source is
+    out of scope — which is exactly the case composability creates.
+    """
+    all_findings: list[StaticAnalysisFinding] = []
+    analysed = 0
+
+    #: address (lowercase, no 0x) -> (label, bytecode), for resolving a
+    #: constant delegate against another collected target.
+    by_address: dict[str, tuple[str, str]] = {}
+    for target in bytecodes:
+        label = str(target.get("label") or "")
+        key = label.lower().removeprefix("0x")
+        if len(key) == 40:
+            by_address[key] = (label, target.get("bytecode") or "")
+
+    for target in bytecodes:
+        label = target["label"]
+        sites = delegate_sites(target.get("bytecode") or "")
+        if not sites:
+            continue
+        analysed += 1
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
+        save_raw(
+            output_dir,
+            f"delegatecall-composition-{safe_label}",
+            "\n".join(f"  pc={s['pc']:<6} {s['kind']:<12} {s['mode']}"
+                      f"({s['value'] or '-'})" for s in sites),
+        )
+
+        by_mode: dict[str, list[dict]] = {}
+        for site in sites:
+            by_mode.setdefault(site["mode"], []).append(site)
+        for mode, group in sorted(by_mode.items()):
+            severity, meaning = _DELEGATE_LADDER.get(
+                mode, ("Medium", "provenance not classified"))
+            all_findings.append(StaticAnalysisFinding(
+                detector=f"delegate-provenance-{mode}",
+                severity=severity,
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {len(group)} {group[0]['kind']} site(s) "
+                    f"whose target is {meaning} (pc "
+                    + ", ".join(str(s["pc"]) for s in group[:6]) + ")"
+                ),
+                confidence="High",
+            ))
+
+        # Part B: the collision, where the delegate can actually be resolved.
+        own_slots, own_unresolved = constant_write_slots(
+            target.get("bytecode") or "")
+        resolved = 0
+        for site in sites:
+            if site["mode"] not in (_CALLEE_CONST, _CALLEE_IMMUTABLE):
+                continue
+            key = str(site["value"] or "").lower().removeprefix("0x")
+            pair = by_address.get(key)
+            if pair is None:
+                continue
+            resolved += 1
+            other_label, other_bc = pair
+            other_slots, other_unresolved = constant_write_slots(other_bc)
+            shared = {s for s in own_slots & other_slots
+                      if not _is_namespaced_slot(s)}
+            if shared:
+                all_findings.append(StaticAnalysisFinding(
+                    detector="delegate-storage-collision",
+                    severity="High",
+                    file=label,
+                    line=0,
+                    description=(
+                        f"[composability] {label} and its delegate "
+                        f"{other_label} both write constant slot(s) "
+                        + ", ".join(f"0x{s.lstrip('0') or '0'}"
+                                    for s in sorted(shared)[:6])
+                        + ". A delegatecall runs the callee's code against THIS "
+                        "contract's storage, so a slot written by both sides "
+                        "that is not an EIP-1967 / ERC-7201 namespace is a "
+                        "layout collision across the boundary. Recovered "
+                        f"without source on either side; {own_unresolved + other_unresolved} "
+                        "write(s) had no constant slot and are not in this "
+                        "comparison"
+                    ),
+                    confidence="Medium",
+                ))
+
+        unresolved_delegates = len(sites) - resolved
+        if unresolved_delegates:
+            all_findings.append(StaticAnalysisFinding(
+                detector="delegate-target-unresolved",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=(
+                    f"[composability] {unresolved_delegates} of {len(sites)} "
+                    f"delegate target(s) could not be matched to a collected "
+                    f"bytecode, so no cross-boundary layout comparison was run "
+                    f"for them. Absence of a collision finding here is UNKNOWN, "
+                    f"not clean: p3 resolves a delegate by address against the "
+                    f"targets it collected, and a locally-built artifact has no "
+                    f"deploy address"
+                ),
+                confidence="High",
+            ))
+
+    _log(f"delegatecall-composition: {len(all_findings)} findings across "
+         f"{len(bytecodes)} targets")
+    return StaticAnalysisRun(
+        tool="delegatecall-composition",
+        command="audit-core bytecode-evm-analysis (delegatecall composition)",
+        returnCode=0,
+        status="ok" if bytecodes else "skipped",
+        error=("" if bytecodes else
+               "no bytecode target reached this pass, so the delegate surface "
+               "is UNKNOWN rather than absent"),
+        pathFilters=[],
+        findings=all_findings,
+        analysedTargets=analysed,
+        totalTargets=len(bytecodes),
+    )
+
+
+# ── the deployed composability graph, and interface drift (#3636, #3637) ───
+#
+# `graph_analysis` has a genuinely good graph toolkit — `bfs_reachable`,
+# `tarjan_scc`, `compute_centrality_scores` — and all of it runs over a call
+# graph parsed from surya / slither output. So its nodes are source-level
+# contract and function names, and the graph stops at the in-scope boundary,
+# which is exactly where composability starts. Reachability analysis over it
+# silently treats "no source" as "no edge".
+#
+# This builds a second graph whose nodes are ADDRESSES and whose edges come from
+# [compos 1]'s recovered call sites, then runs those same algorithms over it
+# unchanged. They are input-agnostic; this is mostly wiring.
+
+#: How far to expand beyond the in-scope set. Each hop is an RPC fetch, and a
+#: hub like a router reaches most of DeFi in three.
+_GRAPH_EXPAND_DEPTH = 2
+
+#: Cap on nodes discovered by expansion, so one router cannot turn a phase into
+#: a crawl of the whole chain.
+_GRAPH_MAX_NODES = 64
+
+
+def _graph_edges(hex_bc: str) -> list[tuple[str, str, str]]:
+    """``[(callee, selector, kind)]`` for the resolvable outbound calls."""
+    out: list[tuple[str, str, str]] = []
+    for call in outbound_calls(hex_bc):
+        if call["callee"]["mode"] not in (_CALLEE_CONST, _CALLEE_IMMUTABLE):
+            continue
+        callee = str(call["callee"]["value"] or "").lower()
+        if not callee.startswith("0x") or int(callee, 16) == 0:
+            continue
+        # `_outbound_selector` returns `0x`-prefixed and
+        # `_extract_dispatcher_selectors` returns bare. The drift check compares
+        # the two, so they are normalised to the bare form here rather than at
+        # the comparison, where a future caller would have to remember.
+        selector = str(call["selector"] or "").lower().removeprefix("0x")
+        out.append((callee, selector, call["kind"]))
+    return out
+
+
+def build_composability_graph(
+    bytecodes: list[dict],
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+    depth: int = _GRAPH_EXPAND_DEPTH,
+) -> dict:
+    """The address-level call graph, expanded past the in-scope boundary.
+
+    Returns ``{adj, edges, code, seeds, unresolved}``. ``unresolved`` is the
+    honest half: a neighbour whose bytecode could not be fetched is a node with
+    no outgoing edges, and without the count that is indistinguishable from a
+    leaf that calls nothing. (#3636)
+    """
+    code: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    seeds: list[str] = []
+    for target in bytecodes:
+        addr = str(target.get("address") or "").lower()
+        if not addr:
+            continue
+        code[addr] = target.get("bytecode") or ""
+        labels[addr] = str(target.get("label") or addr)
+        seeds.append(addr)
+
+    adj: dict[str, list[str]] = {}
+    edges: list[dict] = []
+    unresolved: set[str] = set()
+    frontier = list(seeds)
+    for _hop in range(max(0, depth) + 1):
+        nxt: list[str] = []
+        for node in frontier:
+            if node in adj:
+                continue
+            adj[node] = []
+            for callee, selector, kind in _graph_edges(code.get(node, "")):
+                if callee not in adj[node]:
+                    adj[node].append(callee)
+                edges.append({"from": node, "to": callee,
+                              "selector": selector, "kind": kind})
+                if callee in code or callee in unresolved:
+                    continue
+                if len(code) >= _GRAPH_MAX_NODES:
+                    continue
+                fetched = bytecode_source_resolve(
+                    callee, output_dir=output_dir, skip_tools=skip_tools)
+                if fetched:
+                    code[callee] = fetched
+                    nxt.append(callee)
+                else:
+                    unresolved.add(callee)
+        frontier = nxt
+        if not frontier:
+            break
+    for edge in edges:
+        adj.setdefault(edge["to"], [])
+    return {"adj": adj, "edges": edges, "code": code, "seeds": seeds,
+            "labels": labels, "unresolved": sorted(unresolved)}
+
+
+def bytecode_source_resolve(
+    address: str, *, output_dir: Path | None = None, skip_tools: bool = False,
+) -> str:
+    """Thin seam over the shared resolver, so tests can patch one name."""
+    from audit_core import bytecode_source
+
+    return bytecode_source.resolve_bytecode(
+        address, 0, output_dir=output_dir, skip_tools=skip_tools)
+
+
+def run_composability_graph(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Blast radius, chokepoints and cross-contract cycles over addresses."""
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        bfs_reachable,
+        compute_centrality_scores,
+        tarjan_scc,
+    )
+
+    graph = build_composability_graph(bytecodes, output_dir=output_dir)
+    adj, seeds = graph["adj"], graph["seeds"]
+    all_findings: list[StaticAnalysisFinding] = []
+
+    if not seeds:
+        return StaticAnalysisRun(
+            tool="composability-graph",
+            command="audit-core bytecode-evm-analysis (composability graph)",
+            returnCode=None, status="skipped",
+            skippedReason=(
+                "no collected bytecode carried a deployed address, so there is "
+                "no node to build an address-level graph from. A local build "
+                "artifact has no address; this pass needs `scope.chains[]."
+                "addresses` populated"),
+            pathFilters=[], findings=[])
+
+    save_raw(
+        output_dir, "composability-graph",
+        "\n".join(f"  {e['from']} -> {e['to']} "
+                  f"selector={e['selector'] or '-'} {e['kind']}"
+                  for e in graph["edges"]) or "(no resolvable outbound edges)")
+
+    for seed in seeds:
+        reachable, max_depth = bfs_reachable(adj, seed)
+        beyond = [n for n in reachable if n not in seeds]
+        if beyond:
+            all_findings.append(StaticAnalysisFinding(
+                detector="composability-blast-radius",
+                severity="Informational",
+                file=graph["labels"].get(seed, seed),
+                line=0,
+                description=(
+                    f"[composability] reaches {len(beyond)} contract(s) outside "
+                    f"the audited set at depth {max_depth}: "
+                    + ", ".join(sorted(beyond)[:6])
+                    + (" ..." if len(beyond) > 6 else "")
+                    + ". A source-level reachability analysis stops at the "
+                    "in-scope boundary and reads that as 'no edge'"
+                ),
+                confidence="High",
+            ))
+
+    for cycle in tarjan_scc(adj):
+        if len(cycle) < 2:
+            continue
+        all_findings.append(StaticAnalysisFinding(
+            detector="composability-cycle",
+            severity="Medium",
+            file=graph["labels"].get(cycle[0], cycle[0]),
+            line=0,
+            description=(
+                "[composability] call cycle across " + str(len(cycle))
+                + " deployed contract(s): " + " -> ".join(cycle[:6])
+                + ". A loop that leaves and re-enters the audited set is what "
+                "makes cross-contract reentrancy possible"
+            ),
+            confidence="Medium",
+        ))
+
+    scores = compute_centrality_scores(adj)
+    hubs = [s for s in scores
+            if getattr(s, "node", "") not in seeds
+            and getattr(s, "degree", 0) > 1]
+    if hubs:
+        all_findings.append(StaticAnalysisFinding(
+            detector="composability-chokepoint",
+            severity="Informational",
+            file=graph["labels"].get(seeds[0], seeds[0]),
+            line=0,
+            description=(
+                "[composability] the topology's chokepoints are out-of-scope "
+                "contracts: "
+                + ", ".join(f"{getattr(s, 'node', '')} (degree "
+                            f"{getattr(s, 'degree', 0)})" for s in hubs[:5])
+                + ". A shared router or oracle that was never in scope is "
+                "frequently the real single point of failure"
+            ),
+            confidence="Medium",
+        ))
+
+    row = StaticAnalysisRun(
+        tool="composability-graph",
+        command="audit-core bytecode-evm-analysis (composability graph)",
+        returnCode=0, status="ok", pathFilters=[], findings=all_findings,
+        analysedTargets=len(graph["code"]),
+        totalTargets=len(graph["code"]) + len(graph["unresolved"]),
+    )
+    if graph["unresolved"]:
+        row.coverageLimitation = (
+            f"{len(graph['unresolved'])} neighbour(s) could not be fetched, so "
+            f"they are leaves in this graph with no outgoing edges. That is "
+            f"UNKNOWN, not 'calls nothing': "
+            + ", ".join(graph["unresolved"][:6])
+        )
+    return row
+
+
+def run_interface_drift(
+    bytecodes: list[dict],
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+) -> StaticAnalysisRun:
+    """Does the deployed callee actually expose the selector the target calls?
+
+    Mechanical and unambiguous: either the selector is in the callee's dispatch
+    table or it is not. It needs BOTH sides' bytecode, which is why neither
+    existing analysis can produce it — the source-level pass sees only the
+    interface the target DECLARES, and that declaration is the assumption under
+    test. (#3637)
+    """
+    graph = build_composability_graph(bytecodes, output_dir=output_dir, depth=1)
+    all_findings: list[StaticAnalysisFinding] = []
+    checked = 0
+    unchecked: list[str] = []
+
+    #: address -> the selectors its dispatcher exposes.
+    exposed: dict[str, set[str]] = {}
+    for addr, hex_bc in graph["code"].items():
+        exposed[addr] = {r["selector"] for r in selector_auth_surface(hex_bc)}
+
+    for edge in graph["edges"]:
+        selector, callee = edge["selector"], edge["to"]
+        if not selector or edge["kind"] in ("DELEGATECALL", "CALLCODE"):
+            # A delegatecall dispatches in THIS contract's context, so the
+            # callee's own dispatch table is not the question.
+            continue
+        table = exposed.get(callee)
+        if table is None:
+            unchecked.append(f"{callee}:0x{selector}")
+            continue
+        if not table:
+            # A callee with no recoverable dispatcher (an EOA, a Vyper layout
+            # this walk does not read) proves nothing about the selector.
+            unchecked.append(f"{callee}:0x{selector}")
+            continue
+        checked += 1
+        if selector.lower() in {s.lower() for s in table}:
+            continue
+        all_findings.append(StaticAnalysisFinding(
+            detector="interface-drift-selector-absent",
+            severity="Medium",
+            file=graph["labels"].get(edge["from"], edge["from"]),
+            line=0,
+            description=(
+                f"[composability] calls 0x{selector} on {callee}, whose "
+                f"deployed dispatcher does not expose it: the call hits the "
+                f"fallback or reverts. The callee exposes "
+                + ", ".join(f"0x{s}" for s in sorted(table)[:8])
+                + (" ..." if len(table) > 8 else "")
+                + ". This is integration drift: an interface written against a "
+                "different version, or a proxy whose implementation changed"
+            ),
+            confidence="High",
+        ))
+
+    row = StaticAnalysisRun(
+        tool="interface-drift",
+        command="audit-core bytecode-evm-analysis (interface drift)",
+        returnCode=0,
+        status="ok" if checked else "skipped",
+        pathFilters=[], findings=all_findings,
+        analysedTargets=checked, totalTargets=checked + len(unchecked),
+    )
+    if not checked:
+        row.skippedReason = (
+            "no outbound edge had both a resolvable callee bytecode and a "
+            "statically-known selector, so no interface was checked. That is "
+            "UNKNOWN, not conformant")
+    if unchecked:
+        # A silently unchecked edge presented as a clean result is the failure
+        # mode to avoid here.
+        row.coverageLimitation = (
+            f"{len(unchecked)} edge(s) were not checked because the callee's "
+            f"bytecode could not be fetched or exposed no recoverable "
+            f"dispatcher: " + ", ".join(unchecked[:6])
+            + ". These are UNCHECKED, not conformant")
+    return row
 
 
 # ── TLOAD / TSTORE (EIP-1153) security pass (pure Python) ──────────────────
@@ -3266,7 +4199,8 @@ def run_bytecode_evm_analysis(
     """
     _log("starting bytecode / EVM analysis")
 
-    bytecodes = _collect_bytecodes(repo, scope, fingerprint)
+    bytecodes = _collect_bytecodes(
+        repo, scope, fingerprint, output_dir=output_dir, skip_tools=skip_tools)
     _log(f"bytecode targets: {len(bytecodes)}")
 
     notes = _build_notes(fingerprint, attack_surface)
@@ -3364,6 +4298,17 @@ def run_bytecode_evm_analysis(
         ("outbound-call-surface", run_outbound_call_surface),
         # ...and which of the call-IN selectors mean somebody else calls US. (#3635)
         ("callback-signature", run_callback_signature_analysis),
+        # The worst thing the call-out surface can contain. (#3634)
+        ("arbitrary-call-primitive", run_arbitrary_call_primitive),
+        # Which of the call-IN selectors anyone may reach. (#3640)
+        ("inbound-composition", run_inbound_composition_surface),
+        # The sharpest call-out edge, graded by where its target comes from.
+        # (#3638)
+        ("delegatecall-composition", run_delegatecall_composition),
+        # ...and the same edges as a graph over addresses, past the in-scope
+        # boundary. (#3636, #3637)
+        ("composability-graph", run_composability_graph),
+        ("interface-drift", run_interface_drift),
         ("transient-storage", run_transient_storage_analysis),
         ("jumpdest-dead-code", run_jumpdest_dead_code_analysis),
         ("bytecode-upgrade-diff", run_bytecode_upgrade_diff),

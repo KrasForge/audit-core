@@ -557,9 +557,12 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 11  # heimdall + 10 built-in
-        # 8 -> 10 with the call-out surface (#3633) and the inbound
-        # callback surface (#3635).
+        assert len(result.runs) == 16  # heimdall + 15 built-in
+        # 8 -> 15 with the composability series: the call-out surface (#3633),
+        # the inbound callback surface (#3635), the arbitrary-call primitive
+        # (#3634), the inbound composition surface (#3640), delegatecall
+        # composition (#3638), and the address-level graph plus its
+        # interface-drift check (#3636, #3637).
         assert result.runs[0].tool == "heimdall"
 
     def test_all_tools_available(self, tmp_path: Path):
@@ -623,9 +626,12 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 11  # heimdall + 10 built-in
-        # 8 -> 10 with the call-out surface (#3633) and the inbound
-        # callback surface (#3635).
+        assert len(result.runs) == 16  # heimdall + 15 built-in
+        # 8 -> 15 with the composability series: the call-out surface (#3633),
+        # the inbound callback surface (#3635), the arbitrary-call primitive
+        # (#3634), the inbound composition surface (#3640), delegatecall
+        # composition (#3638), and the address-level graph plus its
+        # interface-drift check (#3636, #3637).
 
     def test_json_serializable(self, tmp_path: Path):
         result = run_bytecode_evm_analysis(
