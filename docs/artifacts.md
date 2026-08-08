@@ -921,8 +921,10 @@ The final report: executive summary, per-finding write-ups, traceability. Render
 |---|---|---|
 | `meta` | `ReportMeta` | Client, scope, dates. `coverageLimitations` carries the #1279 degradation notes through 8A to 8C, so a degraded run cannot render as a clean pass (#2194) |
 | `executiveSummary` / `systemOverview` | `str` | Prose sections |
-| `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom`, the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199). `complianceNotes` holds the platform's unmet submission requirements, machine-owned and recomputed post-merge so a filled gap stops being reported (#3616); `seededFields` names the prose 8A inherited from upstream rather than anyone authoring it, which is what lets the posture-B writeup pass reach `description` (#3623) |
+| `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom`, the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199). `complianceNotes` holds the platform's unmet submission requirements, machine-owned and recomputed post-merge so a filled gap stops being reported (#3616); `seededFields` names the prose 8A inherited from upstream rather than anyone authoring it, which is what lets the posture-B writeup pass reach `description` (#3623). `duplicateOf` is p7's RETAINED duplicate cluster, distinct from `mergedFrom`: both rows stay in the table and this names the primary, resolved to its report id (#3672). `requiredPrivilege` / `access` / `pocVerified` are what `immunefi_reports._required_privilege` reads in preference to its keyword heuristic — none of the three used to reach the report, so the heuristic stamped permissionless findings "An attacker must already hold owner / admin" (#3671) |
 | `informationals` | `list[str]` | Items deliberately not in the numbered finding set: the p6 *discarded* candidates, each with its discard reason. An informational-severity finding keeps its `I-` id and stays in `findings`, so nothing is listed twice (#2198) |
+| `informationalsOffered` | `list[str]` | Bookkeeping, rendered nowhere: every `informationals` entry the 8C rebuild has ever offered this report. `merge_report` unioned the rebuild into the auditor's list, so a deleted entry came back on every re-run and an edited one came back beside its own edit. This ledger is what tells "the auditor removed this" apart from "p6 discarded something new" (#3673) |
+| `gasOptimizations` | `list[GasOptimization]` | The gas deliverable. `Gas`-tier records are routed out of `findings` here by `partition_reportable`, kept out of the severity total, and written to `gas-optimizations.json` as their own submission: Code4rena and CodeHawks award and judge the gas pot separately (#3674) |
 | `submissionOrder` | `list[str]` | Platform submission sort |
 | `traceability` | `list[TraceLink]` | Claim to artifact/code. `pocStatus` says WHY the PoC column reads as it does — a blank cell was ambiguous between "no PoC needed" and "the PoC is an unimplemented scaffold and was suppressed", which is how `Exploit_CAND` appeared 57 times in a report whose finding bodies carried no PoC (#3614) |
 | `chainedExploits` / `tokenCompatibility` | `list[dict]` / `dict` | Cross-refs |
@@ -985,7 +987,22 @@ Responsible-disclosure / embargo plan and the public-release gate.
 | `readyForPublic` / `gateRationale` | `bool` / `str` | Public-release gate |
 | `safeHarbor` | `SafeHarborTerms` | Safe-harbor terms |
 
-*(+6 more, see `models.py`)*
+*(+7 more, see `models.py`)*
+
+### `gas-optimizations.json`: *(a slice of `Report`)*
+The gas deliverable, written by `report_write` whenever the audit graded any
+record `Gas`. Not a model of its own: `meta` + the report's `gasOptimizations`
+list + a note, sliced out of the finalised report so it inherits the redaction
+pass. Code4rena and CodeHawks award the gas pot separately, judge it
+separately, and want an instance table rather than an impact / PoC /
+remediation write-up, so a section inside `report.md` is not submittable.
+(#3674)
+
+| Field | Type | Notes |
+|---|---|---|
+| `meta` | `ReportMeta` | Carried from the report |
+| `gasOptimizations` | `list[GasOptimization]` | `file`, `line`, `pattern`, `estimatedSaving`, `suggestedChange`, `sourceId` |
+| `notes` | `str` | Instance count + the separate-submission statement |
 
 ---
 

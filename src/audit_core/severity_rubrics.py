@@ -16,6 +16,38 @@ from importlib import resources
 
 _LEVELS = ("high", "medium", "low")
 
+#: THE severity ladder, most severe first. Every consumer that orders tiers
+#: reads this one; there were two hand-maintained copies and they disagreed.
+#: 8A's had `Gas` and no `Invalid`; `render._severity_table`'s had `Invalid` and
+#: no `Gas`, and put `Informational` above `QA` where 8A put it below — so a
+#: `Gas` finding 8A had happily minted `G-01` sorted after `Invalid`, beneath
+#: every real tier. Two ladders for one vocabulary is how #3610 and #3613
+#: happened; this is the third copy and the last. (#3674)
+SEVERITY_LADDER: tuple[str, ...] = (
+    "Critical", "High", "Medium", "Low", "QA", "Gas", "Informational",
+    "Invalid",
+)
+
+#: The tier that is its own DELIVERABLE rather than a row in the findings
+#: table. Code4rena and CodeHawks award the gas pot separately, judge it
+#: separately, and want a different format: a table of instances with estimated
+#: savings, not an impact/PoC/remediation write-up. (#3674)
+GAS_TIER = "Gas"
+
+
+def ladder_rank(severity: str) -> int:
+    """Position of *severity* on :data:`SEVERITY_LADDER`; unknown sorts last."""
+    label = str(severity or "").strip()
+    for i, tier in enumerate(SEVERITY_LADDER):
+        if label.casefold() == tier.casefold():
+            return i
+    return len(SEVERITY_LADDER)
+
+
+def is_gas_tier(severity: str) -> bool:
+    """Whether *severity* is the separately-awarded gas tier. (#3674)"""
+    return str(severity or "").strip().casefold() == GAS_TIER.casefold()
+
 
 @lru_cache(maxsize=1)
 def _data() -> dict:

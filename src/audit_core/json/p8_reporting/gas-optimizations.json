@@ -1,0 +1,25 @@
+{
+  "meta": {
+    "commitHash": "",
+    "platform": "",
+    "scope": "",
+    "auditor": "",
+    "date": "",
+    "toolsUsed": [],
+    "methodology": "",
+    "coverageLimitations": []
+  },
+  "gasOptimizations": [
+    {
+      "id": "",
+      "title": "",
+      "file": "",
+      "line": 0,
+      "pattern": "",
+      "estimatedSaving": "",
+      "suggestedChange": "",
+      "sourceId": ""
+    }
+  ],
+  "notes": ""
+}

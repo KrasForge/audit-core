@@ -170,6 +170,9 @@ class TestRegistry:
             "autofix-patch.json",
             # The monotonicity domain (#3367, #3101).
             "monotonicity.json",
+            # The gas deliverable, rendered standalone because Code4rena and
+            # CodeHawks award and judge the gas pot separately (#3674).
+            "gas-optimizations.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

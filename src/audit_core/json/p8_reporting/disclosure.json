@@ -33,5 +33,13 @@
   "platform": "immunefi | sherlock | code4rena | cantina",
   "disclosureMode": "private-first | contest",
   "safeHarborTemplate": "",
-  "escalation": []
+  "escalation": [],
+  "suppressedRecords": [
+    {
+      "findingId": "",
+      "title": "",
+      "reason": "recordKind | verdict",
+      "label": ""
+    }
+  ]
 }

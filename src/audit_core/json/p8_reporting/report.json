@@ -35,10 +35,27 @@
       "swc": "",
       "status": "open | confirmed | acknowledged",
       "seededFields": [],
-      "mergedFrom": []
+      "mergedFrom": [],
+      "duplicateOf": "",
+      "requiredPrivilege": "",
+      "access": "",
+      "pocVerified": false
     }
   ],
   "informationals": [],
+  "informationalsOffered": [],
+  "gasOptimizations": [
+    {
+      "id": "",
+      "title": "",
+      "file": "",
+      "line": 0,
+      "pattern": "",
+      "estimatedSaving": "",
+      "suggestedChange": "",
+      "sourceId": ""
+    }
+  ],
   "submissionOrder": [],
   "platformFormat": "",
   "traceability": [

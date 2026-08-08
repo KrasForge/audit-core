@@ -462,3 +462,33 @@ class TestAWaivedEmbargoIsHonoured:
             self.TRIAGED, {}, report_date="2026-08-07", today="2026-08-07",
             fix_days=90)
         assert "release day 90d" in plan["gateRationale"]
+
+
+# ── #3672 — the recordKind family reaches p8 unfiltered ────────────────────
+
+
+def test_a_property_violation_gets_no_embargo():
+    """Reading `triaged["findings"]` unfiltered gave each of the 11 p5
+    property-violation rows its own embargo date, safe-harbor track and
+    public-release entry, and the plan's own headline note then claimed 40
+    findings against a true 29."""
+    res = run_disclosure_embargo({"findings": [
+        {"id": "F-1", "recordKind": "finding", "severity": "high"},
+        {"id": "DYN-1", "recordKind": "property-violation",
+         "severity": "medium"},
+    ]}, None)
+    assert [e["findingId"] for e in res["embargoes"]] == ["F-1"]
+    assert "40" not in res["notes"]
+
+
+def test_the_suppression_is_recorded_not_silent():
+    res = run_disclosure_embargo({"findings": [
+        {"id": "F-1", "recordKind": "finding", "severity": "high"},
+        {"id": "DYN-1", "recordKind": "property-violation",
+         "severity": "medium"},
+    ]}, None)
+    assert res["suppressedRecords"] == [{
+        "findingId": "DYN-1", "title": "", "reason": "recordKind",
+        "label": "property-violation"}]
+    assert "1 non-disclosable p7 record(s) suppressed" in res["notes"]
+    assert "Not disclosable (1)" in render("disclosure.json", res)

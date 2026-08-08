@@ -177,6 +177,40 @@ _ESCALATION_RE = re.compile(
     re.IGNORECASE)
 
 
+#: The label `_required_privilege` returns when no role is needed. A
+#: `conditional …` label is deliberately NOT here: it states a precondition the
+#: attack depends on, and rendering that as "any address can call it" is the
+#: mislabelling an explicit `requiredPrivilege` exists to prevent.
+_PERMISSIONLESS_PREFIX = "none, permissionless"
+
+
+def is_permissionless(privilege: str) -> bool:
+    """Whether *privilege* says the attacker needs no role. (#3671)
+
+    One predicate, because there were two and they disagreed.
+    `_trusted_role_concern` matched the label EXACTLY while `_risk_breakdown`
+    matched its prefix, and `_required_privilege` does append a qualifier
+    ("none, permissionless (prose also mentions: owner)"). So a finding the
+    resolver had decided is permissionless-with-a-role-noun-nearby rendered
+    "Any address can call it" AND the trusted-admin caveat, in the same
+    document. That is #3281's regression -- an exact match where a tolerant one
+    is required -- reappearing at a second site.
+    """
+    return str(privilege or "").strip().casefold().startswith(
+        _PERMISSIONLESS_PREFIX)
+
+
+def permissionless_qualifier(privilege: str) -> str:
+    """The "(prose also mentions: …)" tail, or ``""``. (#3671)
+
+    Kept because it is the reader's cue that a role noun sits nearby, which is
+    the #3290 case that mis-gated 6 of 9 permissionless findings.
+    """
+    if not is_permissionless(privilege):
+        return ""
+    return str(privilege).strip()[len(_PERMISSIONLESS_PREFIX):].strip()
+
+
 def _trusted_role_concern(finding: dict) -> str:
     """Why this attack may be closed as trusted-role abuse, or "".
 
@@ -188,7 +222,7 @@ def _trusted_role_concern(finding: dict) -> str:
     This never blocks a report; it says what must be argued before sending.
     """
     privilege = _required_privilege(finding)
-    if privilege in ("not recorded", "none, permissionless"):
+    if is_permissionless(privilege) or privilege.strip() == "not recorded":
         return ""
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
@@ -824,12 +858,12 @@ def _risk_breakdown(finding: dict) -> str:
         facts.append(_ends_sentence(impact))
 
     privilege = _required_privilege(finding)
-    if privilege.startswith("none, permissionless"):
+    if is_permissionless(privilege):
         # Keep the "(prose also mentions: …)" qualifier when the inference was
         # not clean. It is the reader's cue that a role noun sits nearby, which
         # is exactly the #3290 case that mis-gated 6 of 9 permissionless
         # findings, so dropping it would hide the one signal that caught it.
-        qualifier = privilege[len("none, permissionless"):].strip()
+        qualifier = permissionless_qualifier(privilege)
         facts.append(
             "Any address can call it, with no privileged role"
             + (f" {qualifier}" if qualifier else "") + ".")
@@ -1025,9 +1059,17 @@ def _poc_proves_permissionless(finding: dict) -> bool:
     recorded metadata says the attacker held a role. A PoC that merely exists is
     not enough — an unimplemented scaffold reverts by construction — so only a
     ``verified`` run counts, which is the verdict 6B.2b produces.
+
+    Read from ``pocVerified`` as well as from a ``poc`` dict. This ran only on
+    the dict, and 8A's ``_poc_to_text`` flattens p6's ``{file, command,
+    expectedOutput, verified, scaffold}`` to prose before it reaches the
+    report — all 29 findings on the reported run had ``poc`` as a string, so
+    the route was unreachable on the artefact it targets. (#3671)
     """
     poc = finding.get("poc")
-    if not isinstance(poc, dict) or not poc.get("verified"):
+    verified = bool(finding.get("pocVerified")) or bool(
+        isinstance(poc, dict) and poc.get("verified"))
+    if not verified:
         return False
     return _recorded_access(finding) != "privileged"
 

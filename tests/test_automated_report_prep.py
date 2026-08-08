@@ -401,6 +401,40 @@ class TestPrefillFindingTemplates:
         assert result[0].affectedCode == "src/MagicSpend.sol:142"
         assert "Exploit_CAND_001" in result[0].poc  # PoC path kept in poc field
 
+    def test_the_records_own_poc_caveat_survives_p6s_file_level_command(self):
+        # #3677: #3274 made p6 win, and the record's own authored caveat was
+        # the last term of a four-way `or`, so it was reachable only when p6
+        # knew nothing. On the reported run 18 of 29 findings therefore shared
+        # 3 file-level `--match-path` commands.
+        findings = [{"id": "H-01", "sourceId": "F-1",
+                     "poc": "Run test_F042 in DSWitness.t.sol; the assert "
+                            "shows the zero-burn redemption."}]
+        result = prefill_finding_templates(
+            findings, [], None, None,
+            {"F-1": "forge-test/DSWitness.t.sol forge test --match-path "
+                    "forge-test/DSWitness.t.sol -vv"})
+        poc = result[0].poc
+        assert "test_F042" in poc, "the per-finding caveat is the point"
+        assert "--match-path forge-test/DSWitness.t.sol" in poc, \
+            "p6 is still the authority on the file and the command"
+
+    def test_a_scaffold_reservation_still_loses_to_p6(self):
+        # Only an authored STRING merges. A dict is p7's structured scaffold
+        # reservation, which is what #3274 removed from the report.
+        findings = [{"id": "H-01", "sourceId": "F-1",
+                     "poc": {"file": "poc-scaffolds/Exploit_CAND_001.t.sol"}}]
+        result = prefill_finding_templates(
+            findings, [], None, None, {"F-1": "test/Real.t.sol forge test"})
+        assert result[0].poc == "test/Real.t.sol forge test"
+
+    def test_a_duplicated_caveat_is_not_appended_twice(self):
+        findings = [{"id": "H-01", "sourceId": "F-1",
+                     "poc": "forge test --match-path test/A.t.sol"}]
+        result = prefill_finding_templates(
+            findings, [], None, None,
+            {"F-1": "forge test --match-path test/A.t.sol"})
+        assert result[0].poc == "forge test --match-path test/A.t.sol"
+
     def test_confidence_from_nested(self):
         findings = [{"findingId": "F-1", "title": "Bug",
                       "confidenceScore": {"autoConfidence": "medium"}}]

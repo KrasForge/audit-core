@@ -56,6 +56,11 @@ WRITERS = frozenset({
 #: unresolvable artifact fails the floor test until someone adds it with a
 #: reason. Keep it sorted.
 UNRESOLVED: dict[str, str] = {
+    "gas-optimizations.json":
+        "written by p8_reporting/manual_report_writing.write_gas_deliverable, "
+        "which both entrypoints call with an already-resolved phase dir. It is "
+        "a slice of the finalised report.json rather than a producer of its "
+        "own, so that it inherits the redaction pass (#3674)",
     "refutations-applied.json":
         "written by p6_exploit_development/refutation_proposals.py, which "
         "receives an already-resolved phase dir as output_dir",

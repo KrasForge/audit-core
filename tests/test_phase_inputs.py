@@ -328,3 +328,66 @@ def test_the_read_log_is_a_copy() -> None:
     log = artifact_read_log()
     log["injected.json"] = 99
     assert "injected.json" not in artifact_read_log()
+
+
+def test_no_required_input_is_produced_by_a_downstream_consumer() -> None:
+    """A required edge that points back at the consumer is a cycle. (#3673)
+
+    `report_write` declared `report-validation.json` required, and 8B reads
+    `report.json` — the file only 8C writes. No ordering satisfies both, so
+    every first `report_write` landed `degraded / unmet upstream:
+    report_validation` and clearing it took a second run. A guaranteed
+    degradation is indistinguishable from a real one, on the tool whose
+    degradation matters most.
+
+    Walked over required edges only: an optional input is not a precondition
+    and cannot force the stamp.
+    """
+    # Resolved through the edge's OWN `produced_by`, not through whichever spec
+    # happens to write that filename. Both alternatives are wrong here and each
+    # produced a false positive: an index keyed on `produced_by` alone names the
+    # first spec that MENTIONS the producer (a sibling reader), and one keyed on
+    # `output_file` alone cannot see that `remediation.json` is written by 9A
+    # and rewritten by 9C, so the valid 9A -> 9B -> 9C order read as a cycle.
+    # The edge says which producer it means; believe it.
+    def upstream_of(art) -> str:
+        key = str(art.produced_by or "").replace("-", "_")
+        return key if key in PHASE_INPUTS else ""
+
+    def requires_back(upstream_key: str, consumer_key: str) -> bool:
+        """Whether *upstream_key* requires an artifact *consumer_key* produces.
+
+        Matched on the edge's `produced_by` at BOTH ends, because a filename
+        can have more than one writer: `remediation.json` is written by 9A and
+        rewritten by 9C, and 9B requires the 9A one — so comparing filenames
+        alone reads the valid 9A -> 9B -> 9C order as a cycle.
+        """
+        spec = PHASE_INPUTS.get(upstream_key)
+        if spec is None:
+            return False
+        return any(
+            upstream_of(a) == consumer_key for a in spec.required_artifacts()
+        )
+
+    resolved = 0
+    for key, spec in PHASE_INPUTS.items():
+        for art in spec.required_artifacts():
+            upstream_key = upstream_of(art)
+            if not upstream_key or upstream_key == key:
+                continue
+            resolved += 1
+            assert not requires_back(upstream_key, key), (
+                f"{key} requires {art.filename} from {upstream_key}, which "
+                f"requires {spec.output_file} back: no run order satisfies "
+                f"both, so one of them is degraded on every first run"
+            )
+    # A graph walk that resolves nothing passes for free, which is the
+    # "empty != clean" failure one level up in the guard itself. The floor is
+    # low because it can only be: `PHASE_INPUTS` declares 37 of the surface's
+    # producers, so most of the 110 required edges name a producer with no
+    # spec of its own and no reachable back-edge to check.
+    assert resolved >= 15, (
+        f"only {resolved} required edges resolved to a declared producer; the "
+        f"`produced_by` -> spec-key mapping has drifted and this check is no "
+        f"longer walking the graph"
+    )

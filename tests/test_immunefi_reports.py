@@ -757,3 +757,105 @@ class TestNestedProjectSourcesResolve:
         # The scope's declared root is tried first when present.
         scoped = source_roots(repo, {"target": {"projectRoot": "contracts"}})
         assert scoped[0] == _Path(repo) / "contracts"
+
+
+# ── #3671: the escape hatch had a reader and no writer ─────────────────────
+
+
+class TestRequiredPrivilegeIsReachable:
+    """#3539 added `requiredPrivilege` because the prose heuristic mislabels a
+    permissionless finding whose write-up mentions the owner. All four routes
+    into the field were blocked, so the heuristic was always in charge: three
+    findings reachable from a fresh EOA shipped stamped "An attacker must
+    already hold owner / admin"."""
+
+    def test_the_field_has_a_writer(self):
+        import dataclasses
+
+        from audit_core.models import PreFilledFinding, ReportFinding
+        from audit_core.phases.p8_reporting.automated_report_prep import (
+            _AUTHORABLE_FIELDS,
+        )
+        from audit_core.phases.p8_reporting.report_proposals import (
+            _FINDING_FIELDS,
+            _SCHEMA_HINT,
+        )
+
+        for model in (PreFilledFinding, ReportFinding):
+            names = {f.name for f in dataclasses.fields(model)}
+            assert {"requiredPrivilege", "access", "pocVerified"} <= names, model
+        assert "requiredPrivilege" in _AUTHORABLE_FIELDS
+        assert "requiredPrivilege" in _FINDING_FIELDS
+        assert "requiredPrivilege" in _SCHEMA_HINT
+
+    def test_8a_seeds_it_from_p7(self):
+        from audit_core.phases.p8_reporting.automated_report_prep import (
+            prefill_finding_templates,
+        )
+
+        pf = prefill_finding_templates([{
+            "id": "CAND-1", "title": "t", "access": "permissionless",
+            "poc": {"file": "test/E.t.sol", "verified": True},
+        }], [])[0]
+        assert pf.access == "permissionless"
+        assert pf.pocVerified is True
+
+    def test_a_scaffold_is_not_a_verified_poc(self):
+        from audit_core.phases.p8_reporting.automated_report_prep import (
+            prefill_finding_templates,
+        )
+
+        pf = prefill_finding_templates([{
+            "id": "CAND-1", "title": "t",
+            "poc": {"file": "x.t.sol.scaffold", "verified": True,
+                    "scaffold": True},
+        }], [])[0]
+        assert pf.pocVerified is False
+
+    def test_the_poc_route_survives_the_flattening(self):
+        # `_poc_to_text` turns p6's dict into prose before it reaches the
+        # report, so all 29 findings arrived with `poc` a string and #3539's
+        # DISPOSITIVE route could never fire on the artefact it targets.
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            _poc_proves_permissionless,
+            _required_privilege,
+        )
+
+        flattened = {
+            "poc": "test/E.t.sol forge test --match-path test/E.t.sol",
+            "pocVerified": True,
+            "attackScenario": "the owner cannot prevent this; any caller wins",
+        }
+        assert _poc_proves_permissionless(flattened)
+        assert _required_privilege(flattened) == "none, permissionless"
+
+    def test_both_predicates_now_agree_on_a_qualified_label(self):
+        # `_trusted_role_concern` matched the label exactly and
+        # `_risk_breakdown` matched its prefix, so a qualified label rendered
+        # "Any address can call it" AND the trusted-admin caveat, in one
+        # document.
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            _risk_breakdown,
+            _trusted_role_concern,
+            is_permissionless,
+            permissionless_qualifier,
+        )
+
+        label = "none, permissionless (prose also mentions: owner)"
+        assert is_permissionless(label)
+        assert permissionless_qualifier(label) == "(prose also mentions: owner)"
+        f = _bad(requiredPrivilege=label)
+        assert _trusted_role_concern(f) == ""
+        breakdown = _risk_breakdown(f)
+        assert "Any address can call it" in breakdown
+        assert "(prose also mentions: owner)" in breakdown
+        assert "must already hold" not in breakdown
+
+    def test_a_conditional_label_is_still_not_permissionless(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            is_permissionless,
+        )
+
+        assert not is_permissionless("conditional: the pool must be empty")
+        assert not is_permissionless("owner / admin")
+        assert not is_permissionless("not recorded")

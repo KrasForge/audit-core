@@ -27,6 +27,9 @@ from audit_core.models import (
     FindingEmbargo,
     SafeHarborTerms,
 )
+from audit_core.phases.p8_reporting.automated_report_prep import (
+    partition_reportable,
+)
 from audit_core.phases.p8_reporting.disclosure_policy import (
     ceiling_window,
     default_policy,
@@ -155,7 +158,17 @@ def run_disclosure_embargo(
     built-in default policy is used, reproducing the pre-config behaviour.
     """
     policy = policy if policy is not None else default_policy()
-    findings = (triaged or {}).get("findings") or []
+    # Not the raw p7 record set: `triaged-findings.json` carries the whole
+    # `recordKind` family, and reading it unfiltered gave each of the 11 p5
+    # property-violation rows its own embargo date, safe-harbor track and
+    # public-release entry — a plan that claimed 40 findings against a true 29,
+    # with the inflated number in its own headline note. A property violation
+    # is a dynamic-analysis observation, not something there is anything to
+    # disclose about. `partition_reportable` is the reference implementation
+    # and it already returns the closures, so the suppression is recorded
+    # rather than silent. (#3672)
+    findings, suppressed = partition_reportable(
+        list((triaged or {}).get("findings") or []))
     terms = (engagement_terms or {}).get("disclosure") or {}
     terms_policy = (terms.get("policy") or "coordinated").strip() or "coordinated"
     terms_embargo = _safe_int(terms.get("embargoDays"))
@@ -310,6 +323,8 @@ def run_disclosure_embargo(
         f"{len(embargoes)} finding(s), policy '{terms_policy}', max embargo "
         f"{max_embargo}d; public release {'OPEN' if ready else 'CLOSED'}"
         + (f"; platform '{plat}' ({mode})" if plat else f"; {mode}")
+        + (f"; {len(suppressed)} non-disclosable p7 record(s) suppressed"
+           if suppressed else "")
     )
 
     plan = DisclosurePlan(
@@ -327,6 +342,7 @@ def run_disclosure_embargo(
         disclosureMode=mode,
         safeHarborTemplate=safe_harbor_template(policy),
         escalation=escalation,
+        suppressedRecords=suppressed,
     )
     # Each FindingEmbargo above carries the per-finding disclosure primitives
     # doc 8.6 mandates — chosen track, embargo window, public-on date, and (for

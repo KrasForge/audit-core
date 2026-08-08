@@ -342,7 +342,12 @@ def test_artifact_map_completeness() -> None:
     # risk-ordered queue p4C works from was both absent from disk and
     # unreachable by URI. (#3482)
     assert "phase3-synthesis.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 132
+    # The gas deliverable, which `report_write` writes alongside `report.json`
+    # whenever the audit graded anything `Gas`. Code4rena and CodeHawks award
+    # and judge the gas pot separately, so it is a submission of its own rather
+    # than rows in the findings table. (#3674)
+    assert "gas-optimizations.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 133
 
 
 def test_read_artifact_unknown() -> None:

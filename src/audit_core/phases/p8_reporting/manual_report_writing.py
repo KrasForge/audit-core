@@ -32,6 +32,7 @@ from audit_core.phases.p2_threat_modeling.mitigation_cutset import (
     report_section as mitigation_report_section,
 )
 from audit_core.phases.p8_reporting.automated_report_prep import (
+    gas_optimizations,
     is_scaffold_poc,
 )
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
@@ -366,6 +367,19 @@ def polish_findings(
         if missing:
             completeness_by_id[aid] = missing
 
+    # p7's `duplicateOf` names an UPSTREAM id (`F-012`); the report's table is
+    # keyed by the assigned id (`H-01`). Rendering the upstream id would point
+    # the reader at a row that is not in the document. (#3672)
+    assigned_by_upstream: dict[str, str] = {}
+    for f in pre_filled:
+        aid = str(f.get("assignedId") or "")
+        if not aid:
+            continue
+        for key in ("findingId", "sourceId"):
+            up = str(f.get(key) or "")
+            if up:
+                assigned_by_upstream.setdefault(up, aid)
+
     results: list[ReportFinding] = []
     for f in pre_filled:
         aid = f.get("assignedId", "")
@@ -419,6 +433,22 @@ def polish_findings(
             # so a consumer reading report.json could not tell the finding had
             # been independently corroborated. (#2197)
             mergedFrom=list(f.get("mergedFrom") or []),
+            # p7's RETAINED duplicate cluster. Read here so p8 renders p7's
+            # grouping rather than re-deriving one that disagrees. Resolved to
+            # the report id where the primary is in this report; kept verbatim
+            # otherwise, because a primary p8 excluded is still the answer to
+            # "what is this a duplicate of". (#3672)
+            duplicateOf=assigned_by_upstream.get(
+                str(f.get("duplicateOf") or ""),
+                str(f.get("duplicateOf") or "")),
+            # The trusted-admin annotation's inputs. `_required_privilege`
+            # returns `requiredPrivilege` verbatim and consults `access` and
+            # the PoC verdict before falling back to its keyword scan; none of
+            # the three reached `report.json`, so it never had anything but the
+            # keyword scan. (#3671)
+            requiredPrivilege=str(f.get("requiredPrivilege") or ""),
+            access=str(f.get("access") or ""),
+            pocVerified=bool(f.get("pocVerified")),
         ))
 
     # 8A assigns ids by (severity, confidence, title) and numbers 01..NN in that
@@ -977,6 +1007,33 @@ _PRESERVE_TOP = ("executiveSummary", "systemOverview", "informationals")
 #: would be as wrong as `rebuild wins`. (#3615)
 _PRESERVE_TOP_LISTS = frozenset({"informationals"})
 
+#: Every `informationals` entry the rebuild has EVER offered this report.
+#:
+#: #3615 was right that "existing wins" is wrong, and "union" is not its
+#: complement: a union makes deletion and edit unrepresentable. An entry the
+#: auditor removed is absent from `existing` and present in the rebuild, so it
+#: came back, silently, on every re-run — and on a phase that had to run twice
+#: (#3673's other half) that meant every single time. An EDIT is the same event
+#: seen through `_entry_key`, which falls back to the entry text for a bare
+#: string, so the pre-edit original reappeared beside the edited version.
+#:
+#: This ledger is what makes the difference decidable. A key in it that is not
+#: in `existing` was deleted, which is a decision; a key not in it is genuinely
+#: new. It is a tombstone set derived from what happened rather than one the
+#: auditor has to maintain. (#3673)
+_OFFERED_KEY = "informationalsOffered"
+
+
+def _offered_keys(report: dict | None, extra: object = None) -> list[str]:
+    """The `_OFFERED_KEY` ledger of *report*, extended with *extra*'s keys."""
+    out = {
+        str(k) for k in ((report or {}).get(_OFFERED_KEY) or [])
+        if isinstance(k, str)
+    }
+    rows = extra if isinstance(extra, list) else []
+    out |= {_entry_key(e) for e in rows if _entry_key(e)}
+    return sorted(out)
+
 
 def _report_finding_key(f: dict) -> str:
     """Stable cross-run identity for a report finding (#1961).
@@ -1005,7 +1062,13 @@ def merge_report(existing: dict | None, rebuilt: dict) -> dict:
     a re-run from appending a duplicate of every re-graded finding. (#1195, #1961)
     """
     if not existing:
-        return rebuilt
+        # Start the ledger on the first write, so a deletion made before the
+        # SECOND run is already decidable. Only when there is something to
+        # record: an empty ledger is the same state as no ledger, and adding
+        # the key unasked would make the no-op merge stop being a no-op.
+        # (#3673)
+        offered = _offered_keys(None, rebuilt.get("informationals"))
+        return {**rebuilt, _OFFERED_KEY: offered} if offered else rebuilt
     ex_by_key: dict = {}
     for f in existing.get("findings") or []:
         if isinstance(f, dict):
@@ -1040,15 +1103,27 @@ def merge_report(existing: dict | None, rebuilt: dict) -> dict:
         # nothing the rebuild is `[]` and every re-run silently deleted the
         # auditor's held-back-candidate entries. The catch-all below cannot
         # help: the rebuild always produces the key. (#3615)
-        elif k in _PRESERVE_TOP_LISTS and isinstance(ev, list) and ev:
+        # No `and ev` guard: an auditor who deleted EVERY entry has made the
+        # same decision as one who deleted a single entry, and skipping the
+        # branch on an empty list handed the section straight back to the
+        # rebuild. (#3673)
+        elif k in _PRESERVE_TOP_LISTS and isinstance(ev, list):
             rebuilt_list = out.get(k)
             merged = list(ev)
             seen_entries = {_entry_key(e) for e in merged}
+            # Offered before and not here now = removed or edited by the
+            # auditor. Re-adding it undoes the edit. (#3673)
+            previously = set(existing.get(_OFFERED_KEY) or [])
             for entry in rebuilt_list if isinstance(rebuilt_list, list) else []:
-                if _entry_key(entry) not in seen_entries:
-                    merged.append(entry)
-                    seen_entries.add(_entry_key(entry))
+                key = _entry_key(entry)
+                if key in seen_entries or key in previously:
+                    continue
+                merged.append(entry)
+                seen_entries.add(key)
             out[k] = merged
+    offered = _offered_keys(existing, rebuilt.get("informationals"))
+    if offered:
+        out[_OFFERED_KEY] = offered
     for k, v in existing.items():
         if k not in out:
             out[k] = v
@@ -1129,6 +1204,49 @@ def finalize_report_hygiene(
              + (f" (+{len(masked) - 5} more)" if len(masked) > 5 else "")
              + ". Check each is a real secret and not a finding's evidence")
     return result
+
+
+def write_gas_deliverable(
+    output_dir: Path | str | None, report: dict
+) -> dict | None:
+    """Split the gas section out as its own submittable artefact. (#3674)
+
+    A section inside ``report.md`` is not separately submittable, and on
+    Code4rena and CodeHawks the gas pot is a separate submission to a separate
+    judge in a separate format — which is exactly why the gas report was
+    hand-built outside the pipeline on the reported engagement, reproducing id
+    assignment, dedup, redaction and rendering by hand for the one deliverable
+    with a dollar value attached.
+
+    Written from the FINALISED report, so it inherits the relativized paths and
+    the redaction pass rather than needing its own. Nothing is written when the
+    audit found no gas rows: an empty gas submission is not a deliverable.
+    """
+    rows = [
+        g for g in (report.get("gasOptimizations") or []) if isinstance(g, dict)
+    ]
+    if not rows or output_dir is None:
+        return None
+    payload = {
+        "meta": report.get("meta") or {},
+        "gasOptimizations": rows,
+        "notes": (
+            f"{len(rows)} gas optimization instance(s). Submitted separately "
+            f"from the security report and judged on its own"
+        ),
+    }
+    out = Path(output_dir) / "gas-optimizations.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    from audit_core.artifact_io import atomic_write_text
+
+    atomic_write_text(out, json.dumps(payload, indent=2) + "\n")
+    from audit_core.render import render
+
+    body = render("gas-optimizations.json", payload)
+    if body:
+        atomic_write_text(out.with_suffix(".md"), body)
+    _log(f"wrote the gas deliverable: {len(rows)} instance(s) -> {out.name}")
+    return payload
 
 
 def _carry_provenance(*upstreams: dict | None) -> RunProvenance:
@@ -1250,6 +1368,15 @@ def run_manual_report_writing(
     # Extract informationals
     informationals = _extract_informationals(validated_findings, triaged_findings)
 
+    # The gas deliverable. Separately awarded and separately judged on
+    # Code4rena / CodeHawks, so it is its own section rather than 40 more rows
+    # in a security findings table — and it is read from the p7 records, which
+    # is where a `Gas` grade is actually assigned. (#3674)
+    gas = gas_optimizations(list(triaged_findings.get("findings") or []))
+    if gas:
+        _log(f"routed {len(gas)} Gas-tier record(s) into the gas deliverable, "
+             f"out of the security findings table and its severity total")
+
     # 8C.6
     _log("── 8C.6 Traceability ──")
     traceability = build_traceability(
@@ -1298,6 +1425,7 @@ def run_manual_report_writing(
         ],
         findings=findings,
         informationals=informationals,
+        gasOptimizations=gas,
         submissionOrder=submission_order,
         platformFormat=platform_format,
         traceability=traceability,

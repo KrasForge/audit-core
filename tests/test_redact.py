@@ -646,3 +646,37 @@ class TestABytes32ConstantIsNotAPrivateKey:
         }
         out = render("skeleton.json", data)
         assert self.CANONICAL in out
+
+
+class TestALabelledDigestIsNotAKey:
+    """#3676 — the audit's own `sha256:` content pin is the one string that
+    says WHICH BYTES were audited, and it came out `[REDACTED]`. Third
+    instance of the class after #3537 (typehashes) and #3452 (`token::`):
+    a public value in narrative text, where neither the provenance escape (it
+    is a hash OF the source, so never IN the source) nor the syntactic one
+    (prose has no declaration) can reach.
+    """
+
+    PIN = "ab" * 32
+
+    def test_a_labelled_content_pin_survives(self):
+        text = f"Audited content pin: sha256:{self.PIN} for DelegatedStaking.sol"
+        assert str(redact(text)) == text
+
+    def test_the_other_standard_labels_too(self):
+        for label in ("sha-256:", "SHA256 ", "digest: ", "commit ",
+                      "blake2b-256:", "checksum=", "content-pin: "):
+            text = f"pinned at {label}{self.PIN}"
+            assert str(redact(text)) == text, label
+
+    def test_a_bare_64_hex_value_still_masks(self):
+        # The important half: the fix must not widen the private-key rule.
+        assert str(redact("0x" + self.PIN)) == "[REDACTED]"
+        assert str(redact(f"the key is {self.PIN}")) == "the key is [REDACTED]"
+
+    def test_the_label_has_to_be_adjacent(self):
+        # A key that merely follows a paragraph mentioning sha256 is a key.
+        text = (f"We record a sha256 digest of every input file. The operator "
+                f"key is {self.PIN}.")
+        assert "[REDACTED]" in str(redact(text))
+        assert self.PIN not in str(redact(text))
