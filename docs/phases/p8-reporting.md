@@ -152,6 +152,7 @@ load-bearing fields in [artifacts](../artifacts.md).
 | `report-validation.json` | `ReportValidation` | Pre-ship checks: `hardeningFlags`, `completenessChecks`, `packagingWarnings`, `platformCompliance`, `disputePrep` |
 | `coverage.json` | `CoverageDashboard` | Per-contract coverage over static/manual/fuzz/invariant/mutation/monitor tiers: `detectorsRun`, `mutationScore`, `gaps` |
 | `disclosure.json` | `DisclosurePlan` | Embargo plan + public-release gate: `timeline`, per-finding `embargoes`, `maxEmbargoDays`, `readyForPublic`, `safeHarbor` |
+| `gas-optimizations.json` (+ `.md`) | *(a slice of `Report`)* | The gas deliverable, written whenever the audit graded anything `Gas`: an instance table with estimated savings. Code4rena and CodeHawks award and judge the gas pot separately, so it ships as its own submission rather than as rows in the findings table (#3674) |
 
 ## Subagent team
 

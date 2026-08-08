@@ -444,6 +444,37 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # and no bridge legitimately produces neither, and requiring them would
     # stamp every such run incomplete. The p6/p7/p8 inputs the report is
     # assembled FROM stay required.
+    # Phase 8B — report validation. Declared so the DIRECTION of the 8B/8C edge
+    # is on the record: 8B is a check ON the report, and `report.json` is an
+    # optional input to it (on a first run there is only the pre-authoring
+    # skeleton, which is exactly the case #3274 handled). Undeclared, the
+    # relationship existed only as `report_write` requiring 8B's output — the
+    # cycle #3673 found. GATE_DEGRADE, not GATE_REFUSE: a validation report
+    # built on partial inputs is still worth reading, and it is not itself
+    # client-facing prose.
+    "report_validation": PhaseInputSpec(
+        key="report_validation",
+        output_phase="p8_reporting",
+        output_file="report-validation.json",
+        cli_handler="_cmd_report_validation",
+        mcp_tool="report_validation",
+        artifacts=(
+            Artifact("report_prep", "p8_reporting", "report-prep.json",
+                     required=True, produced_by="report-prep"),
+            Artifact("triaged_findings", "p7_severity_triage",
+                     "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            # The authored report, when 8C has already run. Optional by
+            # construction: requiring it is the other half of #3673's cycle.
+            Artifact("authored_report", "p8_reporting", "report.json",
+                     produced_by="report-write"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     "report_write": PhaseInputSpec(
         key="report_write",
         output_phase="p8_reporting",
@@ -453,8 +484,18 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         artifacts=(
             Artifact("report_prep", "p8_reporting", "report-prep.json",
                      required=True, produced_by="report-prep"),
+            # NOT required. 8B is a check ON the report and reads `report.json`
+            # (its own comment says "8B runs after 8C"), so declaring 8B's
+            # output as 8C's precondition made the pair a cycle: no ordering
+            # satisfies both, every first `report_write` landed
+            # `degraded / unmet upstream: report_validation`, and clearing it
+            # took a second run. That trains an operator to read `degraded` on
+            # `report_write` as normal — the one tool whose degradation matters
+            # most. The real direction is 8C -> 8B -> optional 8C re-run, and
+            # the declaration now says so; `polish_findings` still folds in
+            # 8B's hardening flags whenever the file exists. (#3673, #3617)
             Artifact("report_validation", "p8_reporting", "report-validation.json",
-                     required=True, produced_by="report-validation"),
+                     produced_by="report-validation"),
             Artifact("triaged_findings", "p7_severity_triage",
                      "triaged-findings.json",
                      required=True, produced_by="severity-triage"),

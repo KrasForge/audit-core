@@ -1555,3 +1555,109 @@ class TestRenderedFindingsCountUp:
             {"assignedId": "M-2", "severity": "medium", "title": "c"},
         ]}
         assert [f.id for f in polish_findings(prep, {})] == ["M-2", "M-09", "M-10"]
+
+
+# ── #3672 — a RETAINED duplicate needs a p8 reader ─────────────────────────
+
+
+class TestRetainedDuplicateClusters:
+    """`duplicateOf` was written by p7 since #3534 and read by nothing in p8,
+    so "this is a real finding AND it is the same bug as F-012, keep both in
+    the table" was unexpressible: the only handshake-reachable route was the
+    `duplicate` verdict, which blanks the severity and drops the evidence."""
+
+    def _prep(self) -> dict:
+        return {"preFilled": [
+            {"assignedId": "H-01", "title": "primary", "sourceId": "F-1",
+             "severity": "High"},
+            {"assignedId": "H-02", "title": "same bug, second path",
+             "sourceId": "F-2", "severity": "High", "duplicateOf": "F-1"},
+        ]}
+
+    def test_both_rows_survive_and_the_link_is_recorded(self):
+        out = {f.id: f for f in polish_findings(self._prep(), {})}
+        assert set(out) == {"H-01", "H-02"}
+        assert out["H-02"].duplicateOf == "H-01", \
+            "resolved to the report id: F-1 is not a row in this document"
+        assert out["H-01"].duplicateOf == ""
+
+    def test_a_primary_outside_the_report_is_kept_verbatim(self):
+        prep = {"preFilled": [
+            {"assignedId": "H-02", "title": "t", "sourceId": "F-2",
+             "duplicateOf": "F-1"},
+        ]}
+        assert polish_findings(prep, {})[0].duplicateOf == "F-1"
+
+    def test_the_link_reaches_the_reader(self):
+        from audit_core.render import render, render_html
+
+        report = {"meta": {}, "findings": [
+            f.__dict__ for f in polish_findings(self._prep(), {})]}
+        assert "**Duplicate of:** H-01" in render("report.json", report)
+        assert "Duplicate of:" in render_html("report.json", report)
+
+    def test_the_handshake_can_set_it_without_closing_the_record(self):
+        from audit_core.phases.p7_severity_triage.severity_proposals import (
+            apply_severity_decisions,
+            schema_hint,
+        )
+
+        assert "duplicateOf" in schema_hint("code4rena")
+        triaged = {"findings": [
+            {"findingId": "F-2", "recordKind": "finding", "severity": "high"}]}
+        apply_severity_decisions(
+            triaged, {"F-2": {"duplicateOf": "F-1",
+                              "justification": "same root cause as F-1"}})
+        row = triaged["findings"][0]
+        assert row["duplicateOf"] == "F-1"
+        assert row["recordKind"] == "finding", "retained, not closed"
+        assert row["severity"] == "high", "the grade survives"
+
+
+# ── #3673 — a re-run must not undo a deletion or an edit ───────────────────
+
+
+class TestInformationalsSurviveARerun:
+    """`merge_report` unioned the rebuild into the auditor's list. #3615 was
+    right that "existing wins" is wrong; "union" is not its complement — it
+    makes deletion and edit unrepresentable. On a phase that had to run twice
+    (the 8B/8C cycle) the operator re-applied the prune by hand every time."""
+
+    def test_a_deleted_entry_does_not_come_back(self):
+        rebuilt = {"informationals": ["A", "B"]}
+        first = merge_report(None, rebuilt)
+        assert first["informationals"] == ["A", "B"]
+        # The auditor prunes B, then 8C runs again with the same p6 input.
+        pruned = dict(first, informationals=["A"])
+        second = merge_report(pruned, rebuilt)
+        assert second["informationals"] == ["A"]
+
+    def test_deleting_every_entry_is_also_a_decision(self):
+        rebuilt = {"informationals": ["A", "B"]}
+        first = merge_report(None, rebuilt)
+        emptied = dict(first, informationals=[])
+        assert merge_report(emptied, rebuilt)["informationals"] == []
+
+    def test_an_edited_entry_does_not_reappear_beside_its_edit(self):
+        # `_entry_key` falls back to the text for a bare string, so an edit
+        # looked like an insertion and both survived — the client report showed
+        # the pre-edit text next to the edited version.
+        rebuilt = {"informationals": ["ibRatio floors to zero"]}
+        first = merge_report(None, rebuilt)
+        edited = dict(first, informationals=["ibRatio floors to zero (QA)"])
+        assert merge_report(edited, rebuilt)["informationals"] == [
+            "ibRatio floors to zero (QA)"]
+
+    def test_a_genuinely_new_p6_discard_is_still_added(self):
+        # Not a mute button: the two populations #3615 identified are still
+        # both in the section.
+        rebuilt = {"informationals": ["A"]}
+        first = merge_report(None, rebuilt)
+        held_back = dict(first, informationals=["A", "auditor's own note"])
+        second = merge_report(held_back, {"informationals": ["A", "C"]})
+        assert second["informationals"] == ["A", "auditor's own note", "C"]
+
+    def test_a_report_written_before_the_ledger_still_merges(self):
+        legacy = {"informationals": ["A"]}
+        merged = merge_report(legacy, {"informationals": ["A", "B"]})
+        assert merged["informationals"] == ["A", "B"]

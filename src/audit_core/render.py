@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from audit_core.redact import redact as _redact
+from audit_core.severity_rubrics import ladder_rank
 
 
 def _scrub_submission_ids(data: dict, out: str) -> str:
@@ -3737,6 +3738,26 @@ def _render_report_validation(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_gas_optimizations(d: dict) -> str:
+    """The gas submission, standalone. (#3674)
+
+    Its own document because on Code4rena and CodeHawks the gas pot is awarded
+    separately, judged separately, and wants a table of instances with
+    estimated savings rather than an impact / PoC / remediation write-up.
+    """
+    meta = d.get("meta") or {}
+    parts: list[str] = [_h1("Gas Optimizations")]
+    target = str(meta.get("protocol") or meta.get("client") or "")
+    if target:
+        parts.append(f"**Target:** {target}")
+    parts.append(
+        "A separate submission from the security report: separately judged, "
+        "and awarded from its own pot.")
+    parts += _gas_section(d)
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_disclosure(d: dict) -> str:
     parts: list[str] = [_h1("Disclosure & Embargo Plan")]
     gate = "OPEN ✓" if d.get("readyForPublic") else "CLOSED ✗"
@@ -3785,6 +3806,20 @@ def _render_disclosure(d: dict) -> str:
               str(e.get("embargoDays", "")), e.get("publicOn", ""),
               e.get("safeHarbor", "")]
              for e in embargoes],
+        ))
+
+    # Rendered so the reader can see the plan's count is a filtered count, not
+    # the p7 record total. Reading p7 unfiltered claimed 40 findings against a
+    # true 29, and a fix that leaves no trace is the next version of that.
+    # (#3672)
+    suppressed = d.get("suppressedRecords") or []
+    if suppressed:
+        parts.append(_h2(f"Not disclosable ({len(suppressed)})"))
+        parts.append(_table(
+            ["Record", "Title", "Closed by", "Label"],
+            [[s.get("findingId", ""), s.get("title", ""),
+              s.get("reason", ""), s.get("label", "")]
+             for s in suppressed],
         ))
 
     parts.append(_notes(d))
@@ -3938,14 +3973,43 @@ def _severity_table(findings: list) -> list[str]:
             ) + 1
     if not counts:
         return []
-    order = ["Critical", "High", "Medium", "Low", "Informational", "QA", "Invalid"]
-    ranked = sorted(
-        counts.items(),
-        key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), kv[0]),
-    )
+    # One canonical ladder (`severity_rubrics.SEVERITY_LADDER`). This list was
+    # a second hand-maintained copy: it had `Invalid` and no `Gas`, so a `Gas`
+    # finding 8A had minted `G-01` for sorted after `Invalid`, beneath every
+    # real tier — and the two also disagreed about where `QA` sits relative to
+    # `Informational`. (#3674)
+    ranked = sorted(counts.items(), key=lambda kv: (ladder_rank(kv[0]), kv[0]))
     rows = [[tier, str(n)] for tier, n in ranked]
     rows.append(["**Total**", f"**{sum(counts.values())}**"])
     return [_h2("Severity Summary"), _table(["Severity", "Count"], rows)]
+
+
+def _gas_section(d: dict) -> list[str]:
+    """The gas deliverable, as its own section. (#3674)
+
+    Not rows in the findings table: on Code4rena and CodeHawks the gas pot is
+    awarded separately, judged separately, and wants a different format — a
+    table of instances with estimated savings, not an impact / PoC /
+    remediation write-up. It is excluded from the severity summary's total for
+    the same reason.
+    """
+    gas = [g for g in (d.get("gasOptimizations") or []) if isinstance(g, dict)]
+    if not gas:
+        return []
+    return [
+        _h2(f"Gas Optimizations ({len(gas)})"),
+        "_A separate submission on Code4rena and CodeHawks, judged on its own "
+        "and awarded from its own pot. Not counted in the severity summary._",
+        _table(
+            ["ID", "Instance", "Pattern", "Est. saving", "Suggested change"],
+            [[g.get("id", ""),
+              ":".join(p for p in (str(g.get("file") or ""),
+                                   str(g.get("line") or "")) if p and p != "0"),
+              g.get("pattern", ""), g.get("estimatedSaving", ""),
+              g.get("suggestedChange", "") or g.get("title", "")]
+             for g in gas],
+        ),
+    ]
 
 
 def _finding_tag_line(f: dict) -> str:
@@ -3963,6 +4027,13 @@ def _finding_tag_line(f: dict) -> str:
     merged = [str(m) for m in (f.get("mergedFrom") or []) if m]
     if merged:
         bits.append(f"**Corroborated by:** {', '.join(merged)}")
+    # A RETAINED duplicate, which is not the same state as a collapsed one:
+    # both rows stay in the table and this says which is the primary. p7 has
+    # written `duplicateOf` since #3534 and no p8 reader existed, so the only
+    # way to record a cluster was the verdict that deletes the record. (#3672)
+    dup = str(f.get("duplicateOf") or "")
+    if dup:
+        bits.append(f"**Duplicate of:** {dup}")
     return "  ".join(bits)
 
 
@@ -4075,6 +4146,8 @@ def _render_report(d: dict) -> str:
     if info:
         parts.append(_h2(f"Informationals ({len(info)})"))
         parts.append(_list_items(info))
+
+    parts += _gas_section(d)
 
     chains = d.get("chainedExploits", []) or []
     if chains:
@@ -6660,6 +6733,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "report-validation.json": _render_report_validation,
     "report.json": _render_report,
     "coverage.json": _render_coverage_dashboard,
+    "gas-optimizations.json": _render_gas_optimizations,
     "disclosure.json": _render_disclosure,
     # Phase 9
     "remediation.json": _render_remediation,
@@ -6922,6 +6996,15 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                     f"{len(merged)} independent finding(s) at the same "
                     f"code locus</div>"
                 )
+            # p7's retained-duplicate cluster. Like the merge ledger it names
+            # another row of the findings table, so it goes the same way in a
+            # submission read in isolation. (#3672, #3466)
+            dup = str(f.get("duplicateOf") or "")
+            if dup and view != "submission":
+                parts.append(
+                    f"<div class='field'><b>Duplicate of:</b> "
+                    f"{_esc(dup)}</div>"
+                )
             # The narrative body, above the root cause. (#1664, #2199)
             if not condensed and f.get("description"):
                 parts.append(f"<p class='desc'>{_esc(f['description'])}</p>")
@@ -6955,6 +7038,33 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
     if info and view != "submission":
         parts.append(f"<h2>Informationals ({len(info)})</h2>")
         parts.append("<ul>" + "".join(f"<li>{_esc(i)}</li>" for i in info) + "</ul>")
+
+    # The gas deliverable. Omitted from `submission`, which is one SECURITY
+    # finding's body: on the platforms that award a gas pot it is a separate
+    # submission, so pasting it into a security form is wrong twice. (#3674)
+    gas = [g for g in (d.get("gasOptimizations") or []) if isinstance(g, dict)]
+    if gas and view != "submission":
+        parts.append(f"<h2>Gas Optimizations ({len(gas)})</h2>")
+        parts.append(
+            "<p class='desc'>A separate submission on Code4rena and "
+            "CodeHawks, judged on its own and awarded from its own pot. Not "
+            "counted in the severity summary.</p>")
+        parts.append(
+            "<table><thead><tr><th>ID</th><th>Instance</th><th>Pattern</th>"
+            "<th>Est. saving</th><th>Suggested change</th></tr></thead><tbody>"
+            + "".join(
+                "<tr>" + "".join(
+                    f"<td>{_esc(cell)}</td>" for cell in (
+                        str(g.get("id") or ""),
+                        ":".join(p for p in (str(g.get("file") or ""),
+                                             str(g.get("line") or ""))
+                                 if p and p != "0"),
+                        str(g.get("pattern") or ""),
+                        str(g.get("estimatedSaving") or ""),
+                        str(g.get("suggestedChange") or g.get("title") or ""),
+                    )) + "</tr>"
+                for g in gas)
+            + "</tbody></table>")
 
     # Chained exploits, token compatibility, and traceability are full-technical
     # detail — omitted from the condensed exec view.

@@ -6253,6 +6253,35 @@ class PreFilledFinding:
     #: an authored draft may replace it; genuine auditor prose still may
     #: not. (#3623, #2199)
     seededFields: list[str] = field(default_factory=list)
+    #: The PRIMARY finding this one duplicates, on a record p7 RETAINED. p7 has
+    #: written `duplicateOf` since #3534 and no p8 module read it, so the only
+    #: handshake-reachable way to say "same bug as F-012" was the `duplicate`
+    #: verdict -- which closes the record and drops its evidence from the
+    #: report. A closed duplicate never reaches here (`partition_reportable`
+    #: excludes it); this field carries the retained kind. (#3672)
+    duplicateOf: str = ""
+    #: The role an attacker must already hold, in the controlled vocabulary
+    #: `_required_privilege` reads ("none, permissionless", "owner / admin",
+    #: "conditional: …"). #3539 added that escape hatch and it had a reader and
+    #: no writer: no `PreFilledFinding` member, and not in `_AUTHORABLE_FIELDS`,
+    #: so no route existed from p7 OR from a lead. The heuristic was therefore
+    #: always in charge, and it fires on "admin" appearing anywhere in the
+    #: write-up -- which is guaranteed in any finding explaining what the
+    #: attacker does NOT need. Three permissionless findings shipped stamped
+    #: "An attacker must already hold owner / admin", the single most common
+    #: reason a submission is invalidated as trusted-admin, in the artefact
+    #: whose whole purpose is submission. (#3671, #3539)
+    requiredPrivilege: str = ""
+    #: p7's resolved access level, so `_recorded_access` has something to read.
+    #: It outranks the prose scan and reached `report.json` on 0 of 29
+    #: findings, because 8A had nowhere to put it. (#3671)
+    access: str = ""
+    #: Whether p6 recorded a PASSING PoC. `_poc_proves_permissionless` is
+    #: #3539's dispositive route and it needs `poc.verified`, which
+    #: `_poc_to_text` flattens away: all 29 findings reached `report.json` with
+    #: `poc` a string, so the route was unreachable on the artefact it was
+    #: built to read. (#3671)
+    pocVerified: bool = False
 
 
 @dataclass
@@ -6262,6 +6291,38 @@ class MergeGroup:
     survivorId: str = ""
     mergedFrom: list[str] = field(default_factory=list)
     severities: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GasOptimization:
+    """One gas-optimization instance. Its own deliverable, not a finding. (#3674)
+
+    Code4rena and CodeHawks grade High / Medium / QA / **Gas**, and Gas is a
+    separately-awarded pot — $1,500 of the prize on the engagement this was
+    found on — judged on its own submission in its own format: a table of
+    instances with estimated savings, not an impact / PoC / remediation
+    write-up. audit-core could already mint a ``G-01`` id and had nowhere to
+    put the result, so the gas report was hand-built outside the pipeline.
+
+    Folding gas rows into ``findings`` is wrong for the OTHER deliverable too:
+    a security report whose findings table carries 40 gas nits is harder to
+    read, and the severity summary counted them into the same total.
+    """
+
+    id: str = ""
+    title: str = ""
+    file: str = ""
+    line: int = 0
+    #: The optimizable shape, e.g. ``storage-read-in-loop``.
+    pattern: str = ""
+    #: Gas saved per occurrence, as the auditor measured or estimated it. A
+    #: string, not a number: "~2,100 per iteration" is the honest form and an
+    #: int would force a false precision.
+    estimatedSaving: str = ""
+    suggestedChange: str = ""
+    #: The upstream record this came from, so the gas submission and the
+    #: security report can be reconciled.
+    sourceId: str = ""
 
 
 @dataclass
@@ -6440,6 +6501,22 @@ class ReportFinding:
     # the static/manual/dynamic tiers — the signal that justifies the merge.
     # Empty for a single-source finding; trailing-optional. (#1305, #2197)
     mergedFrom: list[str] = field(default_factory=list)
+    #: A RETAINED duplicate's primary, carried from p7's `duplicateOf`. Distinct
+    #: from ``mergedFrom``, which records records that were COLLAPSED into this
+    #: one: here both findings stay in the table, grouped. p7 has written the
+    #: field since #3534 and nothing here read it, so p8 re-derived its own
+    #: grouping and could disagree with p7's severity table. (#3672)
+    duplicateOf: str = ""
+    #: The role an attacker must already hold. #3539's escape hatch, given the
+    #: writer it never had: `immunefi_reports._required_privilege` returns it
+    #: verbatim in preference to its keyword heuristic. (#3671)
+    requiredPrivilege: str = ""
+    #: p7's resolved access level, read by `_recorded_access`. (#3671)
+    access: str = ""
+    #: Whether p6's PoC ran green, preserved as a flag beside the flattened
+    #: `poc` text so #3539's dispositive permissionless route survives the
+    #: p6 -> p8 copy. (#3671)
+    pocVerified: bool = False
 
 
 @dataclass
@@ -6477,6 +6554,20 @@ class Report(_Artefact):
     generatedSummaryFields: list[str] = field(default_factory=list)
     findings: list[ReportFinding] = field(default_factory=list)
     informationals: list[str] = field(default_factory=list)
+    #: The gas deliverable — a separately-awarded, separately-judged submission
+    #: on Code4rena and CodeHawks, kept OUT of `findings` and out of the
+    #: severity summary's total. `Gas`-tier records are routed here by
+    #: `partition_reportable`. (#3674)
+    gasOptimizations: list[GasOptimization] = field(default_factory=list)
+    #: Every `informationals` entry the 8C rebuild has ever offered this
+    #: report. `merge_report` unioned the rebuild into the auditor's list, so
+    #: an entry they DELETED was absent from the existing list, present in the
+    #: rebuild, and came back on every re-run; an entry they EDITED came back
+    #: beside its own edit, because the entry key falls back to the text. This
+    #: is the ledger that tells "the auditor removed this" apart from "p6
+    #: discarded something new". Bookkeeping, not report content: no renderer
+    #: emits it. (#3673)
+    informationalsOffered: list[str] = field(default_factory=list)
     submissionOrder: list[str] = field(default_factory=list)
     platformFormat: str = ""
     # 8C.6 — finding→PoC→invariant(→monitor) traceability
@@ -7032,6 +7123,12 @@ class DisclosurePlan(_Artefact):
     disclosureMode: str = ""         # private-first | contest
     safeHarborTemplate: str = ""     # boilerplate cited on private-live findings
     escalation: list[str] = field(default_factory=list)  # ordered escalation chain (#1246)
+    #: p7 records that got no embargo because they are not disclosable — the
+    #: duplicates p7's dedup closed, the properties that held, the p5
+    #: property-violation rows. Recorded rather than dropped: reading the p7
+    #: artefact unfiltered claimed 40 findings against a true 29, and a filter
+    #: that leaves no trace is the next version of that. (#3672)
+    suppressedRecords: list[ExcludedRecord] = field(default_factory=list)
 
 
 # ── Phase 9A — Automated Remediation Prep ────────────────────────────────

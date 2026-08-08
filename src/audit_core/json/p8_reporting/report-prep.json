@@ -34,7 +34,11 @@
       "sourceId": "",
       "classification": "",
       "mergedFrom": [],
-      "seededFields": []
+      "seededFields": [],
+      "duplicateOf": "",
+      "requiredPrivilege": "",
+      "access": "",
+      "pocVerified": false
     }
   ],
   "platformTemplate": "",

@@ -322,3 +322,74 @@ class TestSubmissionFilenamesAreOperatorUsable:
         a = submission_filename("H-01", long_a, taken)
         b = submission_filename("H-02", long_b, taken)
         assert a != b and not b.endswith("-2.md")
+
+
+class TestAMissingAliasMapIsNotAnAbsentId:
+    """#3670 — `gen_per_finding_reports` omitted `aliases=` and shipped 78
+    occurrences of the sentinel to a client, three inside inlined PoC source.
+    The sentinel is plausible English, so nothing looked broken."""
+
+    def test_no_map_supplied_leaves_the_id_verbatim(self):
+        # `None` is "nobody built a map"; `{}` is "built, and this id is
+        # genuinely absent". Only the second is what the sentinel describes.
+        assert strip_internal_ids("distinct from F-777.") == \
+            "distinct from F-777."
+        assert strip_internal_ids("distinct from F-777.", {}) == \
+            f"distinct from {UNKNOWN_FINDING}."
+
+    def test_the_leak_scanner_then_reports_the_omission(self):
+        # The failure mode becomes loud instead of silent: forgetting the
+        # kwarg now trips the gate that already exists.
+        assert scan_internal_ids(strip_internal_ids("see F-777")) == ["F-777"]
+
+    def test_an_unresolvable_id_inside_a_fence_stays_verbatim(self):
+        # A noun phrase does not survive being read as code, and the PoC is
+        # the artefact a judge diffs against the on-disk test.
+        text = (
+            "Cross-check F-777 below.\n\n"
+            "```solidity\n"
+            "/// @notice F-777 end-to-end DRAIN proof of concept.\n"
+            "contract X {}\n"
+            "```\n"
+        )
+        out = strip_internal_ids(text, {})
+        assert f"Cross-check {UNKNOWN_FINDING} below." in out
+        assert "/// @notice F-777 end-to-end DRAIN proof of concept." in out
+
+    def test_a_resolvable_id_inside_a_fence_is_still_resolved(self):
+        # Not a mute button: resolving is an EDIT to report prose, which
+        # CLAUDE.md allows for a PoC's human-readable strings.
+        text = "```solidity\n/// @notice F-001 proof.\n```\n"
+        out = strip_internal_ids(text, build_alias_map(FINDINGS))
+        assert "F-001" not in out
+        assert "unfloored-curve" in out
+
+    def test_the_per_finding_script_passes_a_map(self, tmp_path):
+        import json
+        import runpy
+        import sys
+
+        p8 = tmp_path / "audit-output" / "p8_reporting"
+        p8.mkdir(parents=True)
+        (p8 / "report.json").write_text(json.dumps({"meta": {}, "findings": [
+            {"id": "H-01", "severity": "high",
+             "title": "redeemRewards pays the reward pool out",
+             "description": "The same root cause as F-007.",
+             "poc": "```solidity\n/// @notice F-007 DRAIN proof.\n```"},
+            {"id": "M-01", "severity": "medium", "findingId": "F-007",
+             "title": "stake credits shares it never mints"},
+        ]}))
+        argv = sys.argv
+        sys.argv = ["gen_per_finding_reports.py", str(tmp_path)]
+        try:
+            runpy.run_path("scripts/gen_per_finding_reports.py",
+                           run_name="__main__")
+        except SystemExit as exc:
+            assert exc.code == 0
+        finally:
+            sys.argv = argv
+        emitted = list((p8 / "findings").glob("*.md"))
+        assert emitted
+        for path in emitted:
+            body = path.read_text()
+            assert UNKNOWN_FINDING not in body, path.name

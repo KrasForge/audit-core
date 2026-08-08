@@ -63,6 +63,11 @@ _MERGE_LEDGER_RE = re.compile(
     r"\.?[ \t]*",
     re.IGNORECASE)
 
+#: A fenced code block, captured so :func:`re.split` hands the body back as its
+#: own chunk. Inlined PoC source arrives this way, and it is evidence: a reader
+#: diffing it against the on-disk test must see the same text. (#3670)
+_FENCE_RE = re.compile(r"(```.*?(?:```|\Z))", re.DOTALL)
+
 #: What an id resolves to when no finding in the report claims it. It happens:
 #: a merged source id names a record that no longer exists on its own.
 UNKNOWN_FINDING = "another finding in this audit"
@@ -203,6 +208,16 @@ def strip_internal_ids(
     *aliases* comes from :func:`build_alias_map`; an id it does not know becomes
     :data:`UNKNOWN_FINDING` rather than vanishing, so the sentence still parses.
 
+    ``None`` is NOT the same as ``{}``. ``{}`` is a map that was built and is
+    empty, so an id in it is genuinely absent and the sentinel is right.
+    ``None`` is a caller who did not build one, and substituting there turns
+    every id in the document into plausible English nobody will notice:
+    `gen_per_finding_reports` omitted the argument and shipped 78 occurrences
+    of "another finding in this audit" to a client, three of them inside
+    inlined PoC source. So an unresolvable id is left VERBATIM when no map was
+    supplied, where :func:`scan_internal_ids` reports it as the leak it is.
+    (#3670)
+
     *tier_ids* also strips the ``C-01`` severity-tier labels. Off by default:
     they index the findings table in a consolidated report and belong there. Turn
     it on for a standalone per-finding submission, which has no table.
@@ -212,21 +227,43 @@ def strip_internal_ids(
     """
     if not isinstance(text, str) or not text:
         return ""
+    supplied = aliases is not None
     lookup = {k.lower(): v for k, v in (aliases or {}).items()}
 
-    def _finding(match: re.Match[str]) -> str:
-        return lookup.get(match.group(0).lower(), UNKNOWN_FINDING)
+    def _finding(match: re.Match[str], *, prose: bool = True) -> str:
+        hit = lookup.get(match.group(0).lower())
+        if hit is not None:
+            return hit
+        # Inside a fence the substitute has to survive being read as code, and
+        # a bare noun phrase does not: "another finding in this audit
+        # end-to-end DRAIN proof of concept" was shipped inside a `@notice`.
+        # An id in evidence is part of the evidence. (#3670)
+        return UNKNOWN_FINDING if supplied and prose else match.group(0)
 
     def _contract(match: re.Match[str]) -> str:
-        return poc_name or lookup.get(match.group(0).lower()) or UNKNOWN_POC
+        # `UNKNOWN_POC` is a valid Solidity identifier chosen for exactly this
+        # position, so the fence rule above does not apply to it.
+        hit = poc_name or lookup.get(match.group(0).lower())
+        if hit:
+            return hit
+        return UNKNOWN_POC if supplied else match.group(0)
 
-    # The contract pattern runs first: `Exploit_CAND_002` contains `CAND_002`,
-    # and resolving the inner id first would leave a mangled identifier.
-    out = _EXPLOIT_CONTRACT_RE.sub(_contract, text)
-    out = _NAMESPACED_ID_RE.sub(_finding, out)
-    if tier_ids:
-        out = _TIER_ID_RE.sub(_finding, out)
-    return out
+    def _pass(chunk: str, *, prose: bool) -> str:
+        # The contract pattern runs first: `Exploit_CAND_002` contains
+        # `CAND_002`, and resolving the inner id first would leave a mangled
+        # identifier.
+        out = _EXPLOIT_CONTRACT_RE.sub(_contract, chunk)
+        out = _NAMESPACED_ID_RE.sub(lambda m: _finding(m, prose=prose), out)
+        if tier_ids:
+            out = _TIER_ID_RE.sub(lambda m: _finding(m, prose=prose), out)
+        return out
+
+    # Odd-indexed chunks are the fenced bodies; `_FENCE_RE` keeps the fence
+    # markers with them so nothing is lost on the rejoin.
+    parts = _FENCE_RE.split(text)
+    return "".join(
+        _pass(part, prose=(i % 2 == 0)) for i, part in enumerate(parts)
+    )
 
 
 def drop_merge_ledger(text: str) -> str:

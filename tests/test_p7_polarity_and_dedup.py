@@ -215,6 +215,112 @@ class TestClaimContradiction:
         assert all(i["severity"] == "warning" for i in hits)
 
 
+# ── #3675 — a locus that every record shares is not a locus ────────────
+
+
+class TestLocusDiscriminates:
+
+    def _single_file(self, n: int = 6) -> list[dict]:
+        """*n* findings in one contract, each at its own line, sharing nothing
+        but the filename — the `043_covalent-contest` shape."""
+        out: list[dict] = [{
+            "id": "F-026",
+            "location": "contracts/DelegatedStaking.sol:344",
+            "rationale": "the disjunct at L344 becomes msg.sender == "
+                         "address(0), unreachable",
+        }]
+        for i in range(1, n):
+            out.append({
+                "id": f"F-{i:03d}",
+                "location": f"contracts/DelegatedStaking.sol:{100 + i}",
+                "rootCause": f"distinct bug number {i}",
+                "poc": {"file": f"test/P{i}.t.sol", "verified": True,
+                        "command": f"forge test --match-test test_p{i}"},
+            })
+        return out
+
+    def test_a_shared_filename_does_not_pair_everything(self):
+        assert contradictions(self._single_file()) == []
+
+    def test_the_line_is_kept_so_the_same_line_still_pairs(self):
+        """Not a mute button: the claim and the PoC at L344 are still a pair."""
+        records = self._single_file()
+        records[1]["location"] = "contracts/DelegatedStaking.sol:344"
+        hits = contradictions(records)
+        assert [h["claimId"] for h in hits] == ["F-026"]
+        assert hits[0]["locus"] == "contracts/delegatedstaking.sol:344"
+        assert hits[0]["contradictedBy"] == ["F-001"]
+
+    def test_a_prose_word_is_not_a_function_locus(self):
+        """`again` is not on `_NOT_A_LOCUS` and never will be — a denylist
+        cannot enumerate English. The skeleton says what the functions are."""
+        records = [
+            {"id": "F-009",
+             "rationale": "that state is not reachable, so calling stake "
+                          "again () cannot divide by zero"},
+            {"id": "F-002", "affectedFunction": "stake",
+             "rootCause": "calling again () is fine",
+             "poc": {"file": "test/P.t.sol", "verified": True}},
+        ]
+        skeleton = "function stake(uint256 amount) external {  /* 9 lines */ }"
+        assert contradictions(records, skeleton=skeleton) == []
+        # ...and without a skeleton the declared field alone is enough here.
+        assert contradictions(records) == []
+
+    def test_a_declared_function_still_pairs(self):
+        records = [
+            {"id": "F-009", "rationale": "unstake() is not reachable"},
+            {"id": "F-002", "rootCause": "unstake() panics",
+             "poc": {"file": "test/P.t.sol", "verified": True}},
+        ]
+        skeleton = "function unstake(uint256 a) external { /* 4 lines */ }"
+        hits = contradictions(records, skeleton=skeleton)
+        assert [h["claimId"] for h in hits] == ["F-009"]
+
+    def test_declared_functions_reads_both_sources(self):
+        from audit_core.claim_polarity import declared_functions
+
+        names = declared_functions(
+            [{"affectedFunction": "deposit(uint256)"}],
+            "modifier onlyOwner() {\n"
+            "    function withdraw(uint256 a) external { /* 3 lines */ }\n"
+            "    pub fn process(ctx: Context<X>) -> Result<()> { }\n",
+        )
+        assert names == frozenset({"deposit", "onlyowner", "withdraw",
+                                   "process"})
+
+    def test_an_issue_never_names_an_artefact_the_run_lacks(self, tmp_path):
+        """#3665 generalised: the `artefact` field is what the operator opens,
+        so pointing at a file that does not exist is unactionable. The finding
+        survives; only the attribution is corrected. (#3675)"""
+        import json
+
+        from audit_core.validate import (
+            ValidationIssue,
+            _reattribute_unresolvable,
+            validate_audit_output,
+        )
+        p4 = tmp_path / "p4_manual_review"
+        p4.mkdir(parents=True)
+        (p4 / "findings.json").write_text(json.dumps({"findings": []}))
+
+        kept, moved = _reattribute_unresolvable([
+            ValidationIssue("warning", "p4_manual_review/findings.json",
+                            "x", "real"),
+            ValidationIssue("error", "p7_severity_triage/triaged-findings.json",
+                            "y", "phantom"),
+        ], tmp_path)
+        assert kept.artefact == "p4_manual_review/findings.json"
+        assert moved.severity == "error", "the finding is kept, not dropped"
+        assert moved.artefact == ""
+        assert "triaged-findings.json" in moved.message
+        assert "attribution unresolved" in moved.message
+
+        for issue in validate_audit_output(tmp_path)["issues"]:
+            rel = issue["artefact"]
+            assert not rel or (tmp_path / rel).exists(), rel
+
+
 # ── #3536 — locus first, title text as a tiebreaker ────────────────────
 
 

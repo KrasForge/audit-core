@@ -62,6 +62,18 @@ _SCHEMA_HINT: dict[str, str] = {
     "finalSeverity": "string: Critical | High | Medium | Low | Info",
     "justification": "string: why this grade, citing the signals / rubric",
     "overrides": "list[string]: (optional) what you overrode and why",
+    # RETAINED duplicate, which is a different state from the closed one
+    # `finalSeverity: "duplicate"` records. Setting the verdict was the only
+    # handshake-reachable route, and it blanks the severity and drops the
+    # record's evidence from the report entirely -- so "this is a real finding
+    # AND it is the same bug as F-012, keep both in the table" was
+    # unexpressible, and 19 clusters on the reported run lived in free-text
+    # `overrides` strings. (#3672)
+    "duplicateOf": (
+        "string: (optional) the id of the PRIMARY finding this one duplicates. "
+        "Keeps the record reportable and groups it under that primary; use "
+        "finalSeverity 'duplicate' instead to CLOSE it"
+    ),
 }
 
 _INSTRUCTIONS = (
@@ -336,7 +348,8 @@ def apply_severity_decisions(
             })
             continue
         set_keys: list[str] = []
-        for key in ("finalSeverity", "justification", "overrides"):
+        for key in ("finalSeverity", "justification", "overrides",
+                    "duplicateOf"):
             if not fields.get(key):
                 continue
             if f.get(key) and not correction:

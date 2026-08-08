@@ -288,6 +288,11 @@ _NO_MODEL = {
     # The end-of-phase-3 consolidation: `run_phase3_synthesis` assembles a
     # plain dict from ~20 cross-artefact helpers rather than returning a
     # model, so the template documents that persisted shape. (#3482)
+    # The gas deliverable is a SLICE of `report.json` written out as its own
+    # submittable file (`meta` + `gasOptimizations` + a note), not a model of
+    # its own. Code4rena and CodeHawks award the gas pot separately, so a
+    # section inside report.md is not enough. (#3674)
+    ("p8_reporting", "gas-optimizations.json"),
     ("p3_automated_triage", "phase3-synthesis.json"),
     ("p6_exploit_development", "refutations-applied.json"),
     ("p9_remediation", "rootcause-verdicts-applied.json"),

@@ -954,6 +954,16 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
             v for v in data.get("verdicts") or [] if isinstance(v, dict)
         ]
 
+    # The p1 skeleton lists every signature the target declares, which turns
+    # the prose function-name extractor from a hand-maintained denylist of
+    # English words into an allowlist of real functions. Absent, the extractor
+    # falls back to the denylist. (#3675)
+    skeleton_path = output_dir / "p1_fingerprinting" / "skeleton.md"
+    try:
+        skeleton = skeleton_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        skeleton = ""
+
     # `warning`, not `error`. #3535's own framing is "reports the pair, decides
     # nothing", which is a warning's job — errors are for things that block. It
     # shipped as an error and fired 38 times out of 50 on a clean run, so the
@@ -975,8 +985,42 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
                 f"it names"
             ),
         )
-        for hit in contradictions(records, verdicts)
+        for hit in contradictions(records, verdicts, skeleton=skeleton)
     ]
+
+
+def _reattribute_unresolvable(
+    issues: list[ValidationIssue], output_dir: Path
+) -> list[ValidationIssue]:
+    """An issue's ``artefact`` is what the operator opens. Do not lie. (#3675)
+
+    #3665 filed every contradiction against a hardcoded
+    `p7_severity_triage/triaged-findings.json`, so on a run that never reached
+    p7 the check was right and the attribution made it unactionable. That is a
+    class, not one bug: any check that names an artefact it did not itself read
+    can name one this run has not written.
+
+    The issue is KEPT — dropping it would trade an unactionable true positive
+    for a silent one, and the check's conclusion is not what was wrong. The
+    unresolvable path moves into the message, where it reads as the diagnostic
+    it is, and `artefact` goes empty to mean "the run, not a file".
+    """
+    out: list[ValidationIssue] = []
+    for issue in issues:
+        rel = str(issue.artefact or "")
+        if not rel or (output_dir / rel).exists():
+            out.append(issue)
+            continue
+        out.append(ValidationIssue(
+            severity=issue.severity,
+            artefact="",
+            path=issue.path,
+            message=(
+                f"{issue.message} [attribution unresolved: this was filed "
+                f"against {rel}, which this run has not produced]"
+            ),
+        ))
+    return out
 
 
 def validate_audit_output(output_dir: Path) -> dict:
@@ -1003,6 +1047,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         issues += pack_issues
         present += p_present
         expected += p_expected
+    issues = _reattribute_unresolvable(issues, output_dir)
     errors = sum(1 for i in issues if i.severity == "error")
     warnings = sum(1 for i in issues if i.severity == "warning")
     return {

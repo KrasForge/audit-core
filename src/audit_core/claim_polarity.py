@@ -34,6 +34,8 @@ __all__ = [
     "SAFETY_CLAIM_RE",
     "asserts_safety",
     "contradictions",
+    "declared_functions",
+    "discriminating",
     "poc_backed_loci",
     "safety_claims",
 ]
@@ -125,6 +127,13 @@ _NOT_A_LOCUS = frozenset({
 #: `uint256(` / `bytes32(` / `int128(` — a sized cast, same class as `address(`.
 _SIZED_TYPE_RE = re.compile(r"^(?:u?int|bytes)\d+$")
 
+#: A declared callable in `p1_fingerprinting/skeleton.md`, which keeps every
+#: signature and elides only bodies. Solidity `function`/`modifier` plus the
+#: brace-language packs' `fn`, so the allowlist works on a non-EVM target too.
+#: (#3675)
+_DECLARATION_RE = re.compile(
+    r"\b(?:function|modifier|fn)\s+([A-Za-z_]\w*)\s*[(<]")
+
 
 def asserts_safety(text: str) -> str:
     """The safety claim *text* makes, or ``""``. Pure.
@@ -147,23 +156,106 @@ def asserts_safety(text: str) -> str:
     return ""
 
 
+def _add_locus(out: set[str], m: re.Match[str]) -> None:
+    """Record both the bare path and, when present, ``path:line``.
+
+    `_LOCUS_RE` has always captured the line group and `_loci` discarded it, so
+    `Foo.sol:248` and `Foo.sol:344` collapsed to one key. On a one-contract
+    audit every record then shares that key and every safety claim pairs with
+    every passing PoC: 17 of one run's 34 validator warnings, all structurally
+    guaranteed and none decidable. The false-pair rate is O(1/N) in the file
+    count, so at N = 1 it is total.
+
+    Both are emitted rather than only the specific one, because a claim that
+    cites a line and a PoC that cites only the file still belong together. The
+    non-discriminating bare path is dropped later, by frequency, where the
+    whole record set is in view. (#3675)
+    """
+    path = m.group(1).replace("\\", "/").lower()
+    out.add(path)
+    if m.group(0).lower() != path:
+        out.add(m.group(0).replace("\\", "/").lower())
+
+
 def _loci(rec: dict) -> set[str]:
     """Every file path and named function *rec* points at, lower-cased."""
     out: set[str] = set()
     for key in _LOCUS_FIELDS:
         for m in _LOCUS_RE.finditer(str(rec.get(key) or "")):
-            out.add(m.group(1).replace("\\", "/").lower())
+            _add_locus(out, m)
     fn = str(rec.get("function") or rec.get("affectedFunction") or "").strip()
     if fn:
         out.add(fn.lower())
     poc = rec.get("poc")
     if isinstance(poc, dict):
         for m in _LOCUS_RE.finditer(str(poc.get("file") or "")):
-            out.add(m.group(1).replace("\\", "/").lower())
+            _add_locus(out, m)
     return out
 
 
-def _prose_loci(rec: dict, text: str | None = None) -> set[str]:
+def declared_functions(
+    records: object, skeleton: str | None = None
+) -> frozenset[str]:
+    """The function names that actually exist, lower-cased. (#3675)
+
+    An allowlist, replacing the half of `_NOT_A_LOCUS`'s job that a denylist
+    cannot do. `_FUNCTION_RE` reads any lower-case word of 4+ letters before
+    `(` as a function name, so a word from the middle of a sentence became a
+    locus -- `again`, on the reported run. #3618 added ~50 such words by hand;
+    the remaining ones are the rest of English, and a denylist cannot enumerate
+    English.
+
+    Two sources, unioned. *skeleton* is `p1_fingerprinting/skeleton.md`, which
+    is the authoritative one: it lists every declared signature in the target,
+    so a prose token is a function-locus exactly when the target declares it.
+    The records' own structured `function` / `affectedFunction` fields are the
+    fallback for a run that has no p1 artefact yet. That fallback is narrower
+    than the truth -- a function named only in prose is not in it, and its
+    claims lose their function-locus -- so pass the skeleton when there is one.
+
+    An EMPTY result means no source of truth was available, and the caller
+    falls back to the `_NOT_A_LOCUS` denylist rather than dropping every prose
+    locus. An allowlist that cannot be built is not an allowlist.
+    """
+    out: set[str] = set()
+    for rec in records if isinstance(records, list) else []:
+        if not isinstance(rec, dict):
+            continue
+        for key in ("function", "affectedFunction"):
+            name = str(rec.get(key) or "").strip().lower()
+            if name:
+                out.add(name.split("(")[0].strip())
+    for m in _DECLARATION_RE.finditer(str(skeleton or "")):
+        out.add(m.group(1).lower())
+    out.discard("")
+    return frozenset(out)
+
+
+def discriminating(loci_by_record: list[set[str]], *, threshold: float = 0.5
+                   ) -> set[str]:
+    """The loci that actually identify a place. (#3675)
+
+    A locus is only usable as an identity if it discriminates. One shared by
+    more than *threshold* of the records is the audit's single contract, not a
+    place within it, and pairing on it produces O(n^2) findings that are
+    guaranteed rather than discovered. Below four records there is no frequency
+    to measure, the same reason `corpus_terms` declines there.
+    """
+    total = len(loci_by_record)
+    if total < 4:
+        return {locus for loci in loci_by_record for locus in loci}
+    counts: dict[str, int] = {}
+    for loci in loci_by_record:
+        for locus in loci:
+            counts[locus] = counts.get(locus, 0) + 1
+    return {locus for locus, n in counts.items() if n <= total * threshold}
+
+
+def _prose_loci(
+    rec: dict,
+    text: str | None = None,
+    allowed: frozenset[str] | None = None,
+) -> set[str]:
     """Function names the record's own prose puts in scope.
 
     A refutation frequently names only the function ("``calculateReturn`` is
@@ -174,6 +266,10 @@ def _prose_loci(rec: dict, text: str | None = None) -> set[str]:
     window. A locus that merely appears somewhere in the same eight-field blob
     is not the locus the claim is about, and scanning the whole blob is what
     made two unrelated findings "share" `address`. (#3618)
+
+    *allowed*, when non-empty, is :func:`declared_functions` and the token has
+    to be one of them. The `_NOT_A_LOCUS` denylist still applies, and is the
+    only filter when no allowlist could be built. (#3675)
     """
     blob = (
         text if text is not None
@@ -184,10 +280,13 @@ def _prose_loci(rec: dict, text: str | None = None) -> set[str]:
             m.group(1).lower() for m in _FUNCTION_RE.finditer(blob)
         )
         if name not in _NOT_A_LOCUS and not _SIZED_TYPE_RE.match(name)
+        and (not allowed or name in allowed)
     }
 
 
-def poc_backed_loci(records: object) -> dict[str, list[str]]:
+def poc_backed_loci(
+    records: object, allowed: frozenset[str] | None = None
+) -> dict[str, list[str]]:
     """``{locus: [record ids]}`` for every record with a PASSING PoC.
 
     A scaffold is not evidence — it is generated to compile before anything is
@@ -204,12 +303,14 @@ def poc_backed_loci(records: object) -> dict[str, list[str]]:
         if not (poc.get("verified") or poc.get("command")):
             continue
         rid = str(rec.get("id") or rec.get("findingId") or "")
-        for locus in _loci(rec) | _prose_loci(rec):
+        for locus in _loci(rec) | _prose_loci(rec, allowed=allowed):
             out.setdefault(locus, []).append(rid)
     return out
 
 
-def safety_claims(records: object) -> list[dict]:
+def safety_claims(
+    records: object, allowed: frozenset[str] | None = None
+) -> list[dict]:
     """``[{id, claim, loci}]`` for every record asserting a path is safe."""
     out: list[dict] = []
     for rec in records if isinstance(records, list) else []:
@@ -230,31 +331,53 @@ def safety_claims(records: object) -> list[dict]:
             "claim": claim,
             # Prose loci from the CLAIM's window only; declared locus fields
             # are structured and stay whole-record. (#3618)
-            "loci": sorted(_loci(rec) | _prose_loci(rec, claim)),
+            "loci": sorted(_loci(rec) | _prose_loci(rec, claim, allowed)),
         })
     return out
 
 
-def contradictions(records: object, extra_claims: object = None) -> list[dict]:
+def contradictions(
+    records: object,
+    extra_claims: object = None,
+    *,
+    skeleton: str | None = None,
+) -> list[dict]:
     """Every ``(safety claim, PoC-backed finding)`` pair at the same locus.
 
     *extra_claims* takes a second record list — ``refutations.json``'s verdicts,
     which live outside the findings artefact — so a refutation recorded there is
     checked against findings recorded here.
 
+    *skeleton* is ``p1_fingerprinting/skeleton.md``, which turns the prose
+    function extractor from a denylist into an allowlist. See
+    :func:`declared_functions`. (#3675)
+
     Reports the pair; decides nothing. Which of the two is wrong is not
     decidable from the artefacts, and the PoC being the stronger evidence is a
     reason for the reader to re-open the refutation, not a licence to rewrite
     either record.
     """
-    backed = poc_backed_loci(records)
+    allowed = declared_functions(records, skeleton)
+    backed = poc_backed_loci(records, allowed)
     if not backed:
         return []
-    claims = safety_claims(records)
-    claims += safety_claims(extra_claims)
+    # A locus shared by most of the record set names the audit, not a place
+    # inside it, so pairing on it is guaranteed rather than discovered. On a
+    # one-contract target that is the contract's own path, and it produced 15
+    # of one run's 17 hits. Measured over the FINDINGS, which is the set the
+    # frequency is meaningful over; a claim from the refutations overlay is
+    # then read against the surviving keys. (#3675)
+    usable = discriminating([
+        _loci(rec) | _prose_loci(rec, allowed=allowed)
+        for rec in records if isinstance(rec, dict)
+    ] if isinstance(records, list) else [])
+    claims = safety_claims(records, allowed)
+    claims += safety_claims(extra_claims, allowed)
     out: list[dict] = []
     for claim in claims:
         for locus in claim["loci"]:
+            if locus not in usable:
+                continue
             hits = [h for h in backed.get(locus, []) if h != claim["id"]]
             if not hits:
                 continue

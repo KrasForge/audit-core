@@ -387,3 +387,50 @@ class TestDegenerateReachesTheFinding:
              "file": "src/V.sol", "line": 12, "severity": "high"},
         ])
         assert all("degenerate" in r for r in rows), rows
+
+
+# ── #3677: "run this file" is a pointer to a directory, not a proof ─────────
+
+
+class TestThePocCommandNamesTheTest:
+
+    def test_the_one_test_naming_the_candidate_narrows_the_command(self):
+        from audit_core.phases.p6_exploit_development.semi_automated_validation import (  # noqa: E501
+            _match_test_for,
+        )
+
+        source = (
+            "contract W {\n"
+            "  function test_F042_zeroBurnRedemptionIsReplayable() public {}\n"
+            "  function test_F051_feeAccrualFloors() public {}\n"
+            "}\n"
+        )
+        cand = ExploitCandidate(id="CAND-007", sourceId="F-042")
+        assert _match_test_for(cand, source) == \
+            "test_F042_zeroBurnRedemptionIsReplayable"
+
+    def test_a_single_test_file_is_left_at_the_path(self):
+        from audit_core.phases.p6_exploit_development.semi_automated_validation import (  # noqa: E501
+            _match_test_for,
+        )
+
+        source = "contract W { function test_F042_only() public {} }"
+        cand = ExploitCandidate(id="CAND-007", sourceId="F-042")
+        assert _match_test_for(cand, source) == "", \
+            "--match-path already selects exactly this test"
+
+    def test_ambiguity_yields_nothing(self):
+        # A command that runs the WRONG test is worse than one that runs too
+        # many, so zero or several matches leave the file-level command.
+        from audit_core.phases.p6_exploit_development.semi_automated_validation import (  # noqa: E501
+            _match_test_for,
+        )
+
+        source = (
+            "function test_F042_a() public {}\n"
+            "function test_F042_b() public {}\n"
+        )
+        cand = ExploitCandidate(id="CAND-007", sourceId="F-042")
+        assert _match_test_for(cand, source) == ""
+        assert _match_test_for(
+            ExploitCandidate(id="CAND-009", sourceId="F-099"), source) == ""

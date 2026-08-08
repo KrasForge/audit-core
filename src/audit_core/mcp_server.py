@@ -6893,7 +6893,9 @@ async def report_validation(
         r, rp, triaged, scope, tm, output_dir=p8,
         authored_report=authored_report,
     )
-    return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p8 / "report-validation.json",
+        _stamped("report_validation", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6960,6 +6962,7 @@ async def report_write(
         finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
+        write_gas_deliverable,
     )
 
     r, o = _resolve(repo, output_dir)
@@ -7006,6 +7009,11 @@ async def report_write(
     merged_rw = apply_platform_compliance(merged_rw, scope)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     merged_rw = finalize_report_hygiene(merged_rw, r, o)
+    # The gas pot is a SEPARATE submission on Code4rena / CodeHawks, so it also
+    # lands as its own file rather than only as a section of the security
+    # report — a section inside report.md is not separately submittable, which
+    # is why the gas report was hand-built outside the pipeline. (#3674)
+    write_gas_deliverable(p8, merged_rw)
     return await _write_and_return(p8 / "report.json", merged_rw, ctx)
 
 
@@ -7883,6 +7891,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-prep.json": ("p8_reporting", "Report prep: finding IDs, write-ups, template"),
     "report-validation.json": ("p8_reporting", "Report validation: hardening, completeness, compliance, disputes"),
     "report.json": ("p8_reporting", "Report: final audit report with executive summary and findings"),
+    "gas-optimizations.json": ("p8_reporting", "Gas optimizations: the separately-awarded Code4rena / CodeHawks gas submission, as an instance table with estimated savings (#3674)"),
     "coverage.json": ("p8_reporting", "Coverage dashboard: per-contract matrix over static/manual/fuzz/invariant/mutation/monitor tiers with gaps"),
     "disclosure.json": ("p8_reporting", "Disclosure & embargo: timeline, per-finding embargo, public-release gate"),
     "remediation.json": ("p9_remediation", "Remediation: fixes, deployment, readiness, knowledge, statuses, sign-off"),

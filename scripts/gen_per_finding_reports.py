@@ -30,6 +30,7 @@ import sys
 from pathlib import Path
 
 from audit_core.phases.p8_reporting.immunefi_reports import immunefi_report
+from audit_core.phases.p8_reporting.submission_ids import build_alias_map
 
 
 def _slug(text: str) -> str:
@@ -68,6 +69,15 @@ def main() -> int:
     rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
     findings.sort(key=lambda f: (rank.get(sev(f), 9), str(f.get("id"))))
 
+    # Over the WHOLE report, not the selected severities: a High may cite a Low
+    # that gets no report of its own, and that reference still has to resolve.
+    # Omitting this argument is what shipped 78 occurrences of "another finding
+    # in this audit" to a client, three of them inside inlined PoC source. The
+    # in-module driver has always built it; this script did not. (#3670)
+    aliases = build_alias_map(
+        list(report.get("findings") or [])
+        + list(report.get("informationals") or []))
+
     outdir = p8 / "findings"
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -87,7 +97,8 @@ def main() -> int:
         fid = str(f.get("id") or f.get("findingId") or "FINDING")
         fn = f"{fid}-{_slug(f.get('title'))}.md"
         emitted.add(fn)
-        (outdir / fn).write_text(immunefi_report(f, meta=meta, repo=repo))
+        (outdir / fn).write_text(
+            immunefi_report(f, meta=meta, repo=repo, aliases=aliases))
         index.append(
             f"| {fid} | {sev(f).title()} | "
             f"{'embedded code' if _runnable(f) else 'demonstration (N/A)'} | "

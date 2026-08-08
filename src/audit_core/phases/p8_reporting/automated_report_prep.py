@@ -25,6 +25,7 @@ from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     ExcludedRecord,
     FindingIdMapping,
+    GasOptimization,
     MergeGroup,
     PreFilledFinding,
     ReportMeta,
@@ -39,6 +40,7 @@ from audit_core.phases.p8_reporting.platform import (
     resolve_template,
 )
 from audit_core.runner import log, save_raw
+from audit_core.severity_rubrics import SEVERITY_LADDER, is_gas_tier
 
 PHASE = "8A"
 
@@ -160,8 +162,11 @@ def generate_report_skeleton(
 # bucket here, an entire C4 tier fell through the unknown-severity fallback and
 # was renumbered `I-`. The reporting-side face of the same vocabulary drift
 # #3610 fixed in the validator. (#3613)
-_SEVERITY_ORDER = ["Critical", "High", "Medium", "Low", "QA", "Gas",
-                   "Informational"]
+#: The id-assignment buckets, in ladder order. `Invalid` is deliberately not a
+#: bucket: `_TERMINAL_VERDICTS` closes such a record before it reaches id
+#: assignment, so minting an `Inv-01` for it would contradict the exclusion.
+#: (#3674)
+_SEVERITY_ORDER = [t for t in SEVERITY_LADDER if t != "Invalid"]
 
 _SEVERITY_PREFIX: dict[str, str] = {
     "Critical": "C",
@@ -201,10 +206,23 @@ def partition_reportable(
 
     Excluded, not dropped: each one comes back as an :class:`ExcludedRecord`
     with the label that closed it, so the decision is auditable and arguable.
+
+    A ``Gas``-tier record is excluded from the FINDINGS set for a different
+    reason from all of those: it is not closed, it is a different deliverable.
+    :func:`gas_optimizations` reads the same input to build it. (#3674)
     """
+    keep, _, excluded = _partition(triaged_findings)
+    return keep, excluded
+
+
+def _partition(
+    triaged_findings: object,
+) -> tuple[list[dict], list[dict], list[ExcludedRecord]]:
+    """``(findings, gas, excluded)``. The one pass both callers read. (#3674)"""
     keep: list[dict] = []
+    gas: list[dict] = []
     excluded: list[ExcludedRecord] = []
-    for f in triaged_findings:
+    for f in triaged_findings if isinstance(triaged_findings, list) else []:
         if not isinstance(f, dict):
             continue
         kind = str(f.get("recordKind") or _REPORTABLE_RECORD_KIND).strip()
@@ -213,6 +231,19 @@ def partition_reportable(
             reason, label = "recordKind", kind
         elif sev.lower() in _TERMINAL_VERDICTS:
             reason, label = "verdict", sev
+        elif is_gas_tier(sev):
+            # Routed, not closed. Recorded in `excluded` too so the security
+            # report's own accounting still adds up: 8A's exclusion table is
+            # what an operator reads to check that every p7 record went
+            # somewhere. (#3674)
+            gas.append(f)
+            excluded.append(ExcludedRecord(
+                findingId=canonical_finding_id(f),
+                title=str(f.get("title") or ""),
+                reason="tier",
+                label="Gas (routed to the gas deliverable)",
+            ))
+            continue
         else:
             keep.append(f)
             continue
@@ -222,7 +253,35 @@ def partition_reportable(
             reason=reason,
             label=label,
         ))
-    return keep, excluded
+    return keep, gas, excluded
+
+
+def gas_optimizations(triaged_findings: object) -> list[GasOptimization]:
+    """The ``Gas``-tier records as the separate deliverable they are. (#3674)
+
+    Code4rena and CodeHawks award the gas pot on its own submission, in its own
+    format. audit-core could mint a ``G-01`` id and had nowhere to put the
+    result, so the gas report was produced by hand outside the pipeline —
+    without id assignment, dedup, the write-up handshake, the redaction pass or
+    the renderer, for the one deliverable with an explicit dollar value on it.
+    """
+    out: list[GasOptimization] = []
+    for f in _partition(triaged_findings)[1]:
+        location = str(
+            f.get("affectedCode") or f.get("location") or f.get("file") or "")
+        path, _, line = location.partition(":")
+        out.append(GasOptimization(
+            id=canonical_finding_id(f),
+            title=str(f.get("title") or ""),
+            file=path.strip(),
+            line=int(line.split("-")[0]) if line.split("-")[0].isdigit() else 0,
+            pattern=str(f.get("classification") or f.get("impactCategory") or ""),
+            estimatedSaving=str(
+                f.get("estimatedSaving") or f.get("gasSaving") or ""),
+            suggestedChange=str(f.get("recommendation") or ""),
+            sourceId=str(f.get("sourceId") or ""),
+        ))
+    return out
 
 
 def assign_finding_ids(
@@ -478,11 +537,61 @@ def _poc_to_text(poc: object) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
+def _poc_is_verified(poc: object) -> bool:
+    """Whether a PoC record says the exploit ran green. (#3671)
+
+    Kept as a flag alongside the flattened text because `_poc_to_text` drops
+    it: on the reported run all 29 report findings carried `poc` as a string,
+    so `_poc_proves_permissionless` — #3539's DISPOSITIVE route, the one that
+    settles the trusted-admin question with an execution result — could never
+    fire on the artefact it was written to read.
+    """
+    return bool(
+        isinstance(poc, dict)
+        and poc.get("verified")
+        and not is_scaffold_poc(poc)
+    )
+
+
+def _merge_poc_text(upstream: str, own: object) -> str:
+    """p6 owns the file and the command; the record owns the caveat. (#3677)
+
+    #3274 made p6's text win because p7's ``poc.file`` pointed into
+    ``poc-scaffolds/``. It over-corrected into a four-way ``or``, so a caveat
+    authored ON the record — which test inside the file, what the assertion
+    shows, why this finding's reproduction differs from its neighbour's — was
+    discarded whenever p6 had recorded anything, which is always. On the
+    reported run 18 of 29 findings therefore shared 3 file-level
+    ``--match-path`` commands: not a reproduction instruction, a pointer to a
+    directory.
+
+    Merged rather than chosen, because the two are not competing claims about
+    the same fact. Only an authored STRING merges: a dict here is p7's
+    structured scaffold reservation, which is the thing #3274 removed, so it
+    stays a fallback for when p6 knows nothing.
+    """
+    up = str(upstream or "").strip()
+    if not isinstance(own, str):
+        return up or _poc_to_text(own)
+    mine = own.strip()
+    if not up or up in mine:
+        return mine or up
+    if not mine or mine in up:
+        return up
+    return f"{up} {mine}"
+
+
 #: The `_FINDING_FIELDS` the posture-B writeup handshake can author. Kept here
 #: as the set 8A checks for inheritance, so the two cannot drift silently.
+#:
+#: `requiredPrivilege` is the odd one: a short controlled-vocabulary field
+#: rather than prose, so it is NOT subject to the ste pass. It is authorable
+#: because the alternative is the state #3671 found — an escape hatch with a
+#: reader and no writer, and a keyword heuristic permanently in charge of the
+#: annotation that decides whether a submission reads as trusted-admin.
 _AUTHORABLE_FIELDS = (
     "title", "impact", "description", "attackScenario", "recommendation",
-    "poc", "rootCause",
+    "poc", "rootCause", "requiredPrivilege",
 )
 
 
@@ -563,17 +672,19 @@ def prefill_finding_templates(
         #
         # The PoC itself comes from p6, where PoCs are built, in preference to
         # p7's scaffold reservation, and is carried as whole text rather than a
-        # bare path — see _poc_texts. (#3274)
+        # bare path — see _poc_texts. (#3274) The record's own AUTHORED text is
+        # merged in rather than losing to it, because a per-finding caveat and
+        # p6's file-level command are two halves of one fact. (#3677)
         src_ref = f.get("sourceId", "")
-        poc_text = (
+        poc_text = _merge_poc_text(
             (poc_texts.get(src_ref) if _is_identity(src_ref) else "")
             or poc_texts.get(fid)
             or next(
                 (poc_texts[m] for m in (f.get("mergedFrom") or [])
                  if m in poc_texts),
                 "",
-            )
-            or _poc_to_text(f.get("poc"))
+            ),
+            f.get("poc"),
         )
         src_loc = (
             source_locations.get(f.get("sourceId", ""))
@@ -666,6 +777,25 @@ def prefill_finding_templates(
             # it lets the authored draft win without letting it overwrite
             # genuine auditor prose. (#3623)
             seededFields=_seeded_fields(f, scenario, poc_text),
+            # A RETAINED duplicate: p7 said this is a real finding that is the
+            # same bug as another. It has been written since #3534 and nothing
+            # in p8 read it, so p8 would re-derive its own grouping via
+            # `merge_findings_by_locus` and disagree with p7's severity table —
+            # two documents in one deliverable, each internally consistent,
+            # giving different finding counts. (#3672)
+            duplicateOf=str(f.get("duplicateOf") or ""),
+            # The three fields that make #3539's escape hatch reachable. It had
+            # a reader and no writer, so the keyword heuristic was permanently
+            # in charge and stamped three permissionless findings "the attacker
+            # must hold: owner / admin". (#3671)
+            requiredPrivilege=str(
+                f.get("requiredPrivilege") or f.get("privilege") or ""),
+            access=str(
+                f.get("access") or f.get("accessLevel")
+                or f.get("actorTrustLevel") or ""),
+            # `_poc_to_text` flattens the p6 dict to prose, and `verified` is
+            # the one part of it a downstream predicate needs as a FLAG.
+            pocVerified=_poc_is_verified(f.get("poc")),
         ))
 
     seeded_total = sum(1 for r in results if r.seededFields)

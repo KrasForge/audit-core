@@ -229,6 +229,16 @@ def _note_mask(rule: str, match: re.Match[str]) -> None:
     })
 
 
+#: An explicit, standardised digest label immediately before the value.
+#: Anchored at the end so it has to be adjacent, not merely nearby: a key that
+#: happens to follow a paragraph mentioning sha256 is still a key. (#3676)
+_DIGEST_LABEL_RE = re.compile(
+    r"(?:\b(?:sha-?256|sha-?512|blake2[bs](?:-\d+)?|digest|checksum|commit"
+    r"|content[ _-]?pin|integrity)\b\s*[:=]?\s*)$",
+    re.IGNORECASE,
+)
+
+
 def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
     """Mask a bare 64-hex value, except as a ``bytes32 constant``'s. (#3500)
 
@@ -263,6 +273,25 @@ def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
         return match.group(0)
     before = match.string[max(0, match.start() - 240):match.start()]
     if _BYTES32_CONSTANT_LHS.search(before):
+        return match.group(0)
+    # Prose context: a digest that says what it is.
+    #
+    # The two escapes above are provenance (a value found in in-scope source)
+    # and syntax (a value on the right of a `constant` declaration). Neither
+    # can reach a digest in NARRATIVE text: a content pin is a hash OF the
+    # source, so it is never in the source, and report prose has no
+    # declaration by construction. The audit's own `sha256:` content pin --
+    # the one string that says WHICH BYTES were audited -- therefore came out
+    # `[REDACTED]`.
+    #
+    # Masking it protects nothing. A private key's value is its entropy; a
+    # content pin's value is its reference, and its whole function is to be
+    # quoted and compared against `sha256sum`. A report that cannot say which
+    # bytes it audited is not safer, it is unverifiable -- and `[REDACTED]`
+    # reads as "a secret was found and handled", so nothing says a provenance
+    # claim was destroyed. A private key is never labelled as a digest.
+    # (#3676, third instance of the class after #3537 and #3452)
+    if _DIGEST_LABEL_RE.search(before):
         return match.group(0)
     return _MASK
 

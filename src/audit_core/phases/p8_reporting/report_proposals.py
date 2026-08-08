@@ -52,8 +52,14 @@ PHASE = "8C-proposals"
 #: kind of out-of-band repair that makes a run unreproducible. Having no
 #: upstream producer is the argument FOR letting the authoring step write it:
 #: it is the only step that can. (#3540)
+#: `requiredPrivilege` is not prose and not subject to the ste pass: it is a
+#: short controlled-vocabulary annotation. It is authorable because #3539's
+#: escape hatch had a reader and no writer, so a lead who could SEE the
+#: heuristic was wrong had no way to say so, and the keyword scan stayed in
+#: charge of the annotation that decides whether a submission reads as
+#: trusted-admin. (#3671)
 _FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
-                   "recommendation", "poc", "rootCause")
+                   "recommendation", "poc", "rootCause", "requiredPrivilege")
 _SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
 
 _SCHEMA_HINT: dict[str, str] = {
@@ -64,6 +70,12 @@ _SCHEMA_HINT: dict[str, str] = {
     "recommendation": "string: the concrete fix",
     "rootCause": "string: the defect itself, not its symptom. Required in every "
                  "write-up and authorable only here (#3540)",
+    "requiredPrivilege": (
+        "string: (optional) the role an attacker must ALREADY hold, overriding "
+        "the keyword heuristic. Use 'none, permissionless' when a fresh EOA "
+        "can mount it; 'conditional: <state>' when a state precondition rather "
+        "than a role gates it; otherwise name the role(s), least-privileged "
+        "first (e.g. 'operator or owner')"),
     "executiveSummary": "string: (summary task) narrative of the engagement",
     "systemOverview": "string: (summary task) what the system does + trust model",
 }

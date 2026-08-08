@@ -7041,7 +7041,9 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
 
     rv_path = p8_dir / "report-validation.json"
     rv_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(rv_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(rv_path,
+          _stamped("report_validation", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _platform_from_scope(scope: dict | None) -> str:
@@ -7127,6 +7129,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
+        write_gas_deliverable,
     )
 
     repo: Path = args.repo.resolve()
@@ -7228,6 +7231,10 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     report_data = apply_platform_compliance(report_data, scope)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     report_data = finalize_report_hygiene(report_data, repo, output_dir)
+    # The gas pot is a SEPARATE submission on Code4rena / CodeHawks, so it also
+    # lands as its own file rather than only as a section of the security
+    # report. (#3674)
+    write_gas_deliverable(p8_dir, report_data)
     # `report.md` is the deliverable a human reads, and the docs say twice that
     # `report_write` produces it. It only appeared when the caller passed the
     # GLOBAL `--markdown`, which this subcommand's own `--help` does not list --
