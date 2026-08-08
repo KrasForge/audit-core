@@ -44,8 +44,8 @@ from audit_core.phases.p1_fingerprinting.composability_detectors import (
     _scope_paths,
 )
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+from audit_core.phases.p3_automated_triage._solparse import decl_start, strip_noncode
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
-from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _ACCUMULATOR_RE,
     _MAPPING_DECL_RE,
@@ -325,7 +325,7 @@ def _decl_match(text: str, name: str) -> re.Match[str] | None:
     """
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
         for m in rx.finditer(text):
-            if m.group(1) == name:
+            if m.group("name") == name:
                 return m
     return None
 
@@ -608,10 +608,14 @@ def run_value_flow_completeness(
                 continue
 
             m = _decl_match(text, name)
-            line = _line_of(text, m.start()) if m else 1
+            # `decl_start` skips the anchor's leading whitespace — without it
+            # the offset sits on the previous line's newline, so both the
+            # reported line and `_contract_at` come out one declaration early.
+            # (#3625)
+            at = decl_start(text, m.start()) if m else 0
+            line = _line_of(text, at) if m else 1
             sink_records.append(
-                (name, _contract_at(text, m.start() if m else 0), path, line,
-                 inflow_fns))
+                (name, _contract_at(text, at), path, line, inflow_fns))
 
     # ── template 2 facts: lock-never-cleared (stuck toggle → permanent DoS/freeze)
     # The declaration space (callable and struct/enum bodies blanked) is what the
@@ -773,12 +777,27 @@ def run_value_flow_completeness(
     # template reads function bodies, not the value-node set. (#3560)
     if not nodes_seen and not findings:
         custody = _external_custody_evidence(sources)
-        why = (
-            "this contract keeps no internal accounting state in scope; its "
-            f"value surface is external custody ({custody})"
-            if custody else
-            "no value-holding state variable was found in scope"
-        )
+        # Two different facts, and they used to be conflated into one sentence.
+        # "This contract keeps no internal accounting state in scope" is a claim
+        # about the TARGET; it is only supportable when the funnel actually saw
+        # declarations and the value-node filter rejected them all. Off a
+        # `declarationsSeen: 0` funnel it is a claim about THIS PASS wearing the
+        # target's clothes — and on the run that exposed it the claim was
+        # false: eleven accounting scalars, every one invisible because the
+        # declaration pattern demanded a visibility keyword. (#3625)
+        if not declarations_seen:
+            why = (
+                "the value-node pattern matched no declaration at all "
+                "(declarationsSeen: 0), so whether this contract keeps "
+                "accounting state is UNDETERMINED here"
+            )
+        else:
+            why = (
+                f"this contract keeps no internal accounting state in scope "
+                f"({len(declarations_seen)} declaration(s) seen, none kept)"
+            )
+        if custody:
+            why += f"; its value surface is external custody ({custody})"
         note = (
             f"value-flow completeness decided nothing: {why}. All three "
             f"negative-space templates reason about internal accounting state, "

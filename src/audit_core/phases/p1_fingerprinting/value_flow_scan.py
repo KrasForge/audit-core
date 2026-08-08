@@ -35,6 +35,10 @@ from audit_core.phases.p1_fingerprinting.control_plane_scan import (
     _enclosing_function_body,
 )
 from audit_core.phases.p1_fingerprinting.permit_semantics import enforces_deadline
+from audit_core.phases.p3_automated_triage._solparse import (
+    blank_member_bodies,
+    strip_noncode,
+)
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.3"
@@ -152,13 +156,82 @@ ACCOUNTING_VAR_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# Fee extraction: fee calculation or fee collection
+# Fee extraction: fee calculation or fee collection.
+#
+# Sixteen literal alternatives used to be the whole pattern, and none of them was
+# `commission` — the standard word for a validator's or manager's cut across
+# staking, restaking and liquid-staking. On a staking contract whose ONLY fee is
+# a commission (`commissionRate`, `commissionPaid`,
+# `commissionAvailableToRedeem`, two events and a division site),
+# `feeExtractionPoints` and `economicParams.feeRates` both came out `[]` — which
+# removes the fee-accounting bug class from the audit's attention and reads as
+# "no fees" rather than "this vocabulary was not in the list".
+#
+# The fix is not another alternative per protocol: it is to match the SHAPE.
+# `\w*[Ff]ee` and `\w*[Cc]ommission` with a suffix tail catch `validatorFee`,
+# `commissionRate` and the next protocol's spelling without an edit. The
+# explicit roots stay for the bare `fee` / `fees` forms the suffix arms cannot
+# reach. (#3632)
 FEE_PATTERN = re.compile(
-    r"\b(fee|fees|feeRate|feePercent|feeBps|protocolFee|managementFee"
-    r"|performanceFee|withdrawFee|depositFee|swapFee|flashFee"
-    r"|treasuryFee|platformFee|exitFee|entryFee)\b",
+    r"\b(fees?|[a-z]\w*[Ff]ees?\w*|[Ff]ees?[A-Z]\w*"
+    r"|commissions?\w*|[a-z]\w*[Cc]ommissions?\w*)\b",
     re.MULTILINE,
 )
+
+# Bound extraction: the CAP and THRESHOLD families.
+#
+# `economicParams.caps` and `.thresholds` were declared, never appended to, and
+# returned `[]` on every run — while `render.py` published both as report
+# sections. A reader saw a "Caps" heading with nothing under it and concluded
+# the protocol declares none, on a contract whose `maxCapMultiplier` bound is
+# load-bearing enough to be an `onlyOwner` action with its own event. (#3627)
+#
+# Morphological, not a closed identifier list. A list of known names is what
+# makes a scanner blind to the next protocol's vocabulary (#3632 is that same
+# defect one field over), so these match the SHAPE of a bound name: a `min`/
+# `max` prefix (camelCase, snake_case or SCREAMING_SNAKE) or a bound noun
+# anywhere in the name. Anchored to a numeric DECLARATION so a local, a
+# parameter or a passing mention in prose cannot contribute.
+_BOUND_DECL_RE = re.compile(
+    r"(?:^|(?<=[;{}]))\s*\b(?:u?int\d*)\s+"
+    r"(?:(?:public|private|internal|constant|immutable|override|transient)\s+)*"
+    r"(\w+)\s*(?:=[^;]*)?;",
+    re.MULTILINE,
+)
+
+#: An upper bound. `maxX` / `MAX_X` / `xCap` / `xCeiling` / `xLimit` / `xQuota`.
+CAP_NAME_PATTERN = re.compile(
+    r"^(?:max|MAX_|upper|UPPER_)"
+    r"|(?:^|[a-z0-9_])(?:[Cc]ap|CAP|[Cc]eiling|CEILING|[Ll]imit|LIMIT"
+    r"|[Qq]uota|QUOTA|[Mm]aximum|MAXIMUM)(?:$|[A-Z_0-9])",
+)
+
+#: A lower bound. `minX` / `MIN_X` / `xFloor` / `xThreshold` / `xRequired`.
+THRESHOLD_NAME_PATTERN = re.compile(
+    r"^(?:min|MIN_|lower|LOWER_)"
+    r"|(?:^|[a-z0-9_])(?:[Ff]loor|FLOOR|[Tt]hreshold|THRESHOLD|[Mm]inimum|MINIMUM"
+    r"|[Rr]equired|REQUIRED|[Rr]equirement|REQUIREMENT)(?:$|[A-Z_0-9])",
+)
+
+
+def bound_params(text: str) -> tuple[list[str], list[str]]:
+    """``(caps, thresholds)`` declared as numeric state variables in *text*. Pure.
+
+    A name matching both families (there is no such spelling in practice, but
+    ``maxMinStake`` would) is counted as a cap only, so the two lists stay
+    disjoint and a reader can add them without double-counting.
+    """
+    caps: list[str] = []
+    thresholds: list[str] = []
+    for m in _BOUND_DECL_RE.finditer(blank_member_bodies(strip_noncode(text))):
+        name = m.group(1)
+        if CAP_NAME_PATTERN.search(name):
+            if name not in caps:
+                caps.append(name)
+        elif THRESHOLD_NAME_PATTERN.search(name) and name not in thresholds:
+            thresholds.append(name)
+    return caps, thresholds
+
 
 # Fee-on-transfer detection
 FEE_ON_TRANSFER_PATTERN = re.compile(
@@ -337,10 +410,25 @@ PHANTOM_OVERFLOW_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# Division-by-zero risk: division by state variable that can be zero
+# Division-by-zero risk: division by a state variable that can be zero.
+#
+# The old pattern demanded a BARE identifier from an eleven-name list, with only
+# whitespace between the `/` and the name. A share-accounting staking contract
+# defeated it three separate ways and reported `divisionZeroRisks: []`:
+#
+#   `/ v.totalShares`              member access — `v` follows the slash
+#   `/uint256(totalGlobalShares)`  cast-wrapped — `uint256` follows the slash
+#   `/totalGlobalShares`           the `total\w+` family, spelled differently
+#
+# So: an optional numeric cast, an optional `receiver.` qualifier, and the
+# `total\w+` family instead of eleven fixed spellings of it. The name filter is
+# still a precision filter — a denominator that is any state variable is the
+# general case, and matching that would be noise — but it now filters on the
+# shape of the name rather than on a closed list. (#3632)
 DIVISION_ZERO_RISK_PATTERN = re.compile(
-    r"/\s*(totalSupply|totalShares|totalWeight|totalStaked|totalDeposits"
-    r"|totalAssets|totalDebt|length|count|numTokens|supply)",
+    r"/\s*(?:u?int\d*\s*\(\s*)?(?:\w+\s*\.\s*)?"
+    r"(total\w+|supply|length|count|num\w+|\w*[Ss]hares|\w*[Ss]upply"
+    r"|\w*[Ww]eight|\w*[Ll]iquidity|divisor|denominator)\b",
     re.MULTILINE,
 )
 
@@ -1829,6 +1917,10 @@ class _FileScanResult:
     rounding_sites: list[str] = field(default_factory=list)
     bps_constants: list[str] = field(default_factory=list)
     magic_numbers: list[str] = field(default_factory=list)
+    #: The declared upper / lower bounds — `economicParams.caps` and
+    #: `.thresholds` had no source at all before this. (#3627)
+    cap_vars: list[str] = field(default_factory=list)
+    threshold_vars: list[str] = field(default_factory=list)
     sequencer_risk: bool = False
     native_eth: bool = False
     force_sent_eth_risk: bool = False
@@ -1961,6 +2053,10 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         v = m.group(1)
         if v not in result.fee_vars:
             result.fee_vars.append(v)
+
+    # Declared bounds — the caps and thresholds p6's economic model and p2's
+    # boundary analysis both want. (#3627)
+    result.cap_vars, result.threshold_vars = bound_params(text)
 
     # Fee-on-transfer
     result.fee_on_transfer = bool(FEE_ON_TRANSFER_PATTERN.search(text))
@@ -2698,6 +2794,12 @@ def _build_economic_params(results: list[_FileScanResult]) -> EconomicParams:
         for m in r.magic_numbers:
             if m not in magic:
                 magic.append(m)
+        for c in r.cap_vars:
+            if c not in caps:
+                caps.append(c)
+        for t in r.threshold_vars:
+            if t not in thresholds:
+                thresholds.append(t)
 
     return EconomicParams(
         feeRates=fee_rates,

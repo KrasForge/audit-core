@@ -130,8 +130,15 @@ class TestCustodiedAssets:
 
 class TestArtifactShape:
     def test_empty_is_distinguishable_from_no_custody(self) -> None:
-        """"nothing was located" must not serialise as "holds no value"."""
-        empty = extract_custody([("C.sol", "contract C { uint256 x; }")])
+        """"nothing was located" must not serialise as "holds no value".
+
+        The fixture used to be `uint256 x;`, which only produced no ledger
+        because the scalar pattern demanded a visibility keyword — a bare
+        `uint256` state variable IS a scalar value holder, and reading it is the
+        point of #3625. A contract with no numeric state is the honest fixture
+        for "nothing located".
+        """
+        empty = extract_custody([("C.sol", "contract C { address owner; }")])
         assert empty["ledgers"] == []
         assert "nothing was located" in empty["summary"]["note"]
 

@@ -936,35 +936,32 @@ def _score_confidence(source: str, has_boundaries: bool) -> str:
     return "low"
 
 
-# ── pyrometer (abstract interpretation) ────────────────────────────────────
-
-
-#: How many ``.sol`` files pyrometer is run against, to bound a long run.
-_PYROMETER_FILE_CAP = 20
-
-
-def _run_pyrometer(
-    repo: Path, target: str, output_dir: Path | None,
-) -> str:
-    """Run ``pyrometer analyze`` against a Solidity file and save output."""
-    if not which("pyrometer"):
-        _log("pyrometer not found, skipping")
-        return ""
-    _log(f"pyrometer analyze {target}")
-    result = run(
-        ["pyrometer", "analyze", target],
-        cwd=repo,
-        timeout=120,
-    )
-    raw = (result.stdout or "") + (result.stderr or "")
-    # Derive the label from the whole relative path, the same scheme the Foundry
-    # path uses. ``Path(target).stem`` kept only the basename, so `src/vault/
-    # Token.sol` and `src/staking/Token.sol` both wrote `pyrometer-Token.txt`
-    # and save_raw's unconditional write_text dropped the first file's findings
-    # from the audit record. (#3187)
-    label = target.replace("/", "_").replace("\\", "_").removesuffix(".sol")
-    save_raw(output_dir, f"pyrometer-{label}", raw)
-    return raw
+# ── pyrometer ──────────────────────────────────────────────────────────────
+#
+# p1 no longer runs pyrometer. It used to, as `["pyrometer", "analyze",
+# target]` — and there is no `analyze` subcommand, so `analyze` bound to
+# <PATH>, the real file landed as a second positional, and clap rejected every
+# single invocation. The identical argv bug was found and fixed in the p3
+# wrapper (`standard_static_analyzers._run_pyrometer`); this call site was not
+# updated, so one binary had two wrappers, one correct and one permanently
+# broken, with no test tying them together.
+#
+# Correcting the argv here would have been the smaller change and the wrong
+# one, because p1 **discarded the result**: the return value was thrown away at
+# the call site, no p1 code parses `raw/pyrometer-*`, and the only parsers
+# (`parse_pyrometer_box`, `_parse_pyrometer_text`) live in p3 and are reached
+# only from the p3 path. A p1 pass with the argv fixed would have spent 20
+# files x up to 600s of real range analysis and read none of it.
+#
+# The p3 wrapper is also the *complete* one: it resolves remappings, and skips
+# with a named cause when it cannot, because pyrometer PANICS on an
+# unresolvable import (#3311, #3515). p1's duplicate had neither, so on the
+# common `@openzeppelin/…` target it would have crashed 20 times over.
+#
+# So p3 owns pyrometer, and its findings reach the audit through
+# static-analysis.json the way every other analyzer's do. The ToolSpec is
+# re-tagged to p3 alone so `tools_report` and the phase checklists stop
+# promising a p1 pass that does not exist. (#3630, was #3187/#3191)
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -994,7 +991,6 @@ def run_structural_fingerprint(
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
     has_heimdall = not skip_tools and which("heimdall")
-    has_pyrometer = not skip_tools and which("pyrometer")
 
     # Get recovered ABI from 1.3.3 for function labelling
     abi_fps = fingerprint.get("abiFingerprints", [])
@@ -1138,36 +1134,6 @@ def run_structural_fingerprint(
             )
 
         save_raw(output_dir, "foundry-structural", "\n".join(artifact_lines))
-
-    # ── pyrometer (source-level range analysis) ─────────────────────────
-    if has_pyrometer:
-        source_dirs = ["src", "contracts", "solidity"]
-        for d in source_dirs:
-            src_dir = repo / d
-            if src_dir.is_dir():
-                # sorted() before the cap: rglob yields os.scandir order, which
-                # is filesystem-dependent, so the unsorted slice analysed a
-                # different arbitrary 20 files on an ext4 laptop than in an
-                # overlayfs CI container — a range-analysis warning present in
-                # one run was absent in the other with nothing recording that
-                # anything had changed. (#3191)
-                sol_files = sorted(src_dir.rglob("*.sol"))
-                for sol_file in sol_files[:_PYROMETER_FILE_CAP]:
-                    try:
-                        rel_path = str(sol_file.relative_to(repo))
-                    except ValueError:
-                        continue
-                    _run_pyrometer(repo, rel_path, output_dir)
-                # A silently truncated target list is not a clean run — say how
-                # many files the cap dropped. (#3191)
-                dropped = len(sol_files) - _PYROMETER_FILE_CAP
-                if dropped > 0:
-                    _log(
-                        f"pyrometer: capped at {_PYROMETER_FILE_CAP} of "
-                        f"{len(sol_files)} .sol files under {d}/, "
-                        f"{dropped} not analysed"
-                    )
-                break
 
     _log(f"done: {len(results)} structural fingerprint entries")
     return results

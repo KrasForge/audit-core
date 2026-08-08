@@ -54,6 +54,12 @@ from audit_core.logic.storage_slots import (
     namespace_slot,
     opaque_slot,
 )
+from audit_core.phases.p3_automated_triage._solparse import (
+    blank_member_bodies as _blank_member_bodies,
+)
+from audit_core.phases.p3_automated_triage._solparse import (
+    brace_end as _brace_end,
+)
 from audit_core.phases.p3_automated_triage._solparse import line_of, strip_noncode
 
 PHASE = "1.7.2"
@@ -178,8 +184,8 @@ class SlotMap:
 
     ``status`` separates "the map ran and this contract holds no storage" from
     "no source reached the map at all" — the same ``empty != clean`` rule every
-    producer here follows. ``unresolved`` counts the assembly slots that stayed
-    opaque, so a consumer can tell a clean map from a partly-unread one.
+    producer here follows. ``unresolved`` counts what stayed unread, so a
+    consumer can tell a clean map from a partly-unread one.
     """
 
     contracts: tuple[ContractSlots, ...] = ()
@@ -187,8 +193,32 @@ class SlotMap:
     skippedReason: str = ""
 
     @property
+    def relativeContracts(self) -> tuple[ContractSlots, ...]:
+        """Contracts whose slot numbers are RELATIVE, not absolute. (#3629)
+
+        A base this could not read contributes an unknown number of slots
+        before the derived contract's own state, so every number below it is
+        offset by that much. On the run that exposed this the offset was 101 —
+        `storageSlotMap` said `validatorCoolDown` is slot 0 while slither's
+        `variable-order` (correctly) said 101, and the two answers shipped in
+        the same `visualizations.json`.
+        """
+        return tuple(c for c in self.contracts if c.unresolvedBases)
+
+    @property
     def unresolved(self) -> int:
-        return sum(len(c.opaque) for c in self.contracts)
+        """Everything this map could not resolve — opaque slots AND missing bases.
+
+        It used to count only the opaque assembly slots, so a map whose every
+        declared number was offset by an unread inheritance chain still
+        summarised as `unresolved: 0`. `ContractSlots.unresolvedBases` already
+        recorded the gap per contract; the summary a reader actually looks at
+        did not carry it. The field's own contract says why that is wrong:
+        "`unresolved: 0` has to mean 'every access was resolved', never 'every
+        access I chose to look at'". (#3629, #3559)
+        """
+        return sum(
+            len(c.opaque) + len(c.unresolvedBases) for c in self.contracts)
 
     @property
     def accesses(self) -> int:
@@ -200,10 +230,22 @@ class SlotMap:
             return f"symbolic slot map not built: {self.skippedReason}"
         note = (f"{self.accesses} storage access(es) across "
                 f"{len(self.contracts)} contract(s) reduced to a symbolic slot")
-        if self.unresolved:
-            note += (f"; {self.unresolved} assembly slot(s) did not reduce and are "
+        opaque = sum(len(c.opaque) for c in self.contracts)
+        if opaque:
+            note += (f"; {opaque} assembly slot(s) did not reduce and are "
                      "carried as unknown, which is a lead to confirm rather than a "
                      "clean result")
+        relative = self.relativeContracts
+        if relative:
+            bases = sorted({b for c in relative for b in c.unresolvedBases})
+            note += (
+                f"; {len(relative)} contract(s) inherit a base this could not "
+                f"read ({', '.join(bases)}), so THEIR SLOT NUMBERS ARE RELATIVE "
+                f"to the end of that base, not absolute. Do not compare them "
+                f"against an absolute layout (solc `storageLayout`, slither "
+                f"`variable-order`) or against an assembly literal without "
+                f"adding the base's own slot count"
+            )
         return note
 
     def to_dict(self) -> dict:
@@ -212,54 +254,16 @@ class SlotMap:
             "contracts": [c.to_dict() for c in self.contracts],
             "accessCount": self.accesses,
             "unresolved": self.unresolved,
+            # The summary-level answer to "can I compare these numbers against
+            # an absolute layout?". Per-contract detail is in
+            # `contracts[].unresolvedBases`. (#3629)
+            "slotsAreRelative": bool(self.relativeContracts),
             "assumptions": [KECCAK_INJECTIVITY],
             "notes": self.notes,
         }
         if self.skippedReason:
             out["skippedReason"] = self.skippedReason
         return out
-
-
-def _brace_end(text: str, open_brace: int) -> int:
-    depth = 0
-    for i in range(open_brace, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-    return len(text)
-
-
-def _blank_member_bodies(body: str) -> str:
-    """*body* with every function / struct / enum body blanked, offsets kept.
-
-    Only contract-scope declarations occupy storage. A local (``uint256 amount =
-    1;``) and a struct member (``uint256 totalAssets;``) read exactly like a
-    state variable to a line-anchored pattern, and counting either would shift
-    every following slot — the layout would then disagree with solc's and the
-    aliasing check would be reasoning about storage that does not exist.
-    """
-    keyword = re.compile(r"\b(?:function|modifier|constructor|struct|enum"
-                         r"|receive|fallback|event|error)\b")
-    out = list(body)
-    pos = 0
-    while True:
-        m = keyword.search(body, pos)
-        if m is None:
-            break
-        brace = body.find("{", m.end())
-        semi = body.find(";", m.end())
-        if brace == -1 or (semi != -1 and semi < brace):
-            pos = m.end()
-            continue
-        end = _brace_end(body, brace)
-        for i in range(brace + 1, end):
-            if out[i] != "\n":
-                out[i] = " "
-        pos = end
-    return "".join(out)
 
 
 def declared_layout(body: str) -> list[Var]:

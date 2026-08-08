@@ -6,6 +6,7 @@ import json
 import shutil
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from unittest.mock import patch as mock_patch
 
@@ -3631,6 +3632,35 @@ class TestRunAderynDecodeDegrades:
             result = run_aderyn(tmp_path, output_dir=tmp_path)
         assert result.tool == "aderyn"
         assert result.findings == []
+
+
+class TestPyrometerArgv:
+    """`pyrometer [OPTIONS] <PATH>` — there is no `analyze` subcommand.
+
+    Passing one made `analyze` bind to <PATH> and the real file land as a
+    second positional, so clap rejected every invocation while the tool was
+    still counted as a run. p1 carried the same bug for far longer because
+    nothing asserted the argv on either side; the p1 wrapper is now gone and
+    this is the guard that keeps the surviving one honest. (#3630)
+    """
+
+    def test_no_analyze_subcommand_and_the_path_is_last(self, tmp_path: Path):
+        (tmp_path / "A.sol").write_text("contract A {}")
+        seen: list[list[str]] = []
+
+        def _capture(cmd, *a, **k):
+            seen.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch(f"{MOD}.which", side_effect=lambda t: t == "pyrometer"), \
+                patch(f"{MOD}.run", side_effect=_capture):
+            run_pyrometer(tmp_path, ["A.sol"], output_dir=tmp_path)
+
+        assert seen, "pyrometer was never invoked"
+        for cmd in seen:
+            assert cmd[0] == "pyrometer"
+            assert "analyze" not in cmd
+            assert cmd[-1].endswith(".sol")
 
 
 class TestNoTargetRunIsNotClean:
