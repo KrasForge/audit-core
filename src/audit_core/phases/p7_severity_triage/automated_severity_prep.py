@@ -1397,6 +1397,7 @@ def run_automated_severity_prep(
     prior_findings: list[dict] | None = None,
     economic_paths: dict | None = None,
     engagement: str = "",
+    manual_findings: dict | None = None,
 ) -> SeverityPrep:
     """Phase 7A orchestrator — run all automated severity prep modules.
 
@@ -1425,6 +1426,32 @@ def run_automated_severity_prep(
                 (f.get("id") or f.get("candidateId")) == cid for f in findings
             ):
                 findings.append(c)
+
+    # ...and the p4 findings p6 never promoted to a candidate.
+    #
+    # 7C already reads this third source (#3290: "a manual finding is the MOST
+    # trustworthy input this phase has — a human confirmed it"), and 7A did
+    # not, so 7B could not either: its input is 7A's output. A confirmed p4
+    # finding p6 built no PoC for reached the graded ledger with no impact
+    # category, no access level, no platform rubric, no confidence score and no
+    # calibration row — and #3444's decision task then asked an agent to "weigh
+    # the 7A prep + 7B calibration signals" across thirteen nulls.
+    #
+    # The findings this hits are not a random sample. They are the
+    # trusted-admin, centralization, upgrade-safety and dead-state class:
+    # exactly the ones that correctly ship without a runnable exploit, and
+    # therefore exactly the ones whose grade rests on a written rationale
+    # rather than on a measurement. p6 PoC promotion was an implicit
+    # precondition for being calibrated at all. (#3668)
+    seen_ids = {str(f.get("id") or f.get("candidateId") or "") for f in findings}
+    seen_source_ids = {str(f.get("sourceId") or "") for f in findings if f.get("sourceId")}
+    for mf in (manual_findings or {}).get("findings") or []:
+        if not isinstance(mf, dict):
+            continue
+        mid = str(mf.get("id") or "")
+        if mid and mid not in seen_ids and mid not in seen_source_ids:
+            findings.append(mf)
+            seen_ids.add(mid)
 
     # 7A.1
     _log("── 7A.1 Impact Categorisation ──")

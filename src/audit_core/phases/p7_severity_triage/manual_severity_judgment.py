@@ -592,6 +592,13 @@ def assign_severity(
                 capitalRequired=econ_data.get("capitalRequired", ""),
                 repeatable=bool(econ_data.get("repeatable", False)),
                 scalesWithTVL=bool(econ_data.get("scalesWithTVL", False)),
+                # The determinacy markers, or the booleans above become a
+                # verdict they were never entitled to be. #3439 and #3492 fixed
+                # this in `validated-findings.json` and neither survived the
+                # copy, because the target dataclass had nowhere to put them.
+                # (#3667)
+                determined=bool(econ_data.get("determined", False)),
+                outcome=str(econ_data.get("outcome", "") or ""),
                 notes=econ_data.get("notes", ""),
             )
 

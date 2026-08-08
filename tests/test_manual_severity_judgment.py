@@ -1780,3 +1780,83 @@ class TestInfoIsInformational:
     def test_the_ordinary_tiers_are_unchanged(self):
         assert _ladder_rank("critical") > _ladder_rank("high")
         assert _ladder_rank("low") > _ladder_rank("informational")
+
+
+# ── #3667: the determinacy markers did not survive the p6 -> p7C copy ───────
+
+
+def test_triaged_economics_carries_the_determinacy_markers():
+    """#3439 added `determined` and #3492 added `outcome` so an unresolved
+    profitability screen could not read as a measured "not profitable". Both
+    hold in `validated-findings.json` and NEITHER survived the copy, because
+    `TriagedEconomics` had nowhere to put them -- so `triaged-findings.json`,
+    which p8, p9, p10 and `sarif` all consume, emitted the bare
+    `profitable: false` those two issues were filed to eliminate, on the
+    flagship PoC-verified drain among others. (#3667)"""
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        assign_severity,
+    )
+
+    tfs = assign_severity(
+        {"findings": []}, {"findings": []},
+        {"findings": [{
+            "id": "CAND-001",
+            "economics": {
+                "profitable": False, "determined": False, "outcome": "",
+                "capitalRequired": "unknown",
+                "notes": "profitability is undetermined",
+            },
+        }]},
+    )
+    tf = next(t for t in tfs if t.id == "CAND-001")
+    from dataclasses import asdict
+
+    assert tf.economics.determined is False
+    assert "determined" in asdict(tf.economics)
+    assert "outcome" in asdict(tf.economics)
+
+
+def test_a_measured_screen_carries_its_outcome():
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        assign_severity,
+    )
+
+    tfs = assign_severity(
+        {"findings": []}, {"findings": []},
+        {"findings": [{
+            "id": "CAND-002",
+            "economics": {"profitable": True, "determined": True,
+                          "outcome": "profitable-theft"},
+        }]},
+    )
+    tf = next(t for t in tfs if t.id == "CAND-002")
+    assert tf.economics.determined is True
+    assert tf.economics.outcome == "profitable-theft"
+
+
+def test_the_confidence_fallback_no_longer_reads_a_disclaimer_as_a_verdict():
+    """`confidence._economic_score` has a fallback for artifacts lacking
+    `determined` that reads `capitalRequired` / `notes` as evidence of
+    assessment -- and both are non-empty on a triaged block, so it returned
+    "assessed, not profitable". That is #3492 exactly: the sentence disclaiming
+    the verdict was the thing that made it count as one. (#3667)"""
+    from audit_core.confidence import _economic_score
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        assign_severity,
+    )
+
+    tf = assign_severity(
+        {"findings": []}, {"findings": []},
+        {"findings": [{
+            "id": "CAND-001",
+            "economics": {
+                "profitable": False, "determined": False,
+                "capitalRequired": "unknown",
+                "notes": "profitability is undetermined",
+            },
+        }]},
+    )[0]
+    from dataclasses import asdict
+
+    score, assessed = _economic_score({"economics": asdict(tf.economics)})
+    assert assessed is False

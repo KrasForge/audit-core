@@ -17,7 +17,12 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.exploit_chaining import are_complementary, rich_tokens, severity_rank
+from audit_core.exploit_chaining import (
+    MAX_CHAIN_STEPS,
+    corpus_terms,
+    locus_tokens,
+    severity_rank,
+)
 from audit_core.models import (
     ChainDetection,
     ConditionAnnotation,
@@ -222,10 +227,25 @@ def suggest_severity(
 
 def _extract_code_tokens(finding: dict) -> set[str]:
     """Meaningful code-reference tokens — delegates to the shared
-    ``exploit_chaining.rich_tokens`` (len>3, non-stopword, non-numeric) so 7B
-    chain detection agrees with p6.7 instead of chaining on stopword overlap
-    like ``transfer``/``balance``."""
-    return rich_tokens(finding)
+    ``exploit_chaining.locus_tokens``.
+
+    This used to call ``rich_tokens``, whose substrate includes ``rootCause``,
+    ``title`` and ``preconditions`` — auditor narrative. Combined with a
+    one-shared-token edge predicate that linked 625 of 630 pairs on a
+    single-file target: the top tokens by frequency were `never`, `that`,
+    `with`, `holds`, `only`, `cannot`, `while`, `once`, `every`, `from`. A
+    stopword blacklist cannot enumerate English; the locus substrate keys on
+    code references and an identifier shape instead. (#3666)
+    """
+    return locus_tokens(finding)
+
+
+#: A component larger than this is a detection failure, not a chain.
+#: `exploit_chaining` has `MAX_CHAIN_STEPS = 6` for exactly this reason and 7B
+#: had no cap at all, so a degenerate all-pairs graph produced 36-member
+#: "chains" whose rationales each named the same 36 ids in a rotated order.
+#: (#3666)
+_MAX_CHAIN_MEMBERS = MAX_CHAIN_STEPS
 
 
 # ── Chained-severity math ────────────────────────────────────────────────
@@ -395,6 +415,12 @@ def detect_chains(
     code_tokens: dict[str, set[str]] = {}
     for fid, f in finding_map.items():
         code_tokens[fid] = _extract_code_tokens(f)
+    # Drop the protocol's own vocabulary before comparing. On a single-file
+    # target every finding shares it by construction, so it carries no
+    # information about whether two findings touch the same code. (#3666)
+    common = corpus_terms(code_tokens)
+    if common:
+        code_tokens = {fid: toks - common for fid, toks in code_tokens.items()}
 
     # Extract classifications
     classifications: dict[str, str] = {}
@@ -412,25 +438,47 @@ def detect_chains(
     # Detect chains for each finding
     for cf in calibration_findings:
         my_tokens = code_tokens.get(cf.findingId, set())
-        my_cls = classifications.get(cf.findingId, "")
         chained_with: list[str] = []
 
         for other_cf in calibration_findings:
             if other_cf.findingId == cf.findingId:
                 continue
             other_tokens = code_tokens.get(other_cf.findingId, set())
-            other_cls = classifications.get(other_cf.findingId, "")
 
-            # Signal 1: Shared root function / contract
-            shared_roots = bool(my_tokens and other_tokens and (my_tokens & other_tokens))
-
-            # Signal 2: Complementary classifications (shared capability→impact
-            # table with phase 6.7).
-            complementary = are_complementary(my_cls, other_cls)
-
-            if shared_roots or complementary:
+            # A shared code LOCUS, and nothing else, forms an edge.
+            #
+            # This was `shared_roots or complementary`, which made 7B strictly
+            # more permissive than the shared core it is supposed to agree
+            # with: `chainable()` (#1152) requires a shared token for ANY edge,
+            # precisely because "the pair alone, with no shared locus, would
+            # chain unrelated findings into spurious Critical exploits". The
+            # capability->impact table still governs the SEVERITY math below
+            # (`_FUND_STATE_CLASSIFICATIONS`, `_is_permissionless_loss`); it no
+            # longer manufactures the link it then escalates.
+            #
+            # One shared token is enough AFTER corpus-term removal, and that is
+            # where the scale-awareness lives: on a single-file target the
+            # protocol's own vocabulary is in every finding and is filtered out
+            # above, so a token that survives is specific by construction. On a
+            # two-finding set there is no frequency to measure and no
+            # degeneracy to prevent, which is why the threshold is not simply
+            # raised. (#3666)
+            shared = my_tokens & other_tokens
+            if shared:
                 if other_cf.findingId not in chained_with:
                     chained_with.append(other_cf.findingId)
+
+        # A component this large is the all-pairs degeneracy, not a chain.
+        # Reported as no chain rather than as a 36-member one: a chain signal
+        # that fires on everything carries no information, and it fails in the
+        # severity-INFLATING direction. (#3666)
+        if len(chained_with) > _MAX_CHAIN_MEMBERS:
+            _log(
+                f"{cf.findingId}: {len(chained_with)} chain links exceeds the "
+                f"{_MAX_CHAIN_MEMBERS}-member cap, so the component is treated "
+                f"as a detection failure rather than a chain"
+            )
+            chained_with = []
 
         if chained_with:
             # Build finding dicts carrying the suggested severity, then run the
