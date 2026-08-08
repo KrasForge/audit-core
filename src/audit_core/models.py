@@ -4667,6 +4667,9 @@ class ExploitCandidate:
     privilegeFlag: str = "unknown"
     suggestedClassification: str = ""
     pocScaffoldPath: str = ""
+    #: A hand-authored PoC bound to this candidate, which wins over the
+    #: generated scaffold wherever a PoC path is read. (#3608)
+    pocPath: str = ""
     economicsTemplate: EconomicsTemplate = field(default_factory=EconomicsTemplate)
     # Phase 4 → Phase 6 promotion annotations (from exploit-candidates.json).
     # ``promoted`` marks a candidate the auditor explicitly promoted; the
@@ -5922,6 +5925,14 @@ class SeverityPrepFinding:
 @dataclass
 class SeverityPrep(_Artefact):
     findings: list[SeverityPrepFinding] = field(default_factory=list)
+    #: Records `is_gradeable` refused, complete and machine-readable. The
+    #: refusal used to exist only as English inside `coverageLimitations`, with
+    #: the id list truncated at 8 — so 17 of 25 ids were unrecoverable from the
+    #: artefact by any reader, and `severity_triage` could not honour the
+    #: decision even in principle. It re-admitted all 25 and graded them Medium,
+    #: which is the 22% inflation #3448 exists to stop, one phase downstream.
+    #: `{"id": ..., "reason": ...}`. (#3609)
+    notGraded: list[dict] = field(default_factory=list)
     #: What the grading below could not take account of: an unknown platform
     #: (so no rubric ran), or a classification outside the impact table. Both
     #: used to be INFO log lines, and a run that graded 101 findings against no
@@ -6738,6 +6749,12 @@ class ReviewExploitCandidate:
     severity: str = ""
     attackPath: str = ""
     readyForPoc: bool = False
+    #: A PoC the auditor wrote somewhere in the target's own test tree, bound to
+    #: this finding. `pocScaffoldPath` has exactly one writer — the scaffold
+    #: generator — and on Foundry it always ends in `.scaffold`, so a
+    #: hand-authored suite had no route to `poc.verified` at all: not a CLI
+    #: flag, not an MCP argument, not an artefact field. (#3608)
+    pocPath: str = ""
 
 
 @dataclass

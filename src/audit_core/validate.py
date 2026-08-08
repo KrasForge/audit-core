@@ -29,7 +29,10 @@ from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
 
-from audit_core.exploit_chaining import canonical_severity
+from audit_core.exploit_chaining import (
+    OFF_LADDER_LABELS,
+    canonical_severity,
+)
 from audit_core.init import PHASE_DIRS
 
 
@@ -466,6 +469,16 @@ _ANALYZER_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
 # validator error, and a false alarm costs an auditor as much as a miss. (#2470)
 _REPORT_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
 
+# A label that is legitimate but is not a TIER. The enum above was the only
+# place in the codebase that had not been told these exist, so a clean Code4rena
+# run failed its own validator 192 times — 180 of them on labels audit-core's
+# own producers wrote (`severity_triage` maps sub-Medium to `qa` there by
+# construction) and 11 on the `undetermined` the p5 orphan-violation path emits.
+# A gate that fails 192 times on a clean run trains its users to stop reading
+# it. Sourced from the one declaration, so this cannot drift from the write-side
+# gate again. (#3610, #1188)
+_LADDER_OR_OFF_LADDER = _REPORT_SEVERITIES | OFF_LADDER_LABELS
+
 
 def _check_findings_ledger(
     data: object,
@@ -523,7 +536,7 @@ def _check_findings_ledger(
         # not graded it yet — so only a *filled* one is held to the ladder.
         raw_sev = str(row.get("severity") or "").strip()
         sev = canonical_severity(raw_sev)
-        if sev and sev not in _REPORT_SEVERITIES:
+        if sev and sev not in _LADDER_OR_OFF_LADDER:
             issues.append(ValidationIssue(
                 "error", rel, f"{where}.severity",
                 f"invalid severity {row['severity']!r}",
@@ -548,7 +561,7 @@ def _check_findings_ledger(
         if check_final_severity:
             raw_final = str(row.get("finalSeverity") or "").strip()
             final = canonical_severity(raw_final)
-            if final and final not in _REPORT_SEVERITIES:
+            if final and final not in _LADDER_OR_OFF_LADDER:
                 issues.append(ValidationIssue(
                     "error", rel, f"{where}.finalSeverity",
                     f"invalid finalSeverity {row['finalSeverity']!r}",

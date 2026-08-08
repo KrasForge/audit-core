@@ -25,7 +25,7 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
-from audit_core.exploit_chaining import canonical_severity
+from audit_core.exploit_chaining import OFF_LADDER_LABELS, canonical_severity
 from audit_core.models import (
     SeverityDecisionApplyResult,
     SeverityDecisionTask,
@@ -34,6 +34,24 @@ from audit_core.models import (
 from audit_core.runner import log
 
 PHASE = "7C-proposals"
+
+#: Labels that are a GRADE. The ladder plus the off-ladder labels
+#: `severity_triage` writes itself on Code4rena / CodeHawks / Sherlock.
+GRADEABLE_LABELS: frozenset[str] = frozenset({
+    "critical", "high", "medium", "low", "informational",
+}) | OFF_LADDER_LABELS
+
+#: Labels that are a VERDICT about the record rather than a grade, mapped to the
+#: `recordKind` value that means the same thing. `TriagedFinding` already
+#: carries `recordKind` and `duplicateOf`, and `mark_duplicates` sets them —
+#: two representations of one state, one of them off-ladder, is what produced
+#: 140 of the 192 errors a clean run raised against its own validator. (#3610)
+VERDICT_LABELS: dict[str, str] = {
+    "duplicate": "duplicate",
+    "not-a-finding": "not-a-finding",
+    "not a finding": "not-a-finding",
+    "invalid-finding": "not-a-finding",
+}
 
 _SCHEMA_HINT: dict[str, str] = {
     "finalSeverity": "string: Critical | High | Medium | Low | Info",
@@ -49,6 +67,27 @@ _INSTRUCTIONS = (
     "carrying findingId; either may be wrapped under a \"proposals\" key. "
     "This is a proposal the auditor confirms. They own the accountable grade."
 )
+
+
+def schema_hint(platform: str = "") -> dict[str, str]:
+    """The proposal schema, with `finalSeverity` from the PLATFORM's tiers.
+
+    The hardcoded "Critical | High | Medium | Low | Info" offered a Low tier
+    Code4rena does not have and omitted the QA label the framework itself
+    writes there. (#3610)
+    """
+    from audit_core.severity_rubrics import tiers_for
+
+    hint = dict(_SCHEMA_HINT)
+    tiers = tiers_for(platform or "default")
+    if tiers:
+        hint["finalSeverity"] = (
+            "string: " + " | ".join(tiers)
+            + ". Or a record verdict rather than a grade: "
+            + " | ".join(sorted(set(VERDICT_LABELS.values())))
+            + ", which is written to recordKind and leaves severity blank"
+        )
+    return hint
 
 
 def _log(msg: str) -> None:
@@ -73,6 +112,7 @@ def prepare_severity_decision_tasks(
     severity_calibration: dict,
     *,
     triaged_findings: dict | None = None,
+    platform: str = "",
     output_dir: Path | None = None,
 ) -> dict:
     """Prepare severity-decision tasks (posture-B *prepare* step). Deterministic,
@@ -142,7 +182,8 @@ def prepare_severity_decision_tasks(
         )
     _log(note)
     result = SeverityDecisionTasks(
-        tasks=tasks, taskCount=len(tasks), schemaHint=dict(_SCHEMA_HINT), notes=note,
+        tasks=tasks, taskCount=len(tasks),
+        schemaHint=schema_hint(platform), notes=note,
     )
     if output_dir is not None:
         out = output_dir / "severity-decision-tasks.json"
@@ -307,7 +348,30 @@ def apply_severity_decisions(
         # existing in the first place. (#3446)
         if "finalSeverity" in set_keys:
             graded = canonical_severity(str(f.get("finalSeverity") or ""))
-            if graded:
+            verdict = VERDICT_LABELS.get(graded, "")
+            if verdict:
+                # `duplicate` and `not-a-finding` are VERDICTS about a record,
+                # not tiers, and `TriagedFinding` already carries `recordKind`
+                # and `duplicateOf` for exactly that. They reached `severity`
+                # only because this apply path accepted any string — 140 of the
+                # 192 errors a clean Code4rena run raised against its own
+                # validator were two representations of one state, one of them
+                # off-ladder. Route them to the field that means it. (#3610)
+                f["recordKind"] = verdict
+                f["severity"] = ""
+                set_keys.extend(["recordKind", "severity"])
+            elif graded and graded not in GRADEABLE_LABELS:
+                # `add_finding` raises on an unmatched label and names the
+                # accepted set; this writer of the same field accepted anything.
+                # Two writers, one strict and one entirely permissive, is how a
+                # value that appears nowhere in `src/` reached the artefact.
+                raise ValueError(
+                    f"finalSeverity {f.get('finalSeverity')!r} for {fid} is not "
+                    f"a severity. Accepted: "
+                    + ", ".join(sorted(GRADEABLE_LABELS))
+                    + "; or a record verdict: "
+                    + ", ".join(sorted(VERDICT_LABELS)))
+            elif graded:
                 f["severity"] = graded
                 set_keys.append("severity")
         if set_keys:

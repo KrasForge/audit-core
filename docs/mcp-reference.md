@@ -304,7 +304,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `add_finding` | 4C: Record a manual-review finding, writes `findings.json` |
 | `add_suspicious_site` | 4C: Record a suspicious code site, writes `suspicious-sites.json` |
 | `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json` |
-| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json` |
+| `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json`. `pocPath` binds a PoC you wrote yourself, anywhere in the target's test tree |
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
