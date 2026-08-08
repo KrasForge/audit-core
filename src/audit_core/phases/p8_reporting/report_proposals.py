@@ -24,6 +24,11 @@ import json
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.handshake import (
+    reconciliation_note,
+    task_count,
+    unanswered,
+)
 from audit_core.models import (
     ReportWriteupApplyResult,
     ReportWriteupTask,
@@ -241,19 +246,70 @@ def apply_report_writeups(
         if f is None:
             skipped.append({"id": rid, "reason": "unknown report finding id"})
             continue
-        filled = []
+        # A field 8A copied verbatim from an upstream artefact is not the
+        # auditor's Phase-8 prose, and the blank-only rule made it permanently
+        # unreachable: `description` is always seeded from the p4 finding, so
+        # it was filled 0 times across 57 findings while this tool reported
+        # `skipped: 0` — and it carried 105 of the report's 200 em dashes, the
+        # one field the ste-plain-writing pass could not touch. Same contract
+        # as `generatedSummaryFields` above: machine-seeded loses to an
+        # authored draft, genuine auditor prose does not. (#3623)
+        seeded = set(f.get("seededFields") or [])
+        filled, retained = [], []
         for key in _FINDING_FIELDS:
-            if fields.get(key) and not f.get(key):
+            if not fields.get(key):
+                continue
+            if not f.get(key) or key in seeded:
                 f[key] = fields[key]
                 filled.append(key)
+                seeded.discard(key)
+            else:
+                # Declined, and SAID so. Collapsing this into nothing made a
+                # finding where 5 of 7 fields filled indistinguishable from one
+                # where all 7 did.
+                retained.append(key)
+        f["seededFields"] = sorted(seeded)
+        row = {"id": rid, "filledFields": filled}
+        if retained:
+            row["retainedFields"] = retained
         if filled:
-            applied.append({"id": rid, "filledFields": filled})
+            applied.append(row)
         else:
-            skipped.append({"id": rid, "reason": "no blank fields to fill"})
+            skipped.append({
+                "id": rid,
+                "reason": (
+                    "every proposed field already carries authored prose "
+                    f"({', '.join(retained)})" if retained
+                    else "no blank fields to fill"
+                ),
+                "retainedFields": retained,
+            })
 
+    tasks = task_count(output_dir, "report-writeup-tasks.json")
+    left = unanswered(tasks, len(props))
+    retained_rows = [
+        r for r in (applied + skipped) if r.get("retainedFields")]
     notes = (f"applied prose to {len(applied)} item(s); {len(skipped)} skipped")
+    if retained_rows:
+        # A decline is a coverage fact about the shipped prose, so it goes in
+        # the headline rather than only in the rows. (#3623)
+        kept: dict[str, int] = {}
+        for r in retained_rows:
+            for key in r["retainedFields"]:
+                kept[key] = kept.get(key, 0) + 1
+        notes += (
+            f". {len(retained_rows)} finding(s) kept prose this pass did not "
+            f"overwrite ("
+            + ", ".join(f"{k} x{n}" for k, n in sorted(kept.items()))
+            + "); that text was NOT authored in Phase 8"
+        )
+    reconciled = reconciliation_note(
+        tasks, len(props), noun="report-writeup task", subject="finding")
+    if reconciled:
+        notes += f". {reconciled}"
     _log(notes)
     result = ReportWriteupApplyResult(
+        taskCount=tasks, unansweredCount=left, retainedCount=len(retained_rows),
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
         proposals=props,
     )

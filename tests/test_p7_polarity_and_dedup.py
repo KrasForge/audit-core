@@ -195,7 +195,13 @@ class TestClaimContradiction:
         ]
         assert contradictions(records) == []
 
-    def test_validate_reports_it_as_an_error(self, tmp_path):
+    def test_validate_reports_it(self, tmp_path):
+        """As a WARNING. #3535's own framing is "reports the pair, decides
+        nothing", and errors are for things that block: shipped as an error it
+        fired 38 times out of 50 on a clean run, so the one true positive sat
+        39 lines down a list of noise and the gate stopped being read. The pair
+        is still surfaced; the severity now matches what the check knows.
+        (#3618)"""
         import json
 
         from audit_core.validate import validate_audit_output
@@ -204,14 +210,9 @@ class TestClaimContradiction:
         (p7 / "triaged-findings.json").write_text(
             json.dumps({"findings": self._pair()}))
         result = validate_audit_output(tmp_path)
-        errors = [
-            i for i in result["issues"]
-            if i["severity"] == "error" and "asserts safety" in i["message"]
-        ]
-        assert errors, (
-            "a false refutation deletes a real bug AND supplies a reason not to "
-            "look again, so it is an error, not a warning"
-        )
+        hits = [i for i in result["issues"] if "asserts safety" in i["message"]]
+        assert hits, "the contradicting pair must still be surfaced"
+        assert all(i["severity"] == "warning" for i in hits)
 
 
 # ── #3536 — locus first, title text as a tiebreaker ────────────────────

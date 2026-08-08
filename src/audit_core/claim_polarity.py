@@ -49,6 +49,29 @@ SAFETY_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: "Unreachable" is not a safety word on its own. In a CDP or vault audit it is
+#: most often the IMPACT: an unreachable payout path, unreachable collateral, an
+#: unreachable liquidation. "This code path is unreachable, so the bug cannot
+#: happen" and "the withdrawal path is unreachable, so the funds are stuck" are
+#: opposite polarities, and the regex saw one token. `CAND-079`'s "the collateral
+#: tokens are unreachable through any code path" is the STATEMENT OF THE BUG and
+#: was read as a claim that the protocol is safe. (#3618)
+_IMPACT_CONTEXT_RE = re.compile(
+    r"\b(?:funds?|collateral|tokens?|assets?|ether|eth|balances?|deposits?|"
+    r"rewards?|payouts?|withdrawals?|redemptions?|liquidations?|fees?|"
+    r"stuck|locked|frozen|trapped|bricked|lost|strand(?:ed)?|"
+    r"never (?:paid|called|executed|liquidated))\b",
+    re.IGNORECASE,
+)
+
+#: The claim words for which :data:`_IMPACT_CONTEXT_RE` is consulted. The rest
+#: ("not a bug", "false positive", "proven safe") are unambiguous whatever they
+#: sit beside.
+_AMBIGUOUS_CLAIM_RE = re.compile(
+    r"un-?reachable|not reachable|cannot be reached|never reached",
+    re.IGNORECASE,
+)
+
 #: A hedge in front of the claim turns it into a question, not an assertion.
 _HEDGE_RE = re.compile(
     r"\b(?:may|might|could|possibly|perhaps|unclear|unsure|appears?|seems?|"
@@ -79,6 +102,29 @@ _LOCUS_RE = re.compile(
 #: the contradicting pair in the report named the same function and no file.
 _FUNCTION_RE = re.compile(r"[`'\"]?\b([a-z_]\w{3,})\s*\(\s*\)?[`'\"]?")
 
+#: Identifiers this regex matches that are NOT a locus. `address(0)` is a cast;
+#: `recipient)` inside a sentence is a variable. On a 57-finding CDP protocol
+#: almost every record mentions `address(...)` somewhere in eight prose fields,
+#: so any two of them "shared a locus" and the lint fired 38 times out of 50 —
+#: 49 of the 50 errors on that clean run were false positives, and the one true
+#: one sat 39 lines down the list. A locus that cannot be a declared function is
+#: not a locus. (#3618)
+_NOT_A_LOCUS = frozenset({
+    # Solidity casts and builtins the regex reads as calls.
+    "address", "payable", "bool", "bytes", "string", "uint", "int",
+    "keccak256", "sha256", "ripemd160", "ecrecover", "addmod", "mulmod",
+    "require", "assert", "revert", "emit", "return", "type", "this", "super",
+    "new", "delete", "selfdestruct", "blockhash", "gasleft", "abi",
+    # Words a sentence puts before "(" that name a parameter, not a function.
+    "recipient", "sender", "caller", "owner", "amount", "value", "token",
+    "account", "user", "attacker", "victim", "params", "args", "data",
+    "index", "count", "total", "result", "reason", "case", "example",
+    "note", "step", "line", "above", "below", "here", "them", "these",
+    "which", "that", "this_", "when", "then", "with", "from", "into",
+})
+#: `uint256(` / `bytes32(` / `int128(` — a sized cast, same class as `address(`.
+_SIZED_TYPE_RE = re.compile(r"^(?:u?int|bytes)\d+$")
+
 
 def asserts_safety(text: str) -> str:
     """The safety claim *text* makes, or ``""``. Pure.
@@ -91,7 +137,13 @@ def asserts_safety(text: str) -> str:
         before = blob[max(0, m.start() - _HEDGE_WINDOW):m.start()]
         if _HEDGE_RE.search(before):
             continue
-        return blob[max(0, m.start() - 60):m.end() + 40].strip()
+        window = blob[max(0, m.start() - 60):m.end() + 40].strip()
+        # An "unreachable" sitting next to value language is the impact, not a
+        # safety claim. (#3618)
+        if (_AMBIGUOUS_CLAIM_RE.search(m.group(0))
+                and _IMPACT_CONTEXT_RE.search(window)):
+            continue
+        return window
     return ""
 
 
@@ -111,15 +163,28 @@ def _loci(rec: dict) -> set[str]:
     return out
 
 
-def _prose_loci(rec: dict) -> set[str]:
+def _prose_loci(rec: dict, text: str | None = None) -> set[str]:
     """Function names the record's own prose puts in scope.
 
     A refutation frequently names only the function ("``calculateReturn`` is
     unreachable") and carries no locus field at all, which is precisely the
     record this lint has to be able to read.
+
+    *text*, when given, restricts the scan to that span — the claim's own
+    window. A locus that merely appears somewhere in the same eight-field blob
+    is not the locus the claim is about, and scanning the whole blob is what
+    made two unrelated findings "share" `address`. (#3618)
     """
-    blob = " ".join(str(rec.get(k) or "") for k in _PROSE_FIELDS)
-    return {m.group(1).lower() for m in _FUNCTION_RE.finditer(blob)}
+    blob = (
+        text if text is not None
+        else " ".join(str(rec.get(k) or "") for k in _PROSE_FIELDS)
+    )
+    return {
+        name for name in (
+            m.group(1).lower() for m in _FUNCTION_RE.finditer(blob)
+        )
+        if name not in _NOT_A_LOCUS and not _SIZED_TYPE_RE.match(name)
+    }
 
 
 def poc_backed_loci(records: object) -> dict[str, list[str]]:
@@ -163,7 +228,9 @@ def safety_claims(records: object) -> list[dict]:
             "id": str(rec.get("id") or rec.get("findingId")
                       or rec.get("conclusionId") or ""),
             "claim": claim,
-            "loci": sorted(_loci(rec) | _prose_loci(rec)),
+            # Prose loci from the CLAIM's window only; declared locus fields
+            # are structured and stay whole-record. (#3618)
+            "loci": sorted(_loci(rec) | _prose_loci(rec, claim)),
         })
     return out
 

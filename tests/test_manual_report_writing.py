@@ -13,6 +13,7 @@ from audit_core.models import (
 from audit_core.phases.p8_reporting.manual_report_writing import (
     _extract_informationals,
     annotate_disputes,
+    apply_platform_compliance,
     apply_platform_format,
     build_chained_exploits,
     build_submission_order,
@@ -535,17 +536,21 @@ class TestApplyPlatformFormat:
         assert fmt == "markdown-generic"
 
     def test_c4_missing_poc_high(self):
-        findings = [ReportFinding(id="H-01", severity="Critical", poc="")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
-        assert "[C4]" in findings[0].platformNotes
+        report = {"findings": [{"id": "H-01", "severity": "Critical", "poc": ""}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_C4)
+        assert any("[C4]" in n for n in out["findings"][0]["complianceNotes"])
 
     def test_cantina_format_and_tag(self):
         # Cantina maps to its own format and is tagged [Cantina], not [C4] (#1209)
-        findings = [ReportFinding(id="H-01", severity="Critical", poc="")]
-        findings, fmt = apply_platform_format(findings, {"platform": "cantina"})
+        _, fmt = apply_platform_format(
+            [ReportFinding(id="H-01", severity="Critical", poc="")],
+            {"platform": "cantina"})
         assert fmt == "markdown-cantina"
-        assert "[Cantina]" in findings[0].platformNotes
-        assert "[C4]" not in findings[0].platformNotes
+        report = {"findings": [{"id": "H-01", "severity": "Critical", "poc": ""}]}
+        notes = apply_platform_compliance(
+            report, {"platform": "cantina"})["findings"][0]["complianceNotes"]
+        assert any("[Cantina]" in n for n in notes)
+        assert not any("[C4]" in n for n in notes)
 
     def test_codehawks_and_hats_formats(self):
         for platform, expected in (("codehawks", "markdown-codehawks"),
@@ -554,29 +559,33 @@ class TestApplyPlatformFormat:
             assert fmt == expected
 
     def test_c4_has_poc_no_warning(self):
-        findings = [ReportFinding(id="H-01", severity="High", poc="test()")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
-        assert "[C4]" not in (findings[0].platformNotes or "")
+        report = {"findings": [{"id": "H-01", "severity": "High", "poc": "test()"}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_C4)
+        assert out["findings"][0]["complianceNotes"] == []
 
     def test_sherlock_missing_scenario(self):
-        findings = [ReportFinding(id="H-01", severity="High", attackScenario="")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_SHERLOCK)
-        assert "[Sherlock]" in findings[0].platformNotes
+        report = {"findings": [{"id": "H-01", "severity": "High",
+                                "attackScenario": ""}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_SHERLOCK)
+        assert any("[Sherlock]" in n for n in out["findings"][0]["complianceNotes"])
 
     def test_immunefi_missing_poc(self):
-        findings = [ReportFinding(id="H-01", severity="High", poc="")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_IMMUNEFI)
-        assert "[Immunefi]" in findings[0].platformNotes
+        report = {"findings": [{"id": "H-01", "severity": "High", "poc": ""}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_IMMUNEFI)
+        assert any("[Immunefi]" in n for n in out["findings"][0]["complianceNotes"])
 
     def test_immunefi_no_dollar_impact(self):
-        findings = [ReportFinding(id="H-01", severity="High", poc="test", impact="Users lose funds")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_IMMUNEFI)
-        assert "dollar amount" in findings[0].platformNotes.lower()
+        report = {"findings": [{"id": "H-01", "severity": "High", "poc": "test",
+                                "impact": "Users lose funds"}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_IMMUNEFI)
+        notes = " ".join(out["findings"][0]["complianceNotes"]).lower()
+        assert "dollar amount" in notes
 
     def test_preserves_existing_notes(self):
-        findings = [ReportFinding(id="H-01", severity="High", poc="", platformNotes="existing note")]
-        findings, _ = apply_platform_format(findings, SAMPLE_SCOPE_C4)
-        assert "existing note" in findings[0].platformNotes
+        report = {"findings": [{"id": "H-01", "severity": "High", "poc": "",
+                                "platformNotes": "existing note"}]}
+        out = apply_platform_compliance(report, SAMPLE_SCOPE_C4)
+        assert out["findings"][0]["platformNotes"] == "existing note"
 
     def test_empty_findings(self):
         findings, fmt = apply_platform_format([], SAMPLE_SCOPE_C4)
@@ -1508,12 +1517,13 @@ def test_codehawks_and_hats_get_platform_notes():
     apply_platform_format special-cased only c4/cantina/sherlock/immunefi, so
     their findings carried no platform guidance. (#2204)"""
     for platform, tag in (("codehawks", "CodeHawks"), ("hats", "Hats")):
-        findings, fmt = apply_platform_format(
-            [ReportFinding(id="H-01", severity="high")],
-            {"engagement": {"platform": platform}},
-        )
+        scope = {"engagement": {"platform": platform}}
+        _, fmt = apply_platform_format(
+            [ReportFinding(id="H-01", severity="high")], scope)
         assert fmt == f"markdown-{platform}"
-        assert tag in findings[0].platformNotes
+        out = apply_platform_compliance(
+            {"findings": [{"id": "H-01", "severity": "high"}]}, scope)
+        assert any(tag in n for n in out["findings"][0]["complianceNotes"])
 
 
 class TestRenderedFindingsCountUp:

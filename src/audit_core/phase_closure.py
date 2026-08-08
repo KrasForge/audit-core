@@ -335,6 +335,7 @@ def record_run(
     *,
     via: str = "",
     status: str = "ran",
+    reason: str = "",
 ) -> None:
     """Record that *tool* is accounted for. No-op for an ungated core utility.
 
@@ -360,6 +361,9 @@ def record_run(
         entry = {"phase": TOOL_PHASE[key], "status": status, "at": _now()}
         if via:
             entry["via"] = via
+        # Only on a non-clean status: a reason beside "ran" is noise. (#3617)
+        if reason and status != "ran":
+            entry["reason"] = str(reason)
         data["runs"][key] = entry
         _save(output_dir, data)
 

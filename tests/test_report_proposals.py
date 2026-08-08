@@ -131,8 +131,16 @@ def test_apply_finding_skips_when_no_blank_fields():
     assert f["recommendation"] == "r"
     assert f["impact"] == "i"
     assert res["apply"]["appliedCount"] == 0
+    # The skip now names the fields it declined. Collapsing them into nothing
+    # is how `description` came out un-authored on all 57 findings of a run
+    # this tool reported as a clean apply. (#3623)
     assert res["apply"]["skipped"][0] == {
-        "id": "H-01", "reason": "no blank fields to fill"}
+        "id": "H-01",
+        "reason": ("every proposed field already carries authored prose "
+                   "(impact, recommendation)"),
+        "retainedFields": ["impact", "recommendation"],
+    }
+    assert res["apply"]["retainedCount"] == 1
 
 
 # ── #2207 — hygiene must not depend on which tool wrote report.json last ─

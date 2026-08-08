@@ -26,6 +26,11 @@ from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.exploit_chaining import OFF_LADDER_LABELS, canonical_severity
+from audit_core.handshake import (
+    reconciliation_note,
+    task_count,
+    unanswered,
+)
 from audit_core.models import (
     SeverityDecisionApplyResult,
     SeverityDecisionTask,
@@ -396,8 +401,15 @@ def apply_severity_decisions(
             f"a correction was requested and discarded. Re-submit with "
             f"correctionReason to record it with provenance"
         )
+    tasks = task_count(output_dir, "severity-decision-tasks.json")
+    left = unanswered(tasks, len(props))
+    reconciled = reconciliation_note(
+        tasks, len(props), noun="severity-decision task", subject="finding")
+    if reconciled:
+        notes += f". {reconciled}"
     _log(notes)
     result = SeverityDecisionApplyResult(
+        taskCount=tasks, unansweredCount=left,
         applied=applied, skipped=skipped, appliedCount=len(applied),
         refusedCount=len(refused), notes=notes,
         proposals=props,

@@ -24,6 +24,7 @@ from audit_core.models import (
     PackagingWarning,
     PlatformComplianceCheck,
     ReportValidation,
+    SectionStyle,
 )
 from audit_core.phases.p8_reporting.platform import (
     is_known_platform,
@@ -338,6 +339,131 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
             ))
 
     _log(f"packaging check produced {len(warnings)} warnings")
+    return warnings
+
+
+#: The glyph itself, built with chr() so the repo's own AI-tell guard does
+#: not flag the one checker whose job is to count it.
+_EM_DASH = chr(0x2014)
+
+#: A section this small cannot support a density comparison — one em dash in a
+#: 40-word heading block is noise, not a skipped pass.
+_STYLE_MIN_WORDS = 250
+
+#: How far above the document's own mean a section's em-dash density has to sit
+#: before it reads as "the prose pass did not run here". Deliberately generous:
+#: the measured failure had one section at 2.7/1000 and every other at 0.0.
+_STYLE_OUTLIER_FACTOR = 3.0
+
+
+def measure_section_style(markdown: str) -> list[SectionStyle]:
+    """Split ``report.md`` on ``^## `` and measure each section's em-dash use.
+
+    A coverage signal, not a score. The ste-plain-writing pass was attested and
+    never measured, and the way it failed was localised: one section held 200 em
+    dashes and every other held 0, in a document reported as fully rewritten. A
+    whole-file number cannot see that; a per-section comparison against the
+    document's own mean can, and it needs no threshold tuning because the
+    baseline is the report itself.
+
+    Never a pass/fail on the linter score. The skill's own measurement found the
+    draft that scored −74% read worse than the one that scored −49%, so a score
+    target would make the report worse and still not detect a skipped
+    section. (#3623)
+    """
+    text = str(markdown or "")
+    if not text.strip():
+        return []
+    parts = re.split(r"(?m)^(## .*)$", text)
+    rows: list[tuple[str, str]] = [("PREAMBLE", parts[0])]
+    rows += [
+        (parts[i].strip().lstrip("# ").strip(), parts[i + 1])
+        for i in range(1, len(parts) - 1, 2)
+    ]
+
+    measured: list[SectionStyle] = []
+    for name, body in rows:
+        words = len(body.split())
+        if not words:
+            continue
+        dashes = body.count(_EM_DASH)
+        measured.append(SectionStyle(
+            section=name, words=words, emDashes=dashes,
+            density=round(dashes * 1000.0 / words, 2),
+        ))
+    if not measured:
+        return []
+
+    total_words = sum(s.words for s in measured)
+    total_dashes = sum(s.emDashes for s in measured)
+    for s in measured:
+        if s.words < _STYLE_MIN_WORDS or not s.emDashes:
+            continue
+        # Compared against the REST of the document, not the whole. The failure
+        # this exists to catch is one section holding every em dash, and such a
+        # section drags the whole-document mean up towards its own value — on
+        # the measured run the ratio came out at 2.5x when the true contrast
+        # was 182/1000 against 0.
+        rest_words = total_words - s.words
+        rest_dashes = total_dashes - s.emDashes
+        rest = (rest_dashes * 1000.0 / rest_words) if rest_words else 0.0
+        if not rest_words:
+            continue  # a one-section document has nothing to compare against
+        # A document with a uniformly high density is a style choice, not a
+        # skipped section; only a section that stands out against the rest is
+        # evidence.
+        if rest > 0 and s.density < rest * _STYLE_OUTLIER_FACTOR:
+            continue
+        s.outlierNote = (
+            f"{s.emDashes} em dash(es) in {s.words} words "
+            f"({s.density}/1000) against {round(rest, 2)}/1000 across the rest "
+            f"of the report. That is the shape of a prose pass that did not "
+            f"reach this section. Coverage, not a score: re-read it, do not "
+            f"chase a number"
+        )
+    return measured
+
+
+def check_traceability_pocs(authored_report: dict | None) -> list[PackagingWarning]:
+    """8B.3b — no traceability row may name an unimplemented scaffold as a PoC.
+
+    The ship-gate #3614 got past. 8A's ``_poc_to_text`` honoured #3532's
+    scaffold guard and 8C's ``build_traceability`` did not, so 57 of 57 rows on
+    one run named an ``Exploit_CAND_*.t.sol.scaffold`` as that finding's proof
+    while the finding bodies — correctly — carried no PoC at all. Nothing
+    compared the two, in this phase or in ``validate``.
+
+    Reads the authored ``report.json``, which 8B already receives, so a re-run
+    after 8C catches a stale traceability table before the report ships.
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        is_scaffold_poc,
+    )
+
+    warnings: list[PackagingWarning] = []
+    for row in ((authored_report or {}).get("traceability") or []):
+        if not isinstance(row, dict):
+            continue
+        named = next(
+            (str(row.get(k) or "") for k in ("pocFile", "pocCommand")
+             if str(row.get(k) or "") and is_scaffold_poc(str(row.get(k) or ""))),
+            "",
+        )
+        if named:
+            warnings.append(PackagingWarning(
+                assignedId=str(row.get("findingId") or ""),
+                mistake="scaffold-poc-in-traceability",
+                details=(
+                    f"Traceability names an unimplemented PoC scaffold "
+                    f"({named}) as this finding's proof. A scaffold is a "
+                    f"reservation, not evidence"
+                ),
+            ))
+    if warnings:
+        _log(
+            f"WARNING: {len(warnings)} traceability row(s) name an "
+            f"unimplemented scaffold as a PoC"
+        )
     return warnings
 
 
@@ -769,6 +895,16 @@ def _findings_to_validate(
     return merged
 
 
+def _read_report_markdown(output_dir: Path | None) -> str:
+    """``report.md`` as text, or ``""`` when 8C has not written it yet. (#3623)"""
+    if output_dir is None:
+        return ""
+    try:
+        return (Path(output_dir) / "report.md").read_text(errors="replace")
+    except OSError:
+        return ""
+
+
 def run_semi_automated_report_validation(
     repo: Path,
     report_prep: dict,
@@ -795,6 +931,7 @@ def run_semi_automated_report_validation(
     # 8B.3
     _log("── 8B.3 Packaging Mistake Detection ──")
     packaging = detect_packaging_mistakes(pre_filled)
+    packaging += check_traceability_pocs(authored_report)
 
     # 8B.4
     _log("── 8B.4 Platform Compliance Check ──")
@@ -812,12 +949,30 @@ def run_semi_automated_report_validation(
         pre_filled, triaged_findings, threat_model or {}, id_map=id_map,
     )
 
+    # 8B.6 — prose coverage. `report.md` is written by 8C, so this measures
+    # nothing on the first pass through and everything on a re-run, which is
+    # the pass where a skipped section would otherwise ship. (#3623)
+    _log("── 8B.6 Prose Coverage ──")
+    style = measure_section_style(_read_report_markdown(output_dir))
+    outliers = [s for s in style if s.outlierNote]
+    if outliers:
+        _log(
+            f"WARNING: {len(outliers)} section(s) of report.md carry an em-dash "
+            f"density far above the document's own mean: "
+            + ", ".join(f"{s.section} ({s.density}/1000)" for s in outliers)
+            + ". The ste-plain-writing pass may not have reached them"
+        )
+    elif style:
+        _log(f"prose coverage measured across {len(style)} section(s); "
+             f"no section stands out against the report's own mean")
+
     result = ReportValidation(
         hardeningFlags=hardening,
         completenessChecks=completeness,
         packagingWarnings=packaging,
         platformCompliance=compliance,
         disputePrep=disputes,
+        styleCoverage=style,
     )
 
     if output_dir:

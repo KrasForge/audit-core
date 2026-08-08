@@ -26,6 +26,7 @@
       "poc": "",
       "recommendation": "",
       "platformNotes": "",
+      "complianceNotes": [],
       "disputeStatus": "none | disputed | resolved",
       "disputeNotes": "",
       "findingId": "",
@@ -33,6 +34,7 @@
       "cwe": "",
       "swc": "",
       "status": "open | confirmed | acknowledged",
+      "seededFields": [],
       "mergedFrom": []
     }
   ],
@@ -47,6 +49,7 @@
       "sourceId": "",
       "pocFile": "",
       "pocCommand": "",
+      "pocStatus": "present | none | none (unimplemented scaffold)",
       "invariantViolated": "",
       "monitorRef": ""
     }

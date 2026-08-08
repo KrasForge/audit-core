@@ -6908,7 +6908,14 @@ def _cmd_coverage(args: argparse.Namespace) -> None:
 
     cov_path = p8_dir / "coverage.json"
     cov_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(cov_path, dashboard.to_dict(), markdown=getattr(args, "markdown", False))
+    # Outward-facing: `coverage.md` ships beside `report.md`. (#3621)
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
+    )
+
+    clean = finalize_report_hygiene(
+        dashboard.to_dict(), repo=repo, output_dir=output_dir)
+    _emit(cov_path, dict(clean), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_report_validation(args: argparse.Namespace) -> None:
@@ -7036,6 +7043,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         merge_embargo_into_report,
     )
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        apply_platform_compliance,
         finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
@@ -7132,6 +7140,12 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         None, "disclosure.json",
     )
     report_data = merge_embargo_into_report(report_data, disclosure_plan or None)
+    # 8C.3 compliance runs HERE, not inside the rebuild: the platform's
+    # submission requirements are a property of the merged document the client
+    # receives, and the rebuild's `poc` is blank whenever p6 left scaffolds
+    # (#3532), which flagged all 13 Highs as missing a PoC each of them had.
+    # (#3616)
+    report_data = apply_platform_compliance(report_data, scope)
     # relativize machine-local paths + redact secrets before the report ships (#1967)
     report_data = finalize_report_hygiene(report_data, repo, output_dir)
     # `report.md` is the deliverable a human reads, and the docs say twice that
