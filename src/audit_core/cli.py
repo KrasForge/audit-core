@@ -6027,7 +6027,10 @@ def _cmd_exploit_frontier(args: argparse.Namespace) -> None:
     )
     result = run_exploit_frontier(
         chains or None, ledger or None, validated or None)
-    _emit(p6_dir / "exploit-frontier.json",
+    # p7: #3546 moved the tool to where ranking belongs and its output
+    # directory stayed in p6. Its INPUTS stay p6 by design -- p7 ranks what p6
+    # measured. (#3548)
+    _emit(output_dir / "p7_severity_triage" / "exploit-frontier.json",
           _stamped("exploit_frontier", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
 
@@ -6087,8 +6090,9 @@ def _cmd_economic_optimum(args: argparse.Namespace) -> None:
     )
     result = run_economic_portfolio(
         ledger or None, capital_budget_usd=args.capital_usd)
-    _emit(p6_dir / "economic-optimum.json", result.to_dict(),
-          markdown=getattr(args, "markdown", False))
+    # p7 with the tool (#3546); reads p6's ledger, which is the point. (#3548)
+    _emit(output_dir / "p7_severity_triage" / "economic-optimum.json",
+          result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_erc_compliance(args: argparse.Namespace) -> None:
@@ -6222,15 +6226,19 @@ def _cmd_economic_paths(args: argparse.Namespace) -> None:
     )
     findings = _findings_list(validated)
 
+    # p2 with the tool (#3545): it used to write into p6, so a run that stopped
+    # after p2 grew a `p6_exploit_development/` directory holding one file.
+    # (#3548)
+    p2_dir = output_dir / "p2_threat_modeling"
     result = run_economic_paths(
         value_flow or None,
         fingerprint or None,
         config or None,
         findings or None,
-        output_dir=p6_dir,
+        output_dir=p2_dir,
     )
 
-    out_path = p6_dir / "economic-attack-paths.json"
+    out_path = p2_dir / "economic-attack-paths.json"
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
@@ -6702,8 +6710,11 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
 
     # Phase-6.8 economic attack paths (optional): a finding a profitable path
     # rests on is chain-corroborated for the 7B escalation.
+    # p2 since #3545 moved the tool; the p6 fallback keeps an audit-output
+    # written before that readable. (#3548)
     economic_paths = _load_json(
-        None, p6_dir / "economic-attack-paths.json", None,
+        None, output_dir / "p2_threat_modeling" / "economic-attack-paths.json",
+        p6_dir / "economic-attack-paths.json",
         "economic-attack-paths.json",
     )
 
