@@ -256,6 +256,7 @@ def categorise_impact(
     findings: list[dict],
     threat_model: dict | None = None,
     limitations: list[str] | None = None,
+    not_graded: list[dict] | None = None,
 ) -> list[SeverityPrepFinding]:
     """7A.1 — Map each finding's classification to impact category + typical severity.
 
@@ -276,7 +277,19 @@ def categorise_impact(
         # Grading them inflated the headline count by 22% with records whose
         # entire content was an identifier. Carried, counted, not graded. (#3448)
         if not is_gradeable(finding):
-            leads.append(str(finding.get("id") or finding.get("candidateId") or ""))
+            lead_id = str(finding.get("id") or finding.get("candidateId") or "")
+            leads.append(lead_id)
+            # The COMPLETE set, on the artefact, so the decision survives the
+            # phase boundary. The prose note below truncates at 8 and is for a
+            # human. (#3609)
+            if not_graded is not None:
+                not_graded.append({
+                    "id": lead_id,
+                    "reason": (
+                        f"lead-shaped source "
+                        f"({finding.get('sourcePhase') or 'unknown'}) with no "
+                        f"classification, root cause or impact to grade"),
+                })
             continue
         classification = (finding.get("classification") or
                           finding.get("suggestedClassification") or "").lower().strip()
@@ -1418,8 +1431,9 @@ def run_automated_severity_prep(
     # Feed the threat model so impact is floored by the value/actor at risk, not
     # anchored to PoC presence. (#1964/#1273)
     limitations: list[str] = []
+    not_graded: list[dict] = []
     prep_findings = categorise_impact(
-        findings, threat_model, limitations)
+        findings, threat_model, limitations, not_graded)
 
     # 7A.1b — corroborate `chainable` against Phase-6.8 economic attack paths:
     # a finding a profitable path rests on is chain-corroborated. (#1176)
@@ -1449,7 +1463,8 @@ def run_automated_severity_prep(
     lookup_platform_rubric(prep_findings, scope, limitations)
 
     result = SeverityPrep(
-        findings=prep_findings, coverageLimitations=limitations)
+        findings=prep_findings, coverageLimitations=limitations,
+        notGraded=not_graded)
 
     if output_dir:
         import json

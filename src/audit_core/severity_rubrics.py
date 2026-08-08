@@ -60,6 +60,22 @@ def severity(impact: str, likelihood: str, *, platform: str = "default") -> str:
     return matrix.get(key, "Medium")
 
 
+def tiers_for(platform: str = "default") -> list[str]:
+    """Every distinct severity label *platform*'s matrix can emit. (#3610)
+
+    The apply tool's schema hint hardcoded "Critical | High | Medium | Low |
+    Info" — which on a Code4rena run offers a Low tier that platform does not
+    have and omits the QA label the framework itself writes. `severity_prep`
+    got this right in the same run ("Code4rena: no Critical tier, so top
+    severity is High"); the hint contradicted it.
+    """
+    matrix = rubric_for(platform).get("matrix") or {}
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+             "informational": 4, "info": 4, "qa": 5, "invalid": 6, "gas": 7}
+    seen = {str(v).strip() for v in matrix.values() if str(v).strip()}
+    return sorted(seen, key=lambda s: (order.get(s.lower(), 9), s.lower()))
+
+
 def as_grid(platform: str = "default") -> list[dict]:
     """The rubric as a flat, renderable grid of ``{impact, likelihood, severity}``."""
     matrix = rubric_for(platform)["matrix"]

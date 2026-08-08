@@ -6345,8 +6345,14 @@ def _cmd_severity_decisions_prepare(args: argparse.Namespace) -> None:
     # addressable by hand. Union its ids in. (#3444)
     tf = _load_json(None, p7_dir / "triaged-findings.json", None,
                     "triaged-findings.json")
+    scope = _load_json(None, output_dir / "p0_scoping" / "scope.json", None,
+                       "scope.json") or {}
+    platform = str(
+        (scope.get("engagement") or {}).get("platform")
+        or scope.get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
-        sp or {}, sc or {}, triaged_findings=tf or None, output_dir=p7_dir)
+        sp or {}, sc or {}, triaged_findings=tf or None, platform=platform,
+        output_dir=p7_dir)
     _emit(p7_dir / "severity-decision-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -7637,6 +7643,7 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         severity=args.severity,
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
+        pocPath=getattr(args, "poc_path", None),
     )
     _emit_recorded(p4 / "exploit-candidates.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
@@ -12360,6 +12367,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc.add_argument("--attack-path", type=str, required=True, dest="attack_path")
     p_pc.add_argument("--lane", type=str, default=None)
     p_pc.add_argument("--ready-for-poc", action="store_true", default=None, dest="ready_for_poc")
+    p_pc.add_argument(
+        "--poc-path", type=str, default=None, dest="poc_path",
+        help="A PoC you wrote yourself, anywhere in the target's test tree. It "
+             "wins over the generated scaffold wherever a PoC path is read, "
+             "and is the only route by which a hand-authored suite reaches "
+             "poc.verified",
+    )
     p_pc.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",

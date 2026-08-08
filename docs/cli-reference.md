@@ -236,7 +236,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `add-finding` | `adf` | Record a manual finding, writes `findings.json` (`--title`/`--severity`/`--description` required) |
 | `add-suspicious-site` | `ass` | Record a suspicious code site to revisit, writes `suspicious-sites.json` |
 | `add-untested-invariant` | `aui` | Record an untested invariant, writes `untested-invariants.json` |
-| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` |
+| `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself) |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue, writes `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
 | `surface-sweep` | `ssw` | Every downstream consequence per attacker-controlled/privileged entrypoint, writes `surface-sweep.json` |

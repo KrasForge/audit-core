@@ -90,8 +90,13 @@ MECHANISM_VOCAB: dict[str, tuple[str, ...]] = {
         "gas limit", "out of gas", "dos", "griefing",
     ),
     "access-control": (
+        # NOT a bare "permission": even on a word boundary it matches
+        # "permissionless", which is the word for the ABSENCE of access
+        # control, and it fired on the finding that says a function has none.
+        # (#3611)
         "access control", "missing check", "unauthorized", "unauthorised",
-        "permission", "only owner", "onlyowner", "role", "privilege",
+        "permission check", "permissioned", "only owner", "onlyowner",
+        "role", "privilege",
     ),
     "rounding": (
         "rounding", "precision", "truncat", "dust", "off by one", "off-by-one",
@@ -114,8 +119,10 @@ MECHANISM_VOCAB: dict[str, tuple[str, ...]] = {
         "constructor",
     ),
     "storage-layout": (
-        "storage layout", "slot collision", "storage collision", "gap",
-        "delegatecall",
+        # NOT a bare "gap": it is an ordinary English word, and it matched "the
+        # gap and who loses" in a fee narrative. A storage gap is spelled. (#3611)
+        "storage layout", "slot collision", "storage collision", "storage gap",
+        "__gap", "delegatecall",
     ),
     "accounting": (
         "accounting", "balance", "ledger", "supply", "solvency", "underflow",
@@ -154,20 +161,54 @@ def _normalise(text: str) -> str:
     return _INTRAWORD_HYPHEN.sub("", text.lower())
 
 
+#: How much of a finding's prose is signature material. `description` is the
+#: lane's full multi-thousand-word narrative, and over 3,600 characters of DeFi
+#: writing the union of matched terms grows without bound: 26 of 41 clusters
+#: exceeded `MAX_CLUSTER_MECHANISMS`. A 3,600-character blob is not a
+#: signature. (#3611)
+MECHANISM_SCORE_CHARS = 400
+
+
+def _term_re(form: str) -> re.Pattern[str]:
+    """A word-boundary matcher for one vocabulary form. Cached. (#3611)"""
+    cached = _TERM_RE_CACHE.get(form)
+    if cached is None:
+        norm = _normalise(form)
+        # Leading boundary always; trailing boundary only for a form that ends
+        # in a word character, so a deliberate stem ("reentran", "truncat",
+        # "manipulat") still matches its inflections.
+        lead = r"\b" if norm[:1].isalnum() or norm[:1] == "_" else ""
+        cached = re.compile(lead + re.escape(norm))
+        _TERM_RE_CACHE[form] = cached
+    return cached
+
+
+_TERM_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
 def mechanism_signature(*texts: str) -> frozenset[str]:
     """Canonical mechanism terms present in ``texts``.
 
     Pure. An empty signature means "no mechanism term recognised", which is
     treated as *compatible with anything* downstream — the honest default, since
     an unrecognised wording is not evidence that two findings differ.
+
+    Matching is on a WORD BOUNDARY and over a bounded field. Bare substring
+    matching over the whole narrative made the axis noise, and because
+    `_Cluster.accepts` REQUIRES a non-empty intersection when both sides are
+    non-empty, the noise decided merges: `cei` matched "re**cei**ves",
+    `sequence` matched "con**sequence**", `gap` matched "the gap and who loses",
+    `permission` matched "**permission**less" — the word for the ABSENCE of
+    access control. Two write-ups of the same bug, at the same file, line and
+    function, got disjoint signatures and were emitted as two clusters. (#3611)
     """
-    blob = _normalise(" ".join(t for t in texts if t))
+    blob = _normalise(" ".join(t[:MECHANISM_SCORE_CHARS] for t in texts if t))
     if not blob:
         return frozenset()
     found = {
         mech
         for mech, forms in MECHANISM_VOCAB.items()
-        if any(_normalise(form) in blob for form in forms)
+        if any(_term_re(form).search(blob) for form in forms)
     }
     return frozenset(found)
 
@@ -635,6 +676,18 @@ def _annotate_findings(findings_path: Path, result: dict) -> None:
                 "convergence": c["convergence"],
                 "foundByLanes": c["foundByLanes"],
                 "refutationRecommended": c["refutationRecommended"],
+                # The producer's own caveat, on the row every downstream reader
+                # actually opens. `lane-convergence.json` self-flagged 26 of 41
+                # clusters `degenerate` with a correct note, and not one of the
+                # 106 finding rows carried the key — so p6 promotion and p7
+                # ranking saw `convergence: 5` on a cluster the producer said is
+                # a clustering artefact, and the caveat existed only for someone
+                # who opens the other file and joins by hand. (#3611)
+                "degenerate": bool(c.get("degenerate")),
+                # `convergence` is read as independent-lane AGREEMENT. On a
+                # degenerate cluster it is co-location, so the number the
+                # producer does not stand behind is not published as one.
+                **({"convergence": 0} if c.get("degenerate") else {}),
             }
     with artifact_lock(findings_path):
         try:

@@ -409,6 +409,19 @@ def assign_severity(
         if isinstance(pf, dict):
             prep_map[pf.get("findingId", "")] = pf
 
+    # 7A's coverage DECISION, not an advisory. `is_gradeable` refused these
+    # records and the refusal used to reach this module only as English prose in
+    # `coverageLimitations` truncated at 8 ids — so all 25 were re-admitted and
+    # graded Medium by the default path, which is #3448's 22% inflation
+    # reappearing one phase downstream. Marked, never dropped: they arrive with
+    # `recordKind: "lead"`, which `TriagedFindings.realFindings` already
+    # excludes and which leaves `severity` blank the way `property-held` and
+    # `scaffold-artifact` do. (#3609)
+    not_graded: dict[str, str] = {}
+    for row in severity_prep.get("notGraded") or []:
+        if isinstance(row, dict) and str(row.get("id") or "").strip():
+            not_graded[str(row["id"]).strip()] = str(row.get("reason") or "")
+
     cal_map: dict[str, dict] = {}
     for cf in severity_calibration.get("findings") or []:
         if isinstance(cf, dict):
@@ -480,7 +493,7 @@ def assign_severity(
     for vf in records:
         fid = vf.get("id", "") or vf.get("candidateId", "")
         title = vf.get("title", "")
-        kind = _record_kind(vf)
+        kind = "lead" if fid in not_graded else _record_kind(vf)
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
 
@@ -507,7 +520,11 @@ def assign_severity(
         # and applying it to a property that HELD, or to a generated harness
         # path, is what let a passing invariant land in the severity artefact
         # as a Medium. Blank, not "info": the grade does not apply. (#3534)
-        if kind in ("property-held", "scaffold-artifact"):
+        # A LEAD is the same category of non-defect: 7A refused to grade it
+        # because it carries no classification, root cause or impact, and the
+        # default "Medium" is the fallback for a finding whose signals were
+        # thin, not for a record with no content. (#3609)
+        if kind in ("property-held", "scaffold-artifact", "lead"):
             severity = heuristic = ""
 
         # Confidence: prefer the calibrated band (#1301) that compounds
@@ -543,7 +560,7 @@ def assign_severity(
         tf = TriagedFinding(
             id=fid,
             title=title,
-            recordKind=_record_kind(vf),
+            recordKind=kind,
             severity=severity,
             suggestedSeverity=heuristic,
             confidence=confidence,

@@ -522,18 +522,31 @@ class TestTheGradedLedgerIsChecked:
 
     def _run(self, tmp_path, findings):
         p7 = tmp_path / "p7_severity_triage"
-        p7.mkdir(parents=True)
+        p7.mkdir(parents=True, exist_ok=True)
         (p7 / "triaged-findings.json").write_text(
             json.dumps({"findings": findings}))
         return validate_audit_output(tmp_path)
 
     def test_an_offladder_severity_errors(self, tmp_path):
-        # `undetermined` errors in a p4 row; it travelled one phase and became
-        # invisible.
-        res = self._run(tmp_path, [{"id": "F-1", "severity": "undetermined"}])
+        """A label no producer writes is still an error."""
+        res = self._run(tmp_path, [{"id": "F-1", "severity": "spicy"}])
         assert any("invalid severity" in i["message"]
                    and "triaged-findings" in i["artefact"]
                    for i in res["issues"])
+
+    def test_a_label_the_framework_itself_writes_is_accepted(self, tmp_path):
+        """#3610 — `severity_triage` maps sub-Medium to `qa` on Code4rena and
+        CodeHawks and to `invalid` on Sherlock, by construction; the p5
+        orphan-violation path writes `undetermined` for a counterexample the
+        harness graded with nothing. This enum was the only place in the
+        codebase that had not been told they exist, so a clean Code4rena run
+        failed its own validator 192 times — 180 of them on its own output. A
+        gate that fails that often on a clean run stops being read."""
+        for label in ("qa", "gas", "invalid", "undetermined"):
+            res = self._run(tmp_path, [{"id": "F-1", "severity": label}])
+            assert not any(
+                "invalid severity" in i["message"] for i in res["issues"]
+            ), label
 
     def test_an_offladder_final_severity_errors(self, tmp_path):
         res = self._run(tmp_path, [{"id": "F-1", "finalSeverity": "spicy"}])

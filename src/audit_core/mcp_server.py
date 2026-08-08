@@ -4281,6 +4281,7 @@ async def promote_to_exploit_candidate(
     attackPath: str,
     lane: str | None = None,
     readyForPoc: bool | None = None,
+    pocPath: str | None = None,
     lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -4288,6 +4289,11 @@ async def promote_to_exploit_candidate(
     """Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 
     Marks a finding as ready for Phase 6 PoC construction.
+
+    pocPath binds a PoC you wrote yourself — anywhere in the target's test tree
+    — to this finding. It wins over the generated scaffold everywhere a PoC path
+    is read, which is the only route by which a hand-authored suite can reach
+    `poc.verified`.
 
     Under `lane_shard`, `findingId` may be the shard-local key (`L-002`) of a
     finding the same lane recorded: the global id does not exist until
@@ -4310,6 +4316,7 @@ async def promote_to_exploit_candidate(
         severity=severity,
         attackPath=attackPath,
         readyForPoc=readyForPoc,
+        pocPath=pocPath,
     )
     return await _recorded(
         p4 / "exploit-candidates.json", result.to_dict(), lane_shard, ctx)
@@ -6296,8 +6303,15 @@ async def prepare_severity_decisions(
     # `apply` matches against triaged-findings.json, so a record that reached
     # the graded ledger by another route got no task. Union its ids in. (#3444)
     tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    # The schema hint's `finalSeverity` list comes from the ENGAGEMENT's rubric.
+    # Hardcoded, it offered a Low tier Code4rena does not have and omitted the
+    # QA label the framework itself writes there. (#3610)
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    platform = str(
+        ((scope or {}).get("engagement") or {}).get("platform")
+        or (scope or {}).get("platform") or "").strip().lower()
     result = prepare_severity_decision_tasks(
-        sp, sc, triaged_findings=tf or None, output_dir=p7)
+        sp, sc, triaged_findings=tf or None, platform=platform, output_dir=p7)
     return await _write_and_return(p7 / "severity-decision-tasks.json", result, ctx)
 
 

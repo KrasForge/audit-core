@@ -52,7 +52,11 @@ from pathlib import Path
 from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
-from audit_core.exploit_chaining import SEVERITY_ALIASES, canonical_severity
+from audit_core.exploit_chaining import (
+    OFF_LADDER_LABELS,
+    SEVERITY_ALIASES,
+    canonical_severity,
+)
 from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
@@ -390,7 +394,9 @@ _SEVERITY_LADDER: tuple[str, ...] = (
 
 #: Off-ladder labels a lane may legitimately record: they are NOT tiers, and
 #: promoting them onto the ladder would be worse than leaving them visible.
-_OFF_LADDER: frozenset[str] = frozenset({"qa", "gas", "invalid", "undetermined"})
+#: Re-exported from the one declaration so the write-side gate and `validate`'s
+#: read-side one cannot drift again. (#3610)
+_OFF_LADDER: frozenset[str] = OFF_LADDER_LABELS
 
 
 def _validated_severity(severity: str | None) -> str | None:
@@ -689,6 +695,7 @@ def _promote_to_exploit_candidate_locked(
     severity: str | None = None,
     attackPath: str | None = None,
     readyForPoc: bool | None = None,
+    pocPath: str | None = None,
 ) -> ReviewExploitCandidates:
     """Append an exploit candidate to ``exploit-candidates.json``.
 
@@ -702,6 +709,9 @@ def _promote_to_exploit_candidate_locked(
         "findingId": findingId, "lane": lane, "title": title,
         "severity": _validated_severity(severity),
         "attackPath": attackPath, "readyForPoc": readyForPoc,
+        # The one route by which a PoC the framework did not generate can be
+        # bound to a finding. (#3608)
+        "pocPath": pocPath,
     }
 
     # Idempotency: never promote the same findingId twice — update in place.
