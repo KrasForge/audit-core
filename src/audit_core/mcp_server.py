@@ -3456,7 +3456,13 @@ async def process_defect_scan(
     existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
     data = fold_into_static_analysis(
         existing,
-        scan_repo(r, readiness=readiness, business_logic_review=blr),
+        # `output_dir` anchors the provenance rows at the run's REAL output dir.
+        # #3586 added `provenance_path` for exactly this and neither caller
+        # passed it, so the `audit-output/p0_scoping/intake.json` fallback was
+        # the only branch any run took — and with the sibling default (#3509)
+        # that path resolves to nothing from either root. (#3652)
+        scan_repo(r, readiness=readiness, business_logic_review=blr,
+                  output_dir=o),
     )
     return await _write_and_return(sa_path, data, ctx)
 
@@ -9342,16 +9348,34 @@ def _groups_exposing(name: str) -> list[str]:
     return [*out, "all"]
 
 
-def _gate_output_root(arguments: dict) -> Path | None:
+def _gate_output_root(
+    arguments: dict, *, allow_output_only: bool = False,
+) -> Path | None:
     """The audit-output root a tool call will write under, or ``None``.
 
     Resolved from the call's own arguments with the same rule the tools use, so
     the gate reads the ledger the tool is about to write to. A call with no
     resolvable repo is left alone — it will fail on its own terms, and a
     bookkeeping check must not be the thing that reports it.
+
+    *allow_output_only* falls back to a bare ``output_dir``. That reasoning
+    above is right for the ORDER gate, which must not block a call it cannot
+    place; it is wrong for the RECORDER, which is bookkeeping about a call that
+    already succeeded. `detector_benchmark` scores every detector against the
+    built-in labeled corpus, so it correctly has no ``repo`` — and was
+    therefore the one phase-gated MCP tool that could never be recorded, while
+    the same tool recorded normally through the CLI. `phase_status` showed a p3
+    tool open after it ran, the gate held p4, and the operator's exits were a
+    re-run or a false N/A. (#3651)
     """
     repo = arguments.get("repo")
     if not isinstance(repo, str) or not repo:
+        out = arguments.get("output_dir")
+        if allow_output_only and isinstance(out, str) and out:
+            try:
+                return Path(out).expanduser().resolve()
+            except (OSError, ValueError):
+                return None
         return None
     try:
         return _resolve(repo, arguments.get("output_dir"))[1]
@@ -9384,7 +9408,7 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     key = canonical_tool(name)
     if key is None:
         return
-    output_dir = _gate_output_root(arguments)
+    output_dir = _gate_output_root(arguments, allow_output_only=True)
     if output_dir is None:
         return
     # An analyzer whose own runs failed does not account for the tool: the phase

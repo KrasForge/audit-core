@@ -3586,6 +3586,14 @@ class ConfirmedLead:
     detector: str = ""
     file: str = ""
     line: int = 0
+    #: The source finding's severity, carried through the promotion. This is
+    #: the field phase 4 sorts its queue on, and the promotion dropped it: 261
+    #: of 261 confirmed leads arrived with no severity, so the "risk-ordered"
+    #: queue was in whatever order the merge produced. The ranking information
+    #: was in the row all along, in `matchesRiskCluster` and the prose reason —
+    #: it just never reached the field the consumer reads. Empty means the
+    #: producer had none, which is a different claim from null. (#3652)
+    severity: str = ""
     matchesRiskCluster: str = ""
     reason: str = ""
     confidence: float = 0.0
@@ -3600,6 +3608,10 @@ class SuspiciousItem:
     detector: str = ""
     file: str = ""
     line: int = 0
+    #: The source finding's severity. Promotion to a ConfirmedLead reads it
+    #: from here, so dropping it at this hop is what left the confirmed queue
+    #: with nothing to order on. (#3652)
+    severity: str = ""
     reason: str = ""
     confidence: float = 0.0
     category: str = ""
@@ -5144,9 +5156,21 @@ class Monotonicity(_Artefact):
     candidates: list[dict] = field(default_factory=list)
     reviewLeads: list[dict] = field(default_factory=list)
     monitorSeeds: list[dict] = field(default_factory=list)
-    #: Contracts skipped for a wrapping pragma. Named rather than counted, so a
-    #: reader can see WHICH contracts have no monotonicity verdict at all.
+    #: Contracts that CONTAIN wrapping arithmetic: a pre-0.8 pragma, or an
+    #: `unchecked` block the analysis had to treat as opaque.
+    #:
+    #: This used to be `[c for c in contracts if not c.checkedArithmetic]` —
+    #: the pragma verdict, and nothing else. On a 0.8.4 target with 13
+    #: deliberate `unchecked` blocks it was therefore `[]`, while the artefact's
+    #: own evidence records said "writes inside an unchecked block" on the very
+    #: writes the flagship bug corrupts. An operator scanning for "does this
+    #: contract wrap" read `[]` and moved on. (#3652)
     wrappingArithmetic: list[str] = field(default_factory=list)
+    #: The pragma half on its own: contracts with no monotonicity verdict AT
+    #: ALL because a wrapping pragma gates the whole contract. Kept separate
+    #: because "the domain skipped this contract" and "this contract wraps
+    #: somewhere" are different questions.
+    preCheckedArithmeticPragma: list[str] = field(default_factory=list)
     notes: str = ""
 
 

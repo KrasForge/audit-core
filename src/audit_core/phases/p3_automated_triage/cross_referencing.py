@@ -1130,6 +1130,10 @@ def run_cross_referencing(
                 detector=s.detector,
                 file=s.file,
                 line=s.line,
+                # Promotion changes the item's class, not its severity — and
+                # dropping it here is what left 261 of 261 confirmed leads with
+                # nothing for phase 4 to order on. (#3652)
+                severity=s.severity,
                 matchesRiskCluster=xref.risk_cluster,
                 reason=promo_reason,
                 # Never drop below the upstream confidence — cross-ref evidence

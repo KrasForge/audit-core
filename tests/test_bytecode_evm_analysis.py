@@ -557,7 +557,9 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 9  # heimdall + 8 built-in
+        assert len(result.runs) == 11  # heimdall + 10 built-in
+        # 8 -> 10 with the call-out surface (#3633) and the inbound
+        # callback surface (#3635).
         assert result.runs[0].tool == "heimdall"
 
     def test_all_tools_available(self, tmp_path: Path):
@@ -621,7 +623,9 @@ class TestRunBytecodeEvmAnalysis:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 9  # heimdall + 8 built-in
+        assert len(result.runs) == 11  # heimdall + 10 built-in
+        # 8 -> 10 with the call-out surface (#3633) and the inbound
+        # callback surface (#3635).
 
     def test_json_serializable(self, tmp_path: Path):
         result = run_bytecode_evm_analysis(
@@ -2062,3 +2066,77 @@ class TestBudgetAndDecompilerGating:
         assert not _source_is_available(bare, {}), (
             "a bytecode-only target must still get the decompilers"
         )
+
+
+class TestFindingsAreAnchoredAtASourcePath:
+    """Every bytecode finding was anchored at a bare contract NAME with
+    `line: 0`, and `sol_scope.out_of_scope_finding` returns early on anything
+    without a source suffix — so those rows were never scope-filtered at all.
+    6 of 16 on the reported run were about out-of-scope OpenZeppelin
+    dependencies, surviving precisely because they carried no path. (#3652)"""
+
+    def test_a_foundry_artifact_carries_its_source_file(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _collect_bytecodes,
+        )
+
+        _write(tmp_path / "out" / "AddressUpgradeable.sol" /
+               "AddressUpgradeable.json",
+               json.dumps({"deployedBytecode": {"object": "0x6080604052348015"}}))
+        targets = _collect_bytecodes(tmp_path, {}, {})
+        assert [t["path"] for t in targets] == ["AddressUpgradeable.sol"]
+
+    def test_the_compilation_target_wins_when_present(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _collect_bytecodes,
+        )
+
+        _write(tmp_path / "out" / "T.sol" / "T.json", json.dumps({
+            "deployedBytecode": {"object": "0x6080604052348015"},
+            "metadata": {"settings": {"compilationTarget": {
+                "contracts/DelegatedStaking.sol": "DelegatedStaking"}}},
+        }))
+        assert [t["path"] for t in _collect_bytecodes(tmp_path, {}, {})] == [
+            "contracts/DelegatedStaking.sol"]
+
+    def test_hardhat_states_the_source_name(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _collect_bytecodes,
+        )
+
+        _write(tmp_path / "artifacts" / "X.json", json.dumps({
+            "sourceName": "contracts/X.sol",
+            "deployedBytecode": {"object": "0x6080604052348015"},
+        }))
+        assert [t["path"] for t in _collect_bytecodes(tmp_path, {}, {})] == [
+            "contracts/X.sol"]
+
+    def test_every_finding_is_rewritten_to_the_path(self, tmp_path: Path):
+        from audit_core.models import StaticAnalysisFinding, StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _anchor_findings_at_source,
+        )
+
+        runs = [StaticAnalysisRun(
+            tool="opcode-frequency", command="", pathFilters=[],
+            findings=[StaticAnalysisFinding(
+                detector="opcode-frequency", severity="informational",
+                file="AddressUpgradeable", line=0, description="")])]
+        _anchor_findings_at_source(runs, [
+            {"label": "AddressUpgradeable",
+             "path": "node_modules/@openzeppelin/AddressUpgradeable.sol"}])
+        assert runs[0].findings[0].file.startswith("node_modules/")
+
+    def test_an_on_chain_address_has_no_path_and_keeps_its_label(self):
+        from audit_core.models import StaticAnalysisFinding, StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _anchor_findings_at_source,
+        )
+
+        runs = [StaticAnalysisRun(
+            tool="whatsabi", command="", pathFilters=[],
+            findings=[StaticAnalysisFinding(
+                detector="whatsabi", severity="informational",
+                file="0xdead", line=0, description="")])]
+        _anchor_findings_at_source(runs, [{"label": "0xdead", "path": ""}])
+        assert runs[0].findings[0].file == "0xdead"

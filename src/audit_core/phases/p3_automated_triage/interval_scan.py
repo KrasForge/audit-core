@@ -62,11 +62,36 @@ _MAX_BODY_LINES = 500
 _ATOM = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|0[xX][0-9a-fA-F_]+|\d[\d_]*(?:e\d+)?"
 
 # `a + b` / `a - b` / `a * b`. Each operator excludes its doubled and compound
-# forms, so `i++`, `x += 1`, `a ** b` and `a *= b` are mutations/exponentiation
-# and not binary arithmetic sites.
+# forms, so `i++`, `a ** b` and `a *= b` are not matched here.
 _SITE_RE = re.compile(
     r"(?<![\w.$])(?P<a>" + _ATOM + r")"
     r"\s*(?P<op>\+(?![+=])|-(?![-=>])|\*(?![*=]))\s*"
+    r"(?P<b>" + _ATOM + r")"
+)
+
+# `a += b` / `a -= b` / `a *= b`, desugared to the site `a + b` / `a - b` /
+# `a * b`.
+#
+# `_SITE_RE` excludes the compound forms and the comment above it used to say
+# that was deliberate, on the grounds that `i++` and `x += 1` are "mutations …
+# not binary arithmetic sites". That reasoning holds for `i++` on a loop
+# counter and is wrong for `a -= b`, which IS the arithmetic site — it is
+# `a = a - b` written short, and it is the DOMINANT form of a deliberate wrap
+# in 0.8 code, where the wrap has to be spelled `unchecked { a -= b; }`.
+#
+# On a staking target with 13 `unchecked` blocks, ~20 wrap sites were excluded
+# by this — including the audit's flagship bug, `unchecked { s.shares -=
+# validatorSharesRemove; }`. The pass whose whole reason for existing is the
+# `require(x >= n); unchecked { x - n; }` idiom could not see it, and could not
+# report it as unseen either, because a non-site is not in `coverage()`'s
+# denominator: 0 findings, 0 sites, `status: ok`. (#3646)
+#
+# `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` stay out (not overflow sites in
+# this domain), and `**=` cannot match because the `=` never follows the first
+# `*`.
+_COMPOUND_RE = re.compile(
+    r"(?<![\w.$])(?P<a>" + _ATOM + r")"
+    r"\s*(?P<op>[-+*])=(?!=)\s*"
     r"(?P<b>" + _ATOM + r")"
 )
 
@@ -468,7 +493,10 @@ def _analyse_function(
     out: list[SiteVerdict] = []
     for i, line in enumerate(lines):
         env = states.get(f"n{i}", {})
-        for m in _SITE_RE.finditer(line):
+        matches = sorted(
+            list(_SITE_RE.finditer(line)) + list(_COMPOUND_RE.finditer(line)),
+            key=lambda m: m.start())
+        for m in matches:
             a, op, b = m.group("a"), m.group("op"), m.group("b")
             silent = silent_pragma or unchecked[i]
             verdict, detail = _classify(
@@ -508,11 +536,33 @@ def _classify(
     # and a bare literal beside an unconstrained variable bounds nothing. Both
     # of those are `unknown` — withheld, not emitted as a guess dressed up as a
     # proof (K5 branch-condition filtering is what will shrink this residue).
-    top = Interval(0, (1 << bits) - 1)
-    informative = any(_literal(tok) is None and iv != top
-                      for tok, iv in ((a, ia), (b, ib)))
+    #
+    # The bound must also point the RIGHT WAY. This tested `iv != top`, so any
+    # narrowing at all counted — and `require(amount > 0)` narrows the LOWER
+    # bound, which says nothing whatever about whether `total + amount`
+    # overflows. That is how the idiomatic `require(amount_ > 0); totalDeposits
+    # += amount_` in the clean corpus came out `violable`: a verdict resting on
+    # a bound irrelevant to the direction of the failure. Overflow is ruled out
+    # by upper bounds; underflow (`a - b`) is ruled out by a lower bound on `a`
+    # or an upper bound on `b`. (#3646)
+    #
+    # For `+` / `*` that means BOTH upper bounds: overflow is ruled out by
+    # `a.hi + b.hi <= MAX`, so while either operand is still top the verdict is
+    # driven by the unbounded one and a bound on the other changed nothing.
+    # `totalShares + virtualShares` with a `constant virtualShares = 1000` is
+    # the clean-corpus case — a perfectly informative bound on the operand that
+    # was never the problem.
+    hi = (1 << bits) - 1
+    if op == "-":
+        informative = ((_literal(a) is None and ia.lo > 0)
+                       or (_literal(b) is None and ib.hi < hi))
+    else:
+        informative = (ia.hi < hi and ib.hi < hi
+                       and any(_literal(tok) is None and iv.hi < hi
+                               for tok, iv in ((a, ia), (b, ib))))
     if not informative:
-        return "unknown", f"no operand could be bounded below its full range ({ranges})"
+        return "unknown", (f"no operand carries a bound that constrains this "
+                           f"direction ({ranges})")
     kind = "underflow" if op == "-" else "overflow"
     return "violable", f"{kind} is reachable within the proven ranges: {ranges}"
 
@@ -576,22 +626,53 @@ def coverage(verdicts: list[SiteVerdict]) -> dict[str, int]:
 
 
 def find_interval_issues(sources: list[tuple[str, str]]) -> list[SiteVerdict]:
-    """The reportable subset: violable sites whose wrap would be silent."""
-    return [v for v in classify_sites(sources) if v.verdict == "violable" and v.silent]
+    """Every site the domain **decided** against: the violable ones.
+
+    This used to AND `violable` with `silent`, and that conjunction threw away
+    the only verdict the pass reached on a real run. `silent` and `verdict` are
+    computed independently and CAN co-occur — the `VIOLABLE` fixture below is
+    exactly that case — but on real 0.8 code they rarely do, because `violable`
+    requires the domain to have BOUNDED an operand (so a guard was read), and a
+    guarded site is usually the one the developer wrapped on purpose.
+
+    On a staking target the pass decided one site out of 28 and dropped it,
+    reporting `[]`. SMTChecker independently flagged the same line five times.
+    A non-silent violable underflow reverts rather than wrapping, so it is a
+    liveness question and not silent value loss — that is an argument for a
+    different severity, not for silence. `interval_scan` is the only pass that
+    can say "reachable within these proven ranges", and that sentence is the
+    finding. :func:`scan_findings` splits the two. (#3646)
+    """
+    return [v for v in classify_sites(sources) if v.verdict == "violable"]
 
 
 def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
     out: list[StaticAnalysisFinding] = []
     for v in find_interval_issues(sources):
-        out.append(StaticAnalysisFinding(
-            detector="interval-wraparound",
-            severity="medium",
-            file=v.file,
-            line=v.line,
-            description=(f"[{_DASP}] {v.contract}.{v.function}: `{v.expr}` wraps "
-                         f"silently (unchecked / pre-0.8) and {v.detail}"),
-            confidence="medium",
-        ))
+        if v.silent:
+            out.append(StaticAnalysisFinding(
+                detector="interval-wraparound",
+                severity="medium",
+                file=v.file,
+                line=v.line,
+                description=(f"[{_DASP}] {v.contract}.{v.function}: `{v.expr}` "
+                             f"wraps silently (unchecked / pre-0.8) and "
+                             f"{v.detail}"),
+                confidence="medium",
+            ))
+        else:
+            out.append(StaticAnalysisFinding(
+                detector="interval-revert",
+                severity="low",
+                file=v.file,
+                line=v.line,
+                description=(f"[{_DASP}] {v.contract}.{v.function}: `{v.expr}` "
+                             f"is reachable out of range and {v.detail}. Under "
+                             f"checked arithmetic it reverts rather than "
+                             f"wrapping, so this is a liveness / DoS question "
+                             f"rather than silent value loss"),
+                confidence="medium",
+            ))
     return out
 
 
@@ -605,6 +686,34 @@ def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     return scan_findings(gather_sources(Path(repo)))
+
+
+def coverage_limitation_for(repo: Path) -> str:
+    """The undecided residue, stated in the artefact rather than nowhere.
+
+    A sound pass that proves nothing still reports `findings: []`, and on a
+    real target that is what happens: 24 of 28 sites came back `unknown` and
+    the folded row said `status: ok, coverageLimitation: ""`. Nothing in the
+    artefact distinguished "the domain bounded every site and they are all
+    safe" from "the domain could bound almost nothing". This is the
+    `pause_coverage_scan` pattern (#3419): say the limit out loud. (#3646)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    try:
+        counts = coverage(classify_sites(gather_sources(Path(repo))))
+    except (OSError, ValueError):
+        return ""
+    unknown, sites = counts["unknown"], counts["sites"]
+    if not unknown:
+        return ""
+    return (
+        f"the interval domain reached no verdict on {unknown} of {sites} "
+        f"arithmetic site(s): an operand had no sound range, or the fixpoint "
+        f"did not converge. Absence of a finding at those sites is UNKNOWN, "
+        f"not proven safe; {counts['proven-safe']} site(s) were proven safe "
+        f"and {counts['violable']} reported"
+    )
 
 
 def fold_into_static_analysis(

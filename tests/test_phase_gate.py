@@ -329,3 +329,168 @@ def test_mcp_waiver_without_a_reason_is_refused(repo: Path, out: Path) -> None:
     })
     assert "reason" in json.dumps(result)
     assert not pc.load_ledger(out)["waivers"]
+
+
+# ── #3649 / #3650 / #3651: a completed tool that the ledger never heard about ──
+
+
+class TestEveryCliAliasResolvesToItsLedgerKey:
+    """Running a phase tool through its own DOCUMENTED alias completed the
+    tool, wrote its artefact, and recorded nothing: `argparse` sets
+    `dest="command"` to the alias as typed, and `CLI_TO_TOOL` holds one
+    canonical spelling per tool, so `canonical_tool("ssa")` was `None` and
+    `_record_phase_run` returned before `record_run`. 164 of the 174 registered
+    aliases were affected. `phase_status` then held the phase open on a tool
+    that ran, and the only exits were an expensive re-run or a waiver recording
+    a false N/A. (#3649)"""
+
+    @staticmethod
+    def _alias_groups():
+        from audit_core.cli import build_parser
+
+        parser = build_parser(include_packs=False)
+        sub = next(a for a in parser._actions if hasattr(a, "_name_parser_map"))
+        groups: dict[int, tuple[str, list[str]]] = {}
+        for name, sp in sub._name_parser_map.items():
+            groups.setdefault(id(sp), (sp.prog.split()[-1], []))[1].append(name)
+        return sub, groups
+
+    def test_no_gated_alias_resolves_to_none(self):
+        from audit_core.phase_closure import canonical_tool
+
+        sub, groups = self._alias_groups()
+        broken = []
+        for canonical, names in groups.values():
+            key = canonical_tool(canonical)
+            if key is None:
+                continue          # an ungated core utility
+            for name in names:
+                stamped = sub._name_parser_map[name].get_default("_canonical")
+                if canonical_tool(stamped) != key:
+                    broken.append((name, canonical))
+        assert broken == [], (
+            f"{len(broken)} alias(es) leave the phase ledger unwritten: "
+            f"{broken[:8]}")
+
+    def test_the_short_alias_from_the_issue_resolves(self):
+        from audit_core.cli import _canonical_command, build_parser
+        from audit_core.phase_closure import canonical_tool
+
+        parser = build_parser(include_packs=False)
+        args = parser.parse_args(["ssa", "."])
+        assert _canonical_command(args) == "standard-static-analyzers"
+        assert canonical_tool(_canonical_command(args)) == \
+            "standard_static_analyzers"
+
+    def test_the_canonical_spelling_is_unchanged(self):
+        from audit_core.cli import _canonical_command, build_parser
+
+        parser = build_parser(include_packs=False)
+        args = parser.parse_args(["standard-static-analyzers", "."])
+        assert _canonical_command(args) == "standard-static-analyzers"
+
+
+class TestAPermanentlySkippedSubToolDoesNotErrorItsParent:
+    """`codeql` sets both `status: "skipped"` and an `error` duplicating its
+    `skippedReason`, and the reason is that no Solidity extractor for CodeQL
+    exists — permanent by construction. `or run.get("error")` ignored the
+    status, so `custom_pattern_matching` was graded `errored` on every run
+    despite contributing 50 findings, and no re-run could ever clear it.
+    (#3650)"""
+
+    def _write(self, tmp_path, rows):
+        import json
+
+        d = tmp_path / "p3_automated_triage"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "static-analysis.json").write_text(json.dumps({"runs": rows}))
+
+    def test_a_skipped_row_with_a_reason_is_not_an_error(self, tmp_path):
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "codeql", "status": "skipped",
+             "error": "CodeQL has no Solidity extractor", "findings": []},
+            {"tool": "semgrep", "status": "ok", "error": "",
+             "findings": [{"file": "T.sol", "line": 1}]},
+        ])
+        assert status_after_run("custom_pattern_matching", tmp_path) == "ran"
+
+    def test_a_real_error_still_errors(self, tmp_path):
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "semgrep", "status": "error", "error": "", "findings": []},
+        ])
+        assert status_after_run("custom_pattern_matching", tmp_path) == "errored"
+
+    def test_error_text_with_no_status_still_errors(self, tmp_path):
+        """The #2580 shape the disjunct was there for: a row that sets `error`
+        and forgets `status`. Narrowing must not disarm it."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "semgrep", "error": "boom", "findings": []},
+        ])
+        assert status_after_run("custom_pattern_matching", tmp_path) == "errored"
+
+    def test_codeql_no_longer_duplicates_its_reason_into_error(self):
+        from unittest.mock import patch
+
+        from audit_core.phases.p3_automated_triage import custom_pattern_matching
+
+        with patch.object(custom_pattern_matching, "_codeql_languages",
+                          return_value={"python"}):
+            row = custom_pattern_matching.run_codeql(__import__("pathlib").Path("."))
+        assert row.status == "skipped"
+        assert "no Solidity extractor" in row.skippedReason
+        assert row.error == ""
+
+
+class TestARepoLessPhaseToolIsStillRecordable:
+    """`detector_benchmark` scores every detector against the built-in labeled
+    corpus, so it correctly takes no `repo` — and was therefore the one
+    phase-gated MCP tool the ledger could never record, while the same tool
+    recorded normally through the CLI. (#3651)"""
+
+    def test_the_recorder_falls_back_to_output_dir(self, tmp_path):
+        from audit_core.mcp_server import _gate_output_root
+
+        args = {"output_dir": str(tmp_path)}
+        assert _gate_output_root(args) is None
+        assert _gate_output_root(args, allow_output_only=True) == tmp_path
+
+    def test_the_order_gate_keeps_refusing_to_place_it(self, tmp_path):
+        """A repo-less call must still never be BLOCKED by the order gate."""
+        from audit_core.mcp_server import _phase_order_gate
+
+        assert _phase_order_gate(
+            "detector_benchmark", {"output_dir": str(tmp_path)}) is None
+
+    def test_a_repo_less_tool_writes_a_ledger_entry(self, tmp_path):
+        from audit_core.mcp_server import _record_phase_run
+        from audit_core.phase_closure import load_ledger
+
+        _record_phase_run("detector_benchmark", {"output_dir": str(tmp_path)})
+        assert "detector_benchmark" in (load_ledger(tmp_path).get("runs") or {})
+
+    def test_no_other_gated_tool_is_repo_less(self):
+        """The blast radius is one tool. If a second repo-less phase tool is
+        ever added, the fallback above already covers it — this pins that the
+        set is known rather than growing unnoticed."""
+        import inspect
+
+        from audit_core import mcp_server
+        from audit_core.phase_closure import canonical_tool
+
+        repo_less = []
+        for name, fn in vars(mcp_server).items():
+            if not callable(fn) or canonical_tool(name) is None:
+                continue
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                continue
+            if "repo" not in params and "output_dir" in params:
+                repo_less.append(name)
+        assert set(repo_less) <= {"detector_benchmark"}, repo_less

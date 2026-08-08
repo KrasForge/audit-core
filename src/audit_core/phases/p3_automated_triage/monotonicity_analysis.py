@@ -151,6 +151,9 @@ def build_monotonicity(sources: list[tuple[str, str]] | None) -> Monotonicity:
         reviewLeads=[lead for row in decided for lead in row.reviewLeads],
         monitorSeeds=[seed for row in decided for seed in row.monitorSeeds],
         wrappingArithmetic=[
+            c.contract for c in contracts
+            if not c.checkedArithmetic or _has_unchecked_write(c)],
+        preCheckedArithmeticPragma=[
             c.contract for c in contracts if not c.checkedArithmetic],
         notes=(
             "a direction is relative to the function set it was joined over, so "
@@ -160,6 +163,23 @@ def build_monotonicity(sources: list[tuple[str, str]] | None) -> Monotonicity:
             "incomplete function list takes"
         ),
     )
+
+
+def _has_unchecked_write(contract: ContractMonotonicity) -> bool:
+    """Whether the domain treated any write in *contract* as wrapping. (#3652)
+
+    The evidence is already in the artefact — every such entry carries the
+    `_UNCHECKED` reason — it just never reached the field named after it.
+    """
+    from audit_core.logic.absint.monotonicity import _UNCHECKED
+
+    for var in contract.variables:
+        if not isinstance(var, dict):
+            continue
+        for entry in var.get("entries") or []:
+            if isinstance(entry, dict) and entry.get("reason") == _UNCHECKED:
+                return True
+    return False
 
 
 def _all_skipped_reason(contracts: list[ContractMonotonicity]) -> str:

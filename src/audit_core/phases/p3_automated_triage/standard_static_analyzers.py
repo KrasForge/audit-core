@@ -2568,8 +2568,23 @@ _PYRO_BOX_LOC_RE = re.compile(r"[╭├]\s*─*\s*\[([^\]\s]+\.sol):(\d+)(?::\d+
 _PYRO_HEADER_RE = re.compile(
     r"^\s*(Error|Warning|Warn|Info)\s*:\s*(.*)$", re.IGNORECASE | re.MULTILINE)
 
+#: Header word to the native severity `_PYRO_SEV_MAP` is keyed on. This was
+#: `sev.lower().rstrip("ing")`, and `rstrip` takes a character SET, not a
+#: suffix: `"warning"` lost its trailing `g`, `n`, `i` AND `n` and came back
+#: `"war"`, which is in neither map, so every pyrometer warning was filed as
+#: Low. An explicit table cannot mis-strip. (#3645)
+_PYRO_NATIVE: dict[str, str] = {
+    "error": "error", "warning": "warn", "warn": "warn", "info": "info",
+}
+
 #: pyrometer telling us its own analysis failed, while still exiting 0.
-_PYRO_INTERNAL_ERROR_RE = re.compile(r"This is a bug\.", re.IGNORECASE)
+#:
+#: The literal was `This is a bug\.` — a string pyrometer does not emit. Its
+#: actual wording is "This is potentially a bug." (and "…, but more likely a
+#: variable name is mistyped."), so the guard matched 0 times in 40,873 lines
+#: of crash output and every escalation below it was dead code. (#3645)
+_PYRO_INTERNAL_ERROR_RE = re.compile(
+    r"This is (?:potentially )?a bug", re.IGNORECASE)
 
 
 def parse_pyrometer_box(raw: str) -> list[StaticAnalysisFinding]:
@@ -2583,29 +2598,64 @@ def parse_pyrometer_box(raw: str) -> list[StaticAnalysisFinding]:
     found and fixed for wake ("the old text parser did not understand wake 4.x's
     box-drawing output"); pyrometer was left on the text parser.
 
-    Strip ANSI first, then pair each location line with the nearest preceding
-    severity header.
+    Strip ANSI first, then group the location lines under the severity header
+    that precedes them: **one finding per diagnostic, not per rendered row**.
+
+    That grouping is the #3645 fix and it is the whole difference between a
+    signal and 1816 copies of one string. A pyrometer diagnostic renders as a
+    header followed by however many location boxes it needs to point at every
+    span it involves, and the old loop emitted one `StaticAnalysisFinding` per
+    box. Two crashes on a 476-line contract rendered 1944 boxes, of which 1816
+    survived scope filtering — 67% of the entire phase's output, one identical
+    description filed at High on 1816 distinct lines of the audited code.
+
+    A diagnostic whose subject is pyrometer ITSELF ("Graph IR Error: … This is
+    potentially a bug") is dropped rather than severity-mapped. `_PYRO_SEV_MAP`
+    grades a native `error` as High, and pyrometer prints its own crashes under
+    the `Error:` header, so a tool-health signal was being reported as a
+    property of the contract. A run that crashed decided nothing about the
+    target; `run_pyrometer` escalates the row instead.
     """
     text = _ANSI_RE.sub("", raw or "")
     headers = [(m.start(), m.group(1), m.group(2).strip())
                for m in _PYRO_HEADER_RE.finditer(text)]
-    out: list[StaticAnalysisFinding] = []
-    for m in _PYRO_BOX_LOC_RE.finditer(text):
-        native, desc = "info", ""
-        for pos, sev, msg in headers:
-            if pos < m.start():
-                native, desc = sev.lower().rstrip("ing"), msg
+    locs = [(m.start(), m.group(1), int(m.group(2)))
+            for m in _PYRO_BOX_LOC_RE.finditer(text)]
+
+    #: Location rows bucketed by the index of the nearest preceding header
+    #: (`-1` for rows that precede every header — a layout we have not seen,
+    #: kept as one generic finding rather than dropped).
+    groups: dict[int, list[tuple[int, str, int]]] = {}
+    for loc in locs:
+        idx = -1
+        for i, (pos, _sev, _msg) in enumerate(headers):
+            if pos < loc[0]:
+                idx = i
             else:
                 break
-        native = {"warn": "warn", "error": "error"}.get(native, "info")
+        groups.setdefault(idx, []).append(loc)
+
+    out: list[StaticAnalysisFinding] = []
+    for idx in sorted(groups):
+        spans = groups[idx]
+        native, desc = "info", ""
+        if idx >= 0:
+            _pos, sev, desc = headers[idx]
+            native = _PYRO_NATIVE.get(sev.lower(), "info")
+        if _PYRO_INTERNAL_ERROR_RE.search(desc):
+            continue
         canon = _PYRO_SEV_MAP.get(native, "Low")
+        _start, file, line = spans[0]
+        text_ = desc or "pyrometer diagnostic"
+        if len(spans) > 1:
+            text_ += f" (spans {len(spans)} locations)"
         out.append(StaticAnalysisFinding(
             detector="pyrometer",
             severity=_normalize_severity("pyrometer", canon),
             rawSeverity=native,
-            file=m.group(1),
-            line=int(m.group(2)),
-            description=desc or "pyrometer diagnostic",
+            file=file,
+            line=line,
+            description=text_,
         ))
     return out
 
@@ -2833,11 +2883,15 @@ def run_pyrometer(
         row.status = "error"
         if not row.error:
             row.error = (
-                f"pyrometer reported an internal error ('This is a bug.') on "
-                f"{len(internal_errors)} target(s) while still exiting 0"
+                f"pyrometer reported an internal error ('This is potentially a "
+                f"bug') on {len(internal_errors)} target(s) while still "
+                f"exiting 0"
             )
         limits.append(row.error)
-    if raw_total and not all_findings:
+    # A crashed run is a parse failure only in the sense that there was nothing
+    # to parse. Reporting both reads as two independent problems and sends the
+    # reader looking for a parser bug that is not there. (#3645)
+    if raw_total and not all_findings and not internal_errors:
         limits.append(
             f"pyrometer produced {raw_total} byte(s) of output and the parser "
             f"extracted 0 finding(s). That is a parse failure, not a clean run"

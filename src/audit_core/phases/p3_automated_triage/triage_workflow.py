@@ -692,6 +692,9 @@ def run_triage_workflow(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
+                # The ordering key phase 4 reads. It is right here in `f` and
+                # the promotion used to drop it. (#3652)
+                severity=str(f.get("severity", "") or ""),
                 matchesRiskCluster=cluster,
                 reason="; ".join(reason_parts),
                 category=dasp_category,
@@ -706,6 +709,7 @@ def run_triage_workflow(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
+                severity=str(f.get("severity", "") or ""),
                 reason=reason,
                 category=dasp_category,
                 tool=f.get("tool", ""),
@@ -735,6 +739,7 @@ def run_triage_workflow(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
+                severity=str(f.get("severity", "") or ""),
                 reason=reason,
                 category=dasp_category,
                 tool=f.get("tool", ""),

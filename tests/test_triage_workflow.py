@@ -1388,3 +1388,28 @@ class TestInScopeConfidenceBoost:
 
     def test_null_scope_block_does_not_raise(self):
         assert self._run({"scope": None}) is not None
+
+
+def test_the_confirmed_queue_carries_the_severity_it_is_ordered_by():
+    """261 of 261 confirmed leads arrived with no severity, so the
+    "risk-ordered" queue Phase 4 is handed was in whatever order the merge
+    produced. The ranking information was in the source finding all along; the
+    promotion just dropped it. (#3652)"""
+    from audit_core.phases.p3_automated_triage.triage_workflow import (
+        run_triage_workflow,
+    )
+
+    static = {"runs": [{"tool": "slither", "status": "ok", "findings": [
+        {"detector": "reentrancy-eth", "file": "contracts/V.sol", "line": 10,
+         "severity": "High", "description": "reentrancy"},
+        {"detector": "timestamp", "file": "contracts/V.sol", "line": 40,
+         "severity": "Low", "description": "timestamp"},
+    ]}]}
+    threat = {"riskClusters": [{"name": "reentrancy", "keywords": ["reentrancy"]}]}
+    art = run_triage_workflow(static, threat, {}, {})
+    graded = [*art.confirmedLeads, *art.suspicious]
+    assert graded, "expected the fixture to produce at least one lead"
+    assert all(item.severity for item in graded), (
+        f"a null severity on the queue's ordering key: "
+        f"{[(i.detector, i.severity) for i in graded]}")
+    assert {i.severity for i in graded} == {"High", "Low"}

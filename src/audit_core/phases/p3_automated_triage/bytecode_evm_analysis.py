@@ -57,6 +57,8 @@ def _collect_bytecodes(
         - ``label``: human-friendly label (address or filename)
         - ``bytecode``: hex bytecode string
         - ``source``:   "scope" | "artifact"
+        - ``path``:     the Solidity source the artifact was compiled from, or
+          ``""`` for an on-chain address that has none
     """
     targets: list[dict] = []
 
@@ -72,7 +74,8 @@ def _collect_bytecodes(
                 label = str(addr)
                 bc = ""
             if bc:
-                targets.append({"label": label, "bytecode": bc, "source": "scope"})
+                targets.append({"label": label, "bytecode": bc,
+                                "source": "scope", "path": ""})
 
     # From local build artifacts (Foundry out/ or Hardhat artifacts/)
     for artifacts_dir in (repo / "out", repo / "artifacts"):
@@ -114,9 +117,41 @@ def _collect_bytecodes(
                 label = jf.stem
                 targets.append({
                     "label": label, "bytecode": bc, "source": "artifact",
+                    "path": _artifact_source_path(jf, data),
                 })
 
     return targets
+
+
+def _artifact_source_path(artifact: Path, data: dict) -> str:
+    """The Solidity path a build artifact was compiled from, or ``""``.
+
+    Every bytecode finding was anchored at a bare contract NAME with `line: 0`,
+    and `sol_scope.out_of_scope_finding` returns early on anything without a
+    source suffix — so those rows were never filtered at all. 6 of 16 on the
+    reported run were about `AddressUpgradeable` / `SafeERC20Upgradeable`,
+    out-of-scope OpenZeppelin dependencies that survived precisely because they
+    carried no path. A name is also unroutable for the p8 per-finding renderer
+    and for cross-tier dedup. (#3652, and #3348 for the same class in
+    `effect_scan`)
+    """
+    # Hardhat states it outright.
+    source_name = data.get("sourceName")
+    if isinstance(source_name, str) and source_name:
+        return source_name
+    # Foundry embeds the compilation target in the solc metadata.
+    meta = data.get("metadata")
+    if isinstance(meta, dict):
+        targets = meta.get("settings", {})
+        if isinstance(targets, dict):
+            compilation = targets.get("compilationTarget")
+            if isinstance(compilation, dict) and compilation:
+                return str(next(iter(compilation)))
+    # Foundry's layout is `out/<Source>.sol/<Contract>.json`. That is a file
+    # name rather than a repo-relative path, which is enough for the suffix
+    # test the scope filter runs.
+    parent = artifact.parent.name
+    return parent if Path(parent).suffix.lower() in (".sol", ".vy", ".yul") else ""
 
 
 def _clean_hex(raw: str) -> str:
@@ -3179,6 +3214,31 @@ def _source_is_available(repo: Path, scope: dict) -> bool:
     return any(repo.rglob("*.sol"))
 
 
+def _anchor_findings_at_source(
+    runs: list[StaticAnalysisRun], bytecodes: list[dict],
+) -> None:
+    """Rewrite every finding's bare contract-name anchor to its source path.
+
+    One choke point rather than fifty call sites: each producer anchors at the
+    target's ``label`` (the contract name), which is the right thing to say in
+    prose and the wrong thing to put in ``file``. `sol_scope` filters on a
+    source suffix, so a bare name bypassed the scope filter entirely and
+    out-of-scope dependency contracts were reported as findings about the
+    target. (#3652)
+    """
+    paths = {
+        str(t.get("label") or ""): str(t.get("path") or "")
+        for t in bytecodes if t.get("path")
+    }
+    if not paths:
+        return
+    for row in runs:
+        for finding in row.findings:
+            path = paths.get(finding.file)
+            if path:
+                finding.file = path
+
+
 def run_bytecode_evm_analysis(
     repo: Path,
     scope: dict,
@@ -3313,6 +3373,8 @@ def run_bytecode_evm_analysis(
             name, True,
             lambda fn=fn: fn(bytecodes, repo, output_dir=output_dir),
         )
+
+    _anchor_findings_at_source(runs, bytecodes)
 
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")

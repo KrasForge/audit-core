@@ -449,10 +449,24 @@ def _gate_phase_order(args: argparse.Namespace) -> Path | None:
         return None
     if getattr(args, "allow_open_phases", False):
         return output_dir
-    report = check_phase_order(getattr(args, "command", "") or "", output_dir)
+    report = check_phase_order(_canonical_command(args), output_dir)
     if report is not None:
         sys.exit(report.message(cli=True))
     return output_dir
+
+
+def _canonical_command(args: argparse.Namespace) -> str:
+    """The canonical subcommand name, whatever spelling the operator typed.
+
+    ``args.command`` is the alias as typed; ``_canonical`` is stamped on every
+    subparser by :func:`_stamp_canonical_names`. Both the order gate and the
+    recorder read it, so an alias no longer resolves to an unledgered run.
+    (#3649)
+    """
+    canonical = getattr(args, "_canonical", "")
+    if isinstance(canonical, str) and canonical:
+        return canonical
+    return str(getattr(args, "command", "") or "")
 
 
 def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
@@ -466,8 +480,7 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
 
     if output_dir is None:
         return
-    command = getattr(args, "command", "") or ""
-    key = canonical_tool(command)
+    key = canonical_tool(_canonical_command(args))
     if key is None:
         return
     # A producer that ran on an unmet upstream is recorded as such: it counts as
@@ -4540,7 +4553,11 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
             blr = None
     _fold_scan_into_static_analysis(
         args,
-        scan_repo(repo, readiness=readiness, business_logic_review=blr),
+        # See the MCP twin: without `output_dir` the provenance rows point at
+        # `audit-output/p0_scoping/intake.json`, which resolves to nothing under
+        # the sibling output default. (#3652)
+        scan_repo(repo, readiness=readiness, business_logic_review=blr,
+                  output_dir=output_dir),
         "process-defect-scan",
     )
 
@@ -12909,7 +12926,40 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     if include_packs:
         _register_language_packs(sub)
 
+    _stamp_canonical_names(sub)
     return parser
+
+
+def _stamp_canonical_names(sub: argparse._SubParsersAction) -> None:
+    """Record each subparser's canonical name so an alias can resolve. (#3649)
+
+    ``argparse`` sets ``dest="command"`` to **the alias the operator typed**,
+    and ``CLI_TO_TOOL`` is built from the ``TOOLS`` table's single canonical
+    spelling per tool. So `canonical_tool("ssa")` returned ``None``,
+    `_record_phase_run` returned before `record_run`, and running a phase tool
+    through its own documented alias completed the tool, wrote its artefact and
+    recorded **nothing**. 164 of the 174 aliases registered here were affected.
+
+    The operator's exits were both bad: re-run under the canonical name (and
+    for `standard_static_analyzers` that is the phase's most expensive tool), or
+    `phase_waive` it, which writes a false N/A for a tool that ran successfully.
+    Several of the aliases are not even obviously aliases — `least-privilege`,
+    `missing-checks`, `economic-attack-paths` and `vm-semantic-diff` are the MCP
+    tool's own name hyphenated, which is exactly what an operator translating
+    from `docs/mcp-reference.md` types.
+
+    Stamped from the parser rather than from a second hand-kept table: the
+    canonical name and the alias list are read from the same object, so the two
+    cannot drift as subcommands are added.
+    """
+    seen: dict[int, str] = {}
+    for name, parser in sub._name_parser_map.items():
+        # `add_parser(name, aliases=[...])` builds `prog` from *name*, so the
+        # canonical spelling is the last word of every alias's own prog.
+        canonical = str(getattr(parser, "prog", "") or "").split()[-1:]
+        seen[id(parser)] = canonical[0] if canonical else name
+    for name, parser in sub._name_parser_map.items():
+        parser.set_defaults(_canonical=seen.get(id(parser), name))
 
 
 def _register_language_packs(sub: argparse._SubParsersAction) -> None:

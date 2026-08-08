@@ -385,11 +385,23 @@ def test_c4udit_takes_the_in_scope_list():
 
 class TestPyrometerParser:
 
+    #: A real diagnostic ABOUT the contract, in pyrometer's box layout.
     RAW = (
-        "\x1b[31mError:\x1b[0m Representation Error: This is a bug.\n"
+        "\x1b[31mError:\x1b[0m Unchecked subtraction may underflow\n"
         "    \x1b[38;5;246m╭\x1b[38;5;246m─\x1b[38;5;246m[\x1b[0m"
         "/x/projects/mochi-library/contracts/Float.sol:29:90\x1b[38;5;246m]\x1b[0m\n"
         " 29 │ ... \x1b[38;5;249mf\x1b[0m\x1b[38;5;249mu\x1b[0m\n"
+    )
+
+    #: The same layout, but the diagnostic's subject is pyrometer ITSELF, and
+    #: it renders one box per span it touched. This is the shape that filled
+    #: two thirds of a phase with one string. (#3645)
+    CRASH = (
+        "Error: Graph IR Error: Node type confusion. This is potentially a bug. "
+        "Please report it\n"
+        "    ╭─[/x/T.sol:10:1]\n"
+        "    ├─[/x/T.sol:11:1]\n"
+        "    ├─[/x/T.sol:12:1]\n"
     )
 
     def test_the_box_drawing_output_is_read(self):
@@ -406,3 +418,45 @@ class TestPyrometerParser:
 
     def test_plain_output_yields_nothing(self):
         assert parse_pyrometer_box("DONE ANALYZING IN: 0ms.") == []
+
+    def test_a_crash_is_not_a_finding_about_the_contract(self):
+        """pyrometer prints its own Graph IR failures under the `Error:`
+        header, and `_PYRO_SEV_MAP` grades a native `error` as High. So a
+        tool-health signal was filed as a High-severity property of the audited
+        code, on every line it happened to render. (#3645)"""
+        assert parse_pyrometer_box(self.CRASH) == []
+
+    def test_one_finding_per_diagnostic_not_per_rendered_row(self):
+        """`╭` opens a box; `├` is a continuation row of the SAME diagnostic.
+        The old loop emitted one finding per row, so two crashes on a 476-line
+        contract became 1816 identical Highs — 67% of the phase's output."""
+        multi = self.CRASH.replace(
+            "Graph IR Error: Node type confusion. This is potentially a bug. "
+            "Please report it",
+            "Unchecked subtraction may underflow")
+        found = parse_pyrometer_box(multi)
+        assert len(found) == 1
+        assert found[0].line == 10
+        assert "spans 3 locations" in found[0].description
+
+    def test_two_diagnostics_stay_two_findings(self):
+        """Grouping must not collapse distinct diagnostics — the fix for
+        over-reporting must not become under-reporting."""
+        found = parse_pyrometer_box(
+            "Error: first problem\n    ╭─[/x/T.sol:10:1]\n"
+            "Warning: second problem\n    ╭─[/x/T.sol:40:1]\n")
+        assert [(f.line, f.rawSeverity) for f in found] == [
+            (10, "error"), (40, "warn")]
+
+    def test_the_internal_error_guard_matches_what_pyrometer_says(self):
+        """The guard's literal was `This is a bug.`, which pyrometer never
+        emits, so `run_pyrometer`'s whole escalation path was dead code and the
+        row read `status: ok, error: ""` on a run that analysed nothing."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _PYRO_INTERNAL_ERROR_RE,
+        )
+        assert _PYRO_INTERNAL_ERROR_RE.search(
+            "This is potentially a bug, but more likely a variable name is "
+            "mistyped.")
+        assert _PYRO_INTERNAL_ERROR_RE.search("This is potentially a bug.")
+        assert _PYRO_INTERNAL_ERROR_RE.search("This is a bug.")

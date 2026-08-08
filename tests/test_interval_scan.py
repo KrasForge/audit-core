@@ -95,13 +95,18 @@ contract Checked {
 """
 
 
-def test_checked_arithmetic_is_classified_but_not_reported():
-    # Under 0.8 the same multiplication reverts instead of wrapping: that is a
-    # liveness question, not silent value loss, so the site is still classified
-    # violable for coverage but must not be emitted as an overflow finding —
-    # a false alarm costs an auditor as much as a missed bug. (#3080)
+def test_checked_arithmetic_is_reported_as_a_revert_not_a_wrap():
+    # Under 0.8 the same multiplication reverts instead of wrapping. That was
+    # read as "not reportable", and the AND of `violable and silent` dropped it
+    # — which on a real 0.8 target meant the pass decided exactly one site out
+    # of 28 and threw that one away, reporting `[]`. A liveness/DoS bug is a
+    # different severity, not a non-finding: `interval_scan` is the only pass
+    # that can say "reachable within these proven ranges". (#3646)
     assert _verdicts(CHECKED)["x * 1e60"] == "violable"
-    assert scan_findings([("T.sol", CHECKED)]) == []
+    findings = scan_findings([("T.sol", CHECKED)])
+    assert [f.detector for f in findings] == ["interval-revert"]
+    assert findings[0].severity == "low"
+    assert "reverts rather than wrapping" in findings[0].description
 
 
 PRE_08 = """
@@ -236,6 +241,68 @@ def test_fold_into_static_analysis_appends_one_named_run():
     data = fold_into_static_analysis({"runs": [{"tool": "arithmetic-scan"}]}, findings)
     assert [r["tool"] for r in data["runs"]] == ["arithmetic-scan", "interval-scan"]
     assert len(data["runs"][1]["findings"]) == 1
+
+
+COMPOUND = """
+pragma solidity ^0.8.4;
+
+contract C {
+    uint128 public shares;
+
+    function burn(uint128 n) external {
+        unchecked { shares -= n; }
+    }
+}
+"""
+
+
+def test_a_compound_assignment_is_an_arithmetic_site():
+    # `a -= b` IS `a = a - b`, and under 0.8 it is the dominant spelling of a
+    # deliberate wrap — `unchecked { shares -= n; }`. The site regex excluded
+    # every compound form on the grounds that `i++` is a mutation, so ~20 wrap
+    # sites on a real target (including the audit's flagship bug) were never
+    # sites, never classified, and never in coverage()'s denominator. "Not a
+    # site" was indistinguishable from "no site here". (#3646)
+    verdicts = classify_sites([("T.sol", COMPOUND)])
+    assert [v.expr for v in verdicts] == ["shares - n"]
+    assert verdicts[0].silent
+    assert coverage(verdicts)["sites"] == 1
+
+
+def test_the_increment_exclusion_still_holds():
+    # The half of the old reasoning that was right: `i++` on a loop counter is
+    # a mutation, and `a ** b` is exponentiation. Neither is a binary site.
+    src = ("pragma solidity ^0.8.4;\ncontract C { function f(uint256 n) external "
+           "pure returns (uint256) { uint256 t; for (uint256 i; i < n; i++) "
+           "{ t = n ** 2; } return t; } }")
+    assert [v.expr for v in classify_sites([("T.sol", src)])] == []
+
+
+def test_the_undecided_residue_reaches_the_artifact(tmp_path):
+    # 24 of 28 sites came back `unknown` and the row read `status: ok,
+    # coverageLimitation: ""`. A sound pass that could bound almost nothing
+    # must not present as one that proved everything safe. (#3646)
+    from audit_core.phases.p3_automated_triage.interval_scan import (
+        coverage_limitation_for,
+    )
+
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "T.sol").write_text(
+        "pragma solidity ^0.8.4;\ncontract C {\n"
+        "  function f(uint256 a, uint256 b) external pure returns (uint256) {\n"
+        "    unchecked { return a + b; }\n  }\n}\n")
+    note = coverage_limitation_for(tmp_path)
+    assert "reached no verdict on 1 of 1" in note
+    assert "UNKNOWN, not proven safe" in note
+
+
+def test_a_fully_decided_target_states_no_limitation(tmp_path):
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "T.sol").write_text(PROVEN)
+    from audit_core.phases.p3_automated_triage.interval_scan import (
+        coverage_limitation_for,
+    )
+    assert coverage_limitation_for(tmp_path) == ""
 
 
 def test_curated_clean_contracts_raise_no_interval_alarm():

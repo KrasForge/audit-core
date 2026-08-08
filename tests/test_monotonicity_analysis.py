@@ -200,3 +200,45 @@ class TestSkippingEveryContractIsNotACleanRun:
         result = build_monotonicity([("V.sol", _MATURED_CHECKPOINT)])
         assert result.status == "run"
         assert result.skippedReason == ""
+
+
+def test_wrapping_arithmetic_names_contracts_that_actually_wrap():
+    """`wrappingArithmetic` was `[c for c in contracts if not
+    c.checkedArithmetic]` — the PRAGMA verdict. On a 0.8.4 target with 13
+    deliberate `unchecked` blocks it was therefore `[]`, while the artefact's
+    own evidence records said "writes inside an unchecked block" on the very
+    writes the flagship bug corrupts. An operator scanning for "does this
+    contract wrap" read `[]` and moved on. (#3652)"""
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        build_monotonicity,
+    )
+
+    art = build_monotonicity([("T.sol",
+        "pragma solidity ^0.8.4;\n"
+        "contract Staking {\n"
+        "    uint256 public totalGlobalShares;\n"
+        "    function burn(uint256 n) external {\n"
+        "        unchecked { totalGlobalShares -= n; }\n"
+        "    }\n"
+        "}\n")])
+    assert "Staking" in art.wrappingArithmetic
+    # ...and the pragma question keeps its own, correctly-named answer: this
+    # contract is 0.8.4, so it was never skipped for a wrapping pragma.
+    assert art.preCheckedArithmeticPragma == []
+
+
+def test_a_checked_contract_with_no_unchecked_block_is_not_listed():
+    from audit_core.phases.p3_automated_triage.monotonicity_analysis import (
+        build_monotonicity,
+    )
+
+    art = build_monotonicity([("T.sol",
+        "pragma solidity ^0.8.4;\n"
+        "contract Plain {\n"
+        "    uint256 public total;\n"
+        "    function add(uint256 n) external {\n"
+        "        total += n;\n"
+        "    }\n"
+        "}\n")])
+    assert art.wrappingArithmetic == []
+    assert art.preCheckedArithmeticPragma == []
