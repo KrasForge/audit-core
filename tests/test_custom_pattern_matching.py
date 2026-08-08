@@ -1053,7 +1053,13 @@ class TestRunMetaOnCustomWrappers:
         # same bucket as an analyzer that broke on this target. (#3311)
         run_ = run_codeql(tmp_path, output_dir=tmp_path)
         assert run_.status == "skipped"
-        assert "no Solidity extractor" in run_.error
+        # `skippedReason`, not `error`. Filling both graded the PARENT
+        # `custom_pattern_matching` errored on every run, forever, because the
+        # closure check read the error text without consulting the status --
+        # and the condition is permanent by construction, so no re-run could
+        # clear it. (#3650)
+        assert "no Solidity extractor" in run_.skippedReason
+        assert run_.error == ""
         assert run_.findings == []
 
     @patch(f"{_CMOD}._codeql_languages", lambda: frozenset({"solidity"}))

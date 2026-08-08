@@ -637,3 +637,61 @@ def test_a_run_status_with_a_stamp_is_still_an_error(tmp_path):
         "incomplete": {"phase": "x", "missingUpstream": ["y.json"]},
     }))
     assert [i.severity for i in _check_incompleteness_stamps(tmp_path)] == ["error"]
+
+
+# ── #3665: a contradiction filed against an artifact that does not exist ────
+
+
+def test_a_contradiction_names_the_artifact_the_record_came_from(tmp_path):
+    """`_check_claim_contradictions` reads findings from a union of three
+    artifacts (p7, p6, p4) and filed every hit against a hardcoded
+    `p7_severity_triage/triaged-findings.json`. On a run that has not reached
+    p7 the operator gets a warning pointing at a file that does not exist,
+    about a record that lives in p4 -- and the first thing an operator does is
+    open the named artifact. The check is right; the attribution made it
+    unactionable. (#3665)"""
+    import json
+
+    from audit_core.validate import validate_audit_output
+
+    d = tmp_path / "p4_manual_review"
+    d.mkdir(parents=True)
+    (d / "findings.json").write_text(json.dumps({"findings": [{
+        "id": "F-016",
+        "title": "the withdraw path cannot underflow",
+        "file": "contracts/V.sol", "line": 40,
+        "description": "the guard makes underflow unreachable, so this is safe",
+    }]}))
+    (d / "refutations.json").write_text(json.dumps({"verdicts": [{
+        "claimId": "F-016", "verdict": "refuted",
+        "file": "contracts/V.sol", "line": 40,
+        "pocStatus": "passing",
+        "rationale": "the PoC reaches the path at contracts/V.sol:40",
+    }]}))
+    res = validate_audit_output(tmp_path)
+    hits = [i for i in res["issues"]
+            if str(i["path"]).startswith("contradiction[")]
+    for hit in hits:
+        assert hit["artefact"] != "p7_severity_triage/triaged-findings.json"
+        assert (tmp_path / hit["artefact"]).exists(), hit["artefact"]
+
+
+def test_no_validation_issue_names_an_absent_artifact(tmp_path):
+    """The cheap general guard: an issue whose artifact is not on disk cannot
+    be acted on, whatever the check that raised it."""
+    import json
+
+    from audit_core.validate import validate_audit_output
+
+    d = tmp_path / "p4_manual_review"
+    d.mkdir(parents=True)
+    (d / "findings.json").write_text(json.dumps({"findings": []}))
+    res = validate_audit_output(tmp_path)
+    for issue in res["issues"]:
+        artefact = str(issue["artefact"])
+        if not artefact or "/" not in artefact:
+            continue
+        # A "missing artefact" issue names the file it is about, by design.
+        if "not found" in str(issue["message"]) or "missing" in str(issue["message"]):
+            continue
+        assert (tmp_path / artefact).exists(), f"{artefact}: {issue['message']}"

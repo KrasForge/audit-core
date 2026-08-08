@@ -93,6 +93,9 @@ def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
         "bugbench",
+        # The framework-repair recorder every agent may call, so a mid-run fix
+        # to audit-core itself lands on the record. (#3644-era tool-debugger)
+        "record_tool_defect",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
         "scope_recon", "provenance_check", "target_profile",

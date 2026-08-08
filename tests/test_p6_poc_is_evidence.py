@@ -268,3 +268,140 @@ class TestMeasuredDeltas:
         lims = " ".join(res["coverageLimitations"])
         assert "1 finding(s) DO carry a passing PoC" in lims
         assert "before:" in lims and "after:" in lims
+
+
+# ── #3662 / #3663 / #3664: the hand-authored PoC route ──────────────────────
+
+
+def _bound_prep(poc_path: str) -> dict:
+    return {"candidates": [{
+        "id": "CAND-001", "sourceId": "F-001", "title": "t",
+        "pocPath": poc_path,
+    }]}
+
+
+def test_6b_sees_a_poc_bound_after_6a_ran(tmp_path):
+    """`exploit-prep.json` is a frozen copy taken when 6A ran, and 6B rebuilt
+    its candidate list exclusively from it -- so a
+    `promote_to_exploit_candidate --poc-path` issued afterwards could never
+    reach the validator. #3531 fixed this frozen-snapshot problem for 6C and
+    left 6B on the snapshot. (#3662)"""
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "test").mkdir(parents=True)
+    (repo / "test" / "Mine.t.sol").write_text("contract M {}")
+    out = tmp_path / "out"
+    out.mkdir()
+    ev = run_semi_automated_validation(
+        repo, {"candidates": []}, {}, {}, output_dir=out, skip_tools=True,
+        review_candidates={"candidates": [
+            {"id": "CAND-001", "findingId": "F-001", "title": "t",
+             "pocPath": "test/Mine.t.sol"}]},
+    )
+    assert [r.candidateId for r in ev.compilationResults] == ["CAND-001"]
+
+
+def test_a_relative_poc_path_resolves_against_the_repo(tmp_path):
+    """6B.2b fell back to the repo root and 6B.2 did not, so the same relative
+    `pocPath` resolved to different files in two consecutive checks and an
+    all-passing run reported `failed: 36` beside `passing: 36`. (#3664)"""
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "test").mkdir(parents=True)
+    (repo / "test" / "Mine.t.sol").write_text("contract M {}")
+    out = tmp_path / "out"
+    out.mkdir()
+    ev = run_semi_automated_validation(
+        repo, _bound_prep("test/Mine.t.sol"), {}, {},
+        output_dir=out, skip_tools=True)
+    row = ev.compilationResults[0]
+    assert row.errors != "scaffold file not found"
+    assert row.status != "failed"
+
+
+def test_an_unresolved_path_is_unknown_not_failed(tmp_path):
+    """"I looked in the wrong directory" and "solc rejected this file" are
+    different measurements. #3532 / #3605 kept "absent tool" and "unimplemented"
+    out of `failed` for the same reason. (#3664)"""
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    ev = run_semi_automated_validation(
+        repo, _bound_prep("test/Nowhere.t.sol"), {}, {},
+        output_dir=out, skip_tools=True)
+    assert ev.compilationResults[0].status == "unknown"
+
+
+def test_no_candidate_is_both_uncompilable_and_passing(tmp_path):
+    """The general invariant behind #3664's symptom."""
+    from audit_core.phases.p6_exploit_development.semi_automated_validation import (
+        run_semi_automated_validation,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "test").mkdir(parents=True)
+    (repo / "test" / "Mine.t.sol").write_text("contract M {}")
+    out = tmp_path / "out"
+    out.mkdir()
+    ev = run_semi_automated_validation(
+        repo, _bound_prep("test/Mine.t.sol"), {}, {},
+        output_dir=out, skip_tools=True)
+    failed = {r.candidateId for r in ev.compilationResults if r.status == "failed"}
+    passing = {r.candidateId for r in ev.pocRuns if r.status == "passing"}
+    assert not (failed & passing)
+
+
+def test_the_recorded_run_command_wins_over_the_template(tmp_path):
+    """`poc.file` was right and the command was a fixed `--match-contract
+    Exploit_CAND_NNN` template built from the candidate id -- a contract name
+    that exists only in a GENERATED scaffold. p8 renders it under a
+    **Reproduce** heading beside `verified: true`, so a judge who pastes it sees
+    `No tests match the provided pattern` and concludes the finding is
+    fabricated. (#3663)"""
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        promote_candidates,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "test").mkdir(parents=True)
+    (repo / "test" / "Mine.t.sol").write_text("contract DSExploitF007 {}")
+    ep = {"candidates": [{"id": "CAND-001", "sourceId": "F-001", "title": "t",
+                          "pocPath": "test/Mine.t.sol"}]}
+    ev = {
+        "validatedCandidates": [
+            {"candidateId": "CAND-001", "verdict": "prove-worthy"}],
+        "pocRuns": [{"candidateId": "CAND-001", "path": "test/Mine.t.sol",
+                     "command": "forge test --match-path test/Mine.t.sol -vv",
+                     "status": "passing"}],
+    }
+    findings, _ = promote_candidates(ep, ev, repo=repo)
+    assert findings
+    assert findings[0].poc.command == "forge test --match-path test/Mine.t.sol -vv"
+    assert "--match-contract" not in findings[0].poc.command
+
+
+def test_the_derived_command_matches_by_path_not_by_contract_name(tmp_path):
+    """The fallback for a candidate 6B never ran must also be correct by
+    construction: `--match-path` is derivable from the file, a contract name is
+    not."""
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        _build_poc,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "test").mkdir(parents=True)
+    (repo / "test" / "Mine.t.sol").write_text("contract DSExploitF007 {}")
+    poc = _build_poc({"id": "CAND-001", "pocPath": "test/Mine.t.sol"}, repo)
+    assert "--match-path" in poc.command
+    assert "--match-contract" not in poc.command

@@ -5818,8 +5818,13 @@ async def exploit_validation(
     ep = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # p4's LIVE candidate records. `exploit-prep.json` is a frozen copy taken
+    # when 6A ran, so a `promote_to_exploit_candidate --poc-path` issued after
+    # it could never reach the validator. (#3662, the 6B half of #3531)
+    rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
     result = run_semi_automated_validation(
         r, ep, tm, scope, output_dir=p6, skip_tools=skip_tools,
+        review_candidates=rc,
     )
     return await _write_and_return(p6 / "exploit-validation.json", result.to_dict(), ctx)
 

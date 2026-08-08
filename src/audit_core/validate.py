@@ -917,6 +917,14 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     from audit_core.claim_polarity import contradictions
 
     records: list[dict] = []
+    # Where each record came from, so a hit can name the artifact an operator
+    # should open. Every hit used to be filed against a hardcoded
+    # `p7_severity_triage/triaged-findings.json`, so on a run that has not
+    # reached p7 the warning pointed at a file that does not exist, about a
+    # record that lives in p4. The check itself was right and the attribution
+    # made it unactionable: the first thing an operator does is open the named
+    # artifact. (#3665)
+    source_of: dict[str, str] = {}
     for rel in (
         "p7_severity_triage/triaged-findings.json",
         "p6_exploit_development/validated-findings.json",
@@ -925,7 +933,14 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
         data, err = _load_json(output_dir / rel)
         if err or not isinstance(data, dict):
             continue
-        records += [f for f in data.get("findings") or [] if isinstance(f, dict)]
+        rows = [f for f in data.get("findings") or [] if isinstance(f, dict)]
+        for row in rows:
+            ident = str(row.get("id") or row.get("findingId") or "").strip()
+            # First writer wins: the loop runs latest-phase first, and the
+            # latest artifact holding a record is the one to open.
+            if ident and ident not in source_of:
+                source_of[ident] = rel
+        records += rows
 
     verdicts: list[dict] = []
     for rel in (
@@ -948,7 +963,8 @@ def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     return [
         ValidationIssue(
             severity="warning",
-            artefact="p7_severity_triage/triaged-findings.json",
+            artefact=source_of.get(
+                str(hit["claimId"]), "p4_manual_review/findings.json"),
             path=f"contradiction[{hit['claimId']}]",
             message=(
                 f"{hit['claimId']} asserts safety at {hit['locus']} "

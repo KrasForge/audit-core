@@ -5876,6 +5876,7 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
+    p4_dir = output_dir / "p4_manual_review"
     p6_dir = output_dir / "p6_exploit_development"
 
     exploit_prep = _load_json(
@@ -5888,10 +5889,16 @@ def _cmd_exploit_validation(args: argparse.Namespace) -> None:
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
 
+    # See the MCP twin: without the live p4 records, 6B reads a frozen
+    # snapshot and a PoC bound after 6A ran is invisible to it. (#3662)
+    review_candidates = _load_json(
+        None, p4_dir / "exploit-candidates.json", None, "exploit-candidates.json",
+    )
     result = run_semi_automated_validation(
         repo, exploit_prep, threat_model, scope,
         output_dir=p6_dir,
         skip_tools=args.skip_tools,
+        review_candidates=review_candidates,
     )
 
     ev_path = p6_dir / "exploit-validation.json"

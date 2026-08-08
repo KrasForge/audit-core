@@ -298,13 +298,18 @@ class TestAccountAbstractionLane:
         tools = re.search(r"^tools: (.+)$", text, re.M)
         assert tools, "the agent has no tools: frontmatter"
         granted = {t.strip() for t in tools.group(1).split(",")}
-        # Same grant as the other lanes: read/search plus the four recorders.
+        # Same grant as the other lanes: read/search, the four recorders, and
+        # the framework-repair escalation every agent carries -- `Agent` to
+        # spawn `tool-debugger`, and `record_tool_defect` so a mid-run fix to
+        # audit-core itself is on the record rather than invisible.
         assert granted == {
             "Read", "Grep", "Glob",
+            "Agent",
             "mcp__audit-core__add_finding",
             "mcp__audit-core__add_suspicious_site",
             "mcp__audit-core__promote_to_exploit_candidate",
             "mcp__audit-core__add_untested_invariant",
+            "mcp__audit-core__record_tool_defect",
         }
 
 
