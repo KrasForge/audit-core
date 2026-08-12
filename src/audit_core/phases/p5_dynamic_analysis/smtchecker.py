@@ -16,8 +16,9 @@ folds the result into the p5 artefacts: each SMTChecker warning becomes a
 structured finding (violation), and every requested safety target that produced
 *no* warning under an SMT-enabled run is recorded as a proven property. The run
 degrades gracefully (``available: false``) when ``solc`` is missing, when
-``--skip-tools`` is passed, or when the available ``solc`` was built without an
-SMT solver (no z3).
+``--skip-tools`` is passed, when the available ``solc`` was built without an SMT
+solver (no z3), and when it has one built in but cannot load ``libz3`` at run
+time -- see :func:`no_solver_reason`.
 """
 
 from __future__ import annotations
@@ -79,6 +80,20 @@ _SMT_PHRASE_RE = re.compile(
 # only sound basis for a "proven" claim -- an *absent* warning is not (#1817).
 _SAFE_PHRASE_RE = re.compile(r"is safe\b|safe!|proved safe|verified safe", re.IGNORECASE)
 
+#: Result key marking a no-op the ENVIRONMENT forced, as opposed to a run that
+#: happened and could not decide. Set at the point the absence is detected —
+#: never inferred from the ``skippedReason`` prose afterwards, because those
+#: strings are written for a human and change. (#3692)
+#:
+#: The two are different claims about coverage and the framework already
+#: separates them everywhere else: ``_sa_merge.recompute_degraded_tools`` counts
+#: only ``status: "error"`` rows in ``coverageUnknownTools`` ("an absent binary
+#: is a different thing from a crash, and only the crash makes coverage
+#: UNKNOWN"), and ``phase_closure`` accounts ``skipped`` while ``errored`` holds
+#: the phase open. Reporting a ``solc`` with no z3 as an error put a permanent
+#: property of the toolchain in the bucket reserved for things a re-run fixes.
+CAPABILITY_ABSENT = "capabilityAbsent"
+
 # solc reports "no SMT solver" a few different ways; any of these means the
 # available compiler cannot actually run the SMTChecker.
 _NO_SMT_RE = re.compile(
@@ -89,6 +104,104 @@ _NO_SMT_RE = re.compile(
     r"|cannot be analyzed by (?:the )?SMT",
     re.IGNORECASE,
 )
+
+#: The engine's own "I stood down" diagnostic, one per model-checker engine.
+#: ``7649`` is CHC, ``7710`` is BMC. Matched by id as well as by wording because
+#: the wording differs *per engine* and that is exactly what slipped through:
+#: BMC says "no SMT solver was found", which :data:`_NO_SMT_RE` already caught,
+#: while CHC says "no **Horn** solver was found", which it did not — and ``chc``
+#: is the default engine, so the miss covered every default run. (#3695)
+_ENGINE_NO_SOLVER_CODES: frozenset[str] = frozenset({"7649", "7710"})
+_ENGINE_NO_SOLVER_RE = re.compile(
+    r"analysis was not possible since no [\w-]+ solver was found",
+    re.IGNORECASE,
+)
+
+#: solc tried to load a solver and could not: "Solver z3 was selected for
+#: SMTChecker but it is not available. libz3.so.4.12 was not found." (id 8158).
+#:
+#: This is deliberately **not** on its own grounds to declare the run a no-op.
+#: solc emits one of these per *unavailable* solver in the selected set, so a
+#: host with z3 but no cvc5 gets the notice from a run that then decides
+#: everything. Only the engine saying it did not run (above) is proof of that.
+#: What this buys is the honest reason text: it names the missing shared
+#: library, which is the difference between "install libz3" and a reader
+#: re-checking remappings that were already right.
+_SOLVER_UNAVAILABLE_CODE = "8158"
+_SOLVER_UNAVAILABLE_RE = re.compile(
+    r"Solver \S+ was selected for SMTChecker but it is not available[^\n]*",
+    re.IGNORECASE,
+)
+
+
+def _solc_diagnostics(text_or_json: str | dict) -> tuple[str, set[str]]:
+    """``(diagnostic text, error ids)`` from solc Standard-JSON or CLI output."""
+    data = _as_solc_json(text_or_json)
+    if data is not None and isinstance(data.get("errors"), list):
+        parts: list[str] = []
+        codes: set[str] = set()
+        for entry in data["errors"]:
+            if not isinstance(entry, dict):
+                continue
+            parts.append(str(entry.get("message") or ""))
+            parts.append(str(entry.get("formattedMessage") or ""))
+            codes.add(str(entry.get("errorCode") or ""))
+        return "\n".join(parts), codes
+    return (text_or_json if isinstance(text_or_json, str) else ""), set()
+
+
+def _is_solver_notice(code: str, text: str) -> bool:
+    """Whether a diagnostic is about the *solver* rather than about the code.
+
+    "Solver z3 ... is not available" carries the word ``SMTChecker``, so
+    :data:`_SMT_PHRASE_RE` classified it as an SMTChecker verdict and it became
+    a finding with no file and no line. ``build_run`` then dropped it for having
+    no location, and the run reached disk as ``status: "ok"`` with zero
+    findings. The fake finding also satisfied ``recognised`` in
+    :func:`run_smtchecker`, which is the guard that would otherwise have caught
+    a run that emitted no verdict at all. (#3695)
+    """
+    if code and (code == _SOLVER_UNAVAILABLE_CODE or code in _ENGINE_NO_SOLVER_CODES):
+        return True
+    return bool(_SOLVER_UNAVAILABLE_RE.search(text) or _ENGINE_NO_SOLVER_RE.search(text))
+
+
+def no_solver_reason(text_or_json: str | dict, *, solc_version: str = "") -> str:
+    """Why this ``solc`` model-checked nothing for want of a solver, else ``""``.
+
+    Two different absences end the same way — solc exits **0**, prints warnings
+    and emits no verdict — so a zero exit code is never evidence the model
+    checker ran:
+
+    * the binary has no SMT solver compiled in (:data:`_NO_SMT_RE`);
+    * the binary has the model checker but found no solver at *run time*: solc
+      loads ``libz3`` dynamically, so a host with the ``z3`` command-line binary
+      and no ``libz3.so`` on the loader path has none as far as solc is
+      concerned.
+
+    The second case had no marker here at all, and on the CHC default engine it
+    reached ``build_run`` as a clean pass. (#3695)
+    """
+    text, codes = _solc_diagnostics(text_or_json)
+    stood_down = (
+        bool(codes & _ENGINE_NO_SOLVER_CODES)
+        or bool(_ENGINE_NO_SOLVER_RE.search(text))
+        or bool(_NO_SMT_RE.search(text))
+    )
+    if not stood_down:
+        return ""
+    m = _SOLVER_UNAVAILABLE_RE.search(text)
+    if m is None:
+        return "solc built without an SMT solver (no z3)"
+    where = f"solc {solc_version}".strip()
+    return (
+        f"{where} has the SMTChecker built in, but no SMT solver was available "
+        f"at run time, so the model checker decided nothing and the empty "
+        f"result is not a clean result. solc reported: {m.group(0).strip()} "
+        f"Install the z3 shared library where the loader can find it, or "
+        f"select a solc that bundles one. A z3 command-line binary does not "
+        f"help, because solc loads libz3 dynamically."
+    )
 
 # "--> file.sol:LINE:COL" location line in a formatted diagnostic.
 _LOC_RE = re.compile(r"-->\s*(?P<file>[^\s:]+):(?P<line>\d+):(?P<col>\d+)")
@@ -196,9 +309,13 @@ def _is_smt_entry(entry: dict) -> bool:
     if _is_proved_safe_entry(entry):
         return False
     code = str(entry.get("errorCode") or "")
+    text = f"{entry.get('message', '')}\n{entry.get('formattedMessage', '')}"
+    # A notice about the solver is infrastructure, not a verdict about the
+    # contract, and it carries no location. (#3695)
+    if _is_solver_notice(code, text):
+        return False
     if code in _SMT_CODES:
         return True
-    text = f"{entry.get('message', '')}\n{entry.get('formattedMessage', '')}"
     return bool(_SMT_PHRASE_RE.search(text))
 
 
@@ -250,6 +367,8 @@ def _parse_text(text: str) -> list[dict]:
         # trailing the message (`… (6328)`). (#2322)
         code = m.group("idcode") or m.group("code") or ""
         block = "\n".join(lines[i:i + 6])
+        if _is_solver_notice(code, msg + "\n" + block):
+            continue
         if not (code in _SMT_CODES or _SMT_PHRASE_RE.search(msg + "\n" + block)):
             continue
         entry = {
@@ -1059,8 +1178,10 @@ def _run_one_group(
         result["skippedReason"] = "solc SMTChecker timed out"
         return result
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    if _NO_SMT_RE.search(out):
-        result["skippedReason"] = "solc built without an SMT solver (no z3)"
+    no_solver = no_solver_reason(out, solc_version=str(result.get("solc") or ""))
+    if no_solver:
+        result["skippedReason"] = no_solver
+        result[CAPABILITY_ABSENT] = True
         return result
     result["available"] = True
     stdout_or_out = proc.stdout or out
@@ -1128,6 +1249,8 @@ def run_smtchecker(
                 ),
                 "engine": engine, "violations": [], "provenProperties": [],
                 "testRuns": [],
+                # A deliberate stand-down, not a failed analysis. (#3692)
+                CAPABILITY_ABSENT: True,
             }
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
@@ -1145,9 +1268,11 @@ def run_smtchecker(
     sources = gather_sources(repo)
     if not sources:
         result["skippedReason"] = "no in-scope Solidity sources found"
+        result[CAPABILITY_ABSENT] = True
         return result
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
+        result[CAPABILITY_ABSENT] = True
         return result
     solc_path, version, options, why = select_solc(repo, sources)
     if solc_path is None:
@@ -1164,7 +1289,11 @@ def run_smtchecker(
             )
             if grouped is not None:
                 return grouped
+        # Every reason `select_solc` returns is about the TOOLCHAIN this host
+        # has — no solc on PATH, none the pragmas allow, none built with a model
+        # checker — so it is an absence, not a failed decision.
         result["skippedReason"] = why
+        result[CAPABILITY_ABSENT] = True
         return result
     solc = str(solc_path)
     result["solc"] = ".".join(str(part) for part in version)
@@ -1187,8 +1316,13 @@ def run_smtchecker(
         return result
 
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    if _NO_SMT_RE.search(out):
-        result["skippedReason"] = "solc built without an SMT solver (no z3)"
+    # solc exits 0 when the model checker stands down for want of a solver, so
+    # the return code proves nothing and this is the only place the no-op is
+    # visible. (#3695)
+    no_solver = no_solver_reason(out, solc_version=str(result.get("solc") or ""))
+    if no_solver:
+        result["skippedReason"] = no_solver
+        result[CAPABILITY_ABSENT] = True
         return result
 
     result["available"] = True
@@ -1270,7 +1404,14 @@ def build_run(result: dict) -> StaticAnalysisRun:
       plumbing noise to every audit's validation report;
     * the ``skippedReason`` reaches disk as ``status``/``error``. solc without
       z3, a compile error, and ran-but-no-verdicts all currently produce
-      nothing on disk, which is indistinguishable from a clean run;
+      nothing on disk, which is indistinguishable from a clean run. They are not
+      all the same *kind* of nothing, though: a reason flagged
+      :data:`CAPABILITY_ABSENT` is the graceful-degradation contract and lands
+      as ``skipped``, and everything else — the run happened and decided
+      nothing — stays ``error``. Grading the absent capability an error put
+      ``smtcheck`` in ``coverageUnknownTools`` and held the phase open on a
+      condition no re-run on this host can clear, so the only exit was a
+      waiver recording a false N/A. (#3692)
     * severity is earned, per :data:`_CEX_SEVERITY`.
     """
     from audit_core.models import StaticAnalysisFinding, StaticAnalysisRun
@@ -1301,6 +1442,7 @@ def build_run(result: dict) -> StaticAnalysisRun:
         ))
 
     reason = str(result.get("skippedReason") or "").strip()
+    absent = bool(reason) and bool(result.get(CAPABILITY_ABSENT))
     limitation = ""
     if dropped:
         limitation = (
@@ -1314,9 +1456,16 @@ def build_run(result: dict) -> StaticAnalysisRun:
         findings=findings,
         returnCode=None,
         # A run that could not decide anything is an error, not a clean pass:
-        # "empty != clean" is the whole reason this row exists.
-        status="error" if reason else "ok",
-        error=reason,
+        # "empty != clean" is the whole reason this row exists. An absent
+        # capability is also not clean, and it is not an error either — it is
+        # `skipped`, which stays out of `coverageUnknownTools` and accounts in
+        # the phase ledger. (#3692)
+        status="skipped" if absent else "error" if reason else "ok",
+        # A skipped run carries its reason in `skippedReason` alone, the way
+        # `run_codeql` does since #3650: duplicating it into `error` is what made
+        # a correct no-op read as a crash to anything scanning `error`.
+        error="" if absent else reason,
+        skippedReason=reason,
         coverageLimitation=limitation,
     )
 

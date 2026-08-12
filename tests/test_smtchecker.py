@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from audit_core.cli import main
 from audit_core.phases.p5_dynamic_analysis import smtchecker as smt
 
@@ -465,8 +467,12 @@ def test_cli_skip_tools(tmp_path, monkeypatch):
         (out / "p3_automated_triage" / "static-analysis.json").read_text())
     run = next(r for r in sa["runs"] if r["tool"] == "smtchecker")
     assert run["findings"] == []
-    assert run["status"] == "error"
-    assert "skip" in run["error"].lower()
+    # `skipped`, not `error`, since #3692: the operator asked for no external
+    # tools, which is a recorded no-op and not a run that failed. The point the
+    # assertion was making holds either way -- the zero is never mute, and the
+    # reason reaches disk under the name the rest of the pipeline reads.
+    assert run["status"] == "skipped"
+    assert "skip" in run["skippedReason"].lower()
 
 
 def test_mcp_tool_folds_results(tmp_path, monkeypatch):
@@ -681,12 +687,83 @@ class TestP3Fold3313:
         assert "1 SMTChecker diagnostic" in run.coverageLimitation
 
     def test_a_skipped_reason_becomes_an_error_row(self):
+        """A run that HAPPENED and decided nothing is an error row. Unflagged is
+        the conservative default: only an explicit `CAPABILITY_ABSENT` demotes
+        a reason to `skipped`, so a producer that forgets the flag blocks rather
+        than closes."""
         run = smt.build_run({
             "engine": "chc", "findings": [],
-            "skippedReason": "solc not found on PATH",
+            "skippedReason": "solc 0.8.27 reported a compile error",
         })
         assert run.status == "error"
-        assert run.error == "solc not found on PATH"
+        assert run.error == "solc 0.8.27 reported a compile error"
+
+
+class TestAnAbsentCapabilityIsSkippedNotErrored:
+    """#3692: a `solc` built without z3 was recorded as a crash.
+
+    `build_run` mapped every `skippedReason` to `status: "error"`, so the
+    graceful-degradation contract -- the tool no-op'd because a capability is
+    absent, and said so -- was filed in the bucket reserved for a run that tried
+    and failed. Two things followed: `recompute_degraded_tools` counted it in
+    `coverageUnknownTools`, whose docstring says only a crash makes coverage
+    unknown; and `phase_closure` held p3 open on a property of the host
+    toolchain that no re-run can clear, leaving a false-N/A waiver as the only
+    exit.
+    """
+
+    def test_no_z3_is_a_skipped_row(self):
+        run = smt.build_run({
+            "engine": "chc", "findings": [],
+            "skippedReason": "solc built without an SMT solver (no z3)",
+            smt.CAPABILITY_ABSENT: True,
+        })
+        assert run.status == "skipped"
+
+    def test_a_skipped_row_states_its_reason_without_faking_an_error(self):
+        """The `run_codeql` shape (#3650): the reason lives in `skippedReason`
+        alone, so nothing scanning `error` reads a correct no-op as a crash."""
+        run = smt.build_run({
+            "engine": "chc", "findings": [],
+            "skippedReason": "solc built without an SMT solver (no z3)",
+            smt.CAPABILITY_ABSENT: True,
+        })
+        assert run.error == ""
+        assert "no z3" in run.skippedReason
+
+    def test_it_stays_out_of_coverage_unknown(self):
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            recompute_degraded_tools,
+        )
+
+        data = smt.fold_into_static_analysis(None, {
+            "engine": "chc", "findings": [],
+            "skippedReason": "solc built without an SMT solver (no z3)",
+            smt.CAPABILITY_ABSENT: True,
+        })
+        data = recompute_degraded_tools(data)
+        assert data["coverageUnknownTools"] == 0
+        # Still listed as degraded: absent is not clean, it is just not a crash.
+        assert [t["tool"] for t in data["degradedTools"]] == ["smtchecker"]
+
+    @pytest.mark.parametrize("reason", [
+        "solc SMTChecker timed out",
+        "solc 0.8.27 reported a compile error, so SMTChecker did not run",
+        "solc ran but emitted no SMTChecker verdicts",
+    ])
+    def test_a_run_that_could_not_decide_still_errors(self, reason):
+        """MUST NOT REGRESS. These three all mean the tool was present and
+        reached no verdict, which is UNKNOWN coverage and holds the phase."""
+        run = smt.build_run({
+            "engine": "chc", "findings": [], "skippedReason": reason,
+        })
+        assert run.status == "error"
+
+    def test_skip_tools_flags_the_absence_end_to_end(self, tmp_path):
+        result = smt.run_smtchecker(
+            tmp_path, skip_tools=True, respect_primary=False)
+        assert result[smt.CAPABILITY_ABSENT] is True
+        assert smt.build_run(result).status == "skipped"
 
     def test_fold_never_sets_the_shared_degraded_flag(self):
         # `merge_into` ORs `degraded` across producers, and
@@ -708,6 +785,101 @@ class TestP3Fold3313:
         )
         rows = [r for r in second["runs"] if r["tool"] == "smtchecker"]
         assert len(rows) == 1
+
+
+class TestNoSolverAtRuntimeIsNotACleanRun:
+    """#3695: solc with no loadable ``libz3`` reported `status: "ok"`, 0 findings.
+
+    The host had the ``z3`` command-line binary but no ``libz3.so``, which solc
+    loads dynamically, so its model checker stood down and said so in two
+    warnings while exiting 0. Nothing here recognised either one:
+
+    * ``_NO_SMT_RE`` matched BMC's wording ("no SMT solver was found") but not
+      CHC's ("no **Horn** solver was found"), and ``chc`` is the default engine;
+    * the "Solver z3 was selected for SMTChecker but it is not available"
+      notice carries the word ``SMTChecker``, so ``_SMT_PHRASE_RE`` made it a
+      *finding* — which satisfied the ``recognised`` guard that exists to catch
+      a run emitting no verdict, and was then dropped by ``build_run`` for
+      having no file:line. Zero findings, no ``skippedReason``, ``status: ok``.
+    """
+
+    #: Verbatim solc 0.8.27 Standard-JSON output on a host with no libz3.
+    NO_LIBZ3_JSON = json.dumps({"errors": [
+        {
+            "component": "general", "errorCode": "8158", "severity": "warning",
+            "type": "Warning",
+            "message": "Solver z3 was selected for SMTChecker but it is not "
+                       "available. libz3.so.4.12 was not found.",
+            "formattedMessage": "Warning: Solver z3 was selected for SMTChecker "
+                                "but it is not available. libz3.so.4.12 was not "
+                                "found.\n",
+        },
+        {
+            "component": "general", "errorCode": "7649", "severity": "warning",
+            "type": "Warning",
+            "message": "CHC analysis was not possible since no Horn solver was "
+                       "found and enabled. The accepted solvers for CHC are "
+                       "Eldarica and z3.",
+            "formattedMessage": "Warning: CHC analysis was not possible since no "
+                                "Horn solver was found and enabled.\n",
+        },
+    ]})
+
+    def _run(self, tmp_path, monkeypatch):
+        class _Proc:
+            returncode = 0          # solc exits 0; the code proves nothing.
+            stdout = TestNoSolverAtRuntimeIsNotACleanRun.NO_LIBZ3_JSON
+            stderr = ""
+
+        _fake_solc(monkeypatch)
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        return smt.run_smtchecker(_repo(tmp_path), respect_primary=False)
+
+    def test_the_run_degrades_instead_of_passing(self, tmp_path, monkeypatch):
+        res = self._run(tmp_path, monkeypatch)
+        assert res["available"] is False and res["ran"] is False
+        assert res["ok"] is False
+        assert res[smt.CAPABILITY_ABSENT] is True
+
+    def test_the_reason_names_the_missing_shared_library(self, tmp_path, monkeypatch):
+        reason = self._run(tmp_path, monkeypatch)["skippedReason"]
+        assert "libz3.so.4.12" in reason
+        assert "0.8.30" in reason          # the solc that stood down
+
+    def test_the_p3_row_is_skipped_not_ok(self, tmp_path, monkeypatch):
+        run = smt.build_run(self._run(tmp_path, monkeypatch))
+        assert run.status == "skipped"
+        assert run.findings == []
+        assert "libz3" in run.skippedReason
+        # The old row said this instead, which reads as a parser nit rather
+        # than as "the model checker never ran".
+        assert "no resolvable file:line" not in (run.coverageLimitation or "")
+
+    def test_a_solver_notice_is_never_a_finding(self):
+        """Even where the engine DID run — solc warns per unavailable solver in
+        the selected set, so z3-present/cvc5-absent yields the notice from a run
+        that decides everything — the notice is not a verdict."""
+        parsed = smt.parse_smtchecker_output(self.NO_LIBZ3_JSON)
+        assert parsed["findings"] == []
+        text = (
+            "Warning: Solver z3 was selected for SMTChecker but it is not "
+            "available. libz3.so.4.12 was not found.\n"
+            "Warning: CHC analysis was not possible since no Horn solver was "
+            "found and enabled.\n"
+        )
+        assert smt.parse_smtchecker_output(text)["findings"] == []
+
+    def test_bmc_wording_is_caught_too(self):
+        assert smt.no_solver_reason(
+            "Warning: BMC analysis was not possible since no SMT solver was "
+            "found and enabled.\n",
+        )
+
+    def test_a_real_verdict_is_untouched(self):
+        """MUST NOT REGRESS. A working solver must still decide."""
+        assert smt.no_solver_reason(FAIL_JSON) == ""
+        assert smt.no_solver_reason(CLEAN_JSON) == ""
+        assert len(smt.parse_smtchecker_output(FAIL_JSON)["findings"]) == 1
 
 
 class TestDualPragmaTargetsCompileInGroups:

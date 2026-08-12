@@ -675,7 +675,13 @@ def _solc_binary(solc_version: str) -> str:
 
 
 def _solc_from_fingerprint(fingerprint: dict | None) -> str:
-    """Pull the first compiler version out of a fingerprint.json dict."""
+    """Pull the first compiler version out of a fingerprint.json dict.
+
+    A project-wide candidate only. The list is every compiler the build config
+    declares, in the order it declares them, so on a multi-compiler project
+    element 0 has nothing to do with the file being verified: pass the result
+    through :func:`solc_for_verified_file` before it reaches a conf. (#3689)
+    """
     if not fingerprint:
         return ""
     compiler = fingerprint.get("compiler") or {}
@@ -683,6 +689,17 @@ def _solc_from_fingerprint(fingerprint: dict | None) -> str:
     if isinstance(versions, list) and versions:
         return str(versions[0])
     return ""
+
+
+def _pragma_spec(source: Path) -> str:
+    """The version expression on *source*'s own ``pragma solidity`` line."""
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_of
+
+    try:
+        return pragma_of(source.parent, source.name, source.read_text(
+            encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
 
 
 def solc_for_source(source: Path) -> str:
@@ -694,23 +711,62 @@ def solc_for_source(source: Path) -> str:
     the resolution machinery already exists for slither and mythril, so falling
     back to the pragma costs nothing and is exact. (#3485)
     """
-    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
-        pragma_allows,
-        pragma_of,
-    )
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
     from audit_core.runner import installed_solc_versions
 
-    try:
-        spec = pragma_of(source.parent, source.name, source.read_text(
-            encoding="utf-8", errors="replace"))
-    except OSError:
-        return ""
+    spec = _pragma_spec(source)
     if not spec:
         return ""
     for ver in sorted(installed_solc_versions(), reverse=True):
         if pragma_allows(spec, ver):
             return ".".join(str(part) for part in ver)
     return ""
+
+
+def solc_for_verified_file(source: Path, fingerprint_version: str = "") -> str:
+    """The compiler for the file ``certoraRun`` will actually compile.
+
+    The fingerprint's compiler list is a *project* fact, and #3485 made it the
+    preferred one. On a multi-compiler project it is not a fact about the file
+    under verification at all: a Hardhat config declaring four compilers because
+    the tree also builds vendored 0.4.x mocks yields
+    ``versions == ["0.4.18", "0.5.16", "0.6.6", "0.8.27"]``, and
+    :func:`_solc_from_fingerprint` takes element **0**. The conf for a
+    ``pragma solidity 0.8.27`` contract was therefore pinned to ``solc4.18``,
+    and certoraRun aborted at argument validation with
+    ``attribute/flag 'solc': Cannot run solc4.18`` -- the whole phase recorded
+    as undecided with nothing proved. The pragma is the only per-FILE fact, so
+    it decides: the fingerprint version survives only when the pragma admits it.
+    (#3689)
+    """
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import (
+        _suggested_version,
+        pragma_allows,
+    )
+
+    spec = _pragma_spec(source)
+    if not spec:
+        return fingerprint_version
+    m = _SEMVER_RE.search(fingerprint_version or "")
+    if m and pragma_allows(spec, (int(m.group(1)), int(m.group(2)), int(m.group(3)))):
+        return fingerprint_version
+    # Nothing installed satisfies the pragma either: name the version the pragma
+    # asks for so `_resolve_solc` can say which compiler to install. Falling back
+    # to the rejected fingerprint version would re-pin the compiler that cannot
+    # parse the file.
+    return solc_for_source(source) or _suggested_version([spec])
+
+
+def _solc_is_runnable(solc: str) -> bool:
+    """Whether ``certoraRun`` can actually run the compiler the conf names.
+
+    The conf value is either a name certoraRun looks up on PATH or the absolute
+    path `_resolve_solc` fell back to. (#3689)
+    """
+    if shutil.which(solc):
+        return True
+    path = Path(solc)
+    return path.is_file() and os.access(path, os.X_OK)
 
 
 def _newest_installed_solc() -> tuple[str, Path] | None:
@@ -757,11 +813,13 @@ def generate_certora_conf(
         "msg": f"audit-core p5 Certora verification of {contract}",
         "rule_sanity": "basic",
     }
-    # The fingerprint version is preferred, but it is optional and was absent on
-    # the reported run. The verified file states its own requirement, so fall
-    # back to it rather than to a bare name. (#3485)
-    if not solc_version and source_rel:
-        solc_version = solc_for_source(Path(repo) / source_rel)
+    # The verified file's own pragma decides, because the fingerprint version is
+    # a project-wide fact that a multi-compiler project does not hold for every
+    # file (#3689). It is also optional, and was absent on the run that produced
+    # a bare name (#3485); both cases end at the pragma.
+    if source_rel:
+        solc_version = solc_for_verified_file(
+            Path(repo) / source_rel, solc_version)
     solc, solc_note = _resolve_solc(solc_version)
     conf["solc"] = solc
     # Certora auto-discovers dependency prefixes from BOTH package.json and
@@ -1202,6 +1260,12 @@ def write_certora_scaffold(
     (repo / spec_rel).write_text(
         generate_cvl_spec(invariants, contract, entry_points, source_text,
                           verdicts))
+    # Resolve once here so the conf and `confNotes` below describe the SAME
+    # compiler. The note used to be computed from the raw fingerprint version
+    # while the conf carried the resolved one, so once the two could differ the
+    # note would explain a compiler the conf does not name. (#3689)
+    if source_rel:
+        solc_version = solc_for_verified_file(repo / source_rel, solc_version)
     conf = generate_certora_conf(
         repo, contract, solc_version, source_rel=source_rel, spec_rel=spec_rel)
     (repo / conf_rel).write_text(json.dumps(conf, indent=2) + "\n")
@@ -1308,6 +1372,23 @@ def run_certora(
         return result
     if not os.environ.get("CERTORAKEY"):
         result["skippedReason"] = "CERTORAKEY not set in environment"
+        return result
+    # certoraRun resolves the compiler by name on PATH and rejects a name it
+    # cannot run, before it compiles anything. The whole console output of such
+    # a run is one line -- `attribute/flag 'solc': Cannot run solc4.18` -- which
+    # the artefact then recorded as a degraded, undecided prover run, as if the
+    # prover had been unable to decide the properties. Check the name here so
+    # the reason says which compiler is missing. (#3689)
+    conf_solc = str(manifest["conf"].get("solc") or "")
+    if conf_solc and not _solc_is_runnable(conf_solc):
+        result["skippedReason"] = (
+            f"the conf pins compiler '{conf_solc}' for {contract}, and it is "
+            f"neither on PATH nor an executable file. certoraRun rejects the "
+            f"name before it compiles anything, so no rule would be checked. "
+            f"Install that compiler and put it on PATH under that name, then "
+            f"run this tool again"
+        )
+        result["skipReasonKind"] = "not-installed"
         return result
 
     # Every CVL block was emitted commented out, so the spec carries no live

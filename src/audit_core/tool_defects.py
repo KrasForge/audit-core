@@ -121,6 +121,13 @@ class ToolDefect:
     rerunVia: str = ""
     reportedBy: str = ""
     at: str = ""
+    #: When the re-run was closed out, and with what evidence. Empty on a row
+    #: whose re-run has not happened. Written only by :func:`update_rerun`, and
+    #: `at` above is deliberately NOT touched by it: the two timestamps are the
+    #: two moments, and collapsing them would hide that the fix and its
+    #: verification are separate events. (#3696)
+    rerunAt: str = ""
+    rerunEvidence: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -139,6 +146,8 @@ class ToolDefect:
             "rerunVia": self.rerunVia,
             "reportedBy": self.reportedBy,
             "at": self.at,
+            "rerunAt": self.rerunAt,
+            "rerunEvidence": self.rerunEvidence,
         }
 
 
@@ -247,6 +256,76 @@ def record_defect(
         data["defects"] = rows
         path.write_text(json.dumps(data, indent=2) + "\n")
     return data
+
+
+#: The only fields :func:`update_rerun` may write. Everything else in a row --
+#: the tool, the symptom, the diagnosis, the verdict, the files changed, the two
+#: framework revisions, who reported it and when -- is the EVIDENCE, and an
+#: update path that could rewrite it would let a run edit its own history. The
+#: re-run outcome is the one thing that is genuinely not known yet at the moment
+#: the row is written. (#3696)
+_UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence")
+
+
+def update_rerun(
+    output_dir: Path | str,
+    index: int,
+    *,
+    rerun: str,
+    rerun_via: str = "",
+    at: str = "",
+    evidence: str = "",
+) -> dict:
+    """Close out row *index*'s re-run in place. Returns the updated row.
+
+    The record was append-only, and that made `validate`'s "fixed and never
+    re-run" error unclearable. The workflow that produces it is the normal one:
+    `record_tool_defect` is what HANDS BACK the `rerunCommand`, so an agent that
+    records the fix and then runs that command has a row saying `not-rerun`
+    about a re-run that has since happened. With no update path the only two
+    responses were to record the defect a SECOND time -- which is what the
+    phase-6 agent hit, 23 rows becoming 24, one fix counted twice -- or to
+    hand-edit the JSON, which is the thing this whole module exists to make
+    unnecessary. A gate that can be tripped and not cleared stops being read as
+    a signal. (#3696)
+
+    Narrow on purpose: only :data:`_UPDATABLE` moves, so the row's evidence is
+    still immutable and no update can turn a `target-property` into a
+    `framework-defect` or invent a `filesChanged`. *index* is the 0-based
+    position `validate` already names in its message (`defects[16]`), so the
+    handle is the one the operator is reading.
+
+    Raises ``IndexError`` for a row that does not exist and ``ValueError`` for a
+    rerun state outside :data:`RERUN_STATES` -- both refusals, never an append,
+    because an update that silently becomes an append is the duplicate again.
+    """
+    from audit_core.filelock import artifact_lock
+    from audit_core.phase_closure import _now
+
+    if rerun not in RERUN_STATES:
+        raise ValueError(
+            f"unknown rerun state {rerun!r}. Accepted: {', '.join(sorted(RERUN_STATES))}")
+
+    path = defects_path(output_dir)
+    with artifact_lock(path):
+        data = load_defects(output_dir)
+        rows = list(data.get("defects") or [])
+        if not -len(rows) <= index < len(rows):
+            raise IndexError(
+                f"defects[{index}] does not exist; the record holds {len(rows)} row(s)")
+        if not isinstance(rows[index], dict):
+            raise ValueError(f"defects[{index}] is not a defect row")
+        row = dict(rows[index])
+        row["rerun"] = rerun
+        if rerun_via:
+            row["rerunVia"] = rerun_via
+        row["rerunAt"] = at or _now()
+        if evidence:
+            row["rerunEvidence"] = evidence
+        rows[index] = row
+        data["defects"] = rows
+        path.write_text(json.dumps(data, indent=2) + "\n")
+    return row
 
 
 def validation_issues(output_dir: Path | str) -> list[tuple[str, str]]:

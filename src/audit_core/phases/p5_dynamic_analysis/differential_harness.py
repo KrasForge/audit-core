@@ -69,6 +69,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.phases.p5_dynamic_analysis.codegen import encode_call as _encode_call
 from audit_core.phases.p5_dynamic_analysis.codegen import splice as _splice
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
@@ -803,12 +804,10 @@ def _seed_prelude(seed: dict) -> str:
         lines += [
             f'// {str(step.get("fromStep") or "")[:80]}',
             f'(bool okSeedA{i}, ) = address(ta).call(',
-            f'    abi.encodeWithSignature("{sig}"'
-            + (f", {args_a}" if args_a else "") + ")",
+            f"    {_encode_call(sig, args_a)}",
             ");",
             f'(bool okSeedB{i}, ) = address(tb).call(',
-            f'    abi.encodeWithSignature("{sig}"'
-            + (f", {args_b}" if args_b else "") + ")",
+            f"    {_encode_call(sig, args_b)}",
             ");",
         ]
     return "\n".join(lines)
@@ -897,46 +896,75 @@ def generate_suite(
 
     sequences, _ = select_seed_sequences(seeds)
 
+    # A constructor injection resolves NO function to drive: `find_injection`
+    # returns it with `function`/`signature`/`param_types` empty, because the
+    # token is varied at construction and there is nothing else it knows to
+    # call. The emitter interpolated those empties anyway and shipped
+    # `abi.encodeWithSignature("", )` — a solc syntax error that failed
+    # `forge build` for the WHOLE target repo, under `generated: true`. There is
+    # no call to synthesise here, so the honest output is no call: the seed
+    # prelude's revert parity is the differential, and with no seed sequence the
+    # caller refuses to generate at all rather than emitting a test that asserts
+    # nothing. (#3689)
+    drives_call = bool(injection.signature and injection.function)
+
     tests: list[str] = []
     for dim in dimensions:
         mock = TOKEN_MOCKS[dim]
         ident = re.sub(r"[^A-Za-z0-9]", "_", dim)
         fn = injection.function
-        # Revert-parity is the one assertion every driven dimension shares: the
-        # compliant token succeeded, so the weird one must too. It is what
-        # catches the USDT class, which is the class the ground truth names.
-        checks = [
-            f'assertEq(\n'
-            f'    okA, okB,\n'
-            f'    "{DIVERGENCE_TAG} {dim} revert-parity in {fn}"\n'
-            f');'
-        ]
-        if mock.oracle == "revert-and-balance-parity":
+        # Every oracle below reads okA/okB, so all of them go when there is no
+        # call to produce them. A constructor-injection run is carried by the
+        # seed prelude's own revert parity, which compares the same sequence
+        # against two deployments differing in nothing but the token.
+        checks: list[str] = []
+        if drives_call:
+            # Revert-parity is the one assertion every driven dimension shares:
+            # the compliant token succeeded, so the weird one must too. It is
+            # what catches the USDT class, which the ground truth names most.
             checks.append(
-                f'if (okA) {{\n'
-                f'    assertEq(\n'
-                f'        a.balanceOf(address(ta)), b.balanceOf(address(tb)),\n'
-                f'        "{DIVERGENCE_TAG} {dim} balance-parity in {fn}"\n'
-                f'    );\n'
-                f'}}'
+                f'assertEq(\n'
+                f'    okA, okB,\n'
+                f'    "{DIVERGENCE_TAG} {dim} revert-parity in {fn}"\n'
+                f');'
             )
-        elif mock.oracle == "ledger-vs-delta" and ledger:
-            # NOT raw balance parity: the fee token genuinely delivers less, so
-            # comparing the two targets' balances fires on correct code. The real
-            # property is per-run — the protocol must credit what ARRIVED, and it
-            # holds against the compliant token by construction.
-            checks.append(
-                f'if (okA && okB) {{\n'
-                f'    assertEq(\n'
-                f'        tb.{ledger}(actor), b.balanceOf(address(tb)),\n'
-                f'        "{DIVERGENCE_TAG} {dim} credited-vs-arrived in {fn}"\n'
-                f'    );\n'
-                f'}}'
-            )
+            if mock.oracle == "revert-and-balance-parity":
+                checks.append(
+                    f'if (okA) {{\n'
+                    f'    assertEq(\n'
+                    f'        a.balanceOf(address(ta)), b.balanceOf(address(tb)),\n'
+                    f'        "{DIVERGENCE_TAG} {dim} balance-parity in {fn}"\n'
+                    f'    );\n'
+                    f'}}'
+                )
+            elif mock.oracle == "ledger-vs-delta" and ledger:
+                # NOT raw balance parity: the fee token genuinely delivers less,
+                # so comparing the two targets' balances fires on correct code.
+                # The real property is per-run — the protocol must credit what
+                # ARRIVED, and it holds against the compliant token by
+                # construction.
+                checks.append(
+                    f'if (okA && okB) {{\n'
+                    f'    assertEq(\n'
+                    f'        tb.{ledger}(actor), b.balanceOf(address(tb)),\n'
+                    f'        "{DIVERGENCE_TAG} {dim} credited-vs-arrived in {fn}"\n'
+                    f'    );\n'
+                    f'}}'
+                )
+
+        drive_block = (
+            f"(bool okA, ) = address(ta).call(\n"
+            f"    {_encode_call(injection.signature, call_a)}\n"
+            f");\n"
+            f"(bool okB, ) = address(tb).call(\n"
+            f"    {_encode_call(injection.signature, call_b)}\n"
+            f");"
+        ) if drives_call else ""
 
         def _test(
             name: str, prelude: str, extra: str, notice: str,
             *, _mock: TokenMock = mock, _checks: list[str] = checks,
+            _drive: str = drive_block,
         ) -> str:
             template = textwrap.dedent(f"""\
                 /// @notice {notice}
@@ -954,12 +982,7 @@ def generate_suite(
                     a.approve(address(ta), type(uint256).max);
                     b.approve(address(tb), type(uint256).max);
                     __PRELUDE__
-                    (bool okA, ) = address(ta).call(
-                        abi.encodeWithSignature("{injection.signature}", {call_a})
-                    );
-                    (bool okB, ) = address(tb).call(
-                        abi.encodeWithSignature("{injection.signature}", {call_b})
-                    );
+                    __DRIVE__
                     vm.stopPrank();
 
                     __SEEDCHECKS__
@@ -967,12 +990,17 @@ def generate_suite(
                 }}
                 """)
             template = _splice(template, "__PRELUDE__", prelude)
+            template = _splice(template, "__DRIVE__", _drive)
             template = _splice(template, "__SEEDCHECKS__", extra)
             return _splice(template, "__CHECKS__", "\n".join(_checks))
 
-        tests.append(_test(
-            f"testDifferential_{ident}", "", "", mock.exposes,
-        ))
+        # The unseeded test IS the injected call. Without one it would deploy two
+        # instances, assert nothing and pass — a green test that decided nothing,
+        # which is worse than an absent one.
+        if drives_call:
+            tests.append(_test(
+                f"testDifferential_{ident}", "", "", mock.exposes,
+            ))
         for seed in sequences:
             seed_ident = re.sub(r"[^A-Za-z0-9]", "_", str(seed.get("id") or "seed"))
             tests.append(_test(
@@ -1052,6 +1080,7 @@ class _Manifest:
     routing: str = ""
     matrixSource: str = ""
     skippedReason: str = ""
+    injectedCall: str = ""
     seedSequences: list[str] = field(default_factory=list)
     seedsSkipped: list[dict] = field(default_factory=list)
 
@@ -1080,6 +1109,46 @@ def parse_divergences(text: str) -> list[dict]:
                 f"the same call to {m.group(3)}() behaved differently against a "
                 f"{m.group(1)} token than against the compliant baseline "
                 f"({m.group(2)})"
+            ),
+        })
+    return out
+
+
+#: One Foundry failure line: ``[FAIL: <reason>] testName(uint256) (runs: ...)``.
+#: The reason itself contains ``]`` (``args=[...]``), so the anchor is the
+#: bracket that a test NAME follows, not the first one.
+_FAIL_RE = re.compile(r"\[FAIL:\s*(?P<reason>.*?)\]\s+(?P<test>\w+)\s*\(")
+
+
+def parse_unattributed_failures(text: str) -> list[dict]:
+    """Failing tests whose failure is NOT a divergence. Pure. (#3690)
+
+    A generated test can fail long before it compares anything: the synthesised
+    constructor arguments are type-correct placeholders and nothing checks that
+    the constructor accepts them, so a target that rejects ``address(0)`` reverts
+    both deployments and the comparison never happens. Foundry reports that as
+    ``[FAIL: ZeroAddress()]``, which carries no :data:`DIVERGENCE_TAG` — and
+    "forge ran, and no divergence tag appeared" was read as ``ok``.
+
+    So the campaign reported *no divergence* for a suite in which every test
+    aborted in its own setup. That is the empty-is-not-clean contract failing on
+    the one lane written to enforce it. These are neither clean nor a finding:
+    they are undecided, and they have to be counted separately to say so.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for m in _FAIL_RE.finditer(text):
+        reason, test = m.group("reason"), m.group("test")
+        if DIVERGENCE_TAG in reason or test in seen:
+            continue
+        seen.add(test)
+        out.append({
+            "test": test,
+            "reason": reason.split(";")[0].strip()[:200],
+            "note": (
+                "this test failed before it compared anything, so it is "
+                "UNDECIDED rather than clean. The usual cause is a synthesised "
+                "constructor or call argument the target rejects"
             ),
         })
     return out
@@ -1151,11 +1220,23 @@ def run_differential(
         tool="forge test (differential)", skip_tools=skip_tools, timeout=timeout,
     )
     output = result.pop("output", "")
+    result["unattributedFailures"] = []
     if not result["ran"]:
         return result
     divergences = parse_divergences(output)
+    unattributed = parse_unattributed_failures(output)
     result["divergences"] = divergences
-    result["ok"] = not divergences
+    result["unattributedFailures"] = unattributed
+    # A test that aborted in its own setup decided nothing, so it can make the
+    # campaign neither clean nor a finding. Only "every test reached its
+    # comparison and none of them diverged" is ok. (#3690)
+    result["ok"] = not divergences and not unattributed
+    if unattributed and not divergences:
+        result["skippedReason"] = (
+            f"{len(unattributed)} generated test(s) failed before comparing "
+            f"anything (first: {unattributed[0]['reason']}). The campaign "
+            f"decided nothing, so this is UNDECIDED, not 'no divergence'"
+        )
     return result
 
 
@@ -1318,6 +1399,25 @@ def run_differential_harness(
                 f"approve/balanceOf) in its own body. Nothing was varied, so "
                 f"this is UNDECIDED, not 'the token is hard-wired'"
             )
+        elif not (injection.signature and injection.function) and not sequences:
+            # Constructor injection with nothing to replay. The token varies at
+            # construction and no function was resolved to drive against it, so
+            # every generated test would deploy two instances and assert
+            # nothing. Emitting that suite is how the tool came to write
+            # `abi.encodeWithSignature("", )` into the target's Foundry tree and
+            # fail `forge build` for the whole repo under `generated: true`.
+            # Emit nothing and say why. (#3689)
+            manifest.mocks = write_mocks(repo, dimensions)
+            manifest.skippedReason = (
+                f"{target_contract} takes its token at CONSTRUCTION and no "
+                f"external state-changing function was resolved to drive "
+                f"against it, so the only differential available is replaying a "
+                f"p2 scenario sequence against the two deployments, and no "
+                f"replayable sequence was supplied. The mocks are written for a "
+                f"hand-authored test; run scenario-seeds first to drive them "
+                f"automatically. Nothing was asserted, so this is UNDECIDED, "
+                f"not 'clean'"
+            )
         else:
             manifest.mocks = write_mocks(repo, dimensions)
             pragma = _pragma_for(source_text)
@@ -1332,6 +1432,20 @@ def run_differential_harness(
             ))
             manifest.suite = audit_core_test_rel(repo, _SUITE_NAME)
             manifest.generated = True
+            # Which call the parity oracles actually watch. Without it a
+            # constructor-injection run — where the balance and ledger oracles
+            # are dropped because there is no okA/okB to condition them on —
+            # reads exactly like a fully driven one. (#3689)
+            manifest.injectedCall = (
+                f"{injection.signature} ({injection.kind} injection at "
+                f"parameter {injection.param_index})"
+                if injection.signature and injection.function else
+                "none: the token is injected at CONSTRUCTION, so the "
+                "differential is the p2 seed sequence replayed against two "
+                "deployments that differ only in the token. The balance-parity "
+                "and credited-vs-arrived oracles need an injected call and are "
+                "NOT asserted in this run"
+            )
             _log(
                 f"generated differential suite over {len(driven)} driven "
                 f"dimension(s) via {injection.kind} injection "
@@ -1351,6 +1465,8 @@ def run_differential_harness(
     )
     raw_div = campaign.get("divergences")
     divergences: list = raw_div if isinstance(raw_div, list) else []
+    raw_unattr = campaign.get("unattributedFailures")
+    unattributed: list = raw_unattr if isinstance(raw_unattr, list) else []
     result = {
         "dimensions": manifest.dimensions,
         # Driven = asserted on. mockOnly = the mock exists for a hand-authored
@@ -1359,6 +1475,7 @@ def run_differential_harness(
         "drivenDimensions": manifest.driven,
         "mockOnlyDimensions": manifest.mockOnly,
         "ledgerAccessor": ledger,
+        "injectedCall": manifest.injectedCall,
         "routing": manifest.routing,
         # Which p1 artifact answered, or "" when neither did. Without it a
         # dimension list is ambiguous: "the matrix said run all six" and "no
@@ -1376,6 +1493,10 @@ def run_differential_harness(
         # shape are different results, and the artifact has to say which. (#3320)
         "seedSequences": manifest.seedSequences,
         "seedsSkipped": manifest.seedsSkipped,
+        # Tests that failed BEFORE they compared anything, e.g. a synthesised
+        # constructor argument the target rejects. Neither clean nor a finding:
+        # counted apart so the verdict cannot round them to either. (#3690)
+        "unattributedFailures": unattributed,
         "seeding": (
             f"replayed {len(manifest.seedSequences)} p2 scenario sequence(s)"
             if manifest.seedSequences else
@@ -1388,6 +1509,7 @@ def run_differential_harness(
             "drivenCount": len(manifest.driven),
             "mockOnlyCount": len(manifest.mockOnly),
             "divergenceCount": len(divergences),
+            "unattributedFailureCount": len(unattributed),
             "seedSequenceCount": len(manifest.seedSequences),
             "executed": bool(campaign.get("ran")),
             # True when a real matrix picked the dimensions. False means the
@@ -1395,11 +1517,15 @@ def run_differential_harness(
             # "the matrix said run everything". (#3391)
             "routedByMatrix": bool(manifest.matrixSource),
             # The whole point of the honest-degradation contract: a caller must
-            # be able to tell "ran and found nothing" from "never ran".
+            # be able to tell "ran and found nothing" from "never ran" — and,
+            # since #3690, from "ran and decided nothing", which used to be
+            # reported as the first of those.
             "verdict": (
-                "no divergence" if campaign.get("ran") and campaign.get("ok")
-                else "divergences found" if campaign.get("ran")
-                else "not run: result unknown, NOT clean"
+                "not run: result unknown, NOT clean" if not campaign.get("ran")
+                else "divergences found" if divergences
+                else "not decided: every generated test failed before it "
+                     "compared anything, NOT clean" if unattributed
+                else "no divergence"
             ),
         },
     }

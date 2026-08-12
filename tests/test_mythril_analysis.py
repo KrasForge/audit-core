@@ -185,3 +185,68 @@ def test_mcp_tool_is_in_phase_p3():
 
     fn = getattr(mythril_analysis, "fn", mythril_analysis)
     assert group_for("mythril_analysis", inspect.getdoc(fn) or "") == "p3"
+
+
+# ── #3693 — a re-run replaced its own row, or stacked a stale one ──────────
+
+
+class TestARerunReplacesItsOwnRow:
+    """The three p3 commands that folded with a bare list concatenation.
+
+    `merge_runs` has keyed static-analysis rows by tool since #3480; these three
+    CLI commands were never converted, so a re-run APPENDED a second row for a
+    tool that already had one. Nothing downstream reconciles two rows for one
+    tool, so the stale one is permanent and it is the one that lies: a mythril
+    re-run that completed cleanly landed beside the previous run's 600s timeout,
+    and `recompute_degraded_tools`, `coverageUnknownTools` and the phase ledger
+    all kept reading the dead row.
+    """
+
+    def _fold(self, existing, rows):
+        from audit_core.cli import _merged_sa_runs
+
+        return _merged_sa_runs(existing, {"runs": rows})
+
+    def test_the_stale_row_is_replaced_not_stacked(self):
+        merged = self._fold(
+            {"runs": [{"tool": "mythril", "status": "error",
+                       "skippedReason": "timed out after 600s"}]},
+            [{"tool": "mythril", "status": "ok", "skippedReason": ""}],
+        )
+        assert len(merged) == 1
+        assert merged[0]["status"] == "ok"
+
+    def test_another_producers_rows_survive(self):
+        """What `merge_runs` is for: folding one producer must not erase the
+        coverage another one contributed."""
+        merged = self._fold(
+            {"runs": [{"tool": "slither", "status": "ok"},
+                      {"tool": "mythril", "status": "error"}]},
+            [{"tool": "mythril", "status": "ok"}],
+        )
+        assert [r["tool"] for r in merged] == ["slither", "mythril"]
+        assert merged[1]["status"] == "ok"
+
+    def test_duplicates_already_on_disk_are_collapsed(self):
+        """A re-run through the fixed path repairs an artefact the broken one
+        corrupted, rather than leaving the stale row to be re-merged forever."""
+        merged = self._fold(
+            {"runs": [{"tool": "mythril", "status": "error"},
+                      {"tool": "mythril", "status": "ok"}]},
+            [{"tool": "mythril", "status": "ok", "returnCode": 0}],
+        )
+        assert len(merged) == 1
+        assert merged[0]["returnCode"] == 0
+
+    def test_all_three_commands_use_the_keyed_merge(self):
+        """The second-copy check: the defect was one shape in three commands,
+        and a fix applied to one leaves the others silently broken."""
+        import inspect
+
+        from audit_core import cli
+
+        for name in ("_cmd_mythril_analysis", "_cmd_bytecode_evm_analysis",
+                     "_cmd_custom_pattern_matching"):
+            src = inspect.getsource(getattr(cli, name))
+            assert "_merged_sa_runs" in src, name
+            assert 'existing.get("runs", []) +' not in src, name

@@ -13,7 +13,7 @@ import struct
 from pathlib import Path
 
 from audit_core.models import CborMetadata, ContractMetadataFingerprint, Optimizer
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import build_info_input_files, log, run, save_raw, which
 
 PHASE = "1.3.1"
 
@@ -330,6 +330,28 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
     return fp
 
 
+def _sibling_build_info_output(build_info_path: Path) -> dict:
+    """The compiler output for a build-info *input* file, Hardhat-3 layout.
+
+    Hardhat 3 stopped inlining the standard-json output under ``"output"`` and
+    writes it to ``<id>.output.json`` beside the input. Without following that,
+    the per-contract loop below never fires on a v3 project and a whole
+    compilation unit collapses to one nameless fallback entry — which is how
+    the sidecars came to be globbed as build-info files in their own right,
+    minting a fingerprint per contract that knew the contract's name and
+    nothing else (compiler ``""``, evmVersion ``""``, optimizer off).
+    """
+    sidecar = build_info_path.with_suffix(".output.json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        data = json.loads(sidecar.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return {}
+    out = data.get("output") if isinstance(data, dict) else None
+    return out if isinstance(out, dict) else {}
+
+
 def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFingerprint]:
     """Parse a Hardhat ``artifacts/build-info/*.json`` for compiler metadata."""
     results: list[ContractMetadataFingerprint] = []
@@ -357,7 +379,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
     opt_runs = opt.get("runs", 0)
 
     # Create one fingerprint per contract in output
-    output = data.get("output") or {}
+    output = data.get("output") or _sibling_build_info_output(build_info_path)
     contracts = output.get("contracts")
     if isinstance(contracts, dict):
         for source_file, file_contracts in contracts.items():
@@ -410,11 +432,19 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
 
 
 def _find_hardhat_build_info(repo: Path) -> list[Path]:
-    """Find Hardhat build-info files."""
+    """Find Hardhat build-info files.
+
+    Only the *input* halves. The raw ``*.json`` glob that used to sit here also
+    matched Hardhat 3's ``<id>.output.json`` sidecars, which carry
+    ``output.contracts`` but neither ``solcVersion`` nor ``input.settings`` — so
+    ``parse_hardhat_build_info`` minted a second fingerprint for every contract
+    reporting compiler ``""``, evmVersion ``""`` and the optimizer off, and
+    stamped it ``buildArtifactMatch=True``.
+    """
     bi_dir = repo / "artifacts" / "build-info"
     if not bi_dir.is_dir():
         return []
-    return sorted(bi_dir.glob("*.json"))
+    return build_info_input_files(bi_dir)
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -633,8 +663,69 @@ BYTECODE_FINGERPRINT_FIELDS = (
 )
 
 
+#: The reason four of the five fields carry when the scope declares no address.
+_NO_BYTECODE_REASON = (
+    "no deployed bytecode in scope (scope.chains[] declares no address), "
+    "so this producer had no input. Empty is UNKNOWN, not clean"
+)
+
+
+# How many non-bytecode inputs ``similarity_fingerprint`` actually read.
+#
+# That producer is registered as "Phase 1.3.5 — Cross-contract similarity
+# detection" and runs four buckets: source clones over ``src``/``contracts``,
+# self-comparison of the local build artefacts, slither-simil, and the on-chain
+# layer. Only the last one needs a deployed address, so stamping the whole field
+# with "no deployed bytecode in scope … so this producer had no input" was false
+# on every source-only target. On a Hardhat repo with 20 `.sol` files and 11
+# first-party artefacts it ran the entire cross-contract comparison and reported
+# the wrong one of the two states this stamp exists to tell apart: "did not run"
+# instead of "ran and found nothing". (#3690)
+def _similarity_local_inputs(
+    repo: Path | None, scope: dict | None = None,
+) -> tuple[int, int]:
+    """``(source files, first-party build artefacts)`` the producer read.
+
+    Counted with the producer's OWN helpers — and with the same *scope*, so the
+    stamp cannot drift from what the buckets enumerate. Returns ``(0, 0)`` when
+    no repo is available.
+    """
+    if repo is None:
+        return (0, 0)
+    from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
+        _build_local_registry,
+        _find_solidity_sources,
+    )
+
+    try:
+        return (
+            len(_find_solidity_sources(repo, scope)),
+            len(_build_local_registry(repo)),
+        )
+    except OSError:
+        return (0, 0)
+
+
+def _similarity_empty_reason(repo: Path | None, scope: dict | None = None) -> str:
+    """Why ``similarityFingerprints`` is empty on an address-free scope. (#3690)"""
+    sources, artefacts = _similarity_local_inputs(repo, scope)
+    if not sources and not artefacts:
+        return _NO_BYTECODE_REASON
+    return (
+        "no deployed bytecode in scope (scope.chains[] declares no address), so "
+        "the on-chain bucket had no input and is UNKNOWN. The source-clone and "
+        f"build-artefact buckets DID run, over {sources} source file(s) and "
+        f"{artefacts} first-party build artefact(s), and matched nothing at "
+        "their thresholds (whole-file normalised-source identity, and 0.5 "
+        "selector-set Jaccard between artefacts). Neither bucket measures "
+        "near-duplication inside a function body, so a repeated expression or a "
+        "copied routine is out of scope for this producer, not absent"
+    )
+
+
 def record_fingerprint_coverage(
     fingerprint: dict, field: str, results: list, scope: dict,
+    repo: Path | None = None,
 ) -> dict:
     """Stamp *why* a bytecode-tier fingerprint list came back empty.
 
@@ -656,6 +747,12 @@ def record_fingerprint_coverage(
     orchestrator that bypasses both — got `[]` results and `{}` coverage, so the
     artefact said "fully covered" when nothing was recorded. With `stamped`, a
     bare `{}` can only mean "never stamped". (#3566)
+
+    *repo* lets the reason distinguish a producer that had no input at all from
+    one whose non-bytecode buckets ran. Only ``similarityFingerprints`` has such
+    buckets; the other four in :data:`BYTECODE_FINGERPRINT_FIELDS` are
+    bytecode-only, so the argument is optional and changes nothing for them.
+    (#3690)
     """
     coverage = fingerprint.get("fingerprintCoverage")
     if not isinstance(coverage, dict):
@@ -673,11 +770,13 @@ def record_fingerprint_coverage(
             isinstance(c, dict) and (c.get("addresses") or c.get("address"))
             for c in chains
         )
-        coverage[field] = (
-            "ran against the declared on-chain target(s) and recovered nothing"
-            if addressed else
-            "no deployed bytecode in scope (scope.chains[] declares no address), "
-            "so this producer had no input. Empty is UNKNOWN, not clean"
-        )
+        if addressed:
+            coverage[field] = (
+                "ran against the declared on-chain target(s) and recovered nothing"
+            )
+        elif field == "similarityFingerprints":
+            coverage[field] = _similarity_empty_reason(repo, scope)
+        else:
+            coverage[field] = _NO_BYTECODE_REASON
     fingerprint["fingerprintCoverage"] = coverage
     return fingerprint
