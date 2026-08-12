@@ -411,28 +411,85 @@ def _mutants_from(mutation: Mapping | None) -> list[Mutant]:
     return out
 
 
-def _harness_match_path(repo: Path, suite: Mapping | None) -> str:
-    """The `--match-path` glob selecting ONLY the generated Foundry harness.
+def _binder_paths(repo: Path) -> list[Path]:
+    """Every Solidity file under the Foundry test root that binds the suite.
 
-    Deliberately not the whole audit-core test subdir: the halmos and echidna
-    files in it hold the same predicates under different entry points, so
-    including them would double-count every kill.
+    Sorted with the *implemented* binders first: audit-core's own generated
+    ``ConsolidatedInvariantsBound`` reverts in ``_deployTarget()`` until someone
+    writes the fixture, so running it would measure the revert rather than the
+    invariants.  When an auditor has bound the suite for real somewhere else in
+    the test tree, that file is the one with something to score.
+
+    The "is this concrete?" question is answered by
+    :func:`invariant_suite.binds_suite_concretely`, not by a second regex here:
+    the abstract harness carries a NatSpec example of its own binding, so a
+    reader that does not strip comments finds the file it is trying to avoid.
     """
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        BIND_REVERT,
+        binds_suite_concretely,
+    )
+
+    root = runner.foundry_test_dir(repo)
+    if not root.is_dir():
+        return []
+    unbound: list[Path] = []
+    bound: list[Path] = []
+    for path in sorted(root.rglob("*.sol")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not binds_suite_concretely(text):
+            continue
+        (unbound if BIND_REVERT in text else bound).append(path)
+    return bound + unbound
+
+
+def _harness_match_path(repo: Path, suite: Mapping | None) -> tuple[str, str]:
+    """``(--match-path for the RUNNABLE harness, why there is none)``.
+
+    **Not** the ``engine: foundry`` file the suite lists.  ``render_foundry``
+    emits ``ConsolidatedInvariants`` as an **abstract** contract over a
+    ``_deployTarget()`` hook — deployment is the half a generator cannot guess —
+    and ``forge test`` instantiates nothing abstract.  So ``--match-path`` on
+    that file collected 0 tests on *every* target, the baseline gate refused,
+    and the kill-rate was permanently unmeasurable on the one harness audit-core
+    itself generates.  What has to run is the CONCRETE subclass: the generated
+    ``ConsolidatedInvariantsBound.t.sol``, or whichever file in the Foundry test
+    tree an auditor bound the suite in. (#3372)
+
+    Deliberately still not the whole audit-core test subdir: the halmos and
+    echidna files in it hold the same predicates under different entry points,
+    so including them would double-count every kill.
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        FOUNDRY_CONTRACT,
+    )
+
     test_dir = str((suite or {}).get("testDir") or "")
     if not test_dir:
-        return ""
+        return "", "the invariant suite recorded no Foundry harness file to run"
     foundry = ""
     for f in (suite or {}).get("files") or []:
         if isinstance(f, Mapping) and f.get("engine") == "foundry":
             foundry = str(f.get("path") or "")
             break
     if not foundry:
-        return ""
-    path = Path(test_dir) / foundry
+        return "", "the invariant suite recorded no Foundry harness file to run"
+
+    binders = _binder_paths(repo)
+    if not binders:
+        return "", (
+            f"the generated suite `{FOUNDRY_CONTRACT}` is an abstract contract "
+            f"and nothing in the Foundry test tree inherits it concretely, so "
+            f"`forge test` instantiates it never and its properties are UNRUN. "
+            f"Bind it with a concrete subclass implementing `_deployTarget()`"
+        )
     try:
-        return str(path.relative_to(repo))
+        return str(binders[0].relative_to(repo)), ""
     except ValueError:
-        return str(path)
+        return str(binders[0]), ""
 
 
 def _run_harness(repo: Path, match_path: str) -> tuple[dict[str, str], str]:
@@ -470,7 +527,7 @@ def run_invariant_kill_rate(
     methods = method_labels(consolidated, derivation)
     props = harness_properties(suite, methods)
     mutants = _mutants_from(mutation)
-    match_path = _harness_match_path(repo, suite)
+    match_path, unbound_reason = _harness_match_path(repo, suite)
 
     plan = [
         MutantKill(mutantId=m.id, file=m.file, line=m.line, operator=m.operator,
@@ -514,8 +571,7 @@ def run_invariant_kill_rate(
             "planned", "the target is not a Foundry project, so the generated "
                        "harness cannot be executed here")
     if not match_path:
-        return _unmeasured(
-            "planned", "the invariant suite recorded no Foundry harness file to run")
+        return _unmeasured("planned", unbound_reason)
 
     baseline, error = _run_harness(repo, match_path)
     if error or not baseline:

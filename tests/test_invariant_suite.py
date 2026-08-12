@@ -1030,6 +1030,74 @@ class TestTheSuiteIsBound3705:
             assert has_concrete_binding(root) is False
 
 
+class TestTheArtefactNamesTheFunctionItEmitted3372:
+    """`properties[].function` has to be the name `forge test` will report.
+
+    It recorded the identifier STEM (`INV_034`) while the harness emits
+    `invariant_INV_034`. `invariant_kill_rate` matches that field against the
+    test names in `forge test --json`, so nothing ever matched: every property
+    was excluded as "did not run in the baseline" and the kill-rate was
+    structurally unmeasurable, whatever the harness did.
+    """
+
+    def test_a_predicate_is_recorded_under_its_invariant_prefix(self):
+        result, sources = build(_art([CHECKABLE]))
+        recorded = result.properties[0]["function"]
+        assert recorded == "invariant_INV_001"
+        assert f"function {recorded}()" in sources["ConsolidatedInvariants.t.sol"]
+
+    def test_a_scenario_is_recorded_under_its_test_prefix(self):
+        # A scenario runs its own call sequence, so it is emitted as a `test_`
+        # and naming it `invariant_` would misreport which engine checked it.
+        scenario = {**CHECKABLE, "id": "INV-009",
+                    "expression": "target.f(); assert(target.g());"}
+        result, sources = build(_art([scenario]))
+        recorded = result.properties[0]["function"]
+        assert recorded == "test_INV_009"
+        assert f"function {recorded}()" in sources["ConsolidatedInvariants.t.sol"]
+
+    def test_every_recorded_name_exists_in_the_emitted_harness(self):
+        result, sources = build(_art([CHECKABLE, PROVEN]))
+        harness = sources["ConsolidatedInvariants.t.sol"]
+        for prop in result.properties:
+            assert f"function {prop['function']}()" in harness
+
+
+class TestTheBindingDetectorDoesNotReadItsOwnDocs3372:
+    """`has_concrete_binding` matched the NatSpec example inside the harness.
+
+    `render_foundry` documents the binding it wants with a literal
+    `contract MyInvariants is ConsolidatedInvariants {` in a `///` comment. The
+    detector did not strip comments, so from the second run onwards the abstract
+    harness read as its own concrete subclass: the binder stub was never
+    emitted, and the artefact stamped `pendingBinding: false` / `decided: true`
+    over a suite `forge test` instantiates never. That is the exact #3705
+    inversion, reintroduced by the check written to prevent it.
+    """
+
+    def test_the_abstract_harness_is_not_its_own_binding(self, tmp_path: Path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_concrete_binding,
+        )
+
+        _result, sources = build(_art([CHECKABLE]))
+        (tmp_path / "ConsolidatedInvariants.t.sol").write_text(
+            sources["ConsolidatedInvariants.t.sol"])
+        assert has_concrete_binding(tmp_path) is False
+
+    def test_a_binding_in_a_comment_does_not_count(self, tmp_path: Path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            binds_suite_concretely,
+        )
+
+        assert binds_suite_concretely(
+            "/* contract Old is ConsolidatedInvariants {} */") is False
+        assert binds_suite_concretely(
+            "// contract Old is ConsolidatedInvariants {}") is False
+        assert binds_suite_concretely(
+            "contract Real is ConsolidatedInvariants {}") is True
+
+
 # ── #3705: a pass is not evidence when the property was never evaluated ──────
 
 
