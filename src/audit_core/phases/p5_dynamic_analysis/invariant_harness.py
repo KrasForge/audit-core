@@ -94,6 +94,14 @@ class EntryPoint:
     # compile. These entry points are not driven (see :func:`_driven_entry_points`)
     # so the generated suite compiles instead of shipping a broken harness. (#1963)
     unscoped_params: tuple[int, ...] = field(default_factory=tuple)
+    # The declared parameter names, aligned 1:1 with ``param_types`` (``""`` for
+    # a nameless one). Last, so the existing positional constructions keep
+    # working. This generator does not need them — it names its own locals
+    # ``p{i}`` — but a *standalone* scaffold does: whether a ``uint256`` is an
+    # amount to cap at the actor's balance or an id to fuzz freely is carried by
+    # the name and nothing else, and a handler that bounds every uint the same
+    # way reverts on most of the calls it makes. (#3717)
+    param_names: tuple[str, ...] = field(default_factory=tuple)
 
 
 def _is_fuzzable_uint(t: str) -> bool:
@@ -1924,6 +1932,20 @@ def _param_type(decl: str) -> str:
     return toks[0]
 
 
+def _param_name(decl: str) -> str:
+    """The declared name of one parameter, or ``""`` for a nameless one. (#3717)"""
+    toks = [
+        t for t in decl.replace("\n", " ").split()
+        if t not in _DATA_LOCATIONS and t != "payable"
+    ]
+    return toks[-1] if len(toks) > 1 and toks[-1].isidentifier() else ""
+
+
+def _parse_names(decl: str) -> tuple[str, ...]:
+    """Declared names per parameter, aligned 1:1 with :func:`_parse_types`."""
+    return tuple(_param_name(p) for p in _split_top_level(decl) if p.strip())
+
+
 def _parse_types(decl: str) -> tuple[str, ...]:
     """Extract the leading type token from each comma-separated declaration.
 
@@ -2046,8 +2068,109 @@ def extract_entry_points(
         )
         eps.append(EntryPoint(
             name, types, mut, returns, tuple(sorted(ref_idx)),
-            enum_p, udvt_p, unscoped_p))
+            enum_p, udvt_p, unscoped_p, _parse_names(params)))
     return eps
+
+
+#: Solidity types a *standalone* handler can name without the target's source in
+#: scope: the elementary ones. Everything else has to be mapped onto one of
+#: these (an enum is ABI-encoded as ``uint8``, a contract/interface parameter as
+#: ``address``) or the entry point is not drivable from a standalone file.
+_ELEMENTARY_RE = re.compile(
+    r"^(?:address|bool|string|bytes|uint\d*|int\d*|bytes(?:[1-9]|[12]\d|3[0-2]))$")
+_ARRAY_SUFFIX_RE = re.compile(r"^(?P<base>.+?)(?P<suffix>(?:\[\d*\])+)$")
+
+
+def _abi_type_from_source(
+    declared: str, *, enums: set[str], udvts: set[str], is_ref: bool,
+) -> str:
+    """*declared* as a type a standalone interface can declare, or ``""``.
+
+    ABI encoding is what actually reaches the target, so the mapping only has to
+    preserve that: an ``enum`` is encoded as ``uint8`` and a contract/interface
+    parameter as ``address``, and declaring them that way calls the real function
+    correctly. A struct, a user-defined value type and a function type are not
+    reconstructible without the target's own declarations, so those entry points
+    are reported unreachable rather than emitted as code that will not compile.
+    """
+    base, suffix = declared.strip(), ""
+    m = _ARRAY_SUFFIX_RE.match(base)
+    if m:
+        base, suffix = m.group("base").strip(), m.group("suffix")
+    if base == "address payable":
+        base = "address"
+    if _ELEMENTARY_RE.match(base):
+        return base + suffix
+    if base in enums:
+        return "uint8" + suffix
+    if base in udvts or base == "function":
+        return ""
+    if is_ref:
+        # Carries a data location and is not one of the elementary reference
+        # types above: a struct or a fixed-size array of one.
+        return ""
+    return "address" + suffix if _USER_TYPE_RE.match(base) else ""
+
+
+@dataclass(frozen=True)
+class SourceSurface:
+    """The externally drivable surface of one Solidity source file. (#3717)"""
+
+    #: The concrete contract the surface was read from.
+    contract: str = ""
+    #: ABI-shaped ``{"type","name","stateMutability","inputs"}`` entries, so a
+    #: consumer can treat a source-only target exactly like a recovered ABI.
+    entries: list[dict] = field(default_factory=list)
+    #: ``{"signature", "reason"}`` per entry point that exists on the contract
+    #: but cannot be driven from a standalone handler. A named absence; an
+    #: unnamed one reads as "tested".
+    unreachable: list[dict] = field(default_factory=list)
+
+
+def abi_entries_from_source(source_text: str, contract: str = "") -> SourceSurface:
+    """The target's own external/public state-changing surface, ABI-shaped.
+
+    5B.1 built its action space out of ``abiFingerprints`` — recovered *on-chain*
+    ABIs — and an attack-surface entry carries no ABI, so on every source-only
+    audit each handler scaffold was emitted with an empty function list and drove
+    nothing. The source is right there; this reads it, reusing the same
+    :func:`extract_entry_points` the 5B suite generator drives its handler from
+    rather than adding a second parser. (#3717)
+    """
+    name = _primary_contract(source_text, contract or "")
+    enums = set(_ENUM_RE.findall(source_text))
+    udvts = set(_UDVT_RE.findall(source_text))
+    entries: list[dict] = []
+    unreachable: list[dict] = []
+    for ep in _driven_entry_points(extract_entry_points(source_text, name or None)):
+        sig = f"{ep.name}({', '.join(ep.param_types)})"
+        ref = set(ep.ref_params)
+        inputs: list[dict] = []
+        blocked = ""
+        for i, t in enumerate(ep.param_types):
+            abi_type = _abi_type_from_source(
+                t, enums=enums, udvts=udvts, is_ref=i in ref)
+            if not abi_type:
+                blocked = t
+                break
+            declared = ep.param_names[i] if i < len(ep.param_names) else ""
+            inputs.append({"name": declared or f"arg{i}", "type": abi_type})
+        if blocked:
+            unreachable.append({
+                "signature": sig,
+                "reason": (
+                    f"parameter of type '{blocked}' is not declarable in a "
+                    f"standalone handler (a struct, user-defined value type or "
+                    f"function type needs the target's own declarations), so "
+                    f"driving it would emit code that does not compile"
+                ),
+            })
+            continue
+        entries.append({
+            "type": "function", "name": ep.name,
+            "stateMutability": ep.mutability, "inputs": inputs,
+        })
+    return SourceSurface(contract=name, entries=entries, unreachable=unreachable)
 
 
 def _primary_contract(source_text: str, fallback: str) -> str:

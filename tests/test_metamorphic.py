@@ -213,6 +213,21 @@ contract Airdrop {
 }
 """
 
+#: A consume-once op with NO parameters, which is the ordinary shape for one
+#: (`claim()`, `redeem()`) and the one the encode emitter could not spell. (#3689)
+REPLAY_NO_ARGS = """\
+pragma solidity ^0.8.13;
+contract NoArgAirdrop {
+    mapping(address => uint256) public credited;
+    mapping(address => bool) public claimed;
+
+    function claim() external {
+        claimed[msg.sender] = true;
+        credited[msg.sender] += 100;
+    }
+}
+"""
+
 REPLAY_GUARDED = """\
 pragma solidity ^0.8.13;
 contract SafeAirdrop {
@@ -711,6 +726,19 @@ class TestSuiteGeneration:
         suite = self._all(REPLAY_UNGUARDED, "Airdrop")
         for prefix in ("split", "order", "replay"):
             assert f"testMetamorphic_{prefix}_claim" in suite
+
+    def test_a_zero_argument_replay_op_encodes_without_a_dangling_comma(
+        self,
+    ) -> None:
+        """`claim()` takes no arguments, and the emitter's `"{sig}", {args}`
+        form then shipped `abi.encodeWithSignature("claim()", )` — solc's
+        `Error (6933): Expected primary expression`, which fails the build for
+        the whole project, not just the generated suite. Same emitter bug as
+        the differential harness's injected call. (#3689)"""
+        suite = self._all(REPLAY_NO_ARGS, "NoArgAirdrop")
+        assert "testMetamorphic_replay_claim" in suite
+        assert 'abi.encodeWithSignature("claim()")' in suite
+        assert '", )' not in suite
 
     def test_the_generated_solidity_is_evenly_indented(self) -> None:
         """A multi-line block interpolated into a dedented f-string kills the

@@ -20,5 +20,11 @@
   "lostProperties": 0,
   "notes": "",
   "dischargeGate": {},
-  "quarantinePath": ""
+  "quarantinePath": "",
+  "skippedByKind": {},
+  "vacuityGuards": [],
+  "pendingBinding": false,
+  "boundContract": "",
+  "decided": true,
+  "undecidedReason": ""
 }

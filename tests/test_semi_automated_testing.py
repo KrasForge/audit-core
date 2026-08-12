@@ -1410,11 +1410,19 @@ class TestIssue1810Regressions:
         code = generate_handler_scaffold("Vault", SAMPLE_ABI, [])
         assert "handler_deposit" in code and "handler_withdraw" in code
 
-    # -- Low 11: name-less contracts get distinct scaffold files ----------
-    def test_unknown_contracts_get_distinct_files(self, tmp_path):
-        # Two contracts with neither name nor address must not collide on
-        # Handler_Unknown.t.sol (which would overwrite the first on disk). (#1810)
-        atk = {"attackSurface": [{"priority": "high"}, {"priority": "low"}]}
+    # -- Low 11: same-named contracts get distinct scaffold files ---------
+    def test_same_named_contracts_get_distinct_files(self, tmp_path):
+        # Two contracts sharing a name must not collide on Handler_Vault.t.sol
+        # (which would overwrite the first on disk). (#1810)
+        #
+        # Driven off two ABI-carrying entries: a name that resolves to no source
+        # and no ABI has no drivable surface at all, and since #3717 that is
+        # recorded as a skipped scaffold with a reason rather than written out
+        # as a handler file with an empty action space.
+        atk = {"attackSurface": [
+            {"target": "Vault", "abi": SAMPLE_ABI},
+            {"target": "Vault", "abi": SAMPLE_ABI},
+        ]}
         result = run_handler_scaffolding(
             tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True,
             attack_surface=atk,
@@ -1458,7 +1466,10 @@ class TestTupleParamsAreDeclared2286:
         assert "struct Order {" in code
         assert "address maker;" in code
         assert "uint256 price;" in code
-        assert "function handler_submit(Order calldata order) external" in code
+        # The declared struct is what the handler's parameter is typed as. The
+        # signature also carries the actor seed the driving action needs, so
+        # this pins the type rather than the whole parameter list. (#3717)
+        assert "function handler_submit(uint256 actorSeed, Order calldata order)" in code
 
     def test_nested_tuple_declares_both_structs(self):
         abi = [{
@@ -1576,3 +1587,309 @@ class TestUnintegratedToolsAreNotFaked2329:
         assert not (tmp_path / "raw" / "fuzz-utils-check.txt").exists()
         # the module no longer shells out at all in this path
         assert not hasattr(sat, "run")
+
+
+# ── 5B.1: the generated handlers must actually DRIVE the target (#3717) ──
+
+
+_VAULT_SRC = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IERC20 {
+    function balanceOf(address a) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+    function transferFrom(address f, address t, uint256 a) external returns (bool);
+}
+
+contract StakingVault {
+    IERC20 public immutable tcgv;
+    uint256 public totalShares;
+    mapping(address => uint256) public shares;
+    address public owner;
+
+    struct Position { uint256 amount; uint64 since; }
+
+    constructor(IERC20 _tcgv) { tcgv = _tcgv; owner = msg.sender; }
+
+    function totalAssets() public view returns (uint256) {
+        return tcgv.balanceOf(address(this));
+    }
+    function deposit(uint256 assets, address receiver) external returns (uint256) {
+        tcgv.transferFrom(msg.sender, address(this), assets);
+        shares[receiver] += assets;
+        totalShares += assets;
+        return assets;
+    }
+    function withdraw(uint256 assets) external { tcgv.transfer(msg.sender, assets); }
+    function setOwner(address o) external { require(msg.sender == owner); owner = o; }
+    function openPosition(Position calldata p) external { }
+    function previewDeposit(uint256 a) external view returns (uint256) { return a; }
+}
+"""
+
+
+def _vault_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "contracts").mkdir(parents=True)
+    (repo / "contracts" / "StakingVault.sol").write_text(_VAULT_SRC)
+    return repo
+
+
+class TestHandlersDriveTheTarget3717:
+    """5B.1 emitted 10 scaffolds with 0 wired actions between them.
+
+    The action space was empty on every source-only audit: the producer built it
+    from ``abiFingerprints`` (recovered *on-chain* ABIs) and an attack-surface
+    entry carries none, so ``handlerScaffolds[].functions`` was ``[]`` — and even
+    with an ABI the handler body was a ``// TODO`` comment, so it called nothing.
+    A campaign over an empty action space reports 0 violations, which reads as
+    evidence of correctness.
+    """
+
+    def test_source_only_target_gets_a_wired_action_space(self, tmp_path):
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        assert len(result) == 1
+        scaffold = result[0]
+        # The contract, not the path it was found at.
+        assert scaffold.contract == "StakingVault"
+        assert scaffold.actions, "the handler wired no action at all"
+        assert "handler_deposit" in scaffold.actions
+        assert "handler_previewDeposit" not in scaffold.actions  # view: cannot break one
+
+    def test_each_action_actually_calls_the_target(self, tmp_path):
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        code = (tmp_path / "handlers" / "Handler_StakingVault.t.sol").read_text()
+        assert "try target.deposit(" in code
+        assert "vm.prank(actor)" in code
+        # …and it is a real call, not a commented-out one.
+        for line in code.splitlines():
+            if "try target.deposit(" in line:
+                assert not line.lstrip().startswith("//")
+
+    def test_erc20_donation_is_wired_by_construction(self, tmp_path):
+        # Two of the three real findings on the reported run needed an
+        # unsolicited transfer into the vault, and no action in the hand-built
+        # handler was "donate": 12,288 calls found nothing. A target that holds
+        # an ERC-20 gets the move whether or not its ABI has one.
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        assert "donateAsset" in result[0].adversarialMoves
+        code = (tmp_path / "handlers" / "Handler_StakingVault.t.sol").read_text()
+        assert "asset.transfer(address(target), amount)" in code
+
+    def test_an_absent_move_is_named_with_its_reason(self, tmp_path):
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        absent = {a["move"]: a["reason"] for a in result[0].absentAdversarialMoves}
+        # No receive()/payable fallback on this target, so the ETH send is not a
+        # reachable move — and that is stated, not left blank.
+        assert "native-eth-donation" in absent
+        assert "receive()" in absent["native-eth-donation"]
+
+    def test_untypeable_entrypoint_is_reported_not_emitted(self, tmp_path):
+        # A struct parameter cannot be declared in a standalone handler. Ship a
+        # named absence, never code that does not compile.
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        blocked = {u["signature"] for u in result[0].unreachableEntrypoints}
+        assert any(s.startswith("openPosition(") for s in blocked)
+        assert "handler_openPosition" not in result[0].actions
+        code = (tmp_path / "handlers" / "Handler_StakingVault.t.sol").read_text()
+        assert "openPosition" not in code
+
+    def test_amount_parameters_are_capped_to_what_the_actor_holds(self, tmp_path):
+        # An unbounded amount reverts on the first transferFrom; one run logged a
+        # 92% revert rate, which is a campaign that explored almost nothing.
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "contracts/StakingVault.sol"}]}
+        sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        code = (tmp_path / "handlers" / "Handler_StakingVault.t.sol").read_text()
+        assert "assets = _capAmount(actor, assets);" in code
+        assert "function revertRateBps()" in code
+
+
+class TestNonContractTargetsAreRejected3717:
+    """Three of the ten scaffolds pointed at things that are not contracts."""
+
+    def test_build_output_path_is_not_a_contract(self, tmp_path):
+        repo = _vault_repo(tmp_path)
+        (repo / "artifacts" / "contracts" / "StakingVault.sol").mkdir(parents=True)
+        atk = {"attackSurface": [
+            {"target": "artifacts/contracts/StakingVault.sol"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        assert result[0].status == "skipped"
+        assert "artifacts/" in result[0].skippedReason
+        assert not list((tmp_path / "handlers").glob("*.t.sol")) \
+            if (tmp_path / "handlers").is_dir() else True
+
+    def test_a_label_that_is_not_a_contract_is_rejected(self, tmp_path):
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "trust-boundaries"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        assert result[0].status == "skipped"
+        assert "trust-boundaries" in result[0].skippedReason
+
+    def test_no_drivable_surface_is_an_honest_empty_not_a_fabrication(self, tmp_path):
+        # Must-not-regress: a target with nothing to drive still produces a
+        # result, and it carries the reason instead of an invented action list.
+        repo = _vault_repo(tmp_path)
+        atk = {"attackSurface": [{"target": "Nowhere"}]}
+        result = sat.run_handler_scaffolding(
+            repo, {}, {}, output_dir=tmp_path, skip_tools=True, attack_surface=atk)
+        assert len(result) == 1
+        assert result[0].actions == []
+        assert result[0].functions == []
+        assert result[0].scaffoldPath == ""
+        assert result[0].skippedReason
+
+
+class TestActionCoverageIsReported3717:
+    def test_an_empty_action_space_marks_the_artefact_undecided(self):
+        from audit_core.models import SuiteWorkspace
+
+        ws = SuiteWorkspace(handlerScaffolds=[
+            HandlerScaffold(contract="A", status="skipped", skippedReason="no source"),
+        ])
+        ws.actionCoverage = sat._action_coverage(ws.handlerScaffolds)
+        assert ws.actionCoverage["actionsWired"] == 0
+        assert ws.actionCoverage["actionSpaceEmpty"] is True
+        sat.mark_action_space_undecided(ws)
+        assert ws.decided is False
+        assert "drives nothing" in ws.undecidedReason
+
+    def test_a_wired_action_space_is_counted_and_still_decided(self):
+        from audit_core.models import SuiteWorkspace
+
+        ws = SuiteWorkspace(handlerScaffolds=[
+            HandlerScaffold(contract="A", functions=["f(uint256)"],
+                            actions=["handler_f", "donateAsset"],
+                            adversarialMoves=["donateAsset"]),
+        ])
+        ws.actionCoverage = sat._action_coverage(ws.handlerScaffolds)
+        assert ws.actionCoverage["actionsWired"] == 2
+        assert "actionSpaceEmpty" not in ws.actionCoverage
+        sat.mark_action_space_undecided(ws)
+        assert ws.decided is True
+
+    def test_both_undecided_reasons_are_kept(self):
+        from audit_core.models import SuiteWorkspace
+
+        ws = SuiteWorkspace(decided=False, undecidedReason="the harnesses assert nothing")
+        ws.actionCoverage = sat._action_coverage(
+            [HandlerScaffold(contract="A", status="skipped")])
+        sat.mark_action_space_undecided(ws)
+        assert "assert nothing" in ws.undecidedReason
+        assert "drives nothing" in ws.undecidedReason
+
+
+class TestReservedParameterNamesDoNotCollide3717:
+    def test_a_parameter_named_target_is_renamed_consistently(self):
+        # The handler declares `target`/`actors`/`asset` itself; an ABI
+        # parameter of that name shadowed them. The guard has to rename the
+        # DECLARATION and the use together or the file does not compile.
+        abi = [{"type": "function", "name": "poke", "stateMutability": "nonpayable",
+                "inputs": [{"name": "target", "type": "uint256"},
+                           {"name": "actors", "type": "address"}]}]
+        code = sat.generate_handler_scaffold("V", abi, [])
+        assert "uint256 target_p0" in code
+        assert "target_p0 = target_p0 % 1e24;" in code
+        assert "_actor(uint256(uint160(actors_p1)))" in code
+        assert " uint256 target," not in code
+
+    def test_overloads_get_distinct_action_names(self):
+        abi = [
+            {"type": "function", "name": "deposit", "stateMutability": "nonpayable",
+             "inputs": [{"name": "a", "type": "uint256"}]},
+            {"type": "function", "name": "deposit", "stateMutability": "nonpayable",
+             "inputs": [{"name": "a", "type": "uint256"}, {"name": "b", "type": "address"}]},
+        ]
+        build = sat.build_handler_scaffold("V", abi, [])
+        assert build.actions == ["handler_deposit", "handler_deposit_2"]
+        # Both still call the real overloaded name; Solidity resolves by type.
+        assert build.code.count("try target.deposit(") == 2
+
+
+class TestNoHarnessForANonContract3717:
+    def test_a_skipped_scaffold_gets_no_invariant_harness(self, tmp_path):
+        # 5B.1b counted files, so a scaffold for `trust-boundaries` produced an
+        # InvariantTest_trust_boundaries.t.sol that can never instantiate
+        # anything and inflated `invariantHarnesses`.
+        invs = {"accounting": [{"id": "INV-1", "description": "supply is conserved"}]}
+        scaffolds = [
+            HandlerScaffold(contract="Vault", functions=["deposit(uint256)"],
+                            actions=["handler_deposit"]),
+            HandlerScaffold(contract="trust-boundaries", status="skipped",
+                            skippedReason="not a contract"),
+        ]
+        paths = sat.run_invariant_harness_generation(
+            tmp_path, {}, invs, scaffolds, output_dir=tmp_path)
+        assert len(paths) == 1
+        assert "Vault" in paths[0]
+        assert not list((tmp_path / "invariant-harnesses").glob("*trust*"))
+
+
+class TestAdversarialMoveDetection3717:
+    """Which non-ABI move applies is decided on evidence, not on a name."""
+
+    def test_a_native_send_is_not_an_erc20_holding(self):
+        # `payable(to).transfer(amount)` / `msg.sender.transfer(amount)` are the
+        # NATIVE send. Matching a bare `.transfer(` wired a donation move onto
+        # every contract that pays out ETH.
+        src = ("contract A { function f(address payable to) external {"
+               " payable(to).transfer(1 ether); msg.sender.transfer(2); } }")
+        assert sat._target_shape(src)["holds_erc20"] is False
+
+    def test_a_token_the_contract_holds_is_an_erc20_holding(self):
+        for body in (
+            "token.transferFrom(msg.sender, address(this), 1);",
+            "IERC20(t).safeTransfer(to, 1);",
+            "tok.transfer(to, amt);",
+        ):
+            src = f"contract A {{ function f() external {{ {body} }} }}"
+            assert sat._target_shape(src)["holds_erc20"] is True, body
+
+    def test_declaring_transfer_does_not_make_a_token_a_token_holder(self):
+        src = ("contract A { mapping(address=>uint) public balanceOf;"
+               " function transfer(address to, uint a) external returns (bool)"
+               " { balanceOf[to] += a; return true; } }")
+        assert sat._target_shape(src)["holds_erc20"] is False
+
+    def test_eth_is_accepted_only_with_a_receive_or_payable_fallback(self):
+        assert sat._target_shape(
+            "contract A { receive() external payable {} }")["accepts_eth"] is True
+        assert sat._target_shape(
+            "contract A { fallback() external payable {} }")["accepts_eth"] is True
+        assert sat._target_shape(
+            "contract A { function f() external {} }")["accepts_eth"] is False
+
+    def test_a_payable_entrypoint_is_driven_with_value(self):
+        # Called with no `{value: …}` no ETH ever enters the target and every
+        # native-balance property holds trivially. (#2302, #3717)
+        abi = [{"type": "function", "name": "contribute", "stateMutability": "payable",
+                "inputs": [{"name": "amount", "type": "uint256"}]}]
+        code = sat.generate_handler_scaffold("Sale", abi, [])
+        assert "function contribute(uint256) external payable;" in code
+        assert "msgValue = msgValue % (actor.balance + 1);" in code
+        assert "try target.contribute{value: msgValue}(amount)" in code
+
+    def test_eth_donation_is_wired_when_the_target_accepts_eth(self):
+        build = sat.build_handler_scaffold("Treasury", [], [], accepts_eth=True)
+        assert "donateEth" in build.actions
+        assert 'address(target).call{value: amount}("")' in build.code
+        assert "native-eth-donation" not in {
+            a["move"] for a in build.absentMoves}

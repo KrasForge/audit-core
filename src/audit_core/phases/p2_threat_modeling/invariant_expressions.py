@@ -68,7 +68,22 @@ _INSTRUCTIONS = (
     "state as a predicate. Call through `target` for the contract under test, "
     "or cast an instance the fixture supplies, e.g. `MasterDeployer(md).barFee()` "
     "- a free lowercase name like `md` is declared for you as an address the "
-    "fixture assigns. Name only members that exist (see context.publicMembers). "
+    "fixture assigns. "
+    # The single highest-value sentence in this string, measured. On a
+    # ten-contract protocol 69 of 166 invariants were well-formed Solidity that
+    # named another contract BARE (`tcgvToken.balanceOf(x)`), and every one was
+    # dropped as unbindable: the harness binds `target`, and a bare lowercase
+    # receiver with no type can be neither declared nor cast. Re-run with the
+    # casts added, the same 69 yield 26 more encoded properties (4 -> 30). The
+    # generator resolves a receiver by itself only when the protocol declares
+    # it with a CONTRACT type; a protocol that stores its edges as `address`
+    # -- which is common -- gives it nothing to go on, so the cast is the
+    # author's half of the contract. (#3705)
+    "ALWAYS CAST A CROSS-CONTRACT RECEIVER: write "
+    "`ITCGVaultToken(tcgvToken).balanceOf(x)`, never a bare "
+    "`tcgvToken.balanceOf(x)`. A bare lowercase receiver names no type, so it "
+    "can be neither declared nor cast and the whole property is dropped. "
+    "Name only members that exist (see context.publicMembers). "
     "Return a JSON object keyed by invariant id. Leave `expression` empty and "
     "say why in `notes` if the property genuinely cannot be stated in code: an "
     "expression that does not compile is dropped, so a wrong guess costs a real "

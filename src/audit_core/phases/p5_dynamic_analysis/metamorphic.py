@@ -106,6 +106,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
+from audit_core.phases.p5_dynamic_analysis.codegen import encode_call as _encode_call
 from audit_core.phases.p5_dynamic_analysis.codegen import splice as _splice
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
@@ -1440,6 +1441,12 @@ def _replay_test(
         _arg_for(t, amount_expr="amount", actor_expr="actor")
         for t in cand.param_types
     )
+    # A consume-once op very often takes NO arguments (`claim()`, `redeem()`),
+    # and the hand-rolled `"{sig}", {args}` form then emitted a dangling
+    # `abi.encodeWithSignature("claim()", )`, which solc rejects for the whole
+    # project. Same emitter bug as the differential harness's injected call;
+    # both go through one helper now. (#3689)
+    encoded = _encode_call(cand.signature, args)
     return textwrap.dedent(f"""\
         /// @notice {rel.description}
         /// @dev precondition: {rel.precondition}
@@ -1452,14 +1459,14 @@ def _replay_test(
 
             vm.startPrank(actor);
             (bool okOnce, ) = address(once).call(
-                abi.encodeWithSignature("{cand.signature}", {args})
+                {encoded}
             );
             (bool okFirst, ) = address(twice).call(
-                abi.encodeWithSignature("{cand.signature}", {args})
+                {encoded}
             );
             // The replay: same op, same arguments, same caller.
             (bool okReplay, ) = address(twice).call(
-                abi.encodeWithSignature("{cand.signature}", {args})
+                {encoded}
             );
             vm.stopPrank();
             // The replay's OWN outcome is deliberately not the oracle: a correct

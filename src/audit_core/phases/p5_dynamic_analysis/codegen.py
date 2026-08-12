@@ -10,11 +10,33 @@ still compiles, which is why it survived, and it comes out ragged enough that a
 reader stops trusting it.
 
 :func:`splice` fixes it by substituting after the dedent instead of before.
+
+:func:`encode_call` fixes the phase's other interpolation trap. Every generator
+here drives the target through ``address(t).call(abi.encodeWithSignature(...))``,
+and each one hand-rolled the argument list as ``"{sig}", {args}`` — which emits a
+dangling ``abi.encodeWithSignature("claim()", )`` the moment *args* is empty, and
+solc rejects that with ``Error (6933): Expected primary expression`` for the
+whole project, not just the generated file. A zero-argument entry point is
+ordinary (``claim()``, ``unpause()``), so this was reachable from normal targets;
+it shipped because the one copy that got it right (the differential's seed
+prelude) was never the copy anyone read. (#3689)
 """
 
 from __future__ import annotations
 
 import textwrap
+
+
+def encode_call(signature: str, args: str = "") -> str:
+    """``abi.encodeWithSignature(...)`` for *signature*, with *args* or without.
+
+    The trailing comma is the whole point: Solidity has no empty-argument
+    placeholder, so a zero-parameter signature has to emit the one-argument form.
+    """
+    inner = f'"{signature}"'
+    if args.strip():
+        inner += f", {args}"
+    return f"abi.encodeWithSignature({inner})"
 
 
 def splice(template: str, token: str, block: str) -> str:

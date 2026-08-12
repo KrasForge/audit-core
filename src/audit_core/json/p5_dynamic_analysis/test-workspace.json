@@ -5,7 +5,12 @@
       "functions": [],
       "invariants": [],
       "scaffoldPath": "",
-      "status": "generated"
+      "status": "generated | skipped | degraded",
+      "actions": [],
+      "skippedReason": "",
+      "unreachableEntrypoints": [],
+      "adversarialMoves": [],
+      "absentAdversarialMoves": []
     }
   ],
   "fuzzCampaigns": [
@@ -24,5 +29,8 @@
   "triagedInvariants": [],
   "invariantHarnesses": [],
   "aggregatedResults": {},
-  "harnessCoverage": {}
+  "harnessCoverage": {},
+  "actionCoverage": {},
+  "decided": true,
+  "undecidedReason": ""
 }
