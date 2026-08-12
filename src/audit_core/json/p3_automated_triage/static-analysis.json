@@ -12,7 +12,8 @@
           "file": "",
           "line": 0,
           "description": "",
-          "confidence": ""
+          "confidence": "",
+          "projectLevel": false
         }
       ],
       "returnCode": null,

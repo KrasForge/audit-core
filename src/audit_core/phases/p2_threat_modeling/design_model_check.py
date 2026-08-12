@@ -631,6 +631,28 @@ def run_design_model_check(
     tool = available_checker()
     status = "run"
     reasons: list[str] = []
+    # Nothing was extracted, so nothing was checked, so `run` is a vacuous pass.
+    #
+    # On a repo whose upstream artifacts are all absent the extraction yields no
+    # state variable, no action and no temporal property, and this reported
+    # `status="run"` with `violated: 0` — the reader's summary line for "the
+    # design model check ran and found nothing wrong". It asked no question. The
+    # only reason this was not visible is that it was masked by the
+    # no-checker-on-PATH branch above, which fires on a bare CI container and
+    # not on a machine with quint installed, so the same repo got `skipped` in CI
+    # and `run` on an audit box. Same class as the not-decisive check below:
+    # an honest refusal beats a vacuous pass. (#3408)
+    if not model.state_vars and not model.actions:
+        status = "skipped"
+        reasons.append(
+            "the extraction produced no model: 0 state variable(s) and 0 "
+            "action(s), so no temporal property could be checked and no "
+            "'violated: 0' from this run is evidence about the target"
+            + (
+                "; missing upstream artifact(s): " + ", ".join(sources.missing)
+                if sources.missing else ""
+            )
+        )
     if skip_tools:
         status = "skipped"
         reasons.append("checker run skipped (--skip-tools)")

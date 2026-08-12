@@ -321,12 +321,32 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                 if not isinstance(f, dict):
                     continue
                 where = f"runs[{r}].findings[{i}]"
-                if not str(f.get("file") or "").strip():
+                # A detector class genuinely has no file: slither's
+                # `solc-version` says "solc-0.4.18 is outdated" about the
+                # compilation unit and emits `elements: []`. The producer marks
+                # those `projectLevel` (#3707); everything else with an empty
+                # `file` is still a finding an auditor cannot locate, and still
+                # an error. The marker is the ONLY exemption -- an unmarked
+                # empty file is not quietly forgiven, because a parser that
+                # dropped an anchor looks identical from here.
+                project_level = bool(f.get("projectLevel"))
+                if not str(f.get("file") or "").strip() and not project_level:
                     issues.append(ValidationIssue(
                         "error", "p3_automated_triage/static-analysis.json",
                         f"{where}.file",
                         "empty file: a finding with no location cannot be "
                         "reviewed",
+                    ))
+                # A row that declares itself project-level and then names a file
+                # is contradicting itself, and one of the two is wrong. Errors,
+                # so the marker cannot be used to launder a lost anchor.
+                if project_level and str(f.get("file") or "").strip():
+                    issues.append(ValidationIssue(
+                        "error", "p3_automated_triage/static-analysis.json",
+                        f"{where}.projectLevel",
+                        "projectLevel is set on a finding that names a file "
+                        f"({f.get('file')!r}): a finding is anchored or it is "
+                        "not",
                     ))
                 line = f.get("line")
                 # Kept at >= 1 deliberately. Some detectors are legitimately
@@ -335,8 +355,14 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                 # its line looks identical from here, and validate cannot tell
                 # them apart. Weakening the rule would drop a real check to
                 # silence noise; the noise is a *reporting* problem, and grouping
-                # collapses these 303 to a single line. (#3282)
-                if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                # collapses these 303 to a single line. (#3282) The one case
+                # that IS distinguishable is the project-level row, where the
+                # tool itself said there is no source mapping: warning that it
+                # is missing a line, having just accepted that it has no file,
+                # would be the validator arguing with itself. (#3707)
+                if not project_level and (
+                    not isinstance(line, int) or isinstance(line, bool) or line < 1
+                ):
                     issues.append(ValidationIssue(
                         "warning", "p3_automated_triage/static-analysis.json",
                         f"{where}.line", f"expected a line >= 1, got {line!r}",
@@ -856,6 +882,52 @@ def _check_tool_defects(output_dir: Path) -> list[ValidationIssue]:
     ]
 
 
+def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
+    """A phase that ran but recorded no specialist participation. (#3697)
+
+    A **warning**, never an error, and deliberately so. Every lead may
+    legitimately do a specialist's work itself, and a run driven without
+    subagents at all is a supported (if narrower) way to use the pipeline. What
+    is not supported is doing it silently: the p5 lead of one real run dispatched
+    two of its four specialists, absorbed the other two, closed the phase clean,
+    and its own assessment afterwards was that four high-value invariants had
+    been budget casualties rather than technical walls.
+
+    The check reports what nobody recorded. It says nothing about a phase whose
+    lanes are all accounted for, whichever way they were accounted.
+    """
+    from audit_core.phase_closure import closure
+
+    issues: list[ValidationIssue] = []
+    try:
+        reports = closure(output_dir)
+    except OSError:
+        return issues
+    for rep in reports:
+        fan = rep.specialists or {}
+        unaccounted = [
+            n for n in fan.get("unaccounted", ())
+            if n not in fan.get("conditionalUnaccounted", ())
+        ]
+        if not rep.started or not unaccounted:
+            continue
+        issues.append(ValidationIssue(
+            severity="warning",
+            artefact="phase-ledger.json",
+            path=f"specialists.{rep.phase}",
+            message=(
+                f"{rep.phase} ran with {len(unaccounted)} of "
+                f"{fan.get('expected', 0)} specialist lane(s) unaccounted: "
+                + ", ".join(unaccounted)
+                + ". Record each with record_specialist (dispatched / lead / "
+                "not_applicable). A lane the lead covered itself is a "
+                "legitimate call; an unrecorded one is an unmeasured narrowing "
+                f"of {rep.phase}"
+            ),
+        ))
+    return issues
+
+
 def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
     """A traceability row must not name an unimplemented scaffold as its PoC.
 
@@ -1035,6 +1107,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_invariants(output_dir)
         + _check_incompleteness_stamps(output_dir)
         + _check_scaffold_poc_paths(output_dir)
+        + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
         + _check_claim_contradictions(output_dir)
     )

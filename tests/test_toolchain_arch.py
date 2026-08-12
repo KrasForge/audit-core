@@ -232,6 +232,17 @@ def _stub(directory: Path, name: str, body: str) -> None:
     p.chmod(p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
+#: The only directories the sandbox PATH inherits: coreutils and nothing else.
+#: Every place the audit toolchain actually installs to — /usr/local/bin,
+#: ~/.cargo/bin, ~/.local/bin, /opt/homebrew/bin — is deliberately excluded.
+_SYSTEM_BIN_DIRS = ("/usr/bin", "/bin")
+
+#: Tools whose *absence* is the precondition for the install path under test.
+#: If a host ships one of these in a system bin dir the sandbox cannot exclude,
+#: the test skips with that reason rather than reporting a false red.
+_MUST_BE_ABSENT = ("echidna", "aderyn", "slither")
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 class TestInstallerScript:
     def test_no_unconditional_x86_asset_url_survives(self):
@@ -260,6 +271,16 @@ class TestInstallerScript:
         error": github is reachable and no candidate asset exists. That is
         precisely the observation the no-build-for-arch verdict is allowed to
         rest on, and it is the only exit code that may produce it.
+
+        PATH is *replaced*, not prepended to. The script is idempotent — line
+        1 of every installer is `if have "$bin"; then record "$bin" present`
+        — so on a machine that actually has the audit toolchain installed
+        (i.e. any machine an audit runs on), inheriting the caller's PATH made
+        echidna/aderyn/slither resolve to the real binaries, the install path
+        under test never executed, and all six of these tests failed with
+        `'present' != 'failed'`. The stub dir plus the two system directories
+        holding coreutils is everything the script needs and nothing it could
+        mistake for a pre-installed tool. (#3328 fixture, non-hermetic PATH)
         """
         stubs = tmp_path / "stub"
         stubs.mkdir()
@@ -272,8 +293,15 @@ class TestInstallerScript:
             _stub(stubs, name, "#!/bin/sh\nexit 1\n")
         _stub(stubs, "tar", "#!/bin/sh\nexit 0\n" if tar_ok else "#!/bin/sh\nexit 1\n")
         record = tmp_path / "toolchain-install.json"
+        path = os.pathsep.join([str(stubs), *_SYSTEM_BIN_DIRS])
+        for probed in _MUST_BE_ABSENT:
+            if shutil.which(probed, path=path) is not None:
+                pytest.skip(
+                    f"{probed} resolves inside the sandbox PATH ({path}), so the "
+                    "script's idempotent 'already on PATH' branch short-circuits "
+                    "the install path these tests exercise")
         env = dict(os.environ)
-        env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+        env["PATH"] = path
         env["AUDIT_CORE_TOOLCHAIN_REPORT"] = str(record)
         env["HOME"] = str(tmp_path / "home")
         (tmp_path / "home").mkdir()

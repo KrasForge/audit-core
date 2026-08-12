@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -251,7 +252,18 @@ class TestRun:
         res = si.run_scribble(
             repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")],
             skip_tools=True)
-        assert res["available"] is False and res["ran"] is False
+        # `ran` is the claim this test makes: --skip-tools derives and writes
+        # the annotations but never arms them.
+        #
+        # It used to also assert `available is False`, which #3603 deliberately
+        # stopped meaning. `available` was reinitialised there as a fact about
+        # the BINARY alone, decided once at the top of `run_scribble`, precisely
+        # so it stops being a four-way "we did not reach the subprocess" flag
+        # that sends an operator off installing a tool that is already there.
+        # --skip-tools does not uninstall scribble, so this assertion only ever
+        # held on a host that did not have it. (6cb6762d, 2026-08-07)
+        assert res["ran"] is False
+        assert res["available"] is (shutil.which("scribble") is not None)
         assert res["skippedReason"] == "skipped (--skip-tools)"
         # The annotated copy mirrors the source path so its relative
         # imports still resolve. (#2274)

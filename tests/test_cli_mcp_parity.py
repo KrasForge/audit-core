@@ -44,6 +44,10 @@ _NAME_MAP: dict[str, str] = {
     # prepare/apply handshake pairs are `<thing>-prepare` / `<thing>-apply`.
     "prepare_invariant_expressions": "invariant-expressions-prepare",
     "apply_invariant_expressions": "invariant-expressions-apply",
+    "prepare_untested_invariant_expressions":
+        "untested-invariant-expressions-prepare",
+    "apply_untested_invariant_expressions":
+        "untested-invariant-expressions-apply",
     "prepare_severity_decisions": "severity-decisions-prepare",
     "apply_severity_decisions": "severity-decisions-apply",
     "prepare_author_fields": "author-fields-prepare",

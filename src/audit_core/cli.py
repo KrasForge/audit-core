@@ -17,6 +17,7 @@ from audit_core.output_location import (
     DEFAULT_OUTPUT_DIR,
     default_output_dir,
 )
+from audit_core.phase_closure import SPECIALIST_STATES as _SPECIALIST_STATES
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
 from audit_core.tool_defects import RERUN_STATES as _TOOL_DEFECT_RERUNS
@@ -233,6 +234,33 @@ def _json_list_arg(raw: str | None, label: str) -> list | None:
     return parsed
 
 
+def _merged_sa_runs(existing: dict, incoming: dict) -> list[dict]:
+    """*existing*'s static-analysis runs with *result*'s folded in BY TOOL. (#3693)
+
+    Three p3 commands — `mythril-analysis`, `bytecode-evm-analysis` and
+    `custom-pattern-matching` — folded with a bare list concatenation, so a
+    re-run APPENDED a second row for a tool that already had one instead of
+    replacing it. `merge_runs` has keyed rows by tool since #3480 and these three
+    were never converted; its own docstring describes them ("an artefact written
+    before this helper existed can carry several rows for one tool ... the
+    append-only fold stacked them").
+
+    Nothing downstream reconciles two rows for one tool, so the stale one is
+    permanent and it is the one that lies: on the reported run a mythril re-run
+    that completed cleanly (rc 0, 10 of 11 targets) landed BESIDE the previous
+    run's 600s timeout, `recompute_degraded_tools` kept reporting mythril as
+    degraded off the dead row, `coverageUnknownTools` counted a failure that no
+    longer existed, and the phase ledger read a partial-coverage verdict off it.
+    A tool's findings are double-counted the same way.
+
+    `merge_runs` also collapses duplicates already on disk, so the first re-run
+    through this helper repairs an artefact a previous one corrupted.
+    """
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_runs
+
+    return merge_runs(existing.get("runs"), incoming.get("runs"))
+
+
 def _emit(
     path: Path, data: dict, *, markdown: bool = False, quiet: bool = False,
 ) -> None:
@@ -261,11 +289,16 @@ def _emit(
     # A diagnostic run's output must never be mistaken for engagement output.
     # Stamped at the write, which is the one place every producer passes
     # through, so skipping the phase gate is not free. (#3505)
-    from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phase_closure import note_artifact_decision, stamp_diagnostic
     from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.scope_guard import stamp_scope_violations
 
     data = stamp_diagnostic(data)
+    # Whether the producer decided anything, read at the one place every CLI
+    # artifact passes through — the recorder never sees a return value, so this
+    # is the only way the CLI ledger can carry the same fact as the MCP one.
+    # (#3697)
+    note_artifact_decision(path.name, data)
     # No artifact may point at a path the engagement excluded. Checked here
     # because three separate modules made that mistake independently. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
@@ -471,7 +504,12 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
     Called only after the handler returns normally: a command that exits
     non-zero records nothing, so a failure can never close a phase.
     """
-    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
+    from audit_core.phase_closure import (
+        canonical_tool,
+        record_run,
+        status_after_run,
+        undecided_reason,
+    )
     from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
 
     if output_dir is None:
@@ -486,13 +524,25 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
     # An analyzer whose *own* runs failed is stricter: it does not account for
     # the tool at all, so the phase stays open until it is re-run or waived.
     status = status_after_run(key, output_dir)
+    # What the artefacts this command wrote said about whether it decided
+    # anything. The MCP recorder reads the same fact off the tool's return; both
+    # now reach the ledger, so a run is not graded differently for having been
+    # driven from the CLI. (#3697)
+    undecided = undecided_reason()
+    if status == "ran" and undecided:
+        # Same mapping the MCP recorder has always applied to a return carrying
+        # `skippedReason`. The CLI recorded a plain `ran`, so the identical
+        # no-op closed its phase as a clean run on one entrypoint and as a
+        # skip on the other.
+        status = "skipped"
     spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
     if status == "ran" and spec is not None and not check_preconditions(
         spec.key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
     ).ok():
         status = "degraded"
     try:
-        record_run(output_dir, key, via="cli", status=status)
+        record_run(output_dir, key, via="cli", status=status,
+                   undecided=undecided)
     except OSError:
         pass
 
@@ -513,6 +563,21 @@ def _cmd_phase_status(args: argparse.Namespace) -> None:
         "ledger": str(output_dir / "phase-ledger.json"),
         "phases": reports,
     }, indent=2))
+
+
+def _cmd_record_specialist(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_specialist
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    try:
+        result = record_specialist(
+            output_dir, args.phase, args.specialist,
+            status=args.status, note=args.note, via="cli")
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
 
 
 def _cmd_phase_waive(args: argparse.Namespace) -> None:
@@ -543,6 +608,7 @@ def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
         framework_rev,
         record_defect,
         rerun_command,
+        update_rerun,
         validation_issues,
     )
 
@@ -553,6 +619,33 @@ def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
     def _split(values: list[str]) -> list[str]:
         return [x.strip() for raw in values
                 for x in str(raw).split(",") if x.strip()]
+
+    # `--update-index` closes out an EXISTING row's re-run instead of appending.
+    # Without it the only way to say "the re-run has now happened" was to record
+    # the same defect again, which double-counts the fix. Only the re-run fields
+    # move; the evidence is immutable. (#3696)
+    if args.update_index is not None:
+        try:
+            row = update_rerun(
+                output_dir, args.update_index,
+                rerun=args.rerun, rerun_via=args.rerun_via or "",
+                evidence=args.rerun_evidence or "",
+            )
+        except (IndexError, ValueError) as exc:
+            sys.exit(f"error: {exc}")
+        print(json.dumps({
+            "updated": row,
+            "index": args.update_index,
+            "issues": [{"severity": s, "message": m}
+                       for s, m in validation_issues(output_dir)],
+        }, indent=2))
+        return
+
+    missing = [f"--{n}" for n in ("tool", "symptom", "diagnosis")
+               if not str(getattr(args, n, "") or "").strip()]
+    if missing:
+        sys.exit(f"error: {', '.join(missing)} are required when recording a new "
+                 f"defect (omit them only with --update-index)")
 
     changed = _split(args.file_changed)
     defect = ToolDefect(
@@ -1393,10 +1486,17 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
 #: and p2 `review_planning` / `render` then reported a fully-tested protocol as
 #: untested. The documented parallel fan-out makes this a classic lost update.
 #: (#2641)
+#: `fingerprintCoverage` joined the list late: it is written only by
+#: `record_fingerprint_coverage`, i.e. by the same five bytecode-tier producers
+#: whose `*Fingerprints` keys are already preserved here, and it is the record of
+#: *why* each of those is empty ("no deployed bytecode in scope … Empty is
+#: UNKNOWN, not clean"). Leaving it out meant a `surface-scan` re-run kept the
+#: five lists and silently dropped the only thing distinguishing "this producer
+#: had no input" from "this producer found nothing".
 _FINGERPRINT_MERGED_KEYS = (
     "dependencies", "testScan", "metadataFingerprints", "selectorFingerprints",
     "abiFingerprints", "structuralFingerprints", "similarityFingerprints",
-    "ercComplianceDiff",
+    "ercComplianceDiff", "fingerprintCoverage",
 )
 
 
@@ -2104,8 +2204,11 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["similarityFingerprints"] = [asdict(f) for f in sfs]
+    # *repo* so the empty-result reason can say the source-clone and
+    # build-artefact buckets ran, rather than claiming the whole producer had no
+    # input because no address was declared. (#3690)
     record_fingerprint_coverage(
-        fp_data, "similarityFingerprints", sfs, scope,
+        fp_data, "similarityFingerprints", sfs, scope, repo,
     )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
@@ -3933,7 +4036,7 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
             existing = json.loads(sa_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    merged_runs = existing.get("runs", []) + result.to_dict()["runs"]
+    merged_runs = _merged_sa_runs(existing, result.to_dict())
     merged = existing.copy()
     merged["runs"] = merged_runs
     if result.notes:
@@ -3990,7 +4093,7 @@ def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     merged = existing.copy()
-    merged["runs"] = existing.get("runs", []) + result.to_dict()["runs"]
+    merged["runs"] = _merged_sa_runs(existing, result.to_dict())
     if result.notes:
         prev_notes = merged.get("notes", "")
         merged["notes"] = (
@@ -4466,7 +4569,7 @@ def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
             existing = json.loads(sa_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    merged_runs = existing.get("runs", []) + result.to_dict()["runs"]
+    merged_runs = _merged_sa_runs(existing, result.to_dict())
     merged_rule_sets = existing.get("customRuleSets", []) + result.to_dict().get("customRuleSets", [])
     merged = existing.copy()
     merged["runs"] = merged_runs
@@ -6059,6 +6162,17 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
         args.economics, output_dir / "p0_scoping" / "scope.json",
         None, "economics/scope config",
     )
+    # The per-candidate estimator prices one row per validated finding, and
+    # `run_profitability_ledger` has taken `validated_findings` since #3489 --
+    # but neither wrapper ever loaded the artefact, so the parameter defaulted
+    # to {} on every real run and the estimator reported "validated-findings.json
+    # was not supplied" with the file sitting in the directory the ledger then
+    # wrote itself into. The ledger collapsed to protocol-level rows, which is
+    # the input p7 ranks severity likelihood from. (#3689)
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
 
     result = run_profitability_ledger(
         value_flow or None,
@@ -6068,6 +6182,7 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
         safety_factor=args.safety_factor,
         rpc=args.rpc,
         skip_tools=args.skip_tools,
+        validated_findings=validated or None,
     )
 
     out_path = p6_dir / "profitability-ledger.json"
@@ -6402,6 +6517,52 @@ def _cmd_invariant_expressions_apply(args: argparse.Namespace) -> None:
         invariants or {}, proposals or [],
         replace=bool(getattr(args, "replace", False)), output_dir=p2_dir)
     _emit(p2_dir / "invariant-expression-apply.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.untested_invariant_expressions import (
+        TASKS_FILE,
+        prepare_untested_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    untested = _load_json(
+        args.untested_invariants, p4_dir / "untested-invariants.json", None,
+        "untested-invariants.json")
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json") or {}
+    target = args.target_type or str(fingerprint.get("primaryContract") or "")
+    result = prepare_untested_invariant_expression_tasks(
+        untested or {}, public_members=list(public_members(repo, target)),
+        output_dir=p4_dir,
+    )
+    _emit(p4_dir / TASKS_FILE, result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_untested_invariant_expressions_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.untested_invariant_expressions import (
+        APPLY_FILE,
+        apply_untested_invariant_expressions,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    proposals = _load_required_json(args.proposals, "invariant expressions")
+    result = apply_untested_invariant_expressions(
+        p4_dir, proposals or [],
+        replace=bool(getattr(args, "replace", False)))
+    _emit(p4_dir / APPLY_FILE, result,
           markdown=getattr(args, "markdown", False))
 
 
@@ -7775,6 +7936,9 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
         category=args.category,
         source=args.source,
         invariant_id=args.invariant_id,
+        expression=getattr(args, "expression", None),
+        expression_lang=getattr(args, "expression_lang", None),
+        notes=getattr(args, "notes", None),
     )
     _emit_recorded(p4 / "untested-invariants.json", result.to_dict(), lane=lane_shard,
                    markdown=getattr(args, "markdown", False))
@@ -8656,20 +8820,58 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_pwaive.set_defaults(func=_cmd_phase_waive)
 
+    p_spec = sub.add_parser(
+        "record-specialist",
+        help="Record how one of a phase's specialist lanes was covered: "
+             "dispatched, done by the lead itself, or N/A with a reason",
+    )
+    p_spec.add_argument("repo", type=Path, help="Path to the target repository")
+    p_spec.add_argument(
+        "--phase", required=True, help="Phase the specialist belongs to (p0..p10)")
+    p_spec.add_argument(
+        "--specialist", required=True, metavar="NAME",
+        help="Specialist agent name, as listed in the phase lead's roster")
+    p_spec.add_argument(
+        "--status", default="dispatched",
+        choices=list(_SPECIALIST_STATES),
+        help="dispatched (a subagent did it), lead (the lead did that "
+             "specialist's work itself), or not_applicable (with --note)")
+    p_spec.add_argument(
+        "--note", default="",
+        help="Why, recorded in the ledger. Required for not_applicable")
+    p_spec.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_spec.set_defaults(func=_cmd_record_specialist)
+
     p_tdefect = sub.add_parser(
         "record-tool-defect",
         help="Record an audit-core defect found (and fixed) while an audit ran, "
              "so the run's two framework revisions are on the record",
     )
     p_tdefect.add_argument("repo", type=Path, help="Path to the target repository")
+    # Not `required=True`: `--update-index` closes out an existing row and needs
+    # none of them. The handler enforces all three on the append path, so the
+    # only thing that changed is WHERE the requirement is stated. (#3696)
     p_tdefect.add_argument(
-        "--tool", required=True, help="The audit-core tool that was defective")
+        "--tool", default="", help="The audit-core tool that was defective")
     p_tdefect.add_argument(
-        "--symptom", required=True,
+        "--symptom", default="",
         help="What was actually observed: the wrong output, verbatim where short")
     p_tdefect.add_argument(
-        "--diagnosis", required=True,
+        "--diagnosis", default="",
         help="The root cause in audit-core's own source, named concretely")
+    p_tdefect.add_argument(
+        "--update-index", type=int, default=None, metavar="N",
+        help="Update the re-run outcome of the EXISTING defects[N] (0-based, as "
+             "`validate` names it) instead of appending a new record. Only "
+             "--rerun / --rerun-via / --rerun-evidence are applied; the "
+             "symptom, diagnosis, verdict and files changed are immutable")
+    p_tdefect.add_argument(
+        "--rerun-evidence", default="",
+        help="With --update-index: the command that was run and what it "
+             "produced, so the closed-out re-run is checkable")
     p_tdefect.add_argument("--phase", default="", help="Phase it was hit in")
     p_tdefect.add_argument(
         "--verdict", default="framework-defect",
@@ -11559,8 +11761,16 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "(defaults to p0 scope.json)",
     )
     p_pl.add_argument(
+        "--validated-findings", type=Path, default=None,
+        dest="validated_findings",
+        help="Path to validated-findings.json, which the per-candidate "
+             "estimator prices one row from per finding "
+             "(default: <output>/p6_exploit_development)",
+    )
+    p_pl.add_argument(
         "--safety-factor", type=float, default=1.0, dest="safety_factor",
-        help="Flag rows where attackProfit >= attackCost * factor (default 1.0)",
+        help="Flag priced rows where attackProfit >= attackCost * factor "
+             "(default 1.0). An unpriced row is never flagged",
     )
     p_pl.add_argument(
         "--rpc", type=str, default=None,
@@ -11835,6 +12045,46 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_iea.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
     p_iea.set_defaults(func=_cmd_invariant_expressions_apply)
+
+    # ── 4C untested-invariant expressions (prepare/apply handshake) ────────
+    # Phase 2 has this cycle and reached 70 of 72; Phase 4 had none and reached
+    # 0 of 20, on the phase that states the highest-value properties. (#3705)
+    p_uip = sub.add_parser(
+        "untested-invariant-expressions-prepare", aliases=["uiep"],
+        help="Phase 4C: prepare expression tasks for the invariants a review "
+             "lane recorded as untested. Writes "
+             "untested-invariant-expression-tasks.json (no LLM call)",
+    )
+    p_uip.add_argument("repo", type=Path, help="Path to the target repository")
+    p_uip.add_argument("--untested-invariants", type=Path, default=None,
+                       dest="untested_invariants")
+    p_uip.add_argument("--target-type", type=str, default="", dest="target_type",
+                       help="Contract whose public members the expressions may name")
+    p_uip.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_uip.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_uip.set_defaults(func=_cmd_untested_invariant_expressions_prepare)
+
+    p_uia = sub.add_parser(
+        "untested-invariant-expressions-apply", aliases=["uiea"],
+        help="Phase 4C: apply proposed expressions onto "
+             "untested-invariants.json, so Phase 5 can fuzz the properties a "
+             "review lane recorded instead of listing them",
+    )
+    p_uia.add_argument("repo", type=Path, help="Path to the target repository")
+    p_uia.add_argument("--proposals", type=Path, required=True,
+                       help="JSON file of expressions (list of {invariantId, "
+                            "expression}); add `statement` to record an "
+                            "invariant no lane wrote down")
+    p_uia.add_argument(
+        "--replace", action="store_true", dest="replace",
+        help="overwrite an expression already present (the prior one is kept "
+             "in the receipt); off by default, since the reviewer's is the "
+             "accountable version")
+    p_uia.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_uia.add_argument("--output-dir", type=Path, default=None,
+                       help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")
+    p_uia.set_defaults(func=_cmd_untested_invariant_expressions_apply)
 
     # ── 7C severity-decision proposals (MCP prepare/apply handshake) ───────
     p_sdp = sub.add_parser(
@@ -12569,6 +12819,16 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ui.add_argument("--category", type=str, default=None)
     p_ui.add_argument("--source", type=str, default=None)
     p_ui.add_argument("--invariant-id", type=str, default="", dest="invariant_id")
+    # The one thing Phase 5 can actually compile. Optional on purpose: a
+    # property needing an event-log oracle is honestly untestable, and --notes
+    # is how that is recorded rather than left silent. (#3705)
+    p_ui.add_argument("--expression", type=str, default=None,
+                      help="Machine-checkable Solidity form, e.g. "
+                           "'target.totalAssets() >= target.totalSupply()'")
+    p_ui.add_argument("--expression-lang", type=str, default=None,
+                      dest="expression_lang")
+    p_ui.add_argument("--notes", type=str, default=None,
+                      help="Why there is no expression, when there is none")
     p_ui.add_argument(
         "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",
@@ -13082,7 +13342,12 @@ def main() -> None:
     # Sequencing gate before the work, ledger entry after it: a command that
     # raises or exits non-zero never records, so a failed run leaves its phase
     # open. (#3301)
+    from audit_core.phase_closure import reset_decisions
+
     gate_output = _gate_phase_order(args)
+    # One command per process here, but the reset keeps the recorder honest when
+    # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
+    reset_decisions()
     args.func(args)
     _record_phase_run(args, gate_output)
 

@@ -856,12 +856,29 @@ def _instrumented_source(repo: Path, build_info: Path) -> str:
     return ""
 
 
-def _build_info_files(directory: Path) -> list[Path]:
-    """The build-info files crytic-compile would try to parse in *directory*."""
-    return [
+def build_info_input_files(directory: Path) -> list[Path]:
+    """The build-info files in *directory* that carry ``solcVersion``/``input``.
+
+    Hardhat 3 and forge both split one compilation job across two siblings:
+    ``<id>.json`` holds the standard-json *input* plus ``solcVersion``, and
+    ``<id>.output.json`` holds the compiler output and neither of those keys.
+    Both match ``*.json``, so a consumer that globs the directory sees twice
+    the files it should and half of them parse to nothing — which is invisible
+    until the caller also caps how many it reads, at which point the cap is
+    spent on sidecars and the real compilation jobs are never reached.
+
+    Public because this predicate was living only inside the slither path while
+    the p1 producers each re-globbed the directory raw.
+    """
+    return sorted(
         p for p in directory.glob("*.json")
         if not p.name.endswith(".output.json")
-    ]
+    )
+
+
+def _build_info_files(directory: Path) -> list[Path]:
+    """The build-info files crytic-compile would try to parse in *directory*."""
+    return build_info_input_files(directory)
 
 
 def current_build_info_platform(repo: Path | str) -> str | None:

@@ -2406,8 +2406,13 @@ def _render_static_analysis(d: dict) -> str:
         if findings:
             parts.append(_table(
                 ["Severity", "Detector", "File", "Line", "Description"],
+                # A project-level row (slither `solc-version`, whose subject is
+                # the compilation unit) renders as what it is rather than as an
+                # empty cell, which reads as a lost anchor. (#3707)
                 [[f.get("severity", ""), f.get("detector", ""),
-                  _code(f.get("file", "")), str(f.get("line", "")),
+                  ("project-level" if f.get("projectLevel")
+                   else _code(f.get("file", ""))),
+                  ("n/a" if f.get("projectLevel") else str(f.get("line", ""))),
                   f.get("description", "")] for f in findings],
             ))
 
@@ -5526,6 +5531,19 @@ def _render_optimal_exploit_chains(d: dict) -> str:
         parts.append(_kv("Skipped", d["skippedReason"]))
     parts.append(_kv("Findings considered", d.get("findingsConsidered", 0)))
     parts.append(_kv("Objective (escalation impact)", d.get("objectiveImpact", 0)))
+    # The census is what tells a reader whether an empty chain list is a verdict
+    # or an empty search space, so it is rendered next to the count rather than
+    # left in the JSON. (#3693)
+    cm = d.get("capabilityModel") or {}
+    if cm:
+        parts.append(_kv("Admissible transitions searched",
+                         cm.get("admissibleTransitions", 0)))
+        parts.append(_kv(
+            "Capability model",
+            f"{cm.get('capabilityAtoms', 0)} atoms, "
+            f"{cm.get('baselineCapabilities', 0)} baseline, "
+            f"{cm.get('findingsStatingPreconditions', 0)} finding(s) state a "
+            f"precondition"))
 
     for chain in d.get("chains", []) or []:
         parts.append(_h2(
@@ -5549,12 +5567,18 @@ def _render_profitability_ledger(d: dict) -> str:
     parts: list[str] = [_h1("Profitability Ledger: attack cost vs attack profit")]
     parts.append(
         f"**Rows:** {len(entries)}  |  **Flagged:** {d.get('flaggedCount', 0)}  "
+        f"|  **Undetermined:** {d.get('undeterminedCount', 0)}  "
         f"|  **Safety factor:** {d.get('safetyFactor', 1.0)}  |  **Unit:** {unit}"
     )
 
     rows: list[list[str]] = []
     for e in entries:
-        flag = "⚠️ yes" if e.get("flagged") else "no"
+        # Three states, not two: a row that was never priced must not render as
+        # "no", which reads as a measured "not profitable". (#3690)
+        if not e.get("determined", True):
+            flag = "undetermined"
+        else:
+            flag = "⚠️ yes" if e.get("flagged") else "no"
         rows.append([
             e.get("assumption", ""),
             f"{e.get('attackCost', 0):,.2f}",
@@ -6392,7 +6416,11 @@ def _render_exploit_frontier(d: dict) -> str:
         f"**Status:** {d.get('status') or 'skipped'} | "
         f"**On frontier:** {d.get('frontierSize', 0)} of "
         f"{d.get('exploitsConsidered', 0)} | "
-        f"**Unranked:** {len(_as_list(d.get('unranked')))}"
+        f"**Unranked:** {len(_as_list(d.get('unranked')))} "
+        # The unpriced split is the difference between "we had no row for it"
+        # and "the row held no measurement", and only the second says the
+        # ledger ran and decided nothing about this exploit. (#3706)
+        f"({d.get('unpricedCount', 0)} unpriced)"
     )
     if d.get("skippedReason"):
         parts.append(f"> WARNING: {d['skippedReason']}")

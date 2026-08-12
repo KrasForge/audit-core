@@ -96,6 +96,9 @@ def test_all_tools_registered() -> None:
         # The framework-repair recorder every agent may call, so a mid-run fix
         # to audit-core itself lands on the record. (#3644-era tool-debugger)
         "record_tool_defect",
+        # The fan-out recorder: which of a phase's specialist lanes were
+        # dispatched, and which the lead covered itself. (#3697)
+        "record_specialist",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
         "scope_recon", "provenance_check", "target_profile",
@@ -126,6 +129,9 @@ def test_all_tools_registered() -> None:
         "mitigation_cutset", "privilege_minimization", "review_allocation",
         "spec_reconstruction",
         "adversary_hypotheses", "expected_policies",
+        # 4C: the invariant-expression author cycle p4 never had (#3705)
+        "prepare_untested_invariant_expressions",
+        "apply_untested_invariant_expressions",
         "message_catalog", "cross_instance_invariants",
         "review_planning",
         "checklist",
