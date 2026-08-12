@@ -295,6 +295,10 @@ class TestCampaign:
         src.mkdir()
         (src / "Vault.sol").write_text(
             "contract Vault {\n" + "\n" * 10 + "    require(a >= b);\n}\n")
+        # The harness pair as `invariant_suite` writes it. The concrete binder
+        # has to be on disk: the campaign runs THAT, never the abstract half.
+        # (#3372)
+        _write_generated_harness(tmp_path, bound_body="        return new V();")
         return tmp_path
 
     def _suite(self, repo: Path) -> dict:
@@ -397,30 +401,101 @@ class TestCampaign:
         assert r.dischargeCrossCheck[0].divergence is True
 
 
-class TestHarnessProperties:
-    def test_only_the_foundry_harness_is_matched(self, tmp_path):
-        # The halmos and echidna files hold the SAME predicates under different
-        # entry points, so running them too would double-count every kill.
+#: A suite artefact shaped like the one `invariant_suite` writes.
+def _suite_artefact(tmp_path: Path) -> dict:
+    return {
+        "testDir": str(tmp_path / "test" / "audit-core"),
+        "files": [
+            {"path": "EchidnaConsolidated.sol", "engine": "echidna"},
+            {"path": "ConsolidatedInvariants.t.sol", "engine": "foundry"},
+            {"path": "ConsolidatedInvariantsBound.t.sol", "engine": "regression"},
+        ],
+    }
+
+
+def _write_generated_harness(tmp_path: Path, *, bound_body: str) -> Path:
+    """The two files `invariant_suite` emits, as it emits them."""
+    d = tmp_path / "test" / "audit-core"
+    d.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "foundry.toml").write_text('[profile.default]\ntest = "test"\n')
+    (d / "ConsolidatedInvariants.t.sol").write_text(
+        "/// @dev Bind it by implementing the one hook, e.g.\n"
+        "///        contract MyInvariants is ConsolidatedInvariants {\n"
+        "///        }\n"
+        "abstract contract ConsolidatedInvariants is StdInvariant, Test {\n"
+        "    function invariant_INV_001() public {}\n}\n")
+    (d / "ConsolidatedInvariantsBound.t.sol").write_text(
+        "contract ConsolidatedInvariantsBound is ConsolidatedInvariants {\n"
+        f"    function _deployTarget() internal override returns (V) {{\n{bound_body}\n    }}\n}}\n")
+    return d
+
+
+class TestHarnessMatchPath:
+    """#3372: the router pointed `--match-path` at an ABSTRACT contract.
+
+    `render_foundry` emits `ConsolidatedInvariants` abstract over a
+    `_deployTarget()` hook, and `forge test` instantiates nothing abstract, so
+    the baseline collected 0 tests on every target and the kill-rate could never
+    be measured on audit-core's own harness.
+    """
+
+    def test_the_abstract_harness_is_never_the_match_path(self, tmp_path):
         from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
             _harness_match_path,
         )
 
-        suite = {
-            "testDir": str(tmp_path / "test" / "audit-core"),
-            "files": [
-                {"path": "EchidnaConsolidated.sol", "engine": "echidna"},
-                {"path": "ConsolidatedInvariants.t.sol", "engine": "foundry"},
-            ],
-        }
-        assert _harness_match_path(tmp_path, suite).endswith(
-            "ConsolidatedInvariants.t.sol")
+        _write_generated_harness(tmp_path, bound_body="        return new V();")
+        path, reason = _harness_match_path(tmp_path, _suite_artefact(tmp_path))
+        assert path.endswith("ConsolidatedInvariantsBound.t.sol")
+        assert not reason
+
+    def test_an_implemented_binder_outranks_the_unimplemented_stub(self, tmp_path):
+        # The generated binder REVERTS until someone writes the fixture, so
+        # running it measures the revert. An auditor's own binding elsewhere in
+        # the test tree is the file with something to score.
+        from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+            _harness_match_path,
+        )
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            BIND_REVERT,
+        )
+
+        d = _write_generated_harness(
+            tmp_path, bound_body=f'        revert("{BIND_REVERT}");')
+        (d.parent / "BindConsolidated.t.sol").write_text(
+            "contract BindConsolidated is ConsolidatedInvariants, Fixture {\n"
+            "    function _deployTarget() internal override returns (V) {\n"
+            "        return _deploySystem();\n    }\n}\n")
+        path, _ = _harness_match_path(tmp_path, _suite_artefact(tmp_path))
+        assert path.endswith("BindConsolidated.t.sol")
+
+    def test_no_concrete_subclass_says_so_instead_of_matching_nothing(self, tmp_path):
+        # Reporting "matched no test" blamed the glob. The cause is that the
+        # suite is UNBOUND, which is what an auditor has to act on.
+        from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
+            _harness_match_path,
+        )
+
+        d = tmp_path / "test" / "audit-core"
+        d.mkdir(parents=True)
+        (tmp_path / "foundry.toml").write_text('[profile.default]\ntest = "test"\n')
+        (d / "ConsolidatedInvariants.t.sol").write_text(
+            "abstract contract ConsolidatedInvariants is StdInvariant, Test {}\n")
+        path, reason = _harness_match_path(tmp_path, _suite_artefact(tmp_path))
+        assert path == ""
+        assert "abstract" in reason and "_deployTarget" in reason
 
     def test_a_suite_with_no_foundry_file_matches_nothing(self, tmp_path):
         from audit_core.phases.p5_dynamic_analysis.invariant_kill_rate import (
             _harness_match_path,
         )
 
-        assert _harness_match_path(tmp_path, {"testDir": "x", "files": []}) == ""
+        path, reason = _harness_match_path(tmp_path, {"testDir": "x", "files": []})
+        assert path == ""
+        assert "no Foundry harness file" in reason
+
+
+class TestHarnessProperties:
 
     def test_properties_carry_their_methods(self):
         props = harness_properties(_SUITE, {"I-1": ("derivation:acct",)})

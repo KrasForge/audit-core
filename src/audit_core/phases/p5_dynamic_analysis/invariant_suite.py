@@ -66,6 +66,9 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _contract_body,
     gate_on_discharge,
 )
+from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+    _strip_comments,
+)
 from audit_core.runner import audit_core_test_dir
 
 PHASE = "5B"
@@ -682,6 +685,21 @@ class Property:
         """Whether asserting this depends on the fixture assigning something."""
         return bool(self.binders or self.ghosts)
 
+    @property
+    def foundry_function(self) -> str:
+        """The function name ``render_foundry`` actually emits for this.
+
+        ``fn`` is the identifier STEM. What lands in the harness prefixes it: a
+        predicate becomes the ``invariant_`` the fuzzer drives, a scenario a
+        ``test_`` that runs its own call sequence. ``invariant-suite.json``
+        records THIS rather than the stem, because its consumer matches the
+        value against the test names ``forge test --json`` reports — and against
+        the stem nothing ever matched, so ``invariant_kill_rate`` excluded every
+        property as "did not run in the baseline" and its score was
+        structurally unmeasurable. (#3372)
+        """
+        return f"test_{self.fn}" if self.is_scenario else f"invariant_{self.fn}"
+
 
 def function_name(invariant_id: str, description: str) -> str:
     """A stable, unique Solidity identifier for an invariant."""
@@ -1191,7 +1209,7 @@ def _check_function(p: Property) -> str:
         body = "\n".join(f"        {s}" for s in _statements(p.expression))
         return (
             f"{_doc(p)}\n{wiring}"
-            f"    function test_{p.fn}() public {{\n{body}\n    }}"
+            f"    function {p.foundry_function}() public {{\n{body}\n    }}"
         )
     guard = vacuity_guard(p.expression)
     body = ""
@@ -1213,7 +1231,7 @@ def _check_function(p: Property) -> str:
         )
     return (
         f"{_doc(p)}\n{wiring}"
-        f"    function invariant_{p.fn}() public {{\n{body}"
+        f"    function {p.foundry_function}() public {{\n{body}"
         f"        assertTrue({p.expression}, \"{p.id}\");\n"
         f"    }}"
     )
@@ -1971,8 +1989,8 @@ def build(
         dischargeGate=gate.to_dict(),
         targetType=target,
         properties=[
-            {"id": p.id, "function": p.fn, "evidence": p.evidence,
-             "witness": p.witness} for p in props
+            {"id": p.id, "function": p.foundry_function,
+             "evidence": p.evidence, "witness": p.witness} for p in props
         ],
         regressionProperties=len(regression),
         vacuityGuards=guards,
@@ -2237,6 +2255,25 @@ _CONCRETE_BINDING_RE = re.compile(
     r"(?<!abstract )\bcontract\s+\w+\s+is\s+[^{]*\b" + FOUNDRY_CONTRACT + r"\b")
 
 
+def binds_suite_concretely(text: str) -> bool:
+    """Whether *text* declares a CONCRETE subclass of the generated suite.
+
+    Comments come out first, and that is the whole point. ``render_foundry``
+    documents the binding it wants with a NatSpec example — ``contract
+    MyInvariants is ConsolidatedInvariants {`` — so a match over the raw text
+    read the ABSTRACT harness as its own concrete subclass. Every run after the
+    first therefore saw a tree that "already binds the suite by hand", skipped
+    emitting the binder, and stamped `pendingBinding: false` / `decided: true`
+    over a suite nothing instantiates: #3705's inversion, restored by the
+    detector written to prevent it. (#3372)
+
+    One predicate, used by both readers — ``invariant_suite`` deciding whether
+    to emit the stub, and ``invariant_kill_rate`` deciding what to run — because
+    two copies of "is this binding concrete?" is how the two answers drift.
+    """
+    return bool(_CONCRETE_BINDING_RE.search(_strip_comments(text)))
+
+
 def has_concrete_binding(repo: Path) -> bool:
     """Whether the tree already binds the generated suite by hand. (#3705)
 
@@ -2253,7 +2290,7 @@ def has_concrete_binding(repo: Path) -> bool:
                     encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if _CONCRETE_BINDING_RE.search(text):
+            if binds_suite_concretely(text):
                 return True
     return False
 

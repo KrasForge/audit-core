@@ -337,6 +337,12 @@ def test_invariant_kill_rate_refuses_an_empty_baseline(tmp_path, monkeypatch):
     from audit_core.phases.p5_dynamic_analysis import invariant_kill_rate as ikr
 
     (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+    # A concrete binder, so the run reaches the empty-BASELINE gate this test is
+    # about rather than the earlier "nothing instantiates the suite" one. (#3372)
+    tests = tmp_path / "test"
+    tests.mkdir()
+    (tests / "Bind.t.sol").write_text(
+        "contract Bind is ConsolidatedInvariants {}\n")
     monkeypatch.setattr(ikr.runner, "which", lambda n: "/usr/bin/forge")
     monkeypatch.setattr(ikr, "_run_harness", lambda repo, path: ({}, ""))
 
