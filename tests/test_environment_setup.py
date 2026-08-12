@@ -491,6 +491,79 @@ def test_extract_hardhat_settings_survives_bad_build_info(tmp_path: Path) -> Non
     assert "0.8.20" in env.compilerVersions
 
 
+def _hardhat3_build_info(repo: Path) -> None:
+    """A Hardhat 3 `artifacts/build-info` for a four-compiler project.
+
+    Each compilation job writes two siblings: `<id>.json` (standard-json input
+    + `solcVersion`) and `<id>.output.json` (compiler output, neither key).
+    """
+    bi = repo / "artifacts" / "build-info"
+    bi.mkdir(parents=True)
+    for slug, ver in (
+        ("0_4_18", "0.4.18"), ("0_5_16", "0.5.16"),
+        ("0_6_6", "0.6.6"), ("0_8_27", "0.8.27"),
+    ):
+        evm = '"evmVersion": "cancun", ' if ver == "0.8.27" else ""
+        (bi / f"solc-{slug}-abc{slug}.json").write_text(
+            f'{{"solcVersion": "{ver}", "input": {{"settings": {{{evm}'
+            f'"optimizer": {{"enabled": true}}}}}}}}'
+        )
+        (bi / f"solc-{slug}-abc{slug}.output.json").write_text(
+            '{"output": {"contracts": {"contracts/A.sol": {"A": {"abi": []}}}}}'
+        )
+
+
+def test_hardhat3_split_build_info_reports_every_compiler(tmp_path: Path) -> None:
+    """The `.output.json` sidecars must not consume the read cap.
+
+    The glob matched both halves and the cap was 3, so a project building
+    0.4.18/0.5.16/0.6.6/0.8.27 reported exactly `["0.4.18", "0.5.16"]`: the two
+    lexically-oldest jobs. Every consumer then read a 0.8.27 codebase as pre-0.8,
+    i.e. as having no built-in overflow checks. A partial answer also suppressed
+    the `if not env.compilerVersions` pragma/config fallbacks that would have
+    been right.
+    """
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _extract_hardhat_compiler_settings,
+    )
+
+    _hardhat3_build_info(tmp_path)
+    env = Environment(framework="hardhat")
+    _extract_hardhat_compiler_settings(env, tmp_path)
+    assert sorted(env.compilerVersions) == ["0.4.18", "0.5.16", "0.6.6", "0.8.27"]
+
+
+def test_chain_checks_reads_hardhat_evm_version(tmp_path: Path) -> None:
+    """`chainChecks.evmVersion` came only from foundry.toml, so it was the empty
+    string on every Hardhat target no matter what the project pinned. A target
+    compiling for cancun has EIP-1153 transient storage available; an unset
+    field routes transient-storage review to N/A."""
+    from audit_core.phases.p1_fingerprinting.environment_setup import _chain_checks
+
+    _hardhat3_build_info(tmp_path)
+    env = Environment(framework="hardhat")
+    _chain_checks(env, tmp_path, {})
+    assert env.chainChecks.evmVersion == "cancun"
+
+
+def test_hardhat_evm_version_falls_back_to_config_ternary(tmp_path: Path) -> None:
+    """With no build-info, read hardhat.config.* — including both arms of the
+    `process.env.COVERAGE ? [...] : [...]` compilers ternary, since both are
+    builds the project can produce."""
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _hardhat_evm_version,
+    )
+
+    (tmp_path / "hardhat.config.ts").write_text(
+        "export default { solidity: { compilers: process.env.COVERAGE\n"
+        '  ? [{ version: "0.8.27", settings: { evmVersion: "paris" } }]\n'
+        '  : [{ version: "0.8.27", settings: { evmVersion: "cancun" as const } },\n'
+        '     { version: "0.4.18", settings: {} }] } };\n'
+    )
+    # Newest wins: if any unit builds for cancun, cancun-era opcodes are in play.
+    assert _hardhat_evm_version(tmp_path) == "cancun"
+
+
 def test_evm_source_files_rejects_out_of_repo(tmp_path: Path) -> None:
     # #1800 LOW: an inScope entry that escapes the repo (../secret.sol) must be
     # dropped, not read into the chain checks.

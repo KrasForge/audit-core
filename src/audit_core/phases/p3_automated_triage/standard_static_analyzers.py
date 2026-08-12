@@ -421,6 +421,14 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
             line=src_line,
             description=desc[:500],
             confidence=det.get("confidence", ""),
+            # `elements: []` is slither saying the result has no source
+            # mapping, not this parser failing to read one: `solc-version`
+            # reports "solc-0.4.18 is an outdated solc version" about the
+            # compilation unit and there is no file to name. Distinguished
+            # from an element whose mapping we could not read (`elements`
+            # non-empty, `filename_relative` missing), which stays an
+            # unmarked empty file and stays a `validate` error. (#3707)
+            projectLevel=not elements,
         ))
 
     return findings
@@ -776,58 +784,102 @@ def _aderyn_pragma_offenders(raw: str) -> list[str]:
 
 def run_aderyn(
     repo: Path,
+    sol_files: list[str] | None = None,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``aderyn`` and parse findings, excluding what it cannot compile.
+    """Run ``aderyn`` over the in-scope sources and parse its findings.
 
-    Any source whose pragma the selected solc rejects is excluded and the run
-    retried — see :data:`_ADERYN_PRAGMA_ERR_RE` for why one such file otherwise
-    zeroes the whole tool. Only files aderyn *itself* reported are excluded:
-    ``-x`` matches uninterpreted path *fragments*, so a blanket generated-dir
-    list would over-exclude (the fragment ``out/`` also matches
-    ``contracts/layout/``), and aderyn auto-detects the source root anyway.
+    *sol_files* is the ``sol_scope`` in-scope list, repo-relative and rooted at
+    *repo*, passed to aderyn as ``-i``. Without it aderyn compiled the WHOLE
+    tree, which it is uniquely unable to survive: it builds one compilation unit
+    under one solc, so a single unbuildable out-of-scope file aborts the run
+    *before any detector executes* — aderyn writes no report and the tool records
+    0 findings, which reads as "clean" rather than "never looked". On tcg-vault
+    one vendored mock, ``contracts/test/BEP20TokenImplementation.sol``, carried
+    three SPDX headers; solc's ``Error (3716)`` cost all 88 detectors over the 20
+    in-scope files, while slither (142 findings), wake (34) and semgrep (47) —
+    each of which IS handed the exclusion — ran fine on the same tree. #3479
+    named this wrapper as a consumer of the shared `sol_scope` derivation and it
+    was the one that never got wired to it. (#3689)
+
+    The in-scope list is passed as an **inclusion**, not as the exclusion the
+    other wrappers use, because ``-i``/``-x`` match uninterpreted path
+    *fragments*: the fragment ``test/`` also matches ``contracts/latest/`` and
+    ``out/`` also matches ``contracts/layout/``, the #3498/#3514/#3576 family.
+    An exact file list cannot over-exclude, and it is the same set every
+    file-list wrapper here (wake, solhint, 4naly3er, c4udit) already receives.
+    Imports are still resolved by solc from disk, so an in-scope file that
+    imports an unlisted one still compiles; only what aderyn *reports on* is
+    restricted. When the list is empty the flag is omitted and the whole tree is
+    scanned, so a target this selector cannot resolve degrades to the old
+    behaviour rather than to zero files.
+
+    Any source whose pragma the selected solc still rejects is excluded and the
+    run retried — see :data:`_ADERYN_PRAGMA_ERR_RE`. Only files aderyn *itself*
+    reported are excluded there, for the same fragment reason.
+
+    ``--output`` is pointed at a scratch path OUTSIDE the audited tree, and the
+    durable copy is `save_raw`'s ``raw/aderyn-report.txt`` like every other
+    tool's output here. This wrapper used to write ``aderyn-report.json`` into
+    *repo* and never remove it, so a producer left a file in the evidence: the
+    audited tree is read-only input, and `git status --porcelain` over it is
+    how a run checks that no tool modified what it was measuring. One producer
+    dirtying the tree costs that check for every tool, and the auditor deleted
+    the file by hand after each run. aderyn takes an absolute path here and
+    writes nothing else (no `report.md`, no `.aderyn/`), so the tree stays
+    clean. Scratch rather than *output_dir* because ``output_dir`` is optional
+    and the tree must stay clean when it is absent too. (#3708)
     """
-    out_file = repo / "aderyn-report.json"
+    includes = [str(f) for f in (sol_files or []) if f]
     excludes: list[str] = []
-    cmd = ["aderyn", ".", "--output", str(out_file)]
-
-    for _ in range(_ADERYN_MAX_PRAGMA_RETRIES + 1):
-        cmd = ["aderyn", "."]
-        if excludes:
-            # `-x` takes comma-delimited path fragments; a repo-relative file
-            # path is itself a valid fragment, so an offender is dropped
-            # exactly rather than by excluding its whole directory.
-            cmd += ["-x", ",".join(excludes)]
-        cmd += ["--output", str(out_file)]
-
-        # A report left by an earlier attempt (or an earlier run) would
-        # otherwise be parsed as if this attempt had produced it.
-        out_file.unlink(missing_ok=True)
-
-        _log(" ".join(cmd))
-        result = run(cmd, cwd=repo)
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-
-        if result.returncode == 0:
-            break
-        new = [f for f in _aderyn_pragma_offenders(combined) if f not in excludes]
-        if not new:
-            break
-        excludes += new
-        _log(f"aderyn: {', '.join(new)} rejected the tree's solc version; "
-             f"excluding and retrying")
-
-    save_raw(output_dir, "aderyn", combined)
-
+    cmd = ["aderyn", "."]
     raw_json = ""
-    if out_file.is_file():
-        # `errors="replace"`, like every other file read in this module: a bare
-        # `read_text()` let a single non-UTF-8 byte in aderyn's report raise
-        # `UnicodeDecodeError` out of the wrapper and abort the whole Phase 3.1
-        # orchestrator instead of degrading to zero findings. (#2711)
-        raw_json = out_file.read_text(encoding="utf-8", errors="replace")
-        save_raw(output_dir, "aderyn-report", raw_json)
+
+    with tempfile.TemporaryDirectory(prefix="audit-core-aderyn-") as td:
+        out_file = Path(td) / "aderyn-report.json"
+
+        for _ in range(_ADERYN_MAX_PRAGMA_RETRIES + 1):
+            cmd = ["aderyn", "."]
+            if includes:
+                # `-i` takes comma-delimited path fragments; a repo-relative
+                # file path is itself a valid fragment, so the in-scope set is
+                # named exactly rather than approximated by directory name.
+                cmd += ["-i", ",".join(includes)]
+            if excludes:
+                # `-x` takes comma-delimited path fragments; a repo-relative
+                # file path is itself a valid fragment, so an offender is
+                # dropped exactly rather than by excluding its whole directory.
+                cmd += ["-x", ",".join(excludes)]
+            cmd += ["--output", str(out_file)]
+
+            # A report left by an earlier attempt would otherwise be parsed as
+            # if this attempt had produced it.
+            out_file.unlink(missing_ok=True)
+
+            _log(" ".join(cmd))
+            result = run(cmd, cwd=repo)
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+
+            if result.returncode == 0:
+                break
+            new = [f for f in _aderyn_pragma_offenders(combined) if f not in excludes]
+            if not new:
+                break
+            excludes += new
+            _log(f"aderyn: {', '.join(new)} rejected the tree's solc version; "
+                 f"excluding and retrying")
+
+        save_raw(output_dir, "aderyn", combined)
+
+        if out_file.is_file():
+            # `errors="replace"`, like every other file read in this module: a
+            # bare `read_text()` let a single non-UTF-8 byte in aderyn's report
+            # raise `UnicodeDecodeError` out of the wrapper and abort the whole
+            # Phase 3.1 orchestrator instead of degrading to zero findings.
+            # (#2711)
+            raw_json = out_file.read_text(encoding="utf-8", errors="replace")
+            save_raw(output_dir, "aderyn-report", raw_json)
 
     findings = _parse_aderyn_json(raw_json)
     _log(f"aderyn: {len(findings)} findings")
@@ -836,9 +888,12 @@ def run_aderyn(
         **_run_meta(result, parsed_ok=bool(findings)),
         tool="aderyn",
         command=" ".join(cmd),
-        # What was excluded is part of the coverage claim: a run that skipped
-        # sources is not a run over the whole tree.
-        pathFilters=list(excludes),
+        # What the run covered is part of the coverage claim: a run restricted
+        # to the in-scope list, or one that skipped sources it could not
+        # compile, is not a run over the whole tree. Excludes stay bare paths
+        # (the #3312 shape); the inclusion is labelled so the two are not read
+        # as one list.
+        pathFilters=list(excludes) + [f"only: {f}" for f in includes],
         findings=findings,
     )
 
@@ -1912,9 +1967,11 @@ def run_mythril(
     solc_notes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="audit-core-myth-") as tmp:
         settings = _mythril_solc_settings(repo, Path(tmp))
-        worst, all_findings, fatal, solc_notes, empty = _run_mythril_targets(
-            repo, targets, settings,
-            output_dir=output_dir, timeout_per_target=timeout_per_target,
+        worst, all_findings, fatal, solc_notes, empty, incomplete = (
+            _run_mythril_targets(
+                repo, targets, settings,
+                output_dir=output_dir, timeout_per_target=timeout_per_target,
+            )
         )
         # A compile failure on every target is the signature of sources that
         # only resolve as a whole project, and mutually referencing interface
@@ -1935,12 +1992,12 @@ def run_mythril(
                 output_dir=output_dir, timeout_per_target=timeout_per_target,
             )
             if retry[1] or not retry[2]:
-                worst, all_findings, fatal, solc_notes, empty = retry
+                worst, all_findings, fatal, solc_notes, empty, incomplete = retry
 
     return _mythril_result(
         worst, all_findings, fatal, solc_notes,
         targets=targets, ordered=ordered, limitation=limitation, empty=empty,
-        unanalysable=unanalysable,
+        unanalysable=unanalysable, incomplete=incomplete,
     )
 
 
@@ -1951,7 +2008,8 @@ def _run_mythril_project(
     *,
     output_dir: Path | None,
     timeout_per_target: int,
-) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str]]:
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str],
+           list[str]]:
     """One ``myth analyze`` over every target at once. (#3416)
 
     Mythril takes several sources positionally and compiles them as one unit,
@@ -1985,9 +2043,13 @@ def _run_mythril_project(
     findings = _parse_mythril_json(result.stdout)
     err = _mythril_fatal_error(result.stdout)
     fatal = [f"whole-project compile: {err}"] if err and not findings else []
+    unfinished = result_skip_reason(result)
+    incomplete = (
+        [f"whole project: {unfinished}"] if unfinished and not findings else []
+    )
     _log(f"mythril (whole project): {len(findings)} findings"
          + (f", failed: {err[:80]}" if err else ""))
-    return result, findings, fatal, solc_notes, []
+    return result, findings, fatal, solc_notes, [], incomplete
 
 
 #: Path segments that mark the start of the RULE's own identity. Everything to
@@ -2030,12 +2092,15 @@ def _run_mythril_targets(
     *,
     output_dir: Path | None,
     timeout_per_target: int,
-) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str]]:
-    """Analyse each target: ``(worst, findings, fatal, solc_notes, empty)``."""
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str], list[str],
+           list[str]]:
+    """Analyse each target: ``(worst, findings, fatal, solc_notes, empty,
+    incomplete)``."""
     all_findings: list[StaticAnalysisFinding] = []
     worst = None
     fatal: list[str] = []
     empty: list[str] = []
+    incomplete: list[str] = []
     solc_notes: list[str] = []
     # Read once: it is a per-project fact, not a per-file one.
     project_pin = _project_solc_pin(repo)
@@ -2080,7 +2145,21 @@ def _run_mythril_targets(
         save_raw(output_dir, f"mythril-{safe_name}", combined)
 
         err = _mythril_fatal_error(result.stdout)
-        if err and _MYTHRIL_NO_CONTRACT in err:
+        # A target the process never finished — the 600s wall clock, an OOM
+        # kill, a segfault — reported NOTHING, so mythril has no error JSON to
+        # parse and `err` is empty. It was therefore counted among the analysed
+        # targets, and `analysedTargets: 10 of 10` was written for a run where
+        # one file was never symbolically executed at all: the exact
+        # attempts-as-successes overstatement #3416 removed from the compile
+        # path, still live on the timeout path. Tracked separately from `fatal`
+        # because `fatal` also triggers the whole-project compile retry, and
+        # re-running the whole project cannot fix a wall clock — it doubles it.
+        # (#3692)
+        unfinished = result_skip_reason(result)
+        if unfinished:
+            _log(f"mythril: {sol} DID NOT FINISH: {unfinished}")
+            incomplete.append(f"{sol}: {unfinished}")
+        elif err and _MYTHRIL_NO_CONTRACT in err:
             _log(f"mythril: {sol} holds no analysable contract, skipping")
             empty.append(sol)
         elif err:
@@ -2089,7 +2168,7 @@ def _run_mythril_targets(
 
         all_findings.extend(_parse_mythril_json(result.stdout))
 
-    return worst, all_findings, fatal, solc_notes, empty
+    return worst, all_findings, fatal, solc_notes, empty, incomplete
 
 
 def _mythril_result(
@@ -2103,17 +2182,25 @@ def _mythril_result(
     limitation: str,
     empty: list[str] | None = None,
     unanalysable: list[str] | None = None,
+    incomplete: list[str] | None = None,
 ) -> StaticAnalysisRun:
     """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
     empty = empty or []
     unanalysable = unanalysable or []
+    incomplete = incomplete or []
     # Successes, not attempts. `analysedTargets: 6` / `totalTargets: 6` was
     # reported while 5 of the 6 failed to compile, so any consumer computing
     # coverage from the ratio read 100% for a pass that decided nothing. A
     # target that never compiled was not analysed. (#3416)
     failed_names = {f.split(":", 1)[0].strip() for f in fatal}
+    # A target the process never finished was not analysed either, for the same
+    # reason a target that never compiled was not: it produced no verdict. (#3692)
+    unfinished_names = {f.split(":", 1)[0].strip() for f in incomplete}
     analysed = [
-        t for t in targets if t not in set(empty) and t not in failed_names
+        t for t in targets
+        if t not in set(empty)
+        and t not in failed_names
+        and t not in unfinished_names
     ]
     analysable = [t for t in targets if t not in set(empty)]
     _log(f"mythril: {len(all_findings)} findings across {len(analysed)} files")
@@ -2126,6 +2213,14 @@ def _mythril_result(
             f"{len(empty)} of {len(targets)} target(s) hold no analysable "
             f"contract (interface/abstract only), so mythril skipped them: "
             + ", ".join(empty[:8]) + (", …" if len(empty) > 8 else "")
+        )
+    if incomplete:
+        # Named, because "mythril found nothing here" and "mythril never got
+        # here" are different claims and only one of them is coverage. (#3692)
+        limitation = (limitation + " | " if limitation else "") + (
+            f"{len(incomplete)} of {len(analysable)} analysable target(s) did "
+            f"not finish, so absence of findings in them is UNKNOWN, not clean: "
+            + "; ".join(incomplete[:8]) + (" …" if len(incomplete) > 8 else "")
         )
     if solc_notes:
         limitation = (limitation + " | " if limitation else "") + (
@@ -4607,7 +4702,7 @@ def run_standard_static_analyzers(
             _log("slither not found, skipping")
 
         if which("aderyn"):
-            runs.append(run_aderyn(sol_root, output_dir=output_dir))
+            runs.append(run_aderyn(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("aderyn not found, skipping")
 

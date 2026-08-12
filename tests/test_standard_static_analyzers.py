@@ -333,6 +333,49 @@ class TestParseSlitherJson:
         assert findings[0].file == ""
         assert findings[0].line == 0
 
+    def test_an_elementless_detector_is_marked_project_level(self):
+        """`solc-version` has no file, and the row has to say so. (#3707)
+
+        Slither emits `elements: []` for "solc-0.4.18 is an outdated solc
+        version": the subject is the compilation unit. That reached `validate`
+        as `file: ""` and was reported as a finding with no location — three
+        errors on a live engagement over a detector that never had one. No
+        path may be fabricated, so the row carries the reason instead.
+        """
+        data = {"results": {"detectors": [{
+            "check": "solc-version", "impact": "Informational",
+            "confidence": "High", "elements": [],
+            "description": "solc-0.4.18 is an outdated solc version.",
+        }]}}
+        f = _parse_slither_json(json.dumps(data))[0]
+        assert f.projectLevel is True
+        assert f.file == ""
+        assert f.line == 0
+
+    def test_an_anchored_detector_is_not_marked_project_level(self):
+        data = {"results": {"detectors": [{
+            "check": "reentrancy-eth", "impact": "High", "confidence": "Medium",
+            "description": "Reentrancy in Vault.withdraw()",
+            "elements": [{"source_mapping": {
+                "filename_relative": "src/Vault.sol", "lines": [42]}}],
+        }]}}
+        assert _parse_slither_json(json.dumps(data))[0].projectLevel is False
+
+    def test_an_unreadable_source_mapping_is_not_laundered_as_project_level(self):
+        """`elements` present but unreadable is a LOST anchor, not an absent one.
+
+        The marker exempts a row from validate's empty-file error, so it must
+        only ever come from the tool saying it has no mapping — never from this
+        parser failing to read one it was given. (#3707)
+        """
+        data = {"results": {"detectors": [{
+            "check": "reentrancy-eth", "impact": "High", "confidence": "Medium",
+            "description": "d", "elements": [{"type": "function"}],
+        }]}}
+        f = _parse_slither_json(json.dumps(data))[0]
+        assert f.file == ""
+        assert f.projectLevel is False
+
     def test_list_format(self):
         data = [
             {"check": "test", "impact": "Low", "confidence": "High",
@@ -1024,6 +1067,74 @@ def _aderyn_writing(report: str, *, fails_on_pragma: bool = False):
     return _fake
 
 
+class TestAderynLeavesTheAuditedTreeClean:
+    """No producer may write into the target. (#3708)
+
+    `run_aderyn` pointed `--output` at `repo / "aderyn-report.json"` and never
+    removed it, so every run left a file inside the audited tree. The tree is
+    read-only evidence, and `git status --porcelain` over it is how a run
+    checks that no tool modified what it was measuring — one producer dirtying
+    it costs that check for every tool.
+    """
+
+    def _tree(self, root: Path) -> set[str]:
+        return {str(p.relative_to(root)) for p in root.rglob("*")}
+
+    def test_the_repo_is_byte_for_byte_unchanged_by_a_successful_run(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "A.sol").write_text("contract A {}")
+        before = self._tree(repo)
+
+        with patch(f"{MOD}.run", side_effect=_aderyn_writing(_ADERYN_REPORT)):
+            result = run_aderyn(repo, output_dir=tmp_path / "out")
+
+        assert len(result.findings) == 1, "the run must still parse its report"
+        assert self._tree(repo) == before
+        assert not (repo / "aderyn-report.json").exists()
+
+    def test_the_repo_stays_clean_with_no_output_dir(self, tmp_path: Path) -> None:
+        # `output_dir` is optional, so "write to the output dir instead" would
+        # not have covered this call shape.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        before = self._tree(repo)
+
+        with patch(f"{MOD}.run", side_effect=_aderyn_writing(_ADERYN_REPORT)):
+            result = run_aderyn(repo)
+
+        assert len(result.findings) == 1
+        assert self._tree(repo) == before
+
+    def test_the_report_is_kept_in_the_output_dir(self, tmp_path: Path) -> None:
+        # Not dirtying the tree must not mean losing the report: the durable
+        # copy is `raw/aderyn-report.txt`, where every other tool's output goes.
+        out = tmp_path / "out"
+        with patch(f"{MOD}.run", side_effect=_aderyn_writing(_ADERYN_REPORT)):
+            run_aderyn(tmp_path / "repo", output_dir=out)
+
+        assert (out / "raw" / "aderyn-report.txt").read_text() == _ADERYN_REPORT
+
+    def test_the_scratch_report_does_not_outlive_the_call(
+        self, tmp_path: Path,
+    ) -> None:
+        seen: list[Path] = []
+
+        def _fake(cmd, *a, **kw):
+            path = Path(cmd[cmd.index("--output") + 1])
+            seen.append(path)
+            path.write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            run_aderyn(tmp_path / "repo", output_dir=tmp_path / "out")
+
+        assert seen and tmp_path not in seen[0].parents
+        assert not seen[0].exists()
+
+
 class TestRunAderyn:
     def test_with_findings(self, tmp_path: Path):
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
@@ -1052,14 +1163,29 @@ class TestRunAderyn:
         assert "-x" in result.command
         assert m.call_count == 2
 
-    def test_stale_report_is_not_parsed_as_this_run(self, tmp_path: Path):
-        """A report left by an earlier run must not be attributed to this one."""
-        (tmp_path / "aderyn-report.json").write_text(_ADERYN_REPORT)
+    def test_a_previous_attempts_report_is_not_parsed_as_this_one(
+        self, tmp_path: Path,
+    ):
+        """A report from an earlier *attempt* must not be attributed to the run.
 
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout="", returncode=1)
+        The report now lands in a per-call scratch dir (#3708), so a file from
+        an earlier run cannot be reached at all; the retry loop is where a
+        stale report can still appear, and that is what the unlink guards.
+        """
+        calls: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            calls.append(list(cmd))
+            if len(calls) == 1:
+                # A report exists, and the run failed anyway on a pragma.
+                Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+                return _FakeResult(stdout=_ADERYN_PRAGMA_FAILURE, returncode=1)
+            return _FakeResult(stdout="unfixable", returncode=1)
+
+        with patch(f"{MOD}.run", side_effect=_fake):
             result = run_aderyn(tmp_path, output_dir=tmp_path)
 
+        assert len(calls) == 2
         assert result.findings == []
 
     def test_unfixable_failure_stops_retrying(self, tmp_path: Path):
@@ -1077,6 +1203,63 @@ class TestRunAderyn:
             result = run_aderyn(tmp_path, output_dir=tmp_path)
 
         assert result.findings == []
+
+    def test_out_of_scope_sources_never_reach_the_compilation_unit(
+        self, tmp_path: Path,
+    ):
+        """aderyn must be handed the in-scope list, like every sibling wrapper.
+
+        It builds ONE compilation unit under ONE solc, so any unbuildable
+        out-of-scope file aborts the run before a single detector executes and
+        the tool records 0 findings — indistinguishable from clean. On tcg-vault
+        a vendored mock with three SPDX headers (solc `Error (3716)`) cost all 88
+        detectors over the 20 in-scope files, while slither / wake / semgrep,
+        each of which IS handed the exclusion, ran on the same tree. The pragma
+        retry could not save it: that parser only knows solc's *wrong pragma*
+        diagnostic. (#3689)
+        """
+        seen: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            result = run_aderyn(
+                tmp_path,
+                ["contracts/Vault.sol", "contracts/libraries/Math.sol"],
+                output_dir=tmp_path,
+            )
+
+        assert "-i" in seen[0], "the in-scope list must reach aderyn"
+        assert seen[0][seen[0].index("-i") + 1] == (
+            "contracts/Vault.sol,contracts/libraries/Math.sol"
+        )
+        # The restriction is on the record, so the coverage claim stays honest.
+        assert result.pathFilters == [
+            "only: contracts/Vault.sol", "only: contracts/libraries/Math.sol",
+        ]
+
+    def test_an_empty_in_scope_list_scans_the_whole_tree(self, tmp_path: Path):
+        """No selector result must never mean "scan nothing".
+
+        `-i` with an empty fragment list would restrict aderyn to nothing at
+        all, turning a target this selector cannot resolve into a silent zero —
+        the failure the fix exists to prevent, inverted.
+        """
+        seen: list[list[str]] = []
+
+        def _fake(cmd, *a, **kw):
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_text(_ADERYN_REPORT)
+            return _FakeResult(stdout="ok")
+
+        with patch(f"{MOD}.run", side_effect=_fake):
+            result = run_aderyn(tmp_path, [], output_dir=tmp_path)
+
+        assert "-i" not in seen[0]
+        assert result.pathFilters == []
 
 
 class TestRunWake:
@@ -1678,6 +1861,88 @@ class TestMultiTargetRunStatus:
         with mock_patch(f"{MOD}.run", return_value=fake):
             run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
         assert run.status == "ok"
+
+
+class TestMythrilTimedOutTargetIsNotCounted:
+    """#3692: a target the process never finished was counted as analysed.
+
+    mythril emits its error as JSON on stdout, so a target that FAILED is
+    recognised by parsing it. A target killed by the wall clock emits nothing at
+    all, so `_mythril_fatal_error` returned "" and the file fell through both
+    the `fatal` and the `empty` branch into the analysed set. The artefact then
+    claimed `analysedTargets: 10 of 10` with an empty `coverageLimitation` for a
+    run where one contract was never symbolically executed -- the
+    attempts-as-successes overstatement #3416 removed from the compile path,
+    still live on the timeout path.
+    """
+
+    def _procs(self, results):
+        it = iter(results)
+        return lambda *a, **k: next(it)
+
+    def _timed_out(self):
+        proc = type("R", (), {"stdout": "", "stderr": "", "returncode": 124})()
+        proc.skipped_reason = "timed out after 600s"
+        return proc
+
+    def _clean(self):
+        return type(
+            "R", (), {"stdout": '{"issues": []}', "stderr": "", "returncode": 0},
+        )()
+
+    def test_the_unfinished_target_leaves_the_analysed_count(self, tmp_path: Path):
+        sol_files = ["src/A.sol", "src/B.sol", "src/C.sol"]
+        with mock_patch(f"{MOD}.run", side_effect=self._procs(
+                [self._clean(), self._clean(), self._timed_out()])):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert run.analysedTargets == 2
+        assert run.totalTargets == 3
+
+    def test_the_unfinished_target_is_named_in_the_limitation(self, tmp_path: Path):
+        sol_files = ["src/A.sol", "src/B.sol", "src/C.sol"]
+        with mock_patch(f"{MOD}.run", side_effect=self._procs(
+                [self._clean(), self._clean(), self._timed_out()])):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert "src/C.sol" in run.coverageLimitation
+        assert "UNKNOWN, not clean" in run.coverageLimitation
+
+    def test_a_partial_run_is_still_a_non_ok_row(self, tmp_path: Path):
+        """It stays `error`, so `recompute_degraded_tools` keeps listing it and
+        `coverageUnknownTools` keeps counting it. The ledger reads the partial
+        coverage off `analysedTargets < totalTargets`, not off the status."""
+        sol_files = ["src/A.sol", "src/B.sol", "src/C.sol"]
+        with mock_patch(f"{MOD}.run", side_effect=self._procs(
+                [self._clean(), self._clean(), self._timed_out()])):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert run.status == "error"
+
+    def test_every_target_unfinished_analyses_nothing(self, tmp_path: Path):
+        """The case that must keep blocking: no target finished, so the pass
+        decided nothing and `analysedTargets` must not be positive."""
+        sol_files = ["src/A.sol", "src/B.sol"]
+        with mock_patch(f"{MOD}.run", side_effect=self._procs(
+                [self._timed_out(), self._timed_out(),
+                 # the whole-project retry, which a wall clock cannot fix
+                 self._timed_out()])):
+            run = run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        assert run.status == "error"
+        assert run.analysedTargets == 0
+
+    def test_a_timeout_does_not_trigger_the_whole_project_retry(self, tmp_path: Path):
+        """#3416's retry exists for sources that only resolve as one compile
+        unit. Re-running the whole project cannot beat a wall clock -- it
+        doubles it -- so a timeout must not be filed as a compile failure."""
+        sol_files = ["src/A.sol", "src/B.sol"]
+        calls = []
+
+        def record(cmd, *a, **k):
+            calls.append(list(cmd))
+            return self._timed_out()
+
+        with mock_patch(f"{MOD}.run", side_effect=record):
+            run_mythril(tmp_path, sol_files, output_dir=tmp_path)
+        # One invocation per target and no third, whole-project one.
+        assert len(calls) == 2
 
 
 # ── Reentrancy Lock Scope Analysis (F8) ──────────────────────────────────
@@ -2923,6 +3188,31 @@ class TestOrchestratorSorobanDispatch:
                 m_aderyn.assert_not_called()
                 m_mythril.assert_not_called()
 
+    def test_aderyn_is_handed_the_in_scope_file_list(self, tmp_path: Path):
+        """The wiring half of #3689: the wrapper takes a list nobody passed it.
+
+        `run_aderyn(sol_root, output_dir=...)` left aderyn compiling the whole
+        tree — the one wrapper in this pass with no scope, on the one tool that
+        cannot survive an unbuildable file anywhere in it.
+        """
+        _write(tmp_path / "contracts" / "Vault.sol", "contract Vault { }")
+        _write(tmp_path / "contracts" / "test" / "Mock.sol", "contract Mock { }")
+
+        def _only_aderyn(name):
+            return "/usr/bin/aderyn" if name == "aderyn" else None
+
+        with patch(f"{MOD}.which", side_effect=_only_aderyn), \
+             patch(f"{MOD}.run_aderyn") as m_aderyn:
+            m_aderyn.return_value = StaticAnalysisRun(tool="aderyn")
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+
+        files = m_aderyn.call_args.args[1]
+        assert files == ["contracts/Vault.sol"], (
+            "aderyn must receive the sol_scope in-scope list, mocks excluded"
+        )
+
     def test_soroban_runs_rust_tools(self, tmp_path: Path):
         fp = {"framework": "soroban"}
         with patch(f"{MOD}.which", return_value="/usr/bin/fake"), \
@@ -3627,9 +3917,17 @@ class TestRunAderynDecodeDegrades:
         # The report was read with a bare `read_text()`, so one non-UTF-8 byte
         # raised UnicodeDecodeError out of the wrapper and aborted the whole
         # Phase 3.1 orchestrator instead of degrading to zero findings. (#2711)
-        (tmp_path / "aderyn-report.json").write_bytes(b'{"high_issues": \xff}')
-        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="", returncode=0)):
+        # The bytes go to the `--output` path the wrapper chose: since #3708
+        # that is a scratch dir, and seeding the repo root would make this test
+        # pass without ever reaching the decode.
+        def _fake(cmd, *a, **kw):
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(
+                b'{"high_issues": \xff}')
+            return _FakeResult(stdout="", returncode=0)
+
+        with patch(f"{MOD}.run", side_effect=_fake):
             result = run_aderyn(tmp_path, output_dir=tmp_path)
+        assert (tmp_path / "raw" / "aderyn-report.txt").is_file()
         assert result.tool == "aderyn"
         assert result.findings == []
 

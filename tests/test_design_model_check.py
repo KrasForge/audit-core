@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from audit_core.modelcheck import driver as _driver
 from audit_core.modelcheck.driver import ModelCheckResult
 from audit_core.phases.p2_threat_modeling import design_model_check as dmc
 
@@ -165,7 +166,15 @@ class TestRun:
     def test_no_checker_degrades_with_a_reason_and_still_ships(
         self, repo: Path, tmp_path: Path, monkeypatch,
     ):
+        # Both bindings, not just this module's. `dmc` imported
+        # `available_checker` by value, but the per-property results come from
+        # `driver.run_check`, which probes PATH again through the driver's own
+        # binding. Patching only `dmc`'s made the top-level status `skipped`
+        # while each individual result still shelled out to a real quint, so on
+        # a host that has quint installed the per-result `skippedReason` this
+        # test is about was absent and the test failed. (#2082 seam)
         monkeypatch.setattr(dmc, "available_checker", lambda: None)
+        monkeypatch.setattr(_driver, "available_checker", lambda: None)
         result = _run(repo, tmp_path / "out")
         assert result.status == "skipped"
         assert "no model checker" in result.skippedReason
@@ -203,6 +212,30 @@ class TestRun:
         result = dmc.run_design_model_check(repo, output_dir=tmp_path / "out")
         assert result.status == "skipped"
         assert result.modelSources["missingUpstream"]
+
+    def test_an_empty_model_is_a_refusal_even_with_a_checker_installed(
+        self, repo: Path, tmp_path: Path, monkeypatch,
+    ):
+        """0 state vars + 0 actions is never `run`, whatever is on PATH.
+
+        The regression this pins: `status` was `run` here, meaning the summary
+        line read "the design model check ran" and `violated: 0` next to it,
+        for a pass that asked no question at all. It only looked correct
+        because the no-checker-on-PATH branch masked it, so the same repo
+        reported `skipped` in a bare CI container and `run` on any machine with
+        quint installed. Pinning it with a checker forced present is the point
+        — the previous version of this assertion passed for the wrong reason.
+        (#3408)
+        """
+        monkeypatch.setattr(dmc, "available_checker", lambda: "quint")
+        monkeypatch.setattr(_driver, "available_checker", lambda: "quint")
+        result = dmc.run_design_model_check(repo, output_dir=tmp_path / "out")
+        assert result.status == "skipped"
+        assert "the extraction produced no model" in result.skippedReason
+        # The reason names the upstream that was missing, so the reader knows
+        # which producer to run rather than that "something" was absent.
+        assert result.modelSources["missingUpstream"]
+        assert "missing upstream artifact(s)" in result.skippedReason
 
     def test_artifact_is_json_serialisable(self, repo: Path, tmp_path: Path):
         json.dumps(_run(repo, tmp_path / "out").to_dict())

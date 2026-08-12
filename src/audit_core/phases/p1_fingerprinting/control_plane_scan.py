@@ -485,8 +485,21 @@ _AUTHORITY_WRITE_RE = re.compile(
     re.IGNORECASE)
 
 #: Value assigned or moved to a named recipient.
+#
+# The verb list used to hold only the *entry* half — `mint`/`_mint` but no
+# `burn`, `redeem` or `withdraw` — which made the pass see a vault's deposits
+# and not its exits. On TCGVaultStakingVault, `deposit(assets, receiver)` was
+# flagged because its body calls `super.mint(shares, receiver)`, while the
+# mirror-image `withdraw(assets, receiver, owner)` was silent because its body
+# delegates to `super.redeem(...)` and no verb here matched. Both are unguarded,
+# both hand value to a caller-chosen `receiver`, so the pass reported one shape
+# and hid its twin — and the exit side is exactly where allowance/ownership
+# confusion lives (`burnFrom`, `withdrawFrom`, `redeem(shares, to, owner)`).
+# The sibling `_VALUE_MOVE_RE` in `pause_coverage_scan` was symmetric all along.
+# (#3561)
 _VALUE_MOVE_RE = re.compile(
     r"\b(?:safeTransfer|transfer|transferFrom|safeTransferFrom|mint|_mint|"
+    r"burn|_burn|redeem|withdraw|_withdraw|"
     r"sendValue)\s*\(|\.call\s*\{")
 
 

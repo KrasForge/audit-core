@@ -27,6 +27,7 @@ from audit_core.phases.p5_dynamic_analysis.differential_harness import (
     find_ledger,
     generate_suite,
     parse_divergences,
+    parse_unattributed_failures,
     resolve_token_compat,
     run_differential,
     run_differential_harness,
@@ -494,6 +495,91 @@ class TestDivergenceParsing:
         assert parse_divergences("Suite result: ok. 3 passed; 0 failed") == []
 
 
+_FORGE_ALL_FAILED = """\
+Ran 3 tests for auditcore-p5/audit-core/Differential.t.sol:DifferentialTest
+[FAIL: ZeroAddress(); counterexample: calldata=0x542dc31a args=[9879 [9.8e3]]] \
+testDifferentialSeeded_fee_on_transfer_S_1(uint256) (runs: 0)
+[FAIL: ZeroAddress(); counterexample: calldata=0x24144db4 args=[1218 [1.2e3]]] \
+testDifferentialSeeded_no_return_S_1(uint256) (runs: 0)
+[FAIL: ZeroAddress()] testDifferentialSeeded_weird_decimals_S_1(uint256) (runs: 0)
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped
+"""
+_FORGE_REAL_DIVERGENCE = """\
+Ran 1 test for auditcore-p5/audit-core/Differential.t.sol:DifferentialTest
+[FAIL: AUDITCORE-DIVERGENCE no-return revert-parity in deposit: true != false] \
+testDifferential_no_return(uint256) (runs: 1)
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped
+"""
+
+
+class TestUnattributedFailures:
+    """A test that aborted in its own setup decided nothing. (#3690)
+
+    The generated constructor arguments are type-correct placeholders and
+    nothing checks the constructor accepts them, so a target that rejects
+    ``address(0)`` reverts both deployments and no comparison ever happens.
+    Foundry calls that ``[FAIL: ZeroAddress()]``, which carries no divergence
+    tag, and "forge ran and no tag appeared" was reported as ``no divergence``.
+    """
+
+    def test_a_setup_revert_is_not_a_divergence(self) -> None:
+        assert parse_divergences(_FORGE_ALL_FAILED) == []
+        failures = parse_unattributed_failures(_FORGE_ALL_FAILED)
+        assert len(failures) == 3
+        assert failures[0]["reason"] == "ZeroAddress()"
+        assert "UNDECIDED" in failures[0]["note"]
+
+    def test_a_real_divergence_is_never_counted_as_unattributed(self) -> None:
+        """Both come out of forge as `[FAIL: ...]`; only the tag separates
+        them, and mistaking one for the other loses a finding."""
+        assert parse_unattributed_failures(_FORGE_REAL_DIVERGENCE) == []
+        assert len(parse_divergences(_FORGE_REAL_DIVERGENCE)) == 1
+
+    def test_the_same_failure_reported_twice_counts_once(self) -> None:
+        """forge prints the failing tests again in its summary block."""
+        doubled = _FORGE_ALL_FAILED + _FORGE_ALL_FAILED
+        assert len(parse_unattributed_failures(doubled)) == 3
+
+    def test_an_all_failed_campaign_is_undecided_not_clean(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from audit_core.phases.p5_dynamic_analysis import differential_harness as dh
+
+        monkeypatch.setattr(
+            dh, "run_forge_suite",
+            lambda *a, **k: {
+                "tool": "forge test (differential)", "ran": True, "ok": True,
+                "skippedReason": "", "output": _FORGE_ALL_FAILED,
+                "divergences": [],
+            },
+        )
+        campaign = dh.run_differential(tmp_path)
+        assert campaign["ok"] is False
+        assert len(campaign["unattributedFailures"]) == 3
+        assert "UNDECIDED" in campaign["skippedReason"]
+
+    def test_the_verdict_says_not_decided(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from audit_core.phases.p5_dynamic_analysis import differential_harness as dh
+
+        monkeypatch.setattr(
+            dh, "run_forge_suite",
+            lambda *a, **k: {
+                "tool": "forge test (differential)", "ran": True, "ok": True,
+                "skippedReason": "", "output": _FORGE_ALL_FAILED,
+                "divergences": [],
+            },
+        )
+        result = dh.run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/Unsafe.sol",
+            source_text=UNSAFE, execute=True,
+        )
+        assert result["summary"]["verdict"].startswith("not decided")
+        assert result["summary"]["unattributedFailureCount"] == 3
+        assert result["summary"]["divergenceCount"] == 0
+
+
 class TestHonestDegradation:
     def test_absent_suite_is_not_run_not_clean(self, tmp_path: Path) -> None:
         result = run_differential(tmp_path)
@@ -513,6 +599,110 @@ class TestHonestDegradation:
         )
         assert result["summary"]["verdict"] == "not run: result unknown, NOT clean"
         assert result["summary"]["divergenceCount"] == 0
+
+
+CTOR_ONLY = """\
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.27;
+
+contract CtorVault {
+    mapping(address => uint256) public credited;
+    address public underlying;
+
+    constructor(address vault_, address underlying_) {
+        if (vault_ == address(0)) revert();
+        underlying = underlying_;
+    }
+
+    function poke() external { credited[msg.sender] += 1; }
+}
+"""
+CTOR_SEED = {
+    "id": "S-11", "title": "poke once", "sourceArtifact": "attack-trees.json",
+    "steps": [{"function": "poke", "fromStep": "call poke",
+               "signature": "poke()"}],
+}
+
+
+class TestConstructorInjectionEmitsCompilableSolidity:
+    """A constructor injection resolves no function to drive. (#3689)
+
+    ``find_injection`` returns that ``Injection`` with ``function`` and
+    ``signature`` empty, and the emitter interpolated both anyway, shipping
+    ``abi.encodeWithSignature("", )`` — ``Error (6933): Expected primary
+    expression`` — into the target's own Foundry test tree under
+    ``generated: true``, which failed ``forge build`` for the entire repo.
+    """
+
+    def _suite(self, seeds: list[dict] | None) -> str:
+        inj = find_injection(CTOR_ONLY)
+        assert inj is not None and inj.kind == "constructor"
+        return generate_suite(
+            target_contract="CtorVault", import_path="src/CtorVault.sol",
+            injection=inj, dimensions=["no-return"], source_text=CTOR_ONLY,
+            seeds=seeds,
+        )
+
+    def test_never_emits_an_empty_signature_or_a_dangling_comma(self) -> None:
+        suite = self._suite([CTOR_SEED])
+        assert 'abi.encodeWithSignature("", )' not in suite
+        assert 'abi.encodeWithSignature("")' not in suite
+        assert '", )' not in suite
+
+    def test_a_zero_argument_seed_step_encodes_without_a_comma(self) -> None:
+        assert 'abi.encodeWithSignature("poke()")' in self._suite([CTOR_SEED])
+
+    def test_no_assertion_trails_off_with_an_empty_function_name(self) -> None:
+        suite = self._suite([CTOR_SEED])
+        assert 'revert-parity in "' not in suite
+        assert "revert-parity in poke" in suite
+
+    def test_the_seed_sequence_carries_the_differential(self) -> None:
+        """The token varies at construction, so the prelude IS the comparison."""
+        suite = self._suite([CTOR_SEED])
+        assert "testDifferentialSeeded_no_return_S_11" in suite
+        # and no undriven single-call test, which would assert nothing at all
+        assert "testDifferential_no_return(" not in suite
+
+    def test_unseeded_constructor_injection_generates_nothing_and_says_why(
+        self, tmp_path: Path,
+    ) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="CtorVault",
+            import_path="src/CtorVault.sol", source_text=CTOR_ONLY,
+            execute=False,
+        )
+        assert result["generated"] is False
+        assert not (tmp_path / "test" / "audit-core" / "Differential.t.sol").exists()
+        assert "CONSTRUCTION" in result["skippedReason"]
+        assert "UNDECIDED" in result["skippedReason"]
+        assert result["summary"]["verdict"] == "not run: result unknown, NOT clean"
+
+    def test_a_constructor_run_says_the_call_oracles_are_not_asserted(
+        self, tmp_path: Path,
+    ) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="CtorVault",
+            import_path="src/CtorVault.sol", source_text=CTOR_ONLY,
+            seeds={"seeds": [CTOR_SEED]}, execute=False,
+        )
+        assert result["generated"] is True
+        assert "CONSTRUCTION" in result["injectedCall"]
+        assert "NOT asserted" in result["injectedCall"]
+
+    def test_a_parameter_injection_still_drives_its_call(
+        self, tmp_path: Path,
+    ) -> None:
+        """The fix must not disarm the ordinary path it does not apply to."""
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault",
+            import_path="src/Unsafe.sol", source_text=UNSAFE, execute=False,
+        )
+        assert result["generated"] is True
+        assert result["injectedCall"].startswith("deposit(address,uint256)")
+        suite = (tmp_path / "test" / "audit-core" / "Differential.t.sol").read_text()
+        assert 'abi.encodeWithSignature("deposit(address,uint256)", ' in suite
+        assert "testDifferential_no_return(" in suite
 
 
 # ── end-to-end, needs Foundry ───────────────────────────────────────────

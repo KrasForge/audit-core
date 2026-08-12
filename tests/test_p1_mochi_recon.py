@@ -242,6 +242,33 @@ class TestMissingAuth:
                "returns (bool) { return isVault[a]; } }")
         assert evm_missing_auth_functions(src) == []
 
+    def test_a_vault_exit_is_the_same_shape_as_its_entry(self):
+        """The verb list held `mint` but not `redeem`/`withdraw`, so an ERC-4626
+        vault that delegates to `super.*` was reported on its deposit side and
+        silent on the mirror-image withdraw — the half where allowance and
+        ownership confusion lives. Both hand value to a caller-chosen
+        `receiver`; the pass must not report one and hide its twin."""
+        src = ("contract V {\n"
+               "  function deposit(uint256 a, address receiver) public returns (uint256) {\n"
+               "    uint256 s = _sharesFor(receiver); super.mint(s, receiver); return s; }\n"
+               "  function withdraw(uint256 a, address receiver, address owner)\n"
+               "      public returns (uint256) {\n"
+               "    uint256 s = balanceOf(owner); return super.redeem(s, receiver, owner); }\n"
+               "}")
+        assert evm_missing_auth_functions(src) == ["deposit", "withdraw"]
+
+    def test_an_exit_to_msg_sender_stays_the_safe_shape(self):
+        """Widening the verb list must not cost the caller-chosen-recipient
+        anchor: an exit that can only pay `msg.sender` names no address param."""
+        src = ("contract V { function exit(uint256 s) public returns (uint256) {\n"
+               "  return super.redeem(s, msg.sender, msg.sender); } }")
+        assert evm_missing_auth_functions(src) == []
+
+    def test_burn_from_a_caller_named_owner_is_found(self):
+        src = ("contract T { function burnFrom(address account, uint256 amt) public {\n"
+               "  _spend(account, amt); _burn(account, amt); } }")
+        assert evm_missing_auth_functions(src) == ["burnFrom"]
+
 
 # ── #3562 — two tools, byte-identical returns ──────────────────────────
 

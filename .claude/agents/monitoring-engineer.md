@@ -33,6 +33,10 @@ Fan out to the Phase 10 specialists, then consolidate into `monitoring.json`:
 - `ir-runbook-engineer` — pause drill, escalation tree, war-room, on-chain response playbook
 - `reaudit-trigger-analyst` — diff-detection against baseline + change→re-scope classification
 
+**You MUST spawn every specialist listed above using the Agent tool.** Launch all independent specialists in parallel by issuing multiple Agent tool calls in a single message. Use `subagent_type` to select each one (e.g. `subagent_type: "ir-runbook-engineer"`). Do NOT run a specialist's tools yourself unless the Agent tool is unavailable or the specialist fails. After all specialists return, consolidate into `monitoring.json` yourself.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p10", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 The full Phase 10 playbook is in `docs/phases.md`.
 
 ## Phases run in order

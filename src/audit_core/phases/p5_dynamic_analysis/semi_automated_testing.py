@@ -21,6 +21,7 @@ import copy
 import json
 import re
 import textwrap
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,9 @@ from audit_core.models import (
 )
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
+)
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    abi_entries_from_source,
 )
 from audit_core.runner import (
     CRYTIC_COMPILE,
@@ -109,29 +113,145 @@ _INVARIANT_CHECK_TEMPLATE_RS = textwrap.dedent("""\
 
 _HANDLER_TEMPLATE = textwrap.dedent("""\
     // SPDX-License-Identifier: MIT
-    // Auto-generated handler scaffold for {contract}
+    // Auto-generated handler for {contract}, by audit-core 5B.1.
+    //
+    // Standalone by construction: it declares its own interface to the target
+    // instead of importing the target's source, because this file is written
+    // into the audit-output tree and no import path from there back into the
+    // repo is guaranteed to resolve. Copy it into the project's test directory
+    // and hand the constructor the deployed addresses.
     pragma solidity ^0.8.0;
 
     import "forge-std/Test.sol";
 
+    {structs}interface {iface} {{
+    {iface_fns}
+    }}
+
+    interface IERC20Like {{
+        function balanceOf(address account) external view returns (uint256);
+        function transfer(address to, uint256 amount) external returns (bool);
+    }}
+
     contract Handler_{safe_name} is Test {{
         // ── Target ──
         // {contract}
+        {iface} public target;
+        // The ERC-20 the target holds or accounts in. It is the counterparty
+        // for the donation move below. Left unset, that move records itself as
+        // skipped rather than pretending to have run.
+        IERC20Like public asset;
+        address[] public actors;
 
         // ── Ghost Variables ──
         uint256 public ghost_sumDeposits;
         uint256 public ghost_sumWithdrawals;
 
-    {structs}
+        // ── Action-space accounting ──
+        // A campaign whose calls almost all revert passes vacuously: it reports
+        // no violation because it never reached the state that has one. These
+        // counters are what let the suite report that instead of hiding it.
+        uint256 public ghost_calls;
+        uint256 public ghost_committed;
+        uint256 public ghost_reverts;
+        uint256 public ghost_skippedMoves;
+
+        constructor(address target_, address asset_) {{
+            target = {iface}(target_);
+            asset = IERC20Like(asset_);
+            actors.push(address(0xA11CE));
+            actors.push(address(0xB0B));
+            actors.push(address(0xCAFE));
+        }}
+
+        /// @notice Reverted calls per 10_000 driven calls. Near 10_000 means the
+        /// campaign explored almost nothing, whatever its violation count says.
+        function revertRateBps() public view returns (uint256) {{
+            return ghost_calls == 0 ? 0 : (ghost_reverts * 10000) / ghost_calls;
+        }}
+
+        function _actor(uint256 seed) internal view returns (address) {{
+            return actors[seed % actors.length];
+        }}
+
+        /// @dev Cap an amount at what the actor can actually move, so a call
+        /// fails on the protocol's own logic rather than on an unfundable
+        /// balance. Fund the actors in the suite's setUp for this to bite.
+        function _capAmount(address actor_, uint256 x)
+            internal view returns (uint256)
+        {{
+            if (address(asset) == address(0)) {{
+                return x % 1e24;
+            }}
+            uint256 bal = asset.balanceOf(actor_);
+            return bal == 0 ? 0 : x % (bal + 1);
+        }}
+
     {handlers}
+    {moves}
     {invariant_checks}
     }}
 """)
 
-_HANDLER_FN_TEMPLATE = textwrap.dedent("""\
-        function handler_{fn_name}({params}) external {{
-            // TODO: tune bound() ranges to realistic values
-            // {fn_sig}
+#: Parameter names that would shadow the handler's own state or helpers. A
+#: parameter named ``actors`` shadowed the actor array the very next line
+#: indexes, which is a compile error at best and the wrong array at worst, so a
+#: colliding ABI name is suffixed rather than emitted verbatim.
+_RESERVED_PARAM_NAMES = frozenset({
+    "target", "asset", "actors", "actor", "actorSeed", "vm", "bound",
+    "ghost_calls", "ghost_committed", "ghost_reverts", "ghost_skippedMoves",
+    "ghost_sumDeposits", "ghost_sumWithdrawals",
+})
+
+#: A parameter that denominates *value*. Bounding one of these to what the actor
+#: can actually move is the difference between a campaign that transacts and one
+#: that reverts on the first `transferFrom`; a run on the reported target logged
+#: a 92% revert rate, which is a suite exploring almost nothing. (#3717)
+_AMOUNT_PARAM_RE = re.compile(
+    r"amount|assets|shares|value|wad|qty|quantity|tokens|deposit|stake",
+    re.IGNORECASE,
+)
+
+#: The unsolicited ERC-20 transfer *into* the target. It is not a function of
+#: the target, so no ABI-derived action can ever reach it — and on the run this
+#: was written for, two of the three real findings needed exactly this move
+#: while a 13-action hand-built handler that lacked it searched 12,288 calls and
+#: found nothing. A vault that prices shares off `balanceOf(address(this))` is
+#: broken by a donation and by nothing else in its own ABI. (#3717)
+_DONATE_ASSET_TEMPLATE = textwrap.dedent("""\
+        /// @notice Adversarial move: donate the asset straight into the target,
+        /// bypassing its accounting entry points entirely.
+        function donateAsset(uint256 actorSeed, uint256 amount) external {{
+            if (address(asset) == address(0)) {{
+                ghost_skippedMoves++;
+                return;
+            }}
+            address actor = _actor(actorSeed);
+            amount = _capAmount(actor, amount);
+            ghost_calls++;
+            vm.prank(actor);
+            try asset.transfer(address(target), amount) {{
+                ghost_committed++;
+            }} catch {{
+                ghost_reverts++;
+            }}
+        }}
+""")
+
+_DONATE_ETH_TEMPLATE = textwrap.dedent("""\
+        /// @notice Adversarial move: a bare ETH send into the target, which its
+        /// receive/fallback accepts without any accounting entry point running.
+        function donateEth(uint256 actorSeed, uint256 amount) external {{
+            address actor = _actor(actorSeed);
+            amount = amount % (actor.balance + 1);
+            ghost_calls++;
+            vm.prank(actor);
+            (bool ok, ) = address(target).call{{value: amount}}("");
+            if (ok) {{
+                ghost_committed++;
+            }} else {{
+                ghost_reverts++;
+            }}
         }}
 """)
 
@@ -320,24 +440,211 @@ def _struct_declarations(structs: dict[str, list[tuple[str, str]]]) -> str:
     return "\n".join(out) + "\n"
 
 
-def generate_handler_scaffold(
+def _indent(block: str, prefix: str = "    ") -> str:
+    """Indent a generated member block into the contract body."""
+    return textwrap.indent(block, prefix, lambda line: bool(line.strip()))
+
+
+def _param_ident(inp: dict, index: int) -> str:
+    """The handler's parameter name for one ABI input, collision-guarded."""
+    name = _safe_ident(inp.get("name", "") or f"arg{index}")
+    if not name or name in _RESERVED_PARAM_NAMES or name[0].isdigit():
+        return f"{name or 'arg'}_p{index}"
+    return name
+
+
+def _iface_param(inp: dict, index: int) -> str:
+    """One parameter of the target *interface* declaration: type + location.
+
+    Name-less on purpose: the interface is a call shape, and an ABI parameter
+    name is arbitrary enough to be a reserved word.
+    """
+    return _sol_param(inp, index).rsplit(" ", 1)[0]
+
+
+def _handler_param(inp: dict, index: int) -> str:
+    """One parameter of the handler's own function: type, location, safe name.
+
+    The name has to come from :func:`_param_ident`, not from ``_sol_param``'s
+    raw ABI name: the two disagreed for a parameter called ``target`` or
+    ``actors``, so the declaration kept the colliding name while the body used
+    the guarded one and the file did not compile at all. (#3717)
+    """
+    return f"{_iface_param(inp, index)} {_param_ident(inp, index)}"
+
+
+def _call_arg(inp: dict, index: int) -> str:
+    """The expression the handler passes for one parameter.
+
+    An ``address`` argument is drawn from the shared actor set through its own
+    fuzzed value rather than passed raw: an arbitrary fuzzed address is a
+    counterparty with no balance, no approval and no position, so the call
+    reverts or does nothing, while ``A transfers to B`` / ``A liquidates B``
+    — the states multi-actor accounting bugs live in — are unreachable. The
+    fuzzer still chooses *which* actor. (mirrors the 5B handler, #1144)
+    """
+    name = _param_ident(inp, index)
+    if (inp.get("type") or "").strip() in ("address", "address payable"):
+        return f"_actor(uint256(uint160({name})))"
+    return name
+
+
+def _prep_line(inp: dict, index: int) -> str:
+    """The bounding statement for one parameter, or ``""``.
+
+    Only ``uint256``/``uint`` is bounded: a narrower ``uintN`` is already
+    bounded by its own width, and forge-std's ``bound`` returns ``uint256``,
+    so assigning it back into a narrower type is an illegal implicit narrowing.
+    """
+    abi_type = (inp.get("type") or "").strip()
+    if abi_type not in ("uint", "uint256"):
+        return ""
+    name = _param_ident(inp, index)
+    if _AMOUNT_PARAM_RE.search(inp.get("name", "") or ""):
+        return f"        {name} = _capAmount(actor, {name});"
+    return f"        {name} = {name} % 1e24;"
+
+
+def _handler_action(fn: dict, action_name: str) -> str:
+    """One driving action: bound the inputs, prank an actor, call the target.
+
+    The body used to be two comment lines and a ``// TODO``, so the generated
+    handler declared an action space and drove none of it. Every campaign built
+    on it searched nothing and reported zero violations, which reads as evidence
+    of correctness. (#3717)
+    """
+    inputs = fn.get("inputs") or []
+    params = "".join(f", {_handler_param(inp, i)}" for i, inp in enumerate(inputs))
+    args = ", ".join(_call_arg(inp, i) for i, inp in enumerate(inputs))
+    prep = [line for line in (_prep_line(inp, i) for i, inp in enumerate(inputs)) if line]
+    value = ""
+    if (fn.get("stateMutability") or fn.get("mutability") or "") == "payable":
+        # A payable entry point called with no `{value: …}` never moves ETH, so
+        # every native-balance property holds trivially. (#2302)
+        params += ", uint256 msgValue"
+        prep.append("        msgValue = msgValue % (actor.balance + 1);")
+        value = "{value: msgValue}"
+    lines = [
+        f"// {_one_line(_build_fn_sig(fn))}",
+        f"function {action_name}(uint256 actorSeed{params}) external {{",
+        "    address actor = _actor(actorSeed);",
+    ]
+    lines += [line[4:] for line in prep]
+    lines += [
+        "    ghost_calls++;",
+        "    vm.prank(actor);",
+        f"    try target.{fn.get('name', '')}{value}({args}) {{",
+        "        ghost_committed++;",
+        "    } catch {",
+        "        ghost_reverts++;",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class HandlerBuild:
+    """A generated handler plus what it can and cannot reach. (#3717)"""
+
+    code: str = ""
+    #: Names of the handler functions actually wired — the action space.
+    actions: list[str] = field(default_factory=list)
+    #: Target signatures those actions drive.
+    covered: list[str] = field(default_factory=list)
+    #: ``{"signature", "reason"}`` for an entry point left undriven.
+    unreachable: list[dict] = field(default_factory=list)
+    #: Adversarial moves wired that are not functions of the target at all.
+    moves: list[str] = field(default_factory=list)
+    #: ``{"move", "reason"}`` for one deliberately not wired. A named absence.
+    absentMoves: list[dict] = field(default_factory=list)
+
+
+def build_handler_scaffold(
     contract_name: str,
     abi: list[dict],
     invariant_ids: list[dict],
-) -> str:
-    """Generate a Solidity handler scaffold for a single contract."""
+    *,
+    holds_erc20: bool = False,
+    accepts_eth: bool = False,
+    hook_bearing: bool = False,
+    unreachable: list[dict] | None = None,
+) -> HandlerBuild:
+    """Emit a handler that drives *contract_name*, and report what it reaches.
+
+    *holds_erc20* / *accepts_eth* / *hook_bearing* describe the target's shape
+    and decide the moves that are **not** in its ABI: an unsolicited ERC-20
+    transfer in, a bare ETH send, a re-entrant callback. Each one it does not
+    wire is recorded with the reason, because an unnamed absence reads as
+    tested. (#3717)
+    """
     funcs = _extract_functions_from_abi(abi)
-    handler_blocks = []
     structs: dict[str, list[tuple[str, str]]] = {}
+    iface_fns: list[str] = []
+    action_blocks: list[str] = []
+    actions: list[str] = []
+    covered: list[str] = []
+    seen_actions: set[str] = set()
+    seen_iface: set[tuple[str, str]] = set()
+
     for fn in funcs:
-        fn_name = _safe_ident(fn.get("name", "unknown"))
-        fn_sig = _one_line(_build_fn_sig(fn))
+        name = str(fn.get("name", "") or "")
+        if not name or not name.isidentifier():
+            continue
         inputs = fn.get("inputs") or []
         _collect_tuple_structs(inputs, structs)
-        params = ", ".join(_sol_param(inp, i) for i, inp in enumerate(inputs))
-        handler_blocks.append(
-            _HANDLER_FN_TEMPLATE.format(fn_name=fn_name, fn_sig=fn_sig, params=params)
-        )
+        iface_params = ", ".join(_iface_param(inp, i) for i, inp in enumerate(inputs))
+        key = (name, iface_params)
+        if key not in seen_iface:
+            seen_iface.add(key)
+            mutability = fn.get("stateMutability") or fn.get("mutability") or ""
+            payable = " payable" if mutability == "payable" else ""
+            iface_fns.append(
+                f"    function {name}({iface_params}) external{payable};")
+        # Overloads share a name, so the driving action is disambiguated while
+        # the call keeps the real one — Solidity resolves it by argument type.
+        action = _uniquify(f"handler_{_safe_ident(name)}", seen_actions)
+        action_blocks.append(_handler_action(fn, action))
+        actions.append(action)
+        covered.append(_one_line(_build_fn_sig(fn)))
+
+    moves: list[str] = []
+    absent: list[dict] = []
+    move_blocks: list[str] = []
+    if holds_erc20:
+        move_blocks.append(_DONATE_ASSET_TEMPLATE.format())
+        moves.append("donateAsset")
+        actions.append("donateAsset")
+    else:
+        absent.append({
+            "move": "erc20-donation",
+            "reason": (
+                "the target's source shows no ERC-20 balance it holds or "
+                "accounts in, so a donation has nothing to donate"
+            ),
+        })
+    if accepts_eth:
+        move_blocks.append(_DONATE_ETH_TEMPLATE.format())
+        moves.append("donateEth")
+        actions.append("donateEth")
+    else:
+        absent.append({
+            "move": "native-eth-donation",
+            "reason": (
+                "the target declares no receive() and no payable fallback(), "
+                "so a bare ETH send reverts and is not a reachable move"
+            ),
+        })
+    absent.append({
+        "move": "callback-reentry",
+        "reason": (
+            "a re-entrant callback needs a hostile token/receiver contract, "
+            "which a standalone handler cannot declare; use the 5B.3 "
+            "adversarial mocks and re-enter from there"
+            + ("" if hook_bearing else
+               " (no hook-bearing token standard was detected on this target)")
+        ),
+    })
 
     inv_blocks = []
     seen_inv: set[str] = set()
@@ -349,13 +656,149 @@ def generate_handler_scaffold(
         )
 
     safe_name = _safe_ident(contract_name)
-    return _HANDLER_TEMPLATE.format(
+    code = _HANDLER_TEMPLATE.format(
         contract=contract_name,
         safe_name=safe_name,
+        iface=f"ITarget_{safe_name}",
+        iface_fns="\n".join(iface_fns) if iface_fns
+        else "    // (no state-changing entry point could be derived)",
         structs=_struct_declarations(structs),
-        handlers="\n".join(handler_blocks),
-        invariant_checks="\n".join(inv_blocks),
+        handlers=_indent("\n".join(action_blocks)),
+        moves=_indent("\n".join(move_blocks)),
+        invariant_checks=_indent("\n".join(inv_blocks)),
     )
+    return HandlerBuild(
+        code=code, actions=actions, covered=covered,
+        unreachable=list(unreachable or []), moves=moves, absentMoves=absent,
+    )
+
+
+def generate_handler_scaffold(
+    contract_name: str,
+    abi: list[dict],
+    invariant_ids: list[dict],
+) -> str:
+    """The handler source for a single contract (see :func:`build_handler_scaffold`)."""
+    return build_handler_scaffold(contract_name, abi, invariant_ids).code
+
+
+#: Directories that hold *build output* or vendored code, never a contract of
+#: the target. p1 walks `artifacts/` when it scores test coverage, so its
+#: attack surface carries entries like ``artifacts/contracts/Token.sol`` — a
+#: Hardhat output *directory* full of JSON, not a contract. Three of the ten
+#: scaffolds on the reported run pointed at one. (#3717)
+_NON_SOURCE_DIRS = frozenset({
+    "artifacts", "artifacts-zk", "out", "forge-out", "cache", "build",
+    "typechain", "typechain-types", "node_modules", ".git", "coverage",
+})
+
+
+def _solidity_sources(repo: Path) -> list[Path]:
+    """The repo's own ``.sol`` files, excluding build output and vendored code.
+
+    ``test``/``tests`` are deliberately NOT excluded: a target whose contracts
+    live under ``test/`` is a real shape, and filtering on the path segment has
+    silently zeroed whole phases before.
+    """
+    out: list[Path] = []
+    for path in sorted(repo.rglob("*.sol")):
+        try:
+            parts = path.relative_to(repo).parts
+        except ValueError:
+            parts = path.parts
+        if any(seg.lower() in _NON_SOURCE_DIRS for seg in parts[:-1]):
+            continue
+        out.append(path)
+    return out
+
+
+def resolve_target_source(
+    repo: Path, target: str, sources: list[Path] | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve an attack-surface target to a contract source, or say why not.
+
+    An ``attackSurface`` entry's ``target`` is whatever p1 found worth attacking:
+    usually a source path, sometimes a Hardhat build-output path, and sometimes
+    not a file at all (``trust-boundaries`` — a surface, not a contract). 5B.1
+    used the string verbatim as a contract name, so it emitted
+    ``Handler_trust_boundaries.t.sol`` and ``Handler_artifacts_contracts_..._sol``
+    for things that have no functions to drive, and the emptiness was
+    indistinguishable from a contract whose ABI simply had not been recovered.
+    Returns ``(path, "")`` or ``(None, reason)``. (#3717)
+    """
+    text = str(target or "").strip()
+    if not text:
+        return None, "the attack-surface entry names no target"
+    if sources is None:
+        sources = _solidity_sources(repo)
+
+    parts = Path(text).parts
+    build_dir = next(
+        (seg for seg in parts[:-1] if seg.lower() in _NON_SOURCE_DIRS), "")
+    if build_dir:
+        return None, (
+            f"'{text}' is under '{build_dir}/', which holds build output or "
+            f"vendored code rather than a contract of the target"
+        )
+
+    if text.endswith(".sol"):
+        candidate = repo / text
+        if candidate.is_file():
+            return candidate, ""
+        by_path = [p for p in sources if p.as_posix().endswith("/" + text)]
+        if by_path:
+            return by_path[0], ""
+        stem_matches = [p for p in sources if p.name == Path(text).name]
+        if len(stem_matches) == 1:
+            return stem_matches[0], ""
+        return None, (
+            f"'{text}' does not resolve to a Solidity source file in the repo"
+            if not stem_matches else
+            f"'{text}' is ambiguous: {len(stem_matches)} files share that name"
+        )
+
+    # A bare name: a contract declaration somewhere in the tree, or nothing.
+    for path in sources:
+        try:
+            body = path.read_text(errors="replace")
+        except OSError:
+            continue
+        if re.search(rf"\b(?:abstract\s+contract|contract)\s+{re.escape(text)}\b", body):
+            return path, ""
+    return None, (
+        f"'{text}' is not a path to a Solidity file and no contract of that "
+        f"name is declared in the repo, so it names no drivable surface"
+    )
+
+
+#: An ERC-20 *held* by the target: a member call of an ERC-20 method on some
+#: other address. Evidence, not a naming convention — a contract that merely
+#: declares `transfer`/`balanceOf` is a token, not a token holder.
+#: A bare ``.transfer(x)`` is the *native* send (one argument) and says nothing
+#: about an ERC-20 — ``payable(to).transfer(amount)`` and
+#: ``msg.sender.transfer(amount)`` are the common shapes — so the ERC-20 form is
+#: recognised by its second argument. The rest are ERC-20-only member names.
+_HOLDS_ERC20_RE = re.compile(
+    r"\.\s*(?:transferFrom|balanceOf|safeTransfer|safeTransferFrom)\s*\("
+    r"|\.\s*transfer\s*\([^()]*,",
+)
+_ACCEPTS_ETH_RE = re.compile(
+    r"\breceive\s*\(\s*\)\s*external\s+payable|\bfallback\s*\([^)]*\)[^{;]*\bpayable\b")
+#: Token standards whose transfer runs a callback in the counterparty, which is
+#: what makes re-entry a move rather than a theory.
+_HOOK_ERCS = ("777", "1363", "1155", "721")
+
+
+def _target_shape(source_text: str, fingerprint: dict | None = None) -> dict:
+    """Which non-ABI adversarial moves this target admits. (#3717)"""
+    ercs = " ".join(
+        str(e) for e in ((fingerprint or {}).get("ercs")
+                         or (fingerprint or {}).get("standards") or []))
+    return {
+        "holds_erc20": bool(_HOLDS_ERC20_RE.search(source_text)),
+        "accepts_eth": bool(_ACCEPTS_ETH_RE.search(source_text)),
+        "hook_bearing": any(n in ercs for n in _HOOK_ERCS),
+    }
 
 
 def _collect_invariants_for_contract(
@@ -513,6 +956,7 @@ def run_handler_scaffolding(
             if isinstance(abi_fp, dict) and abi_fp.get("recoveredABI"):
                 top_risk.append(abi_fp)
 
+    sources = _solidity_sources(repo)
     seen_names: set[str] = set()
     for contract in top_risk:
         if not isinstance(contract, dict):
@@ -529,7 +973,23 @@ def run_handler_scaffolding(
             or abi_by_name.get(name)
             or []
         )
-        fn_sigs = [_build_fn_sig(fn) for fn in _extract_functions_from_abi(abi)]
+
+        # No recovered ABI is the ORDINARY case (a source-only audit), and the
+        # target's own source carries the same surface. Reading it is what makes
+        # the handler drive anything at all. (#3717)
+        unreachable: list[dict] = []
+        shape = {"holds_erc20": False, "accepts_eth": False, "hook_bearing": False}
+        reject = ""
+        if not abi:
+            path, reject = resolve_target_source(repo, name, sources)
+            if path is not None:
+                source_text = path.read_text(errors="replace")
+                surface = abi_entries_from_source(source_text)
+                abi = surface.entries
+                unreachable = surface.unreachable
+                shape = _target_shape(source_text, fingerprint)
+                name = surface.contract or name
+                reject = ""
 
         invs = _collect_invariants_for_contract(name, invariants_json)
         inv_descs = [inv.get("description", "") or inv.get("id", "") for inv in invs]
@@ -538,7 +998,31 @@ def run_handler_scaffolding(
         # them never collide on the same Handler_<name>.t.sol file — which would
         # silently overwrite the first scaffold on disk. (#1810)
         unique_name = _uniquify(name, seen_names)
-        scaffold_code = generate_handler_scaffold(unique_name, abi, invs)
+
+        # A target with no drivable surface gets an honest empty result carrying
+        # the reason, not a scaffold file that declares an action space of zero.
+        if reject or not abi:
+            scaffolds.append(HandlerScaffold(
+                contract=unique_name,
+                invariants=inv_descs,
+                status="skipped",
+                skippedReason=reject or (
+                    f"'{unique_name}' resolves to a contract with no external "
+                    f"state-changing function, so there is nothing to drive"
+                ),
+                unreachableEntrypoints=unreachable,
+            ))
+            _log(f"no drivable surface for {unique_name}: "
+                 f"{reject or 'no state-changing entry point'}")
+            continue
+
+        build = build_handler_scaffold(
+            unique_name, abi, invs,
+            holds_erc20=bool(shape["holds_erc20"]),
+            accepts_eth=bool(shape["accepts_eth"]),
+            hook_bearing=bool(shape["hook_bearing"]),
+            unreachable=unreachable,
+        )
         safe_name = _safe_ident(unique_name)
         filename = f"Handler_{safe_name}.t.sol"
 
@@ -546,8 +1030,9 @@ def run_handler_scaffolding(
             scaffold_dir = output_dir / "handlers"
             scaffold_dir.mkdir(parents=True, exist_ok=True)
             scaffold_path = scaffold_dir / filename
-            scaffold_path.write_text(scaffold_code)
-            _log(f"wrote handler scaffold: {filename}")
+            scaffold_path.write_text(build.code)
+            _log(f"wrote handler scaffold: {filename} "
+                 f"({len(build.actions)} actions)")
             path_str = str(scaffold_path)
         else:
             path_str = filename
@@ -555,10 +1040,14 @@ def run_handler_scaffolding(
         scaffolds.append(
             HandlerScaffold(
                 contract=unique_name,
-                functions=fn_sigs,
+                functions=build.covered,
                 invariants=inv_descs,
                 scaffoldPath=path_str,
                 status="generated",
+                actions=build.actions,
+                unreachableEntrypoints=build.unreachable,
+                adversarialMoves=build.moves,
+                absentAdversarialMoves=build.absentMoves,
             )
         )
 
@@ -695,6 +1184,100 @@ def _harness_coverage(harness_paths: list[str], triaged: list) -> dict:
     }
 
 
+def _action_coverage(scaffolds: list[HandlerScaffold]) -> dict:
+    """What the generated handlers can drive, and what they cannot reach.
+
+    ``handlerScaffolds`` counts *contracts*, and every one of them used to carry
+    an empty action list: on the run this was written for, 10 scaffolds wired
+    **0** actions between them, so any campaign built on them searched an empty
+    action space and reported ``0 violations`` — which reads as evidence of
+    correctness and is nothing of the kind. This is the number that
+    distinguishes the two. (#3717)
+    """
+    if not scaffolds:
+        return {}
+    generated = [s for s in scaffolds if s.status != "skipped"]
+    actions = sum(len(s.actions) for s in scaffolds)
+    unreachable = [u for s in scaffolds for u in s.unreachableEntrypoints]
+    moves = sorted({m for s in scaffolds for m in s.adversarialMoves})
+    absent = {
+        str(a.get("move", "")): str(a.get("reason", ""))
+        for s in scaffolds for a in s.absentAdversarialMoves
+        if str(a.get("move", "")) not in moves
+    }
+    out: dict = {
+        "scaffolds": len(scaffolds),
+        "drivableScaffolds": len(generated),
+        "skippedScaffolds": len(scaffolds) - len(generated),
+        "actionsWired": actions,
+        "entrypointsCovered": sum(len(s.functions) for s in scaffolds),
+        "entrypointsUnreachable": len(unreachable),
+        "unreachableEntrypoints": unreachable[:50],
+        "adversarialMovesWired": moves,
+        "adversarialMovesAbsent": [
+            {"move": m, "reason": r} for m, r in sorted(absent.items())],
+        "limitations": [
+            "the action space is derived from each target's OWN declarations: "
+            "an entry point inherited from a base contract in another file is "
+            "not in it",
+            "the revert rate is a runtime number. The handler exposes "
+            "ghost_calls/ghost_reverts/revertRateBps() for the campaign to "
+            "report; a campaign that reverts on most calls passes vacuously "
+            "however many actions it was given",
+        ],
+    }
+    if not actions:
+        out["actionSpaceEmpty"] = True
+        out["actionSpaceEmptyReason"] = (
+            f"none of the {len(scaffolds)} handler scaffold(s) wired a single "
+            f"action, so a fuzzing campaign built on them drives nothing and an "
+            f"absence of violations is UNVERIFIED, not clean"
+        )
+    return out
+
+
+def mark_action_space_undecided(workspace: SuiteWorkspace) -> SuiteWorkspace:
+    """Carry an empty action space into the closure ledger's channel. (#3717)
+
+    Same channel as :func:`mark_family_gap_undecided`, and deliberately not a
+    parallel one: ``decided``/``undecidedReason`` is what
+    :func:`phase_closure.note_artifact_decision` reads at every artefact write.
+    The two reasons are appended rather than overwritten — a suite can both
+    assert nothing and drive nothing, and each is worth saying.
+    """
+    if not workspace.actionCoverage.get("actionSpaceEmpty"):
+        return workspace
+    reason = str(workspace.actionCoverage.get("actionSpaceEmptyReason") or "")
+    workspace.decided = False
+    workspace.undecidedReason = "; ".join(
+        r for r in (workspace.undecidedReason, reason) if r)
+    return workspace
+
+
+def mark_family_gap_undecided(workspace: SuiteWorkspace) -> SuiteWorkspace:
+    """Carry ``familyGapSuspected`` into the closure ledger's channel. (#3705)
+
+    The signal was correct on every run that raised it and changed nothing,
+    because it was a warning with no reader: the phase closed ``ran``, the
+    campaign reported ``totalViolations: 0``, and a suite that asserts nothing
+    is indistinguishable from a clean one.
+
+    ``decided``/``undecidedReason`` is the channel
+    :func:`phase_closure.note_artifact_decision` already reads at every artefact
+    write, so setting them here is what makes the gap reach ``phase_status``
+    and the Phase-8 coverage limitations. It is reported, never gating: the
+    phase still CLOSES, it just no longer closes clean.
+    """
+    if workspace.harnessCoverage.get("familyGapSuspected"):
+        workspace.decided = False
+        workspace.undecidedReason = str(
+            workspace.harnessCoverage.get("familyGapReason") or
+            "the generated invariant harnesses are scaffolds and assert "
+            "nothing, so an absence of violations is UNVERIFIED, not clean"
+        )
+    return workspace
+
+
 def run_invariant_harness_generation(
     repo: Path,
     fingerprint: dict,
@@ -726,6 +1309,14 @@ def run_invariant_harness_generation(
         if contract_name in seen_contracts:
             continue
         seen_contracts.add(contract_name)
+        # A scaffold 5B.1 could not resolve to a contract (build output, or a
+        # label like ``trust-boundaries``) has nothing to instantiate, so a
+        # harness for it is a file that inflates the count and can never run.
+        # (#3717)
+        if scaffold.status == "skipped":
+            _log(f"no invariant harness for {contract_name}: "
+                 f"{scaffold.skippedReason or 'no drivable surface'}")
+            continue
 
         invs = _collect_invariants_for_contract(contract_name, invariants_json)
         if not invs:
@@ -2074,7 +2665,10 @@ def run_semi_automated_testing(
         invariantHarnesses=invariant_harnesses,
         aggregatedResults=aggregated,
         harnessCoverage=_harness_coverage(invariant_harnesses, triaged),
+        actionCoverage=_action_coverage(handler_scaffolds),
     )
+    mark_family_gap_undecided(workspace)
+    mark_action_space_undecided(workspace)
 
     if output_dir:
         save_raw(

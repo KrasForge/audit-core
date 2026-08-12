@@ -27,6 +27,10 @@ Return a ranked review queue: for each item — locus (`file:line`), one-line is
 After you separate true positives from noise, hand off to:
 - `threat-xref-prioritizer` — cross-reference the survivors against the threat model and produce the risk-ordered review queue.
 
+**Spawn the specialist when it would save time or add depth** — e.g. when you have other work to do in parallel, or the prioritisation scope is large enough to benefit from a dedicated context window. With only one specialist, doing the lane yourself is a reasonable call when the work is small. Use `subagent_type: "threat-xref-prioritizer"` to spawn it.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p3", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` when you did it yourself, `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 **Completeness:** before triaging, make sure `scan_all` ran *every* `*_scan` detector (not a hand-picked subset) so the input is the full detector surface; if any scanner skipped for a missing binary, flag it (it may be installable from the Phase-0 pre-flight / `/doctor`) rather than treating its silence as "clean".
 
 The exhaustive triage playbook (detector-by-detector guidance) is in `docs/phases.md`.

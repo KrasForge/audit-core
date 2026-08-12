@@ -4,7 +4,7 @@
 
 Call `set_phase("p3-scan:aa")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the subphase by reconciling **run / N/A / skipped**. Lead: `triage-analyst` · command: `/triage`.
 
-> **Subphase of `p3-triage`.** These are the `p3-scan:aa` gated detectors. They already run as part of `scan_all` in the parent `p3-triage` skill — opt into this group with `set_phase("p3-scan:aa")` only for a **targeted re-run** of just these detectors. **Applies when** the target touches account abstraction — ERC-4337 accounts/paymasters, ERC-6900 / ERC-7579 modular accounts, EIP-7702 delegated EOAs, Safe modules, ERC-6492 / ERC-7739 smart-account signatures.
+> **Subphase of `p3-triage`.** These are the `p3-scan:aa` gated detectors. Every one **except the standalone passes marked below** already runs as part of `scan_all` in the parent `p3-triage` skill — opt into this group with `set_phase("p3-scan:aa")` only for a **targeted re-run** of just these detectors. **Applies when** the target touches account abstraction — ERC-4337 accounts/paymasters, ERC-6900 / ERC-7579 modular accounts, EIP-7702 delegated EOAs, Safe modules, ERC-6492 / ERC-7739 smart-account signatures.
 
 ## MCP tools (7)
 

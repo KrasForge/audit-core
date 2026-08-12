@@ -279,6 +279,72 @@ def is_statement_sequence(expr: str) -> bool:
     return normalise_property(expr)[1] == "scenario"
 
 
+def split_top_level(expr: str, op: str) -> list[str]:
+    """*expr* split on *op* outside any bracket. Pure."""
+    parts: list[str] = []
+    depth = start = 0
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth <= 0 and expr.startswith(op, i):
+            parts.append(expr[start:i])
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:])
+    return parts
+
+
+#: ``<something> == 0`` — the antecedent of a guarded property, and the exact
+#: shape that makes a fresh fixture answer "true" without evaluating anything
+#: after the ``||``.
+_ZERO_TEST_RE = re.compile(r"^(?P<lhs>.+?)\s*==\s*0$", re.DOTALL)
+
+
+def vacuity_guard(expr: str) -> str:
+    """The disjunct whose truth makes the rest of *expr* unevaluated, or ``""``.
+
+    ``A == 0 || P`` is how an auditor states "either the system is empty, or the
+    property holds", and it is correct. It is also vacuous against the fixture a
+    generator can build: deploy the system and assert, and ``totalSupply()`` is
+    ``0``, so the left disjunct is true and **P is never evaluated**. Measured on
+    one run, 17 of 70 authored expressions were state predicates over an
+    all-zeros fixture and five of them had exactly this shape. Seventeen green
+    properties, none of which asked anything — and they read as "17 held", which
+    is evidence of correctness the run had not earned.
+
+    Returning the guard rather than rejecting the property is the whole point.
+    The property is right; the state is not. So the emitted form reports "not
+    evaluated" for the states where the guard holds and asserts normally for
+    every state where it does not — which, under a stateful campaign that drives
+    the protocol, is most of them. A property that is *legitimately* trivially
+    true in a reachable state is therefore still checked in that state, and
+    still passes; it just no longer counts as evidence when it was not
+    exercised. Rejecting it here would trade a false green for a false red.
+    """
+    parts = split_top_level(expr.strip(), "||")
+    if len(parts) < 2:
+        return ""
+    first = parts[0].strip()
+    # A parenthesised whole (`(a == 0)`) is the same shape written differently.
+    while first.startswith("(") and first.endswith(")") and _balanced(first[1:-1]):
+        first = first[1:-1].strip()
+    m = _ZERO_TEST_RE.match(first)
+    if not m:
+        return ""
+    lhs = m.group("lhs").strip()
+    # `==` binds tighter than `||`, so anything with its own boolean operator is
+    # not a simple emptiness test and reasoning about it here would be guessing.
+    if not lhs or any(op in lhs for op in ("&&", "||", "==", "!=", "<", ">")):
+        return ""
+    return f"{lhs} == 0"
+
+
 #: ``SomeContract(var)`` — an explicit cast, which is how a multi-contract
 #: protocol's invariants name a receiver the single-``target`` model has no slot
 #: for. The cast already carries the type, so the binder itself is an address.
@@ -373,12 +439,87 @@ def expression_locals(expr: str) -> frozenset[str]:
     return frozenset(_LOCAL_DECL_RE.findall(expr or ""))
 
 
+#: A type that can be a *receiver* — something with members to call. A struct,
+#: enum or library cannot be an instance the fixture assigns, so they are
+#: deliberately absent (`declared_type_names` collects all five for the
+#: shadowing check, which is a different question).
+_CONTRACT_DECL_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract|interface)\s+(\w+)")
+
+#: `TCGRToken public immutable tcgrToken;` — a contract-typed variable, which is
+#: how a protocol names the other half of itself. Visibility and mutability are
+#: optional and may appear in any order, and the initialiser form (`= …`) counts
+#: because an `immutable` assigned in the constructor is declared the same way.
+_INSTANCE_DECL_RE = re.compile(
+    r"(?<![.\w])([A-Z]\w*)\s+"
+    r"(?:(?:public|internal|private|immutable|constant|override)\s+)*"
+    r"([a-z_]\w*)\s*[;=]")
+
+
+def instance_types(
+    sources: Sequence[tuple[str, str]] | None,
+) -> dict[str, str]:
+    """``{instance name: contract type}`` for the protocol's own wiring. Pure.
+
+    The generator binds exactly one receiver, ``target``, so every invariant
+    stated *across* contracts was skipped as unbindable — on one ten-contract
+    protocol that was 69 of 166 invariants, each carrying working Solidity, each
+    dropped with a reason ("expression names no member of the target contract")
+    that describes a limitation of this generator as though it were a property
+    of the invariant.
+
+    The names it could not bind — ``founderNFT``, ``tcgrToken``, ``converter``,
+    ``buyRouter`` — are not free variables at all: they are contract-typed state
+    variables the target's own sources declare, so their type is recoverable by
+    reading. Once the type is known the existing binder machinery does the rest:
+    the instance is declared ``FounderNFT internal founderNFT;``, its type is
+    imported, and the fixture assigns it. The auditor still supplies the
+    deployment, which is the expensive half a generator cannot guess.
+
+    A single-contract target has few cross-contract invariants to lose. A
+    ten-contract protocol has almost nothing else, which is why this bit hardest
+    exactly where the harness mattered most.
+    """
+    texts: list[str] = []
+    for entry in (sources or ()):
+        try:
+            _path, raw = entry
+        except (TypeError, ValueError):
+            continue
+        if isinstance(raw, str):
+            texts.append(raw)
+    contracts: set[str] = set()
+    for raw in texts:
+        contracts.update(_CONTRACT_DECL_RE.findall(raw))
+    out: dict[str, str] = {}
+    for raw in texts:
+        for m in _INSTANCE_DECL_RE.finditer(_blank_sol(raw)):
+            type_name, name = m.group(1), m.group(2)
+            # Only a declared contract/interface. Anything else — a struct, a
+            # user-defined value type, an enum — has no members to call through
+            # and declaring it would trade one compile error for another.
+            if type_name in contracts and name not in out:
+                out[name] = type_name
+    return out
+
+
+def bound_instances(expr: str, types: Mapping[str, str] | None) -> list[str]:
+    """Receivers in *expr* the fixture can supply as a typed instance."""
+    if not types:
+        return []
+    return sorted({
+        r for r in _RECEIVER_RE.findall(expr or "")
+        if r in types and r not in BOUND_RECEIVERS and r not in _BUILTIN_RECEIVERS
+    })
+
+
 def free_bindings(
     expr: str,
     members: Sequence[str],
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
     declared_types: frozenset[str] | None = None,
+    instance_map: Mapping[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """``(declarations, ghost names)`` for what *expr* names but nothing declares.
 
@@ -451,14 +592,24 @@ def free_bindings(
         elif name not in names:
             names.append(name)
 
-    # Most authoritative source first: Solidity's own semantics (a cast operand
-    # and a cheatcode actor are addresses), then the callee's declared parameter
-    # type, then the name.
+    # Most authoritative source first: a name USED as a receiver whose contract
+    # type the target's own sources declare (`founderNFT.balanceOf(a)` can only
+    # be a `FounderNFT`, and declaring it `address` produces "Member balanceOf
+    # not found"), then Solidity's own semantics (a cast operand and a cheatcode
+    # actor are addresses), then the callee's declared parameter type, then the
+    # name.
     hints = dict(type_hints or {})
-    decls = sorted(
-        f"{'address' if n in forced_address else hints.get(n) or _binder_type(n)} {n}"
-        for n in names
-    )
+    receivers = set(bound_instances(expr, instance_map))
+    instances = dict(instance_map or {})
+
+    def _typed(name: str) -> str:
+        if name in receivers:
+            return instances[name]
+        if name in forced_address:
+            return "address"
+        return hints.get(name) or _binder_type(name)
+
+    decls = sorted(f"{_typed(n)} {n}" for n in names)
     # A ghost is a uint256 snapshot unless the expressions INDEX it, in which
     # case it is a mapping — declaring that as uint256 produced "Indexed
     # expression has to be a type, mapping or array". (#3312)
@@ -542,12 +693,60 @@ def function_name(invariant_id: str, description: str) -> str:
     return base or "inv"
 
 
+#: Artefacts whose entries are statements about an ABSTRACT MODEL rather than
+#: predicates over the code — "State 'Initialized' can only be entered via
+#: [initialize()]". Not encoding one of those is correct and costs nothing.
+_DESIGN_LEVEL_ARTIFACTS = frozenset({
+    "p5_dynamic_analysis/temporal-invariants.json",
+})
+
+#: The two reasons an entry carries no expression. They need opposite actions,
+#: and pooling them is what let 20 precise, code-level Phase-4 properties be
+#: discarded alongside 66 model statements that were never meant to compile.
+SKIP_NO_EXPRESSION = "no-expression-authored"
+SKIP_NOT_A_PREDICATE = "not-a-state-predicate"
+
+
+def expressionless_skip(entry: Mapping) -> tuple[str, str]:
+    """``(kind, reason)`` for an entry that carries no expression.
+
+    All 92 expression-less invariants on the reference run got one label —
+    "descriptive only: no machine-checkable expression to assert" — over two
+    populations that need opposite treatment. 66 were design-level model-checker
+    output, where not encoding is correct. 20 were hand-recorded by a Phase-4
+    review lane: precise, concrete, about the code, and containing the encodable
+    forms of four confirmed findings. An auditor who trusts one label discards
+    both, and loses the 20 that mattered.
+
+    The distinction is already on the entry: ``sources[].artifact`` says which
+    producer stated it.
+    """
+    artifacts = {
+        str(s.get("artifact") or "")
+        for s in (entry.get("sources") or ())
+        if isinstance(s, Mapping)
+    }
+    if artifacts and artifacts <= _DESIGN_LEVEL_ARTIFACTS:
+        return SKIP_NOT_A_PREDICATE, (
+            "not a state predicate: a design-level statement about the abstract "
+            "model, so there is nothing for a harness to assert. This is not a "
+            "coverage gap"
+        )
+    return SKIP_NO_EXPRESSION, (
+        "no expression authored: this states a property over the code and "
+        "nothing wrote a machine-checkable form of it, so it is UNTESTED rather "
+        "than untestable. Author one (invariant_expressions_prepare for p2, "
+        "untested_invariant_expressions_prepare for p4) and re-run"
+    )
+
+
 def encodable(
     entries: Sequence[Mapping],
     members: Sequence[str] = (),
     type_hints: Mapping[str, str] | None = None,
     ghost_hints: Mapping[str, str] | None = None,
     declared_types: frozenset[str] | None = None,
+    instance_map: Mapping[str, str] | None = None,
 ) -> tuple[list[Property], list[dict]]:
     """Split consolidated entries into encodable properties and skipped ones.
 
@@ -558,6 +757,10 @@ def encodable(
     expression written in the protocol's own vocabulary is rebound onto the
     harness receiver first (see :func:`rebind_expression`), so a translatable
     invariant is encoded instead of skipped. (#3313)
+
+    *instance_map* is ``{name: contract type}`` for the target's own
+    contract-typed state variables (:func:`instance_types`), which is what makes
+    a property stated *across* a multi-contract protocol bindable at all.
     """
     props: list[Property] = []
     skipped: list[dict] = []
@@ -570,14 +773,14 @@ def encodable(
         desc = str(e.get("description") or "")
         expr = str(e.get("expression") or "").strip()
         if not expr:
+            kind, reason = expressionless_skip(e)
             skipped.append({
-                "id": inv_id, "reason": "descriptive only: no machine-checkable "
-                                        "expression to assert",
+                "id": inv_id, "reason": reason, "kind": kind,
                 "evidence": str(e.get("evidence") or ""),
             })
             continue
         binders, ghosts = free_bindings(
-            expr, members, type_hints, ghost_hints, declared_types)
+            expr, members, type_hints, ghost_hints, declared_types, instance_map)
         if not _TARGET_CALL_RE.search(expr):
             # Say WHY it cannot be encoded. "Does not call through target" reads
             # as an authoring mistake even when the expression is perfectly
@@ -605,15 +808,34 @@ def encodable(
                     continue
                 expr = rebound
                 binders, ghosts = free_bindings(
-                    expr, members, type_hints, ghost_hints, declared_types)
-            elif not _CAST_BINDER_RE.search(expr):
-                # Not the single-target form, and not the multi-contract form
-                # either: nothing here names a receiver anyone could bind.
+                    expr, members, type_hints, ghost_hints, declared_types,
+                    instance_map)
+            elif not _CAST_BINDER_RE.search(expr) and not bound_instances(
+                expr, instance_map,
+            ):
+                # Not the single-target form, not the explicit-cast form, and
+                # naming no instance whose contract type the target declares:
+                # nothing here names a receiver anyone could bind.
+                #
+                # The reason says the FIXTURE is missing, not that the invariant
+                # is defective. It used to read "expression names no member of
+                # the target contract", which describes a limitation of this
+                # generator as a property of the property — and on a
+                # ten-contract protocol that reason was attached to 69
+                # invariants, every one of them carrying working Solidity.
+                # (#3705)
                 skipped.append({
                     "id": inv_id,
-                    "reason": "expression names no member of the target "
-                              "contract and casts no instance the fixture "
-                              "could supply, so it cannot bind",
+                    "kind": "unbound-fixture",
+                    "reason": "unbound, not unencodable: the expression is "
+                              "well-formed but names no member of the target "
+                              "contract, casts no instance the fixture could "
+                              "supply, and none of its receivers resolves to a "
+                              "contract-typed state variable this generator can "
+                              "find, so it cannot bind. The FIXTURE is what is "
+                              "missing. Cast the receiver to its type "
+                              "(`Vault(v).totalAssets()`) and the binding is "
+                              "generated for you",
                     "evidence": str(e.get("evidence") or ""),
                 })
                 continue
@@ -690,20 +912,37 @@ _NAMED_TYPE_RE = re.compile(r"(?<![.\w])([A-Z]\w*)\s*[(.]")
 
 
 def named_types(props: Sequence[Property], target_type: str = "") -> list[str]:
-    """Contract/interface types the properties cast to, beyond the target.
+    """Contract/interface types the properties cast to or are DECLARED with.
 
     A multi-contract property compiles only if every type it names is in scope,
     so the shell resolves an import for each of these. Without it the expression
     binds correctly and then dies at "Identifier not found". (#3312)
+
+    The binder declarations count too. A cast (``Vault(v).totalAssets()``) names
+    its type inside the expression, but an instance resolved from the target's
+    own wiring (``founderNFT.balanceOf(a)``) names it only in the declaration
+    ``FounderNFT internal founderNFT;`` this generator emits — so scanning the
+    expression alone would emit a declaration for a type nothing imports, which
+    is the same "Identifier not found" one layer along. (#3705)
     """
     out: list[str] = []
     for p in props:
-        for m in _NAMED_TYPE_RE.finditer(p.expression):
-            name = m.group(1)
+        for name in sorted(property_type_names(p)):
             if name in _NEVER_A_BINDER or name == target_type or name in out:
                 continue
             out.append(name)
     return sorted(out)
+
+
+def property_type_names(p: Property) -> set[str]:
+    """Every Solidity type *p* needs in scope: cast in the expression, or
+    declared as one of its binders. (#3705)"""
+    names = {m.group(1) for m in _NAMED_TYPE_RE.finditer(p.expression)}
+    for b in p.binders:
+        head = b.rsplit(" ", 1)[0] if b else ""
+        if head[:1].isupper():
+            names.add(head)
+    return names
 
 
 def _cross_pragma_ids(
@@ -719,9 +958,7 @@ def _cross_pragma_ids(
     """
     out: dict[str, str] = {}
     for p in props:
-        named = {
-            m.group(1) for m in _NAMED_TYPE_RE.finditer(p.expression)
-        } & set(unimportable)
+        named = property_type_names(p) & set(unimportable)
         if named:
             detail = ", ".join(
                 f"{n} (pragma {unimportable[n] or 'unstated'})"
@@ -956,12 +1193,35 @@ def _check_function(p: Property) -> str:
             f"{_doc(p)}\n{wiring}"
             f"    function test_{p.fn}() public {{\n{body}\n    }}"
         )
+    guard = vacuity_guard(p.expression)
+    body = ""
+    if guard:
+        # Non-triviality guard. Without it this assertion passes on an
+        # all-zeros fixture WITHOUT EVALUATING the property, and reports as a
+        # green invariant. The honest verdict for that state is "not
+        # evaluated", so say so and assert nothing; every state the fuzzer
+        # reaches where the guard is false is checked exactly as before. (#3705)
+        body += (
+            f"        if ({guard}) {{\n"
+            f"            emit log_named_string(\n"
+            f"                \"audit-core:vacuous\",\n"
+            f"                \"{p.id}: NOT EVALUATED in this state. "
+            f"`{_sol_string(guard)}` short-circuits the property after `||`\"\n"
+            f"            );\n"
+            f"            return;\n"
+            f"        }}\n"
+        )
     return (
         f"{_doc(p)}\n{wiring}"
-        f"    function invariant_{p.fn}() public {{\n"
+        f"    function invariant_{p.fn}() public {{\n{body}"
         f"        assertTrue({p.expression}, \"{p.id}\");\n"
         f"    }}"
     )
+
+
+def _sol_string(text: str) -> str:
+    """*text* made safe to inline inside a Solidity double-quoted literal."""
+    return text.replace("\\", "\\\\").replace('"', "'").replace("\n", " ")
 
 
 def _all_bindings(props: Sequence[Property]) -> tuple[list[str], list[str]]:
@@ -1059,6 +1319,75 @@ abstract contract ConsolidatedInvariants is {inherit} {{
 
 {body}
 }}
+"""
+
+
+#: The abstract suite, and the concrete subclass that makes `forge test`
+#: instantiate it. Naming both here so nothing has to spell them twice.
+FOUNDRY_CONTRACT = "ConsolidatedInvariants"
+FOUNDRY_FILE = "ConsolidatedInvariants.t.sol"
+BOUND_CONTRACT = "ConsolidatedInvariantsBound"
+BOUND_FILE = "ConsolidatedInvariantsBound.t.sol"
+
+#: What the unimplemented deployment hook reverts with. Deliberately a sentence
+#: an auditor reading a `forge test` failure can act on without opening a file.
+BIND_REVERT = (
+    "audit-core: the generated invariant suite is UNBOUND. Implement "
+    "_deployTarget() in ConsolidatedInvariantsBound (and assign the fixture "
+    "bindings declared in ConsolidatedInvariants) to run these properties."
+)
+
+
+def render_bound(
+    props: Sequence[Property], target_type: str, pragma: str,
+    *, target_import: str = "",
+) -> str:
+    """A CONCRETE subclass, so ``forge test`` has something to instantiate.
+
+    The three properties that were encoded on the reference run landed in an
+    abstract contract with a ``_deployTarget()`` hook and no concrete subclass
+    anywhere in the tree. ``forge test`` instantiates nothing abstract, so they
+    were neither passing nor failing: they were **unrun**, and the artefact
+    reported ``buildVerified: true``. A suite that is absent from the run and a
+    suite that is green are indistinguishable to every reader downstream.
+
+    Binding it took ten lines, so this writes those ten lines. The hook reverts
+    rather than guessing a deployment — the fixture is the expensive half and a
+    generator cannot invent it — which makes the suite **red until bound**
+    instead of silently absent. Red is the correct state for a property nobody
+    has run.
+    """
+    handler_override = (
+        f"\n    function _deployHandler() internal override returns "
+        f"({HANDLER_CONTRACT}) {{\n"
+        f"        revert(\n            \"{BIND_REVERT}\"\n        );\n    }}\n"
+        if any("handler." in p.expression for p in props) else ""
+    )
+    handler_import = (
+        _named_import(f"./{HANDLER_FILE}", HANDLER_CONTRACT)
+        if handler_override else ""
+    )
+    return f"""// SPDX-License-Identifier: MIT
+// Generated by audit-core: the concrete binding for {FOUNDRY_CONTRACT}.
+//
+// This file exists so `forge test` has something to INSTANTIATE. Without it the
+// generated suite is abstract, so the properties are neither passing nor
+// failing -- they are unrun, which reads exactly like clean.
+//
+// Replace the body of _deployTarget() with your fixture's deployment (and
+// assign the fixture bindings {FOUNDRY_CONTRACT} declares). Until you do, this
+// suite FAILS, which is the honest state for a property nobody has checked.
+pragma solidity {pragma};
+
+{_named_import(f"./{FOUNDRY_FILE}", FOUNDRY_CONTRACT)}{handler_import}\
+{_import_line(target_import, target_type)}
+contract {BOUND_CONTRACT} is {FOUNDRY_CONTRACT} {{
+    function _deployTarget() internal override returns ({target_type}) {{
+        revert(
+            "{BIND_REVERT}"
+        );
+    }}
+{handler_override}}}
 """
 
 
@@ -1479,6 +1808,8 @@ def build(
     ghost_hints: Mapping[str, str] | None = None,
     discharge: Mapping | None = None,
     declared_types: frozenset[str] | None = None,
+    instance_map: Mapping[str, str] | None = None,
+    emit_binding: bool = True,
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -1511,7 +1842,7 @@ def build(
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
     gated, gate = gate_entries(entries, discharge)
     props, skipped = encodable(
-        gated, members, type_hints, ghost_hints, declared_types)
+        gated, members, type_hints, ghost_hints, declared_types, instance_map)
     # A dropped property is REPORTED, not deleted: `skipped` is what tells a
     # reader that the suite decided not to check something and why, and a
     # degenerate candidate vanishing without trace reads as one that was never
@@ -1533,8 +1864,15 @@ def build(
             consolidatedTotal=len(entries),
             encoded=0,
             skipped=skipped,
+            skippedByKind=_skip_kinds(skipped),
             files=[],
             dischargeGate=gate.to_dict(),
+            decided=False,
+            undecidedReason=(
+                f"no harness was written: none of {len(entries)} consolidated "
+                f"invariant(s) carries a machine-checkable expression, so this "
+                f"lane asserted nothing and an absence of violations is UNKNOWN"
+            ),
             notes=(
                 f"none of {len(entries)} consolidated invariant(s) carries a "
                 f"machine-checkable expression, so NO harness was written. "
@@ -1556,6 +1894,11 @@ def build(
                 for p in props
             ],
             files=[],
+            decided=False,
+            undecidedReason=(
+                f"no harness was written: {len(props)} property/properties are "
+                f"encodable but the contract under test could not be typed"
+            ),
             notes=(
                 f"{len(props)} property/properties are encodable but the Solidity "
                 f"type of the contract under test could not be inferred, so NO "
@@ -1573,10 +1916,16 @@ def build(
     predicates = [p for p in props if not p.is_scenario]
     extra = list(extra_imports)
     sources: dict[str, str] = {
-        "ConsolidatedInvariants.t.sol": render_foundry(
+        FOUNDRY_FILE: render_foundry(
             props, target, pragma, target_import=target_import,
             std_invariant=std_invariant, extra_imports=extra),
     }
+    # `forge test` instantiates nothing abstract, so without a concrete
+    # subclass the whole suite is unrun while the artefact says it built.
+    # (#3705)
+    if emit_binding:
+        sources[BOUND_FILE] = render_bound(
+            props, target, pragma, target_import=target_import)
     if predicates:
         sources["EchidnaConsolidated.sol"] = render_echidna(
             predicates, target, pragma, target_import=target_import,
@@ -1607,11 +1956,17 @@ def build(
         )
         for name in sources
     ]
+    guards = [
+        {"id": p.id, "guard": vacuity_guard(p.expression)}
+        for p in props
+        if not p.is_scenario and vacuity_guard(p.expression)
+    ]
     return InvariantSuite(
         status="generated",
         consolidatedTotal=len(entries),
         encoded=len(props),
         skipped=skipped,
+        skippedByKind=_skip_kinds(skipped),
         files=files,
         dischargeGate=gate.to_dict(),
         targetType=target,
@@ -1620,13 +1975,50 @@ def build(
              "witness": p.witness} for p in props
         ],
         regressionProperties=len(regression),
+        vacuityGuards=guards,
+        pendingBinding=emit_binding,
+        boundContract=BOUND_CONTRACT if emit_binding else "",
+        # An unbound suite is instantiated by nothing, so `forge test` runs it
+        # zero times. It compiled; it decided nothing. Those are different
+        # claims and only `buildVerified` was ever reported. (#3705)
+        decided=not emit_binding,
+        undecidedReason=(
+            f"the generated suite is UNBOUND: {len(props)} property/properties "
+            f"are encoded but {BOUND_CONTRACT} still reverts in "
+            f"`_deployTarget()`, so `forge test` has run none of them. An "
+            f"absence of violations from this lane is UNKNOWN, not clean"
+            if emit_binding else ""
+        ),
         notes=(
             f"{len(props)} of {len(entries)} consolidated invariant(s) encoded "
             f"across fuzz (foundry, echidna) and formal (halmos) engines"
             + (f"; {len(regression)} are already proven violable and are emitted "
                f"as a fix-branch regression gate" if regression else "")
+            + (f"; {len(guards)} carry a non-triviality guard and report NOT "
+               f"EVALUATED rather than passing vacuously in a state where the "
+               f"property short-circuits" if guards else "")
+            + (
+                f". The suite is NOT RUN yet: {BOUND_CONTRACT} in {BOUND_FILE} "
+                f"reverts until its `_deployTarget()` is implemented, so "
+                f"`forge test` reports it RED rather than absent. An abstract "
+                f"suite with no concrete subclass is instantiated by nothing "
+                f"and reads exactly like a clean one"
+                if emit_binding else
+                ". A concrete binding already exists in the test tree, so the "
+                "suite runs against your fixture"
+            )
         ),
     ), sources
+
+
+def _skip_kinds(skipped: Sequence[Mapping]) -> dict[str, int]:
+    """``{kind: count}`` over the skip list, for the two populations that
+    "descriptive only" used to pool. (#3705)"""
+    out: dict[str, int] = {}
+    for row in skipped:
+        kind = str(row.get("kind") or "other")
+        out[kind] = out.get(kind, 0) + 1
+    return out
 
 
 def verify_build(repo: Path) -> tuple[bool, str]:
@@ -1768,6 +2160,11 @@ def _compile_failed(
     result.testDir = ""
     result.files = []
     result.buildError = error
+    result.decided = False
+    result.undecidedReason = (
+        "no subset of the generated harness compiled, so nothing was checked. "
+        "This is a generator failure, not a verdict about the target"
+    )
     # Encoding N properties and then shipping none is a LOSS, not a status. It
     # read as routine for exactly as long as the count lived only in `encoded`,
     # so state it in its own field and say the number out loud. (#3348)
@@ -1832,6 +2229,35 @@ def _quarantine(
     return dest
 
 
+#: `contract MyInvariants is ConsolidatedInvariants {` — a CONCRETE subclass,
+#: which is the only thing `forge test` can instantiate. `abstract` in front
+#: disqualifies it, and so does the generated stub, whose whole job is to be
+#: replaced.
+_CONCRETE_BINDING_RE = re.compile(
+    r"(?<!abstract )\bcontract\s+\w+\s+is\s+[^{]*\b" + FOUNDRY_CONTRACT + r"\b")
+
+
+def has_concrete_binding(repo: Path) -> bool:
+    """Whether the tree already binds the generated suite by hand. (#3705)
+
+    Emitting the reverting stub over a fixture the auditor has already written
+    would take a green suite red, which is the exact inversion of the point.
+    """
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if not name.endswith(".sol") or name == BOUND_FILE:
+                continue
+            try:
+                text = (Path(dirpath) / name).read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _CONCRETE_BINDING_RE.search(text):
+                return True
+    return False
+
+
 def _target_sources(repo: Path) -> list[tuple[str, str]]:
     """The target's in-scope Solidity, for the declared-type sweep. (#3592)"""
     try:
@@ -1877,7 +2303,15 @@ def run_invariant_suite(
     # candidates would type the fixture against a property the suite never emits.
     # (#3369)
     entries, _gate = gate_entries(entries, discharge)
-    props, _skipped = encodable(entries)
+    # Every type the target itself declares, so a fixture binding can never
+    # shadow one and a caller-supplied `target_type` can be validated against
+    # them (#3592), plus the contract-typed state variables a multi-contract
+    # invariant names as receivers (#3705). Read once: `gather_sources` walks
+    # the tree.
+    target_sources = _target_sources(repo)
+    declared = declared_type_names(target_sources)
+    instances = instance_types(target_sources)
+    props, _skipped = encodable(entries, instance_map=instances)
     # Locus first (a p2/p5 entry names its contract), then the members the
     # properties actually call — a finding-derived property has no locus.
     inferred = (target_type or infer_target_type(entries, props)
@@ -1930,10 +2364,9 @@ def run_invariant_suite(
         expressions, type_hints,
         resolve_return_types(repo, expressions, target_type=inferred))
 
-    # Every type the target itself declares, so a fixture binding can never
-    # shadow one and a caller-supplied `target_type` can be validated against
-    # them. (#3592)
-    declared = declared_type_names(_target_sources(repo))
+    # A binding somebody already wrote wins: emitting a second, reverting one
+    # would turn a working suite red. (#3705)
+    emit_binding = not has_concrete_binding(repo)
 
     def _make(exclude: frozenset[str]) -> tuple[InvariantSuite, dict[str, str]]:
         suite, srcs = build(
@@ -1942,7 +2375,8 @@ def run_invariant_suite(
             members=members, extra_imports=extra_imports,
             exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
-            declared_types=declared,
+            declared_types=declared, instance_map=instances,
+            emit_binding=emit_binding,
         )
         suite.skipped = list(suite.skipped) + [
             {"id": pid, "reason": f"dropped: {why}", "evidence": ""}

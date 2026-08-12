@@ -70,6 +70,29 @@ _INTERNAL_RUNNERS: dict[str, tuple[str, ...]] = {
     "triage_output": ("cross_referencing",),
 }
 
+#: Why `SATISFIED_BY["scan_all"]` is derived from `_PASSES` and not from group
+#: membership. Carried into the generated file so the reason travels with the
+#: data.
+_SATISFIED_BY_NOTE = """#: tool → the tools its single run also accounts for.
+#:
+#: Derived from ``scan_all._PASSES`` — what the aggregate actually runs — and
+#: NOT from ``p3-scan:*`` group membership. Those two sets differ by the nine
+#: detectors deliberately kept out of the curated aggregate, and taking the
+#: group meant one ``scan_all`` call recorded ``taint_scan``,
+#: ``conservation_scan``, ``vyper_scan`` and six more as accounted for when
+#: nothing had run them. The p3 skill tells the auditor to run those standalone
+#: and reconcile them; the gate was simultaneously reporting them closed, so the
+#: only thing standing between an unrun pass and a closed phase was the
+#: auditor's memory. They are listed in :data:`SCAN_ALL_STANDALONE` and stay OPEN
+#: until each is run or waived N/A with a reason."""
+
+_STANDALONE_NOTE = """#: p3 detectors that ``scan_all`` deliberately does NOT run — the opt-in
+#: standalone passes, derived by subtracting ``scan_all._PASSES`` from the
+#: ``p3-scan:*`` surface. Every restatement of this list (skill checklists,
+#: docs) is generated from here; it had drifted twice before, most recently
+#: naming seven while nine were excluded, and the two it omitted had neither a
+#: CLI subcommand nor an MCP tool. (#3301)"""
+
 _HEADER = '''"""The per-phase tool surface the phase-order gate holds a phase to.
 
 GENERATED FILE — do not edit by hand. Regenerate with:
@@ -81,10 +104,12 @@ A tool with no CLI subcommand (MCP session controls) carries ``""``. Only tools
 tagged with an audit phase appear — the always-on ``core`` utilities are not
 part of any phase's completeness contract and are never gated.
 
-``SATISFIED_BY`` records the aggregate runners: running ``scan_all`` runs every
-Phase-3 ``*_scan`` detector, so it closes them out without 69 separate ledger
-entries. Without this the p3 surface could never be closed by the one command
-CLAUDE.md tells you to use.
+``SATISFIED_BY`` records the aggregate runners: running ``scan_all`` runs the
+curated Phase-3 ``*_scan`` aggregate, so it closes those out without 64 separate
+ledger entries. Without this the p3 surface could never be closed by the one
+command CLAUDE.md tells you to use. It covers what ``scan_all._PASSES`` really
+runs — the standalone passes in ``SCAN_ALL_STANDALONE`` are excluded and stay
+open until they are run or waived.
 """
 
 from __future__ import annotations
@@ -105,9 +130,16 @@ def _build() -> str:
     parser = build_parser()
     cli_names = set(_subparser_action(parser).choices)
 
+    from audit_core.phases.p3_automated_triage.scan_all import registered_tools
+
+    # What `scan_all` ACTUALLY runs, as ledger keys. Deriving this from the
+    # aggregate's own registry is the whole point: see `_aggregate_closes`.
+    aggregated = {t.replace("-", "_") for t in registered_tools()}
+
     group_map = mcp_phases.build_group_map(_ALL_TOOLS)
     rows: list[tuple[str, str, str]] = []
     scan_tools: list[str] = []
+    standalone: list[str] = []
     for tool, group in sorted(group_map.items()):
         # A `core` tool is cross-phase and not part of any phase's completeness
         # contract — UNLESS `GATE_PHASE_OVERRIDE` names its phase. #2937 added
@@ -125,7 +157,7 @@ def _build() -> str:
         # phase a multi-phase tool may legitimately run in. (#3522)
         rows.append((tool, cli, mcp_phases.gate_phase(tool, group)))
         if group.startswith("p3-scan:"):
-            scan_tools.append(tool)
+            (scan_tools if tool in aggregated else standalone).append(tool)
 
     stale = [t for t, c in _NAME_MAP.items() if c not in cli_names]
     if stale:
@@ -133,12 +165,21 @@ def _build() -> str:
             "error: _NAME_MAP entries name a CLI subcommand that does not "
             f"exist: {', '.join(sorted(stale))}"
         )
+    # A `_PASSES` entry whose ledger key is not a phase-tagged tool would drop
+    # out of `SATISFIED_BY` silently and leave a detector `scan_all` really does
+    # run open forever. Fail here instead.
+    orphans = sorted(aggregated - {t for t, _c, _p in rows})
+    if orphans:
+        raise SystemExit(
+            "error: scan_all._PASSES names run tools with no phase-tagged MCP "
+            f"tool: {', '.join(orphans)}"
+        )
 
     out = [_HEADER, "TOOLS: tuple[tuple[str, str, str], ...] = ("]
     out += [f'    ("{t}", "{c}", "{p}"),' for t, c, p in rows]
     out.append(")")
     out.append("")
-    out.append("#: tool → the tools its single run also accounts for.")
+    out.append(_SATISFIED_BY_NOTE)
     out.append("SATISFIED_BY: dict[str, tuple[str, ...]] = {")
     out.append('    "scan_all": (')
     out += [f'        "{t}",' for t in sorted(scan_tools)]
@@ -148,6 +189,11 @@ def _build() -> str:
         out += [f'        "{s}",' for s in subsumed]
         out.append("    ),")
     out.append("}")
+    out.append("")
+    out.append(_STANDALONE_NOTE)
+    out.append("SCAN_ALL_STANDALONE: tuple[str, ...] = (")
+    out += [f'    "{t}",' for t in sorted(standalone)]
+    out.append(")")
     out.append("")
     return "\n".join(out)
 

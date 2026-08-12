@@ -3051,6 +3051,35 @@ class InvariantSuite(_Artefact):
     #: — wasted budget and a false green. ``decisions[].verdictId`` is the join
     #: back onto the discharge verdicts, which ``doctor`` checks resolves. (#3369)
     dischargeGate: dict = field(default_factory=dict)
+    #: ``{kind: count}`` over ``skipped``. "descriptive only" used to be one
+    #: label over two populations needing opposite treatment: 66 design-level
+    #: model statements (correctly not assertable) and 20 hand-recorded Phase-4
+    #: properties about the code (a real coverage hole, and on that run they
+    #: held the encodable forms of four confirmed findings). An auditor who
+    #: trusts one label discards both. (#3705)
+    skippedByKind: dict = field(default_factory=dict)
+    #: ``[{id, guard}]`` — properties emitted with a non-triviality guard
+    #: because they short-circuit (``A == 0 || P``). Against a fresh fixture the
+    #: left disjunct holds, so ``P`` is never evaluated and the property reports
+    #: green having asked nothing. The guard makes that state say NOT EVALUATED.
+    #: (#3705)
+    vacuityGuards: list[dict] = field(default_factory=list)
+    #: True while the suite is abstract and the generated concrete subclass
+    #: still reverts in ``_deployTarget()``. **A pending binding means the
+    #: properties have not run.** ``buildVerified`` says the Solidity compiled,
+    #: which is a different and much weaker claim: on the reference run the
+    #: three encoded properties sat in an abstract contract no subclass
+    #: instantiated, so `forge test` ran them zero times while the artefact
+    #: reported ``buildVerified: true``. (#3705)
+    pendingBinding: bool = False
+    boundContract: str = ""
+    #: Whether this lane decided anything, read by the closure ledger. A suite
+    #: that encoded nothing, lost everything to a compile failure, or is still
+    #: unbound has produced no verdict about the target, and an absence of
+    #: violations from it is UNKNOWN rather than clean. Reported, never gating:
+    #: the phase still closes, it just no longer closes *clean*. (#3705)
+    decided: bool = True
+    undecidedReason: str = ""
     notes: str = ""
 
 
@@ -3157,6 +3186,19 @@ class StaticAnalysisFinding:
     line: int = 0
     description: str = ""
     confidence: str = ""
+    #: True when the detector that produced this row has no source anchor to
+    #: give, so `file` / `line` are empty because there is nothing to put in
+    #: them. Slither's `solc-version` is the canonical case: it emits
+    #: ``elements: []`` because "solc-0.4.18 is outdated" is a property of the
+    #: compilation unit, not of a file. `validate` errors on an empty `file`
+    #: (#2693) — correctly, since a finding an auditor cannot locate is one
+    #: they cannot review — and had no way to tell that class apart from a
+    #: parser that dropped an anchor the tool did supply. The producer knows
+    #: which it is, so it says so here rather than leaving the validator to
+    #: guess from an empty string, and rather than the parser fabricating a
+    #: path. Only ever set from an anchorless tool payload; a parser that
+    #: cannot find the mapping it expected must NOT set it. (#3707)
+    projectLevel: bool = False
 
 
 @dataclass
@@ -3824,7 +3866,29 @@ class HandlerScaffold:
     functions: list[str] = field(default_factory=list)
     invariants: list[str] = field(default_factory=list)
     scaffoldPath: str = ""
+    #: generated = a handler that drives the target; skipped = a target with no
+    #: drivable surface, carrying ``skippedReason``; degraded = a manifest whose
+    #: properties could not be encoded (written by ``fold_into_test_workspace``).
     status: str = "generated"
+    #: The handler functions actually wired — the action space the fuzzer gets
+    #: to search. ``functions`` lists the *target's* entry points; a scaffold
+    #: could carry those and still drive nothing, which is exactly what every
+    #: scaffold did before: the handler body was a ``// TODO`` comment, so the
+    #: campaign searched an empty action space and reported no violations.
+    #: (#3717)
+    actions: list[str] = field(default_factory=list)
+    #: Why no handler was written. Empty for a generated one.
+    skippedReason: str = ""
+    #: ``{"signature", "reason"}`` per entry point the handler cannot reach. A
+    #: named absence is a coverage limitation; an unnamed one reads as tested.
+    unreachableEntrypoints: list[dict] = field(default_factory=list)
+    #: Wired moves that are NOT functions of the target: an unsolicited ERC-20
+    #: transfer in, a bare ETH send. The fuzzer cannot search a move it was
+    #: never given, and a donation is the move that breaks a vault pricing
+    #: shares off its own balance. (#3717)
+    adversarialMoves: list[str] = field(default_factory=list)
+    #: ``{"move", "reason"}`` for an adversarial move deliberately not wired.
+    absentAdversarialMoves: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -3883,6 +3947,22 @@ class SuiteWorkspace(_Artefact):
     #: tells the agent to read ``familyGapSuspected`` from this artefact, and it
     #: was never written here. (#3279)
     harnessCoverage: dict = field(default_factory=dict)
+    #: What the generated handlers can DRIVE, which is the other half of what a
+    #: campaign needs and was never reported: how many of the target's entry
+    #: points became actions, which could not, and which adversarial moves are
+    #: absent. A campaign over an empty action space reports zero violations and
+    #: reads as a clean run. (#3717)
+    actionCoverage: dict = field(default_factory=dict)
+    #: ``familyGapSuspected`` was correct, was reported, and changed nothing,
+    #: because nothing downstream acted on it. These two fields are what the
+    #: closure ledger reads (:func:`phase_closure.note_artifact_decision`), so a
+    #: scaffold-only suite now closes the phase as ``decided: false`` with the
+    #: reason, lands in ``phase_status.undecided`` and reaches the Phase-8
+    #: coverage limitations. The phase still closes: accounting for a tool and
+    #: deciding something are different claims and only the second is false
+    #: here. (#3705)
+    decided: bool = True
+    undecidedReason: str = ""
 
 
 # ── Phase 5 — Dynamic Analysis Results (test-results.json) ──────────────
@@ -4961,7 +5041,10 @@ class ChainStep:
     order: int = 0
     findingId: str = ""
     title: str = ""
-    role: str = ""            # enabler | pivot | extractor
+    # enabler | pivot | extractor | unclassified. `unclassified` is a step whose
+    # finding carries no classification at all, kept distinct from `pivot` so an
+    # absent role is never rendered as a decided one (#3695).
+    role: str = ""
     classification: str = ""
     action: str = ""
     precondition: str = ""
@@ -5036,13 +5119,29 @@ class OptimalExploitChains(_Artefact):
     then minimise steps), each a reused :class:`ExploitChain`.
     """
 
-    status: str = "run"                            # run | skipped
+    # "run" = the solver searched a model that could express a chain.
+    # "degraded" = clingo ran and returned nothing because the capability model
+    # admitted no transition between ANY two findings, so there was no search
+    # space. That is UNDETERMINED, not a negative verdict, and it used to be
+    # reported as `status: "run", chains: [], notes: "no capability-valid chain
+    # among N finding(s)"` -- which reads as "we looked and there are none".
+    # A chain of length >= 2 is satisfiable exactly when one admissible
+    # transition exists (any longer chain's 2-prefix is itself a valid chain),
+    # so `chains: []` and `admissibleTransitions: 0` are the same fact and the
+    # 0 could never have been a considered negative. (#3693)
+    status: str = "run"                            # run | degraded | skipped
     solver: str = "clingo"
-    # Set (status="skipped") when clingo is absent — graceful degradation.
+    # Set (status="skipped") when clingo is absent — graceful degradation;
+    # set (status="degraded") when the capability model was vacuous.
     skippedReason: str = ""
     chains: list[ExploitChain] = field(default_factory=list)
     objectiveImpact: int = 0                        # best total escalation weight
     findingsConsidered: int = 0
+    #: Why the search space was the size it was: the `provides` / `requires`
+    #: encoding's own census. Present so a caller can tell "the model could
+    #: express transitions and none composed" from "the model could express
+    #: nothing", which the chain count alone cannot say. (#3693)
+    capabilityModel: dict[str, int] = field(default_factory=dict)
     notes: str = ""
 
 
@@ -5062,11 +5161,12 @@ class LedgerEntry:
     declared trust assumption / attack.
 
     ``margin`` is ``attackProfit - attackCost`` (positive means the attack pays
-    for itself). ``flagged`` is set by the engine when
-    ``attackProfit >= attackCost * safetyFactor``. ``inputs`` records the raw
-    parameters (and their source: artefact / on-chain / default) that fed the
-    estimate, so a row is auditable and reproducible. ``confidence`` is a
-    coarse ``low | medium | high`` reflecting how grounded those inputs are.
+    for itself). ``flagged`` is set by the engine when the row's inputs were
+    quantified *and* ``attackProfit >= attackCost * safetyFactor``. ``inputs``
+    records the raw parameters (and their source: artefact / on-chain /
+    default) that fed the estimate, so a row is auditable and reproducible.
+    ``confidence`` is a coarse ``low | medium | high`` reflecting how grounded
+    those inputs are.
     """
 
     assumption: str = ""
@@ -5086,6 +5186,19 @@ class LedgerEntry:
     #: profit alone cannot express a freeze: zero attacker profit, 100% of TVL
     #: destroyed permanently, legitimately High on impact. (#3489, #3492)
     outcome: str = ""
+    #: Whether `attackCost` / `attackProfit` above were actually QUANTIFIED.
+    #: They are floats defaulting to 0.0, so a finding whose economics were
+    #: never measured produced a row reading `0.0 / 0.0` -- and the engine's
+    #: `attackProfit >= attackCost * safetyFactor` is `0.0 >= 0.0`, i.e. TRUE.
+    #: Eleven undetermined rows were flagged as profitable attacks beside one
+    #: real parametric row, including a pure griefing freeze with no attacker
+    #: revenue at all, and `notes` reported "12 of 12 row(s) flagged: attack
+    #: profit clears attack cost". Nothing but `confidence: low` distinguished
+    #: "measured, and it is profitable" from "never measured". Same role as
+    #: `FindingEconomics.determined` (#3439), which is where these rows' inputs
+    #: come from. False means the numbers are defaults and carry no verdict --
+    #: neither profitable nor unprofitable, UNDETERMINED. (#3690)
+    determined: bool = True
 
 
 @dataclass
@@ -5104,6 +5217,11 @@ class ProfitabilityLedger(_Artefact):
     safetyFactor: float = 1.0
     unit: str = "USD"
     flaggedCount: int = 0
+    #: Rows whose cost/profit were never quantified (`LedgerEntry.determined`
+    #: false). They are NOT flagged and they are NOT "not profitable": they are
+    #: unpriced. Reported beside `flaggedCount` so a consumer reading a count
+    #: cannot mistake unmeasured rows for measured profitable ones. (#3690)
+    undeterminedCount: int = 0
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
@@ -5453,6 +5571,16 @@ class ExploitFrontier(_Artefact):
     frontierSize: int = 0
     exploitsConsidered: int = 0
     unranked: list[UnrankedExploit] = field(default_factory=list)
+    #: How many of `unranked` were dropped because their ledger row is
+    #: UNDETERMINED (`LedgerEntry.determined` false), as opposed to having no
+    #: ledger row at all. The frontier read `attackProfit`/`attackCost` without
+    #: consulting that flag, so eleven rows whose economics were never
+    #: quantified arrived as `0.0` profit at `0.0` capital -- a point no priced
+    #: exploit can dominate, which put every unpriced finding on the frontier
+    #: as a free, maximally profitable attack. Excluding them is only half the
+    #: fix: "N exploit(s) could not be priced" has to be VISIBLE, or the
+    #: exclusion is itself a silent loss. (#3706)
+    unpricedCount: int = 0
     objectives: list[str] = field(default_factory=list)
     notes: str = ""
 
@@ -7016,6 +7144,20 @@ class UntestedInvariant:
     description: str = ""
     category: str = ""
     source: str = ""
+    #: The machine-checkable Solidity form, which is the only thing Phase 5 can
+    #: compile. The field did not exist, so every invariant a review lane
+    #: recorded reached ``invariant_suite`` as prose and was skipped — including
+    #: ones whose own text read "AUTHORITY-BINDING INVARIANT (violated ... for
+    #: p5 to fuzz)". Phase 2 has a prepare/apply cycle for exactly this and
+    #: achieved 70 of 72; Phase 4 had no equivalent and achieved 0 of 20, on the
+    #: phase that states the highest-value properties. (#3705)
+    expression: str = ""
+    expressionLang: str = "solidity"
+    #: Why there is no expression, when there is none. An invariant that
+    #: genuinely needs an event-log oracle or quantifies over a domain no
+    #: fixture can enumerate is honestly untestable, and saying so is a
+    #: different claim from saying nothing.
+    notes: str = ""
 
 
 @dataclass

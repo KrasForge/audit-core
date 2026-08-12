@@ -320,7 +320,23 @@ def _extract_bytecode_from_artifact(artifact_path: Path) -> str:
 # ── Solidity source file finder ───────────────────────────────────────────
 
 
-def _find_solidity_sources(repo: Path) -> list[Path]:
+def _out_of_scope_prefixes(scope: dict | None) -> tuple[str, ...]:
+    """``scope.outOfScope`` as posix path prefixes. Pure. (#3691)"""
+    if not isinstance(scope, dict):
+        return ()
+    entries = scope.get("outOfScope") or []
+    if not isinstance(entries, list):
+        return ()
+    return tuple(
+        s.replace("\\", "/").lstrip("./")
+        for s in entries
+        if isinstance(s, str) and s.strip()
+    )
+
+
+def _find_solidity_sources(
+    repo: Path, scope: dict | None = None,
+) -> list[Path]:
     """Find first-party *.sol files in src/ or contracts/ directories.
 
     ``lib/`` is deliberately not walked (#2879). The list is sorted, so vendored
@@ -330,13 +346,41 @@ def _find_solidity_sources(repo: Path) -> list[Path]:
     meaningless "deployed != source" verdict and a wasted similarity budget.
     Foundry also vendors nested copies of the same dependency, which surfaced as
     confidence-1.0 ``source-clone`` entries burying real first-party duplicates.
+
+    A path the engagement lists in ``scope.outOfScope`` is dropped. The artefact
+    half of this same producer has excluded vendored and test trees since #3558
+    (:data:`_VENDORED_SOURCE_SEGMENTS`) while the source half excluded nothing,
+    so one run compared 11 first-party artefacts and 42 source files — the extra
+    22 being a vendored PancakeSwap V2 mock tree the auditor had already put out
+    of scope. Two normalised-identical mocks are then emitted as a
+    confidence-1.0 ``source-clone`` finding about code nobody is auditing, and
+    the same list feeds diffyscan's target and slither-simil's inputs. The
+    engagement's own ``outOfScope`` is used rather than a ``test/`` path
+    heuristic, which would silently zero a target whose real sources live under
+    such a segment (#3498). (#3691)
     """
     sources: list[Path] = []
     for d in ("src", "contracts"):
         sdir = repo / d
         if sdir.is_dir():
             sources.extend(sdir.rglob("*.sol"))
-    return sorted(sources)
+    sources = sorted(sources)
+    excluded = _out_of_scope_prefixes(scope)
+    if not excluded:
+        return sources
+
+    def in_scope(path: Path) -> bool:
+        try:
+            rel = path.relative_to(repo).as_posix()
+        except ValueError:
+            rel = path.as_posix()
+        return not any(rel == e or rel.startswith(e.rstrip("/") + "/")
+                       for e in excluded)
+
+    kept = [p for p in sources if in_scope(p)]
+    # Never let the filter empty the corpus: a scope that (mis)names the whole
+    # tree would otherwise turn "nothing was compared" into a clean-looking [].
+    return kept or sources
 
 
 # ── address extraction (shared pattern) ───────────────────────────────────
@@ -1130,7 +1174,7 @@ def run_similarity_fingerprint(
             ]
 
     # ── source-code clones ──────────────────────────────────────────────
-    sol_sources = _find_solidity_sources(repo)
+    sol_sources = _find_solidity_sources(repo, scope)
     source_hashes: dict[str, list[str]] = {}  # hash → [file_path]
     for src_path in sol_sources:
         try:

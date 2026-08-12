@@ -295,6 +295,40 @@ class TestPhase3Invariants:
                         "file": "", "line": 12, "description": "x"}])
         assert any(i["path"].endswith(".file") for i in self._errors(out))
 
+    def test_a_project_level_finding_may_have_no_file(self, tmp_path):
+        """slither's `solc-version` genuinely has no anchor. (#3707)
+
+        It emits `elements: []` because "solc-0.4.18 is outdated" is a property
+        of the compilation unit. Three of these were the only errors standing
+        between a live engagement and a clean validate, and the findings are
+        real detector output that must not be dropped or given a made-up path.
+        """
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "solc-version", "severity": "info",
+                        "file": "", "line": 0, "description": "outdated solc",
+                        "projectLevel": True}])
+        result = validate_audit_output(out)
+        assert self._errors(out) == []
+        # And it does not merely swap the error for a warning about the line.
+        assert not [i for i in result["issues"]
+                    if i["path"].endswith((".line", ".file"))]
+
+    def test_an_unmarked_empty_file_is_still_an_error(self, tmp_path):
+        # The marker is the only exemption. A parser that dropped an anchor
+        # looks identical from here, so it must keep failing.
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "reentrancy", "severity": "high",
+                        "file": "", "line": 12, "description": "x",
+                        "projectLevel": False}])
+        assert any(i["path"].endswith(".file") for i in self._errors(out))
+
+    def test_project_level_with_a_file_is_a_contradiction(self, tmp_path):
+        # Otherwise the flag becomes a way to launder any malformed row.
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "d", "severity": "high", "file": "src/V.sol",
+                        "line": 0, "description": "x", "projectLevel": True}])
+        assert any(i["path"].endswith(".projectLevel") for i in self._errors(out))
+
     def test_zero_line_is_a_warning(self, tmp_path):
         out = _init(tmp_path)
         self._sa(out, [{"detector": "reentrancy", "severity": "high",

@@ -255,6 +255,55 @@ class TestFunctionResolution:
     def test_missing_source_degrades_silently(self, tmp_path: Path) -> None:
         assert resolve_functions(tmp_path, [{"id": "F-1", "file": TM, "line": 3}]) == {}
 
+    def test_a_repeated_prefix_still_resolves(self, tmp_path: Path) -> None:
+        """#3689 — a lane citing `contracts/contracts/X.sol` against a repo
+        rooted AT `contracts/` resolved to no function, and the miss split a
+        4-lane locus into a 3-way cluster plus a singleton whose reason said
+        "every other lane walked past the same code"."""
+        src = tmp_path / TM
+        src.parent.mkdir(parents=True)
+        src.write_text(
+            "contract TM {\n"
+            "  function cancel() external {\n"
+            "    payout();\n"
+            "  }\n"
+            "}\n"
+        )
+        got = resolve_functions(
+            tmp_path,
+            [{"id": "F-001", "file": "contracts/" + TM, "line": 3},
+             {"id": "F-002", "file": TM, "line": 3},
+             {"id": "F-003", "file": "./" + TM, "line": 3},
+             {"id": "F-004", "file": "TransactionManager.sol", "line": 3}],
+        )
+        assert got == {"F-001": "cancel", "F-002": "cancel", "F-003": "cancel"}
+        assert "F-004" not in got, "a bare basename names no file under the repo"
+
+    def test_a_prefix_variant_does_not_split_one_locus(self, tmp_path: Path) -> None:
+        """#3689 — the end-to-end shape: the mechanism-less row must not be
+        locked out of the cluster its file-path spelling seeded."""
+        src = tmp_path / TM
+        src.parent.mkdir(parents=True)
+        src.write_text("contract TM {\n  function cancel() external {\n" + "    x();\n" * 4 + "  }\n}\n")
+        findings = [
+            {"id": "F-001", "lane": "business-logic", "severity": "High", "line": 3,
+             "file": "contracts/" + TM,
+             "title": "Clawback burns from the wrong balance",
+             "description": "unbounded accounting: the bonus stays minted."},
+            {"id": "F-002", "lane": "spec-conformance", "severity": "High", "line": 3,
+             "file": TM,
+             "title": "Clawback contradicts the cooling-off guarantee",
+             "description": "The whitepaper says the entitlement returns to the protocol."},
+        ]
+        clusters = cluster_findings(
+            findings, function_of=resolve_functions(tmp_path, findings),
+        )
+        assert len(clusters) == 1
+        assert clusters[0]["findingIds"] == ["F-001", "F-002"]
+        assert clusters[0]["convergence"] == 2
+        assert clusters[0]["refutationRecommended"] is False
+        assert "walked past" not in clusters[0]["reason"]
+
     def test_no_repo_degrades_silently(self) -> None:
         assert resolve_functions(None, [{"id": "F-1", "file": TM, "line": 3}]) == {}
 

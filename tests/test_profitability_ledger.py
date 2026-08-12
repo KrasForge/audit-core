@@ -682,3 +682,215 @@ class TestTheEconomicsBlockIsReadWhereverItWasWritten:
         assert res["entries"][0]["inputs"]["custodiedValueSource"] == "default"
         assert any("none of them names the value at risk" in lim
                    for lim in res["coverageLimitations"])
+
+
+class TestTheWrappersActuallyLoadValidatedFindings:
+    """#3689 — the per-candidate estimator was fed `{}` on every real run.
+
+    `run_profitability_ledger` has taken `validated_findings` since #3489, and
+    the engine tests above pass it directly — but neither wrapper ever loaded
+    the artefact, so the parameter kept its `{}` default on every CLI and MCP
+    invocation. The estimator then reported "validated-findings.json was not
+    supplied" while the file sat in `p6_exploit_development/`, the same
+    directory the ledger wrote itself into, and the ledger collapsed to one
+    generic protocol-level row at `confidence: "low"`. That row is what p7
+    ranks severity likelihood from.
+
+    Both wrappers are pinned because the defect existed in both copies.
+    """
+
+    FINDINGS = {"findings": [
+        {"id": "CAND-001", "title": "drain via unchecked withdraw",
+         "economics": {"determined": True, "outcome": "profitable",
+                       "attackCostUsd": 120.5, "attackProfitUsd": 9000.0,
+                       "capitalRequired": "1 ETH"}},
+        {"id": "CAND-002", "title": "undetermined one",
+         "economics": {"determined": False, "capitalRequired": "unknown"}},
+    ]}
+
+    def _out(self, tmp_path):
+        out = tmp_path / "out"
+        p6 = out / "p6_exploit_development"
+        p6.mkdir(parents=True)
+        (p6 / "validated-findings.json").write_text(json.dumps(self.FINDINGS))
+        return out
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "V.sol").write_text("contract V { }")
+        return repo
+
+    def _assert_priced_per_finding(self, res):
+        rows = {r["findingId"]: r for r in res["entries"] if r.get("findingId")}
+        assert set(rows) == {"CAND-001", "CAND-002"}, (
+            "one row per validated finding, not a single protocol-level row")
+        assert rows["CAND-001"]["attackProfit"] == 9000.0
+        assert rows["CAND-001"]["inputs"]["valueSource"] == "measured"
+        assert rows["CAND-002"]["inputs"]["valueSource"] == "default"
+        assert not any("was not supplied" in lim
+                       for lim in res["coverageLimitations"]), (
+            "the artefact was on disk in the conventional location")
+
+    def test_cli_loads_the_artefact_from_the_p6_dir(self, tmp_path, monkeypatch):
+        import sys
+
+        from audit_core.cli import main
+
+        repo, out = self._repo(tmp_path), self._out(tmp_path)
+        monkeypatch.setattr(sys, "argv", [
+            "audit-core", "profitability-ledger", str(repo),
+            "--output-dir", str(out), "--skip-tools"])
+        main()
+        res = json.loads(
+            (out / "p6_exploit_development" / "profitability-ledger.json").read_text())
+        self._assert_priced_per_finding(res)
+
+    def test_mcp_tool_loads_the_artefact_from_the_p6_dir(self, tmp_path):
+        import asyncio
+
+        from audit_core.mcp_server import profitability_ledger
+
+        repo, out = self._repo(tmp_path), self._out(tmp_path)
+        res = asyncio.run(profitability_ledger(
+            str(repo), str(out), skip_tools=True))
+        self._assert_priced_per_finding(res)
+
+    def test_the_not_supplied_limitation_survives_a_genuinely_absent_file(
+            self, tmp_path, monkeypatch):
+        # The message must stay available for the case it actually describes,
+        # so the fix cannot be read as deleting the limitation.
+        import sys
+
+        from audit_core.cli import main
+
+        repo = self._repo(tmp_path)
+        out = tmp_path / "empty-out"
+        monkeypatch.setattr(sys, "argv", [
+            "audit-core", "profitability-ledger", str(repo),
+            "--output-dir", str(out), "--skip-tools"])
+        main()
+        res = json.loads(
+            (out / "p6_exploit_development" / "profitability-ledger.json").read_text())
+        assert any("was not supplied" in lim for lim in res["coverageLimitations"])
+
+    def test_an_explicit_path_flag_overrides_the_default_location(
+            self, tmp_path, monkeypatch):
+        import sys
+
+        from audit_core.cli import main
+
+        repo = self._repo(tmp_path)
+        out = tmp_path / "out2"
+        elsewhere = tmp_path / "elsewhere.json"
+        elsewhere.write_text(json.dumps(self.FINDINGS))
+        monkeypatch.setattr(sys, "argv", [
+            "audit-core", "profitability-ledger", str(repo),
+            "--output-dir", str(out), "--skip-tools",
+            "--validated-findings", str(elsewhere)])
+        main()
+        res = json.loads(
+            (out / "p6_exploit_development" / "profitability-ledger.json").read_text())
+        self._assert_priced_per_finding(res)
+
+
+class TestUndeterminedRowsAreNotFlaggedAsProfitable:
+    """An unpriced row must not read as a profitable attack. (#3690)
+
+    `PerCandidateEstimator` read `economics.determined` and spent it on
+    `confidence` / `inputs` only, so the engine saw a row of
+    `attackCost: 0.0, attackProfit: 0.0` and evaluated `0.0 >= 0.0 *
+    safety_factor` -- True at every safety factor. On the run that motivated
+    this, 11 of 12 rows were unquantified, every one of them was flagged, and
+    `notes` said "12 of 12 row(s) flagged: attack profit clears attack cost".
+    One of the 11 was a pure griefing freeze with no attacker revenue at all,
+    so the ledger did not merely inflate a count, it inverted the verdict on a
+    real finding -- and p7 reads this artefact as the LIKELIHOOD axis.
+    """
+
+    FINDINGS = {"findings": [
+        {"id": "CAND-001", "title": "measured drain",
+         "economics": {"determined": True, "outcome": "extraction",
+                       "attackCostUsd": 40.0, "attackProfitUsd": 9000.0}},
+        {"id": "CAND-002", "title": "never quantified",
+         "economics": {"determined": False, "capitalRequired": "unknown"}},
+        {"id": "CAND-003", "title": "measured griefing freeze",
+         "economics": {"determined": True, "outcome": "destruction",
+                       "attackCostUsd": 120.0, "attackProfitUsd": 0.0}},
+    ]}
+
+    def _run(self, **kw):
+        return run_profitability_ledger(
+            estimators=[pl.PerCandidateEstimator()],
+            validated_findings=self.FINDINGS, **kw)
+
+    def _rows(self, res):
+        return {r["findingId"]: r for r in res["entries"]}
+
+    def test_an_unquantified_row_is_undetermined_and_never_flagged(self):
+        rows = self._rows(self._run())
+        assert rows["CAND-002"]["determined"] is False
+        assert rows["CAND-002"]["flagged"] is False, (
+            "0.0 >= 0.0 * factor must not read as 'profit clears cost'")
+
+    def test_a_measured_profitable_row_is_still_flagged(self):
+        # The fix must narrow nothing but the unpriced case: a real drain that
+        # clears its cost still flags, or this trades one wrong answer for
+        # another.
+        rows = self._rows(self._run())
+        assert rows["CAND-001"]["determined"] is True
+        assert rows["CAND-001"]["flagged"] is True
+
+    def test_a_measured_zero_profit_freeze_stays_measured_and_unflagged(self):
+        # Distinct from CAND-002: this one WAS priced and the answer is "no
+        # attacker revenue". `determined` must keep saying so, otherwise the
+        # fix erases a real measurement to silence a wrong flag.
+        rows = self._rows(self._run())
+        assert rows["CAND-003"]["determined"] is True
+        assert rows["CAND-003"]["flagged"] is False
+        assert rows["CAND-003"]["outcome"] == "destruction"
+
+    def test_counts_report_the_split(self):
+        res = self._run()
+        assert res["flaggedCount"] == 1
+        assert res["undeterminedCount"] == 1
+
+    def test_notes_do_not_count_unpriced_rows_among_the_flagged(self):
+        notes = self._run()["notes"]
+        assert "3 of 3" not in notes and "3 row(s) flagged" not in notes
+        assert "1 of 2 priced row(s) flagged" in notes
+        assert "UNDETERMINED" in notes
+
+    def test_an_all_unpriced_ledger_does_not_read_as_measured_and_safe(self):
+        res = run_profitability_ledger(
+            estimators=[pl.PerCandidateEstimator()],
+            validated_findings={"findings": [self.FINDINGS["findings"][1]]})
+        assert res["flaggedCount"] == 0
+        assert res["undeterminedCount"] == 1
+        # "no rows flagged among 1 row(s)" would claim a measurement nobody made.
+        assert "no rows flagged among" not in res["notes"]
+        assert "UNDETERMINED" in res["notes"]
+
+    def test_a_zero_zero_row_from_any_estimator_is_demoted(self):
+        """The guard is on the engine, not on one estimator's honesty."""
+
+        class _Blank:
+            name = "blank"
+
+            def estimate(self, ctx: EstimatorContext) -> list[LedgerEntry]:
+                # `determined` defaults to True: an estimator that never
+                # thought about the question still must not produce a flag out
+                # of two zeros.
+                return [LedgerEntry(assumption="unpriced")]
+
+        res = run_profitability_ledger(estimators=[_Blank()])
+        assert res["entries"][0]["determined"] is False
+        assert res["entries"][0]["flagged"] is False
+        assert res["flaggedCount"] == 0
+        assert res["undeterminedCount"] == 1
+
+    def test_markdown_shows_three_states_not_two(self):
+        md = render("profitability-ledger.json", self._run())
+        # "no" beside a row nobody priced reads as a measured "not profitable".
+        assert "undetermined" in md.lower()
+        assert "Undetermined:** 1" in md

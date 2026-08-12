@@ -762,10 +762,21 @@ def _add_untested_invariant_locked(
     category: str | None = None,
     source: str | None = None,
     invariant_id: str = "",
+    expression: str | None = None,
+    expression_lang: str | None = None,
+    notes: str | None = None,
 ) -> UntestedInvariants:
     """Append an untested invariant to ``untested-invariants.json``.
 
     Optional fields default to ``None`` = *not supplied*. (#2351)
+
+    *expression* is the machine-checkable Solidity form. Recording one here is
+    what lets Phase 5 assert the property rather than list it: a lane that
+    understood a bug well enough to state its invariant had no channel to hand
+    it over in executable form, so 20 of 20 reached ``invariant_suite`` as prose
+    and were skipped. It stays OPTIONAL — a property that genuinely cannot be
+    stated in code is recorded with *notes* saying why, which is an honest
+    untested, not a silent one. (#3705)
     """
     path = output_dir / "untested-invariants.json"
     raw = _load(path)
@@ -789,7 +800,11 @@ def _add_untested_invariant_locked(
         or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
         or _next_id("UI-", existing, floor)
     )
-    supplied = {"description": description, "category": category, "source": source}
+    supplied = {
+        "description": description, "category": category, "source": source,
+        "expression": expression, "expressionLang": expression_lang,
+        "notes": notes,
+    }
     rows = _upsert_raw(
         existing,
         _overlay(UntestedInvariant, supplied, fid=iid, is_new=idx is None),

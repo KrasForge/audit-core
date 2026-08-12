@@ -173,6 +173,27 @@ def test_surface_scan_does_not_clobber_merged_fingerprint_keys(tmp_path) -> None
     assert merged["category"] == "amm"       # this run's own value still wins
 
 
+def test_merge_fingerprint_keeps_the_coverage_stamps(tmp_path) -> None:
+    # `fingerprintCoverage` is written only by record_fingerprint_coverage, i.e.
+    # by the same producers whose `*Fingerprints` keys are preserved — and it is
+    # the record of WHY each of those is empty. It was missing from the
+    # allowlist, so a surface-scan re-run kept the five (empty) lists and
+    # dropped the note distinguishing "this producer had no input" from "this
+    # producer found nothing".
+    fp = tmp_path / "fingerprint.json"
+    fp.write_text(json.dumps({
+        "selectorFingerprints": [],
+        "fingerprintCoverage": {
+            "stamped": ["selectorFingerprints"],
+            "selectorFingerprints": "no deployed bytecode in scope",
+        },
+    }))
+    merged = _merge_fingerprint(
+        fp, {"selectorFingerprints": [], "fingerprintCoverage": {}},
+    )
+    assert merged["fingerprintCoverage"]["stamped"] == ["selectorFingerprints"]
+
+
 def test_merge_fingerprint_uses_fresh_values_with_no_prior_artefact(tmp_path) -> None:
     # First run: nothing on disk to preserve, so the producer's payload is
     # written as-is. (#2641)

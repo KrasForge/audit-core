@@ -468,7 +468,7 @@ def _own_lane_view(merged: dict, tool: str) -> dict:
 async def _write_and_return(
     path: Path, data: dict, ctx: Context | None = None, *, own_tool: str = "",
 ) -> dict:
-    from audit_core.phase_closure import stamp_diagnostic
+    from audit_core.phase_closure import note_artifact_decision, stamp_diagnostic
     from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.scope_guard import stamp_scope_violations
 
@@ -483,8 +483,12 @@ async def _write_and_return(
     path.write_text(json.dumps(data, indent=2) + "\n")
     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
     # own, so no tool reports a skip it never earned. (#3597)
-    return await _return_persisted(
-        path, _own_lane_view(data, own_tool) if own_tool else data, ctx)
+    view = _own_lane_view(data, own_tool) if own_tool else data
+    # From the OWN-LANE view, never the shared file: on `static-analysis.json`
+    # the file carries every folded producer's verdict, and reading it flat
+    # would attribute another detector's undecidedness to this one. (#3697)
+    note_artifact_decision(path.name, view)
+    return await _return_persisted(path, view, ctx)
 
 
 def _finalise_static_analysis(path: Path, data: dict) -> dict:
@@ -1461,8 +1465,11 @@ async def similarity_fingerprint(
     result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
+    # *repo* so the empty-result reason can say the source-clone and
+    # build-artefact buckets ran, rather than claiming the whole producer had no
+    # input because no address was declared. (#3690)
     record_fingerprint_coverage(
-        existing_fp, "similarityFingerprints", result, scope,
+        existing_fp, "similarityFingerprints", result, scope, r,
     )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
@@ -4342,6 +4349,9 @@ async def add_untested_invariant(
     category: str | None = None,
     source: str | None = None,
     invariant_id: str = "",
+    expression: str | None = None,
+    expression_lang: str | None = None,
+    notes: str | None = None,
     lane_shard: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -4350,6 +4360,17 @@ async def add_untested_invariant(
 
     Invariants identified during review that were never tested.
     Hands off to Phase 5 for invariant discovery and fuzzing.
+
+    **Write `expression` if you can.** It is the machine-checkable Solidity form
+    (`target.totalAssets() >= target.totalSupply()`, or a `;`-separated scenario
+    ending in an assert) and it is the ONLY thing Phase 5 can compile. Without
+    it the property is listed, not fuzzed: on one engagement all 20 recorded
+    invariants reached the harness generator as prose and were skipped,
+    including four that were the encodable forms of confirmed findings. Leave it
+    empty and say why in `notes` when the property genuinely needs an event-log
+    oracle or a quantifier no fixture can enumerate; that is an honest untested.
+    `untested_invariant_expressions_prepare` re-asks for whatever is still
+    empty. (#3705)
 
     `lane_shard` records into that lane's own shard for a distributed fan-out;
     see `add_finding`. (#3330)
@@ -4368,6 +4389,9 @@ async def add_untested_invariant(
         category=category,
         source=source,
         invariant_id=invariant_id,
+        expression=expression,
+        expression_lang=expression_lang,
+        notes=notes,
     )
     return await _recorded(
         p4 / "untested-invariants.json", result.to_dict(), lane_shard, ctx)
@@ -5915,8 +5939,9 @@ async def profitability_ledger(
     estimator computes ``(attack_cost, attack_profit, margin)`` from upstream
     artefacts (value-flow, fingerprint, scope config) and, when available,
     on-chain values via ``cast`` (offline → parametric defaults at lower
-    confidence). A row is flagged when ``attack_profit >= attack_cost *
-    safety_factor``.
+    confidence). A row is flagged when it was priced at all and
+    ``attack_profit >= attack_cost * safety_factor``; a row whose inputs were
+    never quantified is counted in ``undeterminedCount`` and never flagged.
 
     Writes profitability-ledger.json. Reads value-flow.json, fingerprint.json,
     and scope.json (for an optional ``economics`` params block).
@@ -5930,9 +5955,13 @@ async def profitability_ledger(
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     config = _upstream(o, "p0_scoping", "scope.json")
+    # See the CLI counterpart: the per-candidate estimator was fed {} on every
+    # run because no wrapper loaded this artefact. (#3689)
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     result = run_profitability_ledger(
         vf or None, fp or None, config or None,
         repo=r, safety_factor=safety_factor, rpc=rpc, skip_tools=skip_tools,
+        validated_findings=validated or None,
     )
     return await _write_and_return(p6 / "profitability-ledger.json", result, ctx)
 
@@ -5960,7 +5989,10 @@ async def exploit_frontier(
     Detectability is NOT measured anywhere in the pipeline, so it is a structural
     proxy over the chain's own steps and every row carries the basis for its
     score. A chain with no ledger row is reported as unranked, never priced at
-    zero, because a free attack dominates every real one. Writes
+    zero, because a free attack dominates every real one -- and so is one whose
+    ledger row is UNDETERMINED, whose two figures are unset defaults rather
+    than measurements; `unpricedCount` says how many were excluded that way.
+    (#3706) Writes
     p7_severity_triage/exploit-frontier.json -- #3546 moved the tool to p7,
     where ranking belongs, and its OUTPUT DIRECTORY stayed in p6. A p7 tool
     writing into p6's directory means a run that stopped at p6 has a p7
@@ -6303,6 +6335,80 @@ async def apply_invariant_expressions(
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
     )
+
+
+@mcp.tool()
+async def prepare_untested_invariant_expressions(
+    repo: str,
+    target_type: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — prepare expression tasks for the p4 invariants (prepare step).
+
+    The Phase-4 twin of `prepare_invariant_expressions`. A review lane records
+    an invariant only after understanding the code well enough to know what
+    would break it, so these are the highest-value properties in the pipeline —
+    and every one of them reached Phase 5 as prose, because nothing ever asked
+    for the Solidity. Phase 2 has this cycle and reached 70 of 72; Phase 4 had
+    none and reached 0 of 20.
+
+    Emits one task per recorded invariant with no `expression`, carrying its
+    description, category, locus and the target's public members. The framework
+    makes NO LLM call: **you write the Solidity** and call
+    `apply_untested_invariant_expressions`. Writes
+    untested-invariant-expression-tasks.json. Reads untested-invariants.json.
+    (#3705)
+    """
+    from audit_core.phases.p4_manual_review.untested_invariant_expressions import (
+        TASKS_FILE,
+        prepare_untested_invariant_expression_tasks,
+    )
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    target = target_type or str(fingerprint.get("primaryContract") or "")
+    result = prepare_untested_invariant_expression_tasks(
+        untested, public_members=list(public_members(r, target)), output_dir=p4,
+    )
+    return await _write_and_return(p4 / TASKS_FILE, result, ctx)
+
+
+@mcp.tool()
+async def apply_untested_invariant_expressions(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    replace: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4C — apply your proposed expressions onto the p4 invariants.
+
+    *proposals* is a list of `{"invariantId": "UI-001", "expression": "..."}`.
+    An empty expression is skipped, not written, so having nothing to say cannot
+    erase a real one; add `notes` to record WHY a property cannot be stated in
+    code, which is an honest untested rather than a silent one. An id no lane
+    recorded is inserted as a new invariant when the proposal also carries a
+    `statement`.
+
+    *replace* allows correcting an expression already present; off by default,
+    because the reviewer's is the accountable version. The prior expression is
+    kept in the receipt. (#3705)
+    """
+    from audit_core.phases.p4_manual_review.untested_invariant_expressions import (
+        APPLY_FILE,
+    )
+    from audit_core.phases.p4_manual_review.untested_invariant_expressions import (
+        apply_untested_invariant_expressions as _apply_uie,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = _apply_uie(p4, proposals, replace=replace)
+    return await _write_and_return(p4 / APPLY_FILE, result, ctx)
 
 
 @mcp.tool()
@@ -8872,6 +8978,14 @@ def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> d
     expected tool count, how many are accounted for (ran / skipped / degraded /
     waived), and the names still open. Read it when a call is refused, and at
     the end of a phase to reconcile the surface before moving on.
+
+    ``decidedNothing`` / ``undecided`` are the other half of the reconciliation:
+    tools that ran, wrote an artefact and decided nothing (an empty fact base, a
+    campaign whose tests aborted before comparing). They are accounted for and
+    do not block, but a phase closing with a high count did less than its tool
+    tally suggests. ``specialists`` reports the same question for the phase's
+    fan-out: which of its specialist lanes were dispatched, which the lead ran
+    itself, and which are unaccounted.
     """
     from audit_core.phase_closure import closure, gate_enabled, ledger_path
 
@@ -8928,6 +9042,49 @@ def phase_waive(
 
 
 @mcp.tool()
+def record_specialist(
+    repo: str,
+    phase: str,
+    specialist: str,
+    status: str = "dispatched",
+    note: str = "",
+    output_dir: str | None = None,
+) -> dict:
+    """Record how one of a phase's specialist lanes was covered.
+
+    A phase lead fans out to the specialists named in its own ``## Specialists``
+    section, and until this existed nothing recorded whether it did. On a real
+    run the p5 lead spawned two of its four, absorbed the other two's work, and
+    the phase closed clean — the narrowing surfaced only because a human asked,
+    and the lead's own assessment afterwards was that four high-value invariants
+    had been budget casualties rather than technical walls. The p4 manual-review
+    phase could always answer this (every finding carries a ``lane``); this is
+    the same fact for every other phase.
+
+    *status* is one of:
+
+    ``dispatched``      you spawned the specialist and it did the work.
+    ``lead``            **you did that specialist's work yourself.** A legitimate
+                        call. Record it — the point is that it is visible, not
+                        that it is forbidden.
+    ``not_applicable``  the target has no surface for the lane; *note* is
+                        required and says why.
+
+    Recording never blocks: an unaccounted lane shows in ``phase_status`` as
+    ``specialists.unaccounted`` and does not hold the phase-order gate. Call it
+    once per lane, as you go — a lead that batches the calls to the end loses
+    them all to an interrupt.
+    """
+    from audit_core.phase_closure import record_specialist as _record
+
+    _r, o = _resolve(repo, output_dir)
+    try:
+        return _record(o, phase, specialist, status=status, note=note, via="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 def record_tool_defect(
     repo: str,
     tool: str,
@@ -8942,6 +9099,8 @@ def record_tool_defect(
     rerun_via: str = "",
     artifacts_invalidated: str = "",
     reported_by: str = "",
+    update_index: int | None = None,
+    rerun_evidence: str = "",
 ) -> dict:
     """Record an audit-core defect found — and fixed — while this audit ran.
 
@@ -8968,6 +9127,16 @@ def record_tool_defect(
     `target-property`, with no edit. Loosening a zero-false-positive detector
     until an agent's expected finding appears is the failure mode this
     vocabulary exists to make visible.
+
+    *update_index* closes out an EXISTING row's re-run rather than appending:
+    the record is written before the re-run (this call is what hands back
+    `rerunCommand`), so `rerun` starts at `not-rerun` and something has to be
+    able to move it. Without that, the only ways to say "it has been re-run"
+    were a duplicate row or a hand-edit. Only the re-run fields move — the
+    symptom, diagnosis, verdict and files changed stay immutable. Note that an
+    update from a STALE server is still a write of the agent's own claim rather
+    than a re-run, so it is safe here; the *re-run itself* still goes through
+    the CLI. (#3696)
     """
     from audit_core.phase_closure import _now
     from audit_core.tool_defects import (
@@ -8976,6 +9145,7 @@ def record_tool_defect(
         record_defect,
         rerun_command,
         server_is_stale,
+        update_rerun,
         validation_issues,
     )
 
@@ -8983,6 +9153,28 @@ def record_tool_defect(
 
     def _split(raw: str) -> list[str]:
         return [x.strip() for x in str(raw or "").split(",") if x.strip()]
+
+    if update_index is not None:
+        try:
+            row = update_rerun(
+                o, int(update_index), rerun=rerun, rerun_via=rerun_via,
+                evidence=rerun_evidence,
+            )
+        except (IndexError, ValueError) as exc:
+            return {"error": str(exc)}
+        return {
+            "updated": row,
+            "index": int(update_index),
+            "defectCount": len(load_tool_defects(o).get("defects") or []),
+            "issues": [{"severity": s, "message": m}
+                       for s, m in validation_issues(o)],
+        }
+
+    missing = [n for n, v in (("tool", tool), ("symptom", symptom),
+                              ("diagnosis", diagnosis)) if not str(v or "").strip()]
+    if missing:
+        return {"error": f"{', '.join(missing)} are required when recording a new "
+                         f"defect (omit them only with update_index)"}
 
     stale = server_is_stale() or bool(_split(files_changed))
     defect = ToolDefect(
@@ -9431,7 +9623,12 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     for the tool — the distinction is kept for the operator reading
     ``phase_status``, not for the gate.
     """
-    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
+    from audit_core.phase_closure import (
+        canonical_tool,
+        record_run,
+        status_after_run,
+        undecided_reason,
+    )
     from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
 
     key = canonical_tool(name)
@@ -9462,7 +9659,8 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
             reason = "unmet upstream: " + ", ".join(
                 str(u) for u in report.unmet) if report.unmet else ""
     try:
-        record_run(output_dir, key, via="mcp", status=status, reason=reason)
+        record_run(output_dir, key, via="mcp", status=status, reason=reason,
+                   undecided=undecided_reason(result))
     except OSError:
         pass
 
@@ -9521,6 +9719,13 @@ def _install_gated_call_diagnostic() -> None:
         gate = _phase_order_gate(name, arguments)
         if gate is not None:
             raise ToolError(gate.message())
+
+        # This server runs hundreds of calls in one process, so the "did it
+        # decide anything" evidence has to be scoped to the call that produced
+        # it. Reset here, read in `_record_phase_run`. (#3697)
+        from audit_core.phase_closure import reset_decisions
+
+        reset_decisions()
 
         # THIS SESSION'S phase decides, and the registry only decides where to
         # dispatch from. The order used to be the other way round -- present in

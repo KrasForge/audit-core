@@ -8,6 +8,7 @@
       "mcp__evm__*",
       "mcp__context7__*",
       "mcp__duckduckgo__*",
+      "mcp__firecrawl__*",
       "mcp__blockscout__*",
       "mcp__etherscan__*",
       "mcp__github__*",

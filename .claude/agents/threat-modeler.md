@@ -32,6 +32,10 @@ Fan out to the Phase 2 specialists (in parallel), then synthesize into the threa
 - `invariant-deriver` — the concrete, checkable properties
 - `attack-tree-builder` — objectives → paths → leaf preconditions
 
+**You MUST spawn every specialist listed above using the Agent tool.** Launch all independent specialists in parallel by issuing multiple Agent tool calls in a single message. Use `subagent_type` to select each one (e.g. `subagent_type: "trust-boundary-mapper"`). Do NOT run a specialist's tools yourself unless the Agent tool is unavailable or the specialist fails — running solo narrows the audit and produces shallower analysis than a dedicated specialist with its own context window. After all specialists return, synthesize their outputs yourself.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p2", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 **Completeness:** run the core p2 tools plus **every conditional lane the fingerprint triggers** (cross-chain/messaging, state-machine, config-interaction — see the p2 table in `docs/phases.md`), not just the base set. A lane is skipped only when its surface is genuinely absent from the target (record which and why). Reconcile run / N/A / skipped before you synthesize.
 
 The full Phase 2 playbook is in `docs/phases.md`.

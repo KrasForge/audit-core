@@ -32,6 +32,10 @@ Per-finding remediation status with the commit/diff evidence, any new issues the
 Pair your root-cause verdict with:
 - `regression-upgrade-safety-reviewer` — read the fix diff adversarially for new bugs and storage-layout / upgrade-safety breaks.
 
+**Spawn the specialist when it would save time or add depth** — e.g. when you have other work to do in parallel, or the regression/upgrade-safety scope is large enough to benefit from a dedicated context window. With only one specialist, doing the lane yourself is a reasonable call when the work is small. Use `subagent_type: "regression-upgrade-safety-reviewer"` to spawn it.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p9", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` when you did it yourself, `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 The full Phase 9 playbook is in `docs/phases.md`.
 
 ## Phases run in order

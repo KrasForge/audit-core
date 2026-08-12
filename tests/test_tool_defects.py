@@ -229,3 +229,121 @@ class TestTheCliAndMcpSurfacesAgree:
         from audit_core import mcp_phases
 
         assert mcp_phases.group_for("record_tool_defect", "Record a defect") == "core"
+
+
+# ── #3696: a completed re-run could not be recorded ──────────────────────────
+
+
+class TestClosingOutARerun:
+    """The record was append-only, so `validate`'s "fixed and never re-run"
+    error could be tripped and never cleared: the row is written BEFORE the
+    re-run (recording it is what hands back `rerunCommand`), and nothing could
+    move `rerun` off `not-rerun` afterwards. The two available responses were a
+    duplicate row -- 23 records becoming 24, one fix counted twice -- and a
+    hand-edit of the JSON, which is what this module exists to make
+    unnecessary. (#3696)
+    """
+
+    def _pending(self, tmp_path):
+        record_defect(tmp_path, _fixed(rerun="not-rerun", rerunVia=""))
+        return tmp_path
+
+    def test_an_unrerun_fix_can_be_closed_out_in_place(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._pending(tmp_path)
+        assert any(sev == "error" and "never re-run" in msg
+                   for sev, msg in validation_issues(tmp_path))
+        row = update_rerun(
+            tmp_path, 0, rerun="clean", rerun_via="cli",
+            evidence="python -m audit_core.cli value-flow-scan repo -> 4 ledgers",
+        )
+        assert row["rerun"] == "clean"
+        assert row["rerunVia"] == "cli"
+        assert row["rerunAt"]
+        assert "4 ledgers" in row["rerunEvidence"]
+        assert validation_issues(tmp_path) == []
+
+    def test_an_update_does_not_duplicate_the_row(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._pending(tmp_path)
+        update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli")
+        rows = load_defects(tmp_path)["defects"]
+        assert len(rows) == 1, f"an update must not append: {len(rows)} rows"
+
+    def test_appending_still_works_alongside_the_update_path(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        record_defect(tmp_path, _fixed(tool="a", rerun="not-rerun", rerunVia=""))
+        record_defect(tmp_path, _fixed(tool="b", rerun="not-rerun", rerunVia=""))
+        update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli")
+        record_defect(tmp_path, _fixed(tool="c"))
+        rows = load_defects(tmp_path)["defects"]
+        assert [r["tool"] for r in rows] == ["a", "b", "c"]
+        assert [r["rerun"] for r in rows] == ["clean", "not-rerun", "clean"]
+
+    def test_an_update_cannot_rewrite_the_evidence(self, tmp_path):
+        """The narrowness IS the safety property: if an update could reach
+        `verdict` or `filesChanged`, a run could edit its own history and turn a
+        `target-property` into a `framework-defect` after the fact."""
+        from audit_core.tool_defects import _UPDATABLE, update_rerun
+
+        self._pending(tmp_path)
+        before = dict(load_defects(tmp_path)["defects"][0])
+        after = update_rerun(tmp_path, 0, rerun="still-wrong", rerun_via="cli")
+        for key, value in before.items():
+            if key in _UPDATABLE:
+                continue
+            assert after[key] == value, f"update rewrote immutable field {key!r}"
+        assert "verdict" not in _UPDATABLE and "filesChanged" not in _UPDATABLE
+
+    def test_a_missing_row_is_refused_not_appended(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._pending(tmp_path)
+        with pytest.raises(IndexError):
+            update_rerun(tmp_path, 7, rerun="clean", rerun_via="cli")
+        assert len(load_defects(tmp_path)["defects"]) == 1
+
+    def test_an_unknown_rerun_state_is_refused(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._pending(tmp_path)
+        with pytest.raises(ValueError):
+            update_rerun(tmp_path, 0, rerun="probably-fine")
+        assert load_defects(tmp_path)["defects"][0]["rerun"] == "not-rerun"
+
+    def test_the_cli_closes_out_a_rerun_without_a_new_symptom(self, tmp_path):
+        """The CLI is the surface the agent actually uses, and `--tool` /
+        `--symptom` / `--diagnosis` were `required=True`, so the update could not
+        even be expressed."""
+        from audit_core.cli import build_parser
+
+        self._pending(tmp_path)
+        parser = build_parser(include_packs=False)
+        args = parser.parse_args([
+            "record-tool-defect", str(tmp_path),
+            "--update-index", "0",
+            "--rerun", "clean", "--rerun-via", "cli",
+            "--rerun-evidence", "re-ran through the CLI; ledgers 0 -> 4",
+            "--output-dir", str(tmp_path),
+        ])
+        args.func(args)
+        rows = json.loads((tmp_path / "tool-defects.json").read_text())["defects"]
+        assert len(rows) == 1
+        assert rows[0]["rerun"] == "clean"
+        assert rows[0]["rerunEvidence"].endswith("ledgers 0 -> 4")
+
+    def test_the_cli_still_demands_evidence_for_a_new_record(self, tmp_path):
+        from audit_core.cli import build_parser
+
+        parser = build_parser(include_packs=False)
+        args = parser.parse_args([
+            "record-tool-defect", str(tmp_path),
+            "--tool", "erc_compliance",
+            "--output-dir", str(tmp_path),
+        ])
+        with pytest.raises(SystemExit):
+            args.func(args)
+        assert not (tmp_path / "tool-defects.json").exists()

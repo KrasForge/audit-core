@@ -18,6 +18,7 @@ from audit_core.redact import redact
 from audit_core.runner import (
     FORK_ENV,
     SANDBOX_VAR,
+    build_info_input_files,
     log,
     run,
     save_raw,
@@ -389,10 +390,23 @@ def _hardhat_install(
         )
 
 
+#: How many build-info *input* files to read for compiler settings. One is
+#: written per compilation job, i.e. per distinct solc version + settings combo,
+#: so a project with a multi-compiler `solidity.compilers` array needs one read
+#: per entry. The cap used to be 3 *over an unfiltered glob*, which on the
+#: Hardhat 3 layout (input + `.output.json` sidecar per job) left room for two
+#: real jobs, lexically the two oldest solc versions — so a target building
+#: 0.4.18/0.5.16/0.6.6/0.8.27 reported `["0.4.18", "0.5.16"]` and every consumer
+#: read it as a pre-0.8 codebase with unchecked arithmetic. The cap is only here
+#: to bound the read of a directory of multi-MB standard-json blobs; it must not
+#: be small enough to truncate a normal multi-compiler project.
+_MAX_BUILD_INFO_FILES = 50
+
+
 def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
     build_info = repo / "artifacts" / "build-info"
     if build_info.is_dir():
-        for bi_file in sorted(build_info.glob("*.json"))[:3]:
+        for bi_file in build_info_input_files(build_info)[:_MAX_BUILD_INFO_FILES]:
             # ``errors="replace"`` (non-UTF8 build-info) + ``isinstance`` guards
             # (a null / non-object ``input`` or ``settings``) so a malformed
             # build-info file is skipped rather than raising past the except. (#1800)
@@ -837,6 +851,88 @@ def _foundry_evm_version(repo: Path) -> str:
     return m.group(1) if m else ""
 
 
+#: EVM version names oldest-first. Used to reduce a project that compiles
+#: several units to the *newest* target it builds for, which is the
+#: risk-conservative answer for both questions this field is asked: whether the
+#: deployed set can contain PUSH0, and whether post-Cancun opcodes (EIP-1153
+#: transient storage) are even available to the code under review.
+_EVM_VERSION_ORDER: tuple[str, ...] = (
+    "homestead", "tangerinewhistle", "spuriousdragon", "byzantium",
+    "constantinople", "petersburg", "istanbul", "berlin", "london", "paris",
+    "shanghai", "cancun", "prague", "osaka",
+)
+
+_HARDHAT_EVM_VERSION_RE = re.compile(r"""evmVersion\s*:\s*["']([A-Za-z]+)["']""")
+
+
+def _newest_evm_version(names: list[str]) -> str:
+    """The newest recognised EVM version in *names* (first unknown wins)."""
+    best = ""
+    best_rank = -1
+    for raw_name in names:
+        name = raw_name.strip().lower()
+        if not name:
+            continue
+        if name not in _EVM_VERSION_ORDER:
+            # An unrecognised pin is still information; report it rather than
+            # silently degrading to "unset", which reads as "not configured".
+            if not best:
+                best = raw_name.strip()
+            continue
+        rank = _EVM_VERSION_ORDER.index(name)
+        if rank > best_rank:
+            best, best_rank = name, rank
+    return best
+
+
+def _hardhat_evm_version(repo: Path) -> str:
+    """The EVM version a Hardhat project compiles for, or ``""``.
+
+    ``_chain_checks`` used to source ``chainChecks.evmVersion`` from
+    ``foundry.toml`` alone, so on a Hardhat-only target the field was *always*
+    the empty string no matter what the project pinned. A consumer cannot tell
+    that apart from "the project pinned nothing", and the two lead opposite
+    ways: a target compiling for cancun has EIP-1153 transient storage
+    available (and `ReentrancyGuardTransient`, and TSTORE-based flags) while an
+    unset field routes every transient-storage check to N/A.
+
+    Prefers ``artifacts/build-info`` — what solc was actually handed — and falls
+    back to the ``evmVersion:`` keys in ``hardhat.config.*``. The config is read
+    with a regex on purpose: it is TypeScript, the compilers array is routinely
+    behind a ``process.env.X ? [...] : [...]`` ternary, and both branches are
+    builds this repo can produce, so reducing across all of them is correct.
+    """
+    found: list[str] = []
+
+    build_info = repo / "artifacts" / "build-info"
+    if build_info.is_dir():
+        for bi_file in build_info_input_files(build_info)[:_MAX_BUILD_INFO_FILES]:
+            try:
+                data = json.loads(bi_file.read_text(errors="replace"))
+            except (json.JSONDecodeError, OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            input_cfg = data.get("input")
+            settings = input_cfg.get("settings") if isinstance(input_cfg, dict) else None
+            ver = settings.get("evmVersion") if isinstance(settings, dict) else None
+            if isinstance(ver, str) and ver:
+                found.append(ver)
+    if found:
+        return _newest_evm_version(found)
+
+    for ext in ("js", "ts", "cjs", "mjs"):
+        cfg = repo / f"hardhat.config.{ext}"
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        found.extend(_HARDHAT_EVM_VERSION_RE.findall(text))
+    return _newest_evm_version(found)
+
+
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -949,7 +1045,10 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
     ]
     cc.targetChains = [c for c in cc.targetChains if c]
 
-    cc.evmVersion = _foundry_evm_version(repo)
+    # foundry.toml first (an explicit pin on the framework that owns the build),
+    # then the Hardhat project's own configured/built evmVersion — which used to
+    # have no reader at all, leaving the field empty on every Hardhat target.
+    cc.evmVersion = _foundry_evm_version(repo) or _hardhat_evm_version(repo)
 
     # Declared (not built) compiler versions, so the PUSH0 verdict below works
     # on a default run where the untrusted-build block never executes. (#2764)

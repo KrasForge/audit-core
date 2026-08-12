@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
@@ -184,6 +185,23 @@ class TestPerSessionPhase:
         m._active_groups_by_session.clear()
         _call("set_phase", {"phase": "all"})
 
+    @pytest.fixture
+    def repo(self, tmp_path: Path) -> str:
+        """A repo path whose *sibling* output dir is writable.
+
+        These two tests let the tool actually run, and they passed `/tmp`. Since
+        #3509 the default output dir is a sibling of the target rather than a
+        directory inside it, so `/tmp` resolves to `/tmp-audit-output` — at the
+        filesystem root, which no unprivileged user can create. The tool then
+        raised `[Errno 13] Permission denied` and the ToolError was read as the
+        phase gate refusing the call, which is the exact thing these tests
+        exist to distinguish. Nothing here is about `/tmp`; it only needed a
+        directory. (#3509 fallout)
+        """
+        d = tmp_path / "repo"
+        (d / "src").mkdir(parents=True)
+        return str(d)
+
     def _call(self, tool: str, args: dict, ctx: object | None):
         loop = asyncio.new_event_loop()
         try:
@@ -202,7 +220,7 @@ class TestPerSessionPhase:
         assert m._groups_for_session(m._session_key(a)) == {"p3"}
         assert m._groups_for_session(m._session_key(b)) == {"p5"}
 
-    def test_another_sessions_phase_cannot_deny_a_permitted_call(self) -> None:
+    def test_another_sessions_phase_cannot_deny_a_permitted_call(self, repo) -> None:
         """The actual regression: B narrowing the registry broke A's calls."""
         a, b = _FakeCtx(_FakeSession("A")), _FakeCtx(_FakeSession("B"))
         self._call("set_phase", {"phase": "p3"}, a)
@@ -213,7 +231,7 @@ class TestPerSessionPhase:
         # exposes no tools" and skip the work.
         assert "scan_all" in m.mcp._tool_manager._tools
         # …and A is entitled to it, so the call goes through.
-        self._call("scan_all", {"repo": "/tmp"}, a)
+        self._call("scan_all", {"repo": repo}, a)
 
     def test_the_union_does_not_widen_what_a_session_may_call(self) -> None:
         """Over-advertising is only safe because enforcement is unchanged: B's
@@ -315,13 +333,13 @@ class TestPerSessionPhase:
             "a session that never narrowed must not inherit another's phase"
         )
 
-    def test_a_fresh_session_can_still_call_a_tool_outside_the_other_phase(self):
+    def test_a_fresh_session_can_still_call_a_tool_outside_the_other_phase(self, repo):
         """The symptom, end to end: A on p9, FRESH calls a p3 tool."""
         a = _FakeCtx(_FakeSession("A"))
         self._call("set_phase", {"phase": "p9"}, a)
         assert "scan_all" not in m.mcp._tool_manager._tools   # listing is p9
         fresh = _FakeCtx(_FakeSession("FRESH"))
-        self._call("scan_all", {"repo": "/tmp"}, fresh)       # must not raise
+        self._call("scan_all", {"repo": repo}, fresh)         # must not raise
 
     def test_list_tool_groups_reports_the_callers_own_phase(self) -> None:
         """The diagnostic must answer "what phase am I in", not "what did the

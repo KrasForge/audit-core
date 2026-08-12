@@ -256,11 +256,20 @@ def from_p2_invariants(data: object) -> list[Candidate]:
 
 
 def from_p4_untested(data: object) -> list[Candidate]:
-    """p4 ``untested-invariants.json`` — recorded by a review lane, by hand."""
+    """p4 ``untested-invariants.json`` — recorded by a review lane, by hand.
+
+    The ``expression`` is carried through. It used to be dropped on the floor
+    here, which made the Phase-4 authoring cycle unreachable twice over: the
+    field did not exist on the record, and this reader would not have read it if
+    it had. A hand-recorded property is the best-evidenced statement in the
+    pipeline short of a reproducing PoC, and it arrived at the harness generator
+    as prose every time. (#3705)
+    """
     return [
         Candidate(
             description=_text(e.get("description")),
             category=_text(e.get("category")),
+            expression=_text(e.get("expression")),
             evidence="hand-recorded",
             artifact="p4_manual_review/untested-invariants.json",
             source_id=_text(e.get("id")),
@@ -514,6 +523,28 @@ def from_regression_properties(
     return out
 
 
+#: Artefacts whose entries are statements about an abstract MODEL rather than
+#: predicates over the code. Kept in step with the harness generator's copy;
+#: both answer the same question at their own end of the pipeline. (#3705)
+DESIGN_LEVEL_ARTIFACTS = frozenset({
+    "p5_dynamic_analysis/temporal-invariants.json",
+})
+
+
+def _no_expression_authored(entries: list[ConsolidatedInvariant]) -> int:
+    """Expression-less entries that state a property about the CODE. (#3705)"""
+    n = 0
+    for e in entries:
+        if e.machineCheckable:
+            continue
+        artifacts = {
+            str(s.get("artifact") or "") for s in e.sources if isinstance(s, dict)
+        }
+        if not (artifacts and artifacts <= DESIGN_LEVEL_ARTIFACTS):
+            n += 1
+    return n
+
+
 def _merge(into: ConsolidatedInvariant, cand: Candidate) -> None:
     """Fold *cand* into an entry that already matched its key."""
     into.sources.append({
@@ -629,7 +660,12 @@ def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
             f"`expression` on the best-evidenced entries first: the {proven} "
             f"proven-violable one(s) already have a PoC witness to encode "
             f"against, then the {by_evidence.get('hand-recorded', 0)} "
-            f"hand-recorded one(s) a reviewer flagged as untested."
+            f"hand-recorded one(s) a reviewer flagged as untested. "
+            f"{_no_expression_authored(entries)} of the un-encoded entries "
+            f"state a property about the CODE and are a closable gap "
+            f"(invariant_expressions_prepare for p2, "
+            f"untested_invariant_expressions_prepare for p4); the rest are "
+            f"design-level model statements that were never code assertions."
         )
 
     return ConsolidatedInvariants(
@@ -646,6 +682,16 @@ def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
             # reported 1 encodable when the truth was 0.
             "machineCheckableClaimed": checkable,
             "descriptiveOnly": len(entries) - checkable,
+            # The two halves of `descriptiveOnly`, which need opposite actions.
+            # A design-level model statement was never going to be a code
+            # assertion and costs nothing; a property stated about the CODE with
+            # no expression is a coverage hole somebody can close. Pooling them
+            # under one label meant an auditor who trusted it discarded both,
+            # and on the reference run the 20 in the second group held the
+            # encodable forms of four confirmed findings. (#3705)
+            "noExpressionAuthored": _no_expression_authored(entries),
+            "notAStatePredicate": (
+                len(entries) - checkable - _no_expression_authored(entries)),
             "provenViolable": proven,
             "regressionReady": sum(1 for e in entries if e.witness),
         },

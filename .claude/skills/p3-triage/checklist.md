@@ -4,7 +4,9 @@
 
 Call `set_phase("p3")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `triage-analyst` · command: `/triage`.
 
-> **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
+> **p3 is the one fat phase.** `scan_all` runs the whole *curated* `*_scan` aggregate in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
+
+> **`scan_all` is not exhaustive: 9 standalone passes are deliberately outside it**, so the curated aggregate stays zero-false-positive — `code_hygiene_scan`, `conservation_scan`, `effect_scan`, `interval_scan`, `pause_coverage_scan`, `process_defect_scan`, `spec_conformance_scan`, `taint_scan`, `vyper_scan`. They are marked **standalone** in the lists below (here and in the subphase checklists). Each is a separate reconciliation item: run it where its precondition holds, or waive it N/A with a reason. A `scan_all` run does **not** close them in the phase ledger.
 
 ## MCP tools (60)
 
@@ -17,7 +19,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode) folded into static-analysis.json.
 - [ ] `callback_auth_scan` — Phase 3.1.54: Receiver-side flash-loan / DEX pool callback authentication.
 - [ ] `codeless_call_scan` — Phase 3.1.57: Call to a codeless address ("phantom function").
-- [ ] `conservation_scan` — Phase 3.1.61.
+- [ ] `conservation_scan` **standalone — `scan_all` does not run this** — Phase 3.1.61.
 - [ ] `context_hazard_scan` — Phase 3.1.34: Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
 - [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
@@ -25,7 +27,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `custom_pattern_matching` — Phase 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither detectors) folded into static-analysis.json.
 - [ ] `detector_benchmark` — Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus.
 - [ ] `dos_scan` — Phase 3.1.11: Denial of service (unbounded state-array loops, calls in loops).
-- [ ] `effect_scan` — Phase 3.1.62.
+- [ ] `effect_scan` **standalone — `scan_all` does not run this** — Phase 3.1.62.
 - [ ] `emergency_scan` — Phase 3.1.21: Emergency stop / pausability (pause without unpause, unprotected pause).
 - [ ] `encoding_scan` — Phase 3.1.25: Encoding / assembly safety (encodePacked collision, code-size EOA gate).
 - [ ] `ethvalue_scan` — Phase 3.1.23: ETH value accounting (msg.value in loop, locked ether).
@@ -34,7 +36,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `gasparam_scan` — Phase 3.1.29: Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
 - [ ] `governance_scan` — Phase 3.1.16: Governance / flash-loan (live-balance voting, double execution).
 - [ ] `identifier_scan` — Phase 3.1.33: Identifier / name safety (state-variable shadowing, confusable homoglyphs).
-- [ ] `interval_scan` — Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
+- [ ] `interval_scan` **standalone — `scan_all` does not run this** — Phase 3.1.60: interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
 - [ ] `known_exploit_matching` — Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
 - [ ] `l2_scan` — Phase 3.1.52: L2 / rollup execution semantics that generic bridge/oracle passes miss.
 - [ ] `lowlevel_scan` — Phase 3.1.13: Low-level call safety (unchecked returns, caller-controlled targets).
@@ -44,7 +46,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `negative_space` — Phase 3.2.6 — The missing-mechanism family, by negation-as-failure.
 - [ ] `oracle_guard_scan` — Phase 3.1.31: Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7: Oracle safety (stale Chainlink answer, spot-price manipulation).
-- [ ] `pause_coverage_scan` — Phase 3.1.56: Pause coverage.
+- [ ] `pause_coverage_scan` **standalone — `scan_all` does not run this** — Phase 3.1.56: Pause coverage.
 - [ ] `pragma_scan` — Phase 3.1.22: Compiler / pragma safety (floating pragma, pre-0.8 pragma).
 - [ ] `proxy_scan` — Phase 3.1.10: Proxy safety (disable-initializers, arbitrary delegatecall, storage gap).
 - [ ] `randomness_scan` — Phase 3.1.14: Randomness / time dependence (block-derived entropy, block.number clock).
@@ -56,12 +58,12 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `slot_alias_scan` — Phase 3.1.60: symbolic storage-slot aliasing.
 - [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 - [ ] `solql_query` — Phase 3.2.5 — SolQL-lite declarative detectors over the AST fact schema.
-- [ ] `spec_conformance_scan` — Phase 3.1.59.
+- [ ] `spec_conformance_scan` **standalone — `scan_all` does not run this** — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_copy_scan` — Phase 3.1.73 - Storage copy: a struct copied into memory, mutated, and never written back, so the state change the author wrote is discarded.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58.
-- [ ] `taint_scan` — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+- [ ] `taint_scan` **standalone — `scan_all` does not run this** — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
 - [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30: Unicode source safety (Trojan Source bidi controls, invisible characters).

@@ -83,6 +83,9 @@ class TestAllThreeEnginesAreDriven:
         assert set(sources) == {
             "ConsolidatedInvariants.t.sol", "EchidnaConsolidated.sol",
             "HalmosConsolidated.t.sol",
+            # The concrete subclass. `forge test` instantiates nothing
+            # abstract, so without it the whole suite is unrun. (#3705)
+            "ConsolidatedInvariantsBound.t.sol",
         }
 
     def test_echidna_property_returns_bool(self):
@@ -856,3 +859,368 @@ def test_a_real_binder_outside_a_string_survives():
     decls, _ghosts = free_bindings(
         "vm.prank(notOwner); target.setFee(newFee);", members=["setFee"])
     assert binder_names(decls) == {"notOwner", "newFee"}
+
+
+# ── #3705: a multi-contract protocol's invariants must bind ──────────────────
+#
+# Measured on the TCG-VAULT run: 166 invariant statements, 3 turned into runnable
+# assertions. The largest single group -- 69 -- carried WORKING Solidity and was
+# dropped because it named `founderNFT`, `tcgrToken`, `converter` and the
+# generator binds exactly one receiver. The reason string blamed the invariant
+# for a limitation of the generator.
+
+_PROTOCOL_SOURCES = [
+    ("contracts/Vault.sol", """
+        pragma solidity ^0.8.20;
+        contract FounderNFT { function totalMinted() public view returns (uint256) {} }
+        interface ITCGRToken { function totalSupply() external view returns (uint256); }
+        contract TCGVaultStakingVault {
+            FounderNFT public immutable founderNFT;
+            ITCGRToken public tcgrToken;
+            uint256 public totalAssets;
+            struct Position { uint256 amount; }
+            Position internal position;
+        }
+    """),
+]
+
+
+class TestProtocolInstancesBind3705:
+    def test_a_contract_typed_state_variable_is_recovered(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            instance_types,
+        )
+
+        got = instance_types(_PROTOCOL_SOURCES)
+        assert got["founderNFT"] == "FounderNFT"
+        assert got["tcgrToken"] == "ITCGRToken"
+
+    def test_a_struct_typed_variable_is_not_an_instance(self):
+        """A struct has no members to call through, so declaring one as a
+        receiver would trade one compile error for another."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            instance_types,
+        )
+
+        assert "position" not in instance_types(_PROTOCOL_SOURCES)
+
+    def test_a_cross_contract_invariant_is_encoded_not_skipped(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            instance_types,
+        )
+
+        entry = {
+            "id": "INV-069", "description": "founder supply is capped",
+            "expression": "founderNFT.totalMinted() <= 490",
+            "evidence": "hand-recorded", "locus": "TCGVaultStakingVault",
+        }
+        props, skipped = encodable(
+            [entry], instance_map=instance_types(_PROTOCOL_SOURCES))
+        assert [p.id for p in props] == ["INV-069"], skipped
+
+    def test_the_instance_is_declared_with_its_contract_type(self):
+        """`address internal founderNFT;` is "Member totalMinted not found"."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            instance_types,
+        )
+
+        decls, _ghosts = free_bindings(
+            "founderNFT.totalMinted() <= 490", [],
+            instance_map=instance_types(_PROTOCOL_SOURCES))
+        assert decls == ["FounderNFT founderNFT"]
+
+    def test_the_instance_type_is_collected_for_import(self):
+        """It is named only in the DECLARATION this generator emits, so an
+        expression-only scan emits a declaration nothing imports."""
+        p = Property(
+            id="INV-069", fn="INV_069", expression="founderNFT.totalMinted() <= 490",
+            description="", evidence="hand-recorded",
+            binders=("FounderNFT founderNFT",))
+        assert named_types([p]) == ["FounderNFT"]
+
+    def test_a_property_naming_target_AND_another_instance_binds(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            instance_types,
+        )
+
+        entry = {
+            "id": "INV-070", "description": "vault backs the token",
+            "expression": "target.totalAssets() >= tcgrToken.totalSupply()",
+            "evidence": "hand-recorded", "locus": "TCGVaultStakingVault",
+        }
+        props, skipped = encodable(
+            [entry], instance_map=instance_types(_PROTOCOL_SOURCES))
+        assert [p.id for p in props] == ["INV-070"], skipped
+        assert "ITCGRToken tcgrToken" in props[0].binders
+
+    def test_a_receiver_with_no_resolvable_type_is_still_refused(self):
+        """The fix must not become "declare everything": a name nothing types
+        can be neither declared nor cast, and encoding it breaks the build."""
+        entry = {
+            "id": "INV-071", "description": "x", "expression": "harness.d() > 0",
+            "evidence": "hand-recorded",
+        }
+        props, skipped = encodable([entry], instance_map={"founderNFT": "FounderNFT"})
+        assert props == []
+        assert "cannot bind" in skipped[0]["reason"]
+
+    def test_the_skip_reason_blames_the_fixture_not_the_invariant(self):
+        entry = {"id": "INV-072", "description": "x", "expression": "1 + 1 == 2"}
+        _props, skipped = encodable([entry])
+        assert skipped[0]["kind"] == "unbound-fixture"
+        assert "unbound, not unencodable" in skipped[0]["reason"]
+
+
+# ── #3705: the suite has to be instantiable, or it is unrun ──────────────────
+
+
+class TestTheSuiteIsBound3705:
+    def test_a_concrete_subclass_is_emitted(self):
+        _result, sources = build(_art([CHECKABLE]))
+        bound = sources["ConsolidatedInvariantsBound.t.sol"]
+        assert "contract ConsolidatedInvariantsBound is ConsolidatedInvariants" in bound
+        assert "abstract contract ConsolidatedInvariantsBound" not in bound
+
+    def test_the_unimplemented_hook_reverts_rather_than_passing(self):
+        """`forge test` instantiates nothing abstract, so the three encoded
+        properties on the reference run were neither passing nor failing. They
+        were unrun, and the artefact said buildVerified: true."""
+        _result, sources = build(_art([CHECKABLE]))
+        bound = sources["ConsolidatedInvariantsBound.t.sol"]
+        assert "revert(" in bound
+        assert "UNBOUND" in bound
+
+    def test_the_artefact_says_the_properties_have_not_run(self):
+        result, _sources = build(_art([CHECKABLE]))
+        assert result.pendingBinding is True
+        assert result.boundContract == "ConsolidatedInvariantsBound"
+        assert "NOT RUN" in result.notes
+
+    def test_an_existing_hand_written_binding_is_not_overwritten(self):
+        """Emitting the reverting stub over a fixture somebody already wrote
+        would take a working suite red, which inverts the point."""
+        result, sources = build(_art([CHECKABLE]), emit_binding=False)
+        assert "ConsolidatedInvariantsBound.t.sol" not in sources
+        assert result.pendingBinding is False
+
+    def test_a_hand_written_binding_is_detected(self, tmp_path: Path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_concrete_binding,
+        )
+
+        assert has_concrete_binding(tmp_path) is False
+        (tmp_path / "MyInv.t.sol").write_text(
+            "contract MyInvariants is ConsolidatedInvariants { }")
+        assert has_concrete_binding(tmp_path) is True
+
+    def test_the_generated_stub_does_not_count_as_a_binding(self):
+        """Otherwise the second run reads its own stub as the auditor's fixture
+        and stops emitting it."""
+        import tempfile
+
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            BOUND_FILE,
+            has_concrete_binding,
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / BOUND_FILE).write_text(
+                "contract ConsolidatedInvariantsBound is ConsolidatedInvariants {}")
+            assert has_concrete_binding(root) is False
+
+
+# ── #3705: a pass is not evidence when the property was never evaluated ──────
+
+
+class TestVacuityIsVisible3705:
+    def test_a_short_circuiting_disjunction_is_recognised(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            vacuity_guard,
+        )
+
+        assert vacuity_guard(
+            "target.totalSupply() == 0 || target.convertToAssets(1e18) >= 1e18"
+        ) == "target.totalSupply() == 0"
+
+    def test_a_plain_predicate_carries_no_guard(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            vacuity_guard,
+        )
+
+        assert vacuity_guard("target.a() <= target.b()") == ""
+
+    def test_a_disjunction_that_is_not_an_emptiness_test_carries_no_guard(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            vacuity_guard,
+        )
+
+        assert vacuity_guard("target.a() > 1 || target.b() > 2") == ""
+
+    def test_a_top_level_split_ignores_bracketed_operators(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            split_top_level,
+        )
+
+        assert split_top_level("f(a || b) || c", "||") == ["f(a || b) ", " c"]
+
+    def test_the_guarded_property_reports_not_evaluated_rather_than_passing(self):
+        entry = dict(
+            CHECKABLE, id="INV-050",
+            expression="target.totalSupply() == 0 || target.price() >= 1e18")
+        _result, sources = build(_art([entry]))
+        suite = sources["ConsolidatedInvariants.t.sol"]
+        assert "if (target.totalSupply() == 0)" in suite
+        assert "NOT EVALUATED" in suite
+        # And it still asserts for every state where the guard is false: a
+        # property legitimately trivially true in a reachable state must not be
+        # rejected, only reported as unexercised where it was.
+        assert 'assertTrue(target.totalSupply() == 0 || target.price() >= 1e18' in suite
+
+    def test_the_artefact_names_the_guarded_properties(self):
+        entry = dict(
+            CHECKABLE, id="INV-050",
+            expression="target.totalSupply() == 0 || target.price() >= 1e18")
+        result, _sources = build(_art([entry]))
+        assert result.vacuityGuards == [
+            {"id": "INV-050", "guard": "target.totalSupply() == 0"}]
+
+    def test_an_unguarded_property_is_emitted_exactly_as_before(self):
+        _result, sources = build(_art([CHECKABLE]))
+        assert "audit-core:vacuous" not in sources["ConsolidatedInvariants.t.sol"]
+
+
+# ── #3705: "descriptive only" was one label over two populations ─────────────
+
+
+class TestExpressionlessSkipsAreSplit3705:
+    def test_a_design_level_statement_is_not_a_coverage_gap(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            SKIP_NOT_A_PREDICATE,
+            expressionless_skip,
+        )
+
+        kind, reason = expressionless_skip({
+            "id": "INV-100", "description": "State 'Initialized' can only be "
+                                            "entered via [initialize()]",
+            "sources": [{"artifact": "p5_dynamic_analysis/temporal-invariants.json"}],
+        })
+        assert kind == SKIP_NOT_A_PREDICATE
+        assert "not a coverage gap" in reason
+
+    def test_a_hand_recorded_p4_property_is_a_coverage_gap(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            SKIP_NO_EXPRESSION,
+            expressionless_skip,
+        )
+
+        kind, reason = expressionless_skip({
+            "id": "INV-101", "description": "only the vault may mint",
+            "sources": [{
+                "artifact": "p4_manual_review/untested-invariants.json"}],
+        })
+        assert kind == SKIP_NO_EXPRESSION
+        assert "UNTESTED rather than untestable" in reason
+
+    def test_an_entry_with_no_source_defaults_to_the_gap_reading(self):
+        """The safe direction: an unknown producer is assumed to have stated a
+        property about the code, so it stays on somebody's worklist."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            SKIP_NO_EXPRESSION,
+            expressionless_skip,
+        )
+
+        assert expressionless_skip({"id": "X"})[0] == SKIP_NO_EXPRESSION
+
+    def test_the_counts_are_reported_per_kind(self):
+        design = {
+            "id": "INV-100", "description": "model statement", "expression": "",
+            "sources": [{"artifact": "p5_dynamic_analysis/temporal-invariants.json"}],
+        }
+        gap = {
+            "id": "INV-101", "description": "only the vault may mint",
+            "expression": "",
+            "sources": [{"artifact": "p4_manual_review/untested-invariants.json"}],
+        }
+        result, _sources = build(_art([CHECKABLE, design, gap]))
+        assert result.skippedByKind["not-a-state-predicate"] == 1
+        assert result.skippedByKind["no-expression-authored"] == 1
+
+
+# ── #3705: the diagnosis was always right; nothing acted on it ───────────────
+#
+# `familyGapSuspected` fired, `assertingHarnesses: 0` was reported,
+# `mutation_test` refused to score a red baseline and `invariant_kill_rate`
+# returned null rather than 0 -- and none of it changed any outcome, because
+# nothing downstream read any of it. These wire the p5 lane into the closure
+# ledger's `decided` channel, so a scaffold suite closes the phase UNCLEAN.
+
+
+class TestAScaffoldSuiteDoesNotCloseClean3705:
+    def test_no_encodable_properties_decides_nothing(self):
+        result, _sources = build(_art([PROSE]))
+        assert result.decided is False
+        assert "UNKNOWN" in result.undecidedReason
+
+    def test_an_unbound_suite_decides_nothing_even_though_it_built(self):
+        """`buildVerified` says the Solidity compiled. It is a much weaker
+        claim than "the properties ran", and it was the only one reported."""
+        result, _sources = build(_art([CHECKABLE]))
+        assert result.pendingBinding is True
+        assert result.decided is False
+        assert "UNBOUND" in result.undecidedReason
+
+    def test_a_bound_suite_decides_something(self):
+        result, _sources = build(_art([CHECKABLE]), emit_binding=False)
+        assert result.decided is True
+        assert result.undecidedReason == ""
+
+    def test_the_ledger_reads_it_as_undecided(self, tmp_path: Path):
+        """The seam: an artefact carrying `decided: false` makes the phase
+        close as `decidedNothing`, so it reaches phase_status and the Phase-8
+        coverage limitations instead of dying in a notes field."""
+        from audit_core.phase_closure import (
+            note_artifact_decision,
+            reset_decisions,
+            undecided_reason,
+        )
+
+        result, _sources = build(_art([CHECKABLE]))
+        reset_decisions()
+        note_artifact_decision("invariant-suite.json", result.to_dict())
+        assert "UNBOUND" in undecided_reason()
+
+    def test_a_family_gap_in_the_workspace_is_undecided(self):
+        from audit_core.models import SuiteWorkspace
+        from audit_core.phase_closure import (
+            note_artifact_decision,
+            reset_decisions,
+            undecided_reason,
+        )
+        from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+            _harness_coverage,
+            mark_family_gap_undecided,
+        )
+
+        ws = SuiteWorkspace(
+            invariantHarnesses=["InvariantTest_A.t.sol"],
+            harnessCoverage=_harness_coverage(["InvariantTest_A.t.sol"], []),
+        )
+        assert ws.harnessCoverage["familyGapSuspected"] is True
+        mark_family_gap_undecided(ws)
+        assert ws.decided is False
+        reset_decisions()
+        note_artifact_decision("test-workspace.json", ws.to_dict())
+        assert "UNVERIFIED" in undecided_reason()
+
+    def test_an_asserting_workspace_still_decides(self):
+        """The guard must not become "p5 is always unclean": a harness set that
+        asserts something has decided something."""
+        from audit_core.models import SuiteWorkspace
+        from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+            mark_family_gap_undecided,
+        )
+
+        ws = mark_family_gap_undecided(SuiteWorkspace(harnessCoverage={}))
+        assert ws.decided is True
+        assert ws.undecidedReason == ""

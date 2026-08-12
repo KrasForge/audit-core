@@ -34,6 +34,10 @@ Fan out to the Phase 1 specialists (in parallel), then synthesize their outputs 
 - `dependency-analyst` — external deps + integration hazards
 - `fork-lineage-analyst` — fork base detection + diff review queue
 
+**You MUST spawn every specialist listed above using the Agent tool.** Launch all independent specialists in parallel by issuing multiple Agent tool calls in a single message. Use `subagent_type` to select each one (e.g. `subagent_type: "value-flow-analyst"`). Do NOT run a specialist's tools yourself unless the Agent tool is unavailable or the specialist fails — running solo narrows the audit and produces shallower analysis than a dedicated specialist with its own context window. After all specialists return, synthesize their outputs yourself.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p1", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 **Completeness:** run every p1 tool whose precondition the target meets (value-flow, access, upgradeable, deps/coverage, structure/lineage — see the p1 table in `docs/phases.md`), not just the load-bearing few. A tool is left unrun only when genuinely N/A (record why) or its binary is absent (auto-`skippedReason`). Reconcile run / N/A / skipped before you synthesize.
 
 The full Phase 1 playbook is in `docs/phases.md`.

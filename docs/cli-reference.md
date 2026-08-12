@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 261 subcommands (261 core +
+The complete `audit-core` command surface: 264 subcommands (264 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -236,6 +236,8 @@ record findings with evidence. See [phases › p4](phases.md).
 | `add-finding` | `adf` | Record a manual finding, writes `findings.json` (`--title`/`--severity`/`--description` required) |
 | `add-suspicious-site` | `ass` | Record a suspicious code site to revisit, writes `suspicious-sites.json` |
 | `add-untested-invariant` | `aui` | Record an untested invariant, writes `untested-invariants.json` |
+| `untested-invariant-expressions-prepare` | `uiep` | Prepare expression-authoring tasks for the invariants a review lane recorded |
+| `untested-invariant-expressions-apply` | `uiea` | Apply proposed expressions onto `untested-invariants.json` |
 | `promote-candidate` | `prc` | Promote a finding to exploit candidate, writes `exploit-candidates.json` (`--poc-path` binds a PoC you wrote yourself) |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue, writes `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
@@ -408,6 +410,7 @@ run hygiene. These are where a run usually starts and ends.
 | `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
+| `record-specialist` | none | Record how one of a phase's specialist lanes was covered (`--phase`, `--specialist`, `--status dispatched\|lead\|not_applicable`, `--note`). A lane the lead did itself is a legitimate call; an unrecorded one is an unmeasured narrowing of the phase. MCP: `record_specialist` |
 | `record-tool-defect` | none | Record an audit-core defect found (and fixed) while an audit ran (`--tool`, `--symptom`, `--diagnosis`, `--verdict`, `--file-changed`, `--rerun`, `--rerun-via`, `--invalidated`). Written by the `tool-debugger` agent; `validate` refuses to call the run clean until every fixed tool has been re-run. MCP: `record_tool_defect` |
 
 ---

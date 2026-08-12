@@ -4,12 +4,13 @@
 
 Call `set_phase("p4")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `manual-reviewer` · command: `/review`.
 
-## MCP tools (15)
+## MCP tools (17)
 
 - [ ] `add_finding` — Phase 4C — Record a manual review finding → findings.json.
 - [ ] `add_suspicious_site` — Phase 4C — Record a suspicious code site → suspicious-sites.json.
 - [ ] `add_untested_invariant` — Phase 4C — Record an untested invariant → untested-invariants.json.
 - [ ] `apply_finding_proposals` — Phase 4C — apply your proposed findings into findings.json (MCP apply step).
+- [ ] `apply_untested_invariant_expressions` — Phase 4C — apply your proposed expressions onto the p4 invariants.
 - [ ] `async_composition` — Phase 4.8 — Async-composition review lane.
 - [ ] `business_logic_review` — Phase 4.15 — Business-logic / spec-conformance review lane.
 - [ ] `lane_briefing` — Phase 4.17 — Derive the briefing every review lane receives.
@@ -17,6 +18,7 @@ Call `set_phase("p4")` first. **Run every tool below whose precondition the targ
 - [ ] `lifecycle_review` — Phase 4.6 — Lifecycle-state review lane.
 - [ ] `merge_lane_shards` — Phase 4.18 — Fold every per-lane shard into the shared p4 artefacts.
 - [ ] `prepare_finding_proposals` — Phase 4C — prepare finding-proposal tasks from the review work-queue (MCP prepare step).
+- [ ] `prepare_untested_invariant_expressions` — Phase 4C — prepare expression tasks for the p4 invariants (prepare step).
 - [ ] `promote_to_exploit_candidate` — Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 - [ ] `review_prep` — Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns.
 - [ ] `review_workspace` — Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting.

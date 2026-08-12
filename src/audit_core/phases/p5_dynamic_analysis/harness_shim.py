@@ -123,6 +123,11 @@ contract Test is StdInvariant {{
     event log(string);
     event log_named_uint(string key, uint256 val);
     event log_named_address(string key, address val);
+    // forge-std's DSTest declares this one and `invariant_suite` emits it for
+    // the non-triviality guard on a short-circuiting property, so a pre-0.8
+    // target would otherwise lose every guarded property to "Undeclared
+    // identifier". (#3705)
+    event log_named_string(string key, string val);
 
     /// @dev Same semantics as forge-std's: map a fuzzed value into [min, max].
     function bound(uint256 x, uint256 min, uint256 max) internal pure returns (uint256) {{

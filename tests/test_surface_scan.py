@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from audit_core.models import Fingerprint
@@ -1141,6 +1142,61 @@ def test_non_empty_result_clears_a_stale_coverage_note() -> None:
     # bypassing the CLI/MCP wrapper layer used to produce. (#3566)
     assert "abiFingerprints" not in fp["fingerprintCoverage"]
     assert fp["fingerprintCoverage"]["stamped"] == ["abiFingerprints"]
+
+
+def test_similarity_coverage_note_admits_its_source_buckets_ran(
+    tmp_path: Path,
+) -> None:
+    """`similarity_fingerprint` is not bytecode-only, so "had no input" was a lie.
+
+    Three of its four buckets — source clones, artefact self-comparison and
+    slither-simil — read the repo, not an address. Stamping the field with "no
+    deployed bytecode in scope … so this producer had no input" on an
+    address-free scope asserted the wrong one of the two states this stamp
+    exists to tell apart, and told a downstream reader the whole cross-contract
+    similarity layer never ran. (#3690)
+    """
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
+
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    (contracts / "A.sol").write_text("contract A { function a() external {} }")
+    (contracts / "B.sol").write_text("contract B { function b() external {} }")
+    art = tmp_path / "artifacts" / "contracts" / "A.sol"
+    art.mkdir(parents=True)
+    (art / "A.json").write_text(json.dumps({
+        "contractName": "A", "sourceName": "contracts/A.sol",
+        "abi": [{"type": "function", "name": "a", "inputs": []}],
+        "deployedBytecode": "0x" + "60806040" * 40,
+    }))
+
+    fp: dict = {}
+    record_fingerprint_coverage(
+        fp, "similarityFingerprints", [], {"chains": []}, tmp_path,
+    )
+    note = fp["fingerprintCoverage"]["similarityFingerprints"]
+    assert "this producer had no input" not in note
+    assert "DID run" in note
+    assert "2 source file(s)" in note
+    assert "1 first-party build artefact(s)" in note
+
+    # A repo with neither keeps the plain reason: there really was no input.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    fp2: dict = {}
+    record_fingerprint_coverage(
+        fp2, "similarityFingerprints", [], {"chains": []}, bare,
+    )
+    assert "had no input" in fp2["fingerprintCoverage"]["similarityFingerprints"]
+
+    # The other four fields are genuinely bytecode-only and must not change.
+    fp3: dict = {}
+    record_fingerprint_coverage(
+        fp3, "structuralFingerprints", [], {"chains": []}, tmp_path,
+    )
+    assert "had no input" in fp3["fingerprintCoverage"]["structuralFingerprints"]
 
 
 # ── solidity-code-metrics (#3382) ────────────────────────────────────────────

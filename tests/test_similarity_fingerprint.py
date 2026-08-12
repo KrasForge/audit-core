@@ -314,6 +314,40 @@ class TestFileFinders:
     def test_find_solidity_no_src(self, tmp_path):
         assert _find_solidity_sources(tmp_path) == []
 
+    def test_out_of_scope_sources_do_not_reach_the_clone_bucket(self, tmp_path):
+        """The two halves of this producer disagreed about what is first-party.
+
+        `is_vendored_artefact` has dropped vendored and test trees since #3558,
+        while the source half dropped nothing — so one run compared 11
+        first-party artefacts against 42 source files, the extra 22 being a
+        PancakeSwap V2 mock tree already listed in `scope.outOfScope`. Two
+        normalised-identical mocks there are emitted as a confidence-1.0
+        `source-clone` finding about code nobody is auditing. (#3691)
+        """
+        contracts = tmp_path / "contracts"
+        (contracts / "test").mkdir(parents=True)
+        (contracts / "Real.sol").write_text("contract Real {}")
+        (contracts / "test" / "MockA.sol").write_text("contract P { }")
+        (contracts / "test" / "MockB.sol").write_text("contract P { }")
+
+        assert len(_find_solidity_sources(tmp_path)) == 3
+        scope = {"outOfScope": [
+            "contracts/test/MockA.sol", "contracts/test/MockB.sol",
+        ]}
+        kept = _find_solidity_sources(tmp_path, scope)
+        assert [p.name for p in kept] == ["Real.sol"]
+
+        # …and the whole clone group they would have formed is gone with them.
+        res = run_similarity_fingerprint(
+            tmp_path, scope, {}, {}, output_dir=None, skip_tools=True,
+        )
+        assert res == []
+
+        # A scope that names the entire tree must not empty the corpus: that
+        # would turn "nothing was compared" into a clean-looking [].
+        all_out = {"outOfScope": ["contracts"]}
+        assert len(_find_solidity_sources(tmp_path, all_out)) == 3
+
 
 # ── local registry tests ─────────────────────────────────────────────────
 

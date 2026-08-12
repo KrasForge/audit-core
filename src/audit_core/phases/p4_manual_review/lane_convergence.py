@@ -568,6 +568,39 @@ def build_convergence(
 _FUNC_DECL = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 
+def _source_path(repo: Path, rel: str) -> Path | None:
+    """The file under ``repo`` that a finding's recorded path names, or None.
+
+    Tries the recorded path first, then progressively drops leading segments —
+    most specific suffix wins, and only a path that actually exists is accepted.
+
+    Clustering already tolerates prefix variance: `_norm_file` compares on the
+    tail precisely because lanes cite one file as ``X.sol`` / ``contracts/X.sol``
+    / ``./contracts/X.sol``. Resolution did NOT, and joined the recorded string
+    straight onto the repo root, so a lane whose path repeated the repo's own
+    leaf (``contracts/contracts/X.sol`` against a repo rooted AT ``contracts/``)
+    silently resolved to no function at all.
+
+    That miss is not neutral. `_Cluster.accepts` requires the stronger locus
+    signal — the same resolved function — from a row whose mechanism wording it
+    could not recognise, so an unresolved function on the row that happens to
+    SEED a cluster locks every mechanism-less row out of it. On the TCG-VAULT
+    run four lanes at one byte-identical file+line+function were emitted as a
+    3-way cluster plus a singleton, and the singleton carried "every other lane
+    walked past the same code" while three other lanes stood at that line. A
+    path-spelling difference must not be able to say that. (#3689)
+    """
+    parts = [
+        p for p in rel.replace("\\", "/").split("/")
+        if p and p not in (".", "..")
+    ]
+    for i in range(len(parts)):
+        candidate = repo.joinpath(*parts[i:])
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_functions(repo: Path | None, findings: list[dict]) -> dict[str, str]:
     """Map finding id → enclosing function name, read from the target source.
 
@@ -588,9 +621,9 @@ def resolve_functions(repo: Path | None, findings: list[dict]) -> dict[str, str]
         if not rel or line <= 0:
             continue
         if rel not in cache:
-            path = (repo / rel.lstrip("./"))
+            path = _source_path(repo, rel)
             decls: list[tuple[int, str]] = []
-            if path.is_file():
+            if path is not None:
                 try:
                     text = path.read_text(errors="replace")
                 except OSError:

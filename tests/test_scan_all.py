@@ -159,6 +159,42 @@ def test_passes_exclusion_note_matches_the_pinned_allowlist():
         f"exclusion NOTE cites tests that do not exist: {dangling}")
 
 
+def test_every_doc_that_lists_the_standalone_passes_lists_all_of_them():
+    """The exclusion list is restated in prose an auditor reads to decide what
+    still has to be run, and every hand-maintained copy has drifted: the p3
+    skill said seven while nine were excluded, `docs/phases.md` said six, and
+    `docs/cli-reference.md` said nine but with a different nine.
+
+    The derived set (`phase_surface.SCAN_ALL_STANDALONE`, subtracted from the
+    live `p3-scan:*` surface) is the only source of truth. A restating document
+    must name every member of it. The p3 SKILL.md copy is no longer hand-written
+    at all -- it is a generated block -- and this catches the rest.
+    """
+    import pathlib
+
+    from audit_core.phase_surface import SCAN_ALL_STANDALONE
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    docs = {
+        "docs/phases.md": "Standalone (not in `scan_all`)",
+        "docs/cli-reference.md": "standalone passes",
+        ".claude/skills/p3-triage/SKILL.md": "not exhaustive",
+    }
+    for rel, anchor in docs.items():
+        text = (root / rel).read_text(encoding="utf-8")
+        assert anchor in text, f"{rel} no longer restates the exclusion list"
+        # The paragraph that restates it: from the anchor to the next blank line
+        # in prose, or the end of the table row.
+        start = text.index(anchor)
+        para = text[start:start + 1400]
+        for name in SCAN_ALL_STANDALONE:
+            dashed = name.replace("_", "-")
+            assert name in para or dashed in para, (
+                f"{rel} restates the standalone-pass list without {name}; "
+                "regenerate/update it from phase_surface.SCAN_ALL_STANDALONE"
+            )
+
+
 def test_run_findings_returns_one_entry_per_pass():
     results = run_findings([("Bad.sol", MULTI)])
     assert len(results) == len(registered_tools())

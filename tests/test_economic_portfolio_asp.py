@@ -68,14 +68,22 @@ def test_mcp_wiring(tmp_path) -> None:
 
     from audit_core.mcp_server import mcp
 
+    # The input stays in p6 and the OUTPUT lands in p7: p7 ranks what p6
+    # measured, which is the whole rule the #3548 split follows. #3546 moved
+    # `economic_optimum`'s phase gate and a92d435d (2026-08-08) moved its output
+    # directory to match; this test still looked for the artefact under
+    # `p6_exploit_development/` and had been failing on the `.exists()` since.
     p6 = tmp_path / "audit-output" / "p6_exploit_development"
     p6.mkdir(parents=True)
     (p6 / "profitability-ledger.json").write_text(json.dumps(_LEDGER))
     asyncio.run(mcp.call_tool(
         "economic_optimum", {"repo": str(tmp_path), "capital_budget_usd": 100000}))
-    out = p6 / "economic-optimum.json"
+    p7 = tmp_path / "audit-output" / "p7_severity_triage"
+    out = p7 / "economic-optimum.json"
     assert out.exists()
     data = json.loads(out.read_text())
     assert data["status"] == "run"
     assert data["totalNetProfitUsd"] == 415000.0
-    assert (p6 / "economic-optimum.md").exists()
+    assert (p7 / "economic-optimum.md").exists()
+    # …and it does not also leave a copy behind in the phase it left.
+    assert not (p6 / "economic-optimum.json").exists()

@@ -99,7 +99,9 @@ idempotently (an MCP retry or lane re-run upserts in place, never duplicates):
   failure story. Record it to revisit; do not inflate it into a confirmed finding.
 - `promote_to_exploit_candidate` writes `exploit-candidates.json`, handing a finding to p6 for PoC
   work.
-- `add_untested_invariant` writes `untested-invariants.json`, a property you couldn't check by hand;
+- `add_untested_invariant` writes `untested-invariants.json`, a property you couldn't check by hand.
+  Carry its `expression` (the Solidity form) whenever you can: that is the only shape Phase 5 can
+  fuzz, and without it the property is listed rather than checked;
   handed to p5 to make executable.
 
 **The finding-proposal author-then-apply loop** (optional, no framework LLM call) turns blank-page
@@ -130,6 +132,8 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 | `add_suspicious_site` | Record a not-yet-confirmed locus to revisit, writes `suspicious-sites.json` |
 | `promote_to_exploit_candidate` | Promote a finding to a p6 PoC candidate, writes `exploit-candidates.json` |
 | `add_untested_invariant` | Record an invariant for p5 to make executable, writes `untested-invariants.json` |
+| `prepare_untested_invariant_expressions` | 4C: one authoring task per recorded invariant that has no `expression` yet (no LLM call) |
+| `apply_untested_invariant_expressions` | 4C: write the expressions you authored back onto `untested-invariants.json` |
 | `prepare_finding_proposals` | Prepare finding-proposal tasks from the review queue (prepare step) |
 | `apply_finding_proposals` | Fold your proposed findings into `findings.json` as `status=proposed` (apply step) |
 

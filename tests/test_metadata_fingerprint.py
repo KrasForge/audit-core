@@ -1063,3 +1063,33 @@ class TestOptimizerNotShared:
         assert fps[0].optimizer.runs == 999
         fps[0].optimizer.runs = 0
         assert parse_hardhat_build_info(path)[0].optimizer.runs == 999
+
+    def test_hardhat3_output_sidecar_is_not_a_build_info(self, tmp_path):
+        # Hardhat 3 splits one compilation job into `<id>.json` (input +
+        # solcVersion) and `<id>.output.json` (output only). The raw `*.json`
+        # glob matched both, and the sidecar parsed into one fingerprint per
+        # contract claiming compiler "", evmVersion "" and the optimizer off —
+        # stamped buildArtifactMatch=True, so it read as a confirmed build.
+        bi = tmp_path / "artifacts" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "solc-0_8_27-abc.json").write_text(json.dumps({
+            "solcVersion": "0.8.27",
+            "input": {"settings": {
+                "evmVersion": "cancun",
+                "optimizer": {"enabled": True, "runs": 200},
+            }},
+        }))
+        (bi / "solc-0_8_27-abc.output.json").write_text(json.dumps({
+            "output": {"contracts": {"contracts/A.sol": {"A": {}}}},
+        }))
+
+        found = _find_hardhat_build_info(tmp_path)
+        assert [p.name for p in found] == ["solc-0_8_27-abc.json"]
+
+        # The per-contract detail is not lost with the sidecar: the input file
+        # follows it, so each contract keeps its real compiler + settings.
+        fps = [fp for p in found for fp in parse_hardhat_build_info(p)]
+        assert [fp.notes for fp in fps] == ["contracts/A.sol:A"]
+        assert all(fp.compilerVersion == "0.8.27" for fp in fps)
+        assert all(fp.evmVersion == "cancun" for fp in fps)
+        assert all(fp.optimizer.enabled and fp.optimizer.runs == 200 for fp in fps)

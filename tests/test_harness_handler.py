@@ -87,3 +87,66 @@ def test_non_fuzzable_types_get_defaults():
     # (p0), not pinned to `true`. (#1144)
     assert 'try target.f(p0, bytes32(0), "", new address[](0)) {} catch {}' in h
     assert "bool p0" in h
+
+
+# ── source → ABI-shaped surface, for the standalone 5B.1 scaffold (#3717) ──
+
+
+_SRC = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IOracle { function peek() external view returns (uint256); }
+
+contract Vault {
+    enum Mode { Idle, Live }
+    type Wad is uint256;
+    struct Order { uint256 price; }
+
+    function deposit(uint256 assets, address receiver) external returns (uint256) {}
+    function setOracle(IOracle o) external {}
+    function setMode(Mode m) external {}
+    function pay(address payable to) external payable {}
+    function submit(Order calldata o) external {}
+    function scale(Wad w) external {}
+    function preview(uint256 a) external view returns (uint256) {}
+    function _internal(uint256 a) internal {}
+}
+"""
+
+
+def _surface():
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        abi_entries_from_source,
+    )
+
+    return abi_entries_from_source(_SRC)
+
+
+def test_source_surface_reads_the_concrete_contract():
+    assert _surface().contract == "Vault"
+
+
+def test_source_surface_carries_parameter_names_and_mutability():
+    # The name is what tells a scaffold that a uint256 is an amount to cap at
+    # the actor's balance rather than an id to fuzz freely. (#3717)
+    entries = {e["name"]: e for e in _surface().entries}
+    assert [i["name"] for i in entries["deposit"]["inputs"]] == ["assets", "receiver"]
+    assert entries["pay"]["stateMutability"] == "payable"
+    assert "preview" not in entries and "_internal" not in entries
+
+
+def test_abi_encodable_types_are_mapped_not_dropped():
+    entries = {e["name"]: e for e in _surface().entries}
+    # A contract parameter is ABI-encoded as an address and an enum as a uint8,
+    # so declaring them that way calls the real function correctly.
+    assert entries["setOracle"]["inputs"][0]["type"] == "address"
+    assert entries["setMode"]["inputs"][0]["type"] == "uint8"
+    assert entries["pay"]["inputs"][0]["type"] == "address"
+
+
+def test_untypeable_parameters_are_reported_with_a_reason():
+    surface = _surface()
+    blocked = {u["signature"].split("(")[0]: u["reason"] for u in surface.unreachable}
+    assert "submit" in blocked and "scale" in blocked
+    assert "does not compile" in blocked["submit"]
+    assert {e["name"] for e in surface.entries}.isdisjoint({"submit", "scale"})

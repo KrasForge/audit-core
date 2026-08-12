@@ -9,10 +9,12 @@ A tool with no CLI subcommand (MCP session controls) carries ``""``. Only tools
 tagged with an audit phase appear — the always-on ``core`` utilities are not
 part of any phase's completeness contract and are never gated.
 
-``SATISFIED_BY`` records the aggregate runners: running ``scan_all`` runs every
-Phase-3 ``*_scan`` detector, so it closes them out without 69 separate ledger
-entries. Without this the p3 surface could never be closed by the one command
-CLAUDE.md tells you to use.
+``SATISFIED_BY`` records the aggregate runners: running ``scan_all`` runs the
+curated Phase-3 ``*_scan`` aggregate, so it closes those out without 64 separate
+ledger entries. Without this the p3 surface could never be closed by the one
+command CLAUDE.md tells you to use. It covers what ``scan_all._PASSES`` really
+runs — the standalone passes in ``SCAN_ALL_STANDALONE`` are excluded and stay
+open until they are run or waived.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("apply_report_writeups", "report-writeups-apply", "p8"),
     ("apply_rootcause_verdicts", "rootcause-verdicts-apply", "p9"),
     ("apply_severity_decisions", "severity-decisions-apply", "p7"),
+    ("apply_untested_invariant_expressions", "", "p4"),
     ("arithmetic_scan", "arithmetic-scan", "p3"),
     ("array_length_scan", "array-length-scan", "p3"),
     ("assumption_liveness_analysis", "assumption-liveness", "p2"),
@@ -174,6 +177,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("prepare_report_writeups", "report-writeups-prepare", "p8"),
     ("prepare_rootcause_verdicts", "rootcause-verdicts-prepare", "p9"),
     ("prepare_severity_decisions", "severity-decisions-prepare", "p7"),
+    ("prepare_untested_invariant_expressions", "", "p4"),
     ("privilege_minimization", "privilege-minimization", "p2"),
     ("process_defect_scan", "process-defect-scan", "p3"),
     ("profitability_ledger", "profitability-ledger", "p6"),
@@ -268,6 +272,17 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
 )
 
 #: tool → the tools its single run also accounts for.
+#:
+#: Derived from ``scan_all._PASSES`` — what the aggregate actually runs — and
+#: NOT from ``p3-scan:*`` group membership. Those two sets differ by the nine
+#: detectors deliberately kept out of the curated aggregate, and taking the
+#: group meant one ``scan_all`` call recorded ``taint_scan``,
+#: ``conservation_scan``, ``vyper_scan`` and six more as accounted for when
+#: nothing had run them. The p3 skill tells the auditor to run those standalone
+#: and reconcile them; the gate was simultaneously reporting them closed, so the
+#: only thing standing between an unrun pass and a closed phase was the
+#: auditor's memory. They are listed in :data:`SCAN_ALL_STANDALONE` and stay OPEN
+#: until each is run or waived N/A with a reason.
 SATISFIED_BY: dict[str, tuple[str, ...]] = {
     "scan_all": (
         "aa_ext_scan",
@@ -285,12 +300,9 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "bridge_scan",
         "callback_auth_scan",
         "checkpoint_scan",
-        "code_hygiene_scan",
         "codeless_call_scan",
-        "conservation_scan",
         "context_hazard_scan",
         "dos_scan",
-        "effect_scan",
         "eip7702_scan",
         "emergency_scan",
         "encoding_scan",
@@ -306,7 +318,6 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "hook_scan",
         "identifier_scan",
         "intent_scan",
-        "interval_scan",
         "l2_scan",
         "lowlevel_scan",
         "mev_scan",
@@ -314,11 +325,9 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "nft_scan",
         "oracle_guard_scan",
         "oracle_scan",
-        "pause_coverage_scan",
         "permit_scan",
         "pragma_scan",
         "precompile_crypto_scan",
-        "process_defect_scan",
         "proxy_scan",
         "randomness_scan",
         "restaking_scan",
@@ -328,11 +337,9 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "signature_scan",
         "slippage_scan",
         "slot_alias_scan",
-        "spec_conformance_scan",
         "storage_copy_scan",
         "storage_scan",
         "stuck_value_scan",
-        "taint_scan",
         "tba_scan",
         "token_scan",
         "token_standard_scan",
@@ -341,10 +348,27 @@ SATISFIED_BY: dict[str, tuple[str, ...]] = {
         "validation_scan",
         "vault_scan",
         "vrf_scan",
-        "vyper_scan",
         "xerc20_scan",
     ),
     "triage_output": (
         "cross_referencing",
     ),
 }
+
+#: p3 detectors that ``scan_all`` deliberately does NOT run — the opt-in
+#: standalone passes, derived by subtracting ``scan_all._PASSES`` from the
+#: ``p3-scan:*`` surface. Every restatement of this list (skill checklists,
+#: docs) is generated from here; it had drifted twice before, most recently
+#: naming seven while nine were excluded, and the two it omitted had neither a
+#: CLI subcommand nor an MCP tool. (#3301)
+SCAN_ALL_STANDALONE: tuple[str, ...] = (
+    "code_hygiene_scan",
+    "conservation_scan",
+    "effect_scan",
+    "interval_scan",
+    "pause_coverage_scan",
+    "process_defect_scan",
+    "spec_conformance_scan",
+    "taint_scan",
+    "vyper_scan",
+)

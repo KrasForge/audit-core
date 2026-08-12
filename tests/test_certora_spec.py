@@ -1113,3 +1113,112 @@ class TestTheConfNeverPinsSolcByBareName:
         solc, note = cs._resolve_solc("")
         assert solc == "solc"
         assert "pin it before running certoraRun" in note
+
+
+class TestTheConfPinsTheVerifiedFilesOwnCompiler:
+    """#3689 — the fingerprint's FIRST compiler is not the verified file's.
+
+    On the reported target, hardhat.config.ts declares four compilers because
+    the tree also builds vendored 0.4.x PancakeSwap mocks, so
+    `compiler.versions[0] == "0.4.18"`. The contract under verification is
+    `pragma solidity 0.8.27`, and the conf pinned `solc4.18`: certoraRun aborted
+    with `attribute/flag 'solc': Cannot run solc4.18` and p5 recorded an
+    undecided prover run with zero properties decided.
+    """
+
+    @staticmethod
+    def _repo(tmp_path, pragma="0.8.27"):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Vault.sol").write_text(
+            f"pragma solidity {pragma};\ncontract Vault {{}}\n")
+        return repo
+
+    @staticmethod
+    def _installed(monkeypatch, versions):
+        import audit_core.runner as runner
+
+        monkeypatch.setattr(
+            runner, "installed_solc_versions", lambda: list(versions))
+
+    def test_a_multi_compiler_fingerprint_does_not_override_the_pragma(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo(tmp_path)
+        self._installed(monkeypatch, [(0, 8, 27), (0, 6, 6), (0, 4, 18)])
+        monkeypatch.setattr(cs.shutil, "which", lambda name: f"/usr/bin/{name}")
+        fingerprint = {"compiler": {
+            "versions": ["0.4.18", "0.5.16", "0.6.6", "0.8.27"]}}
+        version = cs._solc_from_fingerprint(fingerprint)
+        assert version == "0.4.18"  # the reported input, unchanged
+        conf = cs.generate_certora_conf(
+            repo, "Vault", version, source_rel="contracts/Vault.sol")
+        assert conf["solc"] == "solc8.27"
+
+    def test_a_fingerprint_version_the_pragma_admits_is_kept(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo(tmp_path, pragma="^0.8.0")
+        self._installed(monkeypatch, [(0, 8, 27), (0, 8, 6)])
+        monkeypatch.setattr(cs.shutil, "which", lambda name: f"/usr/bin/{name}")
+        conf = cs.generate_certora_conf(
+            repo, "Vault", "0.8.6", source_rel="contracts/Vault.sol")
+        assert conf["solc"] == "solc8.6"
+
+    def test_with_nothing_installed_it_names_the_pragmas_own_version(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo(tmp_path)
+        self._installed(monkeypatch, [])
+        assert cs.solc_for_verified_file(
+            repo / "contracts" / "Vault.sol", "0.4.18") == "0.8.27"
+
+    def test_the_conf_note_describes_the_compiler_the_conf_names(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo(tmp_path)
+        self._installed(monkeypatch, [(0, 8, 27), (0, 4, 18)])
+        monkeypatch.setattr(cs.shutil, "which", lambda name: None)
+        manifest = cs.write_certora_scaffold(
+            repo, "Vault", "contracts/Vault.sol", [], [], "0.4.18")
+        assert "4.18" not in " ".join(manifest["confNotes"])
+        assert "solc8.27" in " ".join(manifest["confNotes"])
+
+
+class TestAnUnrunnableCompilerIsNotAProverRun:
+    """#3689 — certoraRun rejects a compiler name it cannot run.
+
+    The whole console output is one line, and it used to be recorded as a
+    degraded, undecided prover run: indistinguishable from the prover failing to
+    decide the properties.
+    """
+
+    def test_the_run_is_skipped_with_the_missing_compiler_named(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Vault.sol").write_text(
+            "pragma solidity 0.8.27;\n"
+            "contract Vault {\n"
+            "    uint256 public total;\n"
+            "    function deposit(uint256 a) external { total += a; }\n"
+            "}\n")
+        monkeypatch.setenv("CERTORAKEY", "k")
+        monkeypatch.setattr(
+            cs.shutil, "which",
+            lambda name: "/usr/bin/certoraRun" if name == "certoraRun" else None)
+        monkeypatch.setattr(cs, "_solc_is_runnable", lambda solc: False)
+
+        def _never_run(*args, **kwargs):  # pragma: no cover - must not be hit
+            raise AssertionError("certoraRun was spawned with no usable compiler")
+
+        monkeypatch.setattr(cs, "run", _never_run)
+        result = cs.run_certora(
+            repo,
+            invariants=[Invariant(id="INV-001", description="total is tracked",
+                                  expression="total() >= 0")],
+        )
+        assert result["ran"] is False
+        assert result["skipReasonKind"] == "not-installed"
+        assert "neither on PATH nor an executable file" in result["skippedReason"]

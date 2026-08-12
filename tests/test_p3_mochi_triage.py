@@ -18,7 +18,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.phase_closure import ERRORED, status_after_run
+from audit_core.phase_closure import DEGRADED, ERRORED, status_after_run
 from audit_core.phases.p3_automated_triage.array_length_scan import (
     constant_index_out_of_bounds,
 )
@@ -311,8 +311,31 @@ class TestLedgerAttribution:
         {"tool": "mythril", "status": "ok"},
     ]
 
-    def test_the_failing_producer_is_errored(self, tmp_path):
+    def test_the_failing_producer_is_the_one_graded(self, tmp_path):
+        """This class is about ATTRIBUTION: the producer that owns the failing
+        row is the one graded, and it still is.
+
+        The grade for `wake` failing while `solhint` succeeded is `degraded`
+        rather than `errored` since #3692 — same complaint as #3585's own
+        ("p3 reported `open 7` on a run where ~85 of 92 tools succeeded, and an
+        uninformative gate gets waived by habit"), one level further in: #3585
+        stopped one producer's failure from condemning the other three, and
+        #3692 stops one sub-tool's failure from condemning the eight that
+        worked. `test_every_owned_row_failed_is_still_errored` below holds the
+        line that matters.
+        """
         self._artifact(tmp_path, self.ROWS)
+        assert status_after_run(
+            "standard_static_analyzers", tmp_path) == DEGRADED
+
+    def test_every_owned_row_failed_is_still_errored(self, tmp_path):
+        """MUST NOT REGRESS. Partial coverage is accounted; NO coverage is not,
+        because a producer whose analyzers all died writes zero findings shaped
+        exactly like a clean scan. (#3311)"""
+        self._artifact(tmp_path, [
+            {"tool": "wake", "status": "error", "error": "rc 2"},
+            {"tool": "solhint", "status": "error", "error": "rc 2"},
+        ])
         assert status_after_run(
             "standard_static_analyzers", tmp_path) == ERRORED
 
