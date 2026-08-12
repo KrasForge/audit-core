@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **262 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **265 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 73 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 262-tool surface |
+| `set_phase("all")` | Restore the full 265-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as resources at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core`: always on (17)
+### `core`: always on (18)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -115,6 +115,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
 | `phase_status` | What each phase still has open for the phase-order gate: expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
 | `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close. `tool="*"` waives everything still open in the phase |
+| `record_specialist` | Record how one of a phase's specialist lanes was covered: `dispatched`, `lead` (the lead did that lane's work itself), or `not_applicable` with a note. `phase_status` reports what is still unaccounted; recording never blocks the phase |
 | `record_tool_defect` | Record an audit-core defect found and fixed mid-run: the tool, both framework revisions, the regression test, and every artefact the fix invalidated. Returns the CLI argv to re-run the corrected tool in a fresh interpreter, because this server is still holding the pre-fix modules |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
 | `run_pipeline` | Run the automated pipeline (phases 0 to 3) end to end and return a summary |
@@ -286,7 +287,7 @@ plus the EVM-opcode-semantics passes:
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4`: Manual review (15)
+### `p4`: Manual review (17)
 
 `p4_manual_review/`: the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -304,7 +305,9 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `apply_finding_proposals` | 4C: Apply your proposed findings into `findings.json` (apply step) |
 | `add_finding` | 4C: Record a manual-review finding, writes `findings.json` |
 | `add_suspicious_site` | 4C: Record a suspicious code site, writes `suspicious-sites.json` |
-| `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json` |
+| `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json`. Carry `expression` when you can: it is the only form Phase 5 can fuzz |
+| `prepare_untested_invariant_expressions` | 4C: Prepare expression-authoring tasks for the invariants a review lane recorded (prepare step) |
+| `apply_untested_invariant_expressions` | 4C: Apply proposed expressions onto `untested-invariants.json` (apply step) |
 | `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json`. `pocPath` binds a PoC you wrote yourself, anywhere in the target's test tree |
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
@@ -443,7 +446,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`262 MCP tools` / `261 CLI subcommands` headline numbers. See the
+`265 MCP tools` / `264 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
