@@ -32,6 +32,10 @@ Write `audit-output/p8_reporting/report.json` and its rendered Markdown (via the
 Before anything leaves the machine, gate it through:
 - `disclosure-redaction-reviewer` — scrub secrets and plan responsible disclosure / embargo.
 
+**Spawn the specialist when it would save time or add depth** — e.g. when you have other work to do in parallel, or the disclosure/redaction scope is large enough to benefit from a dedicated context window. With only one specialist, doing the lane yourself is a reasonable call when the work is small. Use `subagent_type: "disclosure-redaction-reviewer"` to spawn it.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p8", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` when you did it yourself, `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 The full report template and tone guidance are in `docs/reporting.md`.
 
 ## Phases run in order

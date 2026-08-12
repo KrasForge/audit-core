@@ -17,17 +17,34 @@ The rule here is the coarse one the pipeline actually needs, stated once:
 decision*, not a forced run of all 214 tools:
 
 ``ran``       the tool completed and wrote its artifact.
-``skipped``   it ran and no-op'd because its external binary is absent — the
-              framework's graceful-degradation contract, recorded, not hidden.
-``degraded``  it ran on an incomplete upstream and stamped itself (see
-              :mod:`audit_core.phase_inputs`); the user asked for degraded to
-              count as finished, and it does — ``validate`` still refuses to
-              call such a run clean.
+``skipped``   it ran and no-op'd because its external binary — or a capability
+              of that binary, such as a ``solc`` built without an SMT solver —
+              is absent: the framework's graceful-degradation contract,
+              recorded, not hidden.
+``degraded``  it ran and produced analysis over PART of its surface: either on
+              an incomplete upstream, stamping itself (see
+              :mod:`audit_core.phase_inputs`), or with some of its own analyzers
+              dead while others succeeded. The user asked for degraded to count
+              as finished, and it does — ``validate`` still refuses to call such
+              a run clean, and Phase 8 reads every non-``ran`` ledger status
+              into ``coverageLimitations``.
 ``waived``    an operator recorded it N/A for this target, with a reason.
 
 Anything else — never invoked, or invoked and raised — leaves the phase open.
 That is the whole design: a tool that did not run is a *decision* somebody made
 and can be shown, or it is a gap that stops the pipeline.
+
+Those four grade whether a tool is **accounted for**. They cannot express
+whether it **decided anything**, and closure counted the two as the same thing:
+``differential_harness`` reported "no divergence" on a campaign whose every
+generated test aborted in setup before it compared anything, ``taint_scan``
+reports ``flows: 0`` which is UNDECIDED rather than clean, and both closed their
+phase as ordinary ``ran``. So a run also carries ``decided``/``undecidedReason``
+(see :func:`note_artifact_decision`), and :class:`PhaseClosure` reports
+``decidedNothing`` — a phase may still close, and how much of it decided nothing
+is now a number somebody can read instead of a silence. It is deliberately NOT
+part of :data:`ACCOUNTED`: a tool that legitimately has nothing to decide on
+this target would otherwise become unclosable. (#3697)
 
 The ledger lives at ``<audit-output>/phase-ledger.json`` and is written by both
 entrypoints at their dispatch layer, so a phase closed from the CLI is closed
@@ -66,9 +83,19 @@ PHASES: tuple[str, ...] = tuple(d.split("_", 1)[0] for d in PHASE_DIRS)
 #: exception can never close a phase.
 ACCOUNTED: frozenset[str] = frozenset({"ran", "skipped", "degraded", "waived"})
 
-#: Deliberately **not** in :data:`ACCOUNTED`. A producer whose own analyzers
-#: failed leaves the phase open until it is re-run or the gap is waived.
+#: Deliberately **not** in :data:`ACCOUNTED`. A producer whose own analyzers ALL
+#: failed — it decided nothing — leaves the phase open until it is re-run or the
+#: gap is waived.
 ERRORED = "errored"
+
+#: In :data:`ACCOUNTED`, and distinct from ``ran``. A producer that analysed part
+#: of its surface and lost the rest. See :func:`_classify_rows` for why this is
+#: not the same claim as :data:`ERRORED`.
+DEGRADED = "degraded"
+
+#: In :data:`ACCOUNTED`. A producer that no-op'd because a binary or a capability
+#: is absent, and said so in ``skippedReason``.
+SKIPPED = "skipped"
 
 #: Producers whose artefact-level ``degraded`` flag means *their own* analyzer
 #: surface partly failed, rather than an upstream artefact being thin. Only for
@@ -155,6 +182,64 @@ def _row_errored(run: dict) -> bool:
     return bool(run.get("error")) and status not in ("skipped", "ok")
 
 
+def _row_partial(run: dict) -> bool:
+    """Whether a FAILED row nonetheless analysed part of its target set. (#3692)
+
+    The row has to make the claim positively, and the claim has to be a partial
+    one: ``0 < analysedTargets < totalTargets``. Both halves matter.
+
+    ``analysedTargets`` is "successes, not attempts" by contract (#3416), but
+    not every producer honours it — ``pyrometer`` reports ``20 of 20`` on the
+    run where it panicked. Requiring ``analysedTargets < totalTargets`` excludes
+    exactly those rows: a producer claiming FULL coverage while erroring is
+    treated as having decided nothing, which is the conservative reading.
+    ``_sa_merge.annotate_source_coverage`` stamps ``analysed == total`` on the
+    rows it touches, so a stamped row can never be read as partial either.
+    """
+    analysed = run.get("analysedTargets")
+    total = run.get("totalTargets")
+    if not isinstance(analysed, int) or not isinstance(total, int):
+        return False
+    if isinstance(analysed, bool) or isinstance(total, bool):
+        return False
+    return 0 < analysed < total
+
+
+def _classify_rows(rows: list[dict], default: str) -> str:
+    """The ledger status implied by a producer's own analyzer rows. (#3692)
+
+    This used to be two-valued — any failed row made the whole producer
+    :data:`ERRORED`, and everything else was ``ran`` — while the ledger's
+    vocabulary has four states and the run's reality has three:
+
+    * **it decided nothing.** Every row it owns failed. :data:`ERRORED`, still
+      outside :data:`ACCOUNTED`, still holding the phase open. This is #3311's
+      contract and the case that must never be relaxed: a pass whose analyzers
+      all died writes zero findings that look exactly like a clean scan.
+    * **it decided something, and lost part of its surface.** Some rows
+      succeeded, or a failed row reports partial coverage. :data:`DEGRADED` —
+      accounted, so the phase can close, and *not* ``ran``, so ``validate`` and
+      the Phase-8 tools appendix both still report the gap. Grading this
+      ERRORED made "9 of 11 analyzers, 1204 findings" indistinguishable from
+      "nothing ran", and since the two dead analyzers fail identically on every
+      re-run, the only exit was a waiver — which records a false N/A.
+    * **it no-op'd because a capability is absent.** Nothing failed and nothing
+      succeeded; the rows say ``skipped``. :data:`SKIPPED`, the graceful
+      degradation contract, which must not read as an error and must not read
+      as a clean run either.
+    """
+    failures = [r for r in rows if _row_errored(r)]
+    if not failures:
+        statuses = {str(r.get("status") or "") for r in rows}
+        if "skipped" in statuses and "ok" not in statuses:
+            return SKIPPED
+        return default
+    produced = any(str(r.get("status") or "") == "ok" for r in rows)
+    if produced or any(_row_partial(r) for r in failures):
+        return DEGRADED
+    return ERRORED
+
+
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
 
@@ -190,12 +275,9 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     if not isinstance(body, dict):
         return default
     if scoped:
-        for run in body.get("runs") or []:
-            if not isinstance(run, dict) or run.get("tool") != scoped[1]:
-                continue
-            if _row_errored(run):
-                return ERRORED
-        return default
+        rows = [r for r in (body.get("runs") or [])
+                if isinstance(r, dict) and r.get("tool") == scoped[1]]
+        return _classify_rows(rows, default) if rows else default
     if owned:
         # A producer is errored when ITS OWN rows failed, never when the shared
         # artefact carries a flag someone else set. When it wrote NO rows at
@@ -206,13 +288,64 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
                 if isinstance(r, dict) and r.get("tool") in mine]
         if not rows:
             return ERRORED if body.get("degraded") is True else default
-        for run in rows:
-            if _row_errored(run):
-                return ERRORED
-        return default
+        return _classify_rows(rows, default)
     if body.get("degraded") is True:
         return ERRORED
     return default
+
+#: What THIS tool call's artifact writes said about whether it decided anything:
+#: ``[(artifact file name, reason)]``. Process-local and drained per call.
+#:
+#: Both entrypoints funnel every artifact through one write helper, which is the
+#: only place that sees what a tool actually produced: the CLI recorder never
+#: sees a return value at all, and under ``AUDIT_CORE_MCP_TERSE`` the MCP one
+#: sees a digest. Reading it here is what lets the two agree.
+_DECISIONS: list[tuple[str, str]] = []
+
+
+def reset_decisions() -> None:
+    """Start a fresh tool call. Called at both dispatch seams. (#3697)
+
+    The MCP server is one long-lived process running hundreds of calls, so
+    without this the previous tool's undecidedness would be attributed to the
+    next one.
+    """
+    _DECISIONS.clear()
+
+
+def note_artifact_decision(name: str, data: object) -> None:
+    """Record what an artifact write says about the producer's decision. (#3697)
+
+    ``skippedReason`` is the framework's existing "I decided nothing" channel —
+    an absent binary, an empty fact base, a campaign whose every test aborted
+    before it compared anything — and every producer that has learned to be
+    honest writes it. ``decided: false`` is the explicit form for a producer
+    whose emptiness needs no other explanation.
+    """
+    if not isinstance(data, dict):
+        return
+    reason = str(data.get("skippedReason") or "").strip()
+    if not reason and data.get("decided") is False:
+        reason = str(data.get("undecidedReason") or "").strip() or (
+            "the producer recorded decided: false")
+    if reason:
+        _DECISIONS.append((str(name), reason))
+
+
+def undecided_reason(result: object = None) -> str:
+    """Why this call decided nothing, or ``""`` when it decided something.
+
+    *result* is the tool's return value where the caller has one; a tool that
+    reports its skip in the return but writes a shared artefact (the p3 scan
+    fleet folds ~70 producers into one file) is caught by that half.
+    """
+    reasons = [f"{name}: {why}" for name, why in _DECISIONS]
+    if isinstance(result, dict):
+        own = str(result.get("skippedReason") or "").strip()
+        if own and not any(own in r for r in reasons):
+            reasons.append(own)
+    return "; ".join(reasons)
+
 
 _ENV = "AUDIT_CORE_PHASE_GATE"
 
@@ -359,6 +492,7 @@ def record_run(
     via: str = "",
     status: str = "ran",
     reason: str = "",
+    undecided: str = "",
 ) -> None:
     """Record that *tool* is accounted for. No-op for an ungated core utility.
 
@@ -381,14 +515,132 @@ def record_run(
     path = ledger_path(output_dir)
     with artifact_lock(path):
         data = load_ledger(output_dir)
-        entry = {"phase": TOOL_PHASE[key], "status": status, "at": _now()}
+        entry: dict[str, object] = {
+            "phase": TOOL_PHASE[key], "status": status, "at": _now()}
         if via:
             entry["via"] = via
         # Only on a non-clean status: a reason beside "ran" is noise. (#3617)
         if reason and status != "ran":
             entry["reason"] = str(reason)
+        # The dimension the four statuses cannot express: a tool that ran, wrote
+        # its artefact and DECIDED NOTHING. `differential_harness` reported "no
+        # divergence" on a campaign where all three generated tests aborted in
+        # setup before comparing anything; `taint_scan` reports `flows: 0`,
+        # which is UNDECIDED and not clean. Both were `ran`, both closed their
+        # phase, and the closure report said nothing. Recorded, never gating:
+        # this is a coverage fact for the reader, and turning it into a blocker
+        # would make a legitimately-N/A tool unclosable. (#3697)
+        if undecided:
+            entry["decided"] = False
+            entry["undecidedReason"] = str(undecided)
         data["runs"][key] = entry
         _save(output_dir, data)
+
+
+#: How a phase's specialist lane was covered. (#3697)
+#:
+#: `dispatched` the lead spawned the specialist and it did the work.
+#: `lead`       the lead did that specialist's work ITSELF. A legitimate call —
+#:              budget, a thin surface, a lane that is two files — and the only
+#:              thing wrong with it before was that it was invisible.
+#: `not_applicable` the target has no surface for that lane, with a reason.
+SPECIALIST_STATES = ("dispatched", "lead", "not_applicable")
+
+#: States that account for a specialist lane. All of them: the point is a
+#: RECORDED decision, exactly as with :data:`ACCOUNTED` for tools. A lane with no
+#: record at all is the one thing that reads as unaccounted.
+SPECIALIST_ACCOUNTED: frozenset[str] = frozenset(SPECIALIST_STATES)
+
+
+def record_specialist(
+    output_dir: Path,
+    phase: str,
+    specialist: str,
+    *,
+    status: str = "dispatched",
+    note: str = "",
+    via: str = "",
+) -> dict:
+    """Record how one specialist lane of *phase* was covered. (#3697)
+
+    Phase 5 dispatched two of its four specialists and absorbed the other two,
+    and the phase closed clean: nothing in the pipeline could tell a fanned-out
+    phase from a lead working alone, so the narrowing was only found because a
+    human asked. Phase 4 could already answer it — every finding carries a
+    ``lane`` — and this is that fact generalised to the phases whose output has
+    no natural per-lane field.
+
+    Recording is never gating. A lane with no record leaves ``specialistsClosed``
+    false and shows up in ``phase_status``; it does not hold the phase-order
+    gate, because a fan-out record is a description of how the work was done,
+    not a tool that did or did not run. Making it a blocker would also wedge
+    every ledger written before this existed.
+    """
+    from audit_core.filelock import artifact_lock
+    from audit_core.phase_specialists import SPECIALISTS
+
+    if phase not in PHASES:
+        raise ValueError(f"unknown phase: {phase} (expected one of {', '.join(PHASES)})")
+    if status not in SPECIALIST_STATES:
+        raise ValueError(
+            f"unknown specialist status: {status} "
+            f"(expected one of {', '.join(SPECIALIST_STATES)})")
+    known = SPECIALISTS.get(phase, ())
+    if specialist not in known:
+        raise ValueError(
+            f"{specialist!r} is not a specialist of {phase}: "
+            f"{', '.join(known) or '(none)'}")
+    if status == "not_applicable" and not note.strip():
+        raise ValueError(
+            "an N/A specialist lane needs a reason, the same way a tool waiver "
+            "does. Without one it is indistinguishable from a lane nobody ran")
+
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        data.setdefault("specialists", {})[specialist] = {
+            "phase": phase, "status": status, "at": _now(),
+            **({"note": note.strip()} if note.strip() else {}),
+            **({"via": via} if via else {}),
+        }
+        _save(output_dir, data)
+    return {"phase": phase, "specialist": specialist, "status": status,
+            "note": note.strip()}
+
+
+def _specialist_closure(data: dict, phase: str) -> dict:
+    """The fan-out half of a phase's reconciliation. (#3697)
+
+    Degrades to a closed, empty report for a phase with no roster, so nothing
+    here can make a phase unclosable.
+    """
+    from audit_core.phase_specialists import CONDITIONAL, LEADS, SPECIALISTS
+
+    roster = SPECIALISTS.get(phase, ())
+    records = data.get("specialists", {})
+    mine = {
+        name: rec for name, rec in records.items()
+        if isinstance(rec, dict) and rec.get("phase") == phase
+        and rec.get("status") in SPECIALIST_ACCOUNTED
+    }
+    def by(state: str) -> tuple[str, ...]:
+        return tuple(sorted(
+            n for n, rec in mine.items() if rec.get("status") == state))
+
+    open_lanes = tuple(sorted(set(roster) - set(mine)))
+    return {
+        "lead": LEADS.get(phase, ""),
+        "expected": len(roster),
+        "accounted": len(set(roster) & set(mine)),
+        "dispatched": by("dispatched"),
+        "performedByLead": by("lead"),
+        "notApplicable": by("not_applicable"),
+        "unaccounted": open_lanes,
+        # A lane its own brief marks target-conditional is not a standing gap.
+        "conditionalUnaccounted": tuple(
+            n for n in open_lanes if n in CONDITIONAL),
+        "closed": not open_lanes,
+    }
 
 
 #: A waiver's kind. Two very different decisions used to land in the same shape.
@@ -478,11 +730,19 @@ class PhaseClosure:
     accounted: int
     open_tools: tuple[str, ...] = ()
     degraded: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    #: Accounted tools that ran and DECIDED NOTHING — the coverage fact the four
+    #: statuses cannot carry. Reported, never gating. (#3697)
+    undecided: tuple[str, ...] = ()
     waived: tuple[str, ...] = ()
     #: The subset of `waived` recorded to get past phase ordering rather than
     #: because the tool does not apply. Surfaced separately so a reader, and
     #: `validate`, can see it. (#3590)
     orderingOverrides: tuple[str, ...] = ()
+    #: The fan-out half: which of the phase's specialist lanes were dispatched,
+    #: which the lead ran itself, and which nothing accounts for. See
+    #: :func:`_specialist_closure`. Never affects :meth:`closed`. (#3697)
+    specialists: dict = field(default_factory=dict)
     started: bool = False
 
     def closed(self) -> bool:
@@ -495,10 +755,23 @@ class PhaseClosure:
             "accounted": self.accounted,
             "open": list(self.open_tools),
             "degraded": list(self.degraded),
+            "skipped": list(self.skipped),
+            # "accounted for" and "decided something" are different claims, and
+            # only the first was ever reported. (#3697)
+            "undecided": list(self.undecided),
+            "decidedNothing": len(self.undecided),
             "waived": list(self.waived),
             # Separately, so an ordering override is visible rather than
             # indistinguishable from a considered N/A call. (#3590)
             "orderingOverrides": list(self.orderingOverrides),
+            # A phase where the lead did two of four specialists' work itself
+            # used to be indistinguishable from one that fanned out fully.
+            # (#3697)
+            "specialists": {
+                k: (list(v) if isinstance(v, tuple) else v)
+                for k, v in self.specialists.items()
+            },
+            "specialistsClosed": bool(self.specialists.get("closed", True)),
             "started": self.started,
             "closed": self.closed(),
         }
@@ -530,12 +803,21 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
             t for t in accounted
             if isinstance(runs.get(t), dict) and runs[t].get("status") == "degraded"
         )),
+        skipped=tuple(sorted(
+            t for t in accounted
+            if isinstance(runs.get(t), dict) and runs[t].get("status") == SKIPPED
+        )),
+        undecided=tuple(sorted(
+            t for t in accounted
+            if isinstance(runs.get(t), dict) and runs[t].get("decided") is False
+        )),
         waived=tuple(sorted(t for t in accounted if t in waivers)),
         orderingOverrides=tuple(sorted(
             t for t in accounted
             if isinstance(waivers.get(t), dict)
             and waivers[t].get("kind") == WAIVER_ORDERING_OVERRIDE
         )),
+        specialists=_specialist_closure(data, phase),
         started=bool(accounted),
     )
 

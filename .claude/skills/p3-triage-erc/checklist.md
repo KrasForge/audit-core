@@ -4,7 +4,7 @@
 
 Call `set_phase("p3-scan:erc")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the subphase by reconciling **run / N/A / skipped**. Lead: `triage-analyst` · command: `/triage`.
 
-> **Subphase of `p3-triage`.** These are the `p3-scan:erc` gated detectors. They already run as part of `scan_all` in the parent `p3-triage` skill — opt into this group with `set_phase("p3-scan:erc")` only for a **targeted re-run** of just these detectors. **Applies when** the target implements token standards — ERC-20 / permit / EIP-2612 / ERC-4626 vaults / NFTs (721/1155) / ERC-3009 / ERC-2771 / xERC20 / token-bound accounts / signature flows.
+> **Subphase of `p3-triage`.** These are the `p3-scan:erc` gated detectors. Every one **except the standalone passes marked below** already runs as part of `scan_all` in the parent `p3-triage` skill — opt into this group with `set_phase("p3-scan:erc")` only for a **targeted re-run** of just these detectors. **Applies when** the target implements token standards — ERC-20 / permit / EIP-2612 / ERC-4626 vaults / NFTs (721/1155) / ERC-3009 / ERC-2771 / xERC20 / token-bound accounts / signature flows.
 
 ## MCP tools (13)
 

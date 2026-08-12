@@ -434,6 +434,107 @@ class TestAPermanentlySkippedSubToolDoesNotErrorItsParent:
         ])
         assert status_after_run("custom_pattern_matching", tmp_path) == "errored"
 
+    def test_partial_coverage_is_degraded_not_errored(self, tmp_path):
+        """#3692: 9 analyzers succeeded and 2 crashed, and the producer was
+        graded the same as one where everything died."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": t, "status": "ok", "error": "", "findings": []}
+            for t in ("slither", "aderyn", "wake", "solhint", "c4udit")
+        ] + [
+            {"tool": "4naly3er", "status": "error",
+             "error": "TypeError: nodeType", "findings": []},
+            {"tool": "pyrometer", "status": "error",
+             "error": "panicked", "findings": []},
+        ])
+        assert status_after_run("standard_static_analyzers", tmp_path) == "degraded"
+
+    def test_every_owned_row_failed_still_errors(self, tmp_path):
+        """MUST NOT REGRESS. #3311's contract: a pass whose analyzers all died
+        writes zero findings shaped exactly like a clean scan, so it holds the
+        phase open until it is re-run or waived."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "slither", "status": "error", "error": "boom",
+             "findings": []},
+            {"tool": "aderyn", "status": "error", "error": "boom",
+             "findings": []},
+        ])
+        assert status_after_run("standard_static_analyzers", tmp_path) == "errored"
+
+    def test_a_row_claiming_full_coverage_while_erroring_is_not_partial(
+            self, tmp_path):
+        """MUST NOT REGRESS, and the reason `_row_partial` needs both halves:
+        `pyrometer` reports `analysedTargets: 20 of 20` on the run where it
+        panicked. Crediting any positive `analysedTargets` as partial evidence
+        would let one such row launder a producer where everything failed."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "pyrometer", "status": "error", "error": "panicked",
+             "findings": [], "analysedTargets": 20, "totalTargets": 20},
+            {"tool": "slither", "status": "error", "error": "boom",
+             "findings": []},
+        ])
+        assert status_after_run("standard_static_analyzers", tmp_path) == "errored"
+
+    def test_a_single_row_reporting_partial_coverage_is_degraded(self, tmp_path):
+        """`mythril_analysis` owns exactly one row, so it has no succeeding
+        sibling to prove it did something. The row says so itself: 9 of 11
+        targets analysed."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "mythril", "status": "error",
+             "error": "timed out after 600s", "findings": [],
+             "analysedTargets": 9, "totalTargets": 11},
+        ])
+        assert status_after_run("mythril_analysis", tmp_path) == "degraded"
+
+    def test_a_single_row_that_analysed_nothing_still_errors(self, tmp_path):
+        """MUST NOT REGRESS: every target timed out, so the pass decided
+        nothing."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "mythril", "status": "error",
+             "error": "timed out after 600s", "findings": [],
+             "analysedTargets": 0, "totalTargets": 11},
+        ])
+        assert status_after_run("mythril_analysis", tmp_path) == "errored"
+
+    def test_an_absent_capability_is_skipped(self, tmp_path):
+        """A `solc` with no z3 is the graceful-degradation contract, so it
+        accounts for the tool -- and as `skipped`, never silently as `ran`."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "smtchecker", "status": "skipped", "error": "",
+             "skippedReason": "solc built without an SMT solver (no z3)",
+             "findings": []},
+        ])
+        assert status_after_run("smtcheck", tmp_path) == "skipped"
+
+    def test_an_undecided_run_of_the_same_tool_still_errors(self, tmp_path):
+        """MUST NOT REGRESS: the tool was there and reached no verdict."""
+        from audit_core.phase_closure import status_after_run
+
+        self._write(tmp_path, [
+            {"tool": "smtchecker", "status": "error",
+             "error": "solc reported a compile error", "findings": []},
+        ])
+        assert status_after_run("smtcheck", tmp_path) == "errored"
+
+    def test_the_new_statuses_all_account_for_the_tool(self):
+        """Whatever the classifier returns, the phase must be able to close on
+        it -- except `errored`, which is the one that may not."""
+        from audit_core.phase_closure import ACCOUNTED, DEGRADED, ERRORED, SKIPPED
+
+        assert {DEGRADED, SKIPPED} <= ACCOUNTED
+        assert ERRORED not in ACCOUNTED
+
     def test_codeql_no_longer_duplicates_its_reason_into_error(self):
         from unittest.mock import patch
 
@@ -494,3 +595,91 @@ class TestARepoLessPhaseToolIsStillRecordable:
             if "repo" not in params and "output_dir" in params:
                 repo_less.append(name)
         assert set(repo_less) <= {"detector_benchmark"}, repo_less
+
+
+class TestAToolThatRanAndDecidedNothing:
+    """Accounted for and decided something were the same claim. (#3697)
+
+    Measured on one run: `differential_harness` reported "no divergence" when
+    all three generated tests had failed on `ZeroAddress()` **before comparing
+    anything**; `taint_scan` returns `flows: 0`, which is UNDECIDED rather than
+    clean; `invariant_kill_rate` correctly returns `null` and nothing acted on
+    it. Each was recorded `ran`, each closed its phase, and the closure report
+    was silent about all three.
+    """
+
+    def test_an_artifact_that_says_it_decided_nothing_is_recorded_as_such(
+            self, tmp_path):
+        pc.reset_decisions()
+        pc.note_artifact_decision("differential-results.json", {
+            "ok": False, "divergences": [],
+            "skippedReason": (
+                "3 generated test(s) failed before comparing anything (first: "
+                "ZeroAddress()). The campaign decided nothing, so this is "
+                "UNDECIDED, not 'no divergence'"),
+        })
+        out = tmp_path / "audit-output"
+        out.mkdir()
+        pc.record_run(out, "differential_harness", via="cli", status="ran",
+                      undecided=pc.undecided_reason())
+        entry = pc.load_ledger(out)["runs"]["differential_harness"]
+        assert entry["decided"] is False
+        assert "decided nothing" in entry["undecidedReason"]
+
+    def test_the_closure_report_counts_it(self, tmp_path):
+        out = tmp_path / "audit-output"
+        out.mkdir()
+        pc.record_run(out, "taint_scan", via="cli", status="ran",
+                      undecided="no sources or sinks were supplied, so the "
+                                "join has nothing to join: UNDECIDED, not clean")
+        p3 = next(c for c in pc.closure(out) if c.phase == "p3")
+        assert p3.undecided == ("taint_scan",)
+        assert p3.to_dict()["decidedNothing"] == 1
+
+    def test_it_is_reported_but_never_gating(self, tmp_path):
+        """MUST NOT REGRESS. A tool with nothing to decide on this target would
+        otherwise become unclosable, and the escape would be a false N/A
+        waiver."""
+        out = tmp_path / "audit-output"
+        out.mkdir()
+        for tool in pc.expected_tools("p0"):
+            pc.record_run(out, tool, via="cli", status="ran",
+                          undecided="decided nothing")
+        p0 = next(c for c in pc.closure(out) if c.phase == "p0")
+        assert p0.closed() is True
+        assert len(p0.undecided) == p0.expected
+        assert not pc.open_before(out, "p1")
+
+    def test_a_tool_that_decided_something_carries_no_undecided_flag(
+            self, tmp_path):
+        pc.reset_decisions()
+        pc.note_artifact_decision("static-analysis.json",
+                                  {"runs": [{"tool": "slither", "findings": [1]}]})
+        assert pc.undecided_reason() == ""
+        out = tmp_path / "audit-output"
+        out.mkdir()
+        pc.record_run(out, "scan_all", via="cli", status="ran",
+                      undecided=pc.undecided_reason())
+        entry = pc.load_ledger(out)["runs"]["scan_all"]
+        assert "decided" not in entry
+        assert next(c for c in pc.closure(out) if c.phase == "p3").undecided == ()
+
+    def test_the_evidence_is_scoped_to_one_call(self, tmp_path):
+        """The MCP server runs hundreds of calls in one process, so without the
+        reset the previous tool's undecidedness lands on the next one."""
+        pc.reset_decisions()
+        pc.note_artifact_decision("taint.json", {"skippedReason": "no sinks"})
+        assert pc.undecided_reason()
+        pc.reset_decisions()
+        assert pc.undecided_reason() == ""
+
+    def test_both_entrypoints_grade_the_same_no_op_the_same_way(self, tmp_path):
+        """The CLI recorder never sees a return value, so an artefact saying it
+        decided nothing was recorded a plain `ran` from the CLI and `skipped`
+        from MCP — the same tool, the same target, two verdicts."""
+        pc.reset_decisions()
+        pc.note_artifact_decision("x.json", {"skippedReason": "binary absent"})
+        from_cli = pc.undecided_reason()
+        pc.reset_decisions()
+        from_mcp = pc.undecided_reason({"skippedReason": "binary absent"})
+        assert from_cli and from_mcp

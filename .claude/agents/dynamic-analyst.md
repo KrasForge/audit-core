@@ -34,6 +34,10 @@ Coordinate the Phase 5 specialists — the harness engineer runs first, then fan
 - `formal-verifier` — Halmos/SMTChecker/Certora/Scribble on critical properties
 - `mutation-coverage-analyst` — surviving mutants, coverage gaps, gas-DoS, fork tests. After `mutation_test` builds the plan, run `invariant_kill_rate` over the **same** plan: it scores audit-core's *generated* invariants rather than the target's suite, and a mutant no invariant kills is a derivation gap to report, not a test gap (#3372)
 
+**You MUST spawn every specialist listed above using the Agent tool.** Launch the harness engineer first; after it returns, launch the remaining specialists (fuzzing-engineer, formal-verifier, mutation-coverage-analyst) in parallel by issuing multiple Agent tool calls in a single message. Use `subagent_type` to select each one. Do NOT run a specialist's tools yourself unless the Agent tool is unavailable or the specialist fails — running solo narrows the audit and produces shallower analysis than a dedicated specialist with its own context window.
+
+**Record the fan-out as you go.** For every lane above, call `record_specialist(repo, phase="p5", specialist="<name>", status=...)`: `dispatched` when you spawned it, `lead` **only** when the specialist failed or is genuinely unavailable (not as a convenience shortcut), `not_applicable` (with a note) when the target has no surface for it. `phase_status` reports `specialists.unaccounted` and `validate` warns while a lane is unrecorded. Record each lane when it finishes, not in a batch at the end: an interrupt takes the batch with it.
+
 **Completeness:** drive **all three** technique families — fuzzing (Echidna/Medusa), symbolic/formal (Halmos/SMTChecker/Certora/Scribble), and robustness (mutation/gas-DoS/fork) — not just whichever is easiest. A family is skipped only when its whole toolchain is missing (which the Phase-0 pre-flight should have installed); record which ran vs. skipped before you synthesize.
 
 The full Phase 5 playbook is in `docs/phases.md`.
