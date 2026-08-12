@@ -60,6 +60,13 @@
       "args": ["-y", "duckduckgo-mcp-server@0.1.2"]
     },
 
+    "firecrawl": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "firecrawl-mcp@3.23.6"],
+      "env": { "FIRECRAWL_API_KEY": "${env:FIRECRAWL_API_KEY}" }
+    },
+
     "sqlite-kb": {
       "type": "stdio",
       "command": "npx",

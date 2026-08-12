@@ -36,6 +36,11 @@
       "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y duckduckgo-mcp-server@0.1.2"]
     },
 
+    "firecrawl": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y firecrawl-mcp@3.23.6"]
+    },
+
     "etherscan": {
       "command": "bash",
       "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y mcp-etherscan-server@1.1.2"]
