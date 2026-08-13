@@ -269,6 +269,92 @@ def test_a_local_variable_is_never_reported_as_a_state_write(tmp_path):
         assert writes <= vocab.stateVars
 
 
+#: The four false-write mechanisms found by hand-verifying the derivation
+#: against real production Solidity. Each one manufactures a `provides` the
+#: target does not perform, and therefore an edge that CANNOT FAIL -- the exact
+#: defect this whole rework exists to remove, reintroduced one layer down.
+_FALSE_WRITE_SHAPES = """
+pragma solidity ^0.8.0;
+
+contract Wand {
+    // Case-folded collision: atoms are lowercased, so this SCREAMING_CASE
+    // constant and the function-local `join` below become one atom, and the
+    // local's assignment is credited to the constant. Measured at ~0.2% of all
+    // write claims across a 66-contract sweep.
+    bytes4 public constant JOIN = bytes4(0x12345678);
+    uint256 public counter;
+    address public owner;
+    uint256 public total;
+
+    function addAsset(address asset) external {
+        AccessControl join = AccessControl(asset);
+        join.use();
+    }
+
+    // String literal: `_strip_comments` keeps literals, so `owner = 0x0` and
+    // `total = 0` inside one read as two state assignments. Literals of this
+    // shape are common in require/revert messages.
+    function describe() external returns (string memory) {
+        counter = counter + 1;
+        return "owner = 0x0 and total = 0";
+    }
+
+    // Named return shadowing a state variable, on a function the compiler
+    // guarantees writes nothing.
+    function peek() external pure returns (uint256 counter_) {
+        counter_ = 7;
+    }
+}
+
+interface AccessControl { function use() external; }
+
+contract Sibling {
+    uint256 public siblingOnly;
+    // Same NAME as Wand.addAsset, different contract. A bare-name merge
+    // credits each with the other's effects.
+    function addAsset(address asset) external { siblingOnly = 1; }
+}
+"""
+
+
+def test_the_derivation_invents_no_writes(tmp_path):
+    """STAGE 2 MECHANICAL ACCEPTANCE, the half that matters. A MISSED write is
+    safe -- it removes an edge. An INVENTED one manufactures a composition that
+    cannot be falsified, which is this rework's own failure mode one layer
+    down. Each shape below was found by hand-verifying the derivation against
+    real production Solidity, not synthesised to pass. (#3694)"""
+    repo = tmp_path / "fw"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Wand.sol").write_text(_FALSE_WRITE_SHAPES)
+    vocab = parse_target_vocabulary(repo)
+
+    # 1. A constant is not mutable state, so it is not an atom at all.
+    assert "join" not in vocab.stateVars
+    _r, w = vocab.effects("addAsset")
+    assert "join" not in w
+
+    # 2. An assignment inside a string literal is not a write.
+    _r, w = vocab.effects("describe")
+    assert "owner" not in w
+    assert "total" not in w
+    assert "counter" in w, "the real write in the same body must survive"
+
+    # 3. A view/pure function writes nothing, by the compiler's own rule.
+    _r, w = vocab.effects("peek")
+    assert w == frozenset()
+
+    # 4. An ambiguous name takes what its declarations AGREE on, never the
+    #    union: `Sibling.addAsset` writes `siblingOnly` and `Wand.addAsset`
+    #    does not, so neither may claim it.
+    _r, w = vocab.effects("addAsset")
+    assert "siblingonly" not in w
+
+    # Whole-target falsifier: every write claimed must be a declared state var.
+    for func in vocab.functions:
+        _reads, writes = vocab.effects(func)
+        assert writes <= vocab.stateVars
+
+
 def test_an_edge_forms_only_when_a_write_meets_a_read(tmp_path):
     """THE GOVERNING PROPERTY, as a test. `unlock` writes `globalLockedAmount`
     and `mintToAddress` reads it, so that hop composes. `setPaused` writes
