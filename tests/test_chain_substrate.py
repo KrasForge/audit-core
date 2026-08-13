@@ -36,6 +36,7 @@ from audit_core.phases.p6_exploit_development.chain_substrate import (
     finding_effects,
     ground_atoms,
     invariant_atoms,
+    invariant_ids,
     is_stopword_only,
     parse_target_vocabulary,
     pool_exclusion,
@@ -441,6 +442,31 @@ def test_invariant_ids_become_namespaced_provides_and_requires():
     assert requires == {"broken:ratioholds"}
     # A namespaced atom is not confusable with a state variable.
     assert "solvency" not in provides
+
+
+def test_an_invariant_id_is_extracted_from_the_prose_it_is_embedded_in():
+    """p2/p5 DO own a closed vocabulary -- 30 findings on the reported run name
+    exactly 13 distinct ids -- but `invariantViolated` holds the id embedded in
+    a sentence, not the bare id. Taking the whole string as the atom turned 13
+    shared ids into 21 nearly unique sentences, so two findings breaking the
+    SAME invariant produced two DIFFERENT atoms and could never link, and a
+    hand-authored `requiresBroken` naming the bare id matched none of them. The
+    vocabulary was closed all along; it had to be extracted. (#3695)"""
+    sentence = ("Exit liveness must not depend on the delegated minter "
+                "(p5 invariant_spec_minterCannotBlockExit, VIOLATED).")
+    assert invariant_ids(sentence) == {"invariant_spec_mintercannotblockexit"}
+    # The bare camelCase convention p2 also emits.
+    assert invariant_ids("noDoubleMintInOneBlock") == {"nodoublemintinoneblock"}
+    # A finding whose violation is stated as prose and another that names the
+    # bare id must produce the SAME atom, or the edge cannot form.
+    prov, _ = invariant_atoms({"invariantViolated": sentence})
+    _, req = invariant_atoms(
+        {REQUIRES_BROKEN: ["invariant_spec_minterCannotBlockExit"]})
+    assert prov & req, "the same invariant must yield the same atom either way"
+    # Pure prose with no identifier still yields an atom rather than silently
+    # contributing nothing -- as weak as the text it came from, which is honest.
+    assert invariant_ids("the vault must stay solvent") == {
+        "the vault must stay solvent"}
 
 
 def test_a_typed_precondition_composes_two_findings_with_no_nlp(tmp_path):
