@@ -5530,10 +5530,60 @@ def _render_economic_modeling(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _chain_scorecard_block(d: dict) -> list[str]:
+    """The chain-quality scorecard, rendered. (#3698)
+
+    A gate nobody reads is not a gate. Every metric here was already at its
+    failing value on the run that prompted it -- 0% of transitions executed,
+    one finding standing as the enabler in 46 of 68 chains, edges resting on
+    `material` and `that` -- and the rendered artefact showed none of them, so
+    "constructed 68 exploit chain(s)" was the whole story a reader got.
+    `publishable` leads, because it is the only line that answers the question
+    the reader actually has.
+    """
+    card = d.get("scorecard") or {}
+    if not card:
+        return []
+    parts = [_h2("Chain-quality scorecard")]
+    if card.get("publishable"):
+        parts.append("**Publishable:** yes, every transition was executed")
+    else:
+        parts.append(
+            f"**Publishable:** NO. {card.get('notPublishableBecause', '')}")
+    rows = [
+        ["Transitions executed",
+         f"{card.get('transitionsExecuted', 0)} of "
+         f"{card.get('transitions', 0)}", "100% to publish"],
+        ["Top finding's share as enabler",
+         f"{card.get('topEnablerFinding', '') or 'n/a'} "
+         f"({card.get('topEnablerShare', 0):.0%})", "< 20%"],
+        ["Stopword-linked edges", str(card.get("stopwordLinkedEdges", 0)), "0"],
+        ["Pool that is poc-verified",
+         f"{card.get('poolPocVerified', 0)} of {card.get('poolSize', 0)}",
+         "pool-restricted"],
+        ["Atoms code-grounded",
+         f"{card.get('atomsGrounded', False)} "
+         f"({card.get('atomCount', 0)} atoms, "
+         f"{card.get('atomSource', '') or 'none read'})",
+         "true"],
+    ]
+    cov = card.get("requiresBrokenCoverage") or {}
+    if cov:
+        rows.append([
+            "requiresBroken authored",
+            f"{cov.get('requiresBrokenAuthored', 0)} of "
+            f"{cov.get('pocVerified', 0)} poc-verified",
+            ">= 90%",
+        ])
+    parts.append(_table(["Metric", "This run", "Target"], rows))
+    return parts
+
+
 def _render_exploit_chains(d: dict) -> str:
     chains = d.get("chains", [])
     parts: list[str] = [_h1("Chained / Multi-step Exploits")]
     parts.append(f"**Chains constructed:** {len(chains)}")
+    parts += _chain_scorecard_block(d)
 
     for chain in chains:
         # A severity in a heading reads as a verdict. Say so in the heading when
@@ -5579,7 +5629,7 @@ def _render_optimal_exploit_chains(d: dict) -> str:
     parts.append(_kv("Objective (escalation impact)", d.get("objectiveImpact", 0)))
     # The census is what tells a reader whether an empty chain list is a verdict
     # or an empty search space, so it is rendered next to the count rather than
-    # left in the JSON. (#3693)
+    # left in the JSON. (#3490)
     cm = d.get("capabilityModel") or {}
     if cm:
         parts.append(_kv("Admissible transitions searched",
@@ -5590,6 +5640,17 @@ def _render_optimal_exploit_chains(d: dict) -> str:
             f"{cm.get('baselineCapabilities', 0)} baseline, "
             f"{cm.get('findingsStatingPreconditions', 0)} finding(s) state a "
             f"precondition"))
+        # WHICH SUBSTRATE produced those numbers. A census over prose atoms and
+        # one over the target's own identifiers are not comparable, and
+        # printing them in the same shape without saying which is what let
+        # "1981 atoms, 0 transitions" read as a measurement. (#3693)
+        parts.append(_kv(
+            "Atom substrate",
+            "the target's own identifiers and invariant ids"
+            if cm.get("atomsGrounded") else
+            "TOKENISED FROM PROSE -- no target tree was read, so these chains "
+            "are not graded"))
+    parts += _chain_scorecard_block(d)
 
     for chain in d.get("chains", []) or []:
         parts.append(_h2(

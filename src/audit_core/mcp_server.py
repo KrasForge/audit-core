@@ -6737,6 +6737,9 @@ async def exploit_chains(
     candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     result = run_chained_exploit(
         validated, candidates=candidates or None, output_dir=o, framework=framework,
+        # The target tree is what makes an edge falsifiable: without it every
+        # atom is a word out of auditor prose. (#3693)
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
     )
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
@@ -6767,7 +6770,9 @@ async def optimal_exploit_chains(
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     result = run_optimal_exploit_chains(
-        validated or None, candidates=candidates or None, max_steps=max_steps)
+        validated or None, candidates=candidates or None, max_steps=max_steps,
+        # Typed atoms come from the target's own identifiers (#3694, #3697).
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"))
     return await _write_and_return(
         p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
 

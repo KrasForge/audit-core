@@ -708,9 +708,21 @@ def _chain_escalates(chain: dict) -> bool:
     lowers signal. Treat the builder's own verdict as authoritative: a rationale
     that marks non-escalation is dropped, and a chain whose combined severity does
     not exceed its members' is likewise not a real chain. (#1967)
+
+    Reads the STRUCTURED verdict first. Grepping `rationale` was always the
+    fragile half of this -- p6.7 records `escalated` and `severityBasis` for
+    exactly this consumer -- and it broke the moment the wording changed:
+    `exploit_chains` is now a clustering lane whose rationale says "NOT GRADED",
+    which contains neither "no capability" nor "not escalated", so every
+    co-located cluster would have been surfaced into the client report as a
+    real capability→impact chain. A verdict a producer states explicitly must
+    not be re-derived from its prose. (#3698, #3607)
     """
+    if "escalated" in chain:
+        return bool(chain.get("escalated"))
     rationale = str(chain.get("rationale") or "").lower()
-    if "no capability" in rationale or "not escalated" in rationale:
+    if ("no capability" in rationale or "not escalated" in rationale
+            or "not graded" in rationale):
         return False
     # Structural backstop when the rationale is absent/rewritten: a chain must have
     # both an enabler and an extractor to be a capability→impact path.

@@ -6082,6 +6082,10 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         candidates=candidates or None,
         output_dir=output_dir,
         framework=args.framework,
+        # The target tree is what makes an edge falsifiable: without it every
+        # atom is a word out of auditor prose. (#3693)
+        repo=repo,
+        scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6107,7 +6111,9 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
         args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
     )
     result = run_optimal_exploit_chains(
-        validated or None, candidates=candidates or None, max_steps=args.max_steps)
+        validated or None, candidates=candidates or None, max_steps=args.max_steps,
+        # Typed atoms come from the target's own identifiers (#3694, #3697).
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
