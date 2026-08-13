@@ -724,16 +724,53 @@ def test_a_clustering_chain_is_not_folded_into_the_report_as_an_escalation():
     assert len(build_chained_exploits({"chains": [escalated]})) == 1
 
 
-def test_only_the_grounded_asp_lane_produces_a_severity_bearing_chain(tmp_path):
-    """LANE ROLES. `exploit_chains` clusters and grades nothing;
-    `optimal_exploit_chains` makes the compositional claim, and even it
-    declines to grade over prose -- a capability-valid chain over prose is
-    capability-valid over `material` and `that`. (#3698)"""
+def test_typed_atoms_alone_do_not_make_a_chain_severity_bearing(tmp_path):
+    """THE REGRESSION THAT ALMOST SHIPPED. Gating this lane's grading on
+    `vocab.grounded` looked right and measured wrong: on the real engagement,
+    typing the atoms took the search space from 0 to 702 admissible
+    transitions, and the lane then composed 132 chains and graded EVERY ONE of
+    them Critical -- trading 68 unfalsifiable `high` chains from the heuristic
+    lane for 132 unfalsifiable `critical` ones here. The same defect as #3490,
+    one lane over and one severity worse.
+
+    Typed atoms make a hop EXPRESSIBLE. Execution is what makes it TRUE. A
+    capability-valid chain is one the model cannot rule out, which is a
+    statement about the encoding and not about the target. (#3698, #3696)"""
     findings = {"findings": [_ENABLER, _EXTRACTOR]}
     grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    if not grounded.chains:      # requires clingo; skipped cleanly without it
+        return
+    for chain in grounded.chains:
+        assert chain.escalated is False, (
+            "no transition was executed, so no chain here may carry an "
+            "escalation verdict")
+        assert chain.severityBasis == BASIS_CLUSTERING
+        # The hop is recorded as NOT ATTEMPTED, with a reason -- never refuted.
+        assert chain.linkage["unconstrained"] == chain.linkage["transitions"]
+        assert chain.linkage["executionBlockers"]
+    assert grounded.scorecard["transitionsExecuted"] == 0
+    assert grounded.scorecard["publishable"] is False
+
+
+def test_neither_lane_grades_a_chain_nothing_executed(tmp_path):
+    """LANE ROLES, stated as the property that actually holds. `exploit_chains`
+    clusters and grades nothing, ever. `optimal_exploit_chains` is the lane that
+    CAN make the compositional claim -- but only on executed transitions, so
+    today it grades nothing either.
+
+    This test used to assert the opposite for the ASP lane (that a GROUNDED run
+    grades), and that is precisely the assumption that let 132 Critical chains
+    through on the real engagement. It was the wrong contract, so it is
+    replaced rather than adjusted. (#3698, #3696)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    heuristic = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
     prose = run_optimal_exploit_chains(findings)
-    if grounded.chains:  # requires clingo; skipped cleanly without it
-        assert grounded.chains[0].severityBasis != BASIS_CLUSTERING
-    if prose.chains:
-        assert prose.chains[0].severityBasis == BASIS_CLUSTERING
-        assert prose.chains[0].escalated is False
+    for chain in heuristic["chains"]:
+        assert chain["severityBasis"] == BASIS_CLUSTERING
+        assert chain["escalated"] is False
+    for result in (grounded, prose):
+        for chain in result.chains:   # requires clingo; empty without it
+            assert chain.severityBasis == BASIS_CLUSTERING
+            assert chain.escalated is False
