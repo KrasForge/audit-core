@@ -82,11 +82,13 @@ def test_nonempty_but_unverified_is_not_a_match(tmp_path: Path) -> None:
 
     This is the exact #1217 false positive: previously any non-empty on-chain
     code returned True. With no artefact/expectedBytecode for the label the
-    check must degrade to False.
+    check must not claim a match. It now returns None (NOT CHECKED) rather than
+    False, because False is the same answer a genuine mismatch gets (#3720);
+    the #1217 property — never True without a comparison — is unchanged.
     """
     info = {"rpcUrl": "http://rpc", "addresses": {"Unknown": "0xabc"}}
     with patch(MODULE, _cast_returning("0x60806040deadbeef")):
-        assert _check_bytecode_match(tmp_path, info["addresses"], info) is False
+        assert _check_bytecode_match(tmp_path, info["addresses"], info) is None
 
 
 def test_explicit_expected_bytecode_mismatch(tmp_path: Path) -> None:
@@ -100,15 +102,20 @@ def test_explicit_expected_bytecode_mismatch(tmp_path: Path) -> None:
         assert _check_bytecode_match(tmp_path, info["addresses"], info) is False
 
 
-def test_no_rpc_returns_false(tmp_path: Path) -> None:
-    """Without an RPC URL the check cannot run → False."""
+def test_no_rpc_returns_not_checked(tmp_path: Path) -> None:
+    """Without an RPC URL the check cannot run → None (NOT CHECKED). (#3720)"""
     _write_artifact(tmp_path, "Vault", "0x60806040")
     info = {"addresses": {"Vault": "0xabc"}}
-    assert _check_bytecode_match(tmp_path, info["addresses"], info) is False
+    assert _check_bytecode_match(tmp_path, info["addresses"], info) is None
 
 
-def test_cast_error_returns_false(tmp_path: Path) -> None:
-    """A ``cast`` failure degrades to False rather than a match."""
+def test_cast_error_returns_not_checked(tmp_path: Path) -> None:
+    """A ``cast`` failure is NOT CHECKED, not a mismatch and not a match.
+
+    It must never be True (#1217), and it must not be False either: False is
+    what a deployment of the wrong bytecode returns, and a broken RPC is not
+    evidence of that. (#3720)
+    """
     _write_artifact(tmp_path, "Vault", "0x60806040")
     info = {"rpcUrl": "http://rpc", "addresses": {"Vault": "0xabc"}}
 
@@ -116,7 +123,7 @@ def test_cast_error_returns_false(tmp_path: Path) -> None:
         return SimpleNamespace(returncode=1, stdout="", stderr="boom")
 
     with patch(MODULE, _fail):
-        assert _check_bytecode_match(tmp_path, info["addresses"], info) is False
+        assert _check_bytecode_match(tmp_path, info["addresses"], info) is None
 
 
 # ── #1221 — fix-identification requires real code-change evidence ──────────
@@ -268,9 +275,12 @@ def test_operator_flags_not_promoted_to_verified_fields(tmp_path: Path) -> None:
     }
     dv = verify_deployment(tmp_path, info, skip_tools=True)
 
-    # None of the verified-result fields may be promoted on operator input alone.
-    assert dv.initializerCalled is False
-    assert dv.parametersCorrect is False
+    # None of the verified-result fields may be promoted on operator input
+    # alone. They read None (NOT CHECKED) rather than False, since nothing was
+    # measured; #1223's property — never True on the operator's say-so — is
+    # what this test is for and it is unchanged. (#3720)
+    assert dv.initializerCalled is None
+    assert dv.parametersCorrect is None
     assert dv.proxyWiring == ""
 
 
@@ -323,6 +333,72 @@ def test_onchain_initializer_false_stays_unverified(tmp_path: Path) -> None:
 
     assert dv.initializerCalled is False
     assert dv.operatorAsserted.get("initializerCalled") is True
+
+
+# ── #3720 — an unchecked deployment is NOT CHECKED, not four failed checks ──
+#
+# `DeploymentVerification`'s four result fields were plain bools defaulting to
+# False, so a target with no deployment at all (a pre-deployment contest
+# snapshot) produced an all-False block that `_render_remediation` printed as
+# "Bytecode Match: No / Commit Match: No / Initializer Called: No / Parameters
+# Correct: No". A client reads that as "the deployment WAS checked and failed
+# every check": wrong bytecode, wrong commit, an uninitialized proxy. Nothing
+# was checked. Same shape as #3542/#3681 in the block next door, and the same
+# answer: the unmeasured state gets its own value.
+
+
+def test_no_deployment_reports_not_applicable_not_four_failures(
+    tmp_path: Path,
+) -> None:
+    """No deployment described → every field None and status notApplicable."""
+    dv = verify_deployment(tmp_path, {}, skip_tools=True)
+
+    assert dv.bytecodeMatch is None
+    assert dv.commitMatch is None
+    assert dv.initializerCalled is None
+    assert dv.parametersCorrect is None
+    assert dv.status == "notApplicable"
+    # The reason has to say there was nothing to check, because that sentence is
+    # what the renderer prints in place of the four fabricated "No"s.
+    assert "no deployment was described" in dv.reason
+
+
+def test_unchecked_deployment_renders_as_not_checked(tmp_path: Path) -> None:
+    """The tri-state must survive into remediation.md, which is what is read."""
+    from audit_core.render import _render_remediation
+
+    dv = verify_deployment(tmp_path, {}, skip_tools=True)
+    md = _render_remediation({"deployment": dv.__dict__})
+
+    assert "**Bytecode Match:** not checked" in md
+    assert "**Commit Match:** not checked" in md
+    assert "**Initializer Called:** not checked" in md
+    assert "**Parameters Correct:** not checked" in md
+    assert "**NOT CHECKED** (notApplicable)" in md
+    # No fabricated failure anywhere in the section.
+    assert ":** No" not in md
+
+
+def test_measured_mismatch_still_renders_loudly(tmp_path: Path) -> None:
+    """A real measured negative keeps rendering "No", exactly as before.
+
+    The fix must not silence a genuine adverse result: this is the case where
+    the deployed commit is not the audited commit, and it has to stay loud.
+    """
+    from audit_core.render import _render_remediation
+
+    (tmp_path / ".git").mkdir()
+    info = {"commitHash": "abc123"}
+    with patch(MODULE, lambda *_a, **_k: SimpleNamespace(
+            returncode=0, stdout="fff000", stderr="")):
+        dv = verify_deployment(tmp_path, info, skip_tools=True)
+
+    assert dv.commitMatch is False
+    assert dv.status == "run"
+    md = _render_remediation({"deployment": dv.__dict__})
+    assert "**Commit Match:** No" in md
+    # ...while the checks that never ran stay distinguishable from it.
+    assert "**Bytecode Match:** not checked" in md
 
 
 # ── #1764 — 9A must read the real 9B review from remediation-review.json ────

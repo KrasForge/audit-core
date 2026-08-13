@@ -87,3 +87,51 @@ def test_mcp_wiring(tmp_path) -> None:
     assert (p7 / "economic-optimum.md").exists()
     # …and it does not also leave a copy behind in the phase it left.
     assert not (p6 / "economic-optimum.json").exists()
+
+
+def test_stated_self_funded_capital_source_is_not_flash_loanable() -> None:
+    """A row the ledger priced as self-funded is charged capital. (#3765)
+
+    The direct-custody estimator writes ``flashLoanFeeBps`` /
+    ``flashLoanFeeUsd`` keys onto every row and says how the attack is actually
+    funded in ``inputs.capitalSource`` (#3760). Matching "flash" against
+    ``json.dumps(inputs)`` read those KEY NAMES, so a row stating
+    ``capitalSource: "self-funded"`` with a zero fee was flagged
+    ``flashLoan: true`` and exempted from the knapsack's capital constraint.
+    """
+    row = {
+        "assumption": "cost to drain direct custody exceeds the custodied value",
+        "attackCost": 500.0,
+        "attackProfit": 115_719.0,
+        "inputs": {
+            "custodiedValueUsd": 115_719.0,
+            "flashLoanFeeBps": 9,
+            "flashLoanFeeUsd": 0.0,
+            "capitalSource": "self-funded",
+        },
+    }
+    assert epa._is_flash_loanable(row) is False
+    # …and the key names alone, with no stated capitalSource, are not a signal.
+    assert epa._is_flash_loanable(
+        {"assumption": "drain custody", "inputs": {"flashLoanFeeUsd": 0.0}}) is False
+    # A stated borrow still reads as one.
+    assert epa._is_flash_loanable(
+        {"assumption": "drain custody",
+         "inputs": {"capitalSource": "flash-loan"}}) is True
+
+
+@pytest.mark.skipif(not epa.HAS_CLINGO, reason="clingo not installed")
+def test_self_funded_row_consumes_capital_budget() -> None:
+    """The budget binds on a self-funded row instead of being free. (#3765)"""
+    ledger = {"entries": [{
+        "assumption": "cost to drain direct custody exceeds the custodied value",
+        "attackCost": 500.0,
+        "attackProfit": 115_719.0,
+        "inputs": {"flashLoanFeeUsd": 0.0, "capitalSource": "self-funded"},
+    }]}
+    d = run_economic_portfolio(ledger, capital_budget_usd=230_000).to_dict()
+    assert d["selectedAttacks"][0]["flashLoan"] is False
+    assert d["capitalUsedUsd"] == 500.0
+    # …and a budget under the upfront cost excludes it entirely.
+    tight = run_economic_portfolio(ledger, capital_budget_usd=100).to_dict()
+    assert tight["selectedAttacks"] == []

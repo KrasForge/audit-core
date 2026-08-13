@@ -190,9 +190,8 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     """Remove findings about code that is not the target. (#3478, #3479)
 
     Applied to the assembled artefact rather than to each analyzer, because the
-    analyzers are the problem: the 64 native `*_scan` detectors route through
-    `sol_scope` and were exactly clean, while the wrapped externals each carry
-    their own filtering -- or none -- with different holes. slither filtered the
+    analyzers are the problem: each wrapped external carries its own filtering
+    -- or none -- with different holes. slither filtered the
     mocks but not `node_modules` (185 findings); aderyn filtered nothing (60 in
     `contracts/mocks/`); semgrep filtered nothing (70 in `lib/forge-std`);
     `custom_pattern_matching` re-scanned p1's own flattened copies under
@@ -202,6 +201,15 @@ def drop_out_of_scope_findings(data: dict, scope: dict | None = None) -> dict:
     The count is recorded, not merely dropped: "we scanned only the target" is
     then a checkable claim rather than an assumption, and a future analyzer that
     reintroduces a leak shows up as a number rather than as silence.
+
+    This used to say the 64 native `*_scan` detectors "route through
+    `sol_scope` and were exactly clean". They did not route through it at all
+    (`fork_delta.gather_sources`, no scope), and the claim is why nobody
+    checked: on the reported run they contributed 67 of 174 findings (38%)
+    about excluded contracts while this counter read 0 -- because the
+    engagement's own outOfScope entries were annotated, and the filter tested
+    the whole annotated string as a substring of the path. Both are fixed in
+    `sol_scope`; the claim is corrected here rather than deleted. (#3723)
 
     *scope* lets an explicit ``inScope`` entry win over the directory-name
     guess. Without it this dropped 85 in-scope findings as "test" on a project

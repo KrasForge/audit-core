@@ -6,6 +6,7 @@
     "coversSubcontractors": false,
     "retention": ""
   },
+  "ndaRequired": true,
   "disclosure": {
     "policy": "",
     "embargoDays": 0,

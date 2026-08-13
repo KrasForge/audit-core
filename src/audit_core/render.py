@@ -539,7 +539,11 @@ def _render_engagement_terms(d: dict) -> str:
 
     nda = d.get("nda", {})
     parts.append(_h2("NDA"))
-    parts.append(f"**Signed:** {'Yes' if nda.get('signed') else 'No'}  "
+    # `ndaRequired` is absent from a pre-#3697 artefact; treat that as required,
+    # which is what the gate did unconditionally back then.
+    required = d.get("ndaRequired", True)
+    parts.append(f"**Required:** {'Yes' if required else 'No (public program)'}  "
+                 f"**Signed:** {'Yes' if nda.get('signed') else 'No'}  "
                  f"**Retention:** {nda.get('retention', '') or 'none'}  "
                  f"**Subcontractors:** "
                  f"{'Yes' if nda.get('coversSubcontractors') else 'No'}")
@@ -3351,9 +3355,14 @@ def _render_two_instance_harness(d: dict) -> str:
     status = d.get("status", "")
     todos = d.get("wiringTodos", []) or []
     asserted = d.get("assertedInvariants", []) or []
+    # Scaffolded and asserted are printed side by side because they differ, and
+    # a reader who sees only the first number reads a scaffold as coverage.
+    # (#3712)
+    scaffolded = d.get("scaffoldedInvariants", []) or []
     parts.append(
         f"**Status:** {status or 'unknown'} | "
         f"**Instances:** {d.get('srcInstance', '')} / {d.get('dstInstance', '')} | "
+        f"**Scaffolded invariants:** {len(scaffolded)} | "
         f"**Asserted invariants:** {len(asserted)} | "
         f"**Wiring gaps:** {len(todos)}"
     )
@@ -3367,6 +3376,14 @@ def _render_two_instance_harness(d: dict) -> str:
     if asserted:
         parts.append(_h2(f"Asserted cross-instance invariants ({len(asserted)})"))
         parts.extend(f"- {_code(str(i))}" for i in asserted)
+    if scaffolded and not asserted:
+        parts.append(
+            _h2(f"Scaffolded, not asserted ({len(scaffolded)})"))
+        parts.append(
+            "These ids were carried into the scaffold's header. No emitted body "
+            "can break on them, so they are not phase-5 coverage."
+        )
+        parts.extend(f"- {_code(str(i))}" for i in scaffolded)
     if todos:
         parts.append(_h2(f"Wiring gaps ({len(todos)})"))
         parts.append(
@@ -4414,11 +4431,33 @@ def _render_remediation(d: dict) -> str:
     deploy = _as_dict(d.get("deployment"))
     if deploy:
         parts.append(_h2("Deployment Verification"))
-        parts.append(f"- **Bytecode Match:** {'Yes' if deploy.get('bytecodeMatch') else 'No'}")
-        parts.append(f"- **Commit Match:** {'Yes' if deploy.get('commitMatch') else 'No'}")
-        parts.append(f"- **Proxy Wiring:** {deploy.get('proxyWiring', '')}")
-        parts.append(f"- **Initializer Called:** {'Yes' if deploy.get('initializerCalled') else 'No'}")
-        parts.append(f"- **Parameters Correct:** {'Yes' if deploy.get('parametersCorrect') else 'No'}")
+        # Tri-state, and the renderer is half of the defect: `'Yes' if x else
+        # 'No'` collapses NOT CHECKED into the same word a measured mismatch
+        # gets, so a pre-deployment target printed four failed checks and read
+        # as "the deployed bytecode is wrong and the proxy was never
+        # initialized". Same treatment `storageLayoutDiff` gets below, and the
+        # same one #3542 needed for `regressionResult`. A real `False` still
+        # prints "No". (#3720)
+        def _tri(key: str) -> str:
+            value = deploy.get(key)
+            return ("Yes" if value is True
+                    else "No" if value is False
+                    else "not checked")
+
+        status = str(deploy.get("status") or "")
+        reason = str(deploy.get("reason") or "")
+        if status and status != "run":
+            parts.append(f"**NOT CHECKED** ({status}). {reason}".rstrip())
+        elif reason:
+            parts.append(reason)
+        parts.append(f"- **Bytecode Match:** {_tri('bytecodeMatch')}")
+        parts.append(f"- **Commit Match:** {_tri('commitMatch')}")
+        parts.append(
+            "- **Proxy Wiring:** "
+            + (str(deploy.get("proxyWiring") or "") or "not checked"),
+        )
+        parts.append(f"- **Initializer Called:** {_tri('initializerCalled')}")
+        parts.append(f"- **Parameters Correct:** {_tri('parametersCorrect')}")
         asserted = deploy.get("operatorAsserted", {})
         if isinstance(asserted, dict) and asserted:
             parts.append("- Operator-asserted (unverified):")
@@ -5497,9 +5536,13 @@ def _render_exploit_chains(d: dict) -> str:
     parts.append(f"**Chains constructed:** {len(chains)}")
 
     for chain in chains:
+        # A severity in a heading reads as a verdict. Say so in the heading when
+        # the chain carries no evidence of composition at all, rather than
+        # leaving it to a `rationale` line below the fold. (#3761)
+        speculative = " SPECULATIVE" if chain.get("speculative") else ""
         parts.append(_h2(
             f"{chain.get('id', '')}: {chain.get('title', '')} "
-            f"[{chain.get('combinedSeverity', '')}]"
+            f"[{chain.get('combinedSeverity', '')}{speculative}]"
         ))
         if chain.get("combinedImpact"):
             parts.append(f"**Combined impact:** {chain['combinedImpact']}")
@@ -5509,9 +5552,12 @@ def _render_exploit_chains(d: dict) -> str:
         parts.append(_table(
             ["#", "Role", "Finding", "Classification", "Precondition", "Postcondition"],
             [[str(s.get("order", "")), s.get("role", ""),
+              # Name the tag rather than hardcoding "candidate": a step can
+              # also be `unproven`, a finding from validated-findings.json
+              # whose own record says it was never demonstrated (#3763).
               s.get("findingId", "") + (
-                  " _(candidate)_" if s.get("provenance", "validated") != "validated"
-                  else ""),
+                  f" _({s.get('provenance')})_"
+                  if s.get("provenance", "validated") != "validated" else ""),
               s.get("classification", ""), s.get("precondition", ""),
               s.get("postcondition", "")] for s in steps],
         ))
@@ -5689,8 +5735,12 @@ def _render_author_field_proposals(d: dict) -> str:
     skipped = d.get("skipped", []) or []
     parts: list[str] = [_h1("Author-Field Proposals Applied (6C, MCP apply)")]
     parts.append(f"**Applied:** {d.get('appliedCount', 0)}  |  **Skipped:** {len(skipped)}")
-    rows = [[a.get("findingId", ""), ", ".join(a.get("filledFields", []))] for a in applied]
-    parts.append(_table(["Finding", "Fields filled"], rows))
+    # Show the replaced fields in their own column. A correction that reads as
+    # an ordinary fill in the rendered receipt defeats the point of keeping the
+    # prior value at all. (#3719)
+    rows = [[a.get("findingId", ""), ", ".join(a.get("filledFields", []) or []),
+             ", ".join(a.get("replacedFields", []) or [])] for a in applied]
+    parts.append(_table(["Finding", "Fields filled", "Fields replaced"], rows))
     if skipped:
         parts.append(_h2("Skipped (already authored / unknown)"))
         parts.append(_list_items([

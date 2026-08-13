@@ -3324,9 +3324,11 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         ctx: Context | None = None,
     ) -> dict:
         import importlib
+        import inspect
 
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
+            scope_beside,
             stamp_coverage_limitation,
         )
         mod = importlib.import_module(module)
@@ -3334,7 +3336,17 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         sa_path = o / "p3_automated_triage" / "static-analysis.json"
         existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
         before = list((existing or {}).get("runs") or [])
-        data = mod.fold_into_static_analysis(existing, mod.scan_repo(r))
+        # A detector that can honour the engagement's scope is handed it. Only
+        # `scan_all` takes the parameter today; it used to be called bare, so
+        # the aggregate scanned every contract under `contracts/` including the
+        # ones scope.json excludes. Tested for rather than special-cased, so
+        # the next detector to gain the parameter is threaded here and in the
+        # CLI's `_make_scan_handler` without a second edit here. (#3723)
+        takes_scope = "scope" in inspect.signature(mod.scan_repo).parameters
+        findings = (
+            mod.scan_repo(r, scope_beside(sa_path)) if takes_scope
+            else mod.scan_repo(r))
+        data = mod.fold_into_static_analysis(existing, findings)
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
         data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
@@ -4510,7 +4522,7 @@ async def invariant_suite(
     repo: str,
     output_dir: str | None = None,
     target_type: str = "",
-    pragma: str = "^0.8.0",
+    pragma: str = "",
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
@@ -6157,6 +6169,7 @@ async def prepare_author_fields(
 async def apply_author_field_proposals(
     repo: str,
     proposals: list,
+    replace: bool = False,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -6170,6 +6183,11 @@ async def apply_author_field_proposals(
     [...], "callSequence": [...], "invariantViolated": "...", "redTeamReason":
     "..."}`` (include only the fields you drafted).
 
+    *replace* allows correcting a field already filled; off by default, and the
+    prior value is kept in the receipt so the correction stays reviewable.
+    Use it when a value is known to be WRONG — a framework-transposed body, a
+    write-up filed against the wrong finding — not to redraft on preference.
+
     Writes the merged validated-findings.json and author-field-proposals.json.
     """
     from audit_core.phases.p6_exploit_development.author_proposals import (
@@ -6179,7 +6197,7 @@ async def apply_author_field_proposals(
     r, o = _resolve(repo, output_dir)
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
-    result = _apply(validated, proposals, output_dir=p6)
+    result = _apply(validated, proposals, replace=replace, output_dir=p6)
     return await _write_and_return(
         p6 / "author-field-proposals.json", result["apply"], ctx
     )
@@ -6695,9 +6713,19 @@ async def exploit_chains(
     (extractor) anchors one chain built from the findings that reach it, ordered
     enabler → pivot → extractor, with a combined severity (Critical when it
     reaches theft/insolvency) and a multi-step, fail-by-default PoC scaffold per
-    chain in the requested framework (foundry or hardhat). Independent findings
-    never chain. Writes p6_exploit_development/exploit-chains.json
-    (+ chain-poc-scaffolds/).
+    chain in the requested framework (foundry or hardhat).
+
+    An edge is CO-LOCATION, not composition. This used to read "independent
+    findings never chain", which claims more than a shared-token relation can
+    deliver: on a target that is one engine copied into three token contracts,
+    every finding names the same state variables and the graph is close to
+    complete (`locus_tokens`, #3709). Read each chain's `linkage` counter and
+    `severityBasis` before treating one as an attack path -- a chain with
+    unconstrained transitions is an ORDERING of co-located findings, and it is
+    reported without escalation for exactly that reason (#3490, #3762). Run
+    after the 6C author pass, or no chain can be checked at all.
+
+    Writes p6_exploit_development/exploit-chains.json (+ chain-poc-scaffolds/).
     """
     from audit_core.phases.p6_exploit_development.chained_exploit import (
         run_chained_exploit,

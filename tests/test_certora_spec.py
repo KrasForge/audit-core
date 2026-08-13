@@ -27,6 +27,23 @@ contract Vault {
 }
 """
 
+FLATTENED = """
+pragma solidity ^0.6.0;
+contract Context {
+    function _msgSender() internal view returns (address) { return msg.sender; }
+}
+contract Base is Context {
+    function send(address to, uint256 amount) public {}
+    function approve(address to, uint256 amount) public {}
+    function transferFrom(address a, address b, uint256 c) public {}
+}
+contract MyToken is Base {
+    function lock(uint256 amount) public {}
+    function unlock(uint256 amount) public {}
+    function totalSupply() public view returns (uint256) {}
+}
+"""
+
 FAIL_OUTPUT = """
 Certora Prover verification results
   solvency: SUCCESS
@@ -533,6 +550,28 @@ class TestRun:
         res = cs.run_certora(repo)
         assert res["skippedReason"] == "no suitable target contract found"
 
+    def test_flattened_source_resolves_the_requested_contract_3721(
+            self, tmp_path):
+        # #3721: a FLATTENED file declares its vendored bases first, and the
+        # selector resolved each file to `_primary_contract`'s single pick --
+        # `Context`, zero entry points. So the file scored 0, the auto-pick
+        # found no target at all, and an explicitly requested `MyToken` could
+        # never match the comparison. The tool reported the requested contract
+        # as "not declared anywhere in scope" and wrote NO scaffold.
+        repo = tmp_path / "flat"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "flat.sol").write_text(FLATTENED)
+
+        res = cs.run_certora(repo, target_name="MyToken", skip_tools=True)
+        assert res["contract"] == "MyToken"
+        assert (repo / res["specPath"]).is_file()
+        assert (repo / res["confPath"]).is_file()
+
+        # The auto-pick lands on the same contract: `Base` is state-changing
+        # and busier, but a sibling in the file inherits it, so its surface is
+        # re-exposed through the derived contract.
+        assert cs.run_certora(repo, skip_tools=True)["contract"] == "MyToken"
+
     def test_solc_from_fingerprint_reaches_conf(self, tmp_path):
         repo = _repo(tmp_path)
         res = cs.run_certora(
@@ -694,6 +733,54 @@ class TestConfPathsAreRepoRelative2331:
             spec_rel=str(repo / "certora" / "specs" / "Vault.spec"))
         assert conf["files"] == ["src/Vault.sol"]
         assert conf["verify"] == "Vault:certora/specs/Vault.spec"
+
+
+class TestFlattenedConfResolution3721:
+    """A flattened file's contract name and pragma set both differ from its stem.
+
+    #3721: certoraRun derives an unqualified file entry's contract name from
+    the file STEM and enforces EVERY pragma in the compilation unit. Both
+    resolutions aborted the run before a rule was checked, and the artefact
+    recorded a degraded, undecided prover run.
+    """
+
+    FLAT = (
+        "pragma solidity ^0.6.0;\n"
+        "contract Context { function _m() internal {} }\n"
+        "pragma solidity ^0.6.2;\n"
+        "pragma solidity 0.6.9;\n"
+        "contract MyToken { function lock(uint256 a) public {} }\n"
+    )
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "flat.sol").write_text(self.FLAT)
+        return repo
+
+    def test_a_contract_that_is_not_the_file_stem_is_qualified(self, tmp_path):
+        repo = self._repo(tmp_path)
+        conf = cs.generate_certora_conf(
+            repo, "MyToken", "0.6.9", source_rel="contracts/flat.sol",
+            spec_rel="certora/specs/MyToken.spec")
+        assert conf["files"] == ["contracts/flat.sol:MyToken"]
+
+    def test_a_contract_named_like_its_file_is_left_unqualified(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "Vault.sol").write_text(VAULT)
+        conf = cs.generate_certora_conf(
+            repo, "Vault", "0.8.19", source_rel="src/Vault.sol",
+            spec_rel="certora/specs/Vault.spec")
+        assert conf["files"] == ["src/Vault.sol"]
+
+    def test_every_pragma_in_the_file_constrains_the_compiler(self, tmp_path):
+        repo = self._repo(tmp_path)
+        src = repo / "contracts" / "flat.sol"
+        # 0.6.12 satisfies the FIRST pragma (`^0.6.0`) and none of the others,
+        # which is exactly what the conf used to pin.
+        assert cs.solc_for_verified_file(src, "0.6.12") == "0.6.9"
+        assert cs._pragma_specs(src) == ["^0.6.0", "^0.6.2", "0.6.9"]
 
 
 class TestVacuousRuleGuard:

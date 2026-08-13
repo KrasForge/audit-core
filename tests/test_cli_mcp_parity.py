@@ -184,6 +184,45 @@ def test_mcp_gas_dos_test_exposes_the_cli_knobs():
     assert "max_hotspots" in params
 
 
+def test_cli_refutations_prepare_reads_the_p4_lane_convergence(tmp_path):
+    """The `single-lane-high` tasks must survive a CLI re-run. (#3757)
+
+    `prepare_refutations` (MCP) loaded p4's lane-convergence.json and
+    `refutations-prepare` (CLI) did not, so the mirrored CLI call — the one a
+    mid-run framework fix is required to use, because the MCP server holds
+    pre-fix modules — rewrote refutation-tasks.json with `taskCount: 0`.
+    Regenerating an invalidated artefact deleted its contents.
+    """
+    import json as _json
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "out"
+    (out / "p4_manual_review").mkdir(parents=True)
+    (out / "p4_manual_review" / "lane-convergence.json").write_text(_json.dumps({
+        "clusters": [],
+        "refutationQueue": [{
+            "findingId": "F-008", "clusterId": "LC-021", "file": "Token.sol",
+            "line": 1527, "lane": "access-control", "severity": "high",
+            "title": "a delegated-minter freeze primitive",
+            "mechanisms": ["rounding"],
+            "reason": "only ['access-control'] reached this mechanism",
+        }],
+        "summary": {"singletonHighSeverity": 1},
+    }))
+
+    args = build_parser().parse_args([
+        "refutations-prepare", str(repo), "--output-dir", str(out),
+    ])
+    args.func(args)
+
+    written = _json.loads(
+        (out / "p6_exploit_development" / "refutation-tasks.json").read_text())
+    single_lane = [t for t in written["tasks"] if t["kind"] == "single-lane-high"]
+    assert [t["conclusionId"] for t in single_lane] == ["F-008"]
+    assert single_lane[0]["context"]["lane"] == "access-control"
+
+
 # ── the reverse direction: every CLI subcommand needs an MCP tool ───────────
 #
 # The suite only ever asserted MCP → CLI, so a command registered on the CLI

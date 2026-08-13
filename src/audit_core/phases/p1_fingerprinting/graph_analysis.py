@@ -1837,6 +1837,29 @@ def _contract_hint_from_filename(rel_path: str) -> str:
     return stem
 
 
+def _scope_admits(scope: dict | None, source_file: str, contract: str) -> bool:
+    """Scope test for one finding-shaped row, shared with the standalone scans.
+
+    The two source-level scans below (read-only reentrancy, hook inventory) also
+    ship as standalone p1 tools, and those apply ``scope.json``'s
+    ``inScope``/``outOfScope``. Running them from here did not, so the same
+    detector answered 4 through ``read-only-reentrancy.json`` and 10 through
+    ``graph-analysis.json`` on one engagement — the difference being
+    out-of-scope contracts and byte-identical duplicates under ``audits/``,
+    which then propagated into p2's threat model and p3's triage queue. The
+    parsed GRAPHS stay repo-wide on purpose: an out-of-scope callee is real
+    structure and dropping it would break call chains. Only the finding-shaped
+    rows are filtered. ``scope=None`` admits everything. (#3721)
+    """
+    if not scope:
+        return True
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        scope_admits,
+    )
+
+    return scope_admits(scope, source_file, contract)
+
+
 def _collect_sol_files(repo: Path) -> list[Path]:
     """Collect in-scope .sol files from the repo, excluding tests and deps."""
     all_sol = list(repo.rglob("*.sol"))
@@ -2011,12 +2034,17 @@ def _parse_contract_functions(
 
 def _scan_read_only_reentrancy(
     repo: Path,
+    scope: dict | None = None,
 ) -> list[ReadOnlyReentrancyEntry]:
     """Scan Solidity source files for read-only reentrancy surfaces.
 
     Finds view/pure functions returning mutable-state-derived values,
     cross-references against mutating functions that modify the same state
     while making external calls — the classic read-only reentrancy pattern.
+
+    *scope* is the parsed ``scope.json``; when given, a contract the scope does
+    not admit is skipped. The standalone entry point passes ``None`` and applies
+    the same test to the returned findings instead. (#3721)
     """
     sol_files = _collect_sol_files(repo)
     if not sol_files:
@@ -2039,6 +2067,8 @@ def _scan_read_only_reentrancy(
         # Find all contracts in this file
         for cm in _RE_CONTRACT_DECL.finditer(text):
             contract_name = cm.group(1)
+            if not _scope_admits(scope, source_file, contract_name):
+                continue
             brace_pos = text.index("{", cm.end() - 1)
             contract_body = _extract_brace_block(text, brace_pos)
 
@@ -2248,8 +2278,14 @@ def _find_public_functions(contract_body: str) -> list[str]:
 def _scan_hook_inventory(
     repo: Path,
     value_flow: dict,
+    scope: dict | None = None,
 ) -> list[HookInventoryEntry]:
-    """Scan Solidity sources for hook/callback sites where external code gains execution."""
+    """Scan Solidity sources for hook/callback sites where external code gains execution.
+
+    *scope* is the parsed ``scope.json``; when given, a contract the scope does
+    not admit is skipped, so the inventory does not re-report a hook site in an
+    excluded contract or in a duplicate copy of an in-scope file. (#3721)
+    """
     sol_files = _collect_sol_files(repo)
     if not sol_files:
         return []
@@ -2280,6 +2316,8 @@ def _scan_hook_inventory(
 
         for cm in _RE_CONTRACT_DECL.finditer(clean):
             contract_name = cm.group(1)
+            if not _scope_admits(scope, rel, contract_name):
+                continue
             brace_pos = clean.index("{", cm.end() - 1)
             contract_body = _extract_brace_block(clean, brace_pos)
 
@@ -3668,14 +3706,14 @@ def run_graph_analysis(
     ro_reentrancy: list[ReadOnlyReentrancyEntry] = []
     if repo and repo.is_dir():
         _log("scanning for read-only reentrancy surfaces")
-        ro_reentrancy = _scan_read_only_reentrancy(repo)
+        ro_reentrancy = _scan_read_only_reentrancy(repo, scope)
         _log(f"read-only reentrancy findings: {len(ro_reentrancy)}")
 
     # ── 8. Hook / callback inventory ───────────────────────────────────
     hook_inventory: list[HookInventoryEntry] = []
     if repo and repo.is_dir():
         _log("scanning for hook/callback sites")
-        hook_inventory = _scan_hook_inventory(repo, value_flow)
+        hook_inventory = _scan_hook_inventory(repo, value_flow, scope)
         _log(f"hook inventory entries: {len(hook_inventory)}")
 
     # ── 9. Trait analysis ──────────────────────────────────────────────

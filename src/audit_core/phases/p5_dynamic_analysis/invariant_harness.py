@@ -2203,6 +2203,63 @@ def _concrete_contracts(source_text: str) -> list[str]:
     ]
 
 
+#: The ``is`` clause of a contract declaration: `contract C is A, B(1) {`.
+_INHERITS_RE = re.compile(
+    r"\b(?:abstract\s+contract|contract)\s+\w+\s+is\s+([^{;]+)\{")
+_BASE_NAME_RE = re.compile(r"\b([A-Za-z_]\w*)")
+
+
+def _in_file_base_contracts(source_text: str) -> set[str]:
+    """Names another declaration in the SAME file inherits from. (#3721)
+
+    A base whose derived contract sits beside it re-exposes its whole external
+    surface through that derived contract, so the derived one is the target
+    worth driving.
+    """
+    bases: set[str] = set()
+    for m in _INHERITS_RE.finditer(_blank_sol(source_text)):
+        bases.update(_BASE_NAME_RE.findall(m.group(1)))
+    return bases
+
+
+def select_target_contract(
+    sources: list[tuple[str, str]], target_name: str | None,
+) -> tuple[str, str, str, list[EntryPoint]] | None:
+    """Resolve (path, text, contract, entry points) for the target to drive.
+
+    Returns the requested *target_name* wherever it is declared, else the
+    busiest contract (most state-changing entry points) across *sources*,
+    preferring one no sibling declaration in the same file inherits from.
+    ``None`` when nothing qualifies.
+
+    Each generator used to resolve a file to the ONE contract
+    :func:`_primary_contract` returns and compare *target_name* against that,
+    which made every contract but the file's first concrete declaration
+    unreachable. On a FLATTENED source — one file holding `Context`, `ERC777`,
+    `LockquidityToken`, … — the first concrete declaration is the vendored
+    `Context` shim with zero entry points, so every in-scope file scored 0, the
+    selector returned ``None``, and an explicitly requested `LockquidityToken`
+    could never match: the tools reported "not declared anywhere in scope" for
+    a contract declared in scope, and wrote no scaffold. Rank the file's
+    contracts, do not resolve to one of them. (#3721)
+    """
+    best: tuple[str, str, str, list[EntryPoint]] | None = None
+    best_key = (0, 0)
+    for path, text in sources:
+        candidates = _concrete_contracts(text) or _declared_names(text)
+        if target_name:
+            candidates = [c for c in candidates if c == target_name]
+        bases = _in_file_base_contracts(text)
+        for contract in candidates:
+            eps = extract_entry_points(text, contract)
+            state_changing = sum(
+                1 for e in eps if e.mutability not in ("view", "pure"))
+            key = (0 if contract in bases else 1, state_changing)
+            if state_changing > 0 and key > best_key:
+                best_key, best = key, (path, text, contract, eps)
+    return best
+
+
 _CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
 # A real member access on the deployed ``target`` (``target.foo``), the only
 # shape that compiles when promoted to an assertion — not just the word

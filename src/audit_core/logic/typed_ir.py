@@ -100,6 +100,18 @@ class TypedFunction:
 _EXTCALL_RE = re.compile(r"\.call\s*[({]|\.delegatecall|\.staticcall")
 _TRANSFER_RE = re.compile(r"\.transfer\s*\(|\.send\s*\(|safeTransfer(?:From)?\s*\(")
 _REVERT_RE = re.compile(r"\brequire\s*\(|\brevert\b|\bassert\s*\(")
+# A resource op rides on a *state write* only: `_MINT_RE` / `_BURN_RE` are read
+# in `_classify` after the write test, so a bare call statement carries none. A
+# contract that issues value through an inherited `_mint(to, amt)` therefore
+# lowers to no MINT at all, and the conservation checker (#2105) sees an empty
+# resource set. That gap is deliberate rather than an oversight: lowering
+# call-style credits took `conservation_scan` from 37 to 179 hits over the
+# 104-repo Web3Bugs corpus, dominated by issuance the intra-procedural law
+# cannot source (an AMM `mint` sourced by a balance delta, a claim whose debit
+# is written `x = x - a`, a position-NFT mint, a constructor mint). Widening the
+# credit side alone is unsound, and the matching debit vocabulary is out of
+# reach here. `conservation_scan.coverage_limitation_for` reports the blindness
+# instead of hiding it behind a clean row. (#3728)
 _MINT_RE = re.compile(r"\b_?mint\b|\+\+|\+=")
 _BURN_RE = re.compile(r"\b_?burn\b|--|-=|\bdelete\b")
 

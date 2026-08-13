@@ -158,6 +158,42 @@ RUN_OWNED: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
+#: ``scan_all`` is deliberately absent from the table above: it does not own a
+#: FIXED list of rows, it owns whatever ``scan_all._PASSES`` runs today, and a
+#: hardcoded copy of that list is how it came to be missed. #3585 fixed the p3
+#: aggregates by hand, three of four, and the one left out was the one whose
+#: membership changes every time a detector is added. So it is resolved from the
+#: producer itself and a new detector joins its ownership set with no edit here.
+#:
+#: The miss cost exactly what the mechanism exists to prevent: on a run where all
+#: 64 of ``scan_all``'s own rows were ``ok``, ``4naly3er`` aborting inside
+#: ``standard_static_analyzers`` set the SHARED file-level ``degraded: true``,
+#: ``scan_all`` was graded ERRORED, and since ERRORED is outside :data:`ACCOUNTED`
+#: the aggregate-credit path in :func:`_phase_closure` never ran — so the ~65
+#: detectors ``scan_all`` satisfies stayed open too and p3 reported
+#: ``accounted 26 · open 66`` on a phase whose work had demonstrably happened.
+#: (#3743)
+_SCAN_ALL_ARTEFACT = "p3_automated_triage/static-analysis.json"
+
+
+def run_owned(tool: str) -> tuple[str, tuple[str, ...]] | None:
+    """:data:`RUN_OWNED` for *tool*, with ``scan_all`` resolved from ``_PASSES``.
+
+    The import is lazy because this module sits under both dispatch layers and
+    is imported on every invocation, while ``scan_all`` pulls in the p3 detector
+    stack. If it cannot be imported the answer is ``None``, which falls back to
+    the file-level flag of :data:`COVERAGE_CRITICAL` — the conservative reading,
+    not a clean bill of health.
+    """
+    if tool == "scan_all":
+        try:
+            from audit_core.phases.p3_automated_triage.scan_all import registered_tools
+
+            return _SCAN_ALL_ARTEFACT, tuple(registered_tools())
+        except Exception:  # noqa: BLE001 - fall back to the shared degraded flag
+            return None
+    return RUN_OWNED.get(tool)
+
 
 def _row_errored(run: dict) -> bool:
     """Whether one analyzer row represents a FAILURE. (#3650)
@@ -259,7 +295,7 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """
     key = canonical_tool(tool)
     scoped = RUN_SCOPED.get(key or "")
-    owned = RUN_OWNED.get(key or "")
+    owned = run_owned(key or "")
     relative = (
         scoped[0] if scoped
         else owned[0] if owned

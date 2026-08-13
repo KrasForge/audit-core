@@ -23,6 +23,13 @@ from pathlib import Path
 
 from audit_core.keccak import function_selector
 from audit_core.models import SimilarityFingerprint, SimilarityMatch
+
+# One diffyscan-output vocabulary for both phases that drive the binary; p0
+# owns it because p0 is where the verdict has to be a verdict. (#3697)
+from audit_core.phases.p0_scoping.provenance_check import (
+    diffyscan_failure_reason,
+    parse_diffyscan,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.3.5"
@@ -1065,17 +1072,42 @@ def score_confidence(
 # ── diffyscan (deployed vs source comparison) ──────────────────────────────
 
 
+def diffyscan_compared(raw: str, returncode: int) -> bool:
+    """True only when a diffyscan run really compared something. Pure. (#3697)
+
+    A readable verdict outranks the exit status in both directions. diffyscan
+    exits non-zero on a genuine mismatch (``fail_on_bytecode_comparison_error``)
+    — that is a comparison, and the loudest one — while an argparse usage error
+    or a config-validation traceback exits non-zero having compared nothing. The
+    verdict vocabulary is p0's :func:`parse_diffyscan` rather than a second copy
+    of the markers here.
+    """
+    verdict, _ = parse_diffyscan(raw)
+    if verdict in ("match", "mismatch"):
+        return True
+    return returncode == 0 and bool((raw or "").strip())
+
+
 def _run_diffyscan(
     repo: Path, address: str, contract_path: str,
     rpc_url: str, output_dir: Path | None,
-) -> str:
+) -> tuple[bool, str]:
     """Run ``diffyscan`` to compare deployed bytecode against local source.
 
-    Returns raw output string.
+    Returns ``(compared, raw_or_reason)``: the raw output when the run really
+    compared something, otherwise a one-line reason it did not.
+
+    The pair matters more than either half. The caller used to receive one
+    string and test it for truthiness, so an argparse usage error — non-empty
+    stderr — was indistinguishable from a completed comparison and was written
+    into the artefact as ``diffyscan compared <file>`` on an entry carrying
+    ``similarTo: []`` and ``confidenceScore: 0.0``. A crash rendered as a clean
+    bill of health is the one output shape this pipeline may never produce.
+    (#3697)
     """
     if not which("diffyscan"):
         _log("diffyscan not found, skipping")
-        return ""
+        return False, "diffyscan is not installed"
     _log(f"diffyscan {address} vs {contract_path}")
 
     # Build a temporary config. It used to be created with ``dir=str(repo)`` —
@@ -1102,17 +1134,32 @@ def _run_diffyscan(
             config_path = f.name
     except OSError as exc:
         _log(f"diffyscan: could not write temp config ({exc}), skipping")
-        return ""
+        return False, f"diffyscan config could not be written ({exc})"
 
     try:
+        # The config path is POSITIONAL. ``--config`` is an option no released
+        # diffyscan has ever had, so every run of this wrapper died on
+        # ``unrecognized arguments: --config`` while still returning its stderr
+        # to a caller that read any text as success. ``--yes`` suppresses the
+        # "Press Enter to proceed" prompt, which diffyscan only auto-skips when
+        # stdin is non-interactive — true under the MCP server, false when the
+        # phase is driven from a terminal, where it would stall to the timeout
+        # once per address. (#3697)
         result = run(
-            ["diffyscan", "--config", config_path],
+            ["diffyscan", "--yes", config_path],
             cwd=repo,
             timeout=120,
         )
         raw = (result.stdout or "") + (result.stderr or "")
         save_raw(output_dir, f"diffyscan-{address[:10]}", raw)
-        return raw
+        if not diffyscan_compared(raw, result.returncode):
+            reason = (
+                f"{diffyscan_failure_reason(raw, result.returncode)}; see "
+                f"raw/diffyscan-{address[:10]}.txt"
+            )
+            _log(f"diffyscan compared nothing for {address[:10]}: {reason}")
+            return False, reason
+        return True, raw
     finally:
         Path(config_path).unlink(missing_ok=True)
 
@@ -1299,11 +1346,11 @@ def run_similarity_fingerprint(
 
                 # Diffyscan — compare deployed vs local source
                 if has_diffyscan and rpc_url and sol_sources:
-                    diff_raw = _run_diffyscan(
+                    compared, diff_out = _run_diffyscan(
                         repo, address, str(sol_sources[0]),
                         rpc_url, output_dir,
                     )
-                    if diff_raw:
+                    if compared:
                         # This return value was discarded the same way the
                         # slither-simil results were, so a diffyscan run that
                         # produced a verdict left no trace in the artifact —
@@ -1315,7 +1362,18 @@ def run_similarity_fingerprint(
                             f"diffyscan compared {sol_sources[0].name}; "
                             f"see raw/diffyscan-{address[:10]}.txt"
                         )
-                        sf.notes = f"{sf.notes}; {note}" if sf.notes else note
+                    else:
+                        # The failure is recorded ON the entry, because the
+                        # entry is what a reader mistakes for a result: an
+                        # address row with similarTo [] and confidenceScore 0.0
+                        # reads as "compared, nothing similar" unless the row
+                        # itself says the comparison never happened. (#3697)
+                        note = (
+                            f"diffyscan did NOT compare {sol_sources[0].name} "
+                            f"against this address, so deployed-vs-source is "
+                            f"UNVERIFIED here, not clean: {diff_out}"
+                        )
+                    sf.notes = f"{sf.notes}; {note}" if sf.notes else note
         else:
             # No bytecode available — use selector overlap only
             sels = sels_by_addr.get(address, [])

@@ -586,18 +586,38 @@ def verify_deployment(
 
     Checks bytecode match, proxy wiring, and parameters from
     deployment metadata.
+
+    Every result field is tri-state: ``True`` verified, ``False`` a real
+    measured mismatch, ``None`` NOT CHECKED. A field is only ever assigned a
+    bool by the branch that actually measured it, so a target with no
+    deployment (or no RPC, or no baseline to compare against) comes back
+    all-``None`` with ``status`` saying so, instead of the all-``False`` block
+    that used to render as four failed checks. (#3720)
     """
     dv = DeploymentVerification()
+    #: What stopped each check from running, in the operator's words. Collected
+    #: as we go so ``reason`` can name the missing input rather than say
+    #: "unverified" four times.
+    blocked: list[str] = []
 
     # Extract expected commit from deployment info
     expected_commit = deployment_info.get("commitHash", "")
-    if expected_commit and (repo / ".git").is_dir():
+    if not expected_commit:
+        blocked.append("no commitHash was supplied, so the deployed commit "
+                       "was not compared")
+    elif not (repo / ".git").is_dir():
+        blocked.append("the target is not a git checkout, so the deployed "
+                       "commit was not compared")
+    else:
         result = run(["git", "rev-parse", "HEAD"], cwd=repo, timeout=10)
         if result.returncode == 0:
             actual = result.stdout.strip()
             dv.commitMatch = actual.lower().startswith(
                 expected_commit.lower(),
             )
+        else:
+            blocked.append("git rev-parse failed, so the deployed commit was "
+                           "not compared")
 
     # Proxy wiring / initializer / parameter status.
     #
@@ -616,59 +636,112 @@ def verify_deployment(
 
     # initializerCalled: verify on-chain (``cast call initialized()(bool)``,
     # doc 9.2 §2.2) when an RPC and proxy address are available. Only a genuine
-    # affirmative on-chain read promotes it out of "operator-asserted".
-    if (
-        not skip_tools
-        and which("cast")
-        and _verify_initializer_called(repo, deployment_info)
-    ):
-        dv.initializerCalled = True
-        asserted.pop("initializerCalled", None)
+    # affirmative on-chain read promotes it out of "operator-asserted"; a
+    # genuine on-chain ``false`` is a measured negative (the uninitialized-proxy
+    # risk) and stays exactly as loud as it was. Anything else — no RPC, no
+    # proxy address, no ``cast``, an RPC error — is NOT CHECKED, which is what
+    # the `None` is for. (#3720)
+    if skip_tools or not which("cast"):
+        blocked.append("cast was not run, so the proxy initializer was not "
+                       "read on-chain")
+    else:
+        dv.initializerCalled = _verify_initializer_called(repo, deployment_info)
+        if dv.initializerCalled is None:
+            blocked.append("no reachable rpcUrl + proxyAddress, so the proxy "
+                           "initializer was not read on-chain")
+        elif dv.initializerCalled:
+            asserted.pop("initializerCalled", None)
 
     dv.operatorAsserted = asserted
     dv.verificationLinks = deployment_info.get("verificationLinks", [])
 
     # Bytecode match check
     addresses = deployment_info.get("addresses", {})
-    if not skip_tools and addresses and which("cast"):
+    if skip_tools or not which("cast"):
+        blocked.append("cast was not run, so the deployed bytecode was not "
+                       "compared")
+    elif not addresses:
+        blocked.append("no deployed addresses were supplied, so the deployed "
+                       "bytecode was not compared")
+    else:
         dv.bytecodeMatch = _check_bytecode_match(
             repo, addresses, deployment_info,
         )
+        if dv.bytecodeMatch is None:
+            blocked.append("no rpcUrl, no local build artefact to compare "
+                           "against, or no code at the address, so the "
+                           "deployed bytecode was not compared")
 
+    # parametersCorrect has no measurement path in 9A: nothing reads deployed
+    # constructor or setter parameters back off-chain. It stays None (NOT
+    # CHECKED) rather than False, which was a standing fabricated "Parameters
+    # Correct: No" on every run this tool has ever produced. The operator's own
+    # claim about it, if any, is quarantined in operatorAsserted above. (#3720)
+    blocked.append("9A does not read deployed parameters, so they were not "
+                   "compared")
+
+    ran = [
+        got for got in (dv.bytecodeMatch, dv.commitMatch, dv.initializerCalled,
+                        dv.parametersCorrect)
+        if got is not None
+    ]
     # "deployment verification complete" was logged for an all-false block on a
     # run where no deployment info was supplied at all. The phrase must never
     # appear for a deployment nobody described. (#3465)
     if not deployment_info:
-        _log(
-            "deployment verification SKIPPED: no deployment info was supplied, "
-            "so nothing about the deployed bytecode, proxy wiring or "
-            "initializer was checked. Every field below is a default, not a "
-            "verdict"
+        dv.status = "notApplicable"
+        dv.reason = (
+            "no deployment was described (no addresses, no commit, no RPC), so "
+            "nothing about the deployed bytecode, proxy wiring, initializer or "
+            "parameters was checked. This is 'nothing to check', not 'the "
+            "checks failed'. Supply a deployment-info file to check a live "
+            "deployment"
         )
+        _log(f"deployment verification SKIPPED: {dv.reason}")
+    elif not ran:
+        dv.status = "skipped"
+        dv.reason = (
+            "a deployment was described but no check could run: "
+            + "; ".join(blocked)
+        )
+        _log(f"deployment verification SKIPPED: {dv.reason}")
     else:
-        checked = sum(1 for got in (
-            dv.bytecodeMatch, dv.commitMatch, dv.initializerCalled,
-            dv.parametersCorrect) if got)
-        _log(f"deployment verification complete: {checked}/4 check(s) passed")
+        dv.status = "run"
+        passed = sum(1 for got in ran if got)
+        dv.reason = f"{len(ran)} of 4 check(s) ran, {passed} passed"
+        if blocked:
+            dv.reason += ". Not checked: " + "; ".join(blocked)
+        _log(
+            f"deployment verification complete: {passed}/{len(ran)} check(s) "
+            f"passed, {4 - len(ran)} not checked"
+        )
     return dv
 
 
-def _verify_initializer_called(repo: Path, deployment_info: dict) -> bool:
+def _verify_initializer_called(
+    repo: Path, deployment_info: dict,
+) -> bool | None:
     """On-chain check that a proxy's initializer has actually run.
 
     Calls a boolean accessor (default ``initialized()(bool)``, overridable via
     ``deployment_info['initializerSig']``) against ``deployment_info['proxyAddress']``
     with ``cast call`` (doc 9.2 §2.2). Returns ``True`` only when the call
-    succeeds and the contract reports itself initialised. A missing RPC/address,
-    an RPC/``cast`` error, or any non-affirmative result degrades to ``False``
-    (unverified) rather than echoing the operator's claim. (#1223)
+    succeeds and the contract reports itself initialised, and ``False`` only on
+    a successful call that reports it is not — the uninitialized-proxy risk,
+    which must stay loud. It never echoes the operator's claim (#1223).
+
+    Returns ``None`` when the question could not be asked at all: no RPC, no
+    proxy address, an RPC/``cast`` error, or output that is neither ``true`` nor
+    ``false``. Those used to return ``False``, which is the same string a real
+    uninitialized proxy produces, so "we could not check" was reported as "the
+    initializer never ran". (#3720)
     """
     rpc = deployment_info.get("rpcUrl", "")
     addr = deployment_info.get("proxyAddress", "")
     if not (isinstance(rpc, str) and rpc):
-        return False
+        return None
     if not (isinstance(addr, str) and addr.startswith("0x")):
-        return False
+        return None
     sig = deployment_info.get("initializerSig") or "initialized()(bool)"
     result = run(
         ["cast", "call", addr, str(sig), "--rpc-url", rpc],
@@ -676,8 +749,13 @@ def _verify_initializer_called(repo: Path, deployment_info: dict) -> bool:
         timeout=30,
     )
     if result.returncode != 0 or not result.stdout:
+        return None
+    answer = result.stdout.strip().lower()
+    if answer == "true":
+        return True
+    if answer == "false":
         return False
-    return result.stdout.strip().lower() == "true"
+    return None
 
 
 def _expected_bytecode_map(repo: Path, deployment_info: dict) -> dict[str, str]:
@@ -717,7 +795,7 @@ def _check_bytecode_match(
     repo: Path,
     addresses: dict,
     deployment_info: dict,
-) -> bool:
+) -> bool | None:
     """Compare on-chain runtime bytecode with local compilation artefacts.
 
     For each address the deployed runtime bytecode is fetched via
@@ -725,12 +803,17 @@ def _check_bytecode_match(
     expected bytecode for that label (see :func:`_expected_bytecode_map`).
 
     Returns ``True`` only when at least one address was actually compared and
-    every compared address matched. Returns ``False`` on any mismatch, on a
-    ``cast``/RPC error, or when no expected bytecode is available to compare
-    against — a missing baseline degrades to *unverified* (``False``) rather
-    than being reported as a (false) match. Previously this returned ``True``
-    whenever every address merely had non-empty on-chain code, never comparing
-    anything. (#1217)
+    every compared address matched, and ``False`` on a real mismatch — an
+    address whose deployed code is not the audited code, which must stay loud.
+    Previously this returned ``True`` whenever every address merely had
+    non-empty on-chain code, never comparing anything. (#1217)
+
+    Returns ``None`` when no comparison could be made: no RPC, no local baseline
+    for a contract, a ``cast``/RPC error, an address with no code, or no
+    comparable address at all. Those used to return ``False``, which the
+    renderer prints as "Bytecode Match: No" — the same output a genuinely
+    mismatched deployment gets, and the reader cannot tell "we never asked" from
+    "the deployed bytecode is wrong". (#3720)
     """
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
         normalised_bytecode_hash,
@@ -738,7 +821,7 @@ def _check_bytecode_match(
 
     rpc = deployment_info.get("rpcUrl", "")
     if not rpc:
-        return False
+        return None
 
     expected_map = _expected_bytecode_map(repo, deployment_info)
 
@@ -751,8 +834,8 @@ def _check_bytecode_match(
         expected_hash = normalised_bytecode_hash(expected) if expected else ""
         if not expected_hash:
             # No local baseline for this contract → the deployment cannot be
-            # verified. Degrade to "unverified" instead of assuming a match.
-            return False
+            # verified. NOT CHECKED, not "does not match".
+            return None
 
         result = run(
             ["cast", "code", addr, "--rpc-url", rpc],
@@ -760,15 +843,17 @@ def _check_bytecode_match(
             timeout=30,
         )
         if result.returncode != 0 or not result.stdout:
-            return False
+            return None
         on_chain = result.stdout.strip()
         if not on_chain or on_chain == "0x":
-            return False
+            # Nothing deployed at that address: there is no bytecode to compare,
+            # so this is not a mismatch verdict either.
+            return None
         if normalised_bytecode_hash(on_chain) != expected_hash:
             return False
         compared += 1
 
-    return compared > 0
+    return True if compared else None
 
 
 # ── 9A.3  Operational Readiness ─────────────────────────────────────────

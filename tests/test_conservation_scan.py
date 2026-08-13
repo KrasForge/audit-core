@@ -187,3 +187,83 @@ def test_findings_carry_their_source_file():
         assert f.file == "contracts/Token.sol", (
             f"finding must name its source file, got {f.file!r}"
         )
+
+
+# A call-style credit: the whole issuance surface of every OpenZeppelin
+# ERC-20/721/777 token, and of the reported target's reward mint. The typed IR
+# carries a resource op only on a state write, so nothing here lowers to a MINT.
+CALL_MINT = """
+contract Rewards {
+    mapping(address => uint256) public lockedAmount;
+    function mintToAddress(address target, uint256 blockNo) public {
+        require(blockNo <= block.number, "future block");
+        uint256 mintAmount = getMintAmount(target, blockNo);
+        _mint(target, mintAmount, "", "");
+    }
+}
+"""
+
+# The same credit written in Solidity rather than inherited: `_mint` is defined
+# here, so the lowering does recover a MINT and the law was really evaluated.
+WRITE_MINT = """
+contract Rewards {
+    mapping(address => uint256) public balanceOf;
+    function _mint(address to, uint256 amount) internal {
+        balanceOf[to] += amount;
+    }
+    function issue(uint256 a) external {
+        _mint(msg.sender, a);
+    }
+}
+"""
+
+
+class TestCallStyleCreditsAreDeclaredUncovered:
+    """A credit the lowering cannot see must not read as a verified credit. (#3728)"""
+
+    def test_call_style_mint_stays_silent(self):
+        # Not a regression to fix by widening the credit side: lowering
+        # `_mint(` as a credit took this pass from 37 to 179 hits over the
+        # 104-repo Web3Bugs corpus, dominated by legitimate issuance the
+        # intra-procedural law cannot source. The silence is deliberate.
+        assert find_conservation_issues([("Rewards.sol", CALL_MINT)]) == []
+
+    def test_call_style_mint_is_reported_as_uncovered(self, tmp_path):
+        # The defect: the run row read `status: ok, findings: 0,
+        # coverageLimitation: ""` on a mint/burn protocol whose every credit is
+        # a `_mint(...)` call, which is indistinguishable from "conservation
+        # verified" for a contract on which nothing was checked.
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Rewards.sol").write_text(CALL_MINT)
+        note = coverage_limitation_for(tmp_path)
+        assert "Rewards" in note, note
+        assert "not evaluated" in note, note
+        assert "UNKNOWN" in note, note
+
+    def test_state_write_credit_carries_no_limitation(self, tmp_path):
+        # The limitation names the blindness, so a contract the lowering *can*
+        # read must not carry it -- otherwise it degrades to boilerplate.
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Rewards.sol").write_text(WRITE_MINT)
+        assert coverage_limitation_for(tmp_path) == ""
+
+    def test_clean_corpus_carries_no_limitation(self, tmp_path):
+        # The limitation is a caveat, not noise: it must stay off the repo's own
+        # clean fixtures.
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+        from tests.evm_clean import CLEAN
+
+        (tmp_path / "contracts").mkdir()
+        for i, src in enumerate(CLEAN):
+            (tmp_path / "contracts" / f"clean{i}.sol").write_text(src)
+        assert coverage_limitation_for(tmp_path) == ""

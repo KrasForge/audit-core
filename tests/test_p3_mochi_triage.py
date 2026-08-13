@@ -366,6 +366,81 @@ class TestLedgerAttribution:
         assert "cross_referencing" in SATISFIED_BY.get("triage_output", ())
 
 
+# ── #3743 — the fourth aggregate ────────────────────────────────────────
+
+
+class TestScanAllOwnsItsOwnRows:
+    """#3585 gave three of the four p3 aggregates a `RUN_OWNED` entry, and the
+    fourth — `scan_all` — kept reading the shared file-level `degraded` flag.
+
+    On the Datamine run its own 64 detector rows were ALL `ok`, `4naly3er`
+    aborted inside `standard_static_analyzers` and set the shared flag, and
+    `scan_all` was graded `errored`. Because `errored` is outside `ACCOUNTED`,
+    `_phase_closure` never reached the `SATISFIED_BY` credit line, so the ~65
+    detectors `scan_all` is the only runner for stayed open as well: p3 read
+    `accounted 26 · open 66` on a phase that had done its work.
+    """
+
+    def _artifact(self, out: Path, own_status: str = "ok") -> None:
+        from audit_core.phases.p3_automated_triage.scan_all import registered_tools
+
+        rows: list[dict] = [
+            {"tool": t, "status": own_status} for t in registered_tools()]
+        # Someone ELSE's failure sets the shared file-level flag.
+        rows += [
+            {"tool": "slither", "status": "ok"},
+            {"tool": "4naly3er", "status": "error", "error": "process.abort"},
+        ]
+        d = out / "p3_automated_triage"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "static-analysis.json").write_text(
+            json.dumps({"degraded": True, "runs": rows}))
+
+    def test_all_own_rows_ok_is_ran_despite_the_shared_flag(self, tmp_path):
+        self._artifact(tmp_path)
+        assert status_after_run("scan_all", tmp_path) == "ran"
+
+    def test_the_producer_that_set_the_flag_is_still_the_one_graded(self, tmp_path):
+        self._artifact(tmp_path)
+        assert status_after_run(
+            "standard_static_analyzers", tmp_path) == DEGRADED
+
+    def test_every_own_row_failed_is_still_errored(self, tmp_path):
+        """MUST NOT REGRESS. Ownership attribution is not a licence to close a
+        producer that decided nothing. (#3311)"""
+        self._artifact(tmp_path, own_status="error")
+        assert status_after_run("scan_all", tmp_path) == ERRORED
+
+    def test_no_rows_of_its_own_still_honours_the_flag(self, tmp_path):
+        d = tmp_path / "p3_automated_triage"
+        d.mkdir(parents=True)
+        (d / "static-analysis.json").write_text(
+            json.dumps({"degraded": True, "runs": []}))
+        assert status_after_run("scan_all", tmp_path) == ERRORED
+
+    def test_its_members_are_credited_once_it_is_accounted(self, tmp_path):
+        """The half that made the misgrade cost 66 tools rather than one."""
+        from audit_core import phase_closure as pc
+
+        self._artifact(tmp_path)
+        status = status_after_run("scan_all", tmp_path)
+        ledger = {"runs": {"scan_all": {"status": status, "phase": "p3"}}}
+        closure = pc._phase_closure(ledger, "p3")
+        assert closure.accounted > 60
+        assert "scan_all" not in closure.open_tools
+
+    def test_ownership_is_derived_not_hardcoded(self):
+        """The three hardcoded entries are arguably why the fourth was missed;
+        `scan_all`'s membership changes every time a detector is added."""
+        from audit_core.phase_closure import run_owned
+        from audit_core.phases.p3_automated_triage.scan_all import registered_tools
+
+        owned = run_owned("scan_all")
+        assert owned is not None
+        assert owned[0] == "p3_automated_triage/static-analysis.json"
+        assert owned[1] == tuple(registered_tools())
+
+
 # ── #3586 — a provenance anchor is not a review target ──────────────────
 
 

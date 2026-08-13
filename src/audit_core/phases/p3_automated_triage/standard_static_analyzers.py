@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -605,22 +606,214 @@ def run_slither(
     )
 
     findings = _parse_slither_json(raw_json)
+    recovery = ""
+    raw_name = "slither-full"
+    reported: object = result
+
+    # crytic-compile found no build system and no target, so `slither .`
+    # compiled nothing at all. Per-file is the compilation unit that works on a
+    # config-less tree of flat sources. (#3701)
+    per_file_outcome = None
+    if not findings and _compiled_nothing(result):
+        per_file = _run_slither_per_file(
+            repo, path_filters, output_dir=output_dir, scope=scope,
+        )
+        if per_file is not None:
+            per_file_outcome = per_file
+            reported = per_file.result
+            findings = per_file.findings
+            cmd = [per_file.command]
+            recovery = per_file.note
+            raw_name = per_file.rawName
+
     _log(f"slither: {len(findings)} findings")
 
     run_row = StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings), raw_name="slither-full"),
+        **_run_meta(reported, parsed_ok=bool(findings), raw_name=raw_name),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
         findings=findings,
     )
-    _mark_if_nothing_compiled(run_row, result, path_filters)
-    _mark_if_all_filtered(run_row, result, path_filters)
+    # `coverageLimitation` rather than a note of its own: a run recovered by
+    # falling back is not the run the command line describes, and that is
+    # exactly what this field is read for. Set before the markers below, which
+    # all defer to an existing limitation.
+    if recovery:
+        run_row.coverageLimitation = recovery
+    if per_file_outcome is not None:
+        run_row.analysedTargets = per_file_outcome.analysed
+        run_row.totalTargets = per_file_outcome.total
+    _mark_if_plugins_dropped(run_row, reported)
+    _mark_if_nothing_compiled(run_row, reported, path_filters)
+    _mark_if_all_filtered(run_row, reported, path_filters)
     return run_row
+
+
+def _compiled_nothing(result: object) -> bool:
+    """Whether slither's own log says its compilation unit held no contract."""
+    text = (
+        (getattr(result, "stdout", "") or "")
+        + (getattr(result, "stderr", "") or "")
+    ).lower()
+    return any(marker in text for marker in _NOTHING_COMPILED)
+
+
+@dataclass
+class _PerFileOutcome:
+    """What the per-file fallback recovered, for the row the caller builds."""
+
+    result: object
+    findings: list[StaticAnalysisFinding]
+    command: str
+    note: str
+    rawName: str
+    analysed: int
+    total: int
+
+
+#: How many sources the per-file fallback will compile. The fallback only fires
+#: on a tree with no build system, which is small by construction; the cap stops
+#: a pathological one from turning a 60-second run into an hour, and is recorded
+#: rather than silent.
+_PER_FILE_LIMIT = 60
+
+
+def _run_slither_per_file(
+    repo: Path, path_filters: list[str], *,
+    output_dir: Path | None, scope: dict | None,
+) -> _PerFileOutcome | None:
+    """Analyse each in-scope source as its own compilation unit. (#3701)
+
+    ``slither .`` asks crytic-compile to find a build system. On a tree of flat
+    ``.sol`` files with no ``foundry.toml`` / ``hardhat.config`` / ``truffle``
+    marker it finds none, produces an EMPTY compilation unit, and slither
+    reports ``analyzed (0 contracts)`` — the run is recorded as an error, and
+    every detector's coverage is lost. Naming each file explicitly gives
+    crytic-compile the one thing it was missing, and on the reported target
+    recovered 124 findings from a run that had reported 0.
+
+    Per file rather than per directory because such a tree routinely mixes
+    incompatible pragmas (0.6.9, 0.6.11 and ^0.8 in one folder): one solc cannot
+    compile them together, and the file's own pragma names the one that can.
+
+    Returns ``None`` when there is nothing to fall back to, so the caller keeps
+    the original — and honest — empty result.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+
+    rels = iter_source_paths(repo, scope)
+    capped = rels[:_PER_FILE_LIMIT]
+    if not capped:
+        return None
+    all_findings: list[StaticAnalysisFinding] = []
+    seen: set[tuple[str, str, int, str]] = set()
+    commands: list[str] = []
+    worst: object = None
+    worst_raw = ""
+    analysed = 0
+    failed: list[str] = []
+    for rel in capped:
+        cmd = ["slither", rel.as_posix()]
+        cmd += _filter_paths_arg(path_filters, repo)
+        cmd += ["--no-fail"]
+        cmd += slither_solcs_select_args(repo / rel)
+        cmd += slither_detector_exclusions()
+        raw_name = f"slither-{rel.name}"
+        _log(f"slither (per-file) {rel.as_posix()}")
+        result, raw_json = run_slither_json(
+            cmd, repo, output_dir=output_dir, raw_name=raw_name,
+        )
+        previous = worst
+        worst = _worst_result(worst, result)
+        if worst is not previous:
+            worst_raw = raw_name
+        commands.append(" ".join(cmd))
+        # "It did not say it compiled nothing" is not "it compiled something":
+        # market.sol imports OpenZeppelin over https, so solc failed outright
+        # and printed no `analyzed (...)` line at all. Counting that as analysed
+        # would put a never-looked-at file into the coverage tally, which is the
+        # exact failure this fallback exists to fix.
+        if _analysed_contracts(result) > 0:
+            analysed += 1
+        else:
+            failed.append(rel.as_posix())
+        for f in _parse_slither_json(raw_json):
+            # A flat file inlines its dependencies and a non-flat one imports
+            # them, so the same finding is reachable from several units. Keyed
+            # on the location, which is what makes it the same finding.
+            key = (f.detector, f.file, f.line, f.description[:120])
+            if key in seen:
+                continue
+            seen.add(key)
+            all_findings.append(f)
+    if not analysed:
+        return None  # per-file compiled nothing either — keep the honest zero
+    note = (
+        f"`slither .` produced an empty compilation unit (no build system was "
+        f"detected), so each in-scope source was analysed as its own "
+        f"compilation unit: {analysed} of {len(capped)} compiled, "
+        f"{len(all_findings)} finding(s)"
+    )
+    if failed:
+        note += (
+            f". No detector ran over {', '.join(failed[:8])}, which did not "
+            f"compile, so those file(s) are UNDECIDED rather than clean"
+        )
+    if len(rels) > len(capped):
+        note += (
+            f". Only the first {_PER_FILE_LIMIT} of {len(rels)} sources were "
+            f"analysed, so this run is INCOMPLETE"
+        )
+    return _PerFileOutcome(
+        result=worst, findings=all_findings, command="; ".join(commands),
+        note=note, rawName=worst_raw or "slither-full",
+        analysed=analysed, total=len(rels),
+    )
+
+
+def slither_solcs_select_args(source: Path) -> list[str]:
+    """``--solc-solcs-select`` for *source*'s own pragma, or nothing. (#3701)
+
+    A flat file carries several ``pragma solidity`` lines — the inlined
+    OpenZeppelin headers say ``^0.6.0`` while the protocol contract at the
+    bottom pins ``0.6.11`` — and the compiler has to satisfy **all** of them.
+    Taking the first one picks 0.6.12 for a file that only builds under 0.6.11.
+    """
+    from audit_core.foundry_env import PRAGMA_RE
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
+
+    if not which("solc-select"):
+        return []
+    try:
+        text = source.read_text(errors="replace")
+    except OSError:
+        return []
+    specs = [s.strip() for s in PRAGMA_RE.findall(text)]
+    if not specs:
+        return []
+    for cand in installed_solc_versions():  # newest first
+        if all(pragma_allows(spec, cand) for spec in specs):
+            return ["--solc-solcs-select", ".".join(str(p) for p in cand)]
+    return []
 
 
 #: `. analyzed (91 contracts with 101 detectors), 0 result(s) found`
 _ANALYZED_RE = re.compile(r"analyzed\s*\((\d+)\s+contracts?", re.IGNORECASE)
+
+
+def _analysed_contracts(result: object) -> int:
+    """How many contracts slither says it analysed. Absent line means none.
+
+    A run that died in crytic-compile never prints the line at all, and that is
+    a zero, not an unknown: no detector executed. (#3701)
+    """
+    text = (
+        (getattr(result, "stdout", "") or "")
+        + (getattr(result, "stderr", "") or "")
+    )
+    counts = [int(m) for m in _ANALYZED_RE.findall(text)]
+    return max(counts) if counts else 0
 
 
 def _mark_if_all_filtered(
@@ -681,24 +874,63 @@ def _mark_if_nothing_compiled(
     """
     if row.findings:
         return
-    text = (
-        (getattr(result, "stdout", "") or "")
-        + (getattr(result, "stderr", "") or "")
-    ).lower()
-    if not any(marker in text for marker in _NOTHING_COMPILED):
+    if not _compiled_nothing(result):
         return
     row.status = "error"
     if not row.error:
-        row.error = "slither compiled 0 contracts"
+        # Names the mechanism, not a guess at the cause. "slither compiled 0
+        # contracts" is true of a detector crash too, and reading it there sent
+        # an operator to debug scope and remappings on a target that had
+        # compiled perfectly. (#3701)
+        row.error = "crytic-compile produced an empty compilation unit"
     row.analysedTargets = 0
-    row.coverageLimitation = (
+    limitation = (
         "slither analysed 0 contracts, so its 0 findings are UNDECIDED, not "
-        "clean. Nothing was compiled, so no detector executed. The most common "
-        "cause is that --filter-paths excluded the whole in-scope tree"
-        + (f" (filters: {', '.join(path_filters[:8])})" if path_filters else "")
-        + ". Check scope.json inScope against the paths the sources actually "
-        "live under"
+        "clean. Nothing was compiled, so no detector executed. "
     )
+    # Blame the filters only when there ARE filters. The message used to name
+    # `--filter-paths` as "the most common cause" unconditionally, so on a
+    # target with no filters and no scope file it described a mechanism that
+    # was not in play, which is worse than saying nothing. (#3701)
+    if path_filters:
+        limitation += (
+            f"The most common cause is that --filter-paths excluded the whole "
+            f"in-scope tree (filters: {', '.join(path_filters[:8])}). Check "
+            f"scope.json inScope against the paths the sources actually live "
+            f"under"
+        )
+    else:
+        limitation += (
+            "No path filter was in force, so the compilation unit itself came "
+            "back empty: crytic-compile detected no build system (no "
+            "foundry.toml / hardhat.config / truffle-config) and `slither .` "
+            "compiles nothing on such a tree. Name the sources individually, "
+            "or add the build config the project builds with"
+        )
+    row.coverageLimitation = limitation
+
+
+def _mark_if_plugins_dropped(row: StaticAnalysisRun, result: object) -> None:
+    """Carry #3517's plugin-drop recovery into the artefact. (#3701)
+
+    ``run_slither_json`` already survives a plugin detector that raises: it
+    retries with the builtin ``--detect`` list and stamps
+    :data:`~audit_core.runner.PLUGIN_DROPPED_NOTE` onto the recovered result's
+    stderr. But a recovered run exits 0 with findings, so ``_run_meta`` files it
+    as an ordinary clean run and the stamp reaches nobody — the plugin
+    detectors were UNDECIDED for that target and ``static-analysis.json`` said
+    the run was fine. The recovery is only honest if the narrowing is recorded
+    where the coverage reconciliation reads it.
+    """
+    from audit_core.runner import PLUGIN_DROPPED_NOTE
+
+    stamped = (getattr(result, "stderr", "") or "")
+    if PLUGIN_DROPPED_NOTE not in stamped:
+        return
+    if row.coverageLimitation:
+        return
+    tail = stamped[stamped.index(PLUGIN_DROPPED_NOTE):].splitlines()[0]
+    row.coverageLimitation = tail.strip()
 
 
 # ── aderyn ─────────────────────────────────────────────────────────────────
@@ -1628,29 +1860,59 @@ _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
-def _pragma_solc_version(path: Path) -> str:
-    """The concrete solc version *path*'s pragma calls for, or ``""``.
+def _file_pragma_specs(path: Path) -> list[str]:
+    """EVERY ``pragma solidity`` spec declared in *path*, in source order. (#3752)
 
-    mythril compiles with whatever ``solc`` it finds — 0.8.0 in a stock
-    install — and does not honour the source pragma. On a contract pinning
-    anything else it aborts with ``SolidityVersionMismatch`` before analysing a
-    single instruction. Returns the highest version literal in the pragma,
-    which is the right pick for both an exact pin (``0.8.4``) and a caret or
-    range (``^0.8.4``, ``>=0.7.0 <0.9.0`` → the range's own floor is what solc
-    would reject, so the highest literal is the safest satisfying choice we can
-    name without a full semver solver). (#3306)
+    Not the first one. A **flattened** source — one file carrying the vendored
+    dependency tree above the project's own contract — declares several, and
+    solc enforces all of them over the single source unit: the vendored
+    OpenZeppelin half says ``^0.6.0`` at the top and the project's own contract
+    says ``0.6.9`` a thousand lines down. Resolving from the first spec alone
+    picked the newest installed 0.6.x (0.6.12), which the second pragma rejects,
+    and mythril died at ``ParserError: Source file requires different compiler
+    version`` on every target of a target whose exact compiler WAS installed.
+
+    Comments and string literals are blanked first, so a pragma someone
+    commented out cannot add a constraint the compiler never sees.
     """
     try:
         text = path.read_text(errors="replace")
     except OSError:
+        return []
+    specs: list[str] = []
+    for m in _PRAGMA_RE.finditer(_strip_comments(text)):
+        spec = m.group(1).strip()
+        if spec and spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+def _pragma_solc_version(path: Path) -> str:
+    """The concrete solc version *path*'s pragmas call for, or ``""``.
+
+    mythril compiles with whatever ``solc`` it finds — 0.8.0 in a stock
+    install — and does not honour the source pragma. On a contract pinning
+    anything else it aborts with ``SolidityVersionMismatch`` before analysing a
+    single instruction. Returns the highest version literal across EVERY pragma
+    in the file, which is the right pick for an exact pin (``0.8.4``), for a
+    caret or range (``^0.8.4``, ``>=0.7.0 <0.9.0`` → the range's own floor is
+    what solc would reject, so the highest literal is the safest satisfying
+    choice we can name without a full semver solver), and — since #3752 — for a
+    flattened file whose own contract pins a version a thousand lines below the
+    vendored ``^0.6.0`` that used to be the only pragma read. (#3306, #3752)
+    """
+    specs = _file_pragma_specs(path)
+    if not specs:
         return ""
-    m = _PRAGMA_RE.search(text)
-    if not m:
-        return ""
-    versions = _SEMVER_RE.findall(m.group(1))
+    versions: list[tuple[int, int, int]] = []
+    for spec in specs:
+        for major, minor, patch in _SEMVER_RE.findall(spec):
+            parsed = (int(major), int(minor), int(patch))
+            if parsed not in versions:
+                versions.append(parsed)
     if not versions:
         return ""
-    return ".".join(max(versions, key=lambda v: tuple(int(x) for x in v)))
+    return ".".join(str(part) for part in max(versions))
 
 
 #: ``foundry.toml`` keys naming the compiler, and hardhat's ``version:`` field.
@@ -1723,14 +1985,14 @@ def _resolve_solc_pin(path: Path, *, project_pin: str = "") -> str:
     # module at call time, so a module-level import here would close the cycle.
     from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
 
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
+    # ALL of the file's pragmas, because solc enforces all of them over the one
+    # source unit. See :func:`_file_pragma_specs`. (#3752)
+    specs = _file_pragma_specs(path)
+    if not specs:
         return ""
-    m = _PRAGMA_RE.search(text)
-    if not m:
-        return ""
-    spec = m.group(1).strip()
+
+    def admitted(version: tuple[int, int, int]) -> bool:
+        return all(pragma_allows(spec, version) for spec in specs)
 
     installed = installed_solc_versions()
     if project_pin:
@@ -1738,10 +2000,10 @@ def _resolve_solc_pin(path: Path, *, project_pin: str = "") -> str:
             pin = tuple(int(x) for x in project_pin.split("."))
         except ValueError:
             pin = ()
-        if len(pin) == 3 and pin in installed and pragma_allows(spec, pin):
+        if len(pin) == 3 and pin in installed and admitted(pin):
             return project_pin
     for cand in installed:  # newest first
-        if pragma_allows(spec, cand):
+        if admitted(cand):
             return ".".join(str(part) for part in cand)
     return _pragma_solc_version(path)
 

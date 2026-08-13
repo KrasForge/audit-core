@@ -339,6 +339,72 @@ _SUITE_NAME = "Seeds.t.sol"
 #: a degraded run: see the guard in :func:`run_scenario_seeds`.
 _HANDLER_NAME = "Handler.sol"
 
+#: A handler entry point, ``function h_<name>(<params>) public``. The seed suite
+#: may only call what this finds in the handler **on disk**: the file is a
+#: generated artefact in the target's own test tree, an auditor may have replaced
+#: it with a hand-written one, and a call against an ABI that is not there is
+#: either a build failure or — via ``abi.encodeWithSignature`` — a silent no-op
+#: dressed as a passing seeded test. (#3697)
+_HANDLER_FN_RE = re.compile(r"\bfunction\s+(h_\w+)\s*\(([^)]*)\)")
+#: The handler's constructor, whose arity decides whether ``new Handler(target)``
+#: compiles at all.
+_HANDLER_CTOR_RE = re.compile(r"\bconstructor\s*\(([^)]*)\)")
+#: ``fundActors`` exists on the generated handler only when the target names a
+#: token and the pre-0.8 shim is not in play (``generate_handler``). Calling a
+#: member that is not declared is a compile error, and ``try``/``catch`` does not
+#: make it one Solidity tolerates. (#3697)
+_FUND_ACTORS_RE = re.compile(r"\bfunction\s+fundActors\s*\(")
+
+
+def _params(params: str) -> list[tuple[str, str]]:
+    """``(type, name)`` pairs of a Solidity parameter list. Pure.
+
+    The *name* matters as much as the type here: the generated handler calls its
+    selector parameters ``actorSeed`` / ``p<N>Seed``, and an argument the seed
+    suite supplies for one of those chooses an actor rather than an amount.
+    """
+    out: list[tuple[str, str]] = []
+    for part in params.split(","):
+        tokens = part.split()
+        if tokens:
+            out.append((tokens[0], tokens[-1] if len(tokens) > 1 else ""))
+    return out
+
+
+def handler_entry_points(handler_source: str) -> dict[str, list[tuple[str, str]]]:
+    """``{h_name: [(type, name)]}`` the handler on disk declares. Pure. (#3697)"""
+    return {
+        m.group(1): _params(m.group(2))
+        for m in _HANDLER_FN_RE.finditer(handler_source or "")
+    }
+
+
+def handler_ctor_arity(handler_source: str) -> int:
+    """Number of constructor parameters the handler declares. Pure. (#3697)"""
+    m = _HANDLER_CTOR_RE.search(handler_source or "")
+    return len(_params(m.group(1))) if m else 0
+
+
+def _seed_arg(param_type: str, param_name: str, ordinal: int) -> str:
+    """A seed-test expression for a handler parameter, or ``""``. Pure. (#3697)
+
+    Deliberately tiny. The generated handler's parameters are ``uint256`` seeds
+    (actor selection, address selection) and bounded ``uint256`` amounts, plus
+    the occasional ``bool``, so this covers it; anything else is reported as
+    un-emittable rather than guessed at, because a guessed argument is how a step
+    that never ran comes to look like one that did.
+
+    A ``*Seed`` parameter takes the step's ordinal rather than the fuzzed amount:
+    it indexes the actor array, so feeding it the amount would tie which actor
+    acts to how much they move and collapse the cross-actor sequences the
+    scenario is describing.
+    """
+    if param_type in ("uint", "uint256"):
+        return f"uint256({ordinal})" if param_name.endswith("Seed") else "amount"
+    if param_type == "bool":
+        return "false"
+    return ""
+
 
 def generate_seed_suite(
     *,
@@ -347,6 +413,9 @@ def generate_seed_suite(
     seeds: list[dict],
     pragma: str = "^0.8.0",
     test_import: str = 'import {Test} from "forge-std/Test.sol";',
+    handler_functions: Mapping[str, list[tuple[str, str]]] | None = None,
+    fund_actors: bool = False,
+    constructor_params: tuple[str, ...] = (),
 ) -> str:
     """Render the seeded replay suite. Pure.
 
@@ -354,26 +423,63 @@ def generate_seed_suite(
     in order. This is *not* a second fuzz campaign: it is the shape p2 enumerated,
     executed once, so a seeded run is distinguishable from an unseeded one in the
     results rather than being folded into the same numbers.
+
+    *handler_functions* is the ABI read off ``Handler.sol`` **on disk**. A step
+    whose handler function is not in it is emitted as a comment naming what is
+    missing, never as a call. This used to emit
+    ``address(handler).call(abi.encodeWithSignature("h_<fn>(uint256,uint256)"…))``
+    for every step and discard the returned ``bool``: the signature was invented
+    (the real handler's parameters come from the entry point, so the two agree
+    only by accident), the discarded result meant a missed selector was
+    indistinguishable from a call that ran, and the whole file was written
+    whether or not the project could compile it. (#3697)
     """
+    fns = dict(handler_functions or {})
     tests: list[str] = []
     for seed in seeds:
         ident = re.sub(r"[^A-Za-z0-9]", "_", str(seed.get("id") or "seed"))
         calls: list[str] = []
+        executed = 0
         for step in seed.get("steps") or []:
             fn = str(step.get("function") or "")
             if not fn:
                 continue
+            prose = str(step.get("fromStep") or "")[:90]
+            hname = f"h_{fn}"
+            params = fns.get(hname)
             # Emitted at column 0: `splice` puts the block at the template's own
             # indentation, so a hardcoded indent here would be added on top.
-            calls.append(
-                f'// {str(step.get("fromStep") or "")[:90]}\n'
-                f'(bool ok_{len(calls)}, ) = address(handler).call(\n'
-                f'    abi.encodeWithSignature("h_{fn}(uint256,uint256)",\n'
-                f'        uint256({len(calls)}), amount)\n'
-                f');\n'
-                f'ok_{len(calls)};'
-            )
-        if not calls:
+            if params is None:
+                calls.append(
+                    f"// {prose}\n"
+                    f"// NOT EMITTED: {_HANDLER_NAME} declares no {hname}(...), "
+                    f"so this step of the sequence cannot be driven.",
+                )
+                continue
+            args = [
+                _seed_arg(t, n, executed) for t, n in params
+            ]
+            if not all(args):
+                unsupported = ", ".join(
+                    t for (t, _), a in zip(params, args, strict=True) if not a
+                )
+                calls.append(
+                    f"// {prose}\n"
+                    f"// NOT EMITTED: {hname} takes {unsupported}, which the "
+                    f"seed suite has no value for.",
+                )
+                continue
+            # A direct, typed call. It reaches a function that provably exists,
+            # so a step cannot silently do nothing; the generated handler
+            # swallows the target's own reverts in its internal try/catch, so a
+            # revert reaching here means the seeded sequence is genuinely not
+            # reachable as scripted, which is a result rather than noise.
+            calls.append(f"// {prose}\nhandler.{hname}({', '.join(args)});")
+            executed += 1
+        # A test whose every step was un-emittable would pass while asserting
+        # nothing about the scenario. That is the vacuity this module was written
+        # to avoid, so the scenario stays in `unlowered`-style reporting instead.
+        if not executed:
             continue
         template = textwrap.dedent(f"""\
             /// @notice {str(seed.get("title") or "")[:100]}
@@ -405,15 +511,94 @@ def generate_seed_suite(
             Handler internal handler;
 
             function setUp() public virtual {{
-                target = new {target_contract}();
+                __DEPLOY__
                 handler = new Handler(target);
-                try handler.fundActors() {{}} catch {{}}
+                __FUND__
             }}
 
             __TESTS__
         }}
         """)
+    # `new C()` does not compile for a constructor that takes arguments, and the
+    # deploy line is shared with the invariant suite on purpose: a second,
+    # subtly different deployer is how two generated harnesses come to disagree
+    # about how the same target is constructed. (#3697)
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _deploy_target,
+    )
+
+    template = splice(
+        template, "__DEPLOY__",
+        "\n".join(line.strip() for line in
+                  _deploy_target(target_contract, constructor_params)),
+    )
+    template = splice(
+        template, "__FUND__",
+        "try handler.fundActors() {} catch {}" if fund_actors else "",
+    )
     return splice(template, "__TESTS__", "\n".join(tests))
+
+
+def _test_import(pragma: str) -> str:
+    """The ``Test`` base import for *pragma*: real forge-std, or the shim."""
+    from audit_core.phases.p5_dynamic_analysis.harness_shim import test_import
+
+    return test_import(pragma)
+
+
+def _emission_blocker(repo, handler_source: str, pragma: str) -> str:
+    """Why the suite must not be written into *repo*, or ``""``. (#3697)
+
+    The suite lands in the target's own test tree and `forge build` is
+    all-or-nothing, so one unresolvable import takes down the target's whole
+    project — its existing tests, the hand-authored invariant suite, every PoC.
+    This module already refuses to write before ``Handler.sol`` exists for
+    exactly that reason; it then emitted ``import {Test} from
+    "forge-std/Test.sol"`` under a ``^0.6.0`` pragma anyway, into a project with
+    no ``lib/`` at all. Both halves of the environment question — will forge-std
+    resolve, and can this compilation unit even compile it — are answered by
+    ``foundry_env`` / ``harness_shim``, which the sibling generators have used
+    since #3278. (#3697)
+    """
+    from pathlib import Path
+
+    from audit_core.foundry_env import forge_std_available
+    from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+        SHIM_FILENAME,
+        needs_shim,
+    )
+    from audit_core.runner import audit_core_test_dir, audit_core_test_rel
+
+    repo = Path(repo)
+    if needs_shim(pragma):
+        # Pre-0.8: forge-std cannot compile here at all, so the suite imports
+        # the shim the invariant harness emits beside Handler.sol. Absent, there
+        # is no Test base to inherit.
+        if not (audit_core_test_dir(repo) / SHIM_FILENAME).is_file():
+            return (
+                f"the target's pragma ({pragma}) predates 0.8, so forge-std "
+                f"cannot compile in this unit, and the pre-0.8 shim "
+                f"{audit_core_test_rel(repo, SHIM_FILENAME)} is not present to "
+                f"import instead. A seed suite would fail forge build for the "
+                f"whole repository"
+            )
+    elif not forge_std_available(repo):
+        return (
+            "forge-std does not resolve for this project (no lib/forge-std and "
+            "no forge-std remapping), so a seed suite importing "
+            "forge-std/Test.sol would fail forge build for the whole repository"
+        )
+    if handler_ctor_arity(handler_source) != 1:
+        # `new Handler(target)` is the only construction this suite knows. A
+        # handler with a different constructor — a hand-written replacement, or a
+        # future generated one — would not compile.
+        return (
+            f"{_HANDLER_NAME} declares a "
+            f"{handler_ctor_arity(handler_source)}-argument constructor, and "
+            f"the seed suite can only construct `new Handler(target)`, so the "
+            f"file it would write does not compile against this handler"
+        )
+    return ""
 
 
 @dataclass  # mutable builder: assembled by run_scenario_seeds
@@ -433,6 +618,7 @@ def run_scenario_seeds(
     target_contract: str = "",
     import_path: str = "",
     pragma: str = "^0.8.0",
+    constructor_params: tuple[str, ...] = (),
     output_dir=None,
 ) -> dict:
     """Compile the scenarios and write the seeded replay suite."""
@@ -463,16 +649,41 @@ def run_scenario_seeds(
             f"compiled and reported here either way"
         )
     else:
-        suite = generate_seed_suite(
-            target_contract=target_contract, import_path=import_path,
-            seeds=result["seeds"], pragma=pragma,
-        )
-        path = audit_core_test_dir(Path(repo)) / _SUITE_NAME
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(suite)
-        manifest.generated = True
-        manifest.suite = audit_core_test_rel(Path(repo), _SUITE_NAME)
-        manifest.files = [manifest.suite]
+        handler_source = handler.read_text(errors="ignore")
+        blocker = _emission_blocker(Path(repo), handler_source, pragma)
+        if blocker:
+            manifest.skippedReason = (
+                f"{blocker}. The sequences are compiled and reported here "
+                f"either way"
+            )
+        else:
+            suite = generate_seed_suite(
+                target_contract=target_contract, import_path=import_path,
+                seeds=result["seeds"], pragma=pragma,
+                test_import=_test_import(pragma),
+                handler_functions=handler_entry_points(handler_source),
+                fund_actors=bool(_FUND_ACTORS_RE.search(handler_source)),
+                constructor_params=constructor_params,
+            )
+            if "function testSeed_" not in suite:
+                # Every step was un-emittable against this handler. Writing a
+                # suite with no tests adds a file to the target's build for no
+                # signal, and reports `generated: true` for a suite that drives
+                # nothing. (#3697)
+                manifest.skippedReason = (
+                    f"no lowered step maps to a function "
+                    f"{audit_core_test_rel(Path(repo), _HANDLER_NAME)} declares "
+                    f"(the suite drives `h_<function>`), so no seed test could "
+                    f"be written. The sequences are compiled and reported here "
+                    f"either way"
+                )
+            else:
+                path = audit_core_test_dir(Path(repo)) / _SUITE_NAME
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(suite)
+                manifest.generated = True
+                manifest.suite = audit_core_test_rel(Path(repo), _SUITE_NAME)
+                manifest.files = [manifest.suite]
 
     result["generated"] = manifest.generated
     result["suite"] = manifest.suite
@@ -515,6 +726,7 @@ def seeds_from_repo(
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
         _compatible_pragma,
         _concrete_contracts,
+        _constructor_params,
         _driven_entry_points,
         extract_entry_points,
     )
@@ -559,5 +771,8 @@ def seeds_from_repo(
         target_contract=contract,
         import_path=path,
         pragma=_compatible_pragma(text),
+        # Same deploy line as the invariant suite: `new C()` does not compile
+        # for a constructor that takes arguments. (#3697)
+        constructor_params=_constructor_params(text, contract),
         output_dir=output_dir,
     )

@@ -1685,9 +1685,11 @@ class TestDiffyscanTempConfigLocation:
             sfp, "run",
             lambda *a, **k: subprocess.CompletedProcess(["x"], 0, "", ""),
         )
-        assert sfp._run_diffyscan(
+        compared, reason = sfp._run_diffyscan(
             tmp_path, "0xAAA", "src/V.sol", "https://x", None,
-        ) == ""
+        )
+        assert compared is False
+        assert "config could not be written" in reason
 
     def test_phase_survives_unwritable_repo(self, tmp_path, monkeypatch):
         # End to end: the whole of phase 1.3.5 used to be lost. (#3139)
@@ -1877,3 +1879,135 @@ class TestSlitherSimilReachesTheArtifact:
         )
         entry = next(r for r in result if r.address == "0xAAA")
         assert "diffyscan compared Vault.sol" in entry.notes
+
+
+# ── #3697 regression tests ────────────────────────────────────────────────
+
+
+_DIFFYSCAN_USAGE_ERROR = (
+    "usage: diffyscan [-h] [--version] [--yes]\n"
+    "                 [--skip-binary-comparison] [--cache-explorer]\n"
+    "                 [path]\n"
+    "diffyscan: error: unrecognized arguments: --config\n"
+)
+
+
+class TestDiffyscanInvocationAndFailureReporting:
+    """#3697: the wrapper passed the config as ``--config <path>``, an option no
+    released diffyscan has — the binary takes a POSITIONAL config path. Every
+    run therefore exited on ``unrecognized arguments: --config``, and because
+    the caller only tested the returned text for truthiness, that usage error
+    was written into fingerprint.json as ``diffyscan compared <file>`` beside
+    ``similarTo: []`` and ``confidenceScore: 0.0``. One live run emitted four
+    such entries, each claiming a comparison that never ran."""
+
+    @staticmethod
+    def _scope():
+        return {"chains": [{
+            "chainId": 42161,
+            "rpcUrl": "https://arb1.example",
+            "addresses": {"vault": "0xAAA"},
+        }]}
+
+    @staticmethod
+    def _repo(tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+        return tmp_path
+
+    def test_config_path_is_positional_not_a_config_flag(self, tmp_path, monkeypatch):
+        seen: list[list[str]] = []
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "fully matched", "")
+
+        monkeypatch.setattr(sfp, "which", lambda name: True)
+        monkeypatch.setattr(sfp, "run", _run)
+        sfp._run_diffyscan(tmp_path, "0xAAA", "src/V.sol", "https://x", None)
+
+        assert len(seen) == 1
+        cmd = seen[0]
+        assert "--config" not in cmd
+        # The config is the trailing positional argument.
+        assert cmd[0] == "diffyscan"
+        assert cmd[-1].endswith(".json")
+        # Non-interactive: diffyscan prompts "Press Enter to proceed" when stdin
+        # is a terminal, which would stall the phase once per address.
+        assert "--yes" in cmd
+
+    def test_usage_error_is_not_reported_as_a_comparison(self, tmp_path):
+        assert sfp.diffyscan_compared(_DIFFYSCAN_USAGE_ERROR, 2) is False
+
+    def test_nonzero_exit_with_a_verdict_still_counts_as_compared(self):
+        # diffyscan exits non-zero on a real mismatch
+        # (``fail_on_bytecode_comparison_error``); treating every non-zero exit
+        # as "did not run" would delete the loudest verdict it produces.
+        assert sfp.diffyscan_compared("bytecode differs", 1) is True
+
+    def test_clean_exit_with_output_counts_as_compared(self):
+        assert sfp.diffyscan_compared("checked 3 contracts", 0) is True
+
+    def test_silent_clean_exit_is_not_a_comparison(self):
+        assert sfp.diffyscan_compared("", 0) is False
+
+    def test_failed_run_says_so_on_the_address_entry(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path)
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            if list(cmd[:2]) == ["cast", "code"]:
+                return subprocess.CompletedProcess(cmd, 0, "0x608060405200\n", "")
+            if cmd and cmd[0] == "diffyscan":
+                return subprocess.CompletedProcess(
+                    cmd, 2, "", _DIFFYSCAN_USAGE_ERROR,
+                )
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        monkeypatch.setattr(
+            sfp, "which", lambda name: name in ("cast", "diffyscan"),
+        )
+        monkeypatch.setattr(sfp, "run", _run)
+        result = run_similarity_fingerprint(
+            repo, scope=self._scope(), fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        entry = next(r for r in result if r.address == "0xAAA")
+        assert "diffyscan compared Vault.sol" not in entry.notes
+        assert "did NOT compare" in entry.notes
+        assert "UNVERIFIED" in entry.notes
+        # The reason names what actually happened, not just that it failed.
+        assert "unrecognized arguments" in entry.notes
+
+    def test_failure_reason_is_one_readable_line(self):
+        from audit_core.phases.p0_scoping.provenance_check import (
+            diffyscan_failure_reason,
+        )
+        reason = diffyscan_failure_reason(_DIFFYSCAN_USAGE_ERROR, 2)
+        assert "\n" not in reason
+        assert "exited 2" in reason
+        assert "unrecognized arguments: --config" in reason
+
+    def test_failure_reason_strips_ansi_colour(self):
+        from audit_core.phases.p0_scoping.provenance_check import (
+            diffyscan_failure_reason,
+        )
+        raw = "\x1b[91m [ERROR] \x1b[0mExplorer token not found.\n"
+        reason = diffyscan_failure_reason(raw, 1)
+        assert "\x1b[" not in reason
+        assert "Explorer token not found." in reason
+
+    def test_failure_reason_prefers_the_error_line_over_the_last_line(self):
+        # The last line of a diffyscan failure is not always the explanation;
+        # a bare traceback frame or a trailing banner says nothing an auditor
+        # can act on.
+        from audit_core.phases.p0_scoping.provenance_check import (
+            diffyscan_failure_reason,
+        )
+        raw = (
+            "Loading config...\n"
+            "ValueError: Explorer token not found. Add explorer_token_env_var\n"
+            "  File \"/x/diffyscan.py\", line 877, in main\n"
+        )
+        reason = diffyscan_failure_reason(raw, 1)
+        assert "Explorer token not found" in reason

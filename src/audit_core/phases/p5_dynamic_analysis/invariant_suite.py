@@ -2310,7 +2310,7 @@ def run_invariant_suite(
     consolidated: Mapping,
     *,
     target_type: str = "",
-    pragma: str = "^0.8.0",
+    pragma: str = "",
     output_dir: Path | None = None,
     test_dir: Path | None = None,
     verify: bool = True,
@@ -2325,7 +2325,20 @@ def run_invariant_suite(
     ``forge-std/StdInvariant.sol`` against a vendored forge-std that predates
     the file. So the generator compiles what it wrote and removes it on failure
     rather than leaving a broken build behind. (#3313)
+
+    *pragma* empty means "read it off the target", which is what every caller
+    wants and none of them used to do. It defaulted to the literal ``^0.8.0``
+    here, in the argparse flag and in the MCP signature, so all five generated
+    files carried ``pragma ^0.8.0`` and ``import "forge-std/Test.sol"`` no
+    matter what the target declared. On a ``^0.6.0`` target that is five files
+    that cannot compile, written into the target's own test tree — and the
+    ``verify``/roll-back guard below does not catch it, because
+    :func:`verify_build` returns success when the target has no ``foundry.toml``
+    to build. The renderers were never the problem: they already thread *pragma*
+    through :func:`needs_shim` / :func:`test_import` and emit the pre-0.8 shim
+    correctly. Nothing resolved the value. (#3728)
     """
+    from audit_core.foundry_env import compatible_pragma, target_pragma
     from audit_core.runner import log
 
     dest = test_dir or audit_core_test_dir(repo)
@@ -2353,6 +2366,24 @@ def run_invariant_suite(
     # properties actually call — a finding-derived property has no locus.
     inferred = (target_type or infer_target_type(entries, props)
                 or infer_target_from_members(repo, props))
+
+    # The harness shares a compilation unit with the CONTRACT UNDER TEST, so its
+    # pragma comes from that contract's own source — the rule the sibling
+    # generators already follow via `_compatible_pragma(source_text)`. Falling
+    # back to `target_pragma(repo)`, which adopts whichever source it reads
+    # first, is only right for a single-pragma project: on a mixed tree (a 0.8.6
+    # pool beside a 0.7.6 AMM) it picks alphabetically, and every type at the
+    # other pragma then reads as cross-pragma and loses its properties. Resolved
+    # with `pragma=""` so the lookup does not filter on the value being derived.
+    # (#3728)
+    if not pragma and inferred:
+        located = find_type_source(repo, inferred, pragma="")
+        if located is not None:
+            pragma = compatible_pragma(
+                located.read_text(encoding="utf-8", errors="replace"),
+            )
+    pragma = pragma or target_pragma(Path(repo))
+
     target_import = ""
     if inferred:
         source = find_type_source(repo, inferred, pragma=pragma)
@@ -2427,6 +2458,20 @@ def run_invariant_suite(
         log(PHASE, result.notes)
         return result
 
+    # NOTE: no forge-std emission gate here, deliberately. The sibling
+    # generators (`scenario_seeds`, `halmos_harness`) refuse to write when
+    # forge-std does not resolve, because they have no compile check of their
+    # own. This one does: `verify_build` + `_isolate_compiling_subset` below
+    # remove the files when the import does not resolve, and the compiler is a
+    # better authority than `foundry_env.forge_std_available`, which is a
+    # heuristic (it greps for `lib/forge-std` and remappings, and cannot see a
+    # `libs` path or a parent workspace). Blocking on the heuristic would
+    # silently disable the whole p5 suite wherever it guesses wrong — a worse
+    # failure than the one it prevents. Where the compile check cannot run at
+    # all (no `foundry.toml`) nothing compiles these files either, so an
+    # unresolvable import there is inert rather than build-breaking. The pragma
+    # above is different in kind: it is read off the target's own sources and is
+    # provable without a compiler. (#3728)
     dest.mkdir(parents=True, exist_ok=True)
     written = _write_sources(dest, sources)
     result.testDir = str(dest)

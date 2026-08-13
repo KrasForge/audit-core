@@ -190,7 +190,9 @@ class TestSlitherAnalysingNothingIsNotClean:
     def test_zero_contracts_is_recorded_as_errored(self):
         row = self._row("No contract was analyzed, 0 result(s) found")
         assert row.status == "error"
-        assert row.error == "slither compiled 0 contracts"
+        # Names the mechanism rather than the symptom: "slither compiled 0
+        # contracts" reads as true of a detector crash too, and did. (#3701)
+        assert row.error == "crytic-compile produced an empty compilation unit"
         assert row.analysedTargets == 0
 
     def test_the_limitation_names_the_filters(self):
@@ -206,3 +208,158 @@ class TestSlitherAnalysingNothingIsNotClean:
     def test_a_run_with_findings_is_untouched(self):
         row = self._row("No contract was analyzed", findings=[object()])
         assert row.status == "ok"
+
+
+class TestAnnotatedScopeEntries3723:
+    """An engagement writes its scope for a human, and every matcher tested the
+    WHOLE entry as a substring of the path.
+
+    On the reported run all 8 `outOfScope` entries carried a ` -- rationale`
+    suffix, 5 of them naming a real file, so the post-filter matched none of
+    them: `outOfScopeFindingsDropped` read 0 while 67 of 174 findings (38%)
+    were about `contracts/flux.sol`, `dam.sol`, `market.sol` and
+    `marketV2.sol`. (#3723)
+    """
+
+    SCOPE = {
+        "inScope": [
+            "contracts/fluxL2.sol",
+            "contracts/arbiFlux.sol",
+            "contracts/lockquidity.sol",
+        ],
+        "outOfScope": [
+            "contracts/flux.sol -- FluxToken, Ethereum L1 counterpart; not one "
+            "of the 3 in-scope Arbitrum addresses",
+            "contracts/market.sol (DatamineTimRewards) -- pragma ^0.8.0. "
+            "DECISIVE: the in-scope addresses are verified as solc 0.6.9",
+            "inlined OpenZeppelin / ERC-777 / SafeMath / Address library code "
+            "-- program excludes vulnerabilities in imported contracts",
+        ],
+    }
+
+    def test_the_annotated_entry_reduces_to_its_path(self):
+        from audit_core.sol_scope import scope_path_needles
+
+        assert scope_path_needles(self.SCOPE["outOfScope"])[:2] == [
+            "contracts/flux.sol", "contracts/market.sol",
+        ]
+
+    def test_an_annotated_exclusion_now_drops_the_finding(self):
+        assert "outOfScope" in out_of_scope_finding(
+            "contracts/flux.sol", self.SCOPE)
+        assert "outOfScope" in out_of_scope_finding(
+            "contracts/market.sol", self.SCOPE)
+
+    def test_the_in_scope_findings_survive(self):
+        for name in ("fluxL2", "arbiFlux", "lockquidity"):
+            assert out_of_scope_finding(f"contracts/{name}.sol", self.SCOPE) == ""
+
+    def test_a_sibling_named_in_neither_list_is_dropped(self):
+        # `contracts/dam.sol` sits beside the audited contracts, is absent from
+        # inScope, and no directory-name guess can see it. This is the rule
+        # `select_sol_sources` always had and this filter never did.
+        assert out_of_scope_finding("contracts/dam.sol", self.SCOPE) == (
+            "not listed in scope.inScope")
+
+    def test_prose_is_not_read_as_a_path(self):
+        from audit_core.sol_scope import names_a_path, scope_path_needles
+
+        # "inlined OpenZeppelin / ERC-777 …" must not become a matcher.
+        assert "inlined" in scope_path_needles(self.SCOPE["outOfScope"])
+        assert names_a_path("inlined") is False
+
+    def test_a_prose_in_scope_list_never_drops_everything(self):
+        # Rather than trade the leak for a blackout.
+        assert out_of_scope_finding(
+            "contracts/A.sol", {"inScope": ["all contracts in the repo"]}) == ""
+
+    def test_the_match_is_anchored_to_path_segments(self):
+        # The #2318 over-match must not come back through the needle.
+        assert out_of_scope_finding(
+            "contracts/latest.sol", {"outOfScope": ["test -- the suite"]}) == ""
+
+    def test_the_selector_and_the_filter_agree(self, tmp_path: Path):
+        (tmp_path / "contracts").mkdir()
+        for name in ("fluxL2", "arbiFlux", "lockquidity", "flux", "dam"):
+            (tmp_path / "contracts" / f"{name}.sol").write_text(
+                "pragma solidity 0.6.9;\ncontract C {}\n")
+        selected = set(select_sol_sources(tmp_path, self.SCOPE).files)
+        kept = {
+            f"contracts/{n}.sol" for n in
+            ("fluxL2", "arbiFlux", "lockquidity", "flux", "dam")
+            if not out_of_scope_finding(f"contracts/{n}.sol", self.SCOPE)
+        }
+        assert selected == kept
+        assert selected == {
+            "contracts/fluxL2.sol", "contracts/arbiFlux.sol",
+            "contracts/lockquidity.sol",
+        }
+
+    def test_the_write_time_guard_sees_the_annotated_entry_too(self):
+        # Second copy of the same backwards substring test. (#3723)
+        from audit_core.scope_guard import out_of_scope_references
+
+        hits = out_of_scope_references(
+            {"loci": ["contracts/flux.sol"]}, self.SCOPE)
+        assert [h["path"] for h in hits] == ["contracts/flux.sol"]
+
+
+class TestScanAllHonoursTheScope3723:
+    """`scan_all.scan_repo` never loaded the scope, so all 64 native detectors
+    scanned the whole `contracts/` tree. The docstrings in `sol_scope` and
+    `_sa_merge` asserted the opposite -- "route through select_sol_sources and
+    were exactly clean" -- which is why the leak was never looked for. (#3723)
+    """
+
+    SOURCE = (
+        "pragma solidity ^0.8.0;\n"
+        "contract C {\n"
+        "    address public owner;\n"
+        "    function setOwner(address a) external { owner = a; }\n"
+        "}\n"
+    )
+
+    def _repo(self, tmp_path: Path) -> Path:
+        (tmp_path / "contracts").mkdir()
+        for name in ("InScopeA", "OutSibling"):
+            (tmp_path / "contracts" / f"{name}.sol").write_text(self.SOURCE)
+        return tmp_path
+
+    def _scope(self) -> dict:
+        return {
+            "inScope": ["contracts/InScopeA.sol"],
+            "outOfScope": ["contracts/OutSibling.sol -- the L1 counterpart"],
+        }
+
+    def test_the_out_of_scope_sibling_is_never_scanned(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.scan_all import scan_repo
+
+        files = {
+            f.file
+            for _tool, findings in scan_repo(self._repo(tmp_path), self._scope())
+            for f in findings
+        }
+        # `==`, not `<=`: the sibling's findings are gone AND the in-scope
+        # file still produces some, so the test cannot pass vacuously.
+        assert files == {"contracts/InScopeA.sol"}
+
+    def test_without_a_scope_the_corpus_is_unchanged(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.scan_all import scan_repo
+
+        files = {
+            f.file
+            for _tool, findings in scan_repo(self._repo(tmp_path))
+            for f in findings
+        }
+        assert files == {"contracts/InScopeA.sol", "contracts/OutSibling.sol"}
+
+    def test_the_docstrings_no_longer_claim_the_detectors_were_clean(self):
+        # The false claim is what hid the leak; it is corrected in place, so
+        # the correction must stay attached to the issue.
+        from audit_core import sol_scope
+        from audit_core.phases.p3_automated_triage import _sa_merge
+
+        for doc in (sol_scope.out_of_scope_finding.__doc__,
+                    _sa_merge.drop_out_of_scope_findings.__doc__):
+            assert "#3723" in doc
+            assert "used to claim" in doc or "used to say" in doc

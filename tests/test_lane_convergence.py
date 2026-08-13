@@ -488,3 +488,48 @@ class TestTheRefutationQueueIsNeverSilentlyEmpty:
         assert prepare_refutation_tasks({}, {}, {})["taskCount"] == 0
         assert prepare_refutation_tasks(
             {}, {}, {}, lane_convergence=None)["taskCount"] == 0
+
+    def test_lanes_whose_mechanism_is_unreadable_still_count_as_present(self):
+        """A vocabulary miss on another lane's write-up is not that lane's
+        absence. (#3756)
+
+        Four lanes at one function; only one writes a word the curated
+        vocabulary carries. Every other row lands in no `mechanismConvergence`
+        bucket, so the queue used to say "only ['business-logic'] reached this
+        mechanism" about a cluster the same artefact stamped `convergence: 4`
+        and `refutationRecommended: false`.
+        """
+        rows = [
+            _finding("F-001", "business-logic", 100,
+                     "Sticky burn credit parked on a 1-wei position",
+                     description="the burner exempts itself; rounding to zero"),
+            _finding("F-002", "mev-ordering", 101,
+                     "unlock then relock in one transaction",
+                     description="a locker harvests the whole accrual in one tx"),
+            _finding("F-003", "lead", 102,
+                     "An EOA that adopts a 7702 delegation is locked out",
+                     description="the reception ack no longer succeeds"),
+        ]
+        fn = {"F-001": "unlock", "F-002": "unlock", "F-003": "unlock"}
+        result = build_convergence(rows, function_of=fn, lanes_dispatched=7)
+        cluster = result["clusters"][0]
+        assert cluster["convergence"] == 3
+        assert cluster["mechanismConvergence"] == {"rounding": ["business-logic"]}
+        assert result["refutationQueue"] == []
+        assert result["summary"]["singletonHighSeverity"] == 0
+
+    def test_a_disjoint_recognised_mechanism_is_still_a_separate_bug(self):
+        """The #3420 pair must survive the #3756 fix: two lanes in one function
+        with recognised, disjoint mechanisms are two bugs, and the single-lane
+        High among them stays queued."""
+        rows = [
+            _finding("F-010", "accounting", 100, "double payout on cancel",
+                     description="the relayer is paid twice"),
+            _finding("F-011", "reentrancy-composition", 101,
+                     "reentrancy in the same function", severity="critical",
+                     description="external call before state write"),
+        ]
+        fn = {"F-010": "cancel", "F-011": "cancel"}
+        result = build_convergence(rows, function_of=fn, lanes_dispatched=7)
+        queued = {e["findingId"] for e in result["refutationQueue"]}
+        assert queued == {"F-010", "F-011"}

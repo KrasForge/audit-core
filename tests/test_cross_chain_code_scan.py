@@ -1800,3 +1800,155 @@ class TestUnsafeDecodeNeedsACrossDomainSink:
         report = self._scan(tmp_path, "Receiver.sol", self.BRIDGED)
         assert [b for b in report.bugCandidates
                 if b.category == "unsafe-decode"]
+
+
+class TestArbitrumNitroVocabulary:
+    """The pattern vocabulary was a closed list of LayerZero / CCIP / Hyperlane /
+    Stargate names, so an Arbitrum Nitro L2 custom token -- `contract Flux is
+    ERC777, IArbToken` with `bridgeMint`/`bridgeBurn` behind `onlyGateway` and a
+    constructor-set `l2Gateway` -- produced an empty `oappFeatures`, no bridge
+    row in `messagePatterns` and no bug candidate. It was the only bridge in the
+    repo. (#3753)"""
+
+    GUARDED = """
+    interface IArbToken {
+        function bridgeMint(address account, uint256 amount) external;
+        function bridgeBurn(address account, uint256 amount) external;
+        function l1Address() external view returns (address);
+    }
+
+    contract Flux is ERC777, IArbToken {
+        address public l2Gateway;
+        address public override l1Address;
+
+        modifier onlyGateway {
+            require(msg.sender == l2Gateway, "ONLY_GATEWAY");
+            _;
+        }
+
+        function send(address recipient, uint256 amount, bytes memory data) public override {
+            _send(msg.sender, recipient, amount, data, "", true);
+        }
+
+        function bridgeMint(address account, uint256 amount) external virtual override onlyGateway {
+            _mint(account, amount, '', '');
+        }
+
+        function bridgeBurn(address account, uint256 amount) external virtual override onlyGateway {
+            _burn(account, amount, '', '');
+        }
+    }
+    """
+
+    # Same token with the gateway guard removed: mints from nothing for anyone.
+    UNGUARDED = GUARDED.replace(" onlyGateway {\n            _mint", " {\n            _mint")
+
+    def _scan(self, tmp_path, src, name="Flux.sol"):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / name).write_text(src)
+        return scan_cross_chain_code(repo)
+
+    def test_bridge_mint_is_a_receive_pattern(self, tmp_path):
+        report = self._scan(tmp_path, self.GUARDED)
+        recv = [h for h in report.messagePatterns if h.pattern == "receive"]
+        assert recv, "bridgeMint is the inbound cross-chain entrypoint"
+        assert any("bridgeMint" in h.snippet for h in recv)
+
+    def test_bridge_burn_is_a_send_pattern(self, tmp_path):
+        report = self._scan(tmp_path, self.GUARDED)
+        assert any(h.pattern == "send" and "bridgeBurn" in h.snippet
+                   for h in report.messagePatterns)
+
+    def test_the_gateway_fields_are_a_trusted_peer_surface(self, tmp_path):
+        report = self._scan(tmp_path, self.GUARDED)
+        assert "hasTrustedPeerMapping" in {f.feature for f in report.oappFeatures}
+
+    def test_a_guarded_bridge_mint_raises_nothing(self, tmp_path):
+        """The Inbox/Outbox order and dedup the message before the gateway call,
+        and an L1<->L2 pair has one counterpart chain -- so nonce, eid and peer
+        candidates here would all be false positives."""
+        report = self._scan(tmp_path, self.GUARDED)
+        assert [b.category for b in report.bugCandidates] == []
+
+    def test_an_unguarded_bridge_mint_is_still_critical(self, tmp_path):
+        """The exemption above covers only missing-nonce / missing-eid. The bug
+        class that actually bites this family must survive it."""
+        report = self._scan(tmp_path, self.UNGUARDED)
+        cats = {b.category for b in report.bugCandidates}
+        assert "unguarded-receive" in cats
+        assert {b.severity for b in report.bugCandidates if
+                b.category == "unguarded-receive"} == {"critical"}
+
+    def test_the_arbitrum_exemption_does_not_reach_other_bridges(self, tmp_path):
+        """A LayerZero handler in a repo with no Arbitrum marker keeps its
+        missing-nonce finding."""
+        src = """
+        contract Receiver {
+            function lzReceive(uint16 srcChain, bytes memory payload) external {
+                balances[msg.sender] += 1;
+            }
+        }
+        """
+        report = self._scan(tmp_path, src, name="Receiver.sol")
+        assert "missing-nonce-check" in {b.category for b in report.bugCandidates}
+
+
+class TestErc777SendIsNotAMessage:
+    """`(?:send|_send|_dispatch)\\s*\\(` was an alternative of the send pattern
+    itself, so on an ERC-777 token trio every one of the 51 `messagePatterns`
+    rows was the token's own `send`/`_send` reported as a cross-chain message --
+    a 100% false-positive artefact. (#3754)"""
+
+    ERC777 = """
+    contract MyToken is ERC777 {
+        function send(address recipient, uint256 amount, bytes memory data) public override {
+            _send(msg.sender, recipient, amount, data, "", true);
+        }
+        function operatorSend(address from, address to, uint256 amount) public {
+            _send(from, to, amount, "", "", true);
+        }
+    }
+    """
+
+    OMNICHAIN_ERC777 = """
+    contract OmniToken is ERC777 {
+        function send(address recipient, uint256 amount, bytes memory data) public override {
+            _send(msg.sender, recipient, amount, data, "", true);
+        }
+        function bridgeOut(uint32 dstEid, uint256 amount) external payable {
+            _lzSend(dstEid, abi.encode(msg.sender, amount), msg.value);
+        }
+    }
+    """
+
+    CUSTOM_BRIDGE = """
+    contract Custom {
+        function send(uint256 dstChainId, bytes calldata payload) external payable {
+            emit Dispatched(dstChainId, payload);
+        }
+    }
+    """
+
+    def _patterns(self, tmp_path, src, name):
+        repo = tmp_path / "proto"
+        (repo / "contracts").mkdir(parents=True, exist_ok=True)
+        (repo / "contracts" / name).write_text(src)
+        return scan_message_patterns(repo)
+
+    def test_an_erc777_token_produces_no_send_rows(self, tmp_path):
+        hits = self._patterns(tmp_path, self.ERC777, "MyToken.sol")
+        assert [h for h in hits if h.pattern == "send"] == []
+
+    def test_a_vendor_send_in_an_erc777_token_still_matches(self, tmp_path):
+        """Only the bare verb is suppressed, so an omnichain ERC-777 token keeps
+        its real outbound message."""
+        hits = self._patterns(tmp_path, self.OMNICHAIN_ERC777, "OmniToken.sol")
+        assert [h.snippet for h in hits if h.pattern == "send"
+                and "_lzSend" in h.snippet]
+
+    def test_a_bare_send_outside_an_erc777_token_still_matches(self, tmp_path):
+        """The bare verb is a last-resort alternative for a custom bridge, and
+        it is kept everywhere ERC-777 is not what defines it."""
+        hits = self._patterns(tmp_path, self.CUSTOM_BRIDGE, "Custom.sol")
+        assert [h for h in hits if h.pattern == "send"]

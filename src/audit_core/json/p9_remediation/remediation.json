@@ -12,11 +12,13 @@
     }
   ],
   "deployment": {
-    "bytecodeMatch": false,
-    "commitMatch": false,
+    "bytecodeMatch": null,
+    "commitMatch": null,
     "proxyWiring": "",
-    "initializerCalled": false,
-    "parametersCorrect": false,
+    "initializerCalled": null,
+    "parametersCorrect": null,
+    "status": "notApplicable",
+    "reason": "",
     "verificationLinks": [],
     "operatorAsserted": {}
   },

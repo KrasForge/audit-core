@@ -197,6 +197,81 @@ def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
 
     return scan_findings(gather_sources(Path(repo)))
 
+#: How many blind contracts the limitation names before it summarises the rest.
+#: A monorepo can carry hundreds, and a 400-name string is not read by anyone.
+_LIMITATION_NAME_CAP = 8
+
+
+def _credit_blind_contracts(sources: list[tuple[str, str]]) -> list[str]:
+    """Contracts that credit value only through a call the lowering cannot see.
+
+    The typed IR attaches ``ResourceOp.MINT`` **only** to a line that writes a
+    state variable (``typed_ir._classify``), so an inherited ``_mint(to, amt)``
+    -- the overwhelmingly common way Solidity issues value, and the whole credit
+    surface of every OpenZeppelin ERC-20/721/777 token -- lowers to no resource
+    op at all. ``_MINT_CALL_RE`` only ever *filters* an instruction the IR has
+    already labelled MINT, so it cannot recover that shape either.
+
+    Closing the gap in the producer is NOT the fix: lowering a call-style
+    ``mint(`` as a credit takes this pass from 37 to 179 hits over the 104-repo
+    Web3Bugs corpus, and the new hits are dominated by legitimate issuance the
+    law has no way to source -- ``UniswapV2Pair.mint`` (sourced by a balance
+    delta), a claim whose debit is written ``x = x - a`` rather than ``-=``, a
+    position-NFT mint, a constructor mint, test mocks. The credit side cannot be
+    widened without a debit vocabulary of the same reach, and reward issuance
+    stays unsourced by design even then. So the pass stays silent and says so.
+    (#3728)
+    """
+    blind: list[str] = []
+    for (_, text), unit in zip(sources, parse_sources(sources), strict=True):
+        mappings = _mapping_state_vars(text)
+        for contract in unit.contracts:
+            bodies = "\n".join(fn.body for fn in contract.functions)
+            if not _MINT_CALL_RE.search(bodies):
+                continue
+            state_vars = {v.name for v in contract.state_vars}
+            state_vars |= mappings.get(contract.name, set())
+            recovered = any(
+                _is_value_credit(instr, state_vars)
+                for fn in contract.functions
+                for instr in lower_function(fn, state_vars).instrs
+                if instr.resource == ResourceOp.MINT
+            )
+            if not recovered:
+                blind.append(contract.name)
+    return blind
+
+
+def coverage_limitation_for(repo: Path) -> str:
+    """Say it when the conservation law was never actually evaluated. (#3728)
+
+    A mint/burn protocol whose credits are all call-style produced a run row of
+    ``status: ok, findings: 0, skippedReason: "", coverageLimitation: ""``. That
+    row is indistinguishable from "conservation verified" for a contract on
+    which nothing was checked. The sibling sound-analysis pass grew the same
+    hook for the same reason (#3647, ``effect_scan``); this one never did.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    try:
+        blind = _credit_blind_contracts(gather_sources(Path(repo)))
+    except (OSError, ValueError):
+        return ""
+    if not blind:
+        return ""
+    names = sorted(set(blind))
+    shown = ", ".join(names[:_LIMITATION_NAME_CAP])
+    if len(names) > _LIMITATION_NAME_CAP:
+        shown += f" and {len(names) - _LIMITATION_NAME_CAP} more"
+    return (
+        f"the conservation law was not evaluated in {len(names)} contract(s) "
+        f"({shown}). Each credits value only by calling a mint function, and "
+        f"the linear lowering carries a credit only on a state-variable write, "
+        f"so it recovered no credit there. Zero findings in those contracts is "
+        f"UNKNOWN, not clean"
+    )
+
+
 def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
     return StaticAnalysisRun(tool="conservation-scan",
                              command="audit-core conservation-scan",

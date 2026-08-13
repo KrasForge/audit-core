@@ -5,5 +5,10 @@
   "skippedReason": "",
   "flows": [],
   "flowCount": 0,
-  "notes": ""
+  "notes": "",
+  "graphSize": 0,
+  "graphSample": [],
+  "graphSource": "",
+  "unmatchedNames": {},
+  "coverageLimitation": ""
 }

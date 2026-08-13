@@ -86,7 +86,59 @@ def test_apply_never_clobbers_authored_value():
     res = apply_author_field_proposals(vf, proposals)
     f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
     assert f2["rootCause"] == "human"  # preserved
-    assert any(s.get("reason") == "already authored" for s in res["apply"]["skipped"])
+    assert any("already authored" in (s.get("reason") or "")
+               for s in res["apply"]["skipped"])
+    # The skip has to name the remedy, or an auditor holding a value they know
+    # is wrong reads a flat refusal and hand-edits the artefact instead. (#3719)
+    assert any("replace=true" in (s.get("reason") or "")
+               for s in res["apply"]["skipped"])
+
+
+def test_apply_replaces_authored_value_and_keeps_the_prior_one():
+    """#3719: the 6C apply step had no correction mode, so a framework-corrupted
+    author field (#3718 transposed one finding's whole body onto another) could
+    not be repaired through any interface -- the corrupt prose *was* the
+    "already authored" value the fill-only rule protected. `replace` mirrors the
+    p2/p4 expression appliers: off by default, prior value kept in the receipt.
+    """
+    vf = _fresh_vf()
+    proposals = [{"findingId": "F2", "rootCause": "the CORRECT root cause",
+                  "preconditions": ["corrected"]}]
+    res = apply_author_field_proposals(vf, proposals, replace=True)
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "the CORRECT root cause"
+    assert f2["preconditions"] == ["corrected"]
+    row = res["apply"]["applied"][0]
+    assert row["findingId"] == "F2"
+    assert row["filledFields"] == []          # nothing was empty
+    assert row["replacedFields"] == ["rootCause", "preconditions"]
+    assert row["previousValues"] == {"rootCause": "human",
+                                     "preconditions": ["x"]}
+    assert not res["apply"]["skipped"]
+    assert "REPLACED" in res["apply"]["notes"]
+
+
+def test_apply_replace_can_be_set_per_proposal():
+    """Per-proposal `replace: true`, the way the p2 applier accepts it, so one
+    correction does not have to widen the whole call to overwrite mode."""
+    vf = _fresh_vf()
+    res = apply_author_field_proposals(vf, [
+        {"findingId": "F2", "rootCause": "corrected", "replace": True},
+    ])
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "corrected"
+    assert res["apply"]["applied"][0]["previousValues"] == {"rootCause": "human"}
+
+
+def test_apply_replace_still_ignores_an_empty_proposed_value():
+    """`replace` is a correction, not an eraser: an agent with nothing to say
+    must not be able to blank an authored field by passing replace."""
+    vf = _fresh_vf()
+    res = apply_author_field_proposals(
+        vf, [{"findingId": "F2", "rootCause": "", "impact": []}], replace=True)
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "human"
+    assert res["apply"]["appliedCount"] == 0
 
 
 def test_apply_skips_unknown_finding():

@@ -19,15 +19,27 @@ still needs wiring, so "scaffolded" is never mistaken for "verified". (#1977)
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
+from audit_core.foundry_env import forge_std_available, target_pragma
 from audit_core.models import TwoInstanceHarness
-from audit_core.runner import log
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+    SHIM_FILENAME,
+    needs_shim,
+    shim_source,
+    test_import,
+)
+from audit_core.runner import audit_core_test_dir, audit_core_test_rel, log
 
 PHASE = "5-two-instance-harness"
 
-_HARNESS_REL = "test/audit-core/TwoInstanceCrossChain.t.sol"
+#: Filename of the scaffold. The *directory* is not a constant: it follows
+#: ``foundry.toml``'s ``test`` key via :func:`audit_core_test_dir`, because a
+#: hardcoded ``test/`` writes where ``forge test`` never collects while
+#: ``forge build`` still compiles it — the worst of both. (#2261, #3313, #3712)
+_HARNESS_NAME = "TwoInstanceCrossChain.t.sol"
 
 _ADVERSARY_MODES = ("delay", "reorder", "drop", "duplicate", "replay")
 
@@ -47,6 +59,42 @@ HARNESS_INVARIANTS: tuple[str, ...] = (
 #: manufactured a High out of a scaffold, the same class of defect #2278 fixed
 #: for the vacuously-passing empty body. (#3370)
 _UNWIRED_MARKERS = ("invariant not bound",)
+
+
+#: Substrings that mark a body this generator emitted which **no execution can
+#: falsify**. An ``invariant_*`` that cannot fail is exactly as much evidence as
+#: no invariant at all, so an id bound to one is *scaffolded*, never *asserted*.
+#:
+#: * the un-wired ``revert`` (already excluded from violations by
+#:   :data:`_UNWIRED_MARKERS`, but it also has to be excluded from the *claim*);
+#: * ``assertLe(a + b, type(uint256).max, ...)`` — the strongest comparison the
+#:   generator can build from a single accessor name, and a tautology. Binding an
+#:   accessor gives the body real state to *read*; it does not give it a bound to
+#:   read it against. (#3712)
+_VACUOUS_BODY_MARKERS = ("invariant not bound", "type(uint256).max")
+
+
+def asserted_invariant_ids(
+    invariants: list[dict], conservation_body: str,
+) -> list[str]:
+    """Cross-instance invariant ids the scaffold can actually break on. Pure.
+
+    ``assertedInvariants`` used to be every id handed in — the tool's *input*,
+    echoed back as if it were its output. It is structurally impossible for that
+    to be right: the scaffold emits exactly two ``invariant_*`` functions, and
+    only one of them (conservation) corresponds to an XI id at all
+    (``invariant_noReplayDoubleApply`` is derived from the message catalog and
+    names no invariant). So a five-invariant input could never yield more than
+    one asserted id, and a run whose conservation body was an un-wired ``revert``
+    yields none. p6/p7/p8 read this as p5 coverage, so an inflated list
+    manufactures coverage that does not exist. (#3712)
+    """
+    if any(m in conservation_body for m in _VACUOUS_BODY_MARKERS):
+        return []
+    return [
+        str(i.get("id") or "") for i in invariants
+        if i.get("family") == "conservation" and i.get("id")
+    ][:1]
 
 
 def _log(msg: str) -> None:
@@ -101,6 +149,7 @@ def _wiring(
     invariants: list[dict],
     message_catalog: dict | None,
     ctor_types: tuple[str, ...],
+    can_deploy: bool = True,
 ) -> dict[str, str]:
     """Fill the four wiring TODOs from artifacts that already exist. (#3321)
 
@@ -114,11 +163,27 @@ def _wiring(
     to be reported as a passing campaign.
     """
     args = _ctor_args(ctor_types)
-    deploy_body = (
-        f"        instanceA = address(new {tgt}({args}));\n"
-        f"        instanceB = address(new {tgt}({args}));\n"
-        f"        targetContract(address(relayer));"
-    )
+    if can_deploy:
+        deploy_body = (
+            f"        instanceA = address(new {tgt}({args}));\n"
+            f"        instanceB = address(new {tgt}({args}));\n"
+            f"        targetContract(address(relayer));"
+        )
+    else:
+        # `new Target(...)` needs the target IMPORTED into this compilation
+        # unit. #3321 wired the deploy without adding the import, so every
+        # scaffold since referenced an undeclared identifier and could not
+        # compile for any target at all. When the target's source file cannot be
+        # located there is no import to emit, so the deploy goes back to being a
+        # named TODO rather than a line that guarantees a build failure. (#3712)
+        deploy_body = (
+            f"        // TODO: deploy {tgt} on both instances. Its source file "
+            f"was not found\n"
+            f"        // under this repo, so there is no import to emit and "
+            f"`new {tgt}(...)`\n"
+            f"        // would reference an undeclared identifier.\n"
+            f"        targetContract(address(relayer));"
+        )
 
     # The conservation accessor: prefer the invariant's own bound state.
     conservation = next(
@@ -205,10 +270,17 @@ def _scaffold_source(
     message_catalog: dict | None = None,
     ctor_types: tuple[str, ...] = (),
     witness_scenarios: list[str] | None = None,
+    pragma: str = "^0.8.19",
+    test_import_line: str = 'import {Test} from "forge-std/Test.sol";',
+    target_import: str = "",
+    harness_rel: str = "test/audit-core/" + _HARNESS_NAME,
 ) -> str:
     """A two-instance harness, wired from the artifacts that carry the answers."""
     tgt = _safe_ident(target)
-    wiring = _wiring(tgt, invariants, message_catalog, ctor_types)
+    wiring = _wiring(
+        tgt, invariants, message_catalog, ctor_types,
+        can_deploy=bool(target_import),
+    )
     deploy_body = wiring["deploy_body"]
     conservation_body = wiring["conservation_body"]
     replay_body = wiring["replay_body"]
@@ -229,8 +301,13 @@ def _scaffold_source(
     # `asserted` (the invariant ids the manifest advertises) read as if it shaped
     # the scaffold but was never used. Emit it, so the file and the manifest
     # cannot disagree about what this harness claims to assert. (#2331)
+    # It is now the *asserted* subset, not the whole input list: the two labels
+    # are printed side by side precisely because they differ. (#3712)
     asserted_line = (
-        "    // Manifest assertedInvariants: "
+        "    // Manifest scaffoldedInvariants: "
+        + (", ".join(_comment_safe(i.get("id")) for i in invariants
+                     if i.get("id")) or "(none)")
+        + "\n    // Manifest assertedInvariants: "
         + (", ".join(_comment_safe(a) for a in asserted if a) or "(none)")
     )
     # A bridge A-G mismatch (#3366) is a claim about the interface, and this
@@ -243,13 +320,18 @@ def _scaffold_source(
         f"    //   {_comment_safe(w)}" for w in (witness_scenarios or [])
     ) or "    //   (no bridge assume-guarantee mismatches handed over)"
 
+    # The pragma and the Test base are the target's, not this module's: the file
+    # lands in the target's OWN test tree, where `forge build` is all-or-nothing,
+    # so a hardcoded `^0.8.19` + `forge-std/Test.sol` on a 0.6 target with no
+    # lib/ did not merely skip this harness — it broke the build of the project
+    # under audit. Same fix the sibling generators took in #3278/#3348. (#3712)
     return f"""// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
+pragma solidity {pragma};
 
 // AUTO-GENERATED cross-chain two-instance adversarial harness scaffold (#1977).
 // It models the protocol on TWO simulated chains and routes every message
 // through a MockRelayer the fuzzer controls. Fill the TODO hooks with the
-// target's deploy + message codec, then run:  forge test --match-path {_HARNESS_REL}
+// target's deploy + message codec, then run:  forge test --match-path {harness_rel}
 //
 // Cross-instance invariants asserted:
 {inv_comment}
@@ -260,7 +342,8 @@ pragma solidity ^0.8.19;
 // never guarantees:
 {witness_block}
 
-import {{Test}} from "forge-std/Test.sol";
+{test_import_line}
+{target_import}
 
 /// A message the relayer holds and can delay / reorder / drop / duplicate / replay.
 struct XMsg {{ uint32 srcEid; uint32 dstEid; bytes payload; bytes32 guid; bool delivered; }}
@@ -313,12 +396,18 @@ contract TwoInstanceCrossChain{tgt}Test is Test {{
     // wired, matching `invariant_harness._invariant_function` (#2297). (#2278)
     //
     // Conservation: {cons_expr}
-    function invariant_conservationAcrossInstances() public view {{
+    //
+    // NOT `view`: every assertion these bodies can emit (forge-std's and the
+    // shim's alike) logs on failure, so solc rejects `view` with "this
+    // expression (potentially) modifies the state". The declaration was `view`
+    // and the bodies were reverts, so it compiled only while asserting nothing;
+    // the moment a body was wired the file stopped building. (#3712)
+    function invariant_conservationAcrossInstances() public {{
 {conservation_body}
     }}
 
     // A replayed inbound message must not double-apply on the destination.
-    function invariant_noReplayDoubleApply() public view {{
+    function invariant_noReplayDoubleApply() public {{
 {replay_body}
     }}
 }}
@@ -383,15 +472,32 @@ def run_two_instance_harness(
 
     target = str((fingerprint or {}).get("primaryContract", "")
                  or (fingerprint or {}).get("protocol", "") or "Target")
-    asserted = [str(i.get("id", "") or "") for i in invariants]
+    # Two different claims, kept apart on purpose (#3712): every id carried into
+    # the scaffold's header, versus the ids an emitted body can actually break
+    # on. They were the same list, and the second is what downstream reads as p5
+    # coverage.
+    scaffolded_ids = [str(i.get("id", "") or "") for i in invariants]
     # Every wiring input is on disk: the constructor signature for the deploy,
     # the message catalog for the codec and delivery semantics, the (now
     # state-bound) cross-instance invariants for the assertions. (#3321)
-    ctor_types = _target_ctor_types(repo, target)
+    target_rel, ctor_types = _target_source(repo, target)
+    pragma = target_pragma(Path(repo))
+    harness_rel = audit_core_test_rel(Path(repo), _HARNESS_NAME)
+    asserted = asserted_invariant_ids(
+        invariants,
+        _wiring(
+            _safe_ident(target), invariants, message_catalog, ctor_types,
+            can_deploy=bool(target_rel),
+        )["conservation_body"],
+    )
     source = _scaffold_source(
         target, asserted, invariants,
         message_catalog=message_catalog, ctor_types=ctor_types,
         witness_scenarios=witnesses,
+        pragma=pragma,
+        test_import_line=test_import(pragma),
+        target_import=_target_import_line(repo, target_rel, _safe_ident(target)),
+        harness_rel=harness_rel,
     )
 
     generated: list[str] = []
@@ -402,11 +508,19 @@ def run_two_instance_harness(
             "skipped (--skip-tools): the two-instance scaffold was not written"
         )
     else:
-        harness_file = Path(repo) / _HARNESS_REL
-        harness_file.parent.mkdir(parents=True, exist_ok=True)
-        harness_file.write_text(source)
-        scaffold_path = _HARNESS_REL
-        generated = [_HARNESS_REL]
+        skipped_reason = _emission_blocker(Path(repo), pragma)
+    if not skipped_reason:
+        harness_dir = audit_core_test_dir(Path(repo))
+        harness_dir.mkdir(parents=True, exist_ok=True)
+        # Pre-0.8 targets get the forge-std stand-in written beside the harness,
+        # the same way `sim_harness` does, so the scaffold is self-sufficient
+        # rather than depending on the invariant suite having run first.
+        if needs_shim(pragma):
+            (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+            generated.append(audit_core_test_rel(Path(repo), SHIM_FILENAME))
+        (harness_dir / _HARNESS_NAME).write_text(source)
+        scaffold_path = harness_rel
+        generated.append(harness_rel)
 
     # Only what could NOT be derived stays a TODO. A blanket four-item list read
     # as "four things still need hand-work" even when three of them had just
@@ -419,7 +533,13 @@ def run_two_instance_harness(
         if i.get("family") == "conservation"
     )
     todos = []
-    if not ctor_types:
+    if not target_rel:
+        todos.append(
+            f"no source file declaring `contract {_safe_ident(target)}` was "
+            f"found under the repo, so the scaffold cannot import it and both "
+            f"instances are left undeployed"
+        )
+    elif not ctor_types:
         todos.append(
             f"check the generated `new {target}()` deploy: no constructor "
             f"signature was found, so both instances deploy with no arguments"
@@ -433,6 +553,17 @@ def run_two_instance_harness(
         todos.append(
             "cross-instance-invariants.json named no target state, so the "
             "conservation invariant is not bound to a real accessor"
+        )
+    elif not asserted:
+        # Bound but still not asserting: the body reads the target's own state
+        # and then compares it against `type(uint256).max`, because one accessor
+        # name is not a solvency bound. Reported rather than silently dropped
+        # from `assertedInvariants`, so the gap is actionable instead of
+        # invisible. (#3712)
+        todos.append(
+            "the conservation body reads the target's bound state but compares "
+            "it against type(uint256).max, which no execution can falsify; "
+            "supply the other side of the bound before treating it as coverage"
         )
     if witnesses:
         # The scenarios are named in the scaffold, not asserted by it: turning
@@ -459,8 +590,9 @@ def run_two_instance_harness(
         else ("runnable" if not todos else "scaffolded")
     )
     note = skipped_reason or (
-        f"{status} two-instance adversarial harness asserting {len(asserted)} "
-        f"cross-instance invariant(s)"
+        f"{status} two-instance adversarial harness carrying "
+        f"{len(scaffolded_ids)} cross-instance invariant(s) into the scaffold, "
+        f"{len(asserted)} of them asserted by a body that can fail"
         + (f" and carrying {len(witnesses)} bridge assume-guarantee mismatch(es) "
            f"as named witness scenario(s)" if witnesses else "")
         + (f"; {len(todos)} wiring gap(s) remain (scaffolded != verified)"
@@ -475,7 +607,11 @@ def run_two_instance_harness(
         srcInstance=chains[0] if len(chains) > 0 else "chain A (eid 1)",
         dstInstance=chains[1] if len(chains) > 1 else "chain B (eid 2)",
         relayerAdversary=list(_ADVERSARY_MODES),
-        assertedInvariants=asserted,
+        # Nothing was scaffolded and nothing is asserted when no file was
+        # written: `--skip-tools` and a blocked emission both used to keep the
+        # full input list. (#3712)
+        scaffoldedInvariants=[] if skipped_reason else scaffolded_ids,
+        assertedInvariants=[] if skipped_reason else asserted,
         scaffoldPath=scaffold_path,
         generatedFiles=generated,
         wiringTodos=todos,
@@ -543,15 +679,81 @@ def harness_violations(
     return out
 
 
-def _target_ctor_types(repo: Path, target: str) -> tuple[str, ...]:
-    """The target's constructor parameter types, for the deploy wiring. (#3321)"""
+def _target_source(repo: Path, target: str) -> tuple[str, tuple[str, ...]]:
+    """The target's source path (repo-relative) and constructor types. (#3321)
+
+    The path is as load-bearing as the types: the scaffold ``new``s the target,
+    which needs it imported into the compilation unit, and #3321 added the
+    ``new`` without the import. (#3712)
+    """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
         _constructor_params,
     )
 
     safe = _safe_ident(target)
-    for _rel, text in gather_sources(Path(repo)):
+    for rel, text in gather_sources(Path(repo)):
         if re.search(rf"\bcontract\s+{re.escape(safe)}\b", text):
-            return tuple(_constructor_params(text, safe))
-    return ()
+            return str(rel), tuple(_constructor_params(text, safe))
+    return "", ()
+
+
+def _target_import_line(repo: Path, target_rel: str, target: str) -> str:
+    """``import {T} from "<path relative to the harness>";``, or ``""``. (#3712)
+
+    The harness lives under the project's Foundry test root, the target under
+    its source root, so the path is relative and depends on where
+    ``foundry.toml`` puts the test root. An empty return means the target could
+    not be located, which the deploy wiring reads as "emit a TODO, not a
+    reference to an undeclared identifier".
+    """
+    if not target_rel:
+        return ""
+    rel = os.path.relpath(
+        Path(repo) / target_rel, audit_core_test_dir(Path(repo)),
+    )
+    rel = Path(rel).as_posix()
+    if not rel.startswith("."):
+        rel = f"./{rel}"
+    return f'import {{{target}}} from "{rel}";'
+
+
+def _emission_blocker(repo: Path, pragma: str) -> str:
+    """Why the scaffold must not be written into *repo*, or ``""``. (#3712)
+
+    The file lands in the target's own test tree and ``forge build`` is
+    all-or-nothing, so one unresolvable import takes down the whole project —
+    its existing tests, the p5 property suite, every hand-written PoC. This
+    module emitted ``pragma ^0.8.19`` and ``forge-std/Test.sol`` unconditionally,
+    so on a ``^0.6.0`` target with no ``lib/`` it wrote a file that could not
+    compile and reported ``status: scaffolded`` over it. Both halves of the
+    environment question are already answered by ``foundry_env`` /
+    ``harness_shim``, which the sibling generators have used since #3278.
+    """
+    if needs_shim(pragma):
+        # Below 0.8 the shim stands in for forge-std and is written beside the
+        # harness. Below 0.6 nothing can: the scaffold declares `struct XMsg` at
+        # file level, which solc only accepts from 0.6.0.
+        if not _admits_060(pragma):
+            return (
+                f"the target's pragma ({pragma}) predates 0.6, and the "
+                f"two-instance scaffold declares a file-level struct, which "
+                f"solc accepts only from 0.6.0. Writing it would fail forge "
+                f"build for the whole repository"
+            )
+        return ""
+    if not forge_std_available(repo):
+        return (
+            "forge-std does not resolve for this project (no lib/forge-std and "
+            "no forge-std remapping), so a scaffold importing forge-std/Test.sol "
+            "would fail forge build for the whole repository"
+        )
+    return ""
+
+
+def _admits_060(pragma: str) -> bool:
+    """True when *pragma* can be satisfied by a compiler at or above 0.6.0."""
+    versions = re.findall(r"(\d+)\.(\d+)(?:\.(\d+))?", pragma or "")
+    if not versions:
+        return True
+    return max((int(a), int(b)) for a, b, _ in versions) >= (0, 6)

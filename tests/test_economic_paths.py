@@ -286,3 +286,50 @@ def test_subcent_net_is_not_profitable():
     )
     assert res["profitableCount"] == 0
     assert all(p["pattern"] != "reentrancy-drain" for p in res["paths"])
+
+
+class TestAnUnavailableFlashLoanBuildsNoFlashLoanPath:
+    """#3760, second copy — capability extraction never read
+    `economics.flashLoanAvailable`.
+
+    The flash-loan capability came from four heuristics (a param key, a
+    substring in value-flow / fingerprint / findings). An operator's explicit
+    `false` is a measurement that no venue will lend against this target, and
+    it lost to the substring: the search still built a flash-loan-funded path
+    and priced its fee. Same missing check as the ledger's flash-loan fee.
+    """
+
+    ECON_FALSE = {"economics": {**_ECON["economics"], "flashLoanAvailable": False}}
+
+    def test_the_capability_is_vetoed(self):
+        ctx = PathContext(config=self.ECON_FALSE, value_flow=_VALUE_FLOW,
+                          findings=_ORACLE_FINDING)
+        caps = extract_capabilities(ctx)
+        assert "flash-loan" not in caps
+        # The rest of the surface is untouched: only the borrow is ruled out.
+        assert "price-move" in caps
+        assert "extract" in caps
+
+    def test_the_veto_is_recorded_not_silent(self):
+        ctx = PathContext(config=self.ECON_FALSE, value_flow=_VALUE_FLOW,
+                          findings=_ORACLE_FINDING)
+        extract_capabilities(ctx)
+        assert any("economics.flashLoanAvailable is false" in lim
+                   for lim in ctx.limitations)
+
+    def test_no_flashloan_funded_path_is_reported(self):
+        res = run_economic_paths(_VALUE_FLOW, None, self.ECON_FALSE,
+                                 _ORACLE_FINDING)
+        assert all(not p["pattern"].startswith("flashloan")
+                   for p in res["paths"])
+
+    def test_an_absent_key_leaves_detection_as_it_was(self):
+        ctx = PathContext(config=_ECON, value_flow=_VALUE_FLOW,
+                          findings=_ORACLE_FINDING)
+        assert "flash-loan" in extract_capabilities(ctx)
+
+    def test_an_explicit_true_leaves_detection_as_it_was(self):
+        ctx = PathContext(
+            config={"economics": {**_ECON["economics"], "flashLoanAvailable": True}},
+            value_flow=_VALUE_FLOW, findings=_ORACLE_FINDING)
+        assert "flash-loan" in extract_capabilities(ctx)

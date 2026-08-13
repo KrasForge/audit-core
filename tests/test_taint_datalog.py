@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from audit_core.models import DfgFact
 from audit_core.phases.p3_automated_triage.taint_datalog import (
@@ -106,8 +108,11 @@ class TestTheDiagnosisBranchesOnTheGraph:
     def test_an_empty_graph_names_the_empty_graph(self):
         note = self._note(0)
         assert "dependency graph is EMPTY" in note
-        assert "compiled 0 contracts" in note
-        assert "not a naming problem" in note
+        # "slither compiled 0 contracts" named only one of the two ways the
+        # printer yields nothing; a tree of flat sources with incompatible
+        # pragmas is the other, and it is not a scope problem either. (#3701)
+        assert "no data-dependency table" in note
+        assert "NOT a naming problem" in note
 
     def test_an_empty_graph_does_not_blame_the_convention(self):
         assert "must be bare" not in self._note(0)
@@ -239,3 +244,204 @@ def test_malformed_sources_degrade_to_empty_facts():
         facts = call_facts_from_sources([("T.sol", junk)])
         assert facts == {"param_of": [], "passes_to": [], "returns_to": []} or all(
             isinstance(v, list) for v in facts.values())
+
+
+# ── one `slither .` is not the only compilation unit (#3701) ────────────────
+
+_TABLE_A = """INFO:Printers:
+Contract Vault
++---------------------+---------------------+
+| Variable            | Dependencies        |
++---------------------+---------------------+
+| Vault.totalAssets   | ['Vault.totalAssets'] |
++---------------------+---------------------+
+
+Function deposit(uint256)
++-------------------+---------------+
+| Variable          | Dependencies  |
++-------------------+---------------+
+| amount            | []            |
+| Vault.totalAssets | ['amount']    |
++-------------------+---------------+
+"""
+
+_TABLE_B = """INFO:Printers:
+Function withdraw(uint256)
++-------------------+---------------+
+| Variable          | Dependencies  |
++-------------------+---------------+
+| shares            | []            |
+| Pool.totalShares  | ['shares']    |
++-------------------+---------------+
+"""
+
+
+class TestAnEmptyWholeProjectGraphFallsBackToPerFile:
+    """`slither .` needs a build system OR one compatible pragma across the
+    tree. A flat folder mixing 0.6.9, 0.6.11 and ^0.8 has neither, so the
+    data-dependency printer emitted NOTHING, every state-variable sink was
+    unmatched, and the run blamed the caller's naming convention. Per source
+    file the same code path recovered an 811-node graph and 14 flows. (#3701)
+    """
+
+    def _tree(self, tmp_path: Path) -> Path:
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "A.sol").write_text(
+            "pragma solidity 0.6.9;\ncontract Vault "
+            "{ uint256 totalAssets; function deposit(uint256 amount) external "
+            "{ totalAssets += amount; } }\n")
+        (tmp_path / "contracts" / "B.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract Pool "
+            "{ uint256 totalShares; function withdraw(uint256 shares) external "
+            "{ totalShares -= shares; } }\n")
+        return tmp_path
+
+    def _stub(self, whole: str):
+        """`slither .` prints *whole*; a named source prints its own table."""
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            named = [str(c) for c in cmd if str(c).endswith(".sol")]
+            out = whole
+            if named:
+                out = _TABLE_A if named[0].endswith("A.sol") else _TABLE_B
+            return SimpleNamespace(stdout=out, stderr="", returncode=0)
+        return _run
+
+    def _analyse(self, tmp_path: Path, whole: str, **kw):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        with patch.object(mod, "run", side_effect=self._stub(whole)), \
+                patch.object(mod, "which", return_value="/usr/bin/slither"):
+            return mod.run_taint_analysis(self._tree(tmp_path), **kw)
+
+    def test_the_graph_is_unioned_from_the_individual_sources(
+        self, tmp_path: Path,
+    ):
+        res = self._analyse(
+            tmp_path, "INFO:Slither:. analyzed (0 contracts)\n",
+            sources=[("amount",), ("shares",)],
+            sinks=[("Vault.totalAssets", "state-write"),
+                   ("Pool.totalShares", "state-write")])
+        assert res["graphSize"] > 0, "the fallback recovered no graph"
+        assert not res.get("unmatchedNames"), res.get("unmatchedNames")
+        assert len(res["flows"]) == 2, res["flows"]
+
+    def test_the_fallback_is_named_in_the_artefact(self, tmp_path: Path):
+        res = self._analyse(
+            tmp_path, "INFO:Slither:. analyzed (0 contracts)\n",
+            sources=[("amount",)],
+            sinks=[("Vault.totalAssets", "state-write")])
+        assert "analysed individually" in res["graphSource"]
+        assert "analysed individually" in res["coverageLimitation"]
+
+    def test_a_working_whole_project_run_never_pays_for_the_fallback(
+        self, tmp_path: Path,
+    ):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        calls: list[list[str]] = []
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return SimpleNamespace(stdout=_TABLE_A, stderr="", returncode=0)
+
+        with patch.object(mod, "run", side_effect=_run), \
+                patch.object(mod, "which", return_value="/usr/bin/slither"):
+            res = mod.run_taint_analysis(
+                self._tree(tmp_path), sources=[("amount",)],
+                sinks=[("Vault.totalAssets", "state-write")])
+        assert res["graphSource"] == "slither . --print data-dependency"
+        assert not [c for c in calls if any(x.endswith(".sol") for x in c)]
+
+
+class TestAnEmptyGraphIsNotBlamedOnTheCallersNaming:
+    """`graphSize` existed for exactly this branch (#3516) and could not fire:
+    it counted the AST-derived `param_of` names too, and those need no
+    compiler, so an EMPTY Slither graph still measured in the hundreds. (#3701)
+    """
+
+    def test_the_graph_size_counts_the_dependency_graph_alone(
+        self, tmp_path: Path,
+    ):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "A.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract V { uint256 s; "
+            "function f(uint256 amount) external { s = amount; } }\n")
+
+        def _nothing(cmd, cwd=None, timeout=600, **kwargs):
+            return SimpleNamespace(
+                stdout="INFO:Slither:. analyzed (0 contracts)\n",
+                stderr="", returncode=0)
+
+        with patch.object(mod, "run", side_effect=_nothing), \
+                patch.object(mod, "which", return_value="/usr/bin/slither"):
+            res = mod.run_taint_analysis(
+                tmp_path, sources=[("amount",)], sinks=[("V.s", "state-write")])
+
+        # `param_of` supplies `V.f:amount` with no compiler at all, and that is
+        # what used to make the empty graph look populated.
+        assert res["interproceduralFacts"]["paramOf"] > 0
+        assert res["graphSize"] == 0
+        assert res["graphSample"] == []
+
+    def test_the_message_stops_blaming_the_convention(self):
+        from audit_core.phases.p3_automated_triage.taint_datalog import (
+            unmatched_name_note,
+        )
+
+        note = unmatched_name_note([], ["V.s"], 0, [])
+        assert "NOT a naming problem" in note
+        assert "must be bare" not in note
+
+    def test_a_populated_graph_still_gets_the_convention(self):
+        from audit_core.phases.p3_automated_triage.taint_datalog import (
+            unmatched_name_note,
+        )
+
+        note = unmatched_name_note([], ["V.typo"], 12, ["V.f:amount"])
+        assert "TWO naming forms" in note
+        assert "V.f:amount" in note
+
+
+class TestTheGraphEvidenceReachesTheArtefact:
+    """A caller cannot tell a naming mistake from an empty graph without the
+    three fields `run_taint_analysis` computes — and `run_taint_scan` dropped
+    all three on the floor, so `taint.json` carried the accusation without the
+    evidence. (#3701)"""
+
+    def test_taint_scan_keeps_the_graph_evidence(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        raw = {
+            "tool": "slither (data-dependency)", "ran": True,
+            "skippedReason": "", "flows": [],
+            "graphSize": 0, "graphSample": [], "graphSource": "per-file union",
+            "unmatchedNames": {"sources": [], "sinks": ["V.s"]},
+            "coverageLimitation": "the graph is EMPTY",
+        }
+        with patch.object(mod, "run_taint_analysis", return_value=raw):
+            scan = mod.run_taint_scan(
+                tmp_path, sinks=[("V.s", "state-write")], derive_default=False)
+
+        assert scan.graphSize == 0
+        assert scan.graphSource == "per-file union"
+        assert scan.unmatchedNames == {"sources": [], "sinks": ["V.s"]}
+        assert scan.coverageLimitation == "the graph is EMPTY"
+
+
+def test_the_convention_no_longer_denies_a_form_it_emits() -> None:
+    """The text asserted "There is no `Contract.function:var` form" while its
+    own graph sample was full of them, and `_expand_against_graph` matches one
+    exactly when supplied. (#3701)"""
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        _expand_against_graph,
+    )
+    from audit_core.phases.p3_automated_triage.taint_default_spec import (
+        SPEC_CONVENTION,
+    )
+
+    assert "There is no `Contract.function:var` form" not in SPEC_CONVENTION
+    facts, unmatched = _expand_against_graph(
+        [("V.f:amount",)], {"V.f:amount", "V.f:V.s"})
+    assert facts == [("V.f:amount",)] and not unmatched

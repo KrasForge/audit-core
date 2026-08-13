@@ -97,6 +97,57 @@ _POLICY_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A *definitional* line — ``**Bonus Multiplier** = Math.min(100000, ((MyRatio *
+# 10000) / (Global Ratio)) + 10000)`` — is the most checkable policy a protocol
+# can publish, and the signal gate above cannot see one: every alternative in it
+# is an English modal, verb or preposition, and a formula line has no verb. So
+# the "distributive/quantitative claim" this producer says it reconstructs was
+# reachable only through prose *about* a quantity, never through the quantity's
+# own published definition. On the Datamine white-paper the whole reward system
+# is five such lines and not one reached the catalog, leaving the p4
+# spec-conformance lane nothing to diff the reward math against — while the
+# implementation's additive bonus floor sat 10000x below the published one.
+# Kept deliberately tight so general prose matching is untouched: a short label,
+# an ``=``, a right-hand side that actually computes (a digit or an arithmetic
+# operator), and a named value quantity. A README's ``Set FOO = bar`` has
+# neither of the last two. (#3722)
+_FORMULA_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:#{1,6}\s+)?[*_`]{0,2}\s*"
+    r"(?P<label>[A-Za-z][\w .'\-/()]{0,59}?)\s*[*_`]{0,2}\s*"
+    r"=\s*(?P<expr>[^=].*[\d+*/%()\-].*)$"
+)
+
+# The quantity a formula has to name before it counts as a policy, and the
+# subset of those that make it reward-basis.
+_FORMULA_QUANTITY_RE = re.compile(
+    r"\b(?:reward|ratio|multiplier|bonus|rate|apr|apy|yield|emission|fee|"
+    r"share|price|amount|supply|balance|weight|interest|principal|payout|"
+    r"collateral|debt|penalt\w*|mint\w*|unminted|burn\w*|lock\w*|stak\w*)\b",
+    re.IGNORECASE,
+)
+# A doc's fenced code blocks are full of assignment statements
+# (``globalBurnedAmount = globalBurnedAmount.add(amount);``) that fit the
+# formula shape exactly and are not policy statements — they are the
+# implementation, which is the thing the policy gets diffed *against*. On the
+# Datamine docs 11 of them came in alongside the 5 real formulas before this
+# filter, which is the noise the formula gate exists not to add. Rejecting a
+# statement terminator, a type declaration and a compound/comparison operator
+# removes all 11 and keeps all 5: a published formula ends at its expression.
+# (#3722)
+_CODE_LINE_RE = re.compile(
+    r"[;{},]\s*$"
+    r"|^\s*(?:uint\d*|int\d*|address|bool|bytes\d*|string|mapping|struct|enum"
+    r"|var|let|const|public|private|internal|external|memory|storage)\b"
+    r"|(?:==|=>|\+=|-=|\*=|/=|//|/\*)",
+    re.IGNORECASE,
+)
+
+_REWARD_QUANTITY_RE = re.compile(
+    r"\b(?:reward|ratio|multiplier|bonus|rate|apr|apy|yield|emission"
+    r"|mint\w*|unminted)\b",
+    re.IGNORECASE,
+)
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # NatSpec tag lines whose prose states behaviour (skip @param/@return name noise
 # only when they carry no policy signal — handled by the signal gate downstream).
@@ -214,6 +265,24 @@ def _extract_comment_policies(sources: list[tuple[str, str]]) -> list[ExpectedPo
     return out
 
 
+def _formula_policy(sentence: str) -> tuple[str, bool] | None:
+    """(category, valueAffecting) when *sentence* is a published formula line.
+
+    ``None`` when it is not one, so the caller falls back to the prose gate. A
+    formula that defines a named value quantity is value-affecting by
+    construction: the reason to extract it at all is that its constants and its
+    input quantities can differ from the ones in the code. (#3722)
+    """
+    if not _FORMULA_LINE_RE.match(sentence):
+        return None
+    if _CODE_LINE_RE.search(sentence) or not _FORMULA_QUANTITY_RE.search(sentence):
+        return None
+    cat, _ = _categorise(sentence)
+    if cat == "behavioral" and _REWARD_QUANTITY_RE.search(sentence):
+        cat = "reward-basis"
+    return cat, True
+
+
 def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
     """Project-level policy sentences from README / spec prose."""
     out: list[ExpectedPolicy] = []
@@ -221,13 +290,17 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
     for sent in _split_sentences(doc_text):
         if len(sent) < 20 or len(sent) > 300:
             continue
-        if not _POLICY_SIGNAL_RE.search(sent):
+        formula = _formula_policy(sent)
+        if formula is None and not _POLICY_SIGNAL_RE.search(sent):
             continue
-        cat, value_affecting = _categorise(sent)
-        # Doc prose is noisy; keep only value-affecting policy sentences so the
-        # catalog stays diff-worthy rather than echoing the whole README.
-        if not value_affecting:
-            continue
+        if formula is not None:
+            cat = formula[0]
+        else:
+            cat, value_affecting = _categorise(sent)
+            # Doc prose is noisy; keep only value-affecting policy sentences so
+            # the catalog stays diff-worthy rather than echoing the whole README.
+            if not value_affecting:
+                continue
         key = sent.lower()
         if key in seen:
             continue
@@ -239,6 +312,11 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
             category=cat,
             valueAffecting=True,
             checkHint=(
+                "diff this published formula against the expression that "
+                "implements it, constant by constant and input by input. A "
+                "constant an order of magnitude off, or a different input "
+                "quantity, is the bug."
+                if formula is not None else
                 "locate the code path that implements this documented rule and "
                 "confirm it matches. Docs can be aspirational, so verify."
             ),

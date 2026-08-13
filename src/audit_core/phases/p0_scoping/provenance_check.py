@@ -706,6 +706,32 @@ def parse_diffyscan(raw: str) -> tuple[str, str]:
     )
 
 
+#: diffyscan colours its log lines, so the reason lifted out of its output has
+#: to have the SGR escapes removed before it goes into an artefact string an
+#: auditor reads.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def diffyscan_failure_reason(raw: str, returncode: int) -> str:
+    """One-line reason a diffyscan run produced no comparison. Pure. (#3697)
+
+    Lives here beside :data:`_DIFFYSCAN_MATCH` so both phases that drive the
+    binary read its output through one vocabulary. The last ``error``/``usage``
+    line is preferred over the last line outright: diffyscan fails through a
+    Python traceback, whose final line is sometimes a bare source frame rather
+    than the sentence naming what was missing.
+    """
+    text = _ANSI_RE.sub("", raw or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return f"exited {returncode} with no output"
+    for line in reversed(lines):
+        low = line.lower()
+        if "error" in low or low.startswith("usage:"):
+            return f"exited {returncode}: {line[:200]}"
+    return f"exited {returncode}: {lines[-1][:200]}"
+
+
 # ── local build-artefact lookup (I/O) ───────────────────────────────────────
 
 
@@ -790,12 +816,29 @@ def _run_diffyscan_p0(
     except OSError as exc:
         return "undetermined", f"diffyscan config could not be written ({exc})"
     try:
+        # The config is a POSITIONAL path ("Path to config or directory with
+        # configs"), never a ``--config`` flag: no released diffyscan has that
+        # option, so every invocation exited on ``unrecognized arguments:
+        # --config`` and answered p0's ground-truth question with nothing.
+        # ``--yes`` keeps it from blocking on "Press Enter to proceed" when the
+        # phase is driven from a terminal, where stdin IS interactive. (#3697)
         result = _run(
-            ["diffyscan", "--config", config_path], cwd=repo, timeout=120,
+            ["diffyscan", "--yes", config_path], cwd=repo, timeout=120,
         )
         raw = (result.stdout or "") + (result.stderr or "")
         save_raw(output_dir, f"diffyscan-p0-{_slug_addr(address)}", raw)
-        return parse_diffyscan(raw)
+        verdict, evidence = parse_diffyscan(raw)
+        # A non-zero exit is NOT read as "did not run": diffyscan exits non-zero
+        # on a real mismatch too (``fail_on_bytecode_comparison_error``), and
+        # suppressing that would drop the loud verdict this phase exists for.
+        # Only an undetermined parse is re-explained, and then the exit status
+        # is what tells "no verdict in the output" from "never got that far".
+        if verdict == "undetermined" and result.returncode != 0:
+            evidence = (
+                "diffyscan did not run to completion, so it compared nothing: "
+                + diffyscan_failure_reason(raw, result.returncode)
+            )
+        return verdict, evidence
     finally:
         Path(config_path).unlink(missing_ok=True)
 
