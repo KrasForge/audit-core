@@ -4662,6 +4662,7 @@ def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
 
 
 def _cmd_scan_all(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
     from audit_core.phases.p3_automated_triage.scan_all import (
         fold_into_static_analysis,
         scan_repo,
@@ -4675,7 +4676,12 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo), repo))
+    # The engagement's scope, read beside the artefact this writes. The 64
+    # detectors used to be handed the whole `contracts/` tree, so they scanned
+    # the contracts scope.json excludes and `_emit`'s post-filter -- the last
+    # line of defence -- could not see them either. (#3723)
+    _emit(sa_path, fold_into_static_analysis(
+        existing, scan_repo(repo, scope_beside(sa_path)), repo))
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
@@ -6076,6 +6082,10 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         candidates=candidates or None,
         output_dir=output_dir,
         framework=args.framework,
+        # The target tree is what makes an edge falsifiable: without it every
+        # atom is a word out of auditor prose. (#3693)
+        repo=repo,
+        scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6101,7 +6111,9 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
         args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
     )
     result = run_optimal_exploit_chains(
-        validated or None, candidates=candidates or None, max_steps=args.max_steps)
+        validated or None, candidates=candidates or None, max_steps=args.max_steps,
+        # Typed atoms come from the target's own identifiers (#3694, #3697).
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -6413,7 +6425,8 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
     )
     proposals = _load_required_json(args.proposals, "author-field proposals")
     result = apply_author_field_proposals(
-        validated or {}, proposals or [], output_dir=p6_dir,
+        validated or {}, proposals or [],
+        replace=bool(getattr(args, "replace", False)), output_dir=p6_dir,
     )
     _emit(p6_dir / "author-field-proposals.json", result["apply"],
           markdown=getattr(args, "markdown", False))
@@ -6632,6 +6645,7 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
     )
+    p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
@@ -6641,7 +6655,17 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     None, "triaged-findings.json")
     tr = _load_json(args.test_results, p5_dir / "test-results.json",
                     None, "test-results.json")
-    result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {}, output_dir=p6_dir)
+    # The p4 half of the same question, and the ONLY source of the
+    # `single-lane-high` task kind. The MCP `prepare_refutations` passed it and
+    # this subcommand did not, so the mirrored CLI call — the one a mid-run
+    # framework fix is REQUIRED to use, because the MCP server holds pre-fix
+    # modules — silently rewrote refutation-tasks.json without a single one of
+    # them. Regenerating an invalidated artefact deleted it instead. (#3757)
+    lc = _load_json(getattr(args, "lane_convergence", None),
+                    p4_dir / "lane-convergence.json", None,
+                    "lane-convergence.json")
+    result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
+                                      lane_convergence=lc, output_dir=p6_dir)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -8667,6 +8691,9 @@ def _make_scan_handler(
     """Build the handler for a uniform Phase-3.1 scanner (see _SCAN_SPECS)."""
     def _handler(args: argparse.Namespace) -> None:
         import importlib
+        import inspect
+
+        from audit_core.phases.p3_automated_triage._sa_merge import scope_beside
         mod = importlib.import_module(module)
         repo: Path = args.repo.resolve()
         if not repo.is_dir():
@@ -8678,8 +8705,21 @@ def _make_scan_handler(
         hook = getattr(mod, "coverage_limitation_for", None)
         if callable(hook):
             limitation = str(hook(repo) or "")
+        # A detector that can honour the engagement's scope is handed it, the
+        # same test the MCP registrar applies, so the two surfaces stay in
+        # step. No module in _SCAN_SPECS takes the parameter yet -- `scan_all`,
+        # which does, has its own handler. (#3723)
+        output_dir = (
+            args.output_dir.resolve() if args.output_dir
+            else default_output_dir(repo)
+        )
+        sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
+        findings = (
+            mod.scan_repo(repo, scope_beside(sa_path))
+            if "scope" in inspect.signature(mod.scan_repo).parameters
+            else mod.scan_repo(repo))
         _fold_scan_into_static_analysis(
-            args, mod.scan_repo(repo), label, limitation=limitation)
+            args, findings, label, limitation=limitation)
     return _handler
 
 
@@ -11100,8 +11140,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                            "(default: <output>/p5_dynamic_analysis)")
     p_is.add_argument("--target-type", type=str, default="", dest="target_type",
                       help="Solidity type of the contract under test")
-    p_is.add_argument("--pragma", type=str, default="^0.8.0",
-                      help="pragma for the emitted harnesses")
+    # Default empty, NOT "^0.8.0": the literal made the CLI override the
+    # target's own pragma on every run, so a ^0.6.0 target got five generated
+    # files it could not compile. Empty means "read it off the target". (#3728)
+    p_is.add_argument("--pragma", type=str, default="",
+                      help="pragma for the emitted harnesses "
+                           "(default: read from the target's sources)")
     p_is.add_argument("--test-dir", type=Path, default=None, dest="test_dir",
                       help="Where to write harnesses (default: <repo>/test/audit-core)")
     p_is.add_argument(
@@ -11943,7 +11987,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "author-fields-apply",
         aliases=["afa"],
         help="Phase 6C: apply agent-drafted author fields into "
-             "validated-findings.json (fill-empty-only)",
+             "validated-findings.json (fill-empty-only unless --replace)",
     )
     p_afa.add_argument("repo", type=Path, help="Path to the target repository")
     p_afa.add_argument(
@@ -11953,6 +11997,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afa.add_argument(
         "--validated-findings", type=Path, default=None, dest="validated_findings",
     )
+    p_afa.add_argument(
+        "--replace", action="store_true", dest="replace",
+        help="overwrite an author field already filled (the prior value is kept "
+             "in the receipt); off by default, since the authored value is the "
+             "accountable version")
     p_afa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_afa.add_argument(
         "--output-dir", type=Path, default=None,
@@ -12138,6 +12187,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                         dest="triaged_findings")
     p_refp.add_argument("--test-results", type=Path, default=None,
                         dest="test_results")
+    p_refp.add_argument("--lane-convergence", type=Path, default=None,
+                        dest="lane_convergence",
+                        help="p4 lane-convergence.json (default: the one in "
+                             "the run's p4_manual_review/)")
     p_refp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_refp.add_argument("--output-dir", type=Path, default=None,
                         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})")

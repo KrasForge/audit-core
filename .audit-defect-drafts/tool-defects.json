@@ -1,0 +1,35 @@
+{
+  "defects": [
+    {
+      "tool": "test_workspace",
+      "phase": "p5",
+      "symptom": "5B.1 handler scaffolding produced 10 handlerScaffolds with 0 wired actions between them: every handlerScaffolds[].functions was [] and every generated Handler_*.t.sol contained handler functions whose bodies were two comment lines and a `// TODO`. Any Foundry/Echidna/Medusa campaign built on them searches an empty action space and reports 0 violations, which is indistinguishable from a clean run. Separately, 3 of the 10 scaffolds targeted things that are not contracts: `artifacts/contracts/*.sol` (Hardhat build output) and `trust-boundaries`.",
+      "diagnosis": "Two independent mechanisms in `run_handler_scaffolding` / `generate_handler_scaffold` (src/audit_core/phases/p5_dynamic_analysis/semi_automated_testing.py). (1) The action space was built only from `abi = contract.get(\"abi\") or contract.get(\"recoveredABI\") or abi_by_name.get(name)` \u2014 i.e. from `fingerprint.abiFingerprints`, which is populated only by on-chain ABI recovery. An `attack-surface.json` entry is {target, priority, rationale, entryFunctions} and carries no ABI, so on every source-only audit `_extract_functions_from_abi([])` returned [] and `{handlers}` was empty; the producer never read the target's own Solidity at all. (2) Even with an ABI, `_HANDLER_FN_TEMPLATE`'s body was `// TODO: tune bound() ranges` + the signature as a comment, so the emitted function called nothing \u2014 the action space was empty by construction on every target, ABI or not. (3) The `target` string was used verbatim as a contract name with no check that it resolves to a Solidity source file, so a build-output path and the non-path label `trust-boundaries` each got a scaffold file whose emptiness was indistinguishable from an unrecovered ABI. Fix: resolve each attack-surface target to a real source (rejecting build-output/vendored dirs and unresolvable labels with a recorded reason), derive the ABI-shaped surface from that source via the existing `extract_entry_points` in invariant_harness.py (new `abi_entries_from_source`, no second parser), and emit actions that declare a standalone interface to the target and actually call it under `vm.prank` with bounded amounts, try/catch and call/revert ghost counters. Adds the moves that are not in the target's ABI \u2014 an unsolicited ERC-20 transfer in and a bare ETH send \u2014 by construction where the target's shape admits them, and names every absent move and every untypeable entry point with its reason instead of leaving the absence unmarked.",
+      "verdict": "framework-defect",
+      "filesChanged": [
+        "src/audit_core/phases/p5_dynamic_analysis/semi_automated_testing.py",
+        "src/audit_core/phases/p5_dynamic_analysis/invariant_harness.py",
+        "src/audit_core/models.py",
+        "src/audit_core/json/p5_dynamic_analysis/test-workspace.json",
+        "tests/test_semi_automated_testing.py",
+        "tests/test_harness_handler.py"
+      ],
+      "regressionTest": "tests/test_semi_automated_testing.py::TestHandlersDriveTheTarget3717 (6), ::TestNonContractTargetsAreRejected3717 (3), ::TestActionCoverageIsReported3717 (3), ::TestReservedParameterNamesDoNotCollide3717 (2), ::TestAdversarialMoveDetection3717 (4), ::TestNoHarnessForANonContract3717 (1); tests/test_harness_handler.py source-surface tests (4)",
+      "rerun": "not-rerun",
+      "artifactsInvalidated": [
+        "p5_dynamic_analysis/test-workspace.json",
+        "p5_dynamic_analysis/handlers/*.t.sol",
+        "p5_dynamic_analysis/invariant-harnesses/*.t.sol",
+        "p5_dynamic_analysis/raw/test-workspace-summary.txt"
+      ],
+      "revBefore": "a3fb4ffb",
+      "revAfter": "a3fb4ffb",
+      "serverRestartRequired": true,
+      "rerunVia": "",
+      "reportedBy": "dynamic-analyst (TCG-VAULT run), via tool-debugger",
+      "at": "2026-08-12T14:51:09+00:00",
+      "rerunAt": "",
+      "rerunEvidence": ""
+    }
+  ]
+}

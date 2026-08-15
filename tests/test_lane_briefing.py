@@ -157,6 +157,54 @@ class TestStructuralFacts:
         assert "multi-path-payout" not in _kinds(_facts(src))
 
 
+class TestTheCalleeIsActuallyCallerChosen:
+    """`attacker-controlled-call` may only fire on an address the CALLER picks.
+
+    Two ways it fired on addresses no caller can pick, both on the Datamine
+    flattened-token target, where 13 of 20 facts in the class were wrong (#3755).
+    """
+
+    FIXED = """
+    contract Vault {
+      IERC777 immutable private _token;
+      address private constant FACTORY = 0xf1D7CC64Fb4452F05c498126312eBE29f30Fbcf9;
+      address private constant ROUTER = 0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24;
+      function unlock(uint256 a) public { IERC777(_token).send(msg.sender, a, ""); }
+      function zap(uint256 a) public { IUniswapV2Factory(FACTORY).getPair(a); }
+      function swap(uint256 a) public { IUniswapV2Router(ROUTER).swapExact(a); }
+      function fulfill(address callTo, uint256 a) external { IHelper(callTo).addFunds(a); }
+    }
+    """
+
+    def _targets(self, src: str) -> set[str]:
+        return {
+            f.subject for f in extract_structural_facts([(TM, src)])
+            if f.kind == "attacker-controlled-call"
+        }
+
+    def test_a_hint_word_inside_an_identifier_is_not_a_hint(self) -> None:
+        """`to` is a substring of `_token`, and `_token` is not caller-chosen."""
+        assert not [s for s in self._targets(self.FIXED) if "_token" in s]
+
+    def test_a_constant_callee_is_not_caller_chosen(self) -> None:
+        """`ROUTER` matches the `router` hint and is a compile-time literal."""
+        targets = self._targets(self.FIXED)
+        assert not [s for s in targets if "ROUTER" in s or "FACTORY" in s]
+
+    def test_the_connext_shape_still_fires(self) -> None:
+        """The fact this class exists for: `IFulfillHelper(callTo).addFunds`."""
+        assert [s for s in self._targets(self.FIXED) if "callTo" in s]
+
+    def test_a_parameter_named_after_a_constant_is_still_caller_chosen(self) -> None:
+        src = """
+        contract A {
+          address private constant router = 0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24;
+          function go(address router, uint256 a) external { IRouter(router).swap(a); }
+        }
+        """
+        assert self._targets(src)
+
+
 class TestLeadRouting:
     def test_accounting_lane_gets_the_asset_id_lead(self) -> None:
         """The exact lead that found C-01, generated rather than typed."""

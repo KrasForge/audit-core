@@ -1,9 +1,14 @@
 """
 Phase 0.8 — Rules of Engagement & Legal Logistics
 
-Captures the legal/access framework for a *private* engagement (NDA, disclosure
-policy, safe harbor, testnet-vs-mainnet permission, RPC/infra access) and gates
+Captures the legal/access framework for an engagement (NDA, disclosure policy,
+safe harbor, testnet-vs-mainnet permission, RPC/infra access) and gates
 technical work on it. Emits ``engagement-terms.json``.
+
+Written for the private-client shape, but a public program (a bug bounty or an
+audit contest) runs through the same capture and has no NDA to sign, so the NDA
+blocker is conditional on the engagement class the same way safe harbor is
+conditional on mainnet writes.
 
 The capture itself is human-supplied (fill at kickoff); this module builds the
 structured scaffold seeded from scope, merges any supplied answers, and computes
@@ -128,6 +133,54 @@ def _merge(obj: object, data: dict, rejections: list[str] | None = None) -> list
     return out
 
 
+#: ``scope.engagement.type`` values that name a PUBLIC program — one whose
+#: findings are submitted through a public platform, whose scope is published,
+#: and which therefore has no NDA to sign. Matched after lowercasing and folding
+#: ``-``/space to ``_``, so "bug bounty" and "bug-bounty" both land here.
+_PUBLIC_ENGAGEMENT_TYPES = frozenset({
+    "bug_bounty", "bounty", "public_bounty", "contest", "audit_contest",
+    "competition", "public",
+})
+
+#: ``scope.engagement.platform`` slugs (the ones `detect_platform` emits) that
+#: are public programs. "private" is deliberately absent — it is the one slug in
+#: `PLATFORM_ALIASES` that names a client engagement, where the NDA blocker is
+#: correct and load-bearing.
+_PUBLIC_PLATFORMS = frozenset({
+    "code4rena", "cantina", "codehawks", "sherlock", "immunefi",
+    "hackenproof", "hats", "secure3",
+})
+
+
+def _norm_engagement_word(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _public_program(scope: dict) -> str:
+    """Name the public-program signal in *scope*, or ``""`` for a private one.
+
+    Returns the human-readable reason ("engagement.type=bug_bounty") so the
+    waiver can be written into the artefact rather than applied invisibly.
+    """
+    eng = _as_dict(scope.get("engagement"))
+    etype = _norm_engagement_word(eng.get("type"))
+    if etype in _PUBLIC_ENGAGEMENT_TYPES:
+        return f"engagement.type={etype}"
+    platform = _norm_engagement_word(eng.get("platform"))
+    if platform in _PUBLIC_PLATFORMS:
+        return f"engagement.platform={platform}"
+    # `engagement_source` writes the detected slug into `source.platform` and
+    # only back-fills `engagement.platform` when that key is unset, so a scope
+    # assembled by another path can carry the signal in `source` alone.
+    src_platform = _norm_engagement_word(
+        _as_dict(scope.get("source")).get("platform"))
+    if src_platform in _PUBLIC_PLATFORMS:
+        return f"source.platform={src_platform}"
+    return ""
+
+
 def compute_roe_gate(terms: EngagementTerms) -> tuple[str, list[str]]:
     """Return (gate, blockingGaps). Gate is 'pass' only when nothing blocks.
 
@@ -139,7 +192,11 @@ def compute_roe_gate(terms: EngagementTerms) -> tuple[str, list[str]]:
     if not terms.signedBeforeTechnicalWork:
         gaps.append("terms not signed before technical work "
                     "(signedBeforeTechnicalWork=false)")
-    if not terms.nda.signed:
+    # The NDA is only a blocker where one exists to sign. A public bug bounty
+    # or audit contest has none by construction, so an unconditional check made
+    # this gate unsatisfiable for that entire engagement class — see
+    # `EngagementTerms.ndaRequired` and `_public_program`. (#3697)
+    if terms.ndaRequired and not terms.nda.signed:
         gaps.append("NDA not signed")
     if not terms.disclosure.policy:
         gaps.append("disclosure policy not captured "
@@ -187,6 +244,12 @@ def run_engagement_terms(
         if contact and contact not in terms.authorizedContacts:
             terms.authorizedContacts.append(contact)
 
+    # Seed the NDA requirement from the engagement class BEFORE the merge, so an
+    # explicit `ndaRequired` in the supplied answers still wins over detection.
+    public_signal = _public_program(scope)
+    if public_signal:
+        terms.ndaRequired = False
+
     # Merge any supplied answers (from --input engagement-terms.json).
     rejections = _merge(terms, _as_dict(terms_input))
 
@@ -197,6 +260,16 @@ def run_engagement_terms(
     if rejections:
         terms.blockingGaps = terms.blockingGaps + rejections
         terms.roeGate = "fail"
+
+    # Say in the artefact that the NDA blocker was waived and why. A waiver
+    # applied invisibly reads, later, as an engagement that had an NDA — the
+    # point is that it demonstrably had none. `nda.signed` is left alone. (#3697)
+    if not terms.ndaRequired and not terms.nda.signed:
+        reason = public_signal or "ndaRequired=false in the supplied terms"
+        waiver = (f"no NDA applies to this engagement ({reason}); the NDA "
+                  f"blocker is waived and nda.signed stays false")
+        terms.notes = f"{terms.notes}; {waiver}" if terms.notes else waiver
+        _log(f"NDA blocker waived: {reason}")
 
     # Schedule note from effort estimate (drives the window clause).
     if effort.get("calendarDaysNeeded"):

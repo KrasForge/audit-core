@@ -901,6 +901,12 @@ def run_gas_dos_testing(
             + ", so the generated harness is not part of that build"
         )
 
+    # Zero hotspots because no file was in scope reads exactly like zero
+    # hotspots across a clean tree. Say which. (#3698)
+    blind = selection.empty_selection_note("The 0-hotspot result stands only")
+    if blind:
+        notes = f"{blind} {notes}"
+
     result = GasDosResults(
         status=status,
         toolInvoked=tool_invoked,

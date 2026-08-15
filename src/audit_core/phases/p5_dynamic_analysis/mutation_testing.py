@@ -33,6 +33,8 @@ Mutation operators applied by the static planner:
 - ``LOR``          logical-operator replacement (``&&``↔``||``)
 - ``guard-removal``  deletion of a ``require(...)`` / ``assert(...)`` guard
 - ``literal-flip``   boolean-literal flip (``true``↔``false``)
+- ``LVR``          literal-value replacement on a NUMERIC literal (``n``→``0``,
+  ``0``→``1``)
 """
 
 from __future__ import annotations
@@ -89,7 +91,7 @@ _ENGINE_SUBCOMMANDS: dict[str, list[str]] = {
     "universalmutator": [],
 }
 
-_OPERATORS = ["AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"]
+_OPERATORS = ["AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip", "LVR"]
 
 # Per-file mutant cap so a large file cannot swamp the plan; the drop count is
 # always reported (never a silent truncation).
@@ -130,12 +132,37 @@ _LOR = {"&&": "||", "||": "&&"}
 _GUARD_RE = re.compile(r"^\s*(require|assert)\s*\(")
 _BOOL_RE = re.compile(r"\b(true|false)\b")
 
+# Numeric literals, for LVR. `literal-flip` only ever flipped `true`/`false`, so
+# NO operator in the vocabulary could touch a numeric constant and a line like
+# `uint256 private constant _percentBurnMultiplier = 1;` generated no mutant at
+# all — a wrong constant was structurally unscoreable, on a plan the module
+# docstring calls "the set of candidate mutants a proper engine would generate"
+# while gambit (LVR) and universalmutator, two of the three engines this pass
+# detects, both replace numeric literals. Boolean flips stay under
+# `literal-flip`: the name means what it does, so numeric replacement is its own
+# operator rather than a silent widening. (#3697)
+#
+# The lookarounds keep this to real literals: a digit run touching a word char
+# on either side is part of an identifier or a type (`uint256`, `bytes32`, the
+# `1F` of `0x1F`), and one touching a `.` is a fixed-point literal we do not
+# mutate. `1_000_000` and `1e18` match whole, so the patch never splits them.
+_NUM_RE = re.compile(r"(?<![\w.$])(\d[\d_]*(?:[eE]\d+)?)(?![\w.$])")
+
 # Lines we never mutate: comments, pragmas, imports, blank.
 _SKIP_LINE_RE = re.compile(r"^\s*(//|/\*|\*|pragma\b|import\b|@|$)")
 
 
 def _snippet(line: str) -> str:
     return line.strip()[:160]
+
+
+def _lvr_replacement(token: str) -> str:
+    """The replacement for a numeric literal: ``0``, or ``1`` when it is already
+    zero. One mutant per literal, deterministically, because each mutant costs a
+    full ``forge test``; zeroing the constant is the single highest-signal choice
+    (it is what "no test constrains this number" looks like)."""
+    base = token.replace("_", "").lower().split("e")[0]
+    return "1" if base.strip("0") == "" else "0"
 
 
 def _strip_noncode(line: str) -> str:
@@ -266,6 +293,26 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
             original=lit, mutated="false" if lit == "true" else "true",
             snippet=stripped_snip,
         ))
+
+    # LVR: first numeric literal that `applied_mutant` can patch FAITHFULLY.
+    # That qualifier is the whole of the loop. The campaign patches a mutant
+    # with `line.replace(original, mutated, 1)`, i.e. the first occurrence of
+    # the token text anywhere in the raw line, so a literal whose digits also
+    # occur earlier — `uint256 x = 256;`, or a `7` inside a string literal that
+    # `_strip_noncode` blanked out of `code` but not out of the file — would be
+    # patched in the WRONG span, and the resulting compile error would score as
+    # a killed mutant. `code` is column-preserving, so an unambiguous literal is
+    # exactly one whose match offset equals its first offset in the raw line;
+    # anything else is skipped rather than mutated wrongly. (#3697)
+    for nm in _NUM_RE.finditer(code):
+        tok = nm.group(1)
+        if line.find(tok) != nm.start():
+            continue
+        out.append(Mutant(
+            file=rel, line=lineno, operator="LVR",
+            original=tok, mutated=_lvr_replacement(tok), snippet=stripped_snip,
+        ))
+        break
 
     return out
 
@@ -814,6 +861,12 @@ def run_mutation_testing(
             f"per-file cap, in line order. Adequacy is measured against the "
             f"{len(mutants)} that remain"
         )
+
+    # A plan with no mutants because the scope needles matched no file reads
+    # exactly like a plan with nothing worth mutating. Say which. (#3698)
+    blind = selection.empty_selection_note("The mutation plan is empty")
+    if blind:
+        notes = f"{blind} {notes}"
 
     result = MutationResults(
         engine=engine,

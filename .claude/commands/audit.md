@@ -20,6 +20,100 @@ Any single phase can also be run on its own via its command: `/scope` (0), `/fin
 
 ## How to run
 
+**No verdicts until the run is done, and no hypothesis testing before Phase 4.**
+The orchestrator's job through Phases 0-3 is to *establish* — scope, provenance,
+the system map, the threat model, the detector surface — not to *decide*. A
+finding is not graded, refuted, downgraded or declared "not Critical" until the
+phases whose job that is have run: Phase 4 hunts, Phase 5 tests, Phase 6 proves
+with a PoC, Phase 7 calibrates severity. Pronouncing a verdict earlier is wrong
+twice over. It pre-empts a phase that has not run, and it *anchors* the lanes:
+a lead told "I already refuted this" will not re-derive it, so a premature
+refutation propagates instead of being checked.
+
+Concretely, while running Phases 0-3:
+
+- **Record hypotheses, do not resolve them.** Write leads down with their
+  mechanism and what would confirm or kill them, and carry them into Phase 4 as
+  open questions. "Needs a PoC" is the correct state for a lead leaving Phase 3.
+- **Do not build one-off exploit tests to settle a lead early.** PoC work belongs
+  to Phase 6, driven by what Phases 4-5 confirm. Building the *harness* early is
+  fine and encouraged — it is infrastructure, not adjudication. Running attack
+  scenarios in it is not.
+- **Do not report severity to the user mid-run** ("not Critical", "would not
+  clear triage", "likely a duplicate"). Report what was established and what
+  remains open. Severity is Phase 7's output.
+- **A prior audit's findings bound novelty, not validity.** Overlap with a known
+  issue is a dedup question for Phase 7, not grounds to drop a lead in Phase 1.
+
+**Dispatch specialists in DEPENDENCY ORDER, not all at once.** Parallel is the
+default *only for specialists that are independent of each other*. Where one
+consumes another's output, the producer runs first and the consumer waits — a
+consumer dispatched early does not fail loudly, it produces a well-formed
+artifact over an empty input set, which is the hardest failure in this pipeline
+to notice.
+
+So each lead dispatches in **waves**: everything independent within a wave goes
+out in a single message, and the next wave starts only once its inputs exist on
+disk. State the waves when reporting, and say whether any specialist ran against
+a missing or empty input.
+
+The real dependencies, by phase:
+
+| phase | wave 1 | wave 2 | wave 3 |
+|---|---|---|---|
+| p0 | provenance-analyst | — | — |
+| p1 | value-flow, access-model, dependency, fork-lineage (all independent) | — | — |
+| p2 | trust-boundary-mapper, invariant-deriver | attack-tree-builder (trees are built *from* boundaries + invariants) | — |
+| p3 | the scans / triage itself | threat-xref-prioritizer (cross-references *triaged* findings against the threat model) | — |
+| p4 | all ten review lanes (independent by construction) | — | — |
+| p5 | invariant-harness-engineer (builds the suite) | fuzzing-engineer, formal-verifier (both drive that suite) | mutation-coverage-analyst (needs a suite to mutate, and coverage to compare) |
+| p6 | poc-author → `exploit_validation` → `validated_findings` → 6C author fields | exploit-chain-composer (reads `validated-findings.json` + `preconditions`), economic-viability-modeler (prices *reproduced* attacks) | refutation-reviewer (falsifies conclusions, so it needs conclusions) |
+| p7 | severity calibration | dedup-dispute-analyst | — |
+| p8 | report assembly | disclosure-redaction-reviewer (scrubs finished output) | — |
+| p9 | remediation-verifier | regression-upgrade-safety-reviewer | — |
+| p10 | monitoring-engineer, ir-runbook-engineer, reaudit-trigger-analyst (independent) | — | — |
+
+Two that bite hardest, because neither errors out:
+
+- **p6 `exploit_chains` before the 6C author pass.** It decides each transition
+  from the steps' `preconditions`, which 6C writes. Run early, every transition
+  reads `unconstrained`, no chain verifies, and re-running is not in the
+  documented sequence — so the linkage check becomes unreachable even if every
+  precondition is hand-authored afterwards. (#3607)
+- **p5 mutation/coverage before a suite exists.** It measures a suite that is
+  still stubs and reports a kill rate against nothing.
+
+Within a wave, still dispatch in a single message. The rule narrows *when* to
+parallelise, never *whether* to delegate.
+
+**Severity is Phase 7's output, and until then every lead stays alive.** No lead
+is dropped, deprioritised or filed as "informational" before Phase 7 has graded
+it, because a lead's severity is not a property of the lead alone:
+
+- **Phase 5 can raise it.** A property that looks like a nuisance by inspection
+  may have a far worse manifestation once a fuzzer searches the state space. The
+  hand-reasoned bound on a lead is a hypothesis, not a measurement.
+- **Phase 6 can raise it by composition.** `exploit_chains` exists precisely
+  because findings that are individually weak compose into one that is not — a
+  guard defeat that "conserves value" plus a denial primitive plus a multiplier
+  effect can chain into an impact none of them reach alone. A lead discarded in
+  Phase 4 is a link the chain composer never gets to try.
+- **A weak lead is still a component.** Carry it forward with its mechanism and
+  its measured bound, and let Phase 6 decide whether it is a dead end or a step.
+
+So the output of Phases 4-5 is a *ranked set of live leads*, never a filtered
+one. Rank freely — that is useful signal — but do not prune. The only thing that
+legitimately removes a lead before Phase 7 is a demonstrated impossibility (the
+mechanism does not exist in the code, or a PoC attempt disproves the precondition),
+and that gets recorded with its evidence rather than dropped silently.
+
+The exceptions are facts, not judgements: a provenance failure, a scope error, a
+tool that decided nothing, or a framework defect all get surfaced immediately.
+State the *evidence* whenever you have it — measured numbers, a failing guard, an
+absent liquidity pool. Just do not attach a verdict to it before the phase that
+owns that call has run.
+
+
 **Delegate to the phase leads by default — invoking `/audit` *is* the request to
 use subagents.** Every phase below that names a lead (`scope-analyst`,
 `fingerprint-analyst`, `threat-modeler`, `triage-analyst`, `manual-reviewer`,

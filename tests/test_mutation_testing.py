@@ -55,10 +55,11 @@ def test_plan_generates_each_operator(tmp_path, monkeypatch):
     assert res["engineAvailable"] is False
     assert res["mutationScore"] is None
     ops = {m["operator"] for m in res["mutants"]}
-    assert ops == {"AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"}
-    # 9 = guard-removal + ROR + BOR on `require(a > 0)`, AOR on `a + b`,
+    assert ops == {
+        "AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip", "LVR"}
+    # 10 = guard-removal + ROR + BOR + LVR on `require(a > 0)`, AOR on `a + b`,
     # ROR on `a == b`, LOR + literal on `ok && true`, ROR + BOR on `a >= b`.
-    assert res["totalMutants"] == 9
+    assert res["totalMutants"] == 10
     assert res["filesAnalyzed"] == 1
 
 
@@ -148,6 +149,33 @@ def test_scope_filter_applies(tmp_path, monkeypatch):
     )
     assert res["filesAnalyzed"] == 1
     assert all(m["file"] == "src/A.sol" for m in res["mutants"])
+
+
+def test_a_scope_miss_that_excludes_everything_is_loud(tmp_path, monkeypatch):
+    """Regression for #3698: an empty selection must not read as an empty plan.
+
+    `scope.inScope` naming `contracts/*.sol` against a harness that restructured
+    its sources under `src/` excludes every candidate, and the pass then reports
+    "0 candidate mutants" — which presents as a clean pass. The reason survived
+    only in `excludedFiles`, which no summary layer carries.
+    """
+    _no_tools(monkeypatch)
+    _repo(tmp_path, rel="src/A.sol")
+    res = run_mutation_testing(
+        tmp_path, scope={"inScope": ["contracts/A.sol"]}, skip_tools=True,
+    )
+    assert res["filesAnalyzed"] == 0
+    assert res["totalMutants"] == 0
+    assert "SAW NO IN-SCOPE SOLIDITY" in res["notes"]
+    assert "not listed in scope.inScope" in res["notes"]
+
+    # A pass that DID read files says nothing of the kind, even at 0 mutants.
+    _repo(tmp_path, rel="src/B.sol", body="contract B {\n}\n")
+    clean = run_mutation_testing(
+        tmp_path, scope={"inScope": ["src/B.sol"]}, skip_tools=True,
+    )
+    assert clean["totalMutants"] == 0
+    assert "SAW NO IN-SCOPE SOLIDITY" not in clean["notes"]
 
 
 def test_per_file_cap_reports_truncation(tmp_path, monkeypatch):
@@ -362,7 +390,7 @@ def test_cli_mutation_test(tmp_path, monkeypatch, capsys):
     artefact = out / "p5_dynamic_analysis" / "mutation-results.json"
     assert artefact.is_file()
     data = json.loads(artefact.read_text())
-    assert data["totalMutants"] == 9
+    assert data["totalMutants"] == 10
     assert (out / "p5_dynamic_analysis" / "mutation-results.md").is_file()
 
 
@@ -396,7 +424,7 @@ def test_fold_into_test_results_sets_mutation_summary(tmp_path, monkeypatch):
     folded = mt.fold_into_test_results(None, res)
     summary = folded["mutationSummary"]
     assert summary is not None
-    assert summary["totalMutants"] == res["totalMutants"] == 9
+    assert summary["totalMutants"] == res["totalMutants"] == 10
     assert summary["status"] == res["status"]
     assert "topSurvivors" in summary
 
@@ -429,7 +457,7 @@ def test_cli_mutation_test_folds_into_test_results(tmp_path, monkeypatch):
     main()
     tr = json.loads(
         (out / "p5_dynamic_analysis" / "test-results.json").read_text())
-    assert tr["mutationSummary"]["totalMutants"] == 9
+    assert tr["mutationSummary"]["totalMutants"] == 10
 
 
 # ── Phase 5 review: mutation-planner regressions ─────────────────────────
@@ -478,6 +506,75 @@ class TestPlannerPhantoms:
         blanked = mt._blank_block_comments(src)
         assert blanked.count("\n") == src.count("\n")
         assert blanked.splitlines()[4] == "c"
+
+
+class TestNumericLiteralsAreMutable3697:
+    """Regression for #3697: no operator could mutate a NUMERIC literal.
+
+    `literal-flip` only ever flipped `true`/`false`, so a wrong constant —
+    `uint256 private constant _percentBurnMultiplier = 1;`, the headline finding
+    of a real engagement — generated no candidate mutant at all and was
+    structurally unscoreable by mutation testing. Raising the plan budget could
+    not help: it was an operator-vocabulary gap, not a sampling artefact.
+    """
+
+    def test_a_numeric_constant_declaration_yields_a_mutant(self):
+        muts = mt._mutants_for_line(
+            "lockquidity.sol", 1400,
+            "    uint256 private constant _percentBurnMultiplier = 1;")
+        lvr = [m for m in muts if m.operator == "LVR"]
+        assert len(lvr) == 1
+        assert lvr[0].original == "1" and lvr[0].mutated == "0"
+
+    def test_a_zero_literal_is_mutated_to_one(self):
+        lvr = [m for m in mt._mutants_for_line("a.sol", 1, "uint x = 0;")
+               if m.operator == "LVR"]
+        assert len(lvr) == 1
+        assert lvr[0].original == "0" and lvr[0].mutated == "1"
+
+    def test_type_widths_and_hex_are_not_literals(self):
+        # `uint256`, `bytes32`, `int128` and the `1F` of `0x1F` are identifier
+        # text, not numeric literals: mutating them yields a compile error that
+        # would score as a killed mutant.
+        for line in (
+            "    uint256 public total;",
+            "    bytes32 private slot;",
+            "    int128 delta;",
+            "    address a = 0x1F;",
+        ):
+            assert [m for m in mt._mutants_for_line("a.sol", 1, line)
+                    if m.operator == "LVR"] == [], line
+
+    def test_underscored_and_exponent_literals_match_whole(self):
+        for src, tok in (("uint x = 1_000_000;", "1_000_000"),
+                         ("uint y = 1e18;", "1e18")):
+            lvr = [m for m in mt._mutants_for_line("a.sol", 1, src)
+                   if m.operator == "LVR"]
+            assert len(lvr) == 1 and lvr[0].original == tok, src
+
+    def test_an_ambiguous_literal_is_skipped_not_mispatched(self):
+        # `applied_mutant` patches the FIRST occurrence of `original` in the raw
+        # line, so a literal whose digits repeat earlier in the line (inside the
+        # type, or inside a string the operator scan blanked) cannot be applied
+        # faithfully and must not be planned.
+        assert [m for m in mt._mutants_for_line("a.sol", 1, "uint256 x = 256;")
+                if m.operator == "LVR"] == []
+        assert [m for m in mt._mutants_for_line(
+            "a.sol", 1, 'string memory s = "7"; uint y = 7;')
+            if m.operator == "LVR"] == []
+
+    def test_a_planned_mutant_patches_the_literal_it_named(self, tmp_path):
+        src = tmp_path / "C.sol"
+        src.write_text("contract C {\n"
+                       "    uint256 private constant M = 1;\n"
+                       "}\n")
+        mut = next(m for m in mt._mutants_for_line(
+            "C.sol", 2, "    uint256 private constant M = 1;")
+            if m.operator == "LVR")
+        with mt.applied_mutant(tmp_path, mut) as applied:
+            assert applied
+            assert "constant M = 0;" in src.read_text()
+        assert "constant M = 1;" in src.read_text()   # restored
 
 
 class TestEngineInvocationIsHonest2320:

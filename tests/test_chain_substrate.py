@@ -1,0 +1,776 @@
+"""Tests for the exploit-chain edge substrate (#3691 and its stages).
+
+The governing property every test here defends: **an edge must be able to
+fail.** A predicate over free auditor prose cannot, and that one fact is what
+made ``exploit_chains`` emit 68 chains glued on ``material`` / ``that`` /
+``with`` while ``optimal_exploit_chains`` admitted 0 transitions over the same
+findings.
+
+THE ANTI-GOAL, restated because it governs how these tests are written: no
+stage is validated by a particular expected chain appearing. Each acceptance
+check below is MECHANICAL -- a stopword can never be a sole linking atom, a
+derivation invents no writes, an unauthored field is distinguishable from a
+decided-empty one, a chain is publishable only at 100% executed transitions. A
+correct implementation that produces FEWER chains passes.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from audit_core.phases.p6_exploit_development.chain_execution import (
+    SEPARABLE_ASSERT,
+    SEPARABLE_ATTACK,
+    SEPARABLE_SETUP,
+    consecutive_pairs,
+    execute_transitions,
+    is_separable,
+    transition_blocker,
+)
+from audit_core.phases.p6_exploit_development.chain_substrate import (
+    MAX_ENABLER_SHARE,
+    REQUIRES_BROKEN,
+    SELF_CONTAINED,
+    TargetVocabulary,
+    authored_requires_broken,
+    finding_effects,
+    ground_atoms,
+    invariant_atoms,
+    invariant_ids,
+    is_stopword_only,
+    parse_target_vocabulary,
+    pool_exclusion,
+    requires_broken_coverage,
+    scorecard,
+)
+from audit_core.phases.p6_exploit_development.chained_exploit import (
+    BASIS_CLUSTERING,
+    _state_evidence,
+    run_chained_exploit,
+)
+from audit_core.phases.p6_exploit_development.exploit_chain_asp import (
+    _facts,
+    run_optimal_exploit_chains,
+)
+
+# A target with a real write→read dependency (`unlock` writes
+# `globalLockedAmount`, `mintToAddress` reads it) and one function that writes
+# state NOBODY reads (`setPaused`). The second is the negative control: it is
+# what proves an edge can fail.
+_TARGET = """
+pragma solidity ^0.8.0;
+contract Vault {
+    uint256 public globalLockedAmount;
+    uint256 public globalBurnedAmount;
+    mapping(address => uint256) public balances;
+    bool paused;
+
+    function lock(address who, uint256 amt) external {
+        uint256 scratch = amt * 2;
+        balances[who] += scratch;
+        globalLockedAmount += scratch;
+    }
+    function unlock(uint256 amt) external {
+        globalBurnedAmount -= amt;
+        globalLockedAmount -= amt;
+    }
+    function mintToAddress(address to) external {
+        uint256 r = globalLockedAmount;
+        balances[to] += r;
+    }
+    function setPaused(bool p) external { paused = p; }
+}
+"""
+
+
+def _target(tmp_path: Path) -> Path:
+    repo = tmp_path / "target"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "Vault.sol").write_text(_TARGET)
+    return repo
+
+
+def _vocab(tmp_path: Path) -> TargetVocabulary:
+    return parse_target_vocabulary(_target(tmp_path))
+
+
+#: An enabler that WRITES `globalLockedAmount` and an extractor that READS it.
+_ENABLER = {
+    "id": "F-1", "title": "unlock collapses the ratio",
+    "classification": "access-control", "severity": "high",
+    "callSequence": ["unlock(100)"], "poc": {"verified": True},
+    "preconditions": ["attacker holds a locked balance"],
+    "impact": "ratio collapses",
+}
+_EXTRACTOR = {
+    "id": "F-2", "title": "boosted mint drains", "classification": "theft",
+    "severity": "high", "callSequence": ["mintToAddress(attacker)"],
+    "poc": {"verified": True}, "preconditions": ["the ratio is collapsed"],
+    "impact": "theft of deposits",
+}
+#: Writes `paused`, which no other function reads. THE NEGATIVE CONTROL.
+_UNRELATED = {
+    "id": "F-4", "title": "pause toggle",
+    "classification": "misconfiguration", "severity": "medium",
+    "callSequence": ["setPaused(true)"], "poc": {"verified": True},
+    "preconditions": ["is admin"], "impact": "protocol paused",
+}
+
+
+# ── Stage 0 (#3692): restrict the pool, and stop grading ─────────────────────
+
+
+def test_a_finding_with_no_poc_and_no_precondition_is_held_out_of_the_pool():
+    """On the reported run all 250 enabler-role steps came from findings with
+    `status: "investigation"`, `poc.verified: false` and empty preconditions --
+    so the chains were BUILT out of the findings that state nothing. A finding
+    that is neither demonstrated nor characterised gives the composition check
+    nothing to run on. (#3692)"""
+    assert pool_exclusion(
+        {"id": "X", "status": "investigation", "poc": {"verified": False}})
+    # Either qualification is enough on its own.
+    assert not pool_exclusion({"id": "X", "poc": {"verified": True}})
+    assert not pool_exclusion({"id": "X", "preconditions": ["a funded vault"]})
+    assert not pool_exclusion({"id": "X", REQUIRES_BROKEN: ["solvency"]})
+
+
+def test_the_excluded_finding_is_recorded_with_its_reason(tmp_path):
+    """Held OUT, not silently dropped: a reader has to be able to see which
+    findings were not candidates and why. (#3692)"""
+    noise = {"id": "F-3", "title": "material change with that thing",
+             "classification": "dos", "severity": "medium",
+             "status": "investigation", "poc": {"verified": False},
+             "impact": "material that with"}
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR, noise]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    excluded = {e["id"]: e["reason"] for e in res["excludedNodes"]}
+    assert "F-3" in excluded
+    assert "precondition" in excluded["F-3"]
+    assert all(s["findingId"] != "F-3"
+               for c in res["chains"] for s in c["steps"])
+
+
+def test_the_heuristic_lane_never_grades_above_its_max_member(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE. No chain is graded above its max member
+    without a verified transition -- enforced structurally by making this lane
+    a clustering lane that grades NOTHING, so there is no path on which it can
+    escalate at all. `exploit_chains` used to rate 22 of 23 chains critical on
+    transitions it had never demonstrated. (#3692, #3698, #3490)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    assert res["chains"], "the composing pair must still cluster"
+    for chain in res["chains"]:
+        assert chain["escalated"] is False
+        assert chain["severityBasis"] == BASIS_CLUSTERING
+        members = {"high"}
+        assert chain["combinedSeverity"] in members
+        assert "NOT GRADED" in chain["rationale"]
+
+
+def test_the_worklist_is_ranked_by_what_was_checked_not_by_severity(tmp_path):
+    """Ranking on severity alone put the chain with the most severe MEMBER on
+    top regardless of whether anything joined its members, so the first thing a
+    reader saw was the least substantiated claim available. (#3692)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR, _UNRELATED]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    verified = [(c["linkage"]["verified"]) for c in res["chains"]]
+    assert verified == sorted(verified, reverse=True)
+
+
+# ── Stage 1 (#3693): code-ground the atoms ───────────────────────────────────
+
+
+def test_grounding_drops_prose_and_keeps_the_targets_own_identifiers(tmp_path):
+    """1981 prose atoms became 90 code atoms on the reported run, and the links
+    stopped reading `material` / `that` / `with`. (#3693)"""
+    vocab = _vocab(tmp_path)
+    grounded = ground_atoms(
+        {"material", "that", "with", "globallockedamount", "unlock"}, vocab)
+    assert grounded == {"globallockedamount", "unlock"}
+
+
+def test_grounding_is_fail_closed_it_can_only_remove(tmp_path):
+    """The property that makes Stage 1 safe to land without a fresh baseline:
+    the result is a SUBSET of the input, so there is no input on which
+    grounding invents an edge. (#3693)"""
+    vocab = _vocab(tmp_path)
+    for tokens in ({"unlock", "material"}, set(), {"zzz"}, {"balances"}):
+        assert ground_atoms(tokens, vocab) <= tokens
+
+
+def test_an_unread_target_does_not_silently_empty_every_atom(tmp_path):
+    """The fail-closed TRAP. Filtering everything away when the vocabulary was
+    never read reports downstream as "no chains compose", when the truth is
+    that the target was never opened -- the same "success while deciding
+    nothing" shape this rework exists to remove. The run degrades loudly
+    instead. (#3693)"""
+    empty = TargetVocabulary()
+    assert empty.grounded is False
+    assert ground_atoms({"material", "unlock"}, empty) == {"material", "unlock"}
+    res = run_chained_exploit({"findings": [_ENABLER, _EXTRACTOR]})
+    assert res["scorecard"]["atomsGrounded"] is False
+    assert "IDENTIFIERS WERE NOT READ" in res["notes"]
+    assert res["scorecard"]["publishable"] is False
+
+
+def test_a_stopword_can_never_be_the_sole_linking_atom():
+    """STAGE 1 MECHANICAL ACCEPTANCE, and the one property that must hold on
+    EVERY substrate -- including a target whose identifier table could not be
+    read, which is exactly where the `material` / `that` / `with` edges came
+    from. Pinned on `_state_evidence` rather than on `ground_atoms` so it
+    survives an ungrounded run. (#3693)"""
+    assert is_stopword_only({"balance", "token", "amount"})
+    assert not is_stopword_only({"balance", "globalLockedAmount"})
+    # Overlap made ENTIRELY of common vocabulary buys no verification, on
+    # either substrate and at any evidence threshold.
+    for grounded in (True, False):
+        assert _state_evidence(
+            {"balance", "amount"}, {"balance", "amount"}, grounded=grounded,
+        ) == set()
+    # A single TYPED atom is evidence, though -- that is the point of typing
+    # them, and refusing it would discard what the rework produces.
+    assert _state_evidence(
+        {"globallockedamount"}, {"globallockedamount"}, grounded=True,
+    ) == {"globallockedamount"}
+
+
+# ── Stage 2 (#3694): direction from read/write sets ──────────────────────────
+
+
+def test_read_and_write_sets_come_out_of_the_target_source(tmp_path):
+    """STAGE 2 MECHANICAL ACCEPTANCE (the unit half; the ten-function
+    hand-verification is the other). (#3694)"""
+    vocab = _vocab(tmp_path)
+    assert vocab.grounded and vocab.source == "source-parse"
+    assert {"unlock", "minttoaddress", "setpaused", "lock"} <= vocab.functions
+    assert {"globallockedamount", "globalburnedamount", "balances", "paused"} \
+        <= vocab.stateVars
+    reads, writes = vocab.effects("unlock")
+    assert writes == {"globalburnedamount", "globallockedamount"}
+    # A compound assignment consumes the prior value, so it is genuinely both.
+    assert reads == {"globalburnedamount", "globallockedamount"}
+    m_reads, m_writes = vocab.effects("mintToAddress")
+    assert "globallockedamount" in m_reads
+    assert "globallockedamount" not in m_writes
+
+
+def test_a_local_variable_is_never_reported_as_a_state_write(tmp_path):
+    """The DANGEROUS direction. A write the target does not perform invents a
+    composition edge that cannot be falsified, so the declaration scan is
+    depth-gated: `uint256 scratch = amt * 2;` inside `lock` is a local, and a
+    shape-based regex over the whole contract body reads it as state. (#3694)"""
+    vocab = _vocab(tmp_path)
+    assert "scratch" not in vocab.stateVars
+    assert "r" not in vocab.stateVars
+    for func in vocab.functions:
+        _reads, writes = vocab.effects(func)
+        assert writes <= vocab.stateVars
+
+
+#: The four false-write mechanisms found by hand-verifying the derivation
+#: against real production Solidity. Each one manufactures a `provides` the
+#: target does not perform, and therefore an edge that CANNOT FAIL -- the exact
+#: defect this whole rework exists to remove, reintroduced one layer down.
+_FALSE_WRITE_SHAPES = """
+pragma solidity ^0.8.0;
+
+contract Wand {
+    // Case-folded collision: atoms are lowercased, so this SCREAMING_CASE
+    // constant and the function-local `join` below become one atom, and the
+    // local's assignment is credited to the constant. Measured at ~0.2% of all
+    // write claims across a 66-contract sweep.
+    bytes4 public constant JOIN = bytes4(0x12345678);
+    uint256 public counter;
+    address public owner;
+    uint256 public total;
+
+    function addAsset(address asset) external {
+        AccessControl join = AccessControl(asset);
+        join.use();
+    }
+
+    // String literal: `_strip_comments` keeps literals, so `owner = 0x0` and
+    // `total = 0` inside one read as two state assignments. Literals of this
+    // shape are common in require/revert messages.
+    function describe() external returns (string memory) {
+        counter = counter + 1;
+        return "owner = 0x0 and total = 0";
+    }
+
+    // Named return shadowing a state variable, on a function the compiler
+    // guarantees writes nothing.
+    function peek() external pure returns (uint256 counter_) {
+        counter_ = 7;
+    }
+}
+
+interface AccessControl { function use() external; }
+
+contract Sibling {
+    uint256 public siblingOnly;
+    // Same NAME as Wand.addAsset, different contract. A bare-name merge
+    // credits each with the other's effects.
+    function addAsset(address asset) external { siblingOnly = 1; }
+}
+"""
+
+
+def test_the_derivation_invents_no_writes(tmp_path):
+    """STAGE 2 MECHANICAL ACCEPTANCE, the half that matters. A MISSED write is
+    safe -- it removes an edge. An INVENTED one manufactures a composition that
+    cannot be falsified, which is this rework's own failure mode one layer
+    down. Each shape below was found by hand-verifying the derivation against
+    real production Solidity, not synthesised to pass. (#3694)"""
+    repo = tmp_path / "fw"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Wand.sol").write_text(_FALSE_WRITE_SHAPES)
+    vocab = parse_target_vocabulary(repo)
+
+    # 1. A constant is not mutable state, so it is not an atom at all.
+    assert "join" not in vocab.stateVars
+    _r, w = vocab.effects("addAsset")
+    assert "join" not in w
+
+    # 2. An assignment inside a string literal is not a write.
+    _r, w = vocab.effects("describe")
+    assert "owner" not in w
+    assert "total" not in w
+    assert "counter" in w, "the real write in the same body must survive"
+
+    # 3. A view/pure function writes nothing, by the compiler's own rule.
+    _r, w = vocab.effects("peek")
+    assert w == frozenset()
+
+    # 4. An ambiguous name takes what its declarations AGREE on, never the
+    #    union: `Sibling.addAsset` writes `siblingOnly` and `Wand.addAsset`
+    #    does not, so neither may claim it.
+    _r, w = vocab.effects("addAsset")
+    assert "siblingonly" not in w
+
+    # Whole-target falsifier: every write claimed must be a declared state var.
+    for func in vocab.functions:
+        _reads, writes = vocab.effects(func)
+        assert writes <= vocab.stateVars
+
+
+def test_an_edge_forms_only_when_a_write_meets_a_read(tmp_path):
+    """THE GOVERNING PROPERTY, as a test. `unlock` writes `globalLockedAmount`
+    and `mintToAddress` reads it, so that hop composes. `setPaused` writes
+    `paused` and nobody reads it, so that hop DOES NOT -- and on the prose
+    substrate there was no input at all for which the second answer was
+    reachable. (#3694)"""
+    vocab = _vocab(tmp_path)
+    prov_a, _ = finding_effects(_ENABLER, vocab)
+    _, req_b = finding_effects(_EXTRACTOR, vocab)
+    prov_u, _ = finding_effects(_UNRELATED, vocab)
+    assert "globallockedamount" in prov_a & req_b
+    # The edge FAILS. This assertion is the whole rework.
+    assert not (prov_u & req_b)
+
+
+def test_the_verified_transition_names_a_real_state_variable(tmp_path):
+    """A reader must be able to see WHAT joined two findings, not just a count.
+    On the reported run the entire evidence for the top chain was the English
+    relative pronoun `which`. (#3694, #3692)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    linkage = res["chains"][0]["linkage"]
+    assert linkage["grounded"] is True
+    assert linkage["verified"] == 1
+    assert "globallockedamount" in linkage["linkingAtoms"]
+
+
+def test_a_widely_touched_state_variable_still_links(tmp_path):
+    """A prose heuristic applied to typed atoms deletes the true edges. The
+    corpus filter drops a token most findings mention -- correct for prose,
+    where that is the protocol's narrative, and exactly wrong for a state
+    variable, where it is the protocol's core accounting and therefore where
+    real chains live. On the reported run `globalLockedAmount` was BOTH the
+    linking atom of the one genuine chain AND touched by most of the pool.
+    (#3694, #3666)"""
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        chain_linkage,
+    )
+    vocab = _vocab(tmp_path)
+    # Enough findings for `corpus_terms` to engage (it needs >= 4), all of them
+    # touching the same core variable.
+    pool = [
+        {**_ENABLER, "id": f"F-{i}"} for i in range(4)
+    ] + [_EXTRACTOR]
+    res = run_chained_exploit(
+        {"findings": pool}, repo=_target(tmp_path), output_dir=tmp_path)
+    assert res["chains"], "a pool that all touches one variable must still chain"
+    linkage = chain_linkage([_ENABLER, _EXTRACTOR], vocab=vocab)
+    assert linkage["verified"] == 1
+    assert "globallockedamount" in linkage["linkingAtoms"]
+
+
+def test_a_transition_can_be_refuted_only_on_typed_atoms(tmp_path):
+    """`refuted` is the verdict the counter never had. Over prose the check
+    could come back "verified" or "nothing to check" and nothing else, so
+    `unconstrained` absorbed 222 of 257 transitions while reading downstream as
+    a checked hop. (#3694, #3696)"""
+    vocab = _vocab(tmp_path)
+    from audit_core.phases.p6_exploit_development.chained_exploit import (
+        chain_linkage,
+    )
+    # `setPaused` writes state the extractor does not read: a positive
+    # statement that this step consumes nothing the earlier one produced.
+    grounded = chain_linkage([_UNRELATED, _EXTRACTOR], vocab=vocab)
+    assert grounded["refuted"] == 1
+    assert grounded["verified"] == 0
+    # The same pair over prose cannot reach that verdict at all.
+    prose = chain_linkage([_UNRELATED, _EXTRACTOR])
+    assert prose["refuted"] == 0
+    assert prose["grounded"] is False
+
+
+# ── Stage 3 (#3695): typed preconditions over the invariant vocabulary ───────
+
+
+def test_invariant_ids_become_namespaced_provides_and_requires():
+    """`invariantViolated` was ALREADY a typed `provides`; the missing half was
+    the requires side. Namespaced so an invariant id and a state variable of
+    the same name are different atoms. (#3695)"""
+    provides, requires = invariant_atoms({
+        "invariantViolated": "solvency", REQUIRES_BROKEN: ["ratioHolds"]})
+    assert provides == {"broken:solvency"}
+    assert requires == {"broken:ratioholds"}
+    # A namespaced atom is not confusable with a state variable.
+    assert "solvency" not in provides
+
+
+def test_an_invariant_id_is_extracted_from_the_prose_it_is_embedded_in():
+    """p2/p5 DO own a closed vocabulary -- 30 findings on the reported run name
+    exactly 13 distinct ids -- but `invariantViolated` holds the id embedded in
+    a sentence, not the bare id. Taking the whole string as the atom turned 13
+    shared ids into 21 nearly unique sentences, so two findings breaking the
+    SAME invariant produced two DIFFERENT atoms and could never link, and a
+    hand-authored `requiresBroken` naming the bare id matched none of them. The
+    vocabulary was closed all along; it had to be extracted. (#3695)"""
+    sentence = ("Exit liveness must not depend on the delegated minter "
+                "(p5 invariant_spec_minterCannotBlockExit, VIOLATED).")
+    assert invariant_ids(sentence) == {"invariant_spec_mintercannotblockexit"}
+    # The bare camelCase convention p2 also emits.
+    assert invariant_ids("noDoubleMintInOneBlock") == {"nodoublemintinoneblock"}
+    # A finding whose violation is stated as prose and another that names the
+    # bare id must produce the SAME atom, or the edge cannot form.
+    prov, _ = invariant_atoms({"invariantViolated": sentence})
+    _, req = invariant_atoms(
+        {REQUIRES_BROKEN: ["invariant_spec_minterCannotBlockExit"]})
+    assert prov & req, "the same invariant must yield the same atom either way"
+    # Pure prose with no identifier still yields an atom rather than silently
+    # contributing nothing -- as weak as the text it came from, which is honest.
+    assert invariant_ids("the vault must stay solvent") == {
+        "the vault must stay solvent"}
+
+
+def test_a_typed_precondition_composes_two_findings_with_no_nlp(tmp_path):
+    """The requires side, authored over the closed vocabulary p2/p5 already
+    own, yields an exact directional edge. (#3695)"""
+    vocab = _vocab(tmp_path)
+    a = {**_ENABLER, "invariantViolated": "ratioHolds"}
+    b = {**_EXTRACTOR, REQUIRES_BROKEN: ["ratioHolds"]}
+    prov_a, _ = finding_effects(a, vocab)
+    _, req_b = finding_effects(b, vocab)
+    assert "broken:ratioholds" in prov_a & req_b
+
+
+def test_empty_requires_broken_is_a_decision_not_a_default():
+    """STAGE 3 MECHANICAL ACCEPTANCE. An unauthored field and "this attack is
+    self-contained" are opposite claims that both used to render as `[]`. The
+    same failure as the p2 invariant expressions: the field existed, nothing
+    asked for it, so it stayed empty and the emptiness read as an answer.
+    (#3695)"""
+    assert not authored_requires_broken({"id": "X"})
+    assert not authored_requires_broken({"id": "X", REQUIRES_BROKEN: []})
+    assert authored_requires_broken({"id": "X", REQUIRES_BROKEN: ["solvency"]})
+    # An explicit "none" IS a decision, and it contributes no requires atom --
+    # a positive statement that the finding needs no prior violation, which
+    # leaves it freely usable as step 1.
+    decided = {"id": "X", REQUIRES_BROKEN: [SELF_CONTAINED]}
+    assert authored_requires_broken(decided)
+    assert invariant_atoms(decided)[1] == set()
+
+
+def test_requires_broken_coverage_measures_the_ninety_percent_criterion():
+    """The acceptance criterion computed rather than asserted: >=90% of
+    poc-verified findings carry a non-empty `requiresBroken` OR an explicit
+    self-contained marker. (#3695)"""
+    nodes = [
+        {"id": "A", "poc": {"verified": True}, REQUIRES_BROKEN: ["solvency"]},
+        {"id": "B", "poc": {"verified": True}, REQUIRES_BROKEN: [SELF_CONTAINED]},
+        {"id": "C", "poc": {"verified": True}},
+        # Not poc-verified, so outside the denominator.
+        {"id": "D", "preconditions": ["x"]},
+    ]
+    cov = requires_broken_coverage(nodes)
+    assert cov["pocVerified"] == 3
+    assert cov["requiresBrokenAuthored"] == 2
+    assert cov["unauthored"] == ["C"]
+    assert cov["coverage"] < 0.9
+
+
+# ── Stage 4 (#3696): execution as ground truth ───────────────────────────────
+
+
+def test_unconstrained_means_not_attempted_and_always_says_why():
+    """The narrowing that turns `linkage.verified` from a label into a
+    measurement. `unconstrained` used to mean "the later finding stated no
+    precondition"; it now means "we did not run this", and it is never a bare
+    shrug. (#3696)"""
+    report = execute_transitions([({"id": "A"}, {"id": "B"})])
+    assert report.total == 1
+    hop = report.transitions[0]
+    assert hop.status == "unconstrained"
+    assert not hop.executed
+    assert hop.reason
+    assert report.executed == 0
+
+
+def test_a_poc_that_cannot_be_replayed_from_foreign_state_is_named_as_such():
+    """The PREREQUISITE, stated as a per-pair reason rather than guessed at. A
+    Foundry test that stands up its own protocol in its own `setUp` cannot have
+    its attack body replayed against another test's state -- the instances are
+    different, and "run B from A's state" is not expressible. (#3696)"""
+    assert not is_separable("contract X { function setUp() public {} }")
+    assert is_separable(
+        f"contract X {{ function {SEPARABLE_ATTACK}() public {{}} "
+        f"function {SEPARABLE_ASSERT}() public {{}} }}")
+
+
+def test_the_generated_chain_scaffold_follows_the_separable_convention(tmp_path):
+    """A convention nothing emits is a convention nothing follows, so the
+    scaffold this phase writes is the first thing that meets it. (#3696)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path, framework="foundry")
+    assert res["chains"]
+    code = Path(res["chains"][0]["pocScaffoldPath"]).read_text()
+    for phase in (SEPARABLE_SETUP, SEPARABLE_ATTACK, SEPARABLE_ASSERT):
+        assert f"function {phase}(" in code
+    # Fail-by-default survives the restructuring: an unimplemented scaffold
+    # must not pass green.
+    assert "revert(" in code
+
+
+def test_a_missing_forge_is_undecided_never_refuted(tmp_path):
+    """Graceful degradation, and the direction of it: an absent binary must
+    never convert into a negative verdict about the target. (#3696)"""
+    blocker = transition_blocker(
+        {"id": "A"}, {"id": "B"}, has_forge=False)
+    assert "UNDECIDED, not refuted" in blocker
+
+
+def test_consecutive_pairs_are_the_hops_of_a_chain():
+    assert consecutive_pairs([{"id": "A"}, {"id": "B"}, {"id": "C"}]) == [
+        ({"id": "A"}, {"id": "B"}), ({"id": "B"}, {"id": "C"})]
+
+
+# ── Stage 5 (#3697): the ASP lane on typed atoms ─────────────────────────────
+
+
+def test_the_asp_lane_gets_typed_atoms_when_the_target_is_read(tmp_path):
+    """1981 word-atoms became a handful of state atoms, and the census says
+    which substrate produced its numbers -- a census over prose and one over
+    the target's identifiers are not comparable. (#3697, #3693)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    prose = run_optimal_exploit_chains(findings)
+    assert grounded.capabilityModel["atomsGrounded"] is True
+    assert prose.capabilityModel["atomsGrounded"] is False
+    assert (grounded.capabilityModel["capabilityAtoms"]
+            < prose.capabilityModel["capabilityAtoms"])
+
+
+def test_the_initial_self_overlap_repair_applies_only_to_typed_atoms(tmp_path):
+    """THE SEQUENCING, as a test. `initial = required - provided` was taken
+    across the whole pool INCLUDING the requiring finding, so a token a finding
+    both requires and provides was unsatisfiable in every position -- it killed
+    CAND-001/008/016/027/057 on tokens as ordinary as `attacker`.
+
+    Fixing it BEFORE the atoms were typed was measured and declined: over prose
+    it took the run from 0 admissible transitions to 3, and all 3 were joined
+    on the English words `material` and `that`. The repair is correct only in
+    the company of a substrate where a token means something, so it is gated on
+    exactly that. (#3697)"""
+    self_overlapping = [
+        {"id": "S1", "callSequence": ["unlock(1)"], "poc": {"verified": True},
+         "preconditions": ["a locked balance"]},
+        {"id": "S2", "callSequence": ["mintToAddress(a)"],
+         "poc": {"verified": True}, "preconditions": ["the ratio is collapsed"]},
+    ]
+    vocab = parse_target_vocabulary(_target(tmp_path))
+    _typed_text, typed = _facts(self_overlapping, vocab)
+    # `unlock` both READS and WRITES globalLockedAmount / globalBurnedAmount,
+    # which is precisely the self-overlap shape. Under the old baseline every
+    # one of those atoms was struck out and S1 could not occupy step 1; with
+    # typed atoms the repair applies and it can.
+    assert typed.requires[0], "the fixture must actually self-overlap"
+    assert typed.requires[0] & typed.provides[0]
+    assert typed.requires[0] <= typed.initial
+
+
+def test_the_prose_baseline_is_left_exactly_as_it_was(tmp_path):
+    """The ungrounded path must be byte-for-byte the old behaviour: this PR
+    changes what the tool decides only where the atoms are typed. (#3697)"""
+    nodes = [
+        {"id": "P1", "impact": "the vault is drained",
+         "preconditions": ["the vault holds deposits"]},
+        {"id": "P2", "impact": "deposits are stranded",
+         "preconditions": ["the vault is drained"]},
+    ]
+    _text, model = _facts(nodes, None)
+    provided = set().union(*model.provides) if model.provides else set()
+    required = set().union(*model.requires) if model.requires else set()
+    assert model.initial == required - provided
+
+
+# ── #3698: the scorecard, and distinct roles for the two lanes ───────────────
+
+
+def test_the_scorecard_is_computed_on_every_run(tmp_path):
+    """A metric nobody computes cannot regress. Every one of these was already
+    at its failing value on the run that prompted it, and nothing computed
+    them, so the artefact read as a successful pass. (#3698)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    card = res["scorecard"]
+    for key in (
+        "transitionsExecuted", "topEnablerShare", "stopwordLinkedEdges",
+        "poolPocVerified", "atomsGrounded", "publishable",
+    ):
+        assert key in card
+
+
+def test_a_chain_is_publishable_only_at_full_execution(tmp_path):
+    """STAGE 4 MECHANICAL ACCEPTANCE, enforced as the publication gate. Nothing
+    executes on a target whose PoCs predate the separable convention, so
+    nothing is publishable -- which is the honest state, and it retires the
+    fabricated-critical problem immediately rather than after the runner
+    lands. (#3696, #3698)"""
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    card = res["scorecard"]
+    assert card["transitions"] >= 1
+    assert card["transitionsExecuted"] == 0
+    assert card["publishable"] is False
+    assert "never executed" in card["notPublishableBecause"]
+
+
+def test_the_scorecard_reaches_the_rendered_artefact(tmp_path):
+    """A gate nobody reads is not a gate. The rendered artefact showed
+    "constructed 68 exploit chain(s)" and none of the metrics that were already
+    failing. (#3698)"""
+    from audit_core.render import render
+
+    res = run_chained_exploit(
+        {"findings": [_ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    md = render("exploit-chains.json", res)
+    assert "Chain-quality scorecard" in md
+    assert "**Publishable:** NO." in md
+    assert "Transitions executed" in md
+    assert "Stopword-linked edges" in md
+
+
+def test_one_finding_carrying_most_chains_as_enabler_fails_the_gate():
+    """CAND-040 was the enabler in 46 of 68 chains (68%), which is the
+    signature of a promiscuous token rather than of a pivotal bug. (#3698)"""
+    class _Step:
+        def __init__(self, fid):
+            self.role, self.findingId = "enabler", fid
+
+    class _Chain:
+        def __init__(self, fid):
+            self.steps = [_Step(fid)]
+
+    chains = [_Chain("HOT") for _ in range(9)] + [_Chain("OTHER")]
+    card = scorecard(chains, [], TargetVocabulary(), transitions=10, executed=10)
+    assert card["topEnablerFinding"] == "HOT"
+    assert card["topEnablerShare"] > MAX_ENABLER_SHARE
+    assert card["publishable"] is False
+    assert "ceiling" in card["notPublishableBecause"]
+
+
+def test_a_clustering_chain_is_not_folded_into_the_report_as_an_escalation():
+    """The consumer end of the lane split. p8 decided which chains were real by
+    GREPPING `rationale` for "not escalated", and the clustering lane's
+    rationale says "NOT GRADED" -- so every co-located cluster would have been
+    surfaced to a client as a capability→impact chain. p6.7 records `escalated`
+    for exactly this reader; a stated verdict must not be re-derived from
+    prose. (#3698, #3607)"""
+    from audit_core.phases.p8_reporting.manual_report_writing import (
+        build_chained_exploits,
+    )
+    clustered = {
+        "id": "CHAIN-01", "escalated": False,
+        "severityBasis": BASIS_CLUSTERING,
+        "rationale": "chain [F-1, F-2]: NOT GRADED. This lane clusters ...",
+        "steps": [{"role": "enabler", "findingId": "F-1"},
+                  {"role": "extractor", "findingId": "F-2"}],
+    }
+    assert build_chained_exploits({"chains": [clustered]}) == []
+    # A genuinely escalated chain still reaches the report.
+    escalated = {**clustered, "escalated": True,
+                 "severityBasis": "capability-to-impact",
+                 "rationale": "capability-to-impact chain reaching theft"}
+    assert len(build_chained_exploits({"chains": [escalated]})) == 1
+
+
+def test_typed_atoms_alone_do_not_make_a_chain_severity_bearing(tmp_path):
+    """THE REGRESSION THAT ALMOST SHIPPED. Gating this lane's grading on
+    `vocab.grounded` looked right and measured wrong: on the real engagement,
+    typing the atoms took the search space from 0 to 702 admissible
+    transitions, and the lane then composed 132 chains and graded EVERY ONE of
+    them Critical -- trading 68 unfalsifiable `high` chains from the heuristic
+    lane for 132 unfalsifiable `critical` ones here. The same defect as #3490,
+    one lane over and one severity worse.
+
+    Typed atoms make a hop EXPRESSIBLE. Execution is what makes it TRUE. A
+    capability-valid chain is one the model cannot rule out, which is a
+    statement about the encoding and not about the target. (#3698, #3696)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    if not grounded.chains:      # requires clingo; skipped cleanly without it
+        return
+    for chain in grounded.chains:
+        assert chain.escalated is False, (
+            "no transition was executed, so no chain here may carry an "
+            "escalation verdict")
+        assert chain.severityBasis == BASIS_CLUSTERING
+        # The hop is recorded as NOT ATTEMPTED, with a reason -- never refuted.
+        assert chain.linkage["unconstrained"] == chain.linkage["transitions"]
+        assert chain.linkage["executionBlockers"]
+    assert grounded.scorecard["transitionsExecuted"] == 0
+    assert grounded.scorecard["publishable"] is False
+
+
+def test_neither_lane_grades_a_chain_nothing_executed(tmp_path):
+    """LANE ROLES, stated as the property that actually holds. `exploit_chains`
+    clusters and grades nothing, ever. `optimal_exploit_chains` is the lane that
+    CAN make the compositional claim -- but only on executed transitions, so
+    today it grades nothing either.
+
+    This test used to assert the opposite for the ASP lane (that a GROUNDED run
+    grades), and that is precisely the assumption that let 132 Critical chains
+    through on the real engagement. It was the wrong contract, so it is
+    replaced rather than adjusted. (#3698, #3696)"""
+    findings = {"findings": [_ENABLER, _EXTRACTOR]}
+    heuristic = run_chained_exploit(
+        findings, repo=_target(tmp_path), output_dir=tmp_path)
+    grounded = run_optimal_exploit_chains(findings, repo=_target(tmp_path))
+    prose = run_optimal_exploit_chains(findings)
+    for chain in heuristic["chains"]:
+        assert chain["severityBasis"] == BASIS_CLUSTERING
+        assert chain["escalated"] is False
+    for result in (grounded, prose):
+        for chain in result.chains:   # requires clingo; empty without it
+            assert chain.severityBasis == BASIS_CLUSTERING
+            assert chain.escalated is False

@@ -1283,3 +1283,76 @@ def test_verify_submodules_path_with_spaces(tmp_path: Path) -> None:
     assert by_path["lib/my dep"].pinnedTo == "abc123"
     assert by_path["lib/my dep"].verified is True
     assert by_path["lib/other dep"].verified is False
+
+
+# ── #3697 — the diffyscan invocation p0 shares with p1 ──────────────────────
+
+
+class TestDiffyscanInvocationP0:
+    """#3697: ``["diffyscan", "--config", path]`` is an argv no released
+    diffyscan accepts — the config path is positional. p0's copy of the defect
+    degraded honestly (an argparse usage error carries no verdict marker, so
+    the parse said ``undetermined``), but the ground-truth question "is the
+    source I audited what is deployed?" got a second opinion from a tool that
+    exited before reading its config."""
+
+    @staticmethod
+    def _cp(returncode: int, stdout: str = "", stderr: str = ""):
+        import subprocess
+        return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    def test_config_is_passed_positionally(self, tmp_path: Path) -> None:
+        from audit_core.phases.p0_scoping import provenance_check as pc
+
+        seen: list[list[str]] = []
+
+        def _fake_run(cmd, cwd=None, timeout=None, **kwargs):
+            seen.append(list(cmd))
+            return self._cp(0, "fully matched")
+
+        with (
+            patch.object(pc, "which", lambda name: True),
+            patch.object(pc, "_run", _fake_run),
+        ):
+            verdict, _ = pc._run_diffyscan_p0(
+                tmp_path, "0xAAA", "https://rpc.example", None,
+            )
+        assert verdict == "match"
+        assert len(seen) == 1
+        assert "--config" not in seen[0]
+        assert seen[0][-1].endswith(".json")
+
+    def test_a_crash_is_undetermined_with_the_real_reason(self, tmp_path: Path) -> None:
+        from audit_core.phases.p0_scoping import provenance_check as pc
+
+        usage = (
+            "usage: diffyscan [-h] [--version] [--yes] [path]\n"
+            "diffyscan: error: unrecognized arguments: --config\n"
+        )
+        with (
+            patch.object(pc, "which", lambda name: True),
+            patch.object(pc, "_run", lambda *a, **k: self._cp(2, "", usage)),
+        ):
+            verdict, evidence = pc._run_diffyscan_p0(
+                tmp_path, "0xAAA", "https://rpc.example", None,
+            )
+        assert verdict == "undetermined"
+        assert "did not run to completion" in evidence
+        assert "unrecognized arguments" in evidence
+
+    def test_a_mismatch_exit_code_keeps_the_mismatch_verdict(self, tmp_path: Path) -> None:
+        # diffyscan exits non-zero on a real mismatch; the crash-reporting path
+        # must never overwrite that with "did not run".
+        from audit_core.phases.p0_scoping import provenance_check as pc
+
+        with (
+            patch.object(pc, "which", lambda name: True),
+            patch.object(
+                pc, "_run", lambda *a, **k: self._cp(1, "bytecode differs", ""),
+            ),
+        ):
+            verdict, evidence = pc._run_diffyscan_p0(
+                tmp_path, "0xAAA", "https://rpc.example", None,
+            )
+        assert verdict == "mismatch"
+        assert "did not run to completion" not in evidence

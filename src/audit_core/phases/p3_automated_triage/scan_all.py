@@ -166,10 +166,35 @@ def run_findings(
     return results
 
 
-def scan_repo(repo: Path) -> list[tuple[str, list[StaticAnalysisFinding]]]:
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+def scan_repo(
+    repo: Path, scope: dict | None = None,
+) -> list[tuple[str, list[StaticAnalysisFinding]]]:
+    """Run every registered pass over the repo's IN-SCOPE sources. (#3723)
 
-    return run_findings(gather_sources(Path(repo)))
+    *scope* is the engagement's ``scope.json``. Without it this called
+    ``gather_sources(repo)`` bare, and ``gather_sources`` applies only a
+    directory-name heuristic over ``src/`` + ``contracts/`` -- it treats
+    ``scope.inScope`` as a widener that rescues a file from that heuristic, and
+    has no exclusion rule at all. So a contract sitting in the same directory as
+    the audited ones but absent from ``inScope`` was scanned by all 64
+    detectors: on the reported run 67 of 174 findings (38%) were about
+    `contracts/flux.sol`, `dam.sol`, `market.sol` and `marketV2.sol`, every one
+    of which the engagement lists in ``outOfScope``.
+
+    The filter is :func:`~audit_core.sol_scope.out_of_scope_finding`, the same
+    predicate the artefact write applies to the findings, so this cannot drop a
+    source whose findings would have been kept -- it only stops the detectors
+    spending a pass on code whose output is discarded downstream. Passing no
+    scope keeps the previous corpus exactly.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.sol_scope import out_of_scope_finding
+
+    sources = [
+        (rel, text) for rel, text in gather_sources(Path(repo), scope)
+        if not out_of_scope_finding(rel, scope)
+    ]
+    return run_findings(sources)
 
 
 def fold_into_static_analysis(

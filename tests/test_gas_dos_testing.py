@@ -41,6 +41,30 @@ def _write_json(path: Path, obj) -> None:
     path.write_text(json.dumps(obj))
 
 
+def test_a_scope_miss_that_excludes_everything_is_loud(tmp_path, monkeypatch):
+    """Regression for #3698: the second copy of the silent-zero shape.
+
+    `mutation_testing` and this pass share one scope selector, so a
+    `scope.inScope` that names a layout the tree does not have zeroes BOTH of
+    them, and a 0-hotspot result reads as a clean tree rather than as "I could
+    not see any of your files".
+    """
+    _no_tools(monkeypatch)
+    repo = _repo(tmp_path)
+    res = run_gas_dos_testing(
+        repo, scope={"inScope": ["contracts/P.sol"]}, skip_tools=True)
+    assert res["filesAnalyzed"] == 0
+    assert res["hotspots"] == []
+    assert "SAW NO IN-SCOPE SOLIDITY" in res["notes"]
+
+    # The same tree, in scope, still reports its hotspots and says nothing of
+    # the kind.
+    seen = run_gas_dos_testing(
+        repo, scope={"inScope": ["src/P.sol"]}, skip_tools=True)
+    assert seen["hotspots"]
+    assert "SAW NO IN-SCOPE SOLIDITY" not in seen["notes"]
+
+
 def test_external_call_in_loop_is_high(tmp_path, monkeypatch):
     _no_tools(monkeypatch)
     res = run_gas_dos_testing(_repo(tmp_path), skip_tools=True)

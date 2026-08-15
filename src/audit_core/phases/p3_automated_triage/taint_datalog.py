@@ -236,6 +236,95 @@ def _expand_against_graph(
     return out, unmatched
 
 
+#: How many sources the per-file dependency pass will compile. The fallback
+#: only fires on a tree `slither .` could not compile at all, which is small by
+#: construction; the cap is recorded in the note rather than applied silently.
+_PER_FILE_LIMIT = 60
+
+
+def slither_dependency_graph(repo: Path) -> tuple[list[DfgFact], str]:
+    """Slither's data-dependency IR for *repo*, and how it was obtained. (#3701)
+
+    ``slither .`` is one invocation of one solc over the whole tree, and there
+    are two ways that yields nothing to reason over:
+
+    * crytic-compile detects no build system, so the compilation unit is empty
+      and the printer emits no table at all;
+    * the tree mixes incompatible pragmas (0.6.9, 0.6.11 and ^0.8 in one flat
+      folder), so no single compiler can build it.
+
+    Either way the parsed graph comes back EMPTY, every sink the caller named is
+    unmatched, and the run reports UNDECIDED while blaming the caller's naming.
+    Falling back to one invocation per in-scope source — each with the compiler
+    its own pragma admits — recovered a 550-edge graph and 6 flows on a target
+    that had reported none.
+
+    Per file *only as a fallback*: on a project with a working build config the
+    whole-project unit is both faster and better (it sees cross-file
+    inheritance), so it is tried first and kept whenever it produced anything.
+    Returns ``(facts, note)`` where *note* is empty when the whole-project run
+    was enough.
+    """
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        parse_slither_data_dependency,
+    )
+
+    repo = Path(repo)
+    proc = run(
+        ["slither", ".", "--print", "data-dependency", *slither_compile_flags(repo)],
+        cwd=repo, timeout=600,
+    )
+    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    dfg = parse_slither_data_dependency(text)
+    if dfg:
+        return dfg, ""
+
+    from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        slither_solcs_select_args,
+    )
+
+    rels = iter_source_paths(repo)
+    capped = rels[:_PER_FILE_LIMIT]
+    if not capped:
+        return [], ""
+    merged: dict[tuple[str, str, str], DfgFact] = {}
+    compiled = 0
+    for rel in capped:
+        per = run(
+            ["slither", rel.as_posix(), "--print", "data-dependency",
+             "--solc-disable-warnings", *slither_solcs_select_args(repo / rel)],
+            cwd=repo, timeout=600,
+        )
+        per_text = (per.stdout or "") + "\n" + (per.stderr or "")
+        facts = parse_slither_data_dependency(per_text)
+        if not facts:
+            continue
+        compiled += 1
+        for fact in facts:
+            # A flat file inlines its dependencies, so the same contract's table
+            # is printed by several units. Keyed on where the variable lives,
+            # which is what makes it the same node.
+            merged.setdefault((fact.contract, fact.function, fact.variable), fact)
+    if not merged:
+        return [], (
+            f"`slither .` produced no data-dependency output and neither did "
+            f"any of the {len(capped)} in-scope source(s) analysed "
+            f"individually, so the dependency graph is EMPTY"
+        )
+    note = (
+        f"`slither .` produced no data-dependency output, so the graph was "
+        f"unioned from {compiled} of {len(capped)} in-scope source(s) analysed "
+        f"individually"
+    )
+    if len(rels) > len(capped):
+        note += (
+            f". Only the first {_PER_FILE_LIMIT} of {len(rels)} sources were "
+            f"analysed, so the graph is INCOMPLETE"
+        )
+    return list(merged.values()), note
+
+
 def run_taint_analysis(
     repo: Path,
     *,
@@ -261,16 +350,7 @@ def run_taint_analysis(
         result["skippedReason"] = "slither not found on PATH"
         return result
 
-    proc = run(
-        ["slither", ".", "--print", "data-dependency", *slither_compile_flags(repo)],
-        cwd=repo, timeout=600,
-    )
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    from audit_core.phases.p1_fingerprinting.graph_analysis import (
-        parse_slither_data_dependency,
-    )
-
-    dfg = parse_slither_data_dependency(text)
+    dfg, dfg_note = slither_dependency_graph(repo)
     assign = assign_facts_from_dfg(dfg)
     # The inter-procedural half. Without it `taint.dl`'s third rule has an empty
     # premise and the pass is a LOCAL dataflow analysis wearing an
@@ -304,8 +384,18 @@ def run_taint_analysis(
     # calling convention on a run where slither had compiled 0 contracts, so no
     # name could have matched — bare, qualified or otherwise — and the operator
     # was sent to rewrite arguments that were already correct. (#3516)
-    result["graphSize"] = len(graph_vars)
-    result["graphSample"] = sorted(graph_vars)[:8]
+    #
+    # Counted over the DEPENDENCY graph alone. `graph_vars` also holds the
+    # AST-derived `param_of` names, and those are always there — they need no
+    # compiler — so an empty Slither graph still measured in the hundreds and
+    # the #3516 branch could not fire on the very run it was written for. A
+    # state-variable sink can only ever match a dependency-graph name. (#3701)
+    dfg_vars = {str(v) for row in assign for v in row}
+    result["graphSize"] = len(dfg_vars)
+    result["graphSample"] = sorted(dfg_vars)[:8]
+    result["graphSource"] = dfg_note or "slither . --print data-dependency"
+    if dfg_note:
+        result["coverageLimitation"] = dfg_note
     # An operator reading "Inter-procedural Taint ... 9 flows" had no way to
     # know the ceiling. State how many cross-call edges the run actually had:
     # zero means every reported flow is same-function, whatever the title says.
@@ -315,11 +405,14 @@ def run_taint_analysis(
         "returnsTo": len(calls["returns_to"]),
     }
     if not calls["passes_to"] and not calls["returns_to"]:
-        result["coverageLimitation"] = (
+        interprocedural = (
             "no inter-procedural fact was extracted, so no flow could cross a "
             "call boundary. Every flow reported here is a same-function edge, "
             "and absence of a cross-call flow is UNKNOWN rather than clean"
         )
+        existing = str(result.get("coverageLimitation", ""))
+        result["coverageLimitation"] = (
+            f"{existing}; {interprocedural}" if existing else interprocedural)
     return result
 
 
@@ -421,11 +514,14 @@ def unmatched_name_note(
     if graph_size == 0:
         return (
             f"{subject} matched nothing because the dependency graph is EMPTY: "
-            f"slither compiled 0 contracts, so no name could have matched, "
-            f"whatever its form. This is not a naming problem. Check that "
-            f"in-scope sources were collected (scope.json inScope vs the paths "
-            f"the sources live under) and that slither's --filter-paths did not "
-            f"exclude them"
+            f"slither produced no data-dependency table, so no name could have "
+            f"matched, whatever its form. This is NOT a naming problem and "
+            f"rewriting the spec cannot fix it. The graph is built by "
+            f"`slither --print data-dependency`; check that it compiles the "
+            f"in-scope sources at all (a tree with no build config, or one "
+            f"mixing incompatible pragmas, compiles to nothing as a whole "
+            f"project), and that scope.json inScope names the paths the "
+            f"sources actually live under"
         )
     # The old text named `Contract.function:var`, a third form that does not
     # work -- it cost three attempts on a real run to discover the actual
@@ -572,6 +668,11 @@ def run_taint_scan(
             # A partially-unmatched spec still decided something, but the caller
             # must know which half of their spec was inert.
             note = f"{note}; {unmatched_note}"
+    # The three fields that tell a naming mistake from a degenerate graph were
+    # computed by `run_taint_analysis` and then dropped on the floor here, so
+    # the artefact carried the accusation ("your sinks matched nothing") without
+    # any of the evidence that would refute it. A caller reading taint.json
+    # could not see that the graph had 0 nodes. (#3701)
     return TaintScan(
         status="run" if (ran and not undecided) else "skipped",
         tool=str(raw.get("tool", "")),
@@ -580,4 +681,9 @@ def run_taint_scan(
         flows=rows,
         flowCount=len(rows),
         notes=note,
+        graphSize=int(raw.get("graphSize") or 0),
+        graphSample=[str(v) for v in (raw.get("graphSample") or [])],
+        graphSource=str(raw.get("graphSource", "")),
+        unmatchedNames={"sources": un_src, "sinks": un_sink},
+        coverageLimitation=str(raw.get("coverageLimitation", "")),
     )

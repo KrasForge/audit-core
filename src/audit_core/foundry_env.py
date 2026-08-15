@@ -98,3 +98,45 @@ def forge_std_available(repo: Path | None) -> bool:
             except OSError:
                 pass
     return False
+
+
+def emission_blocker(repo: Path | None, pragma: str, what: str = "harness") -> str:
+    """Why a generated ``.sol`` that CANNOT use the pre-0.8 shim must not be
+    written into *repo*, or ``""``.
+
+    The one question every in-target generator has to answer before it writes:
+    can the file it is about to emit share a compilation unit with the target.
+    It lands in the target's own Foundry test tree and ``forge build`` is
+    all-or-nothing, so a single file that cannot compile takes down the whole
+    repository — the target's own suite, the p5 property suite, every
+    hand-written PoC.
+
+    This is the third time the shape has been fixed here. ``scenario_seeds``
+    emitted ``forge-std/Test.sol`` into a ``^0.6.0`` tree (#3697);
+    ``two_instance_harness`` did the same under a hardcoded ``^0.8.19``
+    (#3712); ``invariant_suite`` wrote five files at the literal default
+    ``^0.8.0`` because nothing ever resolved the target's pragma (#3728).
+
+    **Deliberately only the pragma question, not forge-std resolution.** The
+    pragma is *provable*: it is read off the target's own sources, and forge-std
+    requires ``>=0.8``, so a pre-0.8 target admits neither forge-std nor a
+    ``^0.8.x`` harness, full stop. Whether ``forge-std/Test.sol`` *resolves*, by
+    contrast, is only answerable by a heuristic here — :func:`forge_std_available`
+    greps for ``lib/forge-std`` and remappings and cannot see a ``libs`` path or
+    a parent workspace. A generator that owns a compile check (``verify_build``)
+    should let the compiler answer that, because blocking on a wrong guess
+    silently disables the lane, which is worse than the breakage it prevents.
+
+    Most generators are NOT blocked by this: below 0.8 they emit
+    :mod:`harness_shim`'s stand-in beside the harness and import that. Call this
+    only when that fallback does not exist — halmos, whose ``SymTest`` requires
+    ``>=0.8`` itself, is the case it was written for.
+    """
+    from audit_core.phases.p5_dynamic_analysis.harness_shim import needs_shim
+
+    if needs_shim(pragma):
+        return (
+            f"the target's pragma ({pragma}) predates 0.8 and this {what} has no "
+            f"pre-0.8 form, so no pragma makes it compile against the target"
+        )
+    return ""

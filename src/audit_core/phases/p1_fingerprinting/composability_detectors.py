@@ -85,6 +85,54 @@ def _path_in_scope(
     return not any(rel.startswith(s) for s in out_scope)
 
 
+def _scope_entry_covers(entry: str, source_file: str, contract: str) -> bool:
+    """True when the scope entry *entry* names this finding's file or contract.
+
+    A scope entry that names a PATH is decided on the path alone. The old
+    fallback (``contract in s``) matched the contract NAME as a substring of any
+    scope path, so the everyday declaration
+    ``outOfScope: ["test/mocks/MockPool.sol"]`` excluded every finding for the
+    in-scope contract ``Pool``, and symmetrically ``inScope: ["src/Pool.sol"]``
+    kept findings from ``periphery/Pool.sol`` — a file the scope never included.
+    A *bare* contract-name entry ("Vault") still matches, but only by exact
+    name, never as a substring. (#2651, #944)
+    """
+    if _looks_like_path(entry):
+        if source_file:
+            return source_file.startswith(entry)
+        # No source file to test against: fall back to the entry's file stem,
+        # an exact name match rather than a substring.
+        return PurePosixPath(entry).stem == contract
+    return contract == entry
+
+
+def scope_admits(scope: dict, source_file: str, contract: str) -> bool:
+    """Whether a finding in *source_file* / *contract* survives the scope filter.
+
+    The per-finding half of the scope vocabulary, lifted out of
+    ``run_read_only_reentrancy_scan``'s inner closure so the OTHER call path
+    into the same detectors can apply the SAME test. ``graph_analysis`` re-runs
+    ``_scan_read_only_reentrancy`` and ``_scan_hook_inventory`` over the repo
+    itself and filtered neither, so one engagement read 4 read-only-reentrancy
+    findings out of ``read-only-reentrancy.json`` and 10 out of
+    ``graph-analysis.json`` — same detector, same phase, the extra 6 being
+    out-of-scope contracts plus byte-identical copies of in-scope files sitting
+    under a prior audit's ``audits/`` directory. An empty/absent scope admits
+    everything, which keeps a target that declared no scope unfiltered. (#3721)
+    """
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
+    if not in_scope and not out_scope:
+        return True
+    if in_scope and not any(
+        _scope_entry_covers(s, source_file, contract) for s in in_scope
+    ):
+        return False
+    return not any(
+        _scope_entry_covers(s, source_file, contract) for s in out_scope
+    )
+
+
 def _collect_scoped_sources(repo: Path, scope: dict) -> list[tuple[str, str]]:
     """Collect ``(rel_path, text)`` for every in-scope source file — once.
 
@@ -338,46 +386,21 @@ def run_read_only_reentrancy_scan(
 
     findings: list[ReadOnlyReentrancyEntry] = _scan_read_only_reentrancy(repo)
 
-    # Scope filter — only keep findings in-scope
-    in_scope = _scope_paths(scope, "inScope")
-    out_scope = _scope_paths(scope, "outOfScope")
-    if in_scope or out_scope:
-        filtered: list[ReadOnlyReentrancyEntry] = []
-        for entry in findings:
-            func = entry.viewFunction
-            contract = func.split(".")[0] if "." in func else func
-            src = entry.sourceFile
-
-            def _covers(s: str, src: str = src, contract: str = contract) -> bool:
-                # A scope entry that names a PATH is decided on the path alone.
-                # The old fallback (``contract in s``) matched the contract NAME
-                # as a substring of any scope path, so the everyday declaration
-                # ``outOfScope: ["test/mocks/MockPool.sol"]`` excluded every
-                # finding for the in-scope contract ``Pool``, and symmetrically
-                # ``inScope: ["src/Pool.sol"]`` kept findings from
-                # ``periphery/Pool.sol`` — a file the scope never included. A
-                # *bare* contract-name entry ("Vault") still matches, but only
-                # by exact name, never as a substring. ``src``/``contract`` are
-                # bound as defaults so the closure captures each iteration's
-                # value (not the last), per flake8-B023. (#2651, #944)
-                if _looks_like_path(s):
-                    if src:
-                        return src.startswith(s)
-                    # No sourceFile to test against: fall back to the entry's
-                    # file stem, an exact name match rather than a substring.
-                    return PurePosixPath(s).stem == contract
-                return contract == s
-
-            # Inclusion filter: with a narrowed inScope, drop findings not
-            # covered by any inScope entry. Previously matched the contract NAME
-            # as a substring of the scope path, so an ordinary directory scope
-            # ("src/") silently zeroed the whole detector. (#944)
-            if in_scope and not any(_covers(s) for s in in_scope):
-                continue
-            if out_scope and any(_covers(s) for s in out_scope):
-                continue
-            filtered.append(entry)
-        findings = filtered
+    # Scope filter — only keep findings in-scope. The test itself lives in
+    # ``scope_admits`` (module level) because ``graph_analysis`` runs the very
+    # same detector on its own and has to reach the same verdict. (#3721)
+    findings = [
+        entry for entry in findings
+        if scope_admits(
+            scope,
+            entry.sourceFile,
+            (
+                entry.viewFunction.split(".")[0]
+                if "." in entry.viewFunction
+                else entry.viewFunction
+            ),
+        )
+    ]
 
     _log(f"found {len(findings)} read-only reentrancy surfaces")
 

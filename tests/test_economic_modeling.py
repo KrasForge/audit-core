@@ -1059,7 +1059,12 @@ def test_break_even_tvl_zero_when_not_exploitable():
         exploit_prep, VALUE_FLOW_EMPTY, SCOPE_HIGH_TVL)
     r = report.results[0]
     assert r.extractableValueUsd == "unknown"
-    assert r.minimumTvlRequiredUsd == "$0.00"
+    # It reads "undetermined" rather than "$0.00" since #3702: this candidate is
+    # unreachable-as-far-as-we-know, not decided-unreachable, and "$0.00" is a
+    # concrete claim of its own ("no TVL is needed for this to pay"). The #1783
+    # invariant — never a concrete positive break-even for a candidate with no
+    # evidenced extraction path — still holds.
+    assert r.minimumTvlRequiredUsd == "undetermined"
 
 
 # ── #1783: numeric TVL must not crash the tool ────────────────────────────────
@@ -1353,3 +1358,171 @@ class TestUnknownValueIsNotEvidenceOfSafety:
         # row. (#3436)
         r = self._row({"economics": {"tvlUsd": 1_000_000}})
         assert r.extractableValueUsd != "unknown"
+
+
+class TestUndeterminedPrivilegeIsNotEvidenceOfSafety:
+    """#3702 — the #3435 guard could not fire when 6A decided no privilege.
+
+    The guard keyed on ``exploitability > 0``, and ``_exploitability_factor``
+    returns 0.0 for a DECIDED "trusted" and an UNDETERMINED "unknown" alike, so
+    a run whose privilege pre-screen decided nothing reproduced #3435 exactly:
+    82 of 82 rows "negligible", two of them Criticals with runnable PoCs.
+    """
+
+    @staticmethod
+    def _prep(privilege):
+        return {"candidates": [{
+            "id": "CAND-001",
+            "title": "Any caller buys the whole presale for ~0",
+            "suggestedClassification": "theft",
+            "privilegeFlag": privilege,
+        }]}
+
+    def _row(self, privilege, scope):
+        return calculate_attack_profitability(
+            self._prep(privilege), VALUE_FLOW_EMPTY, scope).results[0]
+
+    def test_an_undecided_privilege_does_not_read_negligible(self):
+        r = self._row("unknown", SCOPE_EMPTY)
+        assert r.economicSeverity == "undetermined"
+        assert r.profitabilityRatio == "undetermined"
+        assert r.minimumTvlRequiredUsd == "undetermined"
+
+    def test_an_absent_privilege_field_is_the_same_absence(self):
+        # `.get("privilegeFlag", "unknown")` supplies the default, so a
+        # candidate that never carried the field took the same path.
+        prep = {"candidates": [{
+            "id": "CAND-002", "title": "no privilege field at all",
+            "suggestedClassification": "theft"}]}
+        r = calculate_attack_profitability(
+            prep, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
+        assert r.economicSeverity == "undetermined"
+
+    def test_a_known_tvl_does_not_rescue_an_undecided_privilege(self):
+        # The other leg of the same failure: with TVL supplied, `extractable`
+        # is still 0 because reachability was never decided, so "negligible"
+        # was still asserted next to an "unknown" extractable value.
+        r = self._row("unknown", {"economics": {"custodiedValueUsd": 10_000_000}})
+        assert r.extractableValueUsd == "unknown"
+        assert r.economicSeverity == "undetermined"
+
+    def test_the_undecided_row_states_its_own_cause(self):
+        report = calculate_attack_profitability(
+            self._prep("unknown"), VALUE_FLOW_EMPTY,
+            {"economics": {"custodiedValueUsd": 10_000_000}})
+        assert "privilege pre-screen" in report.coverageLimitation
+        assert "requiredActor" in report.coverageLimitation
+
+    def test_a_decided_trusted_still_reads_negligible(self):
+        # "trusted" is a DECISION (#1168) and must not be laundered into
+        # "undetermined" — that would lose a real answer.
+        assert self._row("trusted", SCOPE_EMPTY).economicSeverity == "negligible"
+
+    def test_a_decided_untrusted_with_tvl_is_still_measured(self):
+        # The fix must not make an unknown privilege optimistic, nor damp down
+        # a genuinely evidenced one.
+        r = self._row("untrusted", {"economics": {"custodiedValueUsd": 10_000_000}})
+        assert r.extractableValueUsd != "unknown"
+        assert r.economicSeverity == "critical"
+
+    def test_an_unrecognised_value_class_stays_a_decided_zero(self):
+        # No recognised value class → no evidenced extraction path (#1783),
+        # which is a decision about the classification, not an absence.
+        prep = {"candidates": [{
+            "id": "CAND-003", "title": "spec drift",
+            "suggestedClassification": "spec-drift",
+            "privilegeFlag": "unknown"}]}
+        r = calculate_attack_profitability(
+            prep, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
+        assert r.economicSeverity == "negligible"
+
+
+_SOULBOUND_GOV_SOL = """
+pragma solidity ^0.8.20;
+import {ERC20Votes} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol";
+
+contract NexusToken is ERC20Permit, ERC20Votes, Ownable2Step {
+    uint256 public constant QUORUM = 4;
+    error SoulboundTransferNotAllowed();
+
+    function _update(address from, address to, uint256 amount)
+        internal override(ERC20, ERC20Votes) {
+        if (from != address(0) && to != address(0)) revert SoulboundTransferNotAllowed();
+        super._update(from, to, amount);
+    }
+}
+"""
+
+_TRANSFERABLE_GOV_SOL = """
+pragma solidity ^0.8.20;
+import {ERC20Votes} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol";
+
+contract FreeToken is ERC20Permit, ERC20Votes {
+    uint256 public constant QUORUM = 4;
+
+    function _update(address from, address to, uint256 amount)
+        internal override(ERC20, ERC20Votes) {
+        super._update(from, to, amount);
+    }
+}
+"""
+
+
+class TestGovernanceVectorsNeedAnAcquirableToken:
+    """#3703 — flash-loan capture reported "feasible" against a soulbound token.
+
+    Every GOV vector is an ACQUISITION attack, but the module never identified
+    the governance token and derived ``flashLoanFeasible`` from
+    ``not is_timelocked`` — the absence of a timelock in a scope.actors list
+    that is routinely empty. On a token whose transfers revert, all three
+    vectors are structurally impossible.
+    """
+
+    @staticmethod
+    def _report(tmp_path, source, name="Gov.sol"):
+        f = tmp_path / "contracts" / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(source)
+        return analyze_governance_attack_cost(
+            VALUE_FLOW_MEV, {"protocol": "TCG", "category": "governance"},
+            THREAT_MODEL_GOV, SCOPE_WITH_TVL, repo=tmp_path)
+
+    def test_a_soulbound_token_makes_every_vector_infeasible(self, tmp_path):
+        report = self._report(tmp_path, _SOULBOUND_GOV_SOL)
+        gov001 = next(v for v in report.vectors if v.vectorId == "GOV-001")
+        assert gov001.flashLoanFeasible is False
+        assert gov001.feasibility == "infeasible"
+        assert all("infeasible" in v.feasibility for v in report.vectors)
+
+    def test_the_infeasible_vector_cites_the_restriction(self, tmp_path):
+        report = self._report(tmp_path, _SOULBOUND_GOV_SOL)
+        gov001 = next(v for v in report.vectors if v.vectorId == "GOV-001")
+        assert "contracts/Gov.sol:" in gov001.tokenAcquisitionCostUsd
+        # No profit may be asserted for an impossible vector.
+        assert gov001.netProfitUsd == "n/a: vector infeasible"
+
+    def test_the_governance_token_is_named_from_source(self, tmp_path):
+        # It came from a scope actor whose name contains "gov"/"token", so it
+        # was "" on every scope that declares no actors — and the vectors were
+        # priced anyway.
+        report = self._report(tmp_path, _SOULBOUND_GOV_SOL)
+        assert report.governanceToken == "NexusToken"
+
+    def test_a_transferable_votes_token_is_still_feasible(self, tmp_path):
+        # The detector must not silence a real governance-capture finding.
+        report = self._report(tmp_path, _TRANSFERABLE_GOV_SOL)
+        gov001 = next(v for v in report.vectors if v.vectorId == "GOV-001")
+        assert gov001.flashLoanFeasible is True
+        assert gov001.feasibility == "feasible"
+
+    def test_a_supply_from_another_contract_is_labelled_as_such(self, tmp_path):
+        # The supply constant is matched by name across the repo, so on a
+        # two-token system it lands on the other token's cap and was printed
+        # as the governance token's supply.
+        (tmp_path / "contracts").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "contracts" / "Sale.sol").write_text(
+            "pragma solidity ^0.8.20;\n"
+            "contract Sale { uint256 public constant HARD_CAP = 600_000_000e18; }\n"
+        )
+        report = self._report(tmp_path, _SOULBOUND_GOV_SOL)
+        assert "not in the governance token NexusToken" in report.totalSupply

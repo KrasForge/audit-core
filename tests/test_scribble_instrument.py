@@ -687,3 +687,73 @@ class TestNoCopyWhenNothingArmed:
         res = si.run_scribble(
             repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
         assert res["annotationsArmed"] == 1 == res["annotationCount"]
+
+
+class TestFailedArmIsNotAZeroCount3758:
+    """#3758 — a scribble that died before parsing reported "armed 0 annotation(s)".
+
+    On the reported run the annotated copy carried four correctly anchored
+    annotations and the globally installed scribble exited 1 on
+    ``EACCES: permission denied, mkdir '<node_modules>/solc-typed-ast/
+    .compiler_cache'`` before it read any of them. The wrapper kept only the
+    (absent) instrumented count, left ``skippedReason`` empty, and folded the
+    run in with ``degraded: false`` — so "could not run" and "nothing to arm"
+    were the same 0 in every summary layer a later phase reads.
+    """
+
+    EACCES = (
+        "EACCES: permission denied, mkdir "
+        "'/usr/local/lib/node_modules/eth-scribble/node_modules/"
+        "solc-typed-ast/.compiler_cache'"
+    )
+
+    def _run(self, tmp_path, monkeypatch, stderr: str, returncode: int = 1):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            pass
+
+        _Proc.returncode = returncode
+        _Proc.stdout = ""
+        _Proc.stderr = stderr
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+        return si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+
+    def test_pre_parse_failure_surfaces_the_tool_error(self, tmp_path, monkeypatch):
+        res = self._run(tmp_path, monkeypatch, self.EACCES)
+
+        # The annotation WAS derived and written; only the arm failed.
+        assert res["annotationsArmed"] == 1
+        assert res["ran"] is True and res["ok"] is False
+        assert "EACCES: permission denied" in res["skippedReason"]
+        assert res["skipReasonKind"] == "arm-failed"
+        # The count of armed annotations is not the report of the failure.
+        notes = res["testRuns"][0]["notes"]
+        assert "armed 0 annotation(s)" not in notes
+        assert "FAILED" in notes and "EACCES" in notes
+
+    def test_failure_with_no_output_still_names_the_exit_code(
+        self, tmp_path, monkeypatch,
+    ):
+        res = self._run(tmp_path, monkeypatch, "", returncode=127)
+        assert "exited 127" in res["skippedReason"]
+
+    def test_folded_result_is_degraded_and_names_the_lane(
+        self, tmp_path, monkeypatch,
+    ):
+        res = self._run(tmp_path, monkeypatch, self.EACCES)
+        data = si.fold_into_test_results(None, res)
+
+        assert data["degraded"] is True
+        lanes = [x for x in data["undecidedLanes"] if x["tool"] == "scribble"]
+        assert lanes and "EACCES" in lanes[0]["reason"]
+
+    def test_a_successful_arm_still_reports_its_count(self, tmp_path, monkeypatch):
+        res = self._run(tmp_path, monkeypatch, ARM_OUTPUT, returncode=0)
+        assert res["ok"] is True
+        assert res["skippedReason"] == ""
+        assert res["testRuns"][0]["notes"] == "armed 2 annotation(s)"
+        assert si.fold_into_test_results(None, res)["undecidedLanes"] == []

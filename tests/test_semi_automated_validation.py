@@ -918,6 +918,194 @@ Warning (2072): Unused local variable.
         assert v.verdict == "discard"
 
 
+class TestThePocRunsInItsOwnFoundryProject:
+    """#3759 — forge ran with ``cwd=repo`` whatever project the PoC lived in.
+
+    A hand-authored PoC bound with ``--poc-path`` routinely sits in a separate
+    harness (the target repo was a whitepaper repo, not a Foundry project), and
+    forge takes its project from the working directory. All 30 bound, green
+    PoCs came back ``failing`` / ``testsExecuted: 0`` with "the PoC does not
+    reproduce as written" — 30 refutations manufactured by a wrong directory.
+    """
+
+    GREEN = ("Ran 1 test for test/poc/F008.t.sol:PocTest\n"
+             "[PASS] test_F008_Pin() (gas: 11513)\n"
+             "Suite result: ok. 1 passed; 0 failed; 0 skipped\n")
+    RED = ("Ran 1 test for test/poc/F008.t.sol:PocTest\n"
+           "[FAIL] test_F008_Pin() (gas: 11513)\n"
+           "Suite result: FAILED. 0 passed; 1 failed; 0 skipped\n")
+
+    @staticmethod
+    def _harness(tmp_path: Path) -> Path:
+        """A Foundry project OUTSIDE the target repo, with a bridge profile."""
+        harness = tmp_path / "harness"
+        (harness / "test" / "poc").mkdir(parents=True)
+        (harness / "test-bridge").mkdir(parents=True)
+        (harness / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "src"\ntest = "test"\n\n'
+            '[profile.bridge]\nsrc = "src"\ntest = "test-bridge"\n'
+        )
+        (harness / "test" / "poc" / "F008.t.sol").write_text(
+            "contract PocTest { function test_F008_Pin() public {} }")
+        (harness / "test-bridge" / "BridgeBurn.t.sol").write_text(
+            "contract BridgeTest { function test_Burn() public {} }")
+        return harness
+
+    def _run(self, monkeypatch, repo, poc, output):
+        calls: list[dict] = []
+
+        class _Proc:
+            returncode = 0 if output is self.GREEN else 1
+            stdout = output
+            stderr = ""
+
+        def _fake_run(cmd, cwd, timeout=600, env=None, **kw):
+            calls.append({"cmd": list(cmd), "cwd": Path(cwd),
+                          "env": dict(env or {})})
+            return _Proc()
+
+        monkeypatch.setattr(mod, "which", lambda name: True)
+        monkeypatch.setattr(mod, "run", _fake_run)
+        runs = mod.run_poc_tests(
+            [ExploitCandidate(id="CAND-001", pocPath=str(poc))],
+            repo, skip_tools=False)
+        return runs, calls
+
+    def test_forge_runs_from_the_pocs_own_project_root(self, tmp_path,
+                                                       monkeypatch):
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        harness = self._harness(tmp_path)
+        poc = harness / "test" / "poc" / "F008.t.sol"
+        runs, calls = self._run(monkeypatch, repo, poc, self.GREEN)
+        assert calls[0]["cwd"] == harness, "forge must run from the PoC's root"
+        # The path on the command line is relative to that root, which is the
+        # form a reader can paste under the recorded `cd`.
+        assert "test/poc/F008.t.sol" in calls[0]["cmd"]
+        assert runs[0].status == "passing"
+        assert runs[0].testsExecuted == 1
+        assert str(harness) in runs[0].command
+
+    def test_a_profile_test_dir_sets_foundry_profile(self, tmp_path,
+                                                     monkeypatch):
+        """`[profile.bridge] test = "test-bridge"`: the default profile does
+        not collect that directory, so the run executes 0 tests without it."""
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        harness = self._harness(tmp_path)
+        poc = harness / "test-bridge" / "BridgeBurn.t.sol"
+        runs, calls = self._run(monkeypatch, repo, poc, self.GREEN)
+        assert calls[0]["env"].get("FOUNDRY_PROFILE") == "bridge"
+        assert "FOUNDRY_PROFILE=bridge" in runs[0].command
+        assert runs[0].status == "passing"
+
+    def test_a_poc_under_the_default_test_dir_needs_no_profile(self, tmp_path,
+                                                               monkeypatch):
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        harness = self._harness(tmp_path)
+        poc = harness / "test" / "poc" / "F008.t.sol"
+        _runs, calls = self._run(monkeypatch, repo, poc, self.GREEN)
+        assert "FOUNDRY_PROFILE" not in calls[0]["env"]
+
+    def test_no_foundry_project_is_unmeasured_never_failing(self, tmp_path,
+                                                            monkeypatch):
+        """A PoC forge was never given a project for has NO verdict. Reporting
+        it as "does not reproduce" is the refutation this defect invented."""
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        orphan = tmp_path / "orphan"
+        orphan.mkdir()
+        poc = orphan / "Loose.t.sol"
+        poc.write_text("contract T { function test_A() public {} }")
+        runs, calls = self._run(monkeypatch, repo, poc, self.GREEN)
+        assert calls == [], "forge must not be run without a project"
+        assert runs[0].status == "unknown"
+        assert "reproduce" not in runs[0].notes
+        assert "no Foundry project" in runs[0].notes
+
+    def test_a_genuinely_failing_poc_is_still_failing(self, tmp_path,
+                                                      monkeypatch):
+        """The fix is about the working directory, not about the verdict: a
+        red suite in the right project stays red."""
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        harness = self._harness(tmp_path)
+        poc = harness / "test" / "poc" / "F008.t.sol"
+        runs, _calls = self._run(monkeypatch, repo, poc, self.RED)
+        assert runs[0].status == "failing"
+
+    def test_the_compile_check_builds_the_pocs_project_too(self, tmp_path,
+                                                           monkeypatch):
+        """The same shape, implemented twice: 6B.2 passed `--root repo`, so it
+        built the TARGET and attributed its diagnostics to a scaffold solc
+        never opened."""
+        repo = tmp_path / "white-paper"
+        repo.mkdir()
+        harness = self._harness(tmp_path)
+        poc = harness / "test-bridge" / "BridgeBurn.t.sol"
+        calls: list[dict] = []
+
+        class _Proc:
+            returncode = 0
+            stdout = "Compiler run successful!"
+            stderr = ""
+
+        def _fake_run(cmd, cwd, timeout=600, env=None, **kw):
+            calls.append({"cmd": list(cmd), "cwd": Path(cwd),
+                          "env": dict(env or {})})
+            return _Proc()
+
+        monkeypatch.setattr(mod, "which", lambda name: True)
+        monkeypatch.setattr(mod, "run", _fake_run)
+        results = check_poc_compilation(
+            [ExploitCandidate(id="CAND-014", pocPath=str(poc))],
+            repo, skip_tools=False)
+        assert calls[0]["cwd"] == harness
+        assert calls[0]["cmd"][calls[0]["cmd"].index("--root") + 1] == str(harness)
+        assert calls[0]["env"].get("FOUNDRY_PROFILE") == "bridge"
+        assert results[0].status == "compiled"
+
+
+class TestFoundryProjectResolution:
+    """#3759 — the pure halves, so the resolution is pinned without forge."""
+
+    def test_the_nearest_ancestor_with_a_foundry_toml_wins(self, tmp_path):
+        outer = tmp_path / "outer"
+        inner = outer / "packages" / "harness"
+        (inner / "test").mkdir(parents=True)
+        (outer / "foundry.toml").write_text('[profile.default]\n')
+        (inner / "foundry.toml").write_text('[profile.default]\n')
+        poc = inner / "test" / "A.t.sol"
+        poc.write_text("// poc")
+        assert mod.foundry_project_root(poc) == inner
+
+    def test_no_ancestor_project_is_none(self, tmp_path):
+        poc = tmp_path / "A.t.sol"
+        poc.write_text("// poc")
+        assert mod.foundry_project_root(poc) is None
+
+    def test_the_default_profile_is_preferred_when_it_collects_the_path(
+            self, tmp_path):
+        """`[profile.poc] test = "test/poc"` also matches, but the default
+        already collects it and needs no environment."""
+        (tmp_path / "test" / "poc").mkdir(parents=True)
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\ntest = "test"\n\n'
+            '[profile.poc]\ntest = "test/poc"\n'
+        )
+        poc = tmp_path / "test" / "poc" / "A.t.sol"
+        poc.write_text("// poc")
+        assert mod.foundry_profile_for(tmp_path, poc) == ""
+
+    def test_a_malformed_foundry_toml_yields_the_default_profile(self, tmp_path):
+        (tmp_path / "test").mkdir()
+        (tmp_path / "foundry.toml").write_text("[profile.default\nnot toml")
+        poc = tmp_path / "test" / "A.t.sol"
+        poc.write_text("// poc")
+        assert mod.foundry_profile_for(tmp_path, poc) == ""
+
+
 class TestAttributeBuildErrors:
     def test_only_errors_are_attributed(self):
         got = attribute_build_errors(

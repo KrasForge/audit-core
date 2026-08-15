@@ -23,6 +23,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
     _augment_with_library,
+    _compatible_pragma,
     _constructor_params,
     _default_value,
     _deploy_target,
@@ -30,11 +31,10 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _ident,
     _needs_zeroinit_local,
     _nested_types,
-    _primary_contract,
     _qualify,
-    extract_entry_points,
     invariant_coverage,
     invariants_from_artefacts,
+    select_target_contract,
 )
 from audit_core.runner import (
     audit_core_test_dir,
@@ -445,33 +445,27 @@ def _to_test_runs(parsed: dict, contract: str) -> list[dict]:
     return runs
 
 
-def _select_target(
-    sources: list[tuple[str, str]], target_name: str | None,
-) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one).
+def _environment_blocker(repo: Path, source_text: str = "") -> str:
+    """Why ``HalmosChecks.t.sol`` cannot compile in *repo*, or ``""``. (#3729)
 
-    Extraction is scoped to the file's resolved deploy target. Unscoped, a
-    function declared only on a sibling ``interface`` or helper contract in the
-    same file was attributed to the target — so the harness emitted
-    ``target.pokeOracle(...)`` (``Member not found``, whole harness uncompilable,
-    zero symbolic results while the tool still reported a written scaffold) and
-    the state-changing count was inflated, which could hand the "busiest target"
-    slot to the wrong file. (#2269)
+    The target predates 0.8, so the harness's ``^0.8.13`` cannot share a
+    compilation unit with it. Unlike the fuzz harnesses there is no pre-0.8
+    fallback to emit: ``SymTest`` and halmos both require ``>=0.8``, so the
+    hardcoded pragma is CORRECT and there is nothing to templatize. halmos is
+    simply not applicable to the target, and the harness has to be parked and
+    say so.
+
+    Only the pragma is asked about, not whether forge-std resolves: the shared
+    guard explains why (the compiler is the authority on resolution, and
+    ``test_remapping_alone_counts_as_resolvable`` pins the existing contract
+    that a halmos-cheatcodes remapping alone is enough).
     """
-    best: tuple[str, str, list[EntryPoint]] | None = None
-    best_count = -1
-    for path, text in sources:
-        contract = _primary_contract(text, Path(path).stem)
-        if target_name and contract != target_name:
-            continue
-        eps = extract_entry_points(text, contract)
-        state_changing = sum(
-            1 for e in eps if e.mutability not in ("view", "pure"))
-        if state_changing > best_count:
-            best_count, best = state_changing, (path, text, eps)
-    if best is None or best_count <= 0:
-        return None
-    return best
+    from audit_core.foundry_env import emission_blocker, target_pragma
+
+    pragma = (
+        _compatible_pragma(source_text) if source_text else target_pragma(repo)
+    )
+    return emission_blocker(repo, pragma, "halmos harness")
 
 
 def _halmos_cheatcodes_available(repo: Path) -> bool:
@@ -526,7 +520,20 @@ def write_halmos_harness(
     source = generate_halmos_tests(
         invariants, entry_points, contract, import_path,
         constructor_params=constructor_params, source_text=source_text)
-    compilable = _halmos_cheatcodes_available(repo)
+    # halmos-cheatcodes is not the only thing that has to resolve. The harness
+    # is pinned at `pragma ^0.8.13` and imports forge-std, and unlike the sibling
+    # generators that pin is CORRECT — SymTest and halmos itself require >=0.8,
+    # so a pre-0.8 target cannot host this harness at any pragma and there is
+    # nothing to templatize. What was missing is that it must then be parked
+    # rather than written live: with a halmos-cheatcodes remapping present on a
+    # ^0.6.0 target the proxy said "resolvable" and a live ^0.8.13 `.t.sol`
+    # landed in the target's test tree, failing `forge build` for the whole
+    # repository. The `verify_build` roll-back below is not a backstop for it —
+    # it reports success whenever the target has no `foundry.toml`. Park with the
+    # real reason, so the artefact says "halmos does not apply here" instead of
+    # "dependency missing". (#3729)
+    env_blocker = _environment_blocker(repo, source_text)
+    compilable = _halmos_cheatcodes_available(repo) and not env_blocker
     name = _CHECK_NAME if compilable else _CHECK_PARKED_NAME
     rel = audit_core_test_rel(repo, name)
     stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
@@ -567,11 +574,18 @@ def write_halmos_harness(
         "generatedFiles": [rel],
         "scaffoldPath": rel,
         "status": "generated" if compilable else "parked",
+        # The environment reason comes FIRST: on a pre-0.8 target "install
+        # halmos-cheatcodes" is advice that cannot work, and a reader following
+        # it learns nothing about why the lane is empty. (#3729)
         "blockedReason": "" if compilable else (
             f"the harness does not compile in this repo ({build_error}); parked "
             f"at {audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot "
             f"break `forge build` for the whole repository"
             if build_error else
+            f"{env_blocker}; harness parked at "
+            f"{audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot break "
+            f"`forge build` for the whole repository"
+            if env_blocker else
             "halmos-cheatcodes not resolvable in this repo; harness parked at "
             f"{audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot break "
             "`forge build` "
@@ -640,13 +654,12 @@ def run_halmos(
         "testRuns": [],
     }
 
-    selected = _select_target(gather_sources(repo), target_name)
+    selected = select_target_contract(gather_sources(repo), target_name)
     if selected is None:
         result["skippedReason"] = "no suitable target contract found"
         return result
 
-    path, text, eps = selected
-    contract = _primary_contract(text, Path(path).stem)
+    path, text, contract, eps = selected
     invs = list(invariants) if invariants is not None else invariants_from_artefacts(
         invariants_data or {})
     if seed_library:

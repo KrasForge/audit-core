@@ -139,10 +139,35 @@ _MSG_SEND_SOL = re.compile(
     r"ILayerZeroEndpoint.*\.send|sendMessage|ccipSend|"
     r"IBridge.*\.send|IMailbox.*\.dispatch|"
     r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens|"
-    r"sendTo[A-Z]\w*|depositFor|lockAndSend)\b"
-    r"|(?:send|_send|_dispatch)\s*\()",
+    r"sendTo[A-Z]\w*|depositFor|lockAndSend|"
+    # Arbitrum Nitro: the L2 token burns on the way OUT, and the
+    # gateway/precompile entrypoints that carry the message. (#3753)
+    r"bridgeBurn|outboundTransfer|finalizeOutboundTransfer|"
+    r"sendTxToL1|createRetryableTicket|unsafeCreateRetryableTicket)\b)",
     re.IGNORECASE,
 )
+
+#: A bare `send(` / `_send(` / `_dispatch(` -- no vendor name, no message shape,
+#: just the verb. Kept as a last-resort alternative for a bridge that names its
+#: own outbound call, but held apart from the names above because it is also the
+#: signature of the ERC-777 token method (`send(address,uint256,bytes)` and its
+#: `_send(...)` internal), which is a LOCAL transfer and not a message at all.
+#: (#3754)
+_MSG_SEND_BARE_SOL = re.compile(
+    r"\b(?:send|_send|_dispatch)\s*\(",
+    re.IGNORECASE,
+)
+
+#: A file that IMPLEMENTS ERC-777, not one that merely calls an ERC-777 token.
+#: In it the bare verb above is suppressed -- for that file only, and only for
+#: that one alternative, so every vendor-named and shape-based send pattern
+#: still applies and an omnichain ERC-777 token stays visible. (#3754)
+_ERC777_IMPL_SOL = re.compile(
+    r"\bcontract\s+\w+\s+is\s+[^{]*\bERC777\b"
+    r"|\binterface\s+IERC777\b"
+    r"|\bfunction\s+operatorSend\s*\(",
+)
+
 # Solidity cross-chain message receiving
 _MSG_RECV_SOL = re.compile(
     r"\b(?:(?:lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
@@ -150,7 +175,10 @@ _MSG_RECV_SOL = re.compile(
     r"handle\s*\(\s*uint32|onOFTReceived|sgReceive|_credit|"
     r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived|"
     r"submitBatch|submitLogicCall|processBatch|executeMessage|"
-    r"claimTokens|mintFromRemote)\b"
+    r"claimTokens|mintFromRemote|"
+    # Arbitrum Nitro inbound: the L2 token mints on delivery, and the
+    # gateway finalises the inbound transfer. (#3753)
+    r"bridgeMint|finalizeInboundTransfer)\b"
     r"|_execute\s*\()",
 )
 
@@ -246,7 +274,10 @@ _CONFIG_SURFACE_SOL = re.compile(
     r"setUlnConfig|setSendConfig|setReceiveConfig|"
     r"setRelayer|setDailyLimit|setMaxDailyVolume|"
     r"setRequiredSignatures|setValidator|setBridge|"
-    r"setMinConfirmations|setGasLimit)\s*\(",
+    r"setMinConfirmations|setGasLimit|"
+    # Arbitrum Nitro trusted-remote setters: the gateway address IS the
+    # authentication, so a setter for it is a config surface. (#3753)
+    r"setGateway|setL2Gateway|setCounterpartGateway|setL1Address)\s*\(",
 )
 _GRACE_PERIOD_SOL = re.compile(
     r"\b(gracePeriod|grace_period|GRACE_PERIOD|timelock|"
@@ -280,9 +311,15 @@ _ORDERED_NONCE_SOL = re.compile(
     r"OrderedNonce|_assertNonceOrdering)\b",
     re.IGNORECASE,
 )
+#: Arbitrum Nitro states its trusted remote as a pair of plain address fields
+#: (`l2Gateway`/`l1Address`) plus the modifier that compares msg.sender to one
+#: of them, never as a `peers[eid]` mapping — so an L2 custom token reported
+#: NO trusted-peer surface at all. (#3753)
 _PEER_MAPPING_SOL = re.compile(
     r"\b(setPeer|peers|trustedRemote|trustedRemoteLookup|"
-    r"_peers\[|isPeer|_getPeerOrRevert)\b",
+    r"_peers\[|isPeer|_getPeerOrRevert|"
+    r"l2Gateway|l1Counterpart|counterpartGateway|"
+    r"onlyGateway|onlyCounterpartGateway)\b",
 )
 _DELEGATE_SOL = re.compile(
     r"\b(setDelegate|delegate\(\)|delegateMapping|"
@@ -313,7 +350,10 @@ _RETRY_FEATURE_SOL = re.compile(
 # is checked against _RECEIVE_AUTH_RE in _detect_unguarded_receive. (#1812)
 _RECEIVE_SIG_RE = re.compile(
     r"function\s+(lzReceive|_lzReceive|onReceive|ccipReceive|"
-    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\s*\([^)]*\)\s*"
+    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived|"
+    # Arbitrum Nitro: an unguarded bridgeMint mints from nothing, which is
+    # this detector's whole point, and it was not in the vocabulary. (#3753)
+    r"bridgeMint|bridgeBurn|finalizeInboundTransfer)\s*\([^)]*\)\s*"
     r"(external|public)\b",
     re.DOTALL,
 )
@@ -326,7 +366,12 @@ _RECEIVE_SIG_RE = re.compile(
 # fully guarded handler. `msg.sender` anywhere in a require/if condition, or in
 # a comparison either way round, now counts. (#2489)
 _RECEIVE_AUTH_RE = re.compile(
-    r"\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|onlyValidator)\b"
+    # `onlyGateway`/`onlyCounterpartGateway` are Arbitrum Nitro's endpoint
+    # guard. Added with the bridgeMint/bridgeBurn handlers above, never
+    # after: recognising the handler without its guard turns every correctly
+    # authenticated L2 custom token into a critical unguarded-receive. (#3753)
+    r"\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|onlyValidator|"
+    r"onlyGateway|onlyCounterpartGateway)\b"
     r"|require\s*\([^;{}]*msg\.sender"
     r"|if\s*\([^;{}]*msg\.sender"
     r"|msg\.sender\s*[!=]="
@@ -344,9 +389,16 @@ _EID_COMPARE_RE = re.compile(
     r"|\b(?:peers|trustedRemote)\s*\[\s*(?:_srcEid|srcEid|_eid|sourceChainId|srcChainId)"
     r"|\b(?:_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b\s*[!=]=",
 )
+#: Arbitrum Nitro names its counterpart in a plain address field and compares
+#: msg.sender against it (directly on L2, through the L1-to-L2 alias on the
+#: L1 side), so the gateway modifier and that comparison ARE the peer check.
+#: (#3753)
 _PEER_CHECK_IN_RECEIVE_RE = re.compile(
     r"\b(peers\[|trustedRemote\[|_getPeerOrRevert|"
-    r"require\s*\([^)]*peer|require\s*\([^)]*trustedRemote)\b",
+    r"require\s*\([^)]*peer|require\s*\([^)]*trustedRemote|"
+    r"onlyGateway|onlyCounterpartGateway|applyL1ToL2Alias|AddressAliasHelper)\b"
+    r"|(?:require|if)\s*\([^;{}]*\b(?:l2Gateway|l1Gateway|counterpartGateway|"
+    r"l1Counterpart|l2Counterpart)\b",
 )
 # Balanced-paren: `abi.decode(x, (T, U))` has an inner tuple paren, so a
 # `[^)]*` body stops early and a `);`-anchor never lines up. Match the full
@@ -381,6 +433,22 @@ _ENDPOINT_DEDUP_RE = re.compile(
     r"|\bILayerZeroEndpointV2\b"
     r"|\bOAppReceiver\b"
     r"|@layerzerolabs/oapp-evm",
+)
+
+# Arbitrum Nitro delivers L1->L2 through the Inbox/retryable-ticket layer and
+# L2->L1 through the Outbox, both of which dedup and order the message before
+# the gateway ever calls the token — so an L2 custom token holds no nonce
+# store, and an L1<->L2 pair has exactly one counterpart chain and therefore
+# no source-chain id to compare. Flagging either on this family is a false
+# positive of the same kind _ENDPOINT_DEDUP_RE exists to prevent. The
+# exemption covers ONLY missing-nonce/missing-eid: an unguarded bridgeMint
+# and a missing counterpart check are still reported, so it cannot hide the
+# bug class that actually bites this family. (#3753)
+_ARB_GATEWAY_DEDUP_RE = re.compile(
+    r"\bIArbToken\b|\bICustomToken\b|\bArbitrumEnabledToken\b"
+    r"|\bIL2GatewayRouter\b|\bIL1GatewayRouter\b"
+    r"|\bonlyCounterpartGateway\b"
+    r"|\bbridgeMint\s*\([^)]*\)[^;{}]*\bonlyGateway\b",
 )
 
 # LayerZero-v2 ULN security stack (bug class 11.13): a message is only as
@@ -430,6 +498,7 @@ def scan_message_patterns(
 
     patterns_sol: list[tuple[re.Pattern[str], str]] = [
         (_MSG_SEND_SOL, "send"),
+        (_MSG_SEND_BARE_SOL, "send"),
         (_MSG_SEND_EVENT_SOL, "send"),
         (_MSG_RECV_SOL, "receive"),
         (_NONCE_CHECK_SOL, "nonce-check"),
@@ -456,6 +525,14 @@ def scan_message_patterns(
         rel = _rel(fpath, repo)
         contract = fpath.stem
         current_fn = ""
+        # Every messagePattern row this scan produced on an ERC-777 token
+        # trio was the token's own `send`/`_send`, reported as a cross-chain
+        # message: 51 rows, no bridge among them. Drop the bare verb for a
+        # file that implements ERC-777. (#3754)
+        file_patterns = active_patterns
+        if not is_soroban and _ERC777_IMPL_SOL.search(text):
+            file_patterns = [(r, n) for r, n in active_patterns
+                             if r is not _MSG_SEND_BARE_SOL]
 
         for i, line in enumerate(_lines(text), 1):
             # Track current function
@@ -467,7 +544,7 @@ def scan_message_patterns(
                 if fn_m:
                     current_fn = fn_m.group(1)
 
-            for regex, pattern in active_patterns:
+            for regex, pattern in file_patterns:
                 if regex.search(line):
                     hits.append(MessagePatternHit(
                         file=rel,
@@ -817,6 +894,10 @@ def _detect_missing_nonce_check(
         # protection to the Endpoint — never flag them.
         if any(_ENDPOINT_DEDUP_RE.search(t) for t in file_texts):
             continue
+        # Same reasoning for an Arbitrum Nitro token/gateway: the Inbox and
+        # Outbox consume the message before the gateway call. (#3753)
+        if any(_ARB_GATEWAY_DEDUP_RE.search(t) for t in file_texts):
+            continue
         # Otherwise require a real nonce consume in *some* receive handler body
         # (not a bare declaration elsewhere in the file).
         if any(_NONCE_CONSUME_RE.search(b) for b in bodies):
@@ -963,8 +1044,12 @@ def _detect_missing_eid_check(
     by_rel = {_rel(f, repo): f for f in files}
 
     for contract, hits in _receive_hits_by_contract(repo, msg_hits, files).items():
-        bodies, _ = _receive_handler_bodies(repo, hits, files, by_rel)
+        bodies, file_texts = _receive_handler_bodies(repo, hits, files, by_rel)
         if any(_EID_COMPARE_RE.search(b) for b in bodies):
+            continue
+        # An Arbitrum L1<->L2 pair has exactly one counterpart chain, so
+        # there is no source-chain id for the handler to check. (#3753)
+        if any(_ARB_GATEWAY_DEDUP_RE.search(t) for t in file_texts):
             continue
         hit = hits[0]
         bugs.append(CrossChainBugCandidate(

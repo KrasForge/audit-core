@@ -167,11 +167,63 @@ _AA_MODULE_FN = re.compile(
 _AA_DELEGATION = re.compile(r"7702|0xef0100|SET_CODE_TX|delegateDesignation")
 
 #: Parameter/state names that mean "the caller chose this address", i.e. an
-#: external-call target the attacker controls.
-_ATTACKER_TARGET_HINTS = (
+#: external-call target the attacker controls. Matched against the identifier's
+#: *name tokens*, never as a bare substring — see :func:`_receiver_is_caller_chosen`.
+_ATTACKER_TARGET_HINTS = frozenset({
     "callto", "target", "to", "receiver", "recipient", "spender", "router",
     "callee", "executor", "adapter", "handler", "destination", "dest",
-)
+})
+
+#: The words an identifier is made of: `callTo` → `call`, `to`; `_tokenA` →
+#: `token`, `a`; `ROUTER` → `router`.
+_IDENT_TOKENS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
+
+#: A state variable whose address is fixed at deploy time. One declaration
+#: statement, so a `constant` inside a string or a later statement on another
+#: line cannot be read as a declaration.
+_FIXED_ADDRESS_DECL = re.compile(
+    r"^[^\n;]*?\b(?:constant|immutable)\b[^;=\n]*?(\w+)\s*(?:=|;)", re.M)
+
+
+def _name_tokens(name: str) -> set[str]:
+    return {t.lower() for t in _IDENT_TOKENS.findall(name)}
+
+
+def _fixed_address_names(text: str) -> frozenset[str]:
+    """State variables declared ``constant`` / ``immutable`` in *text*. (#3755)"""
+    return frozenset(m.group(1) for m in _FIXED_ADDRESS_DECL.finditer(text))
+
+
+def _receiver_is_caller_chosen(
+    receiver: str, param_names: set[str], fixed: frozenset[str],
+) -> bool:
+    """Whether the callee address of an external call is the CALLER's choice.
+
+    Two things this used to get wrong, both of which put a lead in front of a
+    review lane that has no control point to chase (#3755):
+
+    * the hints were tested as bare **substrings** of the receiver name, and
+      ``to`` is a substring of ``_token``, ``FACTORY``, ``custodian`` and
+      ``storage``. On a target whose whole token surface is
+      ``IERC777(_token).send(…)`` that was 13 of 20 facts in the class, every
+      one of them describing an address the caller cannot pick. Matching the
+      identifier's name TOKENS keeps the shape that motivated the hint list
+      (Connext's ``IFulfillHelper(callTo).addFunds``, where ``callTo`` yields
+      ``call``/``to``) and drops the accidental hits;
+    * a receiver that IS a hint word can still be fixed at deploy time —
+      ``address private constant ROUTER = 0x4752…`` is a hint match and a
+      compile-time literal. Bytecode analysis already carries this distinction
+      (`bytecode_evm_analysis`'s ``_CALLEE_CONST`` / ``_CALLEE_IMMUTABLE``); the
+      source-level walk did not.
+
+    A parameter wins over both: an argument named after a constant is still
+    whatever the caller passed.
+    """
+    if receiver in param_names:
+        return True
+    if receiver in {n.lower() for n in fixed}:
+        return False
+    return bool(_name_tokens(receiver) & _ATTACKER_TARGET_HINTS)
 
 
 def _fragment(line: str) -> str:
@@ -225,6 +277,7 @@ def extract_structural_facts(
     for rel, raw in sources:
         text = _blank_comments(raw)
         aa_file = bool(_AA_SCOPE.search(text))
+        fixed_addresses = _fixed_address_names(text)
 
         # ── declarations ------------------------------------------------
         ledgers: set[str] = set()
@@ -306,9 +359,8 @@ def extract_structural_facts(
             }
             for em in _EXTERNAL_CALL.finditer(body):
                 receiver = (em.group(1) or em.group(2) or em.group(3) or "").lower()
-                controlled = receiver in param_names or any(
-                    h in receiver for h in _ATTACKER_TARGET_HINTS
-                )
+                controlled = _receiver_is_caller_chosen(
+                    receiver, param_names, fixed_addresses)
                 if not controlled:
                     continue
                 in_try = bool(_TRY.search(body))

@@ -186,12 +186,22 @@ def derive_default_spec(sources: list[tuple[str, str]]) -> DefaultSpec:
 
 #: The correct statement of the calling convention, used in every place that
 #: previously named the third form that does not work.
+#:
+#: The last sentence used to read "There is no `Contract.function:var` form",
+#: which is false: that is precisely the form `assign_facts_from_dfg` builds,
+#: every name in the message's own graph sample has it, and `_expand_against_
+#: graph` matches it exactly when a caller supplies one. The convention is
+#: about the SUFFIX a name is matched on, so say that instead of denying a form
+#: the reader can see in the sample two lines below. (#3701)
 SPEC_CONVENTION = (
     "Slither's data-dependency output uses TWO naming forms: function "
     "parameters and locals appear BARE (`amount`), state variables appear "
     "QUALIFIED (`TransactionManager.routerBalances`). So sources must be bare "
     "and sinks must be `Contract.stateVar`, e.g. "
     '{"sources": ["amount"], "sinks": ["TransactionManager.routerBalances"]}. '
-    "Mixing the forms up matches nothing. There is no `Contract.function:var` "
-    "form."
+    "Mixing the forms up matches nothing. Graph nodes themselves are scoped as "
+    "`Contract.function:name` (`ArbiFluxToken.lock:amount`, "
+    "`ArbiFluxToken.lock:ArbiFluxToken.addressLocks`) and a supplied name is "
+    "matched against the part after the colon, so a fully scoped name also "
+    "works, and matches that one node only."
 )

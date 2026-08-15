@@ -7,6 +7,7 @@ import json
 from audit_core.phases.p2_threat_modeling.expected_policies import (
     _POLICY_SIGNAL_RE,
     _categorise,
+    _formula_policy,
     run_expected_policies,
 )
 
@@ -187,3 +188,88 @@ class TestPolicySignalStems:
             "Repayment of principal is guaranteed by the reserve.",
         ):
             assert _POLICY_SIGNAL_RE.search(sent), sent
+
+
+_FORMULA_DOC = """# Rules
+
+## Minting formula
+
+**Unminted Amount** = (((0.00000001 * (Tokens Locked-in) * Unminted Blocks * \
+Burn Bonus Multiplier ) / 10000) * Time bonus multiplier) / 10000
+
+**My Ratio** = (My total burned for this address * 10000) / (My total locked-in tokens)
+
+**Bonus Multiplier** = Math.min(100000, ((MyRatio * 10000) / (Global Ratio)) + 10000)
+
+**Time Multiplier** = Math.min(30000, ((Unminted Blocks * 20000) / 161280) + 10000)
+
+Set FOO = bar in your environment before running the deployment script.
+
+```solidity
+uint256 mintAmount = getMintAmount(sourceAddress, targetBlock);
+globalBurnedAmount = globalBurnedAmount.add(amount);
+senderAddressLock.amount = 0;
+```
+
+The quick brown fox = the lazy dog in every retelling of the sentence.
+"""
+
+
+class TestFormulaLines:
+    """A published formula line is a policy the prose gate could not see. (#3722)
+
+    Every alternative in ``_POLICY_SIGNAL_RE`` is an English modal, verb or
+    preposition, and ``**Bonus Multiplier** = Math.min(...)`` has no verb, so the
+    Datamine white-paper's five reward formulas — the only precisely-checkable
+    policy statements in its docs — reached the p4 spec-conformance lane not at
+    all, while the code's additive bonus floor was 10000x below the published one.
+    """
+
+    def _run(self, tmp_path):
+        _write_target(tmp_path)
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs" / "rules.md").write_text(_FORMULA_DOC)
+        return run_expected_policies(tmp_path)
+
+    def test_formula_lines_are_reconstructed(self, tmp_path):
+        statements = [p["statement"] for p in self._run(tmp_path)["policies"]]
+        for label in (
+            "**Unminted Amount**",
+            "**My Ratio**",
+            "**Bonus Multiplier**",
+            "**Time Multiplier**",
+        ):
+            assert any(s.startswith(label) for s in statements), label
+
+    def test_formula_is_reward_basis_and_value_affecting(self, tmp_path):
+        bonus = [
+            p for p in self._run(tmp_path)["policies"]
+            if p["statement"].startswith("**Bonus Multiplier**")
+        ]
+        assert len(bonus) == 1
+        assert bonus[0]["category"] == "reward-basis"
+        assert bonus[0]["valueAffecting"] is True
+        assert bonus[0]["source"] == "doc"
+
+    def test_non_computing_equals_lines_stay_out(self, tmp_path):
+        statements = [p["statement"] for p in self._run(tmp_path)["policies"]]
+        assert not any(s.startswith("Set FOO") for s in statements)
+        assert not any(s.startswith("The quick brown fox") for s in statements)
+
+    def test_code_lines_in_fenced_blocks_stay_out(self, tmp_path):
+        """The docs embed the implementation; that is what a policy is diffed
+        *against*, so an assignment statement is not a policy. (#3722)"""
+        statements = [p["statement"] for p in self._run(tmp_path)["policies"]]
+        for code in (
+            "uint256 mintAmount",
+            "globalBurnedAmount =",
+            "senderAddressLock.amount = 0;",
+        ):
+            assert not any(code in s for s in statements), code
+
+    def test_formula_gate_needs_a_named_quantity(self):
+        assert _formula_policy("**Bonus Multiplier** = Math.min(100000, x + 10000)") == (
+            "reward-basis", True,
+        )
+        assert _formula_policy("**Block Height** = (parent height + 1)") is None
+        assert _formula_policy("Rewards are distributed pro-rata to lockers") is None

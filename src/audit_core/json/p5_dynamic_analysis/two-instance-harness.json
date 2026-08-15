@@ -3,6 +3,7 @@
   "srcInstance": "",
   "dstInstance": "",
   "relayerAdversary": [],
+  "scaffoldedInvariants": [],
   "assertedInvariants": [],
   "scaffoldPath": "",
   "generatedFiles": [],

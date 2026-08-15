@@ -2257,3 +2257,97 @@ def test_no_dead_guard_and_source_dir_constants():
     from audit_core.phases.p1_fingerprinting import graph_analysis as ga
     for name in ("_RE_GUARD", "_SOURCE_DIRS", "_MERMAID_CLASS_ANNOTATION"):
         assert not hasattr(ga, name), f"{name} is dead code — see #3245"
+
+
+# ── Scope filtering of the source-level scans ─────────────────────────────
+
+
+_SCOPED_SOL = """
+pragma solidity ^0.8.0;
+
+interface IERC20 {
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+interface IReceiver {
+    function onERC721Received(address from) external returns (bytes4);
+}
+
+contract Vault {
+    uint256 public totalShares;
+    IERC20 public token;
+
+    function pricePerShare() external view returns (uint256) {
+        return totalShares;
+    }
+
+    function withdrawAll(address to) external {
+        totalShares -= 1;
+        token.transfer(to, 1);
+        IReceiver(to).onERC721Received(msg.sender);
+        totalShares -= 2;
+    }
+}
+"""
+
+
+def _scoped_repo(tmp_path: Path) -> Path:
+    """An in-scope contract, a duplicate of it, and an out-of-scope contract."""
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "audits" / "prior").mkdir(parents=True)
+    (tmp_path / "contracts" / "InScope.sol").write_text(_SCOPED_SOL)
+    # Byte-identical copy shipped alongside a prior audit's report.
+    (tmp_path / "audits" / "prior" / "InScope.sol").write_text(_SCOPED_SOL)
+    (tmp_path / "contracts" / "OutOfScope.sol").write_text(
+        _SCOPED_SOL.replace("contract Vault", "contract OutVault")
+    )
+    return tmp_path
+
+
+_SCOPE = {
+    "inScope": ["contracts/InScope.sol"],
+    "outOfScope": ["audits/", "contracts/OutOfScope.sol"],
+}
+
+
+def test_graph_analysis_source_scans_honour_scope(tmp_path):
+    """graph_analysis must reach the same verdict as the standalone detector.
+
+    Both source-level scans ran repo-wide with no scope filter while their
+    standalone p1 entry points applied one, so the same detector reported 4
+    read-only-reentrancy findings in `read-only-reentrancy.json` and 10 in
+    `graph-analysis.json` — the extra rows being out-of-scope contracts and
+    byte-identical duplicates of files already counted, which then propagated
+    into p2 and p3. (#3721)
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        run_read_only_reentrancy_scan,
+    )
+
+    repo = _scoped_repo(tmp_path)
+
+    standalone = run_read_only_reentrancy_scan(repo, _SCOPE)["readOnlyReentrancy"]
+    assert {e["sourceFile"] for e in standalone} == {"contracts/InScope.sol"}
+
+    result = run_graph_analysis({}, _SCOPE, {}, {}, {}, {}, repo=repo)
+    assert {e.sourceFile for e in result.readOnlyReentrancy} == {
+        "contracts/InScope.sol"
+    }
+    assert len(result.readOnlyReentrancy) == len(standalone)
+    assert {e.file for e in result.hookInventory} == {"contracts/InScope.sol"}
+
+
+def test_source_scans_unfiltered_without_scope(tmp_path):
+    """No declared scope still admits every contract. (#3721)"""
+    repo = _scoped_repo(tmp_path)
+
+    assert {e.sourceFile for e in _scan_read_only_reentrancy(repo)} == {
+        "contracts/InScope.sol",
+        "contracts/OutOfScope.sol",
+        "audits/prior/InScope.sol",
+    }
+    assert {e.file for e in _scan_hook_inventory(repo, {}, {})} == {
+        "contracts/InScope.sol",
+        "contracts/OutOfScope.sol",
+        "audits/prior/InScope.sol",
+    }

@@ -31,6 +31,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _detect_unguarded_external_calls,
     _detect_upgradeable_lock_risk,
     _extract_contract_blocks,
+    _file_pragma_specs,
     _find_cross_contract_gaps,
     _find_rs_source_root,
     _find_shared_state_conflicts,
@@ -4202,6 +4203,66 @@ class TestPragmaSolcVersion:
         assert _pragma_solc_version(tmp_path / "nope.sol") == ""
 
 
+# ── #3752: a flattened source declares more than one pragma ───────────────
+
+
+class TestFlattenedFilePragmas:
+    """Every pragma in the file binds the compiler, not just the first one.
+
+    The defect (#3752): a flattened target — the vendored OpenZeppelin tree at
+    ``^0.6.0`` above the project's own contract at ``0.6.9`` — resolved from the
+    FIRST pragma only, so mythril was pinned to the newest installed 0.6.x
+    (0.6.12) and every target died at ``ParserError: Source file requires
+    different compiler version`` pointing at the second pragma. Both compilers
+    the sources actually ask for were installed on that host.
+    """
+
+    FLAT = (
+        "// SPDX-License-Identifier: MIT\n"
+        "pragma solidity ^0.6.0;\n"
+        "library SafeMath { }\n"
+        "pragma solidity 0.6.9;\n"
+        "contract A { }\n"
+    )
+
+    def _flat(self, tmp_path: Path) -> Path:
+        f = tmp_path / "Flat.sol"
+        f.write_text(self.FLAT)
+        return f
+
+    def test_every_pragma_is_collected(self, tmp_path: Path):
+        assert _file_pragma_specs(self._flat(tmp_path)) == ["^0.6.0", "0.6.9"]
+
+    def test_a_commented_out_pragma_does_not_constrain(self, tmp_path: Path):
+        f = tmp_path / "A.sol"
+        f.write_text("// pragma solidity 0.4.24;\npragma solidity ^0.8.0;\n")
+        assert _file_pragma_specs(f) == ["^0.8.0"]
+
+    def test_resolve_honours_the_narrower_second_pragma(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 8, 30), (0, 6, 12), (0, 6, 11), (0, 6, 9)])
+        assert _resolve_solc_pin(self._flat(tmp_path)) == "0.6.9"
+
+    def test_project_pin_the_second_pragma_forbids_is_ignored(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions",
+                            lambda: [(0, 6, 12), (0, 6, 9)])
+        assert _resolve_solc_pin(
+            self._flat(tmp_path), project_pin="0.6.12") == "0.6.9"
+
+    def test_literal_fallback_reads_the_whole_file(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """Nothing installed: name the version the file's own contract pins."""
+        monkeypatch.setattr(f"{MOD}.installed_solc_versions", lambda: [])
+        f = self._flat(tmp_path)
+        assert _pragma_solc_version(f) == "0.6.9"
+        assert _resolve_solc_pin(f) == "0.6.9"
+
+
 class TestMythrilFatalError:
     """`myth analyze -o json` exits 0 while reporting a fatal compile error."""
 
@@ -5006,3 +5067,195 @@ class TestAPluginCrashIsRecovered:
         assert PLUGIN_DROPPED_NOTE in result.stderr
         assert "nft_approve_warning" in result.stderr
         assert "UNDECIDED for this target, not clean" in result.stderr
+
+
+# ── a config-less tree of flat sources is not an empty target (#3701) ───────
+
+_NOTHING_COMPILED_LOG = (
+    "No contract was analyzed\n"
+    ". analyzed (0 contracts with 101 detectors), 0 result(s) found\n"
+)
+
+_ONE_FINDING = json.dumps({"results": {"detectors": [
+    {"check": "incorrect-equality", "impact": "Medium", "confidence": "High",
+     "description": "strict equality", "elements": [
+         {"source_mapping": {"filename_relative": "contracts/A.sol",
+                             "lines": [7]}}]},
+]}})
+
+
+class TestAnEmptyCompilationUnitFallsBackToPerFile:
+    """`slither .` asks crytic-compile to find a build system. A tree of flat
+    `.sol` files with no foundry.toml / hardhat.config has none, so the
+    compilation unit comes back EMPTY and every detector's coverage is lost —
+    the run was filed as `0 findings` on a target that yielded 124 when the
+    sources were named individually. (#3701)"""
+
+    def _tree(self, tmp_path: Path) -> Path:
+        (tmp_path / "contracts").mkdir()
+        for name, pragma in (("A.sol", "0.6.9"), ("B.sol", "^0.8.0")):
+            (tmp_path / "contracts" / name).write_text(
+                f"pragma solidity {pragma};\ncontract {name[0]} {{}}\n")
+        return tmp_path
+
+    def _run(self, tmp_path: Path, per_file_report: str):
+        """Whole-project compiles nothing; a named source compiles."""
+        seen: list[list[str]] = []
+
+        def _run_stub(cmd, cwd=None, timeout=600, **kwargs):
+            seen.append([str(c) for c in cmd])
+            named = [c for c in cmd if str(c).endswith(".sol")]
+            if named and "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text(per_file_report)
+                return _FakeResult(stderr="contracts/A.sol analyzed (3 contracts)")
+            return _FakeResult(stderr=_NOTHING_COMPILED_LOG)
+
+        with patch("audit_core.runner.run", side_effect=_run_stub):
+            row = run_slither(self._tree(tmp_path), [], output_dir=tmp_path)
+        return row, seen
+
+    def test_the_sources_are_analysed_individually(self, tmp_path: Path):
+        row, seen = self._run(tmp_path, _ONE_FINDING)
+        named = [c for c in seen if any(str(x).endswith(".sol") for x in c)]
+        assert len(named) == 2, "each in-scope source needs its own unit"
+        assert row.findings, "the fallback recovered nothing"
+
+    def test_the_fallback_is_recorded_not_silent(self, tmp_path: Path):
+        row, _ = self._run(tmp_path, _ONE_FINDING)
+        assert "own compilation unit" in row.coverageLimitation
+        assert row.status == "ok"
+
+    def test_a_project_that_compiles_never_pays_for_the_fallback(
+        self, tmp_path: Path,
+    ):
+        # slither is minutes on a real project; a speculative per-file pass
+        # would multiply the phase's slowest analyzer by the file count.
+        seen: list[list[str]] = []
+
+        def _run_stub(cmd, cwd=None, timeout=600, **kwargs):
+            seen.append([str(c) for c in cmd])
+            if "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text(_ONE_FINDING)
+            return _FakeResult(stderr="15 contracts analyzed")
+
+        with patch("audit_core.runner.run", side_effect=_run_stub):
+            run_slither(self._tree(tmp_path), [], output_dir=tmp_path)
+        assert len([c for c in seen if any(
+            str(x).endswith(".sol") for x in c)]) == 0
+
+    def test_a_file_gets_the_compiler_its_own_pragma_admits(
+        self, tmp_path: Path,
+    ):
+        # A flat tree routinely mixes 0.6.9 and ^0.8 in one folder, and one
+        # solc cannot build both. Whichever version is selected, the two files
+        # must not be handed the same one.
+        _row, seen = self._run(tmp_path, _ONE_FINDING)
+        picked = {}
+        for cmd in seen:
+            named = [c for c in cmd if str(c).endswith(".sol")]
+            if named and "--solc-solcs-select" in cmd:
+                picked[named[0]] = cmd[cmd.index("--solc-solcs-select") + 1]
+        if picked:  # only when solc-select and some compilers are installed
+            assert len(set(picked.values())) == len(picked), picked
+
+    def test_a_file_that_did_not_compile_is_not_counted_as_analysed(
+        self, tmp_path: Path,
+    ):
+        # market.sol imports OpenZeppelin over https, so solc failed outright
+        # and slither printed no `analyzed (...)` line at all. "It did not say
+        # it compiled nothing" is not "it compiled something", and counting it
+        # put a never-looked-at file into the coverage tally.
+        def _run_stub(cmd, cwd=None, timeout=600, **kwargs):
+            named = [str(c) for c in cmd if str(c).endswith(".sol")]
+            if not named:
+                return _FakeResult(stderr=_NOTHING_COMPILED_LOG)
+            if named[0].endswith("B.sol"):
+                return _FakeResult(
+                    stderr="Error: Source \"https://...\" not found",
+                    returncode=255)
+            if "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text(_ONE_FINDING)
+            return _FakeResult(stderr="contracts/A.sol analyzed (3 contracts)")
+
+        with patch("audit_core.runner.run", side_effect=_run_stub):
+            row = run_slither(self._tree(tmp_path), [], output_dir=tmp_path)
+
+        assert row.analysedTargets == 1
+        assert row.totalTargets == 2
+        assert "did not compile" in row.coverageLimitation
+        assert "B.sol" in row.coverageLimitation
+
+    def test_a_per_file_pass_that_also_compiles_nothing_keeps_the_zero(
+        self, tmp_path: Path,
+    ):
+        # The fallback must not launder a genuinely unanalysable target into a
+        # clean-looking run.
+        def _run_stub(cmd, cwd=None, timeout=600, **kwargs):
+            if "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text("{}")
+            return _FakeResult(stderr=_NOTHING_COMPILED_LOG)
+
+        with patch("audit_core.runner.run", side_effect=_run_stub):
+            row = run_slither(self._tree(tmp_path), [], output_dir=tmp_path)
+        assert row.status == "error"
+        assert row.analysedTargets == 0
+        assert "UNDECIDED, not clean" in row.coverageLimitation
+
+
+class TestAnEmptyUnitIsNotBlamedOnFiltersThatDoNotExist:
+    """A wrong `skippedReason` is worse than none: naming --filter-paths as the
+    cause on a run that had none sent an operator to debug scope and
+    remappings on a target with neither. (#3701)"""
+
+    def _row(self, filters):
+        from audit_core.models import StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _mark_if_nothing_compiled,
+        )
+
+        row = StaticAnalysisRun(tool="slither", status="ok")
+        _mark_if_nothing_compiled(
+            row, _FakeResult(stderr=_NOTHING_COMPILED_LOG), filters)
+        return row
+
+    def test_no_filters_means_the_filters_are_not_blamed(self):
+        row = self._row([])
+        assert "--filter-paths" not in row.coverageLimitation
+        assert "no build system" in row.coverageLimitation
+
+    def test_filters_in_force_are_still_named_first(self):
+        row = self._row(["test/"])
+        assert "--filter-paths" in row.coverageLimitation
+        assert "test/" in row.coverageLimitation
+
+    def test_the_error_names_the_compilation_unit_not_the_symptom(self):
+        assert self._row([]).error == (
+            "crytic-compile produced an empty compilation unit")
+
+
+class TestARecoveredPluginCrashReachesTheArtefact:
+    """`run_slither_json` already retries without the plugin detectors (#3517),
+    but a recovered run exits 0 with findings, so it was filed as an ordinary
+    clean run and the narrowing reached nobody. (#3701)"""
+
+    def test_the_drop_is_recorded_on_the_row(self, tmp_path: Path):
+        from audit_core.models import StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _mark_if_plugins_dropped,
+        )
+        from audit_core.runner import PLUGIN_DROPPED_NOTE
+
+        row = StaticAnalysisRun(tool="slither", status="ok")
+        _mark_if_plugins_dropped(
+            row, _FakeResult(stderr=f"log\n{PLUGIN_DROPPED_NOTE} (x).\nmore"))
+        assert "UNDECIDED for this target, not clean" in row.coverageLimitation
+
+    def test_an_ordinary_run_gains_nothing(self):
+        from audit_core.models import StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _mark_if_plugins_dropped,
+        )
+
+        row = StaticAnalysisRun(tool="slither", status="ok")
+        _mark_if_plugins_dropped(row, _FakeResult(stderr="15 contracts"))
+        assert row.coverageLimitation == ""

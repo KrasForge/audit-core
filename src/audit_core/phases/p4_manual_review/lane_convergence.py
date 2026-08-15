@@ -425,6 +425,22 @@ def _single_lane_high_findings(
     produces over-confident findings. On the run that surfaced this, dispatching
     the refutation lane by hand over the four genuine single-lane High/Criticals
     refuted one outright and downgraded two.
+
+    An empty mechanism signature is read the SAME way on both sides. It is what
+    let a row into the cluster — `_Cluster.accepts` treats an unrecognised
+    wording as compatible with anything and admits it on the stronger locus
+    signal, the same resolved function — so counting that same emptiness as
+    dissent when the queue is built is the framework contradicting itself. It
+    did: on a run with a five-lane cluster at one function, four of the five
+    lanes wrote wording the curated vocabulary does not carry, every one of them
+    landed in `mechanismConvergence` under no mechanism at all, and the one lane
+    whose prose happened to contain a vocabulary term was queued as the lane
+    "every other lane walked past" — beside a cluster the same file stamped
+    `refutationRecommended: false` with `convergence: 5`. A vocabulary miss on
+    another lane's write-up is not evidence that lane was absent. Lanes carrying
+    a recognised but DISJOINT mechanism still do not count: those are the two
+    separately-fixable bugs in one function that #3420 exists to keep apart.
+    (#3756)
     """
     by_id = {
         str(f.get("id") or ""): f for f in findings if isinstance(f, dict)
@@ -432,6 +448,18 @@ def _single_lane_high_findings(
     cluster_of = {
         fid: c for c in clusters for fid in (c.get("findingIds") or [])
     }
+    # Per cluster, the lanes standing at the locus whose wording carried no
+    # recognised mechanism — present, but attributable to no mechanism bucket.
+    mechanism_less_lanes: dict[str, set[str]] = {}
+    for c in clusters:
+        member_rows = (
+            _row_of(by_id[m])
+            for m in (c.get("findingIds") or [])
+            if m in by_id
+        )
+        mechanism_less_lanes[str(c.get("clusterId") or "")] = {
+            r.lane for r in member_rows if r.lane and not r.mechanisms
+        }
     out: list[dict] = []
     for fid, finding in by_id.items():
         if not fid or _sev_key(str(finding.get("severity") or "")) > 1:
@@ -448,6 +476,13 @@ def _single_lane_high_findings(
             lanes |= set(per_mech.get(mech) or [])
         if not row.mechanisms:
             lanes = set(cluster.get("foundByLanes") or [])
+        else:
+            # …plus the lanes at this locus whose mechanism could not be read.
+            # They are in the cluster only because they share the resolved
+            # function, so they demonstrably read this code. (#3756)
+            lanes |= mechanism_less_lanes.get(
+                str(cluster.get("clusterId") or ""), set(),
+            )
         if row.lane:
             lanes.add(row.lane)
         if len(lanes) > 1:

@@ -94,10 +94,10 @@ def claimed_segments(scope: dict | None) -> frozenset[str]:
     if not scope:
         return frozenset()
     claimed: set[str] = set()
-    for entry in (scope.get("inScope") or []):
-        text = str(entry or "").strip().replace("\\", "/")
-        if not text:
-            continue
+    # Through the shared needle reader, so an annotated entry
+    # ("gost/test/swivel/Swivel.sol -- the sponsor's canonical tree") claims
+    # `test` here exactly as a bare one does. (#3723)
+    for text in scope_path_needles(scope.get("inScope")):
         parts = Path(text).parts
         # A trailing bare directory ("gost/test/") is a claim about that
         # directory too, so only drop the last part when it looks like a file.
@@ -167,17 +167,104 @@ _ANALYZER_DOT_DIRS = frozenset({
 })
 
 
+def scope_path_needles(entries: object) -> list[str]:
+    """The path each ``scope.inScope`` / ``outOfScope`` entry actually names.
+
+    An engagement writes its scope for a human, so an entry routinely carries
+    its rationale inline::
+
+        "contracts/flux.sol -- FluxToken, the Ethereum L1 counterpart; not one
+         of the 3 in-scope Arbitrum addresses"
+
+    Every matcher tested the WHOLE entry as a substring of the path, which is
+    backwards: that string is never a substring of ``contracts/flux.sol``, so an
+    exclusion written the normal way matched nothing at all. On the reported run
+    all 8 outOfScope entries were annotated, 5 of them naming a real file, and
+    the filter dropped 0 findings while 67 of 174 (38%) were about the excluded
+    contracts.
+
+    Only the entry's leading path token is taken -- deliberately not a blanket
+    loosening. A prose entry ("inlined OpenZeppelin / ERC-777 library code --
+    the program excludes imported contracts") yields ``inlined``, which matches
+    no path segment, rather than every path containing one of its words.
+    (#3723)
+    """
+    out: list[str] = []
+    if not isinstance(entries, (list, tuple)):
+        return out
+    for entry in entries:
+        text = str(entry or "").strip().replace("\\", "/")
+        if not text:
+            continue
+        # " -- " is the annotation separator the scope questionnaire emits; the
+        # first whitespace-delimited token covers the other forms
+        # ("contracts/market.sol (DatamineTimRewards) -- pragma ^0.8.0 ...").
+        head = text.split(" -- ", 1)[0].split()
+        token = head[0] if head else ""
+        while token.startswith("./"):
+            token = token[2:]
+        token = token.strip("/")
+        if token and token not in out:
+            out.append(token)
+    return out
+
+
+def names_a_path(needle: str) -> bool:
+    """Whether a scope needle is specific enough to exclude ON. (#3723)
+
+    "not listed in scope.inScope" deletes everything the list does not name, so
+    it may only fire off a list that names paths. An engagement that writes its
+    inScope as prose ("all contracts in the repo") yields the needle ``all``,
+    and treating that as the whole scope would drop every finding on the target
+    -- trading a leak for a blackout. A needle carrying a directory separator or
+    a source suffix is a path; a bare word is not, and merely fails to switch
+    the rule on (it still MATCHES, so a mixed list keeps working).
+    """
+    text = str(needle or "")
+    if "/" in text:
+        return True
+    dot = text.rfind(".")
+    return dot != -1 and text[dot:].lower() in _SOURCE_SUFFIXES
+
+
+def path_matches_scope_entry(needle: str, path: str) -> bool:
+    """Whether *path* IS *needle*, or lies under it -- on segment boundaries.
+
+    The unanchored substring test these lists used matches ``test`` inside
+    ``contracts/latest.sol``; anchoring to segments is what lets an entry be
+    matched without reintroducing the #2318 over-match. Both directions are
+    accepted because the two paths can be rooted differently: a container's
+    sub-project reports a finding at ``contracts/A.sol`` while the scope entry
+    reads ``code/proj/contracts/A.sol``, and they are the same file. (#3723)
+    """
+    n = str(needle or "").strip("/").lower()
+    p = str(path or "").strip("/").lower()
+    if not n or not p:
+        return False
+    if n == p:
+        return True
+    return p.endswith("/" + n) or n.endswith("/" + p) or f"/{n}/" in f"/{p}/"
+
+
 def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     """Why a finding at *path* is not about the target, or ``""``. (#3478, #3479)
 
-    The post-filter every analyzer's output passes through. The 64 native
-    `*_scan` detectors route through :func:`select_sol_sources` and were exactly
-    clean; the wrapped external analyzers each carry their own ad-hoc filtering
-    -- or none -- and contributed 461 findings from vendored dependencies,
-    out-of-scope mocks and the auditor's own forge-std harness. The per-tool
-    split was the tell: not one missing filter but N independently-maintained
-    ones, each with different holes (slither filtered mocks but not
-    `node_modules`; aderyn and semgrep filtered nothing).
+    The post-filter every analyzer's output passes through. The wrapped external
+    analyzers each carry their own ad-hoc filtering -- or none -- and
+    contributed 461 findings from vendored dependencies, out-of-scope mocks and
+    the auditor's own forge-std harness. The per-tool split was the tell: not
+    one missing filter but N independently-maintained ones, each with different
+    holes (slither filtered mocks but not `node_modules`; aderyn and semgrep
+    filtered nothing).
+
+    This used to claim the 64 native `*_scan` detectors "route through
+    :func:`select_sol_sources` and were exactly clean". They do not route
+    through it at all: they reach the corpus through
+    `fork_delta.gather_sources`, which enumerates `src/` + `contracts/` under a
+    directory-name heuristic and, until #3723, was never handed the engagement
+    scope. On the reported run they contributed 67 of 174 findings (38%) about
+    contracts the same scope.json excludes. The false claim is why nobody looked
+    -- so it is corrected here rather than deleted. (#3723)
 
     Takes a bare path so it can be applied to a finding whose repo root is no
     longer in hand -- which is the situation at the artefact write, the one
@@ -212,11 +299,28 @@ def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     # `outOfScope` survived the filter while in-scope findings were dropped by
     # the directory-name guess. The engagement is the authority in both
     # directions. (#3514)
-    for entry in ((scope or {}).get("outOfScope") or []):
-        needle = str(entry or "").strip().replace("\\", "/")
-        if needle and needle in normalised:
+    rel_posix = rel.as_posix()
+    for needle in scope_path_needles((scope or {}).get("outOfScope")):
+        if path_matches_scope_entry(needle, rel_posix):
             return f"listed in scope.outOfScope ('{needle}')"
-    return excluded_segment(rel, claimed_segments(scope))
+    segment = excluded_segment(rel, claimed_segments(scope))
+    if segment:
+        return segment
+    # The last rule :func:`select_sol_sources` applies and this filter did not:
+    # a file the engagement did not list is not under audit, wherever it sits.
+    # Without it a sibling in the SAME directory as the in-scope contracts --
+    # `contracts/flux.sol` beside `contracts/fluxL2.sol` -- was invisible to
+    # every check here, since neither the outOfScope test nor the directory-name
+    # guess can see it. The two functions are now one rule, so the set this
+    # drops and the set `select_sol_sources` refuses to read agree by
+    # construction. Applied only when the engagement actually named a path: a
+    # scope whose `inScope` is prose ("all contracts in the repo") yields no
+    # needles, and dropping everything would be worse than the leak. (#3723)
+    in_scope = scope_path_needles((scope or {}).get("inScope"))
+    if (any(names_a_path(n) for n in in_scope)
+            and not any(path_matches_scope_entry(n, rel_posix) for n in in_scope)):
+        return "not listed in scope.inScope"
+    return ""
 
 
 #: Extensions a finding about *code* carries. Anything else is an artefact
@@ -265,12 +369,42 @@ class SolSelection:
     def excluded_by_directory(self) -> list[str]:
         return sorted(p for p, r in self.excluded.items() if r.startswith("directory"))
 
+    def empty_selection_note(self, zero_result: str) -> str:
+        """Why a pass saw NO source at all, or ``""`` when it saw some. (#3698)
+
+        An empty selection and an empty result are the same ``0`` in every
+        headline a reader looks at. A pass whose scope needles miss the tree's
+        layout — ``scope.inScope`` naming ``contracts/*.sol`` against a harness
+        that restructured its sources under ``src/`` — excludes every candidate
+        and then reports "0 candidate mutants" / "0 hotspots", which presents as
+        a clean pass rather than as "I could not see any of your files". The
+        reason survives only inside ``excludedFiles``, which the summary layers
+        never carry. *zero_result* is the caller's own name for its empty
+        result, so the note says which number not to believe.
+        """
+        if self.files or not self.excluded:
+            return ""
+        tally: dict[str, int] = {}
+        for reason in self.excluded.values():
+            tally[reason] = tally.get(reason, 0) + 1
+        why = "; ".join(f"{n} {reason}" for reason, n in sorted(tally.items()))
+        return (
+            f"SAW NO IN-SCOPE SOLIDITY: all {len(self.excluded)} candidate .sol "
+            f"file(s) under the target were excluded ({why}). {zero_result} "
+            f"because no file was read, NOT because the target is clean. Check "
+            f"that scope.inScope matches this tree's layout."
+        )
+
 
 def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
     """In-scope ``.sol`` files under *repo*, relative, with the drops recorded."""
     scope = scope or {}
-    in_scope: list[str] = scope.get("inScope") or []
-    out_scope: list[str] = scope.get("outOfScope") or []
+    # One reader, one matcher, shared with :func:`out_of_scope_finding`: the
+    # selector's rule and the finding filter's rule were written twice and
+    # disagreed, and only the selector had the "not listed in inScope" case.
+    # (#3723)
+    in_scope: list[str] = scope_path_needles(scope.get("inScope"))
+    out_scope: list[str] = scope_path_needles(scope.get("outOfScope"))
     sel = SolSelection()
     for p in sorted(repo.rglob("*.sol")):
         rel_path = p.relative_to(repo)
@@ -293,15 +427,18 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         if gen:
             sel.excluded[rel] = f"pipeline-generated tree '{gen}'"
             continue
-        explicit = bool(in_scope) and any(s in rel for s in in_scope)
+        rel_posix = rel_path.as_posix()
+        explicit = bool(in_scope) and any(
+            path_matches_scope_entry(s, rel_posix) for s in in_scope)
         seg = "" if explicit else _is_excluded_dir(rel_path)
         if seg:
             sel.excluded[rel] = f"directory segment '{seg}'"
             continue
-        if out_scope and any(o in rel for o in out_scope):
+        if out_scope and any(
+                path_matches_scope_entry(o, rel_posix) for o in out_scope):
             sel.excluded[rel] = "listed in scope.outOfScope"
             continue
-        if in_scope and not any(s in rel for s in in_scope):
+        if any(names_a_path(entry) for entry in in_scope) and not explicit:
             sel.excluded[rel] = "not listed in scope.inScope"
             continue
         sel.files.append(rel)

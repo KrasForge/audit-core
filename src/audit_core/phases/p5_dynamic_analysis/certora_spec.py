@@ -38,10 +38,9 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _blank_sol,
     _contract_body,
     _ident,
-    _primary_contract,
-    extract_entry_points,
     invariants_from_artefacts,
     p4_verdicts,
+    select_target_contract,
 )
 from audit_core.runner import PROVER_ENV, run, save_raw
 
@@ -691,15 +690,29 @@ def _solc_from_fingerprint(fingerprint: dict | None) -> str:
     return ""
 
 
-def _pragma_spec(source: Path) -> str:
-    """The version expression on *source*'s own ``pragma solidity`` line."""
-    from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_of
+def _pragma_specs(source: Path) -> list[str]:
+    """Every distinct ``pragma solidity`` expression in *source*.
+
+    A FLATTENED file carries one pragma per inlined source, and solc enforces
+    them ALL over the single compilation unit. Reading only the first one
+    (``pragma_of``) picked ``^0.6.0`` for a file whose last section pins
+    ``0.6.9`` exactly, so the conf named solc 0.6.12 and certoraRun aborted in
+    compilation: ``ParserError: Source file requires different compiler
+    version``. The prover decided nothing and the artefact recorded a degraded,
+    undecided run. (#3721)
+    """
+    from audit_core.phases.p5_dynamic_analysis.smtchecker import _PRAGMA_RE
 
     try:
-        return pragma_of(source.parent, source.name, source.read_text(
-            encoding="utf-8", errors="replace"))
+        text = source.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return ""
+        return []
+    specs: list[str] = []
+    for m in _PRAGMA_RE.finditer(text):
+        spec = m.group(1).strip()
+        if spec and spec not in specs:
+            specs.append(spec)
+    return specs
 
 
 def solc_for_source(source: Path) -> str:
@@ -714,11 +727,11 @@ def solc_for_source(source: Path) -> str:
     from audit_core.phases.p5_dynamic_analysis.smtchecker import pragma_allows
     from audit_core.runner import installed_solc_versions
 
-    spec = _pragma_spec(source)
-    if not spec:
+    specs = _pragma_specs(source)
+    if not specs:
         return ""
     for ver in sorted(installed_solc_versions(), reverse=True):
-        if pragma_allows(spec, ver):
+        if all(pragma_allows(spec, ver) for spec in specs):
             return ".".join(str(part) for part in ver)
     return ""
 
@@ -744,17 +757,19 @@ def solc_for_verified_file(source: Path, fingerprint_version: str = "") -> str:
         pragma_allows,
     )
 
-    spec = _pragma_spec(source)
-    if not spec:
+    specs = _pragma_specs(source)
+    if not specs:
         return fingerprint_version
     m = _SEMVER_RE.search(fingerprint_version or "")
-    if m and pragma_allows(spec, (int(m.group(1)), int(m.group(2)), int(m.group(3)))):
-        return fingerprint_version
+    if m:
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if all(pragma_allows(spec, ver) for spec in specs):
+            return fingerprint_version
     # Nothing installed satisfies the pragma either: name the version the pragma
     # asks for so `_resolve_solc` can say which compiler to install. Falling back
     # to the rejected fingerprint version would re-pin the compiler that cannot
     # parse the file.
-    return solc_for_source(source) or _suggested_version([spec])
+    return solc_for_source(source) or _suggested_version(specs)
 
 
 def _solc_is_runnable(solc: str) -> bool:
@@ -807,8 +822,17 @@ def generate_certora_conf(
     source_rel = _rel(source_rel)
     spec_rel = _rel(spec_rel)
     spec = spec_rel or f"{_SPEC_REL_DIR}/{contract}.spec"
+    # certoraRun derives the contract name of an UNQUALIFIED file entry from the
+    # file stem, so a flattened `contracts/lockquidity.sol` holding
+    # `LockquidityToken` was rejected before compiling anything: "'verify'
+    # argument, LockquidityToken, doesn't match any contract name. Maybe you
+    # meant contract lockquidity?" — recorded as a degraded, undecided prover
+    # run. `file.sol:Contract` is the form the CLI's own hint names. (#3721)
+    file_entry = source_rel
+    if source_rel and Path(source_rel).stem != contract:
+        file_entry = f"{source_rel}:{contract}"
     conf: dict = {
-        "files": [source_rel] if source_rel else [],
+        "files": [file_entry] if source_rel else [],
         "verify": f"{contract}:{spec}",
         "msg": f"audit-core p5 Certora verification of {contract}",
         "rule_sanity": "basic",
@@ -1208,33 +1232,6 @@ def _to_test_runs(parsed: dict, contract: str) -> list[dict]:
     return runs
 
 
-def _select_target(
-    sources: list[tuple[str, str]], target_name: str | None,
-) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one).
-
-    Extraction is scoped to the file's resolved target contract. Unscoped, a
-    function declared only on a sibling ``interface`` or helper contract in the
-    same file was attributed to the target, inflating the state-changing count
-    (so the "busiest target" slot could go to the wrong file) and feeding
-    downstream generators methods the target does not expose. (#2269)
-    """
-    best: tuple[str, str, list[EntryPoint]] | None = None
-    best_count = -1
-    for path, text in sources:
-        contract = _primary_contract(text, Path(path).stem)
-        if target_name and contract != target_name:
-            continue
-        eps = extract_entry_points(text, contract)
-        state_changing = sum(
-            1 for e in eps if e.mutability not in ("view", "pure"))
-        if state_changing > best_count:
-            best_count, best = state_changing, (path, text, eps)
-    if best is None or best_count <= 0:
-        return None
-    return best
-
-
 def write_certora_scaffold(
     repo: Path,
     contract: str,
@@ -1325,7 +1322,7 @@ def run_certora(
         "testRuns": [],
     }
 
-    selected = _select_target(gather_sources(repo), target_name)
+    selected = select_target_contract(gather_sources(repo), target_name)
     if selected is None:
         # Naming the requested contract keeps a target-argument miss from
         # reading as a codebase-wide "nothing here to verify". (#3602, #3595)
@@ -1336,8 +1333,7 @@ def run_certora(
         result["skipReasonKind"] = "no-target"
         return result
 
-    path, text, eps = selected
-    contract = _primary_contract(text, Path(path).stem)
+    path, text, contract, eps = selected
     # A caller that named nothing gets the busiest contract, which is a fine
     # default and a terrible surprise: `certora_prep(target="MochiVault")`
     # followed by `formal_verify()` prepped one spec and verified another, and

@@ -25,6 +25,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     ghost_invariants,
     invariant_coverage,
     invariants_from_artefacts,
+    select_target_contract,
     write_harness,
 )
 
@@ -1002,3 +1003,53 @@ def test_a_statement_sequence_needs_an_assertion_and_a_target_access():
     assert not _is_statement_sequence("assertEq(1, 1);")
     # unbalanced
     assert not _is_statement_sequence("assertEq(target.g(, 1);")
+
+
+class TestSelectTargetContract3721:
+    """The selector ranks a file's contracts instead of resolving to one.
+
+    #3721: every generator (certora / halmos / scribble) resolved a file to
+    `_primary_contract`'s single pick and compared the caller's target against
+    THAT, so no contract but the file's first concrete declaration was
+    reachable. On a flattened source the first declaration is a vendored
+    `Context` shim with zero entry points.
+    """
+
+    FLAT = """
+pragma solidity ^0.6.0;
+contract Context {
+    function _msgSender() internal view returns (address) { return msg.sender; }
+}
+contract Base is Context {
+    function send(address to, uint256 amount) public {}
+    function approve(address to, uint256 amount) public {}
+    function transferFrom(address a, address b, uint256 c) public {}
+}
+contract MyToken is Base {
+    function lock(uint256 amount) public {}
+    function unlock(uint256 amount) public {}
+    function totalSupply() public view returns (uint256) {}
+}
+"""
+
+    def _sources(self):
+        return [("contracts/flat.sol", self.FLAT)]
+
+    def test_named_contract_is_found_past_the_first_declaration(self):
+        sel = select_target_contract(self._sources(), "MyToken")
+        assert sel is not None
+        assert sel[2] == "MyToken"
+        assert {e.name for e in sel[3]} == {"lock", "unlock", "totalSupply"}
+
+    def test_auto_pick_skips_a_base_a_sibling_inherits(self):
+        # `Base` has more state-changing entry points, but `MyToken` inherits
+        # it in the same file, so the derived contract carries that surface.
+        sel = select_target_contract(self._sources(), None)
+        assert sel is not None and sel[2] == "MyToken"
+
+    def test_a_contract_that_is_not_declared_still_misses(self):
+        assert select_target_contract(self._sources(), "Absent") is None
+
+    def test_a_contract_with_no_state_changing_surface_still_misses(self):
+        src = "contract Viewer { function peek() public view returns (uint) {} }"
+        assert select_target_contract([("V.sol", src)], "Viewer") is None

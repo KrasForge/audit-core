@@ -894,3 +894,66 @@ class TestUndeterminedRowsAreNotFlaggedAsProfitable:
         # "no" beside a row nobody priced reads as a measured "not profitable".
         assert "undetermined" in md.lower()
         assert "Undetermined:** 1" in md
+
+
+class TestAnUnavailableFlashLoanIsNotPriced:
+    """#3760 — the direct-custody drain charged `value * feeBps` even when the
+    scope's economics block declared `flashLoanAvailable: false`.
+
+    Found on a live Arbitrum target whose operator had MEASURED that neither
+    engine token is flash-borrowable: the row carried a $104.15 flash-loan fee
+    out of a $104.16 attack cost, so a phantom cost was 99.99% of the cost
+    side. It errs towards making an attack look more expensive, which is the
+    direction that silently unflags a thin-margin exploit.
+    """
+
+    ECON = {"custodiedValueUsd": 1_000_000.0, "gasUnits": 200_000,
+            "gasPriceGwei": 0.01, "ethPriceUsd": 3_000.0}
+
+    def _row(self, **econ):
+        res = run_profitability_ledger(
+            _VALUE_FLOW, None, {"economics": {**self.ECON, **econ}},
+            skip_tools=True)
+        return res, res["entries"][0]
+
+    def test_an_explicit_false_charges_no_flash_loan_fee(self):
+        _, row = self._row(flashLoanAvailable=False)
+        assert row["inputs"]["flashLoanFeeUsd"] == 0.0
+        # Gas is then the whole cost side.
+        assert row["attackCost"] == row["inputs"]["gasCostUsd"]
+
+    def test_the_row_records_that_the_attack_is_self_funded(self):
+        # A zero fee alone is ambiguous (a free flash loan reads the same), so
+        # the funding route is on the row.
+        _, row = self._row(flashLoanAvailable=False)
+        assert row["inputs"]["capitalSource"] == "self-funded"
+
+    def test_the_suppression_is_recorded_not_silent(self):
+        res, _ = self._row(flashLoanAvailable=False)
+        assert any("economics.flashLoanAvailable is false" in lim
+                   for lim in res["coverageLimitations"])
+
+    def test_a_string_false_is_honoured_too(self):
+        # Hand-written scope blocks carry the string spellings.
+        _, row = self._row(flashLoanAvailable="false")
+        assert row["inputs"]["flashLoanFeeUsd"] == 0.0
+
+    def test_an_absent_key_keeps_the_borrowed_capital_default(self):
+        # Unknown is not "unavailable": an operator who never measured the
+        # venue has said nothing, so the default path must not move.
+        _, row = self._row()
+        assert row["inputs"]["flashLoanFeeUsd"] == 1_000_000.0 * 9 / 1e4
+        assert row["inputs"]["capitalSource"] == "flash-loan"
+
+    def test_an_explicit_true_keeps_the_fee(self):
+        _, row = self._row(flashLoanAvailable=True)
+        assert row["inputs"]["flashLoanFeeUsd"] == 1_000_000.0 * 9 / 1e4
+        assert row["inputs"]["capitalSource"] == "flash-loan"
+
+    def test_an_unrecognised_value_is_unknown_not_unavailable(self):
+        _, row = self._row(flashLoanAvailable="maybe")
+        assert row["inputs"]["capitalSource"] == "flash-loan"
+
+    def test_a_configured_fee_bps_still_applies_when_borrowing_is_possible(self):
+        _, row = self._row(flashLoanFeeBps=50)
+        assert row["inputs"]["flashLoanFeeUsd"] == 1_000_000.0 * 50 / 1e4

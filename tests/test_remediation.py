@@ -49,9 +49,12 @@ def test_fix_verification_defaults() -> None:
 
 def test_deployment_verification_defaults() -> None:
     d = DeploymentVerification()
-    assert d.bytecodeMatch is False
-    assert d.commitMatch is False
+    # NOT CHECKED, not "does not match": these defaulted to False and rendered
+    # as four failed deployment checks on a target with no deployment. (#3720)
+    assert d.bytecodeMatch is None
+    assert d.commitMatch is None
     assert d.proxyWiring == ""
+    assert d.status == "notApplicable"
     assert d.verificationLinks == []
 
 
@@ -187,8 +190,10 @@ def test_verify_fixes_multiple(tmp_path: Path) -> None:
 def test_verify_deployment_empty() -> None:
     dv = verify_deployment(Path("/tmp"), {}, skip_tools=True)
     assert isinstance(dv, DeploymentVerification)
-    assert dv.bytecodeMatch is False
-    assert dv.commitMatch is False
+    # Nothing was checked, so nothing may read as a failed check. (#3720)
+    assert dv.bytecodeMatch is None
+    assert dv.commitMatch is None
+    assert dv.status == "notApplicable"
 
 
 def test_verify_deployment_does_not_echo_operator_flags() -> None:
@@ -205,10 +210,12 @@ def test_verify_deployment_does_not_echo_operator_flags() -> None:
         "verificationLinks": ["https://etherscan.io/address/0x123"],
     }
     dv = verify_deployment(Path("/tmp"), info, skip_tools=True)
-    # Verified-result fields stay at their unverified defaults.
+    # Verified-result fields stay at their unverified defaults (never True on
+    # operator input, #1223; None rather than False since nothing measured
+    # them, #3720).
     assert dv.proxyWiring == ""
-    assert dv.initializerCalled is False
-    assert dv.parametersCorrect is False
+    assert dv.initializerCalled is None
+    assert dv.parametersCorrect is None
     # The operator's raw claims are preserved but clearly labelled unverified.
     assert dv.operatorAsserted == {
         "proxyWiring": "transparent",

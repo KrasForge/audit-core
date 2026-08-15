@@ -14,11 +14,17 @@ _EMPTY_FINDING = {
     "id": "F1", "title": "reentrancy drain", "classification": "theft",
     "status": "proven", "sourceId": "S1", "poc": {"file": "test/E.t.sol"},
     "rootCause": "", "impact": "", "preconditions": [], "callSequence": [],
-    "invariantViolated": "", "redTeamReason": "",
+    "invariantViolated": "", "requiresBroken": [], "redTeamReason": "",
 }
 _AUTHORED_FINDING = {
     "id": "F2", "title": "authored", "rootCause": "human", "impact": "set",
     "preconditions": ["x"], "callSequence": ["a"], "invariantViolated": "inv",
+    # The REQUIRES side, authored. A finding carrying only `invariantViolated`
+    # has half a directed edge: that field is the `provides` ("produces the
+    # state: X is violated") and this is what the finding needs broken first.
+    # Until it was in `_AUTHOR_FIELDS` nothing ever asked for it, so it stayed
+    # empty on every finding and chain composition guessed from prose. (#3695)
+    "requiresBroken": ["none (self-contained)"],
     "redTeamReason": "real",
 }
 
@@ -33,10 +39,40 @@ def test_prepare_emits_task_only_for_empty_fields():
     assert task["findingId"] == "F1"
     assert set(task["targetFields"]) == {
         "rootCause", "impact", "preconditions", "callSequence",
-        "invariantViolated", "redTeamReason",
+        "invariantViolated", "requiresBroken", "redTeamReason",
     }
     # schema hint documents every author field
     assert set(res["schemaHint"]) == set(task["targetFields"])
+
+
+def test_the_requires_side_of_an_invariant_edge_is_asked_for(tmp_path):
+    """`invariantViolated` was already a typed `provides`, authored on 30 of 30
+    poc-verified findings. A directed graph needs both endpoints and the
+    pipeline only ever authored one, so chain composition fell back to
+    intersecting English words. The requires side has to be ASKED for -- the p2
+    invariant expressions sat at 2 of 983 for the same reason, and naming the
+    failure mode explicitly is what took them to 64 of 65. (#3695)"""
+    res = prepare_author_field_tasks({"findings": [_EMPTY_FINDING]})
+    task = res["tasks"][0]
+    assert "requiresBroken" in task["targetFields"]
+    hint = res["schemaHint"]["requiresBroken"]
+    # The hint must name the closed vocabulary AND the explicit empty decision,
+    # because "leave it empty rather than fabricate" is the wrong answer for
+    # exactly this field.
+    assert "invariant" in hint.lower()
+    assert "none (self-contained)" in hint
+    assert "none (self-contained)" in task["instructions"]
+
+
+def test_an_authored_requires_side_survives_apply(tmp_path):
+    """The field is a list, so it must be in `_LIST_AUTHOR_FIELDS` or apply
+    coerces it to the wrong shape. (#3695)"""
+    vf = {"findings": [dict(_EMPTY_FINDING)]}
+    res = apply_author_field_proposals(
+        vf, {"proposals": [{"findingId": "F1",
+                            "requiresBroken": ["solvencyHolds"]}]})
+    f1 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F1")
+    assert f1["requiresBroken"] == ["solvencyHolds"]
 
 
 def test_prepare_carries_matched_violation():
@@ -86,7 +122,59 @@ def test_apply_never_clobbers_authored_value():
     res = apply_author_field_proposals(vf, proposals)
     f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
     assert f2["rootCause"] == "human"  # preserved
-    assert any(s.get("reason") == "already authored" for s in res["apply"]["skipped"])
+    assert any("already authored" in (s.get("reason") or "")
+               for s in res["apply"]["skipped"])
+    # The skip has to name the remedy, or an auditor holding a value they know
+    # is wrong reads a flat refusal and hand-edits the artefact instead. (#3719)
+    assert any("replace=true" in (s.get("reason") or "")
+               for s in res["apply"]["skipped"])
+
+
+def test_apply_replaces_authored_value_and_keeps_the_prior_one():
+    """#3719: the 6C apply step had no correction mode, so a framework-corrupted
+    author field (#3718 transposed one finding's whole body onto another) could
+    not be repaired through any interface -- the corrupt prose *was* the
+    "already authored" value the fill-only rule protected. `replace` mirrors the
+    p2/p4 expression appliers: off by default, prior value kept in the receipt.
+    """
+    vf = _fresh_vf()
+    proposals = [{"findingId": "F2", "rootCause": "the CORRECT root cause",
+                  "preconditions": ["corrected"]}]
+    res = apply_author_field_proposals(vf, proposals, replace=True)
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "the CORRECT root cause"
+    assert f2["preconditions"] == ["corrected"]
+    row = res["apply"]["applied"][0]
+    assert row["findingId"] == "F2"
+    assert row["filledFields"] == []          # nothing was empty
+    assert row["replacedFields"] == ["rootCause", "preconditions"]
+    assert row["previousValues"] == {"rootCause": "human",
+                                     "preconditions": ["x"]}
+    assert not res["apply"]["skipped"]
+    assert "REPLACED" in res["apply"]["notes"]
+
+
+def test_apply_replace_can_be_set_per_proposal():
+    """Per-proposal `replace: true`, the way the p2 applier accepts it, so one
+    correction does not have to widen the whole call to overwrite mode."""
+    vf = _fresh_vf()
+    res = apply_author_field_proposals(vf, [
+        {"findingId": "F2", "rootCause": "corrected", "replace": True},
+    ])
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "corrected"
+    assert res["apply"]["applied"][0]["previousValues"] == {"rootCause": "human"}
+
+
+def test_apply_replace_still_ignores_an_empty_proposed_value():
+    """`replace` is a correction, not an eraser: an agent with nothing to say
+    must not be able to blank an authored field by passing replace."""
+    vf = _fresh_vf()
+    res = apply_author_field_proposals(
+        vf, [{"findingId": "F2", "rootCause": "", "impact": []}], replace=True)
+    f2 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F2")
+    assert f2["rootCause"] == "human"
+    assert res["apply"]["appliedCount"] == 0
 
 
 def test_apply_skips_unknown_finding():

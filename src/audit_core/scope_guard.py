@@ -30,7 +30,7 @@ matching one is wrong wherever it appears.
 
 from __future__ import annotations
 
-from audit_core.sol_scope import _SOURCE_SUFFIXES
+from audit_core.sol_scope import _SOURCE_SUFFIXES, scope_path_needles
 
 __all__ = ["SCOPE_VIOLATIONS_KEY", "out_of_scope_references", "stamp_scope_violations"]
 
@@ -64,11 +64,11 @@ def out_of_scope_references(data: object, scope: dict | None) -> list[dict]:
     violation — those are engagement-level provenance, and #3290 anchors them
     there deliberately.
     """
-    excluded = [
-        str(entry or "").strip().replace("\\", "/")
-        for entry in ((scope or {}).get("outOfScope") or [])
-    ]
-    excluded = [e for e in excluded if e]
+    # The entry's leading PATH token, not the whole entry: an engagement writes
+    # "contracts/flux.sol -- the L1 counterpart, not an in-scope address", and
+    # testing that whole string as a substring of a path matches nothing, so an
+    # annotated exclusion was silently unenforceable here. (#3723)
+    excluded = scope_path_needles((scope or {}).get("outOfScope"))
     if not excluded:
         return []
     hits: list[dict] = []

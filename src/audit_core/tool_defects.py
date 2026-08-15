@@ -125,7 +125,7 @@ class ToolDefect:
     #: whose re-run has not happened. Written only by :func:`update_rerun`, and
     #: `at` above is deliberately NOT touched by it: the two timestamps are the
     #: two moments, and collapsing them would hide that the fix and its
-    #: verification are separate events. (#3696)
+    #: verification are separate events. (#3689)
     rerunAt: str = ""
     rerunEvidence: str = ""
 
@@ -263,7 +263,7 @@ def record_defect(
 #: framework revisions, who reported it and when -- is the EVIDENCE, and an
 #: update path that could rewrite it would let a run edit its own history. The
 #: re-run outcome is the one thing that is genuinely not known yet at the moment
-#: the row is written. (#3696)
+#: the row is written. (#3689)
 _UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence")
 
 
@@ -287,7 +287,7 @@ def update_rerun(
     phase-6 agent hit, 23 rows becoming 24, one fix counted twice -- or to
     hand-edit the JSON, which is the thing this whole module exists to make
     unnecessary. A gate that can be tripped and not cleared stops being read as
-    a signal. (#3696)
+    a signal. (#3689)
 
     Narrow on purpose: only :data:`_UPDATABLE` moves, so the row's evidence is
     still immutable and no update can turn a `target-property` into a

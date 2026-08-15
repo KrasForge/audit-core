@@ -187,3 +187,98 @@ class TestComputeRoeGateUnchanged:
         gate, gaps = compute_roe_gate(terms)
         assert gate == "fail"
         assert any("safe harbor" in g for g in gaps)
+
+
+# ── #3697: the NDA blocker was unsatisfiable for a public program ───────────
+
+
+_PUBLIC_TERMS = {
+    "signedBeforeTechnicalWork": True,
+    "nda": {"signed": False, "term": "public bug bounty, no NDA"},
+    "disclosure": {"policy": "coordinated via the program page",
+                   "securityContact": "https://hackenproof.com/programs/acme"},
+}
+
+
+class TestPublicProgramNdaGate:
+    """A public bug bounty or audit contest has no NDA by construction, so an
+    unconditional `if not terms.nda.signed` made `roeGate` unable to return
+    "pass" for that entire engagement class. Intake then carried a blocking
+    "RoE gate" item and told the operator not to start the clock on an
+    engagement that was legitimately ready. (#3697)"""
+
+    def test_bug_bounty_type_waives_the_nda_blocker(self):
+        terms = run_engagement_terms(
+            {"engagement": {"type": "bug_bounty", "platform": "hackenproof"}},
+            dict(_PUBLIC_TERMS))
+        assert terms.ndaRequired is False
+        assert terms.roeGate == "pass"
+        assert terms.blockingGaps == []
+
+    def test_public_platform_alone_waives_it(self):
+        """`engagement.type` is free text a caller may leave blank; the platform
+        slug `engagement_source` detected is signal enough."""
+        terms = run_engagement_terms(
+            {"engagement": {"platform": "code4rena"}}, dict(_PUBLIC_TERMS))
+        assert terms.ndaRequired is False
+        assert terms.roeGate == "pass"
+
+    def test_platform_recorded_only_in_the_source_block_is_read(self):
+        terms = run_engagement_terms(
+            {"source": {"platform": "sherlock"}}, dict(_PUBLIC_TERMS))
+        assert terms.roeGate == "pass"
+
+    def test_hyphen_and_space_spellings_of_the_type_match(self):
+        for spelling in ("bug-bounty", "Bug Bounty", "AUDIT_CONTEST"):
+            terms = run_engagement_terms(
+                {"engagement": {"type": spelling}}, dict(_PUBLIC_TERMS))
+            assert terms.roeGate == "pass", spelling
+
+    def test_the_waiver_is_written_into_the_artefact(self):
+        """A waiver applied invisibly reads later as an engagement that had an
+        NDA. `nda.signed` must stay false and the reason must be on the record."""
+        terms = run_engagement_terms(
+            {"engagement": {"type": "bug_bounty"}}, dict(_PUBLIC_TERMS))
+        assert terms.nda.signed is False
+        assert "no NDA applies" in terms.notes
+        assert "engagement.type=bug_bounty" in terms.notes
+
+    def test_private_engagement_still_blocks_on_an_unsigned_nda(self):
+        """The blocker is correct and load-bearing for a client engagement."""
+        terms = run_engagement_terms(
+            {"engagement": {"client": "Acme", "type": "private"}},
+            dict(_PUBLIC_TERMS))
+        assert terms.ndaRequired is True
+        assert terms.roeGate == "fail"
+        assert "NDA not signed" in terms.blockingGaps
+
+    def test_unknown_engagement_type_still_requires_an_nda(self):
+        """Fail closed: only a recognised public signal waives the blocker."""
+        terms = run_engagement_terms(
+            {"engagement": {"type": "retainer", "platform": "acme-internal"}},
+            dict(_PUBLIC_TERMS))
+        assert terms.roeGate == "fail"
+        assert "NDA not signed" in terms.blockingGaps
+
+    def test_an_explicit_ndaRequired_in_the_answers_wins_over_detection(self):
+        """Detection is a seed, not an override: a private engagement run under
+        a public platform's disclosure rules can still declare an NDA, and a
+        caller who knows no NDA applies can say so without a platform slug."""
+        strict = run_engagement_terms(
+            {"engagement": {"type": "bug_bounty"}},
+            {**_PUBLIC_TERMS, "ndaRequired": True})
+        assert strict.roeGate == "fail"
+        assert "NDA not signed" in strict.blockingGaps
+
+        waived = run_engagement_terms({}, {**_PUBLIC_TERMS, "ndaRequired": False})
+        assert waived.roeGate == "pass"
+
+    def test_a_public_program_still_blocks_on_the_other_gaps(self):
+        """Waiving the NDA must not waive the rest of the RoE gate."""
+        terms = run_engagement_terms(
+            {"engagement": {"type": "bug_bounty"}},
+            {"nda": {"signed": False}, "signedBeforeTechnicalWork": True})
+        assert terms.roeGate == "fail"
+        assert "NDA not signed" not in terms.blockingGaps
+        assert any("disclosure policy" in g for g in terms.blockingGaps)
+        assert any("security contact" in g for g in terms.blockingGaps)

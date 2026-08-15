@@ -344,7 +344,8 @@ class TestDiffyscan:
             result = _run_diffyscan(
                 tmp_path, "0x1234", "src/V.sol", "http://rpc", None,
             )
-        assert result == ""
+        # ``(compared, reason)`` since #3697.
+        assert result == (False, "diffyscan is not installed")
 
     def test_run_success(self, tmp_path: Path) -> None:
         from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
@@ -357,10 +358,11 @@ class TestDiffyscan:
             patch("audit_core.phases.p1_fingerprinting.similarity_fingerprint.run") as m,
         ):
             m.return_value = _cp(0, "No differences found")
-            result = _run_diffyscan(
+            compared, result = _run_diffyscan(
                 tmp_path, "0x1234abcd", "src/V.sol:Vault",
                 "http://rpc", out_dir,
             )
+        assert compared
         assert "No differences" in result
 
     def test_run_saves_raw(self, tmp_path: Path) -> None:

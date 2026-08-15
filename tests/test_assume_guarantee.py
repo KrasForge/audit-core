@@ -674,6 +674,10 @@ def test_a_mismatch_reaches_the_two_instance_harness(tmp_path) -> None:
 
 
 def test_the_scaffold_names_the_witness_scenarios(tmp_path) -> None:
+    # The scaffold lands in the target's own test tree, so it is written only
+    # when its imports resolve there. This test is about the witness scenarios,
+    # so the fixture keeps the environment out of the way. (#3712)
+    (tmp_path / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
     bridge = run_bridge_contracts(
         message_lifecycle=_LIFECYCLE,
         cross_chain_code_scan=_SCAN_SOURCE_IN_TREE).to_dict()

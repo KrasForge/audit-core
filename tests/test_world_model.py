@@ -373,6 +373,11 @@ class TestCrossInstanceInvariants:
 class TestTwoInstanceHarness:
     def test_scaffolds_and_writes_valid_sol(self, tmp_path):
         (tmp_path / "src").mkdir()
+        # The scaffold lands in the target's own test tree, so it is written
+        # only when its imports resolve there. These tests are about the
+        # scaffold's shape, so the fixture keeps the environment out of the
+        # way. (#3712)
+        (tmp_path / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
         xi = run_cross_instance_invariants(
             "/tmp", deployment_set=_DSET,
             message_catalog={"edges": [{"id": "MSG-001"}]},
@@ -431,6 +436,9 @@ def test_producers_write_artifacts(tmp_path):
 class TestTwoInstanceScaffoldRegressions:
     def _source(self, tmp_path, invariants=None):
         (tmp_path / "src").mkdir(exist_ok=True)
+        # See TestTwoInstanceHarness: forge-std has to resolve or nothing is
+        # written at all. (#3712)
+        (tmp_path / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
         xi = {"invariants": invariants or [
             {"id": "XI-001", "family": "conservation",
              "expression": "sum(borrows) <= sum(collateral)"},

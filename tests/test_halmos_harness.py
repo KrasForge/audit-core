@@ -650,3 +650,75 @@ class TestTheHarnessNeverBreaksTheBuild:
         manifest = self._write(repo)
         assert manifest["status"] == "generated"
         assert not manifest["scaffoldPath"].endswith(".disabled")
+
+
+class TestTheHarnessRefusesATargetItCannotApplyTo:
+    """A pre-0.8 target cannot host this harness at ANY pragma. (#3729)
+
+    Same bug class as #3697 / #3712 / #3728 — a generator writing into the
+    target's own test tree without checking what that tree can compile — but the
+    right fix here is the opposite of its siblings. They templatize the pragma
+    and fall back to `harness_shim`'s pre-0.8 stand-in. This harness cannot:
+    halmos-cheatcodes' `SymTest` and halmos itself both require >=0.8, so the
+    hardcoded `^0.8.13` is CORRECT and there is nothing to templatize. What was
+    missing is that the harness must then be parked rather than written live.
+
+    `_halmos_cheatcodes_available` was carrying the whole decision, and it only
+    answers "is the library reachable". With a halmos-cheatcodes remapping on a
+    ^0.6.0 target it answered yes, and a live ^0.8.13 `.t.sol` landed in a 0.6
+    test tree. `verify_build` does not catch it: it returns success whenever the
+    target has no `foundry.toml`.
+    """
+
+    SRC_06 = "pragma solidity ^0.6.0;\ncontract Vault { function f() external {} }\n"
+    SRC_08 = "pragma solidity ^0.8.0;\ncontract Vault { function f() external {} }\n"
+
+    def _repo(self, tmp_path: Path, src: str, remap: str) -> Path:
+        (tmp_path / "contracts").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "contracts" / "Vault.sol").write_text(src)
+        (tmp_path / "remappings.txt").write_text(remap)
+        return tmp_path
+
+    def _write(self, repo: Path, src: str) -> dict:
+        return hh.write_halmos_harness(
+            repo, contract="Vault", import_path="../../contracts/Vault.sol",
+            entry_points=[], invariants=[], source_text=src)
+
+    def test_a_pre_08_target_is_parked_even_with_cheatcodes_resolvable(
+        self, tmp_path,
+    ) -> None:
+        """The regression proper."""
+        repo = self._repo(
+            tmp_path, self.SRC_06, "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
+        manifest = self._write(repo, self.SRC_06)
+        assert manifest["status"] == "parked"
+        assert not (repo / "test/audit-core/HalmosChecks.t.sol").exists()
+        assert (repo / "test/audit-core/HalmosChecks.t.sol.disabled").is_file()
+
+    def test_the_reason_says_halmos_does_not_apply_not_install_the_library(
+        self, tmp_path,
+    ) -> None:
+        """On a pre-0.8 target "forge install halmos-cheatcodes" is advice that
+        cannot work, and a reader following it learns nothing about why the lane
+        is empty."""
+        repo = self._repo(
+            tmp_path, self.SRC_06, "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
+        reason = self._write(repo, self.SRC_06)["blockedReason"]
+        assert "predates 0.8" in reason
+        assert "forge install" not in reason
+
+    def test_a_modern_target_stays_live(self, tmp_path) -> None:
+        """Positive control: the healthy path must still generate.
+
+        Note this deliberately does NOT require forge-std to resolve. Whether
+        the import resolves is the compiler's question, and
+        `test_remapping_alone_counts_as_resolvable` pins the existing contract
+        that a halmos-cheatcodes remapping alone is enough to go live. Gating
+        that on a grep would silently disable the symbolic lane wherever the
+        grep guesses wrong.
+        """
+        repo = self._repo(
+            tmp_path, self.SRC_08, "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
+        manifest = self._write(repo, self.SRC_08)
+        assert manifest["status"] == "generated"
+        assert (repo / "test/audit-core/HalmosChecks.t.sol").is_file()

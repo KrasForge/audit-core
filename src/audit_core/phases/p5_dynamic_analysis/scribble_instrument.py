@@ -37,10 +37,9 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     Invariant,
     P4Verdicts,
     _augment_with_library,
-    _primary_contract,
-    extract_entry_points,
     invariants_from_artefacts,
     p4_verdicts,
+    select_target_contract,
 )
 from audit_core.runner import run
 
@@ -542,31 +541,29 @@ def parse_scribble_output(text: str) -> dict:
     return {"instrumented": instrumented, "errors": errors}
 
 
-def _select_target(
-    sources: list[tuple[str, str]], target_name: str | None,
-) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one).
+def arm_failure_diagnostic(text: str, returncode: int, parsed: dict) -> str:
+    """Why an arm that FAILED failed, in scribble's own words. (#3758)
 
-    Extraction is scoped to the file's resolved target contract. Unscoped, a
-    function declared only on a sibling ``interface`` or helper contract in the
-    same file was attributed to the target, inflating the state-changing count
-    (so the "busiest target" slot could go to the wrong file) and feeding
-    downstream generators methods the target does not expose. (#2269)
+    A scribble that dies before it parses anything says so on stderr and exits
+    non-zero, and the wrapper threw that sentence away: it kept only
+    ``instrumented`` (0, because the count line was never printed) and
+    ``_ERROR_RE`` matches lines *beginning* with "error", which the two
+    failures seen on a real host do not::
+
+        EACCES: permission denied, mkdir '<node_modules>/solc-typed-ast/.compiler_cache'
+        Unable to detect project root to place instrumentation metadata file.
+
+    So a tool that never looked at the annotations reported the same 0 as a
+    tool that looked and found nothing to arm. Read the errors when the regex
+    caught them, else the tail of the tool's output verbatim — this string is
+    the only copy of the diagnostic that outlives the process.
     """
-    best: tuple[str, str, list[EntryPoint]] | None = None
-    best_count = -1
-    for path, text in sources:
-        contract = _primary_contract(text, Path(path).stem)
-        if target_name and contract != target_name:
-            continue
-        eps = extract_entry_points(text, contract)
-        state_changing = sum(
-            1 for e in eps if e.mutability not in ("view", "pure"))
-        if state_changing > best_count:
-            best_count, best = state_changing, (path, text, eps)
-    if best is None or best_count <= 0:
-        return None
-    return best
+    if parsed.get("errors"):
+        return "; ".join(str(e) for e in parsed["errors"][:3])
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if lines:
+        return "; ".join(lines[-3:])[:600]
+    return f"scribble --arm exited {returncode} and printed nothing"
 
 
 def write_annotated_source(
@@ -708,7 +705,29 @@ def stage_import_closure(repo: Path, entry_rel: str) -> tuple[list[str], list[st
     return sorted(staged), unresolved
 
 
-def _arm_test_run(contract: str, ok: bool, ran: bool, parsed: dict) -> dict:
+def _arm_test_run(
+    contract: str, ok: bool, ran: bool, parsed: dict, failure: str = "",
+) -> dict:
+    # `notes` used to be "armed {instrumented} annotation(s)" for EVERY run that
+    # reached the subprocess, so an arm that CRASHED reported "armed 0
+    # annotation(s)" — the same sentence as an arm that ran fine over a source
+    # with nothing armable. On the reported run the annotated copy carried four
+    # correctly anchored annotations and scribble died on an EACCES before
+    # parsing them, and every summary layer downstream read that as "there was
+    # nothing to arm". A tool that could not execute has not measured anything;
+    # it says so, and names the failure. (#3758)
+    if ran and not ok:
+        notes = (
+            f"scribble --arm FAILED, so none of the annotations were checked "
+            f"(this is not 'nothing to arm'): {failure}"
+            if failure else
+            "scribble --arm FAILED, so none of the annotations were checked "
+            "(this is not 'nothing to arm')"
+        )
+    elif ran:
+        notes = f"armed {parsed.get('instrumented', 0)} annotation(s)"
+    else:
+        notes = "annotations written; scribble --arm not run"
     return {
         "method": "instrumentation",
         "tool": "scribble",
@@ -718,10 +737,7 @@ def _arm_test_run(contract: str, ok: bool, ran: bool, parsed: dict) -> dict:
         "counterexample": "",
         "duration": "",
         "coverage": "",
-        "notes": (
-            f"armed {parsed.get('instrumented', 0)} annotation(s)"
-            if ran else "annotations written; scribble --arm not run"
-        ),
+        "notes": notes,
     }
 
 
@@ -804,7 +820,7 @@ def run_scribble(
         "annotations": [], "testRuns": [],
     }
 
-    selected = _select_target(gather_sources(repo), target_name)
+    selected = select_target_contract(gather_sources(repo), target_name)
     if selected is None:
         result["skippedReason"] = (
             f"requested contract '{target_name}' exposes no state-changing "
@@ -813,8 +829,7 @@ def run_scribble(
         result["skipReasonKind"] = "no-target"
         return result
 
-    path, text, eps = selected
-    contract = _primary_contract(text, Path(path).stem)
+    path, text, contract, eps = selected
     result["contractSelection"] = (
         f"requested target {target_name}" if target_name else
         "busiest in-scope contract (no target requested)")
@@ -893,7 +908,22 @@ def run_scribble(
     result["ran"] = True
     result["ok"] = proc.returncode == 0 and not parsed["errors"]
     result["instrumentedFiles"] = _instrumented_manifest(repo)
-    result["testRuns"] = [_arm_test_run(contract, result["ok"], True, parsed)]
+    failure = ""
+    if not result["ok"]:
+        # An execution failure is a skipReason, not a zero count: `skippedReason`
+        # is the field p5's summary layers and the phase reconciliation read,
+        # and leaving it empty here made a crashed arm indistinguishable from a
+        # clean one. (#3758)
+        failure = arm_failure_diagnostic(out, proc.returncode, parsed)
+        result["armFailure"] = failure
+        result["skippedReason"] = (
+            f"scribble --arm exited {proc.returncode} without arming "
+            f"{result['annotationCount']} derived annotation(s), so NO property "
+            f"was checked: this is UNDECIDED, not verified. {failure}"
+        )
+        result["skipReasonKind"] = "arm-failed"
+    result["testRuns"] = [
+        _arm_test_run(contract, result["ok"], True, parsed, failure)]
     return result
 
 
@@ -935,7 +965,13 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     # must follow: zero runs is by definition a degraded result, and
     # `testRuns: 0` beside `degraded: false` is the one shape the p5 skill says
     # must never read as clean. (#3528, #3529)
-    if not (result.get("testRuns") or result.get("violations")
+    # An arm that CRASHED emits a testRun row (it has a contract to name), so
+    # the "no row at all" test below never fired for it and the merged document
+    # kept `degraded: false` with no undecided lane — a formal lane that died
+    # before parsing, reported as clean. A failed arm decided no property, which
+    # is the condition this branch exists to record. (#3758)
+    if result.get("skipReasonKind") == "arm-failed" or not (
+            result.get("testRuns") or result.get("violations")
             or result.get("provenProperties") or result.get("strategies")):
         return record_undecided(
             data, "scribble",

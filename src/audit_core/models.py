@@ -642,6 +642,16 @@ class InfraAccess:
 @dataclass
 class EngagementTerms(_Artefact):
     nda: NdaTerms = field(default_factory=NdaTerms)
+    #: Whether an NDA is part of *this* engagement's shape. Defaults True (the
+    #: private-client case, where an unsigned NDA is a real blocker), and is
+    #: set False for a public program — a bug bounty or an audit contest has no
+    #: NDA by construction. The RoE gate used to require a signed NDA of every
+    #: engagement, so `roeGate` could never return "pass" for the whole public
+    #: class, and intake's "RoE gate" blocker told the operator not to start the
+    #: clock on an engagement that was legitimately ready. `nda.signed` stays
+    #: false when this is false: the waiver is recorded, not papered over.
+    #: (#3697)
+    ndaRequired: bool = True
     disclosure: DisclosureTerms = field(default_factory=DisclosureTerms)
     safeHarbor: SafeHarborTerms = field(default_factory=SafeHarborTerms)
     testing: TestingPermissions = field(default_factory=TestingPermissions)
@@ -3418,6 +3428,23 @@ class TaintScan(_Artefact):
     flows: list[TaintFlowRow] = field(default_factory=list)
     flowCount: int = 0
     notes: str = ""
+    #: Nodes in the Slither dependency graph the join ran against, and a sample
+    #: of their names. Zero means NO name could have matched, whatever its form,
+    #: so an unmatched sink is a graph problem rather than a naming one — the
+    #: distinction `skippedReason` cannot make on its own, and the one an
+    #: operator needs before rewriting arguments that were already correct.
+    #: Computed since #3516 and dropped before it reached the artefact. (#3701)
+    graphSize: int = 0
+    graphSample: list[str] = field(default_factory=list)
+    #: How the graph was obtained — the whole-project run, or the per-file union
+    #: that a tree with no build config needs. (#3701)
+    graphSource: str = ""
+    #: The caller's source/sink names that the graph never contained, as
+    #: ``{"sources": [...], "sinks": [...]}``.
+    unmatchedNames: dict[str, list[str]] = field(default_factory=dict)
+    #: What this run did not cover — an incomplete graph, or an absent
+    #: inter-procedural fact set.
+    coverageLimitation: str = ""
 
 
 # ── solql.json (declarative detectors over the shape AST, #2067) ─────────────
@@ -4267,7 +4294,7 @@ class Mutant:
     id: str = ""
     file: str = ""
     line: int = 0
-    operator: str = ""       # AOR | ROR | BOR | LOR | guard-removal | literal-flip
+    operator: str = ""       # AOR | ROR | BOR | LOR | guard-removal | literal-flip | LVR
     original: str = ""
     mutated: str = ""
     snippet: str = ""
@@ -5004,6 +5031,23 @@ class ValidatedFinding:
     preconditions: list[str] = field(default_factory=list)
     callSequence: list[str] = field(default_factory=list)
     invariantViolated: str = ""
+    #: Which invariant ids must ALREADY be violated for this finding to work,
+    #: drawn from the same closed p2/p5 vocabulary `invariantViolated` uses.
+    #:
+    #: `invariantViolated` was already a typed `provides` -- "this finding
+    #: produces the state: X is violated" -- authored on 30 of 30 poc-verified
+    #: findings on the reported run. A directed graph needs both endpoints and
+    #: the pipeline only ever authored ONE, so exploit chaining fell back to
+    #: intersecting bags of English words for the requires side and linked
+    #: findings on `material`, `that` and `with`. This is the missing half, and
+    #: it makes the edge relation exact with no NLP at all.
+    #:
+    #: `["none (self-contained)"]` is a DECISION and must be written when it is
+    #: true. An unauthored field and "this attack needs nothing broken first"
+    #: are opposite claims that both render as `[]`, which is the same failure
+    #: as the p2 invariant expressions: the field existed, nothing asked for
+    #: it, so it stayed empty and the emptiness read as an answer. (#3695)
+    requiresBroken: list[str] = field(default_factory=list)
     poc: PoCInfo = field(default_factory=PoCInfo)
     economics: FindingEconomics = field(default_factory=FindingEconomics)
     redTeamReason: str = ""
@@ -5050,7 +5094,12 @@ class ChainStep:
     precondition: str = ""
     postcondition: str = ""
     callSequence: list[str] = field(default_factory=list)
-    provenance: str = "validated"   # validated | candidate
+    #: `validated` | `unproven` | `candidate`. Not the file the finding came
+    #: from: `validated-findings.json` is a mixed set (6B writes `proven` for a
+    #: green PoC and `investigation` for what it could not demonstrate), so a
+    #: step whose own record says it was never demonstrated reads `unproven`
+    #: however it arrived. (#3763)
+    provenance: str = "validated"
 
 
 @dataclass
@@ -5068,12 +5117,23 @@ class ExploitChain:
     #: step's postcondition actually supplies the later step's precondition —
     #: versus assumed from the initial world state, versus unchecked because
     #: the finding carried no structured precondition at all.
-    #: `{"verified": N, "assumed": N, "unconstrained": N, "transitions": N}`.
+    #: `{"verified": N, "assumed": N, "unconstrained": N, "refuted": N,
+    #: "transitions": N, "grounded": bool, "linkingAtoms": [...]}`.
     #: Escalating severity is a claim that step N enables step N+1; with every
     #: step unconstrained that claim has no basis, and 22 of 23 chains were
     #: rated critical while `optimal_exploit_chains`, which does check
     #: capability validity, returned 0 chains from the same 70 findings.
     #: (#3490)
+    #:
+    #: `refuted` is only reachable on code-grounded atoms, and it is the
+    #: measurement the counter never had. Over prose tokens the check could
+    #: come back "verified" or "nothing to check" and nothing else -- every
+    #: pair of findings on one protocol shares SOME English word -- so
+    #: `unconstrained` absorbed 222 of 257 transitions and the remaining 19
+    #: "verified" ones were verified on words like `which`. `grounded` says
+    #: which substrate produced these numbers, and `linkingAtoms` shows WHAT
+    #: joined the steps so a reader can judge the edge instead of the count.
+    #: (#3693, #3694)
     linkage: dict = field(default_factory=dict)
     #: Whether the chain's severity is a CHAIN verdict or an inherited member
     #: grade. #3490's guard holds an entirely-unconstrained chain at max member
@@ -5084,8 +5144,21 @@ class ExploitChain:
     escalated: bool = False
     #: How `combinedSeverity` was arrived at: `capability-to-impact`,
     #: `enabler-unlocks-extractor`, `max-member-severity`,
-    #: `max-member-severity (linkage unverified)`. (#3607)
+    #: `max-member-severity (linkage unverified)`,
+    #: `max-member-severity (composition unevidenced)`,
+    #: `max-member-severity (transition unchecked)`. (#3607, #3761, #3762)
     severityBasis: str = ""
+    #: Whether the chain carries NO evidence of composition: not one transition
+    #: verified, and not one step upstream of the terminal one states a
+    #: precondition or a call sequence, so the only thing joining these findings
+    #: is a shared code token and the tier order. #3490's guard only caught the
+    #: case where the linkage check had nothing to read at ALL; a chain whose
+    #: terminal step alone states a precondition escaped it and escalated. On
+    #: the reported run 13 chains escalated that way, 8 of them to Critical,
+    #: over 250 enabler steps that carry neither a precondition nor a call
+    #: sequence. The counter is in `linkage`; this is the verdict a structured
+    #: consumer (p7, p8) reads without re-deriving it. (#3761)
+    speculative: bool = False
 
 
 @dataclass
@@ -5100,6 +5173,19 @@ class ExcludedChainNode:
 @dataclass
 class ExploitChains(_Artefact):
     chains: list[ExploitChain] = field(default_factory=list)
+    #: The chain-quality metrics, computed every run and gated on. Transitions
+    #: executed, the share of chains leaning on one finding as enabler,
+    #: stopword-linked edges, how much of the pool is poc-verified, and whether
+    #: the atoms were code-grounded at all -- plus `publishable`, which is
+    #: false with a reason until every transition has been executed.
+    #:
+    #: Every one of these was already at its failing value on the run that
+    #: prompted it (one finding was the enabler in 46 of 68 chains, 0% of
+    #: transitions executed, edges resting on `material` and `that`), and
+    #: nothing computed them, so the artefact read as a successful pass. A
+    #: metric nobody computes cannot regress, which is why this is emitted
+    #: unconditionally rather than on request. (#3698)
+    scorecard: dict = field(default_factory=dict)
     #: Findings held OUT of the chain pool, with the reason. Enabler selection
     #: had no relevance filter, so refuted findings and informational register
     #: entries were stapled onto real extractors purely for sharing a code
@@ -5140,8 +5226,14 @@ class OptimalExploitChains(_Artefact):
     #: Why the search space was the size it was: the `provides` / `requires`
     #: encoding's own census. Present so a caller can tell "the model could
     #: express transitions and none composed" from "the model could express
-    #: nothing", which the chain count alone cannot say. (#3693)
-    capabilityModel: dict[str, int] = field(default_factory=dict)
+    #: nothing", which the chain count alone cannot say. (#3490)
+    capabilityModel: dict[str, object] = field(default_factory=dict)
+    #: The chain-quality metrics and the publication gate. See
+    #: :attr:`ExploitChains.scorecard`. This is the lane that makes the
+    #: compositional claim, so this is the lane whose `publishable` matters:
+    #: a chain here is severity-bearing only at 100% executed transitions.
+    #: (#3698)
+    scorecard: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -5754,9 +5846,11 @@ class AuthorFieldTasks(_Artefact):
 class AuthorFieldApplyResult(_Artefact):
     """Audit record of the *apply* half: which agent-proposed author fields were
     merged into ``validated-findings.json`` (fill-empty-only, never clobbering a
-    confirmed value). ``applied`` lists ``{findingId, filledFields}``; ``skipped``
-    records proposals that were dropped (unknown finding, or a field already
-    authored) so proposed ≠ confirmed stays auditable.
+    confirmed value unless the caller passed ``replace``). ``applied`` lists
+    ``{findingId, filledFields}``, plus ``replacedFields`` and the pre-replace
+    ``previousValues`` when a correction overwrote authored prose (#3719);
+    ``skipped`` records proposals that were dropped (unknown finding, or a field
+    already authored) so proposed ≠ confirmed stays auditable.
     """
 
     applied: list = field(default_factory=list)
@@ -7305,11 +7399,36 @@ class FixVerification:
 
 @dataclass
 class DeploymentVerification:
-    bytecodeMatch: bool = False
-    commitMatch: bool = False
+    #: ``True`` | ``False`` | ``None``, where ``None`` is NOT CHECKED and is the
+    #: default. These four were plain ``bool``s defaulting to ``False``, so a
+    #: target with no deployment at all — a pre-deployment contest snapshot, any
+    #: engagement audited before launch — produced an all-``False`` block that
+    #: the renderer printed as "Bytecode Match: No / Commit Match: No /
+    #: Initializer Called: No / Parameters Correct: No". That is four adverse
+    #: findings nobody measured, and it reads as "the deployment WAS verified
+    #: and failed every check": wrong bytecode, wrong commit, an uninitialized
+    #: proxy. It is #3542's argument again — a pessimistic default in a
+    #: boolean-shaped field is indistinguishable from a measured negative — in
+    #: the block next door to the one #3542 and #3681 fixed. Flipping the
+    #: defaults to ``True`` would have traded these false negatives for false
+    #: positives, which is worse; the missing state is "not checked", so it gets
+    #: its own value. A genuine mismatch is still ``False`` and still loud.
+    #: ``parametersCorrect`` has no measurement path in 9A at all and is
+    #: therefore always ``None``; the operator's claim about it lives in
+    #: ``operatorAsserted``. (#3720)
+    bytecodeMatch: bool | None = None
+    commitMatch: bool | None = None
     proxyWiring: str = ""
-    initializerCalled: bool = False
-    parametersCorrect: bool = False
+    initializerCalled: bool | None = None
+    parametersCorrect: bool | None = None
+    #: ``run`` | ``skipped`` | ``notApplicable``, the same vocabulary
+    #: ``storageLayoutDiff`` uses one field down in this artefact (#3680), which
+    #: is the sibling block that already got this right. ``notApplicable`` is no
+    #: deployment described, ``skipped`` is a deployment described but nothing
+    #: checkable, ``run`` is at least one check that actually ran. ``reason``
+    #: says which, in words the renderer prints instead of a fabricated "No".
+    status: str = "notApplicable"
+    reason: str = ""
     verificationLinks: list[str] = field(default_factory=list)
     # Operator-supplied deployment claims that were NOT independently verified
     # (key → asserted value). The bool/str result fields above carry only
@@ -8040,6 +8159,14 @@ class TwoInstanceHarness(_Artefact):
     srcInstance: str = ""            # e.g. "chain A"
     dstInstance: str = ""            # e.g. "chain B"
     relayerAdversary: list[str] = field(default_factory=list)  # delay/reorder/drop/…
+    #: Cross-instance invariant ids carried into the scaffold's header. This is
+    #: the tool's INPUT, and is not coverage.
+    scaffoldedInvariants: list[str] = field(default_factory=list)
+    #: Ids the emitted scaffold can actually break on. It used to hold every id
+    #: handed in, which is structurally impossible: the scaffold emits two
+    #: ``invariant_*`` functions and only one of them maps to an id at all, so a
+    #: five-invariant input reported five asserted invariants over one un-wired
+    #: ``revert``. p6/p7/p8 read this as p5 coverage. (#3712)
     assertedInvariants: list[str] = field(default_factory=list)  # invariant ids
     scaffoldPath: str = ""           # generated .t.sol relative path
     generatedFiles: list[str] = field(default_factory=list)
