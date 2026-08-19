@@ -1191,6 +1191,32 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
 #: really must implement it and is still flagged.
 _RE_INHERITS_ERC165 = re.compile(r"\bcontract\s+\w+\s+is\b[^{]*\bERC165\w*")
 
+#: A ``supportsInterface`` body that hands the question to its base.
+#:
+#: The canonical compliant override is ``return <own ids> ||
+#: super.supportsInterface(interfaceId);`` — the base (OpenZeppelin's
+#: ``ERC165``, ``AccessControlUpgradeable``, …) is what answers
+#: ``0x01ffc9a7``, and the overriding file never names the constant. That base
+#: body is not visible from this file, so whether ``0x01ffc9a7`` is answered
+#: cannot be established here either way, and #3094 already settled which way
+#: this checker resolves an invisible base: withhold the claim rather than
+#: guess it. The ``0xffffffff`` check below has carried this same escape since
+#: it was written; only the ``0x01ffc9a7`` check above lacked it, so five
+#: correct delegating overrides on one run were each reported as
+#: "does not check for ERC-165 interface ID". A body that *shadows* the base
+#: without calling it — ``return interfaceId == 0xdeadbeef;`` — matches nothing
+#: here and is still flagged, which is the whole point of keeping the escape
+#: pinned to the call rather than to the word ``super``. (#3697)
+_RE_DELEGATES_SUPPORTS_INTERFACE = re.compile(r"\bsuper\.\s*supportsInterface\b")
+
+#: ``type(IERC165).interfaceId`` — the other spelling of ``0x01ffc9a7``. A body
+#: comparing against it satisfies the requirement as squarely as the hex
+#: literal does; matching only the literal made the idiomatic form a false
+#: positive. (#3697)
+_RE_IERC165_TYPE_ID = re.compile(
+    r"\btype\s*\(\s*IERC165\s*\)\s*\.\s*interfaceId\b",
+)
+
 
 def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-165 behavioral compliance."""
@@ -1221,8 +1247,14 @@ def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
     else:
         body = _all_overload_bodies(src, "supportsInterface")
         if body:
-            # Must return true for 0x01ffc9a7 (ERC-165 interface ID)
-            if not re.search(r"0x01ffc9a7", body):
+            # Must return true for 0x01ffc9a7 (ERC-165 interface ID) — named
+            # as the literal, as ``type(IERC165).interfaceId``, or answered by
+            # the base through ``super.supportsInterface`` (#3697).
+            if not (
+                re.search(r"0x01ffc9a7", body)
+                or _RE_IERC165_TYPE_ID.search(body)
+                or _RE_DELEGATES_SUPPORTS_INTERFACE.search(body)
+            ):
                 diffs.append(ErcComplianceDiff(
                     contract=contract,
                     standard="ERC-165",
@@ -1234,7 +1266,7 @@ def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
                 ))
 
             # Must return false for 0xffffffff
-            if not re.search(r"0xffffffff", body) and not re.search(r"\bsuper\.\s*supportsInterface\b", body):
+            if not re.search(r"0xffffffff", body) and not _RE_DELEGATES_SUPPORTS_INTERFACE.search(body):
                 diffs.append(ErcComplianceDiff(
                     contract=contract,
                     standard="ERC-165",

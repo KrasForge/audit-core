@@ -798,6 +798,27 @@ def _build_info_file_usable(path: Path) -> bool:
 #: them and keeps the check cheap enough to run before every slither call.
 _INSTRUMENTATION_PROBE_SOURCES = 12
 
+#: How Hardhat 3 spells a build-info source id. Hardhat 2 and forge write the
+#: project-relative path (``contracts/Vault.sol``); Hardhat 3 writes a *source
+#: name* whose first segment is the root it resolved from — ``project/`` for
+#: the package's own files, ``npm/<pkg>@<version>/`` for a dependency. Only the
+#: ``project/`` half can be resolved back to disk, and it is the only half that
+#: matters here: instrumentation rewrites the package's own sources. (#3776)
+_HARDHAT3_PROJECT_ROOT = "project/"
+
+
+def build_info_source_path(repo: Path, rel: str) -> Path:
+    """Where a build-info source id *rel* lives under *repo*. Pure.
+
+    A Hardhat 3 id is stripped of its ``project/`` source-name root; anything
+    else is already a project-relative path and is returned as one. A ``npm/``
+    id resolves nowhere and is left to fail the caller's existence check, which
+    is correct — a dependency's copy is not what we are dating. (#3776)
+    """
+    if rel.startswith(_HARDHAT3_PROJECT_ROOT):
+        rel = rel[len(_HARDHAT3_PROJECT_ROOT):]
+    return repo / rel
+
 
 def build_info_is_instrumented(repo: Path | str) -> str:
     """The first source whose build-info length disagrees with disk, or ``""``.
@@ -843,7 +864,14 @@ def _instrumented_source(repo: Path, build_info: Path) -> str:
         content = entry.get("content") if isinstance(entry, dict) else None
         if not isinstance(content, str):
             continue
-        path = repo / rel
+        # Not `repo / rel`: on Hardhat 3 EVERY id carries a source-name root
+        # (`project/contracts/Vault.sol`), so the naive join resolved nothing,
+        # `checked` never left 0, and the guard returned "not instrumented" for
+        # every Hardhat 3 project — instrumented or not. A coverage-poisoned
+        # build then kept `--ignore-compile`, and crytic-compile died on the
+        # synthetic `__NomicFoundationCoverage-<uuid>.sol` source that has no
+        # file behind it, so slither analysed nothing on that root. (#3776)
+        path = build_info_source_path(repo, rel)
         try:
             on_disk = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -1116,6 +1144,59 @@ def foundry_test_dir(repo: Path | str) -> Path:
     return repo / "test"
 
 
+def foundry_source_roots(repo: Path | str) -> tuple[Path, ...]:
+    """The directories ``forge build`` compiles as sources, under *repo*.
+
+    The profile's ``src`` plus its ``libs``, defaulting to Foundry's own
+    ``src`` / ``lib``, and filtered to the ones that exist — an absent root
+    would otherwise let a caller conclude that NOTHING is in the build.
+
+    A generator that imports a contract by relative path has to know this: a
+    ``.sol`` file outside these roots is not part of the compilation, so its own
+    imports resolve under no remapping context. A target staged as several
+    independent verified-source trees routinely carries the same contract twice
+    — once in the pristine explorer dump, once in the buildable harness — and
+    importing the pristine copy produces ``Source "@openzeppelin/…" not found``
+    however correct the harness is. (#3737)
+
+    Empty when there is no ``foundry.toml`` or none of the roots exists, which
+    is what leaves a non-Foundry target's resolution exactly as it was.
+    """
+    repo = Path(repo)
+    toml = repo / "foundry.toml"
+    if not toml.is_file():
+        return ()
+    try:
+        import tomllib
+
+        data = tomllib.loads(toml.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, ImportError):
+        return ()
+    profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+    section: dict = {}
+    profiles = data.get("profile") if isinstance(data, dict) else None
+    if isinstance(profiles, dict):
+        for name in (profile, "default"):
+            candidate = profiles.get(name)
+            if isinstance(candidate, dict):
+                section = candidate
+                break
+    names: list[str] = []
+    src = section.get("src")
+    names.append(src if isinstance(src, str) and src else "src")
+    libs = section.get("libs")
+    if isinstance(libs, list):
+        names += [x for x in libs if isinstance(x, str) and x]
+    else:
+        names.append("lib")
+    out: list[Path] = []
+    for name in dict.fromkeys(names):
+        root = repo / name
+        if root.is_dir() and root not in out:
+            out.append(root)
+    return tuple(out)
+
+
 def audit_core_test_dir(repo: Path | str) -> Path:
     """Where audit-core writes generated harnesses for *repo*."""
     return foundry_test_dir(repo) / AUDIT_CORE_TEST_SUBDIR
@@ -1229,16 +1310,8 @@ def run_slither_json(
     # `getattr`, not `result.returncode`: `run` is monkeypatched in several
     # callers' tests with a stand-in that carries only the streams, and a
     # recovery path must never be the thing that raises.
-    if getattr(result, "returncode", 0) != 0 and _is_stale_cache_failure(result):
-        dropped = invalidate_build_info(repo)
-        log("slither", (
-            f"build cache describes sources that are no longer on disk "
-            f"(dropped {', '.join(dropped) or 'nothing'}); recompiling and "
-            f"retrying once"
-        ))
-        # Without the flags the freshness check produced, so the retry compiles.
-        retry = [a for a in cmd if a not in ("--ignore-compile",)]
-        retry = _drop_force_framework(retry)
+    retry = stale_cache_retry_argv(cmd, repo, result)
+    if retry is not None:
         result, raw_json = _slither_once(retry, repo, timeout)
         cmd = retry
 
@@ -1381,6 +1454,39 @@ def _is_stale_cache_failure(result: object) -> bool:
         str(getattr(result, stream, "") or "") for stream in ("stdout", "stderr")
     )
     return bool(_STALE_CACHE_RE.search(blob))
+
+
+def stale_cache_retry_argv(
+    cmd: list[str], repo: Path | str, result: object,
+) -> list[str] | None:
+    """The argv that retries *cmd* on a dropped build cache, or ``None``.
+
+    Returns ``None`` when *result* is not a stale-cache failure, so a caller is
+    one ``if`` away from the recovery. Dropping the poisoned cache is a side
+    effect and happens here, because a retry that keeps ``--ignore-compile``
+    would read the same broken build again.
+
+    Public, and factored out of :func:`run_slither_json`, because the recovery
+    lived only on the ``--json`` path: a caller that shells slither for a
+    *printer* (``--print data-dependency``) got no retry at all. In one run
+    that difference was ``slither`` reporting 9 of 9 project roots analysed
+    while ``taint_scan``, over the same tree at the same minute, reported 3 of
+    11 — the six roots the JSON path silently recovered were six roots the
+    taint path silently lost. (#3776)
+    """
+    # `getattr`, not `result.returncode`: `run` is monkeypatched in several
+    # callers' tests with a stand-in that carries only the streams, and a
+    # recovery path must never be the thing that raises.
+    if getattr(result, "returncode", 0) == 0 or not _is_stale_cache_failure(result):
+        return None
+    dropped = invalidate_build_info(repo)
+    log("slither", (
+        f"build cache describes sources that are no longer on disk "
+        f"(dropped {', '.join(dropped) or 'nothing'}); recompiling and "
+        f"retrying once"
+    ))
+    # Without the flags the freshness check produced, so the retry compiles.
+    return _drop_force_framework([a for a in cmd if a != "--ignore-compile"])
 
 
 def _drop_force_framework(cmd: list[str]) -> list[str]:
@@ -1531,6 +1637,15 @@ def _solcx_dir() -> Path:
     return Path(override) if override else Path.home() / ".solcx"
 
 
+#: Hardhat's downloaded-compiler directories, newest layout first. The list was
+#: ``("compilers-v2", "compilers")`` and Hardhat 3 writes ``compilers-v3``, so
+#: on a Hardhat 3 target the one compiler guaranteed to be present — the exact
+#: version the project just built with — was the one version this could not
+#: find, and every caller reported "solc <v> is not installed" against a box
+#: that has it. (#3697)
+_HARDHAT_COMPILER_CACHES = ("compilers-v3", "compilers-v2", "compilers")
+
+
 def local_solc_binary(version: str) -> Path | None:
     """An already-installed ``solc`` *version* on this host, or ``None``.
 
@@ -1545,7 +1660,7 @@ def local_solc_binary(version: str) -> Path | None:
         _solcx_dir() / f"solc-v{version}",
         home / ".solc-select" / "artifacts" / f"solc-{version}" / f"solc-{version}",
     ]
-    for cache in ("compilers-v2", "compilers"):
+    for cache in _HARDHAT_COMPILER_CACHES:
         # Hardhat stamps the commit hash into the filename, so glob for it.
         candidates.extend(sorted(
             (home / ".cache" / "hardhat-nodejs" / cache / "linux-amd64").glob(
@@ -1581,7 +1696,10 @@ def installed_solc_versions() -> list[tuple[int, int, int]]:
     for path in (home / ".solc-select" / "artifacts").glob("solc-*"):
         if path.is_dir():
             _add(path.name[len("solc-"):])
-    for cache in ("compilers-v2", "compilers"):
+    # The second copy of the same enumeration; #3697 fixed one and this one
+    # would have kept a Hardhat 3 compiler invisible to every range-pragma
+    # resolution while `local_solc_binary` could name it exactly.
+    for cache in _HARDHAT_COMPILER_CACHES:
         base = home / ".cache" / "hardhat-nodejs" / cache / "linux-amd64"
         for path in base.glob("solc-linux-amd64-v*+commit.*"):
             _add(path.name.split("+", 1)[0][len("solc-linux-amd64-v"):])

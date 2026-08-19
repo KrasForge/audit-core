@@ -256,6 +256,79 @@ class TestParseC4udit:
         assert _parse_c4udit_text("") == []
 
 
+#: c4udit's REAL stdout, copied verbatim off a run against the europeum
+#: core-services monorepo. `C4UDIT_SAMPLE` above is the bracketed
+#: `[GAS] path:123 desc` form the parser was written for and that c4udit does
+#: not emit.
+C4UDIT_REAL_SAMPLE = """\
+Files analyzed:
+- contracts/Timestamp.sol
+- contracts/libraries/RecordLib.sol
+
+Issues found:
+ G001:
+  contracts/Timestamp.sol::366 => for (uint256 i = 0; i < howMany; i++) {
+  contracts/libraries/RecordLib.sol::52 => for (uint256 i = 0; i < timestampIds.length; i++) {
+
+ G002:
+  contracts/Timestamp.sol::4 => // solhint-disable-next-line max-line-length
+
+ L003:
+  contracts/Timestamp.sol::2 => pragma solidity ^0.8.20;
+
+"""
+
+
+class TestParseC4uditRealFormat:
+    """#3734: the parser matched a format c4udit does not emit.
+
+    `_C4UDIT_LINE_RE` wanted `[GAS] path:123 description`. c4udit prints an
+    `Issues found:` section of bare `G001:` code headers over indented
+    `file::line => source` rows. So a 10.5 KB report full of hits parsed to
+    zero findings and the wrapper filed `status: ok, 0 findings` — a failed
+    parse that read as a clean scan, the same class as the taint_scan
+    slither-data-dependency parser that matched a format slither never emits.
+    """
+
+    def test_the_real_format_parses(self):
+        findings = _parse_c4udit_text(C4UDIT_REAL_SAMPLE)
+        assert len(findings) == 4, "an `Issues found:` block must never parse to 0"
+
+    def test_file_and_line_come_off_the_double_colon(self):
+        findings = _parse_c4udit_text(C4UDIT_REAL_SAMPLE)
+        assert (findings[0].file, findings[0].line) == ("contracts/Timestamp.sol", 366)
+        assert (findings[1].file, findings[1].line) == (
+            "contracts/libraries/RecordLib.sol", 52,
+        )
+
+    def test_the_code_header_governs_the_block_beneath_it(self):
+        findings = _parse_c4udit_text(C4UDIT_REAL_SAMPLE)
+        assert [f.rawSeverity for f in findings] == ["G001", "G001", "G002", "L003"]
+
+    def test_the_code_prefix_picks_the_severity_bucket(self):
+        findings = _parse_c4udit_text(C4UDIT_REAL_SAMPLE)
+        # G is a gas optimization -> Informational; L is c4-common-issues "low risk".
+        assert [f.severity for f in findings] == [
+            "Informational", "Informational", "Informational", "Low",
+        ]
+
+    def test_the_native_code_survives_into_the_detector(self):
+        # #1030 traceability: `G001` is the identity of the issue, not `gas`.
+        findings = _parse_c4udit_text(C4UDIT_REAL_SAMPLE)
+        assert findings[0].detector == "c4udit-G001"
+        assert findings[0].description.startswith("G001: for (uint256 i = 0;")
+
+    def test_the_files_analyzed_header_yields_no_findings(self):
+        assert _parse_c4udit_text(
+            "Files analyzed:\n- contracts/Timestamp.sol\n\nIssues found:\n"
+        ) == []
+
+    def test_the_bracketed_form_still_parses(self):
+        # Kept in case some c4udit build emits it; the fix adds a grammar
+        # rather than replacing one.
+        assert len(_parse_c4udit_text(C4UDIT_SAMPLE)) == 3
+
+
 class TestRunC4udit:
     def test_run(self, tmp_path: Path):
         with patch(f"{SSA}.which", return_value=True), \
@@ -816,9 +889,15 @@ class TestRunSlitherPrinters:
             payload = va_output if "vars-and-auth" in cmd else hs_output
             if "--json" in cmd:
                 Path(cmd[cmd.index("--json") + 1]).write_text(payload)
-            return _completed()
+            # The `analyzed (N contracts)` line is how the multi-root sweep
+            # tells a root that compiled from one that did not; a stand-in
+            # without it is a root that produced nothing. (#3774)
+            return _completed(stdout=". analyzed (1 contracts)")
 
         with patch(f"{_RUNNER}.which", return_value=True), \
+             patch("audit_core.slither_multiroot.which", return_value=True), \
+             patch("audit_core.slither_multiroot.slither_compile_flags",
+                   return_value=[]), \
              patch(f"{_RUNNER}.run", side_effect=fake_run):
             result = run_slither_printers(tmp_path, output_dir=tmp_path)
 

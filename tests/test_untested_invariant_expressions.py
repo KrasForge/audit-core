@@ -234,3 +234,52 @@ def test_both_prepare_steps_demand_a_cast_for_a_cross_contract_receiver():
     assert "CAST A CROSS-CONTRACT RECEIVER" in P2
     for text in (P2, P4):
         assert "cast" in text.lower()
+
+
+class TestPublicMembersResolvePerLocus:
+    """#3745 — the p4 half carried the same one-contract list as the p2 half.
+
+    This module was written to be the same shape as the p2 pair, so it
+    inherited the defect too: `public_members(repo, fingerprint.primaryContract)`
+    once per run, handed unchanged to every task, under an instruction telling
+    the author to "name only members that exist". A lane records `source`, so
+    the contract each task is about was on the task all along.
+    """
+
+    def _repo(self, tmp_path: Path) -> Path:
+        for pkg, name, member in (("alpha", "Alpha", "alphaOnly"),
+                                  ("beta", "Beta", "betaOnly")):
+            d = tmp_path / "contracts" / pkg / "contracts"
+            d.mkdir(parents=True)
+            (d / f"{name}.sol").write_text(
+                f"pragma solidity 0.8.20;\ncontract {name} {{\n"
+                f"    function {member}() external {{}}\n}}\n")
+        return tmp_path
+
+    def _tasks(self, tmp_path: Path) -> dict:
+        result = prepare_untested_invariant_expression_tasks(
+            {"invariants": [
+                {"id": "UI-001", "description": "a",
+                 "source": "contracts/alpha/contracts/Alpha.sol:12"},
+                {"id": "UI-002", "description": "b", "source": "Beta.sol:3"},
+                {"id": "UI-003", "description": "c",
+                 "source": "the withdrawal path"},
+            ]},
+            repo=self._repo(tmp_path))
+        return {t["invariantId"]: t for t in result["tasks"]}
+
+    def test_each_task_gets_the_members_of_the_contract_it_names(
+        self, tmp_path: Path,
+    ):
+        tasks = self._tasks(tmp_path)
+        assert tasks["UI-001"]["context"]["publicMembers"] == ["alphaOnly"]
+        assert tasks["UI-002"]["context"]["publicMembers"] == ["betaOnly"]
+        assert tasks["UI-001"]["context"]["publicMembersOf"] == "Alpha"
+
+    def test_an_unresolvable_source_says_so_instead_of_substituting(
+        self, tmp_path: Path,
+    ):
+        task = self._tasks(tmp_path)["UI-003"]
+        assert task["context"]["publicMembers"] == []
+        assert "No other contract's members have been substituted" in (
+            task["instructions"])

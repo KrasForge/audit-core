@@ -8,6 +8,7 @@ accounting variables, MEV exposure, rounding, economic params → value-flow.jso
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,7 +40,8 @@ from audit_core.phases.p3_automated_triage._solparse import (
     blank_member_bodies,
     strip_noncode,
 )
-from audit_core.runner import log, run, save_raw, slither_compile_flags, which
+from audit_core.runner import log, save_raw, which
+from audit_core.slither_multiroot import sweep_slither
 
 PHASE = "1.2.3"
 
@@ -809,8 +811,20 @@ def _return_is_checked(stripped: str, lines: list[str], i: int) -> bool:
 
 def _scan_return_value_assumptions(
     text: str, rel_path: str,
+    inventory: dict[str, int] | None = None,
 ) -> list[ReturnValueAssumption]:
-    """Scan source text for external call sites and classify return handling."""
+    """Scan source text for external call sites and classify return handling.
+
+    *inventory* is an optional out-parameter counting what this scan WALKED. It
+    classifies a return value only for a method in one of two closed lists:
+    ``_RETURN_SENSITIVE_METHODS`` (the ERC-20 bool returns) and
+    ``_MANIPULATION_SENSITIVE_METHODS`` (the oracle / AMM / ERC-4626 quotes). A
+    codebase whose cross-contract calls are all named something else produces an
+    empty result and an empty ``byHandling`` map, which reads as "this codebase
+    makes no return-value assumptions" when it means "this codebase makes none
+    of the two kinds I model". Counting the sites that fell outside the
+    vocabulary is what lets the summary tell those apart. (#3727)
+    """
     results: list[ReturnValueAssumption] = []
     lines = text.splitlines()
 
@@ -841,6 +855,22 @@ def _scan_return_value_assumptions(
                           "encodeWithSignature", "encodeCall",
                           "log", "emit"):
                 continue
+
+            if inventory is not None:
+                inventory["callSitesConsidered"] = (
+                    inventory.get("callSitesConsidered", 0) + 1
+                )
+                if (
+                    method in _RETURN_SENSITIVE_METHODS
+                    or method in _MANIPULATION_SENSITIVE_METHODS
+                ):
+                    inventory["callSitesInVocabulary"] = (
+                        inventory.get("callSitesInVocabulary", 0) + 1
+                    )
+                else:
+                    inventory["callSitesOutsideVocabulary"] = (
+                        inventory.get("callSitesOutsideVocabulary", 0) + 1
+                    )
 
             # ── Classify return handling ───────────────────────────────
 
@@ -2362,6 +2392,7 @@ def _unique(items: list[str]) -> list[str]:
 def _build_value_custody(
     results: list[_FileScanResult],
     sources: list[tuple[str, str]] | None = None,
+    type_texts: Iterable[str] = (),
 ) -> ValueCustody:
     """Custody as prose *and* as structure.
 
@@ -2370,6 +2401,9 @@ def _build_value_custody(
     Without them only the display strings are emitted, so an older caller keeps
     working — but the structure is then absent rather than empty, which the
     ``custodyNote`` says out loud.
+
+    ``type_texts`` are the sources scope removed, read for **type definitions
+    only**: no fact is ever taken from one. (#3767)
     """
     direct: list[str] = []
     external: list[str] = []
@@ -2406,7 +2440,7 @@ def _build_value_custody(
             extract_custody,
         )
 
-        structure = extract_custody(sources)
+        structure = extract_custody(sources, type_texts=type_texts)
     # A state-held token IS direct custody. When the syntactic signals above
     # found none but the structured pass named the assets the contract holds,
     # emitting `direct: []` beside a populated `custodiedAssets` is a
@@ -2849,18 +2883,26 @@ def _build_value_entry_points(results: list[_FileScanResult]) -> list[str]:
 # ── optional tool runners ──────────────────────────────────────────────────
 
 def _run_slither_call_graph(repo: Path) -> str | None:
-    """Run slither --print call-graph."""
+    """Run ``slither --print call-graph`` over EVERY Solidity project root.
+
+    A single ``slither .`` from ``cwd=repo`` is one compilation unit, and a
+    staged multi-project engagement has no such unit: on the 26-root target
+    that reported this, crytic-compile found no build system at the repo root
+    and the saved call graph read ``. analyzed (0 contracts)``. The sidecar is
+    what a reviewer opens to see which function reaches which value-moving
+    path, so an empty one is a coverage hole that looks like a small protocol.
+    Per root, with the per-file fallback for a root that compiles nothing.
+    (#3774)
+    """
     if not which("slither"):
         _log("slither not found, skipping call-graph")
         return None
-    _log("slither --print call-graph")
-    r = run(
-        ["slither", ".", "--print", "call-graph", "--no-fail",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
-    )
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    _log("slither --print call-graph (per project root)")
+    sweep = sweep_slither(repo, ["--print", "call-graph", "--no-fail"])
+    if sweep.coverageLimitation:
+        _log(f"call-graph: {sweep.coverageLimitation}")
+        return f"=== coverage: {sweep.coverageLimitation} ===\n{sweep.text()}"
+    return sweep.text()
 
 
 # ── Soroban / Rust value-flow patterns ─────────────────────────────────────
@@ -3184,6 +3226,9 @@ def run_value_flow_scan(
 
     # Collect and filter source files
     source_files = _collect_source_files(repo)
+    # Kept before the scope filter, and read for TYPE DEFINITIONS ONLY below.
+    # (#3767)
+    all_source_files = list(source_files)
     in_scope: list[str] = scope.get("inScope", [])
     out_scope: list[str] = scope.get("outOfScope", [])
     if in_scope:
@@ -3212,8 +3257,25 @@ def run_value_flow_scan(
         except OSError:
             continue
 
+    # The files scope removed, read so a struct-valued mapping still resolves to
+    # a ledger. `struct DepositInfo` lives in `contracts/interfaces/` while
+    # `mapping(address => DepositInfo) deposits` lives in `contracts/core/`, and
+    # an engagement routinely scopes the second and not the first — so gathering
+    # type names from the in-scope set alone supplied nothing and #3766's
+    # widening had no effect on precisely the runs it was written for. Only
+    # struct NAMES are read out of these; every emitted fact still comes from
+    # the in-scope `sources`. (#3767)
+    scoped_out = [f for f in all_source_files if f not in set(source_files)]
+
+    def _type_texts() -> Iterator[str]:
+        for f in scoped_out:
+            try:
+                yield f.read_text(errors="replace")
+            except OSError:
+                continue
+
     # Build output components
-    value_custody = _build_value_custody(scan_results, sources)
+    value_custody = _build_value_custody(scan_results, sources, _type_texts())
     fee_extraction = _build_fee_extraction(scan_results)
     accounting_model = _detect_accounting_model(scan_results)
     token_surface = _build_token_surface(scan_results, fingerprint)

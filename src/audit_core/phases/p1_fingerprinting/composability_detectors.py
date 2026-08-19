@@ -207,8 +207,9 @@ def run_return_value_assumptions(
     # and ``summary.total`` — an unchecked transfer reported as absent. Files
     # are collected exactly once, so cross-file duplicates cannot arise. (#3030)
     findings: list[ReturnValueAssumption] = []
+    inventory: dict[str, int] = {}
     for rel, text in sources:
-        findings.extend(_scan_return_value_assumptions(text, rel))
+        findings.extend(_scan_return_value_assumptions(text, rel, inventory))
 
     _log(f"found {len(findings)} return-value assumption issues")
 
@@ -223,9 +224,70 @@ def run_return_value_assumptions(
             "returned": len(emitted),
             "truncated": len(findings) > _ENTRY_CAP,
             "byHandling": _count_by(findings, "returnHandling"),
+            **_return_value_coverage(len(sources), inventory),
         },
     }
     return data
+
+
+#: What this scan actually models. Both lists are closed and deliberately so:
+#: the ERC-20 bool return that gets dropped, and the price/quote read that gets
+#: consumed in arithmetic. An arbitrary interface call whose bool return gates
+#: authorisation is a cross-contract TRUST assumption, which is a different
+#: analysis (assume-guarantee / trust boundary) and not this one. Widening the
+#: vocabulary to cover it would report every method call in the codebase.
+#: (#3727)
+_OUT_OF_VOCABULARY_COVERAGE = (
+    "no external call in this scan's vocabulary was found. This scan "
+    "classifies two kinds of return value: the ERC-20 bool from transfer, "
+    "transferFrom, approve and send, and the quote from a fixed list of "
+    "oracle, AMM and ERC-4626 read methods. A call to any other method is not "
+    "classified, so an empty byHandling map means 'no call of those two kinds', "
+    "NOT 'this codebase makes no cross-contract return-value assumptions'. For "
+    "a call whose return value gates authorisation, see the trust-boundary and "
+    "assume-guarantee analyses instead."
+)
+
+
+def _return_value_coverage(
+    file_count: int, inventory: dict[str, int],
+) -> dict:
+    """The what-was-examined half of the return-value summary. (#3727)"""
+    considered = inventory.get("callSitesConsidered", 0)
+    in_vocab = inventory.get("callSitesInVocabulary", 0)
+    outside = inventory.get("callSitesOutsideVocabulary", 0)
+
+    if not file_count:
+        coverage = (
+            "no source file was read. This is 'nothing was examined', NOT 'no "
+            "return-value assumptions'."
+        )
+    elif not considered:
+        coverage = (
+            f"{file_count} source file(s) read and no external call site was "
+            "found in them. This is 'nothing was examined', NOT 'no "
+            "return-value assumptions'."
+        )
+    elif not in_vocab:
+        coverage = _OUT_OF_VOCABULARY_COVERAGE
+    else:
+        coverage = (
+            f"{considered} external call site(s) examined across {file_count} "
+            f"source file(s); {in_vocab} fell inside this scan's vocabulary and "
+            f"were classified, {outside} did not and were not"
+        )
+
+    return {
+        "inventoryExamined": {
+            "sourceFiles": file_count,
+            "callSitesConsidered": considered,
+            "callSitesInVocabulary": in_vocab,
+            "callSitesOutsideVocabulary": outside,
+        },
+        "examined": bool(considered),
+        "decided": bool(in_vocab),
+        "coverage": coverage,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +446,10 @@ def run_read_only_reentrancy_scan(
 
     _log("starting read-only reentrancy surface scan")
 
-    findings: list[ReadOnlyReentrancyEntry] = _scan_read_only_reentrancy(repo)
+    inventory: dict[str, int] = {}
+    findings: list[ReadOnlyReentrancyEntry] = _scan_read_only_reentrancy(
+        repo, inventory=inventory,
+    )
 
     # Scope filter — only keep findings in-scope. The test itself lives in
     # ``scope_admits`` (module level) because ``graph_analysis`` runs the very
@@ -419,13 +484,85 @@ def run_read_only_reentrancy_scan(
             # emitted different JSON and every artifact diff (re-audit delta,
             # committed audit-output, golden tests) showed a spurious change.
             # (#3036)
+            #
+            # These two are AFFECTED sets, derived from ``findings`` — the
+            # renderer has always titled them "Affected View Functions" and
+            # "Mutating Functions with External Calls". The KEY names read as an
+            # inventory of what the scan examined, and one engagement took them
+            # that way: 42 contracts and 201 declared view functions in, two
+            # empty lists out, read as "the scan never parsed the sources". They
+            # were correct and empty. ``inventoryExamined`` below is the actual
+            # inventory, kept as a separate block so the two claims cannot be
+            # confused again. (#3727)
             "viewFunctions": sorted({e.viewFunction for e in findings}),
             "mutatingFunctions": sorted(
                 {e.dirtyDuring.mutatingFunction for e in findings}
             ),
+            **_read_only_reentrancy_coverage(inventory),
         },
     }
     return data
+
+
+#: The cross-reference this scan performs needs BOTH halves present in one
+#: contract: a public view function reading state, and a state-writing function
+#: that opens an external-call window. ``_RE_EXTERNAL_CALL`` recognises a window
+#: by a closed list of value-moving method names (``call``, ``delegatecall``,
+#: ``transfer``, ``send``, ``safeTransfer``, ``transferFrom``, ``withdraw``,
+#: ``deposit``, ``mint``, ``burn``, ``swap``, ``flashLoan``). A codebase whose
+#: only cross-contract calls are outside that list yields zero windows, and then
+#: ``total: 0`` is a statement about the window vocabulary, not about the
+#: codebase. Say which one it is. (#3727)
+_NO_WINDOW_COVERAGE = (
+    "no external-call window was found. This scan pairs a public view function "
+    "against a state-writing function that makes a value-moving external call. "
+    "It looks for that call by a fixed list of method names: call, "
+    "delegatecall, transfer, send, safeTransfer, safeTransferFrom, "
+    "transferFrom, withdraw, deposit, mint, burn, swap, flashLoan. A "
+    "cross-contract call with any other name is not a window to this scan. "
+    "A total of 0 here means 'no window of that shape', NOT 'no read-only "
+    "reentrancy risk'."
+)
+
+
+def _read_only_reentrancy_coverage(inventory: dict[str, int]) -> dict:
+    """The what-was-examined half of the read-only-reentrancy summary. (#3727)"""
+    files = inventory.get("solFilesRead", 0)
+    contracts = inventory.get("contractsParsed", 0)
+    views = inventory.get("publicViewFunctionsParsed", 0)
+    non_views = inventory.get("nonViewFunctionsParsed", 0)
+    windows = inventory.get("externalCallWindowsFound", 0)
+
+    if not files or not contracts:
+        coverage = (
+            "no Solidity contract was parsed. This is 'nothing was examined', "
+            "NOT 'no read-only reentrancy risk'."
+        )
+    elif not windows:
+        coverage = _NO_WINDOW_COVERAGE
+    else:
+        coverage = (
+            f"{contracts} contract(s) examined across {files} Solidity file(s); "
+            f"{views} public view function(s) cross-referenced against "
+            f"{windows} function(s) holding an external-call window"
+        )
+
+    return {
+        "inventoryExamined": {
+            "solFiles": files,
+            "contracts": contracts,
+            "stateVariables": inventory.get("stateVariablesFound", 0),
+            "publicViewFunctions": views,
+            "nonViewFunctions": non_views,
+            "stateWritingFunctions": inventory.get(
+                "stateWritingFunctionsFound", 0,
+            ),
+            "externalCallWindows": windows,
+        },
+        "examined": bool(contracts),
+        "decided": bool(contracts and windows),
+        "coverage": coverage,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -78,6 +78,20 @@ def _bullet(text: str) -> str:
     return f"- {text}"
 
 
+def _coverage_note(summary: dict) -> str:
+    """Render a producer's ``coverage`` sentence under an empty finding list.
+
+    A "none found" line is a claim about the target. It is only true when the
+    producer examined something, and several p1 summaries carry a ``coverage``
+    string saying whether it did. Rendering the empty list without that string
+    presented an undecided scan as a clean one. (#3727)
+    """
+    coverage = summary.get("coverage")
+    if not isinstance(coverage, str) or not coverage:
+        return ""
+    return f"\n**Coverage:** {coverage}"
+
+
 def _kv(key: str, value: object) -> str:
     if value in ("", None, [], {}, 0, False):
         return ""
@@ -149,6 +163,30 @@ def _as_dict(value: object) -> dict:
 def _as_list(value: object) -> list:
     """A list, or ``[]`` for a present-but-null / wrong-typed field. (#2688)"""
     return value if isinstance(value, list) else []
+
+
+def _as_row(value: object, key: str) -> dict:
+    """A table row as a mapping; a bare scalar becomes ``{key: value}``.
+
+    The row-level twin of `_as_dict`. A p5 artefact may carry a list whose
+    entries are plain names rather than records — `provenProperties:
+    ["StakeLedger.ledgerSolvency", ...]` is the published shape of a Certora
+    rule list before `_to_proven` wraps it, and a hand-bridged artefact keeps
+    it — and a comprehension calling `.get` on every entry then raised
+    ``AttributeError: 'str' object has no attribute 'get'`` from inside the
+    renderer. That aborts the MCP tool AFTER its artefact is safely on disk, so
+    `mutation_test`, `gas_dos_test` and `fork_test` all reported "Error
+    executing tool" for a run that had in fact succeeded, while the identical
+    CLI subcommand exited 0 (the CLI renders markdown only under
+    ``--markdown``; the MCP write path always renders). Rendering is a view: it
+    degrades on a shape it did not expect, and never takes the producer down
+    with it. (#3770)
+    """
+    if isinstance(value, dict):
+        return value
+    if value is None or value == "":
+        return {}
+    return {key: str(value)}
 
 
 # ---------------------------------------------------------------------------
@@ -637,10 +675,27 @@ def _render_environment(d: dict) -> str:
     versions = [str(v) for v in _as_list(d.get("compilerVersions"))]
     parts.append(f"**Compiler Versions:** {', '.join(versions) or 'none'}")
 
-    opt = _as_dict(d.get("optimizer"))
-    parts.append(f"**Optimizer:** enabled, {opt.get('runs', 0)} runs"
-                 if opt.get("enabled") else "**Optimizer:** disabled")
-    parts.append(f"**via-IR:** {'Yes' if d.get('viaIR') else 'No'}")
+    # A `null` optimizer is NOT MEASURED, and rendering that as "disabled" is
+    # how the unset dataclass default reached a human reader as a finding about
+    # the target. Say which one it is. (#3699)
+    _opt_raw = d.get("optimizer")
+    _opt_src = str(d.get("optimizerSource") or "")
+    if isinstance(_opt_raw, dict):
+        parts.append(f"**Optimizer:** enabled, {_opt_raw.get('runs', 0)} runs"
+                     if _opt_raw.get("enabled") else "**Optimizer:** disabled")
+    else:
+        parts.append(
+            "**Optimizer:** not measured"
+            + (f" ({_opt_src})" if _opt_src else "")
+            + ". This is UNKNOWN, not disabled")
+    # `Yes if … else No` rendered an unmeasured viaIR as a flat "No", the same
+    # way the optimizer above used to. Now that the field is tri-state, say
+    # which one it is. (#3708)
+    _via = d.get("viaIR")
+    parts.append(
+        "**via-IR:** not measured. This is UNKNOWN, not disabled"
+        if _via is None else f"**via-IR:** {'Yes' if _via else 'No'}"
+    )
     parts.append(f"**Framework:** {d.get('framework', '')}")
     # "No" alone conflated "does not compile" with "never attempted"; report
     # the tri-state when the producer set it. (#3111, #3127)
@@ -754,9 +809,22 @@ def _render_fingerprint(d: dict) -> str:
     cvs = [str(v) for v in _as_list(compiler.get("versions"))]
     if cvs or compiler.get("viaIR") or _as_dict(compiler.get("optimizer")):
         opt = _as_dict(compiler.get("optimizer"))
+        # `optimizer: null` is unmeasured — no build config was read, and no
+        # pragma states the setting. Silence would read as "off". (#3699)
+        _osrc = str(compiler.get("optimizerSource") or "")
+        _opt_note = (
+            f" (optimizer: {opt.get('runs', 0)} runs)" if opt.get("enabled")
+            else "" if isinstance(compiler.get("optimizer"), dict)
+            else " (optimizer: not measured)"
+        )
+        # Say which route answered. A `source-pragma` list is a declared floor
+        # (`^0.8.0` → `0.8.0`), not the version a build used, and the numbers
+        # alone do not say so. (#3697)
+        _vsrc = str(compiler.get("versionsSource") or "")
         parts.append(f"**Compiler:** {', '.join(cvs) or 'none'}"
-                     + (f" (optimizer: {opt.get('runs', 0)} runs)"
-                        if opt.get("enabled") else "")
+                     + (" (declared by source pragmas, not a build setting)"
+                        if _vsrc == "source-pragma" else "")
+                     + _opt_note
                      + (" (via-IR)" if compiler.get("viaIR") else ""))
 
     scope = _as_dict(d.get("scope"))
@@ -1985,6 +2053,13 @@ def _render_invariant_suite(d: dict) -> str:
         f"| **Regression properties:** {d.get('regressionProperties', 0)}"
         + (f" | **Test dir:** `{d['testDir']}`" if d.get("testDir") else "")
     )
+    # The build state belongs in the header, and it has three values. It used
+    # to appear nowhere in the rendered report at all, while the JSON reported
+    # a not-attempted check as `buildVerified: true`. (#3745)
+    build = str(d.get("buildStatus") or "")
+    if build:
+        detail = d.get("buildNotAttemptedReason") or d.get("buildError") or ""
+        parts.append(f"**Build:** {build}" + (f": {detail}" if detail else ""))
     if d.get("notes"):
         parts.append(f"\n> {d['notes']}")
 
@@ -2092,6 +2167,15 @@ def _render_vm_semantic_diff(d: dict) -> str:
               h.get("description") or "",
               h.get("testStrategy") or ""] for h in harnesses],
         ))
+
+    # The verdict itself was rendered NOWHERE. With no mismatches the whole .md
+    # was a heading and two chain names, so the one sentence saying whether the
+    # empty mismatch list was measured or is an artefact of comparing a profile
+    # with itself never reached the reader. (#3697)
+    risk = (d.get("riskSummary") or "").strip()
+    if risk:
+        parts.append(_h2("Risk Summary"))
+        parts.append(risk)
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -2371,6 +2455,25 @@ def _render_state_machine_analysis(d: dict) -> str:
               r.get("contract", ""), _code(r.get("function", "")),
               r.get("description", "")] for r in risks],
         ))
+
+    # An enum that produced no machine, with the reason. Rendering the count
+    # without the reasons is what made "7 enums found, 0 machines" read as a
+    # crash. (#3701)
+    unbuilt = [_as_dict(u) for u in _as_list(d.get("enumsWithoutMachines"))]
+    if unbuilt:
+        parts.append(_h2(f"Enums Without a Machine ({len(unbuilt)})"))
+        parts.append(_table(
+            ["Enum", "Declared In", "Members", "Used As", "Reason"],
+            [[_code(u.get("enum", "")), u.get("declaredIn", ""),
+              ", ".join(_as_list(u.get("members"))),
+              ", ".join(_as_list(u.get("usage"))) or "not used",
+              u.get("reason", "")] for u in unbuilt],
+        ))
+
+    limitations = [str(x) for x in _as_list(d.get("coverageLimitations"))]
+    if limitations:
+        parts.append(_h2("Coverage Limitations"))
+        parts.extend(f"- {x}" for x in limitations)
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -3042,19 +3145,21 @@ def _render_test_results(d: dict) -> str:
 
     if violations:
         parts.append(_h2(f"Violations ({len(violations)})"))
+        rows = [_as_row(v, "property") for v in violations]
         parts.append(_table(
             ["Property", "Method", "Tool", "Severity", "Counterexample"],
-            [[v.get("property", ""), v.get("method", ""),
+            [[v.get("property", "") or v.get("name", ""), v.get("method", ""),
               v.get("tool", ""), v.get("severity", ""),
-              _code(v.get("counterexample", ""))] for v in violations],
+              _code(v.get("counterexample", ""))] for v in rows],
         ))
 
     if proven:
         parts.append(_h2(f"Proven Properties ({len(proven)})"))
+        rows = [_as_row(p, "property") for p in proven]
         parts.append(_table(
             ["Property", "Tool", "Scope"],
-            [[p.get("property", ""), p.get("tool", ""),
-              p.get("scope", "")] for p in proven],
+            [[p.get("property", "") or p.get("name", ""), p.get("tool", ""),
+              p.get("scope", "")] for p in rows],
         ))
 
     if runs:
@@ -3063,7 +3168,8 @@ def _render_test_results(d: dict) -> str:
             ["Method", "Tool", "Target", "Result", "Duration"],
             [[r.get("method", ""), r.get("tool", ""),
               r.get("target", ""), r.get("result", ""),
-              r.get("duration", "")] for r in runs],
+              r.get("duration", "")] for r in (
+                  _as_row(x, "method") for x in runs)],
         ))
 
     parts.append(_notes(d))
@@ -4645,6 +4751,23 @@ def _render_async_composition(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_scope_conflicts(d: dict) -> str:
+    """The 0B scope reconciliation's Markdown view. (#3078, #3700)
+
+    #3078 moved the body next to the producer that owns the schema and left
+    `render.py` "only to dispatch to it" — but the `_RENDERERS` entry was never
+    added, so `render()` kept returning `""` and both writers kept reading that
+    as "no renderer, JSON only". The artefact an auditor hands the client to
+    argue the scope boundary was the one file in `p0_scoping/` with no `.md`
+    sibling. Imported lazily, like every other producer-owned renderer here.
+    """
+    from audit_core.phases.p0_scoping.semi_automated_scoping import (
+        render_scope_conflicts,
+    )
+
+    return render_scope_conflicts(d)
+
+
 def _render_surface_sweep(d: dict) -> str:
     """The p4 surface sweep's Markdown view. (#2464, #2484)
 
@@ -5276,7 +5399,10 @@ def _render_composability_assumptions(d: dict) -> str:
               a.get("note", "")] for a in rva],
         ))
     else:
+        # "None found" alone read as a clean result even when the scan had
+        # classified nothing, so the coverage sentence travels with it. (#3727)
         parts.append("\n_No return-value assumption issues found._")
+        parts.append(_coverage_note(summary))
     return "\n".join(parts)
 
 
@@ -5365,6 +5491,7 @@ def _render_read_only_reentrancy(d: dict) -> str:
         ))
     else:
         parts.append("\n_No read-only reentrancy surfaces found._")
+        parts.append(_coverage_note(summary))
     return "\n".join(parts)
 
 
@@ -5576,6 +5703,14 @@ def _render_optimal_exploit_chains(d: dict) -> str:
     if d.get("skippedReason"):
         parts.append(_kv("Skipped", d["skippedReason"]))
     parts.append(_kv("Findings considered", d.get("findingsConsidered", 0)))
+    # A pool of N reads differently once you know what was kept out of it, and
+    # the count belongs next to it rather than only in the JSON. (#3765)
+    held_out = d.get("excludedNodes") or []
+    if held_out:
+        parts.append(_kv(
+            "Held out of the pool",
+            f"{len(held_out)} finding(s): refuted, informational or discarded "
+            f"by validated_findings"))
     parts.append(_kv("Objective (escalation impact)", d.get("objectiveImpact", 0)))
     # The census is what tells a reader whether an empty chain list is a verdict
     # or an empty search space, so it is rendered next to the count rather than
@@ -6750,6 +6885,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "engagement-terms.json": _render_engagement_terms,
     "intake.json": _render_intake,
     "rule-equivalence.json": _render_rule_equivalence,
+    "scope-conflicts.json": _render_scope_conflicts,
     # Phase 1
     "environment.json": _render_environment,
     "fingerprint.json": _render_fingerprint,

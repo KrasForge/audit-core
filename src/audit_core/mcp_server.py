@@ -1659,22 +1659,31 @@ async def storage_layout_diff(
 ) -> dict:
     """Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
 
-    Pass the JSON output of ``forge inspect <Contract> storageLayout``
-    (or solc ``--storage-layout``) for both a base and head revision.
+    Each layout argument is the output of ``forge inspect <Contract>
+    storageLayout`` (or solc ``--storage-layout``) for one revision, given
+    EITHER as a path to the file holding it OR as the JSON itself. A real layout
+    runs to several KB, so the path is usually what you want. (#3713)
 
     Optionally pass the two revisions' ``storageSlotMap`` blocks (from
-    ``storage_slot_map``) as well: the declared layout cannot represent an
-    assembly ``sstore`` to a computed slot, so drift there is invisible to this
-    diff without them.
+    ``storage_slot_map``) as well, in either form: the declared layout cannot
+    represent an assembly ``sstore`` to a computed slot, so drift there is
+    invisible to this diff without them.
     """
-    import json as _json
-
     from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
         diff_storage_layouts,
+        load_layout_argument,
     )
 
-    base = _json.loads(base_layout_json)
-    head = _json.loads(head_layout_json)
+    base = load_layout_argument(base_layout_json)
+    head = load_layout_argument(head_layout_json)
+    base_map = (
+        load_layout_argument(base_slot_map_json, what="slot map")
+        if base_slot_map_json else None
+    )
+    head_map = (
+        load_layout_argument(head_slot_map_json, what="slot map")
+        if head_slot_map_json else None
+    )
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
     # The symbolic maps, when the caller has them: an `sstore` to a computed slot
@@ -1682,8 +1691,8 @@ async def storage_layout_diff(
     # upgrade on the declared diff alone. (#3352)
     result = diff_storage_layouts(
         base, head, base_commit, head_commit,
-        base_slot_map=_json.loads(base_slot_map_json) if base_slot_map_json else None,
-        head_slot_map=_json.loads(head_slot_map_json) if head_slot_map_json else None,
+        base_slot_map=base_map if isinstance(base_map, dict) else None,
+        head_slot_map=head_map if isinstance(head_map, dict) else None,
     )
     return await _write_and_return(
         p1 / "storage-layout-diff.json", result.to_dict(), ctx,
@@ -3328,6 +3337,7 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
 
         from audit_core.phases.p3_automated_triage._sa_merge import (
             annotate_changed_runs,
+            merge_runs,
             scope_beside,
             stamp_coverage_limitation,
         )
@@ -3350,6 +3360,14 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         # Stamp analysedTargets on this producer's rows so a zero-source pass is
         # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
         data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
+        # Every detector's `fold_into_static_analysis` APPENDS, so re-running one
+        # left the artefact holding both its rows — the pre-fix row beside the
+        # post-fix one, each with its own `coverageLimitation` saying a different
+        # thing about the same tool, and both counted by anything that sums a
+        # tool's findings. The analyzer sweep learned to replace by tool in
+        # #3290 / #3313; the uniform `*-scan` path on both entrypoints never
+        # did. Collapse by tool, most recent row winning. (#3733)
+        data["runs"] = merge_runs(data.get("runs") or [], [])
         # …and why the detector's own precondition excluded part of the target,
         # when it did. The CLI registrar calls the same hook. (#3419)
         hook = getattr(mod, "coverage_limitation_for", None)
@@ -5525,10 +5543,12 @@ async def mutation_test(
     no engine (status "planned"). Writes p5_dynamic_analysis/mutation-results.json.
 
     On a Foundry target ``campaign`` (default on) executes the mutants against
-    the target's own suite — patch a line, `forge test`, read the verdict off
-    the exit code, restore — which is what produces a real mutation score. It
-    gates on the unmutated suite being green first, because against a red suite
-    every mutant reads as killed. ``max_mutants`` caps it (0 = the full plan);
+    the target's own suite — patch a line, `forge test`, diff the set of failing
+    test names against the baseline's, restore — which is what produces a real
+    mutation score. A mutant is killed when it adds a failing test the unmutated
+    tree did not have, so a target whose own suite carries known-red tests is
+    still scorable; it used to gate on the baseline being green and refused
+    those targets outright (#3769). ``max_mutants`` caps it (0 = the full plan);
     each mutant is a full test run, so the default samples. (#3348)
     """
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
@@ -6299,15 +6319,16 @@ async def prepare_invariant_expressions(
     from audit_core.phases.p2_threat_modeling.invariant_expressions import (
         prepare_invariant_expression_tasks,
     )
-    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
 
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
-    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    target = str(fingerprint.get("primaryContract") or "")
+    # Each task resolves the members of the contract ITS OWN locus names.
+    # `fingerprint.primaryContract` used to decide that for the whole run, so
+    # on an eleven-root monorepo all 36 tasks carried one package's members
+    # and named nothing that exists on the other ten. (#3745)
     result = prepare_invariant_expression_tasks(
-        invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        invariants, repo=r, output_dir=p2,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx
@@ -6382,15 +6403,15 @@ async def prepare_untested_invariant_expressions(
         TASKS_FILE,
         prepare_untested_invariant_expression_tasks,
     )
-    from audit_core.phases.p5_dynamic_analysis.invariant_suite import public_members
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
     untested = _upstream(o, "p4_manual_review", "untested-invariants.json")
-    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    target = target_type or str(fingerprint.get("primaryContract") or "")
+    # Per-task resolution from the lane's own `source`; *target_type* now only
+    # covers an invariant that records no source at all. (#3745)
     result = prepare_untested_invariant_expression_tasks(
-        untested, public_members=list(public_members(r, target)), output_dir=p4,
+        untested, repo=r, fallback_contract=str(target_type or ""),
+        output_dir=p4,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 
@@ -8923,11 +8944,28 @@ def list_external_servers(
 
 
 @mcp.tool()
-def check_external_server_env(name: str | None = None) -> dict:
+def check_external_server_env(
+    name: str | None = None,
+    repo: str | None = None,
+    output_dir: str | None = None,
+) -> dict:
     """Check which external MCP servers have their required env vars set.
 
     Returns readiness status for each server. Pass a server name to check
     only that server, or omit to check all.
+
+    *repo* / *output_dir* name the run this pre-flight belongs to. The probe
+    itself reads only this process's environment and ignores both — they exist
+    because the dispatch-layer recorder derives the ledger path from the call's
+    OWN arguments, and this was the one phase-tagged tool of 249 whose schema
+    could not carry either. #3555 put it in the p0 denominator (a pre-flight
+    invisible to closure is one a run can skip while reporting the phase closed)
+    without giving it a numerator, so on any run with a non-default output dir it
+    ran, returned a correct answer, and stayed `open` in `phase_status` forever —
+    closable only by a waiver, which claims the tool did not APPLY and is the
+    wrong record for a tool that ran. Kept MCP-only deliberately: it reports the
+    MCP server process's env, and a CLI invocation would answer for a different
+    shell. (#3698)
     """
     import os
 

@@ -29,6 +29,7 @@ from pathlib import Path
 
 from audit_core.kernel import strip_noncode
 from audit_core.models import (
+    EnumWithoutMachine,
     StateMachine,
     StateMachineReport,
     StateMachineRisk,
@@ -102,6 +103,18 @@ _RE_STRUCT = re.compile(r"\bstruct\s+(\w+)", re.MULTILINE)
 
 _RE_CONTRACT = re.compile(
     r"\b(?:contract|abstract\s+contract|library)\s+(\w+)",
+    re.MULTILINE,
+)
+
+#: The scope an enum is DECLARED in, which unlike a state variable's scope is
+#: routinely an `interface`: every one of the seven enums on a nine-package
+#: registry monorepo was declared in `interface IFoo { enum Status {…} }`, so
+#: `_RE_CONTRACT` (contract/library only) attributed each of them to whatever
+#: contract happened to be declared earlier in the file, or to nothing. That was
+#: invisible while the enum's scope only fed a fallback; it becomes a reported
+#: string the moment an unused enum is named in the artefact. (#3701)
+_RE_TYPE_SCOPE = re.compile(
+    r"\b(?:contract|abstract\s+contract|library|interface)\s+(\w+)",
     re.MULTILINE,
 )
 
@@ -259,8 +272,18 @@ def _discover_enums(
 
         rel = str(fpath.relative_to(repo))
 
-        # Find enums — associate with last contract seen before enum position
-        contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
+        # Comments blanked first, offsets preserved — same class as the fix in
+        # `_discover_state_vars`. `contract\s+(\w+)` matched the NatSpec
+        # "@param owner The contract address that owns the record", so
+        # `IIssuersRegistry.IssuerType` was recorded as declared in a contract
+        # named `address`. (#3701)
+        text = _code_only(text)
+
+        # Find enums — associate with the last type scope seen before the enum
+        # position (an enum is usually declared in an `interface`).
+        contracts_pos = [
+            (m.start(), m.group(1)) for m in _RE_TYPE_SCOPE.finditer(text)
+        ]
         for m in _RE_STATE_ENUM.finditer(text):
             enum_name = m.group(1)
             # Strip comments before splitting on commas so a comma inside a
@@ -1075,6 +1098,151 @@ def _enrich_from_graph(transitions_raw: list[dict], ga: dict) -> None:
             t["hasExternalCall"] = True
 
 
+# ── Accounting for enums that produced no machine ──────────────────────────
+
+
+#: Where an enum TYPE is used, in the shapes this file can recognise. Only used
+#: to explain an enum that produced no machine; it decides nothing.
+_RE_ENUM_STRUCT_FIELD = r"\b{e}\s+(?:public|private|internal)?\s*\w+\s*;"
+_RE_ENUM_MAPPING_VALUE = r"\bmapping\s*\([^)]*=>\s*{e}\s*\)"
+_RE_ENUM_MAPPING_KEY = r"\bmapping\s*\(\s*{e}\s*=>"
+_RE_ENUM_ARRAY = r"\b{e}\s*\[\s*\]"
+
+
+def _classify_enum_usage(
+    enum_name: str, files: list[Path], repo: Path,
+) -> list[str]:
+    """Where an enum type is used, for an enum that yielded no machine.
+
+    Deliberately descriptive, never a decision: it reports the declaration
+    shapes the extractor CAN see, so a reader can tell "the enum holds no
+    contract state" apart from "the extractor could not see the state".
+    """
+    kinds: set[str] = set()
+    word = re.compile(rf"\b{re.escape(enum_name)}\b")
+    for fpath in files:
+        try:
+            text = _code_only(fpath.read_text(errors="replace"))
+        except OSError:
+            continue
+        if not word.search(text):
+            continue
+
+        e = re.escape(enum_name)
+        if re.search(_RE_ENUM_MAPPING_VALUE.format(e=e), text):
+            kinds.add("mapping-value")
+        if re.search(_RE_ENUM_MAPPING_KEY.format(e=e), text):
+            kinds.add("mapping-key")
+        if re.search(_RE_ENUM_ARRAY.format(e=e), text):
+            kinds.add("array")
+
+        field_re = re.compile(_RE_ENUM_STRUCT_FIELD.format(e=e))
+        for s, en in _struct_body_spans(text):
+            if field_re.search(text[s:en]):
+                kinds.add("struct-field")
+                break
+
+        for fm in _RE_FUNCTION.finditer(text):
+            if word.search(fm.group(2) or ""):
+                kinds.add("function-parameter")
+            brace = text.find("{", fm.end())
+            semi = text.find(";", fm.end())
+            # `returns (Status status)` sits between the parameter `)` and the
+            # body brace, alongside the attribute list.
+            header_end = brace if brace != -1 and (semi == -1 or brace < semi) else semi
+            if header_end != -1 and word.search(text[fm.end():header_end]):
+                kinds.add("function-return")
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            body = _modifier_body(text, brace + 1)
+            if re.search(rf"\b{e}\s+(?:memory\s+|storage\s+|calldata\s+)?\w+\s*[=;]",
+                         body):
+                kinds.add("local-variable")
+
+    return sorted(kinds)
+
+
+def _explain_enums_without_machines(
+    enums: list[dict],
+    machines: list[StateMachine],
+    files: list[Path],
+    repo: Path,
+) -> tuple[list[EnumWithoutMachine], list[str]]:
+    """Per-enum reason for every discovered enum that produced no machine. (#3701)
+
+    A run that reports ``totalEnumsFound: 7`` next to ``machines: 0`` and says
+    nothing else is indistinguishable from a crash. It was not a crash: machine
+    assembly iterates the *state variables*, so an enum whose state is held in a
+    struct field or a mapping value contributes nothing and was dropped without
+    a word. On a registry-shaped monorepo that is EVERY enum in the target, and
+    the two machines the artefact did carry came from the one contract with a
+    non-enum shape, which reads as if the other eight packages have no
+    lifecycle at all.
+
+    This records the gap; it does not close it. Widening the extractor to track
+    enum state inside a mapped struct is a real change and a bigger one than it
+    looks (the struct is declared in the interface file, while the writes are in
+    the implementation, so the file-scoping rule that keeps two contracts'
+    machines apart (#985) would have to move too). Until that happens the
+    limitation is stated rather than silent.
+    """
+    built = {m.enumName for m in machines}
+    unbuilt: list[EnumWithoutMachine] = []
+    for e in enums:
+        if e["name"] in built:
+            continue
+        usage = _classify_enum_usage(e["name"], files, repo)
+        if {"struct-field", "mapping-value", "mapping-key", "array"} & set(usage):
+            reason = (
+                f"No contract-level state variable of type {e['name']} was "
+                f"declared. Its state is held in a struct field, a mapping or "
+                f"an array, and extraction tracks only a top-level "
+                f"`{e['name']} varName;` declaration. No transitions were "
+                f"collected, so no machine was built."
+            )
+        elif usage:
+            reason = (
+                f"No contract-level state variable of type {e['name']} was "
+                f"declared. The enum is used only as a function parameter, a "
+                f"return value or a local variable, so it holds no contract "
+                f"state and has no machine."
+            )
+        else:
+            reason = (
+                f"The enum {e['name']} is declared but no use of the type was "
+                f"found in the collected sources."
+            )
+        unbuilt.append(EnumWithoutMachine(
+            enum=e["name"],
+            declaredIn=e.get("contract", ""),
+            file=e.get("file", ""),
+            members=list(e.get("members", [])),
+            usage=usage,
+            reason=reason,
+        ))
+
+    limitations: list[str] = []
+    if unbuilt:
+        held = sorted(
+            u.enum for u in unbuilt
+            if {"struct-field", "mapping-value", "mapping-key", "array"}
+            & set(u.usage)
+        )
+        limitations.append(
+            f"{len(unbuilt)} of {len(enums)} discovered enum(s) produced no "
+            f"state machine. See `enumsWithoutMachines` for the reason per "
+            f"enum."
+        )
+        if held:
+            limitations.append(
+                f"Enum-typed state held in a struct field, a mapping or an "
+                f"array is NOT extracted: {', '.join(held)}. A lifecycle "
+                f"encoded that way is absent from this artefact. Review it by "
+                f"hand."
+            )
+    return unbuilt, limitations
+
+
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
@@ -1210,6 +1378,11 @@ def run_state_machine_analysis(
     )
 
     shapes = lifecycle_report(non_enum, enums_found=len(enums))
+    # Every enum that reached no machine, with the reason. (#3701)
+    unbuilt, limitations = _explain_enums_without_machines(
+        enums, machines, files, repo)
+    if unbuilt:
+        _log(f"{len(unbuilt)} of {len(enums)} enum(s) produced no machine")
     report = StateMachineReport(
         machines=machines,
         risks=risks,
@@ -1218,9 +1391,12 @@ def run_state_machine_analysis(
         totalTransitionsExtracted=total_transitions,
         nonEnumLifecycles=shapes["nonEnumLifecycles"],
         shapesSearched=shapes["shapesSearched"],
+        enumsWithoutMachines=unbuilt,
+        coverageLimitations=limitations,
         notes=(
             f"Extracted {len(machines)} machines with {total_transitions} "
             f"transitions and {len(risks)} risks; {shapes['summary']['note']}"
+            + (f"; {len(unbuilt)} enum(s) produced no machine" if unbuilt else "")
         ),
     )
 

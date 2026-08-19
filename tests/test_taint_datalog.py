@@ -445,3 +445,365 @@ def test_the_convention_no_longer_denies_a_form_it_emits() -> None:
     facts, unmatched = _expand_against_graph(
         [("V.f:amount",)], {"V.f:amount", "V.f:V.s"})
     assert facts == [("V.f:amount",)] and not unmatched
+
+
+class TestEveryProjectRootBuildsTheGraph:
+    """`slither .` from the repo root is one compilation unit, and a staged
+    multi-project engagement has none. The reported target held 26 independent
+    Solidity projects under `contracts/`, each with its own remappings and its
+    own vendored `@openzeppelin/`: the root run compiled nothing, the per-file
+    fallback then spent its whole 60-file budget on the first trees in path
+    order (35 of those 60 files were stock OpenZeppelin), and the graph never
+    reached the `Vault` every sink named -- so all 20 sinks came back unmatched
+    and the run reported UNDECIDED. Third copy of the #3729 single-root
+    defect. (#3732)
+    """
+
+    def _tree(self, tmp_path: Path) -> Path:
+        for name in ("ProjA", "ProjB"):
+            root = tmp_path / "contracts" / name
+            (root / "src").mkdir(parents=True)
+            (root / "foundry.toml").write_text("[profile.default]\nsrc = 'src'\n")
+        (tmp_path / "contracts" / "ProjA" / "src" / "A.sol").write_text(
+            "pragma solidity 0.6.9;\ncontract Vault { uint256 totalAssets; "
+            "function deposit(uint256 amount) external { totalAssets += amount; } }\n")
+        (tmp_path / "contracts" / "ProjB" / "src" / "B.sol").write_text(
+            "pragma solidity ^0.8.0;\ncontract Pool { uint256 totalShares; "
+            "function withdraw(uint256 shares) external { totalShares -= shares; } }\n")
+        vendored = tmp_path / "contracts" / "ProjB" / "@openzeppelin" / "contracts"
+        vendored.mkdir(parents=True)
+        for i in range(3):
+            (vendored / f"Address{i}.sol").write_text(
+                f"pragma solidity ^0.8.0;\nlibrary Address{i} {{}}\n")
+        return tmp_path
+
+    def _record(self, whole: dict[str, str]):
+        """`slither .` prints `whole[<root name>]`; a named source prints B."""
+        calls: list[tuple[str, list[str]]] = []
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            argv = [str(c) for c in cmd]
+            calls.append((Path(str(cwd)).name, argv))
+            named = [a for a in argv if a.endswith(".sol")]
+            if named:
+                return SimpleNamespace(
+                    stdout=_TABLE_B if named[0].endswith("B.sol") else "",
+                    stderr="", returncode=0)
+            return SimpleNamespace(
+                stdout=whole.get(Path(str(cwd)).name, ""), stderr="", returncode=0)
+        return calls, _run
+
+    def _graph(self, tmp_path: Path, whole: dict[str, str]):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        calls, runner = self._record(whole)
+        with patch.object(mod, "run", side_effect=runner):
+            graph = mod.slither_dependency_graph(self._tree(tmp_path))
+        return graph, calls
+
+    def test_each_root_gets_its_own_whole_project_run(self, tmp_path: Path):
+        _, calls = self._graph(
+            tmp_path, {"ProjA": _TABLE_A, "ProjB": _TABLE_B})
+        project_runs = sorted(cwd for cwd, argv in calls if "." in argv)
+        assert project_runs == ["ProjA", "ProjB"], calls
+
+    def test_both_roots_reach_the_graph(self, tmp_path: Path):
+        graph, _ = self._graph(
+            tmp_path, {"ProjA": _TABLE_A, "ProjB": _TABLE_B})
+        variables = {f.variable for f in graph.facts}
+        assert {"Vault.totalAssets", "Pool.totalShares"} <= variables, graph.facts
+        assert graph.note == "", graph.note
+
+    def test_a_root_that_compiles_nothing_falls_back_within_itself(
+        self, tmp_path: Path,
+    ):
+        graph, calls = self._graph(tmp_path, {"ProjA": _TABLE_A})
+        # ProjA compiled as a project; ProjB did not, so its own sources were
+        # analysed one by one -- from ProjB, not from the repo root.
+        variables = {f.variable for f in graph.facts}
+        assert {"Vault.totalAssets", "Pool.totalShares"} <= variables, graph.facts
+        per_file = [(cwd, argv) for cwd, argv in calls
+                    if any(a.endswith(".sol") for a in argv)]
+        assert per_file and all(cwd == "ProjB" for cwd, _ in per_file), per_file
+        assert "1 of 2 project root(s) compiled" in graph.note, graph.note
+
+    def test_the_fallback_spends_its_budget_on_first_party_code_first(
+        self, tmp_path: Path,
+    ):
+        _, calls = self._graph(tmp_path, {"ProjA": _TABLE_A})
+        named = [a for _, argv in calls for a in argv if a.endswith(".sol")]
+        assert named[0].endswith("B.sol"), named
+        assert all("@openzeppelin" in n for n in named[1:]), named
+
+    def test_a_single_root_repo_runs_once_and_is_unchanged(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        (tmp_path / "contracts" / "A.sol").write_text(
+            "pragma solidity 0.6.9;\ncontract Vault { uint256 totalAssets; }\n")
+        calls, runner = self._record({tmp_path.name: _TABLE_A})
+        with patch.object(mod, "run", side_effect=runner):
+            graph = mod.slither_dependency_graph(tmp_path)
+        assert len(calls) == 1, calls
+        assert graph.note == "", graph.note
+        assert graph.facts
+
+
+class TestARootThatWasNeverAnalysedIsNotClean:
+    """#3776 — 8 of 11 project roots never reached the graph, and the artefact
+    said ``status: "run"``, ``flowCount: 0``.
+
+    On the reported Nx/pnpm monorepo a coverage-poisoned build cache killed the
+    whole-project run on eight packages. The three that survived produced a
+    551-node graph, three of the twenty sinks matched something inside them,
+    and the run was therefore not "every sink unmatched" -- so it fell through
+    to the clean branch and reported no flows. The coverage was recorded, in
+    prose, in a `coverageLimitation` string no consumer reads. A zero-flow
+    result is only a statement about the code that entered the graph.
+    """
+
+    def _scan(self, monkeypatch, tmp_path, flows, coverage):
+        from audit_core.phases.p3_automated_triage import taint_datalog
+
+        monkeypatch.setattr(
+            taint_datalog, "run_taint_analysis",
+            lambda *a, **k: {
+                "tool": "slither (data-dependency)", "ran": True,
+                "skippedReason": "", "flows": flows,
+                "graphSize": 551, "graphSample": [],
+                "unmatchedNames": {"sources": [], "sinks": ["Timestamp.records"]},
+                "rootCoverage": coverage,
+            },
+        )
+        return taint_datalog.run_taint_scan(
+            tmp_path,
+            sources=[("amount",)],
+            sinks=[("Vault.feeReserves",), ("Timestamp.records",)],
+            derive_default=False,
+        )
+
+    def test_zero_flows_over_partial_root_coverage_is_undecided(
+        self, monkeypatch, tmp_path,
+    ):
+        scan = self._scan(monkeypatch, tmp_path, [], {
+            "total": 11,
+            "analysed": ["contracts/beacon-proxy", "contracts/bootstrap",
+                         "contracts/deploy-toolkit"],
+            "uncovered": ["contracts/did-registry", "contracts/timestamp"],
+        })
+        assert scan.status == "skipped", scan.status
+        assert "UNDECIDED" in scan.notes
+        assert scan.skippedReason, "an undecided run must carry its reason"
+
+    def test_it_names_the_roots_nothing_was_learned_about(
+        self, monkeypatch, tmp_path,
+    ):
+        # Naming only the roots that WORKED left the ones that did not to be
+        # inferred by subtraction from a list the artefact does not carry.
+        scan = self._scan(monkeypatch, tmp_path, [], {
+            "total": 11, "analysed": ["contracts/bootstrap"],
+            "uncovered": ["contracts/did-registry", "contracts/timestamp"],
+        })
+        assert "contracts/did-registry" in scan.notes
+        assert "contracts/timestamp" in scan.notes
+
+    def test_full_root_coverage_with_no_flows_is_still_a_clean_run(
+        self, monkeypatch, tmp_path,
+    ):
+        # The whole point of the distinction: analysed-and-clean must survive.
+        scan = self._scan(monkeypatch, tmp_path, [], {
+            "total": 2,
+            "analysed": ["contracts/ProjA", "contracts/ProjB"],
+            "uncovered": [],
+        })
+        assert scan.status == "run", scan.notes
+        assert scan.flowCount == 0
+
+    def test_a_flow_found_over_partial_coverage_still_counts(
+        self, monkeypatch, tmp_path,
+    ):
+        # A found flow is a found flow however partial the graph; only the
+        # EMPTY result is demoted.
+        scan = self._scan(monkeypatch, tmp_path, [
+            {"variable": "Vault.deposit:Vault.feeReserves",
+             "sink": "sensitive", "path": []},
+        ], {"total": 11, "analysed": ["contracts/bootstrap"],
+            "uncovered": ["contracts/timestamp"]})
+        assert scan.status == "run", scan.notes
+        assert scan.flowCount == 1
+
+
+class TestASolidityLessRootIsNotACoverageGap:
+    """#3776 — a warning that fires on every run is a warning nobody reads.
+
+    ``_find_solidity_project_roots`` keys off build config, so the Nx
+    monorepo's ``api`` package — a ``hardhat.config.ts`` and zero ``.sol``
+    files — counts as a project root. Reporting it as "never analysed" would
+    make every taint run on that target UNDECIDED for a package with nothing
+    in it to analyse.
+    """
+
+    def _tree(self, tmp_path: Path) -> Path:
+        root = tmp_path / "contracts" / "ProjA"
+        (root / "src").mkdir(parents=True)
+        (root / "foundry.toml").write_text("[profile.default]\nsrc = 'src'\n")
+        (root / "src" / "A.sol").write_text(
+            "pragma solidity 0.6.9;\ncontract Vault { uint256 totalAssets; }\n")
+        api = tmp_path / "api"
+        api.mkdir()
+        (api / "foundry.toml").write_text("[profile.default]\n")
+        return tmp_path
+
+    def test_the_note_stays_empty_when_every_solidity_root_was_covered(
+        self, tmp_path: Path,
+    ):
+        # The Solidity-less root is blank, which used to route the run through
+        # the "the graph is INCOMPLETE and nothing is known about " branch --
+        # with an empty list after "about", and a `coverageLimitation` that
+        # contradicted a fully covered run.
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            name = Path(str(cwd)).name
+            return SimpleNamespace(
+                stdout=_TABLE_A if name == "ProjA" else "",
+                stderr="", returncode=0)
+
+        with patch.object(mod, "run", side_effect=_run):
+            graph = mod.slither_dependency_graph(self._tree(tmp_path))
+
+        assert graph.note == "", graph.note
+
+    def test_it_is_left_out_of_the_coverage_denominator(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            name = Path(str(cwd)).name
+            return SimpleNamespace(
+                stdout=_TABLE_A if name == "ProjA" else "",
+                stderr="", returncode=0)
+
+        with patch.object(mod, "run", side_effect=_run):
+            graph = mod.slither_dependency_graph(self._tree(tmp_path))
+
+        assert "api" not in graph.roots, graph.roots
+        assert graph.uncoveredRoots == (), graph.uncoveredRoots
+        assert not graph.partial
+
+
+class TestThePrinterPathRecoversFromAPoisonedCache:
+    """#3776 — the retry existed on the ``--json`` path only.
+
+    ``run_slither_json`` has dropped a poisoned build cache and retried once
+    since #3474, so every detector call site recovered. This path shells
+    slither for a PRINTER through plain ``run``, so it never had the retry: a
+    root whose cache made crytic-compile die with ``InvalidCompilation`` was
+    read as "the printer had nothing to say". Same run, same tree: ``slither``
+    reported 9 of 9 roots analysed, ``taint_scan`` reported 3 of 11.
+    """
+
+    STALE = (
+        "crytic_compile.platform.exceptions.InvalidCompilation: Unknown file: "
+        "__NomicFoundationCoverage-1fe87c59-dedc-4831-8918-604bc223bbfa.sol"
+    )
+
+    def _repo(self, tmp_path: Path) -> Path:
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        (tmp_path / "contracts" / "A.sol").write_text(
+            "pragma solidity 0.6.9;\ncontract Vault { uint256 totalAssets; }\n")
+        return tmp_path
+
+    def test_the_root_is_retried_once_and_its_facts_are_kept(self, tmp_path):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        calls: list[list[str]] = []
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            calls.append([str(c) for c in cmd])
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    stdout="", stderr=self.STALE, returncode=1)
+            return SimpleNamespace(stdout=_TABLE_A, stderr="", returncode=0)
+
+        with patch.object(mod, "run", side_effect=_run):
+            graph = mod.slither_dependency_graph(self._repo(tmp_path))
+
+        assert len(calls) == 2, calls
+        assert "--ignore-compile" not in calls[1]
+        assert {f.variable for f in graph.facts} == {"Vault.totalAssets"}
+        assert graph.note == "", graph.note
+
+    def test_an_unrelated_failure_is_not_retried(self, tmp_path):
+        from audit_core.phases.p3_automated_triage import taint_datalog as mod
+
+        calls: list[list[str]] = []
+
+        def _run(cmd, cwd=None, timeout=600, **kwargs):
+            calls.append([str(c) for c in cmd])
+            return SimpleNamespace(
+                stdout="", stderr="slither: command not found", returncode=127)
+
+        with patch.object(mod, "run", side_effect=_run):
+            mod.slither_dependency_graph(self._repo(tmp_path))
+
+        project_runs = [c for c in calls if "." in c]
+        assert len(project_runs) == 1, calls
+
+
+class TestNotesSeparateReachedSinksFromUnmatchedOnes:
+    """#3775 — the artefact presented the UNMATCHED sinks as the reached ones.
+
+    ``taint.json`` read ``"18 source-to-sink flow(s); sinks
+    ['FastPriceFeed.prices', 'LiquidCro.totalCroToBridge', …] matched no
+    variable"``: a flow count and a list of sink names joined by a semicolon,
+    where the list is the half that matched NOTHING. Two phase leads read that
+    list as the sinks the taint reached and drew opposite conclusions about
+    coverage from it.
+    """
+
+    def _scan(self, monkeypatch, tmp_path, flows, unmatched_sinks):
+        from audit_core.phases.p3_automated_triage import taint_datalog
+
+        monkeypatch.setattr(
+            taint_datalog, "run_taint_analysis",
+            lambda *a, **k: {
+                "tool": "slither (data-dependency)", "ran": True,
+                "skippedReason": "", "flows": flows,
+                "graphSize": 1680, "graphSample": [],
+                "unmatchedNames": {"sources": [], "sinks": unmatched_sinks},
+            },
+        )
+        return taint_datalog.run_taint_scan(
+            tmp_path,
+            sources=[("amount",)],
+            sinks=[("Vault.feeReserves",), *[(s,) for s in unmatched_sinks]],
+            derive_default=False,
+        )
+
+    def test_the_reached_sinks_are_named_and_are_the_variables(
+        self, monkeypatch, tmp_path,
+    ):
+        # `row.sink` is the datalog LABEL ("sensitive"); the reached node is
+        # `row.variable`, and its `Contract.stateVar` tail is the form the
+        # spec's sinks are written in.
+        scan = self._scan(monkeypatch, tmp_path, [
+            {"variable": "Vault._collectSwapFees:Vault.feeReserves",
+             "sink": "sensitive", "path": []},
+        ], ["FastPriceFeed.prices"])
+        assert "reaching sink(s) ['Vault.feeReserves']" in scan.notes
+        assert "'sensitive'" not in scan.notes
+
+    def test_the_unmatched_sinks_are_marked_as_not_reached(
+        self, monkeypatch, tmp_path,
+    ):
+        scan = self._scan(monkeypatch, tmp_path, [
+            {"variable": "Vault._collectSwapFees:Vault.feeReserves",
+             "sink": "sensitive", "path": []},
+        ], ["FastPriceFeed.prices"])
+        reached = scan.notes.index("reaching sink(s)")
+        separately = scan.notes.index("SEPARATELY, and NOT among the sink(s)")
+        assert reached < separately
+        # The unmatched name appears only AFTER the disclaimer.
+        assert scan.notes.index("FastPriceFeed.prices") > separately

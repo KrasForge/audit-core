@@ -12,8 +12,18 @@ import re
 from pathlib import Path
 
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
+from audit_core.phases.p1_fingerprinting.environment_setup import (
+    pragma_versions_in,
+)
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
-from audit_core.runner import log, run, save_raw, slither_compile_flags, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    slither_detector_exclusions,
+    which,
+)
+from audit_core.slither_multiroot import sweep_slither
 
 PHASE = "1.2.1"
 
@@ -478,18 +488,39 @@ def _run_cloc(source_root: Path, lang: str = "Solidity") -> dict | None:
 # ── slither human-summary ───────────────────────────────────────────────────
 
 def _run_slither_summary(repo: Path) -> str | None:
-    """Run slither --print human-summary, return stdout."""
+    """Run ``slither --print human-summary`` over EVERY project root.
+
+    One ``slither .`` with ``cwd=repo`` assumes the repo root is a project root
+    and that there is only one of them. A staged multi-project engagement
+    breaks both: on the 26-root explorer-export target that reported this, the
+    saved sidecar read ``. analyzed (0 contracts)`` end to end, so the summary
+    a reader consults for contract/function/complexity counts described nothing
+    at all. Per root, with the per-file fallback inside a root that compiles
+    nothing. (#3774)
+    """
     if not which("slither"):
         _log("slither not found, skipping")
         return None
-    _log("slither --print human-summary")
-    r = run(
-        ["slither", ".", "--print", "human-summary", "--no-fail",
-         *slither_compile_flags(repo)],
-        cwd=repo,
-        timeout=300,
+    # `human-summary` is the one printer here that RUNS THE DETECTORS (its
+    # table reports the issue counts), so it inherits #3311: slitherin's
+    # detectors load through entry points, an exception in one of them
+    # propagates out of slither's detector loop, and the whole invocation dies.
+    # Measured on the reported target the moment #3774 made these runs compile
+    # anything at all: slitherin's `public_vs_external` raised `AttributeError:
+    # 'SolidityCall' object has no attribute 'name'` and took 53 of 60 per-file
+    # units with it — 6 project roots summarised where the sibling printers
+    # reached 21. The plugin detectors are not lost; `run_slitherin` runs them
+    # under a record of their own. (#3776)
+    _log("slither --print human-summary (per project root)")
+    sweep = sweep_slither(
+        repo,
+        ["--print", "human-summary", "--no-fail",
+         *slither_detector_exclusions()],
     )
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    if sweep.coverageLimitation:
+        _log(f"human-summary: {sweep.coverageLimitation}")
+        return f"=== coverage: {sweep.coverageLimitation} ===\n{sweep.text()}"
+    return sweep.text()
 
 
 # ── sol2uml ─────────────────────────────────────────────────────────────────
@@ -622,6 +653,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     list[str],   # upgrade patterns
     set[str],    # system-class tokens present
     str,         # the largest contract (#3574)
+    list[str],   # solc versions the sources' own pragmas declare (#3697)
 ]:
     """Scan source file contents for bucket signals, ERCs, assembly, upgrades.
 
@@ -641,6 +673,12 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     # each source" contract this function exists to keep is not broken. (#3574,
     # #3195)
     primary: tuple[int, str] = (0, "")
+    # Harvested in this same pass for the same reason: a config-less target has
+    # no build settings for `environment_setup` to read, and the sources' own
+    # pragmas are then the only declaration of a compiler version there is —
+    # but re-walking the tree to collect them would double this phase's file
+    # I/O. (#3697)
+    pragma_versions: list[str] = []
 
     for f in source_files:
         try:
@@ -672,6 +710,12 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
         if ASSEMBLY_PATTERN.search(text):
             assembly_found = True
 
+        # Declared compiler versions. Read from `text`, not `code`: the pragma
+        # is a real directive, and `strip_noncode` leaves it alone anyway.
+        for pv in pragma_versions_in(text):
+            if pv not in pragma_versions:
+                pragma_versions.append(pv)
+
         # Upgrade patterns
         for m in UPGRADE_PATTERNS.finditer(text):
             token = m.group(0)
@@ -689,7 +733,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
 
     return (
         categories, sorted(erc_hits), assembly_found, upgrade_matches,
-        system_tokens, primary[1],
+        system_tokens, primary[1], pragma_versions,
     )
 
 
@@ -1221,7 +1265,8 @@ def run_surface_scan(
         )
     else:
         (categories, ercs, assembly, upgrades,
-         sys_tokens, primary_name) = _scan_source_content(source_files)
+         sys_tokens, primary_name,
+         pragma_versions) = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""
         fp.ercsDetected = ercs
         fp.assemblyUsed = assembly
@@ -1253,19 +1298,64 @@ def run_surface_scan(
 
     # ── compiler info from environment.json ─────────────────────────────
     if environment:
+        _raw_optimizer = environment.get("optimizer")
+        _env_optimizer = _raw_optimizer if isinstance(_raw_optimizer, dict) else None
         fp.compiler = Compiler(
+            versionsSource=(
+                "build-environment"
+                if (environment.get("compilerVersions") or []) else ""
+            ),
             # `"compilerVersions": null` made `.get(k, [])` return None (the
             # default covers an ABSENT key only), so fingerprint.json serialised
             # `compiler.versions: null` where every consumer expects a list and
             # `for v in compiler["versions"]` raised TypeError. Same explicit-null
             # class already guarded for `target`/`optimizer` here. (#3167)
             versions=environment.get("compilerVersions") or [],
-            optimizer=Optimizer(
-                enabled=(environment.get("optimizer") or {}).get("enabled", False),
-                runs=(environment.get("optimizer") or {}).get("runs", 0),
+            # `(environment.get("optimizer") or {}).get("enabled", False)` turned
+            # environment.json's own unmeasured optimizer into a measurement:
+            # a `null` (or absent) optimizer became `{"enabled": false,
+            # "runs": 0}` in fingerprint.json, which on a target with no build
+            # system is the OPPOSITE of the truth as often as not, and there is
+            # no source-level fallback the way there is for `versions` — a
+            # pragma says nothing about optimizer settings. Carry the reading
+            # when there is one, carry the unmeasured state when there is not,
+            # and name the route either way. (#3699)
+            optimizer=(
+                Optimizer(
+                    enabled=_env_optimizer.get("enabled", False),
+                    runs=_env_optimizer.get("runs", 0),
+                ) if _env_optimizer is not None else None
             ),
-            viaIR=environment.get("viaIR", False),
+            optimizerSource=(
+                str(environment.get("optimizerSource") or "")
+                # An environment.json written before the field existed states no
+                # route; a dict there is still a build reading.
+                or ("build-environment" if _env_optimizer is not None else "")
+            ),
+            # `.get("viaIR", False)` turned an absent field into a
+            # measurement the same way the optimizer default did; carry
+            # the unmeasured state through instead. (#3708)
+            viaIR=environment.get("viaIR"),
         )
+
+    # A target with NO build system — a staged snapshot of explorer-verified
+    # sources, with no foundry.toml / hardhat.config / package.json — has no
+    # build environment for `environment_setup` to read, so environment.json
+    # carries `compilerVersions: []` and this reported an empty compiler on a
+    # tree where all 112 in-scope files state a `pragma solidity`. The scan
+    # already reads every one of those files; ask them. Labelled
+    # `versionsSource` because a pragma floor (`^0.8.0` → `0.8.0`) is a
+    # declaration, not the setting a build used, and must not be read as one.
+    # (#3697)
+    if not fp.compiler.versions and not is_soroban and pragma_versions:
+        # Sorted by version, not by whichever file the walk reached first, so
+        # two runs over the same tree write the same list.
+        fp.compiler.versions = sorted(
+            pragma_versions,
+            key=lambda v: tuple(int(p) for p in v.split(".")),
+        )
+        fp.compiler.versionsSource = "source-pragma"
+        _log(f"compiler versions from source pragmas: {fp.compiler.versions}")
 
     # ── carry forward scope.json fields ─────────────────────────────────
     # `"chains": null` raised TypeError and the natural hand-written

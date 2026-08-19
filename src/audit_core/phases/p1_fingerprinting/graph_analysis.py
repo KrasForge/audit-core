@@ -1947,6 +1947,7 @@ def _strip_comments(text: str) -> str:
 def _parse_contract_functions(
     contract_body: str,
     state_vars: set[str],
+    inventory: dict[str, int] | None = None,
 ) -> tuple[
     list[tuple[str, set[str]]],
     list[tuple[str, list[str], list[str], list[tuple[str, int]]]],
@@ -1957,6 +1958,15 @@ def _parse_contract_functions(
         view_funcs: list of (funcName, {state vars read})
         mutating_funcs: list of (funcName, writes_before_call, writes_after_call,
                                  external_calls_with_line_offsets)
+
+    *inventory* is an optional out-parameter: when given, the counters for what
+    this parse WALKED (as opposed to what it returned) are accumulated into it.
+    Both returned lists are already filtered — ``mutating_funcs`` holds only the
+    functions that both write state and open an external-call window — so a
+    caller that sees two empty lists cannot tell "this contract has no functions
+    of that shape" from "this contract was never parsed". The read-only
+    reentrancy summary needs exactly that distinction to report a scanned-clean
+    result honestly. (#3727)
     """
     view_funcs: list[tuple[str, set[str]]] = []
     mutating_funcs: list[tuple[str, list[str], list[str], list[tuple[str, int]]]] = []
@@ -1972,6 +1982,10 @@ def _parse_contract_functions(
         is_public = "external" in qualifiers or "public" in qualifiers
 
         if is_view and is_public:
+            if inventory is not None:
+                inventory["publicViewFunctionsParsed"] = (
+                    inventory.get("publicViewFunctionsParsed", 0) + 1
+                )
             # Find state variables referenced in this view function body
             reads: set[str] = set()
             # Tokenize identifiers in the body
@@ -1980,6 +1994,10 @@ def _parse_contract_functions(
             if reads or func_name in _KNOWN_RISKY_VIEW_METHODS:
                 view_funcs.append((func_name, reads))
         elif not is_view:
+            if inventory is not None:
+                inventory["nonViewFunctionsParsed"] = (
+                    inventory.get("nonViewFunctionsParsed", 0) + 1
+                )
             # Mutating function — find state writes and external calls
             lines = body_stripped.splitlines()
             external_calls: list[tuple[str, int]] = []
@@ -2021,6 +2039,16 @@ def _parse_contract_functions(
                         if var_name not in state_writes_after:
                             state_writes_after.append(var_name)
 
+            if inventory is not None:
+                if external_calls:
+                    inventory["externalCallWindowsFound"] = (
+                        inventory.get("externalCallWindowsFound", 0) + 1
+                    )
+                if state_writes_before or state_writes_after:
+                    inventory["stateWritingFunctionsFound"] = (
+                        inventory.get("stateWritingFunctionsFound", 0) + 1
+                    )
+
             if external_calls and (state_writes_before or state_writes_after):
                 mutating_funcs.append((
                     func_name,
@@ -2035,6 +2063,8 @@ def _parse_contract_functions(
 def _scan_read_only_reentrancy(
     repo: Path,
     scope: dict | None = None,
+    *,
+    inventory: dict[str, int] | None = None,
 ) -> list[ReadOnlyReentrancyEntry]:
     """Scan Solidity source files for read-only reentrancy surfaces.
 
@@ -2045,8 +2075,16 @@ def _scan_read_only_reentrancy(
     *scope* is the parsed ``scope.json``; when given, a contract the scope does
     not admit is skipped. The standalone entry point passes ``None`` and applies
     the same test to the returned findings instead. (#3721)
+
+    *inventory* is an optional out-parameter accumulating what the scan WALKED.
+    An empty result is the same value whether this scan read 42 contracts and
+    found no dirty-read window or never reached a source file at all, and
+    ``read-only-reentrancy.json`` published that value as ``total: 0`` with no
+    way to tell the two apart. (#3727)
     """
     sol_files = _collect_sol_files(repo)
+    if inventory is not None:
+        inventory["solFilesRead"] = inventory.get("solFilesRead", 0) + len(sol_files)
     if not sol_files:
         return []
 
@@ -2069,6 +2107,10 @@ def _scan_read_only_reentrancy(
             contract_name = cm.group(1)
             if not _scope_admits(scope, source_file, contract_name):
                 continue
+            if inventory is not None:
+                inventory["contractsParsed"] = (
+                    inventory.get("contractsParsed", 0) + 1
+                )
             brace_pos = text.index("{", cm.end() - 1)
             contract_body = _extract_brace_block(text, brace_pos)
 
@@ -2085,11 +2127,16 @@ def _scan_read_only_reentrancy(
                     if sv_m:
                         state_vars.add(sv_m.group(1))
 
+            if inventory is not None:
+                inventory["stateVariablesFound"] = (
+                    inventory.get("stateVariablesFound", 0) + len(state_vars)
+                )
+
             if not state_vars:
                 continue
 
             view_funcs, mutating_funcs = _parse_contract_functions(
-                contract_body, state_vars,
+                contract_body, state_vars, inventory,
             )
 
             if not view_funcs or not mutating_funcs:
