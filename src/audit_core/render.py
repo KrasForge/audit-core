@@ -5618,6 +5618,30 @@ def _render_exploit_chains(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_chain_verification(d: dict) -> str:
+    """Render chain-verification.json (fork-verify)."""
+    parts: list[str] = [_h1("Exploit-Chain Fork Verification")]
+    parts.append(_kv("Fork configured", d.get("forkConfigured", False)))
+    parts.append(_kv("Chain id", d.get("chainId", 0)))
+    parts.append(_kv("Fork block", d.get("forkBlock")))
+    parts.append(_kv("Chains reproduced on-fork", d.get("chainsVerified", 0)))
+    parts.append(_kv("Chains refuted", d.get("chainsRefuted", 0)))
+    parts.append(_kv("Chains undecided", d.get("chainsUndecided", 0)))
+    for v in d.get("verifications", []) or []:
+        status = "REPRODUCED" if v.get("reproduced") else v.get("status", "")
+        parts.append(_h2(f"Chain [{status}]"))
+        if v.get("reason"):
+            parts.append(f"_{v['reason']}_")
+        if v.get("command"):
+            parts.append(f"**Command:** `{v['command']}`")
+        for step in v.get("steps", []) or []:
+            parts.append(_bullet(
+                f"{step.get('findingId', '')} "
+                f"({step.get('status', '')}) {step.get('title', '')}"))
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
 def _render_optimal_exploit_chains(d: dict) -> str:
     """Render optimal-exploit-chains.json (#2011)."""
     parts: list[str] = [_h1("Optimal Exploit-Chain Composition (ASP / clingo)")]
@@ -6897,6 +6921,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "economic-modeling.json": _render_economic_modeling,
     "exploit-chains.json": _render_exploit_chains,
     "optimal-exploit-chains.json": _render_optimal_exploit_chains,
+    "chain-verification.json": _render_chain_verification,
     "profitability-ledger.json": _render_profitability_ledger,
     "exploit-frontier.json": _render_exploit_frontier,
     "economic-optimum.json": _render_economic_optimum,

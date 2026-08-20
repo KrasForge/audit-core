@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **265 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **266 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 73 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 265-tool surface |
+| `set_phase("all")` | Restore the full 266-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -351,7 +351,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
 | `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
-### `p6`: Exploit development (11)
+### `p6`: Exploit development (12)
 
 `p6_exploit_development/`: turn confirmed findings into compiling PoCs, compose
 chains, and prove economic viability. `prepare_author_fields` /
@@ -368,6 +368,7 @@ prose.
 | `profitability_ledger` | 6.3: Attack-cost vs attack-profit per trust assumption |
 | `exploit_chains` | 6.7: Chained / multi-step exploit construction |
 | `optimal_exploit_chains` | 6.7: Impact-optimal exploit-chain composition via clingo ASP (search + optimization) |
+| `verify_exploit_chains` | 6.7: Verify composed exploit chains by running them on a mainnet fork; reproduced/refuted per chain |
 | `economic_modeling` | 6D: Profitability, liquidation cascades, governance cost, MEV, token emission |
 | `prepare_refutations` | 6: Prepare self-refutation tasks: safe/benign conclusions to falsify (prepare step) |
 | `apply_refutations` | 6: Apply refutation verdicts (falsified becomes re-open) into `refutations.json` (apply step) |
@@ -446,7 +447,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`265 MCP tools` / `264 CLI subcommands` headline numbers. See the
+`266 MCP tools` / `265 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
