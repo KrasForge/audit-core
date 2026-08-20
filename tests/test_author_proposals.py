@@ -14,11 +14,17 @@ _EMPTY_FINDING = {
     "id": "F1", "title": "reentrancy drain", "classification": "theft",
     "status": "proven", "sourceId": "S1", "poc": {"file": "test/E.t.sol"},
     "rootCause": "", "impact": "", "preconditions": [], "callSequence": [],
-    "invariantViolated": "", "redTeamReason": "",
+    "invariantViolated": "", "requiresBroken": [], "redTeamReason": "",
 }
 _AUTHORED_FINDING = {
     "id": "F2", "title": "authored", "rootCause": "human", "impact": "set",
     "preconditions": ["x"], "callSequence": ["a"], "invariantViolated": "inv",
+    # The REQUIRES side, authored. A finding carrying only `invariantViolated`
+    # has half a directed edge: that field is the `provides` ("produces the
+    # state: X is violated") and this is what the finding needs broken first.
+    # Until it was in `_AUTHOR_FIELDS` nothing ever asked for it, so it stayed
+    # empty on every finding and chain composition guessed from prose. (#3695)
+    "requiresBroken": ["none (self-contained)"],
     "redTeamReason": "real",
 }
 
@@ -33,10 +39,40 @@ def test_prepare_emits_task_only_for_empty_fields():
     assert task["findingId"] == "F1"
     assert set(task["targetFields"]) == {
         "rootCause", "impact", "preconditions", "callSequence",
-        "invariantViolated", "redTeamReason",
+        "invariantViolated", "requiresBroken", "redTeamReason",
     }
     # schema hint documents every author field
     assert set(res["schemaHint"]) == set(task["targetFields"])
+
+
+def test_the_requires_side_of_an_invariant_edge_is_asked_for(tmp_path):
+    """`invariantViolated` was already a typed `provides`, authored on 30 of 30
+    poc-verified findings. A directed graph needs both endpoints and the
+    pipeline only ever authored one, so chain composition fell back to
+    intersecting English words. The requires side has to be ASKED for -- the p2
+    invariant expressions sat at 2 of 983 for the same reason, and naming the
+    failure mode explicitly is what took them to 64 of 65. (#3695)"""
+    res = prepare_author_field_tasks({"findings": [_EMPTY_FINDING]})
+    task = res["tasks"][0]
+    assert "requiresBroken" in task["targetFields"]
+    hint = res["schemaHint"]["requiresBroken"]
+    # The hint must name the closed vocabulary AND the explicit empty decision,
+    # because "leave it empty rather than fabricate" is the wrong answer for
+    # exactly this field.
+    assert "invariant" in hint.lower()
+    assert "none (self-contained)" in hint
+    assert "none (self-contained)" in task["instructions"]
+
+
+def test_an_authored_requires_side_survives_apply(tmp_path):
+    """The field is a list, so it must be in `_LIST_AUTHOR_FIELDS` or apply
+    coerces it to the wrong shape. (#3695)"""
+    vf = {"findings": [dict(_EMPTY_FINDING)]}
+    res = apply_author_field_proposals(
+        vf, {"proposals": [{"findingId": "F1",
+                            "requiresBroken": ["solvencyHolds"]}]})
+    f1 = next(f for f in res["validatedFindings"]["findings"] if f["id"] == "F1")
+    assert f1["requiresBroken"] == ["solvencyHolds"]
 
 
 def test_prepare_carries_matched_violation():

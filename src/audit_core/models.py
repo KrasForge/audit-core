@@ -5123,6 +5123,23 @@ class ValidatedFinding:
     preconditions: list[str] = field(default_factory=list)
     callSequence: list[str] = field(default_factory=list)
     invariantViolated: str = ""
+    #: Which invariant ids must ALREADY be violated for this finding to work,
+    #: drawn from the same closed p2/p5 vocabulary `invariantViolated` uses.
+    #:
+    #: `invariantViolated` was already a typed `provides` -- "this finding
+    #: produces the state: X is violated" -- authored on 30 of 30 poc-verified
+    #: findings on the reported run. A directed graph needs both endpoints and
+    #: the pipeline only ever authored ONE, so exploit chaining fell back to
+    #: intersecting bags of English words for the requires side and linked
+    #: findings on `material`, `that` and `with`. This is the missing half, and
+    #: it makes the edge relation exact with no NLP at all.
+    #:
+    #: `["none (self-contained)"]` is a DECISION and must be written when it is
+    #: true. An unauthored field and "this attack needs nothing broken first"
+    #: are opposite claims that both render as `[]`, which is the same failure
+    #: as the p2 invariant expressions: the field existed, nothing asked for
+    #: it, so it stayed empty and the emptiness read as an answer. (#3695)
+    requiresBroken: list[str] = field(default_factory=list)
     poc: PoCInfo = field(default_factory=PoCInfo)
     economics: FindingEconomics = field(default_factory=FindingEconomics)
     redTeamReason: str = ""
@@ -5192,12 +5209,23 @@ class ExploitChain:
     #: step's postcondition actually supplies the later step's precondition —
     #: versus assumed from the initial world state, versus unchecked because
     #: the finding carried no structured precondition at all.
-    #: `{"verified": N, "assumed": N, "unconstrained": N, "transitions": N}`.
+    #: `{"verified": N, "assumed": N, "unconstrained": N, "refuted": N,
+    #: "transitions": N, "grounded": bool, "linkingAtoms": [...]}`.
     #: Escalating severity is a claim that step N enables step N+1; with every
     #: step unconstrained that claim has no basis, and 22 of 23 chains were
     #: rated critical while `optimal_exploit_chains`, which does check
     #: capability validity, returned 0 chains from the same 70 findings.
     #: (#3490)
+    #:
+    #: `refuted` is only reachable on code-grounded atoms, and it is the
+    #: measurement the counter never had. Over prose tokens the check could
+    #: come back "verified" or "nothing to check" and nothing else -- every
+    #: pair of findings on one protocol shares SOME English word -- so
+    #: `unconstrained` absorbed 222 of 257 transitions and the remaining 19
+    #: "verified" ones were verified on words like `which`. `grounded` says
+    #: which substrate produced these numbers, and `linkingAtoms` shows WHAT
+    #: joined the steps so a reader can judge the edge instead of the count.
+    #: (#3693, #3694)
     linkage: dict = field(default_factory=dict)
     #: Whether the chain's severity is a CHAIN verdict or an inherited member
     #: grade. #3490's guard holds an entirely-unconstrained chain at max member
@@ -5239,6 +5267,19 @@ class ExcludedChainNode:
 @dataclass
 class ExploitChains(_Artefact):
     chains: list[ExploitChain] = field(default_factory=list)
+    #: The chain-quality metrics, computed every run and gated on. Transitions
+    #: executed, the share of chains leaning on one finding as enabler,
+    #: stopword-linked edges, how much of the pool is poc-verified, and whether
+    #: the atoms were code-grounded at all -- plus `publishable`, which is
+    #: false with a reason until every transition has been executed.
+    #:
+    #: Every one of these was already at its failing value on the run that
+    #: prompted it (one finding was the enabler in 46 of 68 chains, 0% of
+    #: transitions executed, edges resting on `material` and `that`), and
+    #: nothing computed them, so the artefact read as a successful pass. A
+    #: metric nobody computes cannot regress, which is why this is emitted
+    #: unconditionally rather than on request. (#3698)
+    scorecard: dict = field(default_factory=dict)
     #: Findings held OUT of the chain pool, with the reason. Enabler selection
     #: had no relevance filter, so refuted findings and informational register
     #: entries were stapled onto real extractors purely for sharing a code
@@ -5279,8 +5320,17 @@ class OptimalExploitChains(_Artefact):
     #: Why the search space was the size it was: the `provides` / `requires`
     #: encoding's own census. Present so a caller can tell "the model could
     #: express transitions and none composed" from "the model could express
-    #: nothing", which the chain count alone cannot say. (#3693)
-    capabilityModel: dict[str, int] = field(default_factory=dict)
+    #: nothing", which the chain count alone cannot say. (#3490, #3693)
+    #: Typed ``object`` because the census now carries the substrate flags
+    #: (`atomsGrounded` bool, `atomSource` str) alongside the integer counts,
+    #: not just ints. (#3698)
+    capabilityModel: dict[str, object] = field(default_factory=dict)
+    #: The chain-quality metrics and the publication gate. See
+    #: :attr:`ExploitChains.scorecard`. This is the lane that makes the
+    #: compositional claim, so this is the lane whose `publishable` matters:
+    #: a chain here is severity-bearing only at 100% executed transitions.
+    #: (#3698)
+    scorecard: dict = field(default_factory=dict)
     #: Findings held OUT of the node pool, with the reason. The candidate
     #: top-up was an unfiltered union deduped on id, so every candidate
     #: `validated-findings.json` had DISCARDED came back in through

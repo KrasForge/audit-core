@@ -5849,6 +5849,10 @@ async def exploit_prep(
     # arithmetic bug carrying a runnable pocSeed. Empty when scaffolded/absent.
     # (#3371, #3307)
     refd = _upstream(o, "p5_dynamic_analysis", "reference-differential.json")
+    # p0→p6: the deployment set + scope chains/pocFork decide whether the harness
+    # forks a LIVE deployment or deploys locally. Empty for a non-deployed target.
+    # (fork-poc)
+    dset = _upstream(o, "p0_scoping", "deployment-set.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
@@ -5856,6 +5860,7 @@ async def exploit_prep(
         design_model_check=dmc or None,
         two_instance_harness=tih or None,
         reference_differential=refd or None,
+        deployment_set=dset or None,
     )
     # GATE_DEGRADE anchored on p4 findings.json (#3402): stamped only when p4
     # never ran, never for a single-chain audit that skipped the harness.
@@ -6758,6 +6763,9 @@ async def exploit_chains(
     candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     result = run_chained_exploit(
         validated, candidates=candidates or None, output_dir=o, framework=framework,
+        # The target tree is what makes an edge falsifiable: without it every
+        # atom is a word out of auditor prose. (#3693)
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"),
     )
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
@@ -6788,9 +6796,57 @@ async def optimal_exploit_chains(
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
     result = run_optimal_exploit_chains(
-        validated or None, candidates=candidates or None, max_steps=max_steps)
+        validated or None, candidates=candidates or None, max_steps=max_steps,
+        # Typed atoms come from the target's own identifiers (#3694, #3697).
+        repo=r, scope=_upstream(o, "p0_scoping", "scope.json"))
     return await _write_and_return(
         p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def verify_exploit_chains(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.7 — Verify composed exploit chains by RUNNING them on a fork.
+
+    The execution-backed counterpart to `exploit_chains`, which composes chains
+    statically (shared-token edges, preconditions strings) and cannot tell an
+    attack path from an ordering. This generates ONE Foundry fork test per chain
+    that runs the chain's per-step PoC attack bodies in order against the forked
+    LIVE deployment and asserts the terminal step's own impact check. A chain's
+    `reproduced` is TRUE only when that test compiled, executed, and passed —
+    never when its preconditions string-matched.
+
+    Reads exploit-chains.json (the composed chains) + validated-findings.json
+    (the per-step PoC bindings); it does NOT re-derive chains. Run it AFTER
+    exploit_chains, per the author → validate → chains → fork-verify ordering
+    (#3607). Needs a live deployment to fork: a scope `pocFork` block, or a live
+    chain + deployment-set.json. Without one every chain is UNDECIDED, not
+    refuted, and the same for a step whose PoC does not follow the separable
+    convention (chainAttack/chainAssert). Writes
+    p6_exploit_development/chain-verification.json. (fork-verify)
+    """
+    from audit_core.phases.p6_exploit_development.automated_exploit_prep import (
+        resolve_fork_config,
+    )
+    from audit_core.phases.p6_exploit_development.chain_fork_verification import (
+        run_verify_exploit_chains,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    fork_config = resolve_fork_config(
+        _upstream(o, "p0_scoping", "scope.json"),
+        _upstream(o, "p0_scoping", "deployment-set.json") or None,
+    )
+    result = run_verify_exploit_chains(
+        r, chains, validated, fork_config, output_dir=p6, skip_tools=skip_tools)
+    return await _write_and_return(p6 / "chain-verification.json", result, ctx)
 
 
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
@@ -7973,6 +8029,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "reference-differential.json": ("p5_dynamic_analysis", "Reference-implementation differential: the target's math re-implemented independently in exact arithmetic and diffed, so the oracle is the other implementation and no invariant is needed"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
+    "chain-verification.json": ("p6_exploit_development", "Exploit chains verified by execution on a mainnet fork: reproduced/refuted per chain (fork-verify)"),
     "economic-optimum.json": ("p7_severity_triage", "Profit-maximising attack parameters"),
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),
     "provenance.json": ("p0_scoping", "Provenance: commit verification, submodules, build"),

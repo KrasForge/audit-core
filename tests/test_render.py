@@ -162,6 +162,8 @@ class TestRegistry:
             "invariant-kill-rate.json",
             # The Pareto frontier over the exploit set (#3367, #2095).
             "exploit-frontier.json",
+            # The execution-backed chain fork-verifier's artefact (#3698).
+            "chain-verification.json",
             # Budgeted monitor placement (#3367, #2092).
             "monitor-placement.json",
             # Concolic seeds past the coverage wall (#3367, #2112).

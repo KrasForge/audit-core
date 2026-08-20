@@ -263,6 +263,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("value_flow_completeness", "value-flow-completeness", "p1"),
     ("value_flow_scan", "value-flow-scan", "p1"),
     ("vault_scan", "vault-scan", "p3"),
+    ("verify_exploit_chains", "verify-exploit-chains", "p6"),
     ("viz_arch_extraction", "viz-arch-extraction", "p3"),
     ("vm_semantic_diff", "vm-diff", "p2"),
     ("vrf_scan", "vrf-scan", "p3"),

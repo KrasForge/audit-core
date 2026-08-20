@@ -821,21 +821,43 @@ Red-team checklists, compilation results, incentive screens per PoC.
 | `tenderlySimulations` | `list[TenderlySimulationResult]` | Off-chain sim (never on-chain) |
 
 ### `exploit-chains.json`: `ExploitChains`
-Multi-step chains where findings combine into larger impact.
+The **clustering and triage** lane: it groups co-located findings into a ranked
+candidate worklist showing what joined each pair, and it **grades nothing**. The
+compositional claim belongs to `optimal-exploit-chains.json`, and only an
+execution-backed chain is severity-bearing (#3698).
 
 | Field | Type | Notes |
 |---|---|---|
-| `chains` | `list[ExploitChain]` | Composed attack paths. Each carries `linkage` (how many transitions were verified / assumed / unconstrained), `escalated` and `severityBasis` — a chain whose linkage is entirely unconstrained is machine-readably an unverified concatenation, not a chain verdict (#3607) |
+| `chains` | `list[ExploitChain]` | Candidate groupings. Each carries `linkage` (`verified` / `assumed` / `unconstrained` / `refuted`, plus `grounded` and the `linkingAtoms` that actually joined the steps), `escalated` (always `false` in this lane) and `severityBasis` (`not-graded (clustering lane)`). `combinedSeverity` is the most severe member's grade carried over, never a chain verdict (#3607, #3490) |
+| `excludedNodes` | `list[ExcludedChainNode]` | Findings held OUT of the pool, with the reason. A finding that is neither poc-verified nor states a precondition cannot occupy a step: nothing about its part in a composition could be checked (#3692) |
+| `scorecard` | `dict` | Chain-quality metrics + the publication gate (#3698) |
 
 ### `optimal-exploit-chains.json`: `OptimalExploitChains`
-Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011): search + optimization over capability-transforming findings, pruning low-signal concatenations. No-ops (`status: skipped`) when clingo is absent.
+Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011): search + optimization over capability-transforming findings, pruning low-signal concatenations. No-ops (`status: skipped`) when clingo is absent. This is the lane that makes the **compositional claim**, and it grades only over typed atoms.
 
 | Field | Type | Notes |
 |---|---|---|
 | `chains` | `list[ExploitChain]` | Optimal capability-valid chains |
 | `objectiveImpact` | `int` | Best total escalation weight |
-| `status` | `str` | `run` / `skipped` (clingo absent) |
+| `status` | `str` | `run` / `degraded` (vacuous capability model) / `skipped` (clingo absent) |
 | `findingsConsidered` | `int` | Candidate findings the solver saw |
+| `capabilityModel` | `dict` | The encoding's own census, including `atomsGrounded` — a census over prose atoms and one over the target's identifiers are not comparable, and saying which is what stops `1981 atoms, 0 transitions` reading as a measurement (#3693) |
+| `scorecard` | `dict` | Chain-quality metrics + the publication gate (#3698) |
+
+#### The chain-quality scorecard (`scorecard`)
+Computed on every run of both lanes and gated on. Emitted unconditionally: a
+metric nobody computes cannot regress, and every one of these was already at its
+failing value on the run that prompted it while the artefact read as a clean pass.
+
+| Metric | Target |
+|---|---|
+| `transitionsExecuted` / `transitions` | 100% to publish (#3696) |
+| `topEnablerShare` | < 20% — one finding standing as the enabler in most chains is the signature of a promiscuous token, not a pivotal bug |
+| `stopwordLinkedEdges` | 0 |
+| `poolPocVerified` / `poolSize` | pool-restricted (#3692) |
+| `atomsGrounded` | `true` — the atoms are the target's own identifiers, not English words (#3693) |
+| `requiresBrokenCoverage` | >= 90% of poc-verified findings decided their requires side (#3695) |
+| `publishable` | `false` **with a reason** until every transition has been executed |
 
 ### `economic-modeling.json`: `EconomicModelingReport`
 Aggregate economic model. Each field is a sub-report (none get their own file).

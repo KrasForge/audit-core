@@ -6020,6 +6020,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
     reference_differential = _load_json(
         None, p5_dir / "reference-differential.json", None, "reference-differential.json",
     )
+    # p0→p6: the deployment set is what lets the harness fork a LIVE deployment
+    # (with scope.json's chains / pocFork block) instead of deploying locally.
+    # Empty when the target was never enumerated on-chain. (fork-poc)
+    deployment_set = _load_json(
+        None, p0_dir / "deployment-set.json", None, "deployment-set.json",
+    )
 
     result = run_automated_exploit_prep(
         repo, findings_json, test_results, actors_json, threat_model,
@@ -6034,6 +6040,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         design_model_check=design_model_check or None,
         two_instance_harness=two_instance or None,
         reference_differential=reference_differential or None,
+        deployment_set=deployment_set or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -6156,6 +6163,10 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
         candidates=candidates or None,
         output_dir=output_dir,
         framework=args.framework,
+        # The target tree is what makes an edge falsifiable: without it every
+        # atom is a word out of auditor prose. (#3693)
+        repo=repo,
+        scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
     )
 
     out_path = p6_dir / "exploit-chains.json"
@@ -6181,8 +6192,44 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
         args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
     )
     result = run_optimal_exploit_chains(
-        validated or None, candidates=candidates or None, max_steps=args.max_steps)
+        validated or None, candidates=candidates or None, max_steps=args.max_steps,
+        # Typed atoms come from the target's own identifiers (#3694, #3697).
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_verify_exploit_chains(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.automated_exploit_prep import (
+        resolve_fork_config,
+    )
+    from audit_core.phases.p6_exploit_development.chain_fork_verification import (
+        run_verify_exploit_chains,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else default_output_dir(repo)
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    chains = _load_json(
+        args.chains, p6_dir / "exploit-chains.json", None, "exploit-chains.json",
+    )
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    # A live deployment (scope pocFork block, or a live chain + deployment set)
+    # is what the fork verifier runs the composed chains against. (fork-verify)
+    fork_config = resolve_fork_config(
+        _read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        _read_json_or_none(output_dir / "p0_scoping" / "deployment-set.json"),
+    )
+    result = run_verify_exploit_chains(
+        repo, chains, validated, fork_config,
+        output_dir=p6_dir, skip_tools=getattr(args, "skip_tools", False),
+    )
+    _emit(p6_dir / "chain-verification.json", result,
           markdown=getattr(args, "markdown", False))
 
 
@@ -11804,6 +11851,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
     )
     p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
+
+    # ── 6.7 verify-exploit-chains (fork-execution verifier, fork-verify) ──
+    p_vxc = sub.add_parser(
+        "verify-exploit-chains",
+        aliases=["vxc"],
+        help="Phase 6.7: verify composed exploit chains by RUNNING them on a "
+             "mainnet fork. Writes chain-verification.json",
+    )
+    p_vxc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vxc.add_argument("--chains", type=Path, default=None, dest="chains",
+                       help="Path to exploit-chains.json")
+    p_vxc.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_vxc.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not invoke forge")
+    p_vxc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling")
+    p_vxc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_vxc.set_defaults(func=_cmd_verify_exploit_chains)
 
 
 

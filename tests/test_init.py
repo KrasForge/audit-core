@@ -295,6 +295,10 @@ _NO_MODEL = {
     ("p8_reporting", "gas-optimizations.json"),
     ("p3_automated_triage", "phase3-synthesis.json"),
     ("p6_exploit_development", "refutations-applied.json"),
+    # fork-verify (#3698): the chain fork-verifier assembles a plain dict
+    # (fork census + a per-chain `verifications` list of execution results),
+    # not a model, so the template documents that persisted shape.
+    ("p6_exploit_development", "chain-verification.json"),
     ("p9_remediation", "rootcause-verdicts-applied.json"),
     ("p1_fingerprinting", "composability.json"),
     ("p1_fingerprinting", "composability-assumptions.json"),

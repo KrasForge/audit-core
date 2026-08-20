@@ -228,6 +228,9 @@ def test_all_tools_registered() -> None:
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",
+        # The execution-backed chain fork-verifier: a chain is verified only
+        # when it reproduced on a mainnet fork, never on a string match. (#3698)
+        "verify_exploit_chains",
         "economic_optimum",
         "profitability_ledger",
         # The Pareto frontier over the exploit set (#3367, #2095).
@@ -353,7 +356,10 @@ def test_artifact_map_completeness() -> None:
     # and judge the gas pot separately, so it is a submission of its own rather
     # than rows in the findings table. (#3674)
     assert "gas-optimizations.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 133
+    # The chain fork-verifier's artefact: which composed chains reproduced on a
+    # mainnet fork, per chain. (#3698)
+    assert "chain-verification.json" in _ARTIFACT_MAP
+    assert len(_ARTIFACT_MAP) == 134
 
 
 def test_read_artifact_unknown() -> None:

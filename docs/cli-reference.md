@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 264 subcommands (264 core +
+The complete `audit-core` command surface: 418 subcommands (265 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -299,6 +299,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-validation` | `ev` | Red-team checklists, compilation, incentive screens, writes `exploit-validation.json` |
 | `exploit-chains` | `xc` | Compose multi-step exploit chains, writes `exploit-chains.json` (`--framework`) |
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP, writes `optimal-exploit-chains.json` |
+| `verify-exploit-chains` | `vxc` | Verify composed exploit chains by running them on a mainnet fork, writes `chain-verification.json` |
 | `economic-modeling` | `em` | 6D: profitability, liquidation cascades, governance cost, MEV, token emission, writes `economic-modeling.json` |
 | `economic-paths` | `eap` | Phase 2: search profitable multi-step economic attack paths (sized), writes `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger, writes `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
