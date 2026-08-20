@@ -42,13 +42,30 @@ def _completed(stdout="", stderr="", rc=0):
 _SMOD = "audit_core.runner"
 
 
-def _fake_slither(report: str = "", stderr: str = "", rc: int = 0):
-    """A ``run`` stand-in that writes *report* to the ``--json`` target."""
+def _fake_slither(report: str = "", stderr: str = "", rc: int = 0,
+                  *, analysed: int = 1):
+    """A ``run`` stand-in that writes *report* to the ``--json`` target.
+
+    *analysed* is slither's own ``analyzed (N contracts)`` line, which is how
+    the multi-root sweep tells a project root that compiled from one that did
+    not; ``analysed=0`` is a root that compiled nothing. (#3774)
+    """
     def _run(cmd, cwd, timeout=600, **kwargs):
         if "--json" in cmd and report:
             Path(cmd[cmd.index("--json") + 1]).write_text(report)
-        return _completed(stderr=stderr, rc=rc)
+        return _completed(
+            stdout=f". analyzed ({analysed} contracts)" if analysed else "",
+            stderr=stderr, rc=rc)
     return _run
+
+
+@pytest.fixture(autouse=True)
+def _sweep_sees_slither(monkeypatch):
+    """`which` / `slither_compile_flags` are bound into the sweep at import."""
+    import audit_core.slither_multiroot as _sweep
+    monkeypatch.setattr(_sweep, "which", lambda _n: True)
+    monkeypatch.setattr(_sweep, "slither_compile_flags", lambda _r: [])
+    monkeypatch.setattr(_sweep, "_solcs_select_args", lambda _s: [])
 
 
 def _write(path: Path, content: str) -> None:
@@ -1021,7 +1038,8 @@ class TestRunMetaOnCustomWrappers:
     def test_slither_custom_failure_is_recorded_as_error(self, tmp_path: Path):
         # A target that will not compile exits non-zero with no JSON; that must
         # not be filed as a clean custom-detector run. (#2580, #2599)
-        with patch(f"{_SMOD}.run", _fake_slither(stderr="solc not found", rc=1)):
+        with patch(f"{_SMOD}.run",
+                   _fake_slither(stderr="solc not found", rc=1, analysed=0)):
             run_ = run_slither_custom_detector(
                 tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
         assert run_.returnCode == 1
@@ -1031,7 +1049,7 @@ class TestRunMetaOnCustomWrappers:
     def test_silent_slither_custom_failure_still_explains_itself(self, tmp_path: Path):
         # Under `--json -` a crash before the report exists left both streams
         # empty and the run was filed with `error: ""`. (#3311)
-        with patch(f"{_SMOD}.run", _fake_slither(rc=1)):
+        with patch(f"{_SMOD}.run", _fake_slither(rc=1, analysed=0)):
             run_ = run_slither_custom_detector(
                 tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
         assert run_.status == "error"

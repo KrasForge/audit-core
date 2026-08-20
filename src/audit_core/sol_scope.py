@@ -106,6 +106,49 @@ def claimed_segments(scope: dict | None) -> frozenset[str]:
     return frozenset(claimed & _EXCLUDED_SEGMENTS)
 
 
+def generated_segment(rel: Path) -> str:
+    """The pipeline-generated / dot segment in *rel*, or ``""``.
+
+    Unconditional by construction: this is the one exclusion an ``inScope``
+    entry may never override, because audit-core's own flattened copies match
+    an inScope entry by prefix and would be re-scanned as the originals.
+    (#3306, #3424)
+    """
+    for seg in rel.parts[:-1]:
+        if seg.lower() in _GENERATED_SEGMENTS or _is_dot_dir(seg):
+            return seg
+    return ""
+
+
+def explicitly_in_scope(rel_posix: str, scope: dict | None) -> bool:
+    """Whether the engagement NAMED this exact path in ``scope.inScope``.
+
+    The engagement speaking about one path outranks any directory-name guess
+    about it -- and only about it. :func:`claimed_segments` states the same
+    precedence over a segment NAME, which is the coarser of the two: a name can
+    only be claimed if it is in :data:`_EXCLUDED_SEGMENTS`, so the two
+    ``lib``/``libs`` rules in :func:`_is_excluded_dir` were unreachable by any
+    override and were the only exclusions in this module an engagement could not
+    answer. On a target whose verified-source unpack preserved a remapping
+    layout, ``contracts/Fountain/lib/nft-staking-module/`` is first-party code
+    and scope.json listed all 5 of its files in ``inScope``; the nested-package
+    heuristic dropped every one, including the NFT-custody base contract of a
+    deployed staking contract.
+
+    :func:`select_sol_sources` had this per-path override from the start and was
+    correct throughout; :func:`out_of_scope_finding` was given the segment-name
+    form instead, so the two disagreed on exactly the nested-``lib`` case while
+    #3723's docstring said they "are now one rule [...] by construction". One
+    function now answers for both. Matching a path is inherently as narrow as
+    the evidence: the engagement named that package, so that package is claimed
+    and the 292 vendored OpenZeppelin files beside it -- which it did not name
+    -- stay excluded. (#3306, #3514, #3723)
+    """
+    needles = scope_path_needles((scope or {}).get("inScope"))
+    return bool(needles) and any(
+        path_matches_scope_entry(n, rel_posix) for n in needles)
+
+
 def excluded_segment(rel: Path, claimed: frozenset[str] = frozenset()) -> str:
     """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)
 
@@ -122,10 +165,7 @@ def excluded_segment(rel: Path, claimed: frozenset[str] = frozenset()) -> str:
     exist in the repository. 556 of them came from one 7-line import-only shim,
     because flattening had inlined the whole Balancer Vault into it. (#3478)
     """
-    for seg in rel.parts[:-1]:
-        if seg.lower() in _GENERATED_SEGMENTS or _is_dot_dir(seg):
-            return seg
-    return _is_excluded_dir(rel, claimed)
+    return generated_segment(rel) or _is_excluded_dir(rel, claimed)
 
 
 def analyzer_exclude_dirs(scope: dict | None = None) -> list[str]:
@@ -303,9 +343,17 @@ def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     for needle in scope_path_needles((scope or {}).get("outOfScope")):
         if path_matches_scope_entry(needle, rel_posix):
             return f"listed in scope.outOfScope ('{needle}')"
-    segment = excluded_segment(rel, claimed_segments(scope))
-    if segment:
-        return segment
+    generated = generated_segment(rel)
+    if generated:
+        return generated
+    # The engagement naming this exact path outranks the directory-name guess
+    # about it, which is the precedence `select_sol_sources` already applied and
+    # this filter did not. The segment-NAME claim stays as the coarser rule for
+    # a path the engagement did not name individually. (#3306, #3514)
+    if not explicitly_in_scope(rel_posix, scope):
+        segment = _is_excluded_dir(rel, claimed_segments(scope))
+        if segment:
+            return segment
     # The last rule :func:`select_sol_sources` applies and this filter did not:
     # a file the engagement did not list is not under audit, wherever it sits.
     # Without it a sibling in the SAME directory as the in-scope contracts --
@@ -419,17 +467,12 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         # The pipeline's own output is excluded unconditionally — before the
         # inScope override, which otherwise resurrects the generated copies of
         # the very files it names. (#3306)
-        gen = next(
-            (s for s in rel_path.parts[:-1]
-             if s.lower() in _GENERATED_SEGMENTS or _is_dot_dir(s)),
-            "",
-        )
+        gen = generated_segment(rel_path)
         if gen:
             sel.excluded[rel] = f"pipeline-generated tree '{gen}'"
             continue
         rel_posix = rel_path.as_posix()
-        explicit = bool(in_scope) and any(
-            path_matches_scope_entry(s, rel_posix) for s in in_scope)
+        explicit = explicitly_in_scope(rel_posix, scope)
         seg = "" if explicit else _is_excluded_dir(rel_path)
         if seg:
             sel.excluded[rel] = f"directory segment '{seg}'"

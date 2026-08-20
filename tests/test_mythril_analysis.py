@@ -250,3 +250,137 @@ class TestARerunReplacesItsOwnRow:
             src = inspect.getsource(getattr(cli, name))
             assert "_merged_sa_runs" in src, name
             assert 'existing.get("runs", []) +' not in src, name
+
+
+# ── every project root is analysed, not just the first ─────────────────────
+
+
+def _multi_root(tmp_path: Path) -> Path:
+    """A repo shaped like a staged multi-project engagement. (#3729)
+
+    Two independent roots under ``contracts/``: one Foundry-shaped with its own
+    ``lib/`` and ``remappings.txt``, one block-explorer-shaped with a literal
+    ``@openzeppelin/`` directory beside its sources. Neither is a subdirectory
+    of the other and neither can compile from the repo root.
+    """
+    repo = tmp_path / "repo"
+    alpha = repo / "contracts" / "Alpha"
+    (alpha / "src").mkdir(parents=True)
+    (alpha / "lib" / "openzeppelin-contracts").mkdir(parents=True)
+    (alpha / "lib" / "openzeppelin-contracts" / "ERC20.sol").write_text(
+        "pragma solidity 0.8.15;\ncontract ERC20 {}\n")
+    (alpha / "remappings.txt").write_text(
+        "@openzeppelin/=lib/openzeppelin-contracts/\n")
+    (alpha / "src" / "Alpha.sol").write_text(
+        "pragma solidity 0.8.15;\ncontract Alpha { function f() external {} }\n")
+
+    beta = repo / "contracts" / "Beta"
+    (beta / "contracts" / "core").mkdir(parents=True)
+    (beta / "@openzeppelin" / "token").mkdir(parents=True)
+    (beta / "@openzeppelin" / "token" / "IERC20.sol").write_text(
+        "pragma solidity 0.8.17;\ninterface IERC20 {}\n")
+    for name in ("Vault.sol", "Router.sol"):
+        (beta / "contracts" / "core" / name).write_text(
+            "pragma solidity 0.8.17;\n"
+            'import "@openzeppelin/token/IERC20.sol";\n'
+            f"contract {name[:-4]} {{ function f() external {{}} }}\n")
+    return repo
+
+
+class TestEveryProjectRootIsAnalysed:
+    """`myth analyze` ran from ONE root while being handed the other roots'
+    paths, so `load_code` could not open a single file and the pass recorded
+    "0 findings across 0 files" — a hard failure shaped like a clean scan on
+    15 of 16 project trees. (#3729)"""
+
+    @staticmethod
+    def _spy(repo: Path, tmp_path: Path, *, max_targets: int = 10):
+        seen: list[tuple[Path, list[str], int]] = []
+
+        def spy(root, files, **kwargs):
+            seen.append((root, list(files), kwargs.get("max_targets")))
+            return StaticAnalysisRun(
+                tool="mythril", command="myth analyze", findings=[],
+                analysedTargets=len(files), totalTargets=len(files),
+            )
+
+        scope = {"inScope": ["contracts/"]}
+        with patch(f"{_MOD}.which", return_value=True), \
+                patch(f"{_MOD}.run_mythril", side_effect=spy):
+            result = run_mythril_analysis(
+                repo, scope, {}, {}, {}, output_dir=tmp_path / "out",
+                max_targets=max_targets,
+            )
+        return seen, result
+
+    def test_each_root_is_run_from_itself(self, tmp_path):
+        repo = _multi_root(tmp_path)
+        seen, _ = self._spy(repo, tmp_path)
+        roots = sorted(str(root.relative_to(repo)) for root, _, _ in seen)
+        assert roots == ["contracts/Alpha", "contracts/Beta"]
+
+    def test_paths_are_rebased_onto_the_root_they_run_from(self, tmp_path):
+        # The defect verbatim: a repo-relative path handed to a process whose
+        # cwd is one of the roots names a file that is not there.
+        repo = _multi_root(tmp_path)
+        seen, _ = self._spy(repo, tmp_path)
+        for root, files, _ in seen:
+            assert files, f"{root} got no targets"
+            for rel in files:
+                assert (root / rel).is_file(), f"{root}/{rel} does not exist"
+
+    def test_the_cap_is_shared_not_multiplied(self, tmp_path):
+        # The cap is a wall-clock budget: 2 roots must not buy 2x the run.
+        repo = _multi_root(tmp_path)
+        seen, _ = self._spy(repo, tmp_path, max_targets=2)
+        assert sum(budget for _, _, budget in seen) <= 2
+
+    def test_a_root_the_cap_never_reached_is_named(self, tmp_path):
+        repo = _multi_root(tmp_path)
+        seen, result = self._spy(repo, tmp_path, max_targets=1)
+        assert len(seen) == 1
+        row = result.runs[0]
+        # UNKNOWN, not clean: the unanalysed root has to be readable from the
+        # artefact, or a capped run reads as coverage it never had.
+        assert "contracts/Beta" in row.coverageLimitation
+        assert "UNKNOWN" in (row.coverageLimitation + row.skippedReason)
+
+    def test_the_roots_fold_into_one_row(self, tmp_path):
+        # `_sa_merge.merge_runs` keys on `tool`, so N rows named "mythril"
+        # would keep the last and discard the rest.
+        repo = _multi_root(tmp_path)
+        _, result = self._spy(repo, tmp_path)
+        assert [r.tool for r in result.runs] == ["mythril"]
+        assert result.runs[0].analysedTargets == 5   # every file, both roots
+
+    def test_single_root_repo_is_unchanged(self, tmp_path):
+        repo = _project(tmp_path)
+        seen, result = self._spy(repo, tmp_path, max_targets=7)
+        assert len(seen) == 1
+        assert seen[0][0] == repo
+        assert seen[0][2] == 7          # the cap is forwarded verbatim
+        assert seen[0][1] == ["contracts/Vault.sol"]
+
+
+class TestAllocateTargetBudget:
+    """The cap is wall-clock, so it is shared breadth-first. (#3729)"""
+
+    @staticmethod
+    def _alloc(sizes, cap):
+        from audit_core.phases.p3_automated_triage.mythril_analysis import (
+            allocate_target_budget,
+        )
+        return allocate_target_budget(sizes, cap)
+
+    def test_never_exceeds_the_cap(self):
+        assert sum(self._alloc([8, 8, 8, 8], 10)) == 10
+
+    def test_breadth_before_depth(self):
+        # One file from each of 10 trees says more than 10 files from one.
+        assert self._alloc([6] * 16, 10) == [1] * 10 + [0] * 6
+
+    def test_never_exceeds_what_a_root_holds(self):
+        assert self._alloc([1, 1, 40], 10) == [1, 1, 8]
+
+    def test_a_zero_cap_allocates_nothing(self):
+        assert self._alloc([3, 3], 0) == [0, 0]

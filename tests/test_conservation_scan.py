@@ -267,3 +267,83 @@ class TestCallStyleCreditsAreDeclaredUncovered:
         for i, src in enumerate(CLEAN):
             (tmp_path / "contracts" / f"clean{i}.sol").write_text(src)
         assert coverage_limitation_for(tmp_path) == ""
+
+
+# `LiquidCro`'s shape: the credited slot is declared in a base contract, so the
+# contract's own file carries no state variable at all.
+INHERITED_STATE = """
+contract Pooled is PoolStorage, ERC20 {
+    function stake() external payable {
+        totalPooledCro += msg.value;
+        _mint(msg.sender, msg.value);
+    }
+}
+"""
+
+# `Vault`'s shape: a value ledger credited in the desugared compound form.
+DESUGARED_CREDIT = """
+contract Vault {
+    mapping(address => uint256) public poolAmounts;
+    function fund(address t, uint256 a) external {
+        poolAmounts[t] = poolAmounts[t] + a;
+        _mint(msg.sender, a);
+    }
+}
+"""
+
+
+class TestBlindnessReasonIsMeasured:
+    """The limitation asserted ONE cause and was wrong about every contract. (#3731)
+
+    "Each credits value only by calling a mint function" was a fixed string. On
+    the reported target it named a contract whose credits are plain
+    state-variable writes in the desugared form, and one whose slots live in a
+    base contract -- so a reader looked for a mint call that was not the reason,
+    and the real (fixable) cause stayed invisible.
+    """
+
+    def test_inherited_state_is_named_as_such(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Pooled.sol").write_text(INHERITED_STATE)
+        note = coverage_limitation_for(tmp_path)
+        assert "Pooled" in note, note
+        assert "base contract" in note, note
+        assert "only by calling a mint function" not in note, note
+
+    def test_call_style_keeps_its_own_reason(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Rewards.sol").write_text(CALL_MINT)
+        note = coverage_limitation_for(tmp_path)
+        assert "only by calling a mint function" in note, note
+
+    def test_two_causes_are_reported_separately(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Pooled.sol").write_text(INHERITED_STATE)
+        (tmp_path / "contracts" / "Rewards.sol").write_text(CALL_MINT)
+        note = coverage_limitation_for(tmp_path)
+        assert "2 contract(s)" in note, note
+        assert "1 (Pooled)" in note and "1 (Rewards)" in note, note
+
+    def test_desugared_credit_is_evaluated_not_declared_blind(self, tmp_path):
+        # The #3730 half, from the consumer's side: a ledger credited with
+        # `m[k] = m[k] + a` is now lowered, so the law WAS evaluated there and
+        # the contract must not be named as uncovered.
+        from audit_core.phases.p3_automated_triage.conservation_scan import (
+            coverage_limitation_for,
+        )
+
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Vault.sol").write_text(DESUGARED_CREDIT)
+        assert coverage_limitation_for(tmp_path) == ""

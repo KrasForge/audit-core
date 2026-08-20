@@ -142,11 +142,8 @@ def run_slither_printers(
         anywhere downstream and cost a full ~300 s Slither invocation per audit.
     """
 
-    from audit_core.runner import (
-        run_slither_json,
-        slither_compile_flags,
-        which,
-    )
+    from audit_core.runner import which
+    from audit_core.slither_multiroot import sweep_slither
 
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
 
@@ -157,90 +154,117 @@ def run_slither_printers(
     import json as _json
 
     # ── vars-and-auth ───────────────────────────────────────────────
-    cmd_va = ["slither", ".", "--print", "vars-and-auth",
-              *slither_compile_flags(repo)]
-    _log("slither --print vars-and-auth")
-    # Report to a file, not to stdout: under ``--json -`` slither folds its own
-    # diagnostics into the JSON document, so a crash before that document
-    # exists leaves both streams empty and nothing to debug. (#3311)
-    res, raw_json = run_slither_json(
-        cmd_va, repo,
-        output_dir=output_dir, raw_name="slither-vars-and-auth", timeout=300,
+    # Once per Solidity project root, not once per repo. `slither .` with
+    # cwd=repo is a single compilation unit and a staged multi-project target
+    # has none: on the 26-root explorer-export target that reported this,
+    # crytic-compile found no build system at the repo root, slither logged
+    # `. analyzed (0 contracts)`, and the enrichment that decides whether a
+    # cross-reference sits "in an unguarded state-mutating function" was built
+    # from ZERO printer entries — which reads downstream as "every write is
+    # guarded". Per root, with the per-file fallback inside a root that
+    # compiles nothing. (#3774)
+    _log("slither --print vars-and-auth (per project root)")
+    sweep = sweep_slither(
+        repo, ["--print", "vars-and-auth"],
+        output_dir=output_dir, json_raw_name="slither-vars-and-auth",
+        timeout=300,
     )
+    if sweep.coverageLimitation:
+        _log(f"vars-and-auth: {sweep.coverageLimitation}")
+    result_data["coverageLimitation"] = sweep.coverageLimitation
 
-    try:
-        data = _json.loads(raw_json or "{}")
-    except (_json.JSONDecodeError, TypeError):
-        data = {}
+    for unit in sweep.units:
+        try:
+            data = _json.loads(unit.jsonText or "{}")
+        except (_json.JSONDecodeError, TypeError):
+            data = {}
 
-    printers = data.get("results", {}).get("printers", [])
-    for printer in printers:
-        for el in printer.get("elements", []):
-            name_value = el.get("name", "")
-            src_file = (el.get("source_mapping") or {}).get(
-                "filename_relative", "")
+        printers = data.get("results", {}).get("printers", [])
+        for printer in printers:
+            for el in printer.get("elements", []):
+                name_value = el.get("name", "")
+                # slither reports the path relative to the root it ran from,
+                # and `contracts/core/Vault.sol` exists under several of the 26
+                # roots. Anchor it back to repo-relative or the enrichment
+                # attaches one tree's finding to another tree's file. (#3774)
+                src_file = unit.anchor((el.get("source_mapping") or {}).get(
+                    "filename_relative", ""))
 
-            # Current Slither emits ``vars-and-auth`` as ``pretty_table``
-            # elements whose ``name`` is a dict:
-            #   {"name": "<Contract>", "content": {"fields_names": [...],
-            #    "rows": [[func, state_vars_written, msg_sender_conditions]]}}
-            # The legacy string form ("... (no auth)") no longer occurs, so the
-            # old ``name.lower()`` heuristic both crashed on the dict and, once
-            # guarded, silently matched nothing. Parse the table instead: a row
-            # that writes state variables but carries no ``msg.sender``
-            # condition is an unguarded state write.
-            if isinstance(name_value, dict):
-                contract = name_value.get("name", "") or ""
-                content = name_value.get("content") or {}
-                fields = [str(f).lower() for f in (
-                    content.get("fields_names") or [])]
-                try:
-                    i_fn = fields.index("function")
-                    i_vars = next(
-                        i for i, f in enumerate(fields)
-                        if "state variable" in f
-                    )
-                    i_auth = next(
-                        i for i, f in enumerate(fields)
-                        if "msg.sender" in f
-                    )
-                except (ValueError, StopIteration):
+                # Current Slither emits ``vars-and-auth`` as ``pretty_table``
+                # elements whose ``name`` is a dict:
+                #   {"name": "<Contract>", "content": {"fields_names": [...],
+                #    "rows": [[func, state_vars_written, msg_sender_conditions]]}}
+                # The legacy string form ("... (no auth)") no longer occurs, so the
+                # old ``name.lower()`` heuristic both crashed on the dict and, once
+                # guarded, silently matched nothing. Parse the table instead: a row
+                # that writes state variables but carries no ``msg.sender``
+                # condition is an unguarded state write.
+                if isinstance(name_value, dict):
+                    contract = name_value.get("name", "") or ""
+                    content = name_value.get("content") or {}
+                    fields = [str(f).lower() for f in (
+                        content.get("fields_names") or [])]
+                    try:
+                        i_fn = fields.index("function")
+                        i_vars = next(
+                            i for i, f in enumerate(fields)
+                            if "state variable" in f
+                        )
+                        i_auth = next(
+                            i for i, f in enumerate(fields)
+                            if "msg.sender" in f
+                        )
+                    except (ValueError, StopIteration):
+                        continue
+
+                    for row in content.get("rows") or []:
+                        if len(row) <= max(i_fn, i_vars, i_auth):
+                            continue
+                        written = str(row[i_vars]).strip()
+                        guards = str(row[i_auth]).strip()
+                        if written in ("", "[]"):
+                            continue  # writes nothing — not a state write
+                        if guards not in ("", "[]"):
+                            continue  # guarded by a msg.sender condition
+                        fn = str(row[i_fn]).strip()
+                        # Slither synthesises these to model constant/immutable
+                        # initialisation; they are declarations, not reachable
+                        # unguarded state writes, and swamp the real signal.
+                        if fn.startswith("slitherConstructor"):
+                            continue
+                        result_data["unguarded_writes"].append({
+                            "function": f"{contract}.{fn}" if contract else fn,
+                            "file": src_file,
+                            "stateVariablesWritten": written,
+                        })
                     continue
 
-                for row in content.get("rows") or []:
-                    if len(row) <= max(i_fn, i_vars, i_auth):
-                        continue
-                    written = str(row[i_vars]).strip()
-                    guards = str(row[i_auth]).strip()
-                    if written in ("", "[]"):
-                        continue  # writes nothing — not a state write
-                    if guards not in ("", "[]"):
-                        continue  # guarded by a msg.sender condition
-                    fn = str(row[i_fn]).strip()
-                    # Slither synthesises these to model constant/immutable
-                    # initialisation; they are declarations, not reachable
-                    # unguarded state writes, and swamp the real signal.
-                    if fn.startswith("slitherConstructor"):
-                        continue
+                # Legacy string form, kept for older Slither releases.
+                name_str = name_value if isinstance(name_value, str) else ""
+                if "(no auth)" in name_str.lower() or "no modifier" in name_str.lower():
                     result_data["unguarded_writes"].append({
-                        "function": f"{contract}.{fn}" if contract else fn,
+                        "function": name_str,
                         "file": src_file,
-                        "stateVariablesWritten": written,
                     })
-                continue
-
-            # Legacy string form, kept for older Slither releases.
-            name_str = name_value if isinstance(name_value, str) else ""
-            if "(no auth)" in name_str.lower() or "no modifier" in name_str.lower():
-                result_data["unguarded_writes"].append({
-                    "function": name_str,
-                    "file": src_file,
-                })
 
     # NOTE: the ``--print human-summary`` invocation was intentionally removed.
     # Its parsed ``high_complexity`` output was never consumed downstream, so the
     # extra ~300 s Slither run was pure waste.  ``high_complexity`` stays in the
     # returned shape (always empty) for parity with the Soroban scanner.
+
+    # A per-file unit inlines its imports, so the same contract's table is
+    # printed by several units and one unguarded write would be reported once
+    # per unit that saw it. Keyed on where it lives, which is what makes it the
+    # same write. (#3774)
+    deduped: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in result_data["unguarded_writes"]:
+        key = (entry.get("function", ""), entry.get("file", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    result_data["unguarded_writes"] = deduped
 
     total = len(result_data["unguarded_writes"])
     _log(f"slither printers: {total} enrichment entries")

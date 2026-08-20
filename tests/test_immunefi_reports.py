@@ -275,6 +275,63 @@ class TestPocIsEmbedded:
         assert "attach it before sending" in md
 
 
+class TestObservedResult:
+    """The `poc` COMMAND is not the observed OUTPUT. The p5/p6 `poc` field is a
+    bare "<path> forge test --match-path <path> -vv" run line, and the verbatim
+    terminal output lives in `observedResult`. The template used to mislabel the
+    raw `poc` string as "Observed result" and never read `observedResult`. (#3698)
+    """
+
+    #: The bare, unbackticked run line the p5/p6 harness records.
+    BARE_POC = ("auditcore-p5/poc/PocX.t.sol forge test "
+                "--match-path auditcore-p5/poc/PocX.t.sol -vv")
+
+    def test_bare_poc_command_is_extracted_under_reproduce(self):
+        md = immunefi_report(_bad(poc=self.BARE_POC))
+        assert "**Reproduce**" in md
+        assert "forge test --match-path auditcore-p5/poc/PocX.t.sol -vv" in md
+
+    def test_raw_poc_command_is_never_labelled_observed_result(self):
+        # Neither the bare form nor the narrative form may render the `poc`
+        # string under an "Observed result" label. That label is reserved for
+        # the terminal output in `observedResult`, and the section heading is
+        # "## Observed Result".
+        for poc in (self.BARE_POC,
+                    "RUNNABLE PoC: test/X.t.sol - `forge test -vv` -> ok"):
+            md = immunefi_report(_bad(poc=poc))
+            assert "**Observed result**" not in md, poc
+
+    def test_terminal_output_gets_its_own_fenced_section(self):
+        output = ("$ forge test --match-path 'PocX.t.sol' -vv\n"
+                  "Ran 1 test\n[PASS] test_x() (gas: 100)\n"
+                  "Suite result: ok. 1 passed; 0 failed")
+        md = immunefi_report(_bad(poc=self.BARE_POC, observedResult=output))
+        assert "## Observed Result" in md
+        section = md[md.index("## Observed Result"):]
+        assert "```" in section and "Suite result: ok. 1 passed" in section
+        # After Proof of Concept, never before it.
+        assert md.index("## Proof of Concept") < md.index("## Observed Result")
+
+    def test_prose_observed_result_is_not_fenced(self):
+        note = ("POC UNVERIFIED — no standalone passing exploit test. "
+                "Behaviour is recorded only in the ledger harness.")
+        md = immunefi_report(_bad(poc=self.BARE_POC, observedResult=note))
+        section = md[md.index("## Observed Result"):]
+        body = section.split("\n\n", 1)[1]
+        assert not body.lstrip().startswith("```")
+        assert "POC UNVERIFIED" in body
+
+    def test_absent_observed_result_produces_no_section(self):
+        f = _bad(poc=self.BARE_POC)
+        f.pop("observedResult", None)
+        md = immunefi_report(f)
+        assert "## Observed Result" not in md
+
+    def test_empty_observed_result_produces_no_section(self):
+        md = immunefi_report(_bad(poc=self.BARE_POC, observedResult=""))
+        assert "## Observed Result" not in md
+
+
 class TestRiskBreakdown:
     def test_confidence_is_never_shown(self):
         """An internal audit signal; volunteering it invites a down-triage."""
@@ -859,3 +916,151 @@ class TestRequiredPrivilegeIsReachable:
         assert not is_permissionless("conditional: the pool must be empty")
         assert not is_permissionless("owner / admin")
         assert not is_permissionless("not recorded")
+
+
+class TestAnAuthorWrittenNoPrivilegeFieldIsNotARole:
+    """#3772: `requiredPrivilege: "None."` read as a privileged role.
+
+    `is_permissionless` knew only the label this module GENERATES ("none,
+    permissionless"), and `_required_privilege` returns an explicit field
+    verbatim. So every hand-written way of saying "no role is needed" fell
+    through to the trusted-role gate: on the reported run all 28 submissions
+    came back `needsArgument`, each advising the operator that a finding whose
+    own field says "None. Any address can submit the operation" may be
+    trusted-role abuse.
+    """
+
+    ABSENT = (
+        "None.",
+        "None",
+        "",
+        "None. Any address can submit the operation, and it needs no prior "
+        "relationship with the victim.",
+        "None beyond obtaining sponsorship from a paymaster.",
+        "None inside the EntryPoint, because the path is not reachable there.",
+        "no privilege",
+        "No privileges required",
+        "unprivileged",
+        "any address",
+        "Anyone",
+        "permissionless",
+        "N/A",
+        "-",
+    )
+
+    #: The gate exists for these and must keep firing on them.
+    PRESENT = (
+        "the contract owner",
+        "owner / admin",
+        "DEFAULT_ADMIN_ROLE",
+        "the governance timelock",
+        "The aggregator must be staked and named in a bundle, which is the "
+        "normal aggregated-operation flow.",
+        "The paymaster's own owner. There is no attacker and no third-party "
+        "path.",
+        "not recorded",
+        "conditional: the pool must be empty",
+    )
+
+    def test_absence_vocabulary_is_not_a_privilege(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            is_permissionless,
+        )
+
+        for value in self.ABSENT:
+            assert is_permissionless(value), value
+
+    def test_a_named_role_is_still_a_privilege(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            is_permissionless,
+        )
+
+        for value in self.PRESENT:
+            # "not recorded" and "conditional …" are not permissionless either;
+            # `_trusted_role_concern` exempts them by their own routes.
+            assert not is_permissionless(value), value
+
+    def test_a_none_finding_is_ready_to_submit(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            submission_readiness,
+        )
+
+        for value in ("None.", "", "None. Any address can submit the "
+                      "operation, and it needs no prior relationship with the "
+                      "victim."):
+            state, blockers, caveats = submission_readiness(
+                _bad(requiredPrivilege=value))
+            assert (state, blockers, caveats) == ("ready", [], []), value
+
+    def test_a_role_gated_finding_still_needs_an_argument(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            submission_readiness,
+        )
+
+        for value in ("the contract owner", "DEFAULT_ADMIN_ROLE",
+                      "The aggregator must be staked and named in a bundle."):
+            state, _, caveats = submission_readiness(
+                _bad(requiredPrivilege=value))
+            assert state == "needs-argument", value
+            assert any("must hold" in c for c in caveats), value
+
+    def test_the_caveat_sentence_is_well_formed(self):
+        # It read "the attacker must hold: None. Any address can submit the
+        # operation., and no escalation …": the field's own full stop against
+        # the next clause's comma, and a second ", and" running on from a value
+        # that already had one.
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            _trusted_role_concern,
+        )
+
+        caveat = _trusted_role_concern(_bad(
+            requiredPrivilege="The aggregator must be staked and named in a "
+                              "bundle, which is the normal flow."))
+        assert caveat.startswith(
+            "the attacker must hold: The aggregator must be staked and named "
+            "in a bundle, which is the normal flow. The report argues no "
+            "escalation past that role's intended authority.")
+        assert ".," not in caveat
+        assert ".." not in caveat
+        assert ";" not in caveat
+        assert "—" not in caveat
+
+    def test_the_report_body_does_not_claim_a_none_role(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            _risk_breakdown,
+            _scope_and_preconditions,
+        )
+
+        f = _bad(requiredPrivilege="None. Any address can submit the "
+                                   "operation.")
+        breakdown = _risk_breakdown(f)
+        assert "Any address can call it, with no privileged role." in breakdown
+        assert "must already hold" not in breakdown
+        # No trusted-role / centralization paragraph on a permissionless bug.
+        assert "trusted-role" not in _scope_and_preconditions(f)
+
+    def test_a_role_gated_body_interpolates_cleanly(self):
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            _risk_breakdown,
+            _scope_and_preconditions,
+        )
+
+        f = _bad(requiredPrivilege="the contract owner.")
+        assert "An attacker must already hold the contract owner." in (
+            _risk_breakdown(f))
+        scope = _scope_and_preconditions(f)
+        assert "hold **the contract owner**. No escalation" in scope
+
+    def test_the_generated_label_keeps_its_qualifier(self):
+        # An explicit field is free prose, not a parenthetical: slicing
+        # len("none, permissionless") characters off "None. Any address can
+        # submit the operation" returns a fragment cut mid-word.
+        from audit_core.phases.p8_reporting.immunefi_reports import (
+            permissionless_qualifier,
+        )
+
+        assert permissionless_qualifier(
+            "none, permissionless (prose also mentions: owner)"
+        ) == "(prose also mentions: owner)"
+        assert permissionless_qualifier(
+            "None. Any address can submit the operation") == ""

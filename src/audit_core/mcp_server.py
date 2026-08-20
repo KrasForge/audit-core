@@ -7253,6 +7253,10 @@ async def disclosure(
         report_date=report_date, today=today,
         vendor_ack_days=vendor_ack_days, fix_days=fix_days,
         policy=policy,
+        # Same scope.json, for the engagement-level deployed/live signal the
+        # private-live track needs — the per-finding `deployed` flag it used
+        # to read is written by nothing in the pipeline. (#3700)
+        scope=scope or None,
     )
     return await _write_and_return(p8 / "disclosure.json", result, ctx)
 

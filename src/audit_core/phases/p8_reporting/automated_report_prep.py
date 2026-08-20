@@ -482,6 +482,36 @@ def _poc_texts(validated_findings: dict | None) -> dict[str, str]:
     return out
 
 
+def _observed_results(validated_findings: dict | None) -> dict[str, str]:
+    """Map each finding id → the passing PoC's terminal output. (#3781)
+
+    Same rejoin shape as ``_poc_texts`` / ``_root_causes``, and deliberately
+    the same channel: p6 is where a PoC is RUN, so it is the authority on what
+    the run printed, and p7's ``TriagedPoCInfo`` has nowhere to put it (the
+    p6 -> p7 copy already loses ``verified``, which is why #3671 had to route
+    that flag the same way).
+
+    ``poc.observedResult`` is written only off a passing run, so a key here
+    means "this exploit reproduced and here is the proof". A finding with no
+    key gets no section, which is how an unrun PoC stays distinguishable from a
+    demonstrated one.
+    """
+    out: dict[str, str] = {}
+    for vf in (validated_findings or {}).get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+        poc = vf.get("poc")
+        observed = str(
+            (poc.get("observedResult") if isinstance(poc, dict) else "") or ""
+        ).strip("\n")
+        if not observed:
+            continue
+        for key in (vf.get("id"), vf.get("sourceId")):
+            if _is_identity(key):
+                out.setdefault(str(key), observed)
+    return out
+
+
 #: A PoC path that names an unimplemented scaffold, whatever the flag says.
 #: The `scaffold` boolean is the primary signal; this catches a record whose
 #: flag was lost in transit but whose path still ends in the reserved suffix.
@@ -626,6 +656,7 @@ def prefill_finding_templates(
     attack_scenarios: dict[str, str] | None = None,
     poc_texts: dict[str, str] | None = None,
     root_causes: dict[str, str] | None = None,
+    observed_results: dict[str, str] | None = None,
 ) -> list[PreFilledFinding]:
     """8A.3 — Pre-populate report template fields from triaged findings.
 
@@ -637,11 +668,15 @@ def prefill_finding_templates(
     (#1966). ``root_causes`` maps a finding id → the root cause Phase 6C
     authored into ``validated-findings.json``, which nothing previously carried
     forward, so every write-up was pre-filled with an empty root cause (#3274).
+    ``observed_results`` maps a finding id → the terminal output of the passing
+    PoC, the evidence the report's "Observed Result" section renders and which
+    had no producer at all until #3781.
     """
     source_locations = source_locations or {}
     attack_scenarios = attack_scenarios or {}
     poc_texts = poc_texts or {}
     root_causes = root_causes or {}
+    observed_results = observed_results or {}
     # Build id → assigned mapping
     id_to_assigned: dict[str, FindingIdMapping] = {}
     for m in id_mappings:
@@ -685,6 +720,26 @@ def prefill_finding_templates(
                 "",
             ),
             f.get("poc"),
+        )
+        # Rejoined on the same three back-refs as the PoC text itself, so a
+        # finding that reaches p8 under its p7 id, its p4 sourceId, or folded
+        # into a merge group still carries its own run's output.
+        #
+        # The record's own value first, same precedence as `rootCause` above:
+        # `TriagedPoCInfo` has nowhere to put this today, so in practice the
+        # rejoin is what fills it — but a record that DOES carry one has a more
+        # specific answer than a lookup, and overwriting it from p6 would be
+        # the "p6 always wins" over-correction #3677 had to undo for the PoC
+        # text. (#3781)
+        observed_result = (
+            str(f.get("observedResult") or "").strip("\n")
+            or (observed_results.get(src_ref) if _is_identity(src_ref) else "")
+            or observed_results.get(fid)
+            or next(
+                (observed_results[m] for m in (f.get("mergedFrom") or [])
+                 if m in observed_results),
+                "",
+            )
         )
         src_loc = (
             source_locations.get(f.get("sourceId", ""))
@@ -796,6 +851,11 @@ def prefill_finding_templates(
             # `_poc_to_text` flattens the p6 dict to prose, and `verified` is
             # the one part of it a downstream predicate needs as a FLAG.
             pocVerified=_poc_is_verified(f.get("poc")),
+            # The PoC's terminal output, kept OUT of the flattened `poc` text
+            # on purpose: `poc` is the reproduce instruction a reader runs, and
+            # folding a hundred lines of `forge test` output into it would bury
+            # the command. It gets its own section. (#3781)
+            observedResult=observed_result,
         ))
 
     seeded_total = sum(1 for r in results if r.seededFields)
@@ -1038,9 +1098,12 @@ def run_automated_report_prep(
     attack_scenarios = _attack_scenarios(validated_findings)
     poc_texts = _poc_texts(validated_findings)
     root_causes = _root_causes(validated_findings)
+    # The captured `forge test` output of each passing PoC, so the report's
+    # "Observed Result" section has something to render. (#3781)
+    observed_results = _observed_results(validated_findings)
     pre_filled = prefill_finding_templates(
         findings, id_mappings, source_locations, attack_scenarios, poc_texts,
-        root_causes,
+        root_causes, observed_results,
     )
 
     # 8A.4

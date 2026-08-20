@@ -20,10 +20,19 @@ source line, run the target's suite, read the verdict off the exit code, restore
 That is what turns the plan into a measurement. Every engine path here hands the
 auditor a plan and asks them to produce the verdicts by hand, so before this the
 pass reported "N mutants enumerated, 0 executed" on every target it ran against
-and adequacy was never measured. The campaign gates on the unmutated suite being
-green (against a red suite every mutant reads as killed), excludes audit-core's
-own generated harnesses (p5 regression properties and p6 PoCs are *supposed* to
-fail), and samples by default because each mutant costs a full test run. (#3348)
+and adequacy was never measured. The campaign excludes audit-core's own
+generated harnesses (p5 regression properties and p6 PoCs are *supposed* to
+fail) and samples by default because each mutant costs a full test run. (#3348)
+
+A mutant's verdict is the **delta against the baseline's own failing-test set**,
+not the exit code: killed means the mutant added a failing test name the
+unmutated tree did not have. The campaign used to require a baseline exit code
+of 0, on the reasoning that against a red suite every mutant reads as killed.
+That is true of exit-code scoring and false of set-difference scoring, and the
+gate refused every target whose own suite carries known-red tests — an ERC-4337
+EntryPoint whose 21-file audit suite records 43 confirmed protocol divergences
+could never be scored at all, on a suite of 183 tests that was otherwise
+perfectly able to distinguish a mutant. (#3769)
 
 Mutation operators applied by the static planner:
 
@@ -42,6 +51,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import shutil
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -493,8 +503,68 @@ _FORGE_TEST_TIMEOUT = 180
 #: The whole campaign's wall-clock ceiling.
 _CAMPAIGN_TIMEOUT = 3600
 
+#: How many baseline-failing test names the campaign note quotes. The whole set
+#: can be dozens (43 on the ERC-4337 EntryPoint), and `notes` is read inline.
+_BASELINE_FAILURE_SAMPLE = 3
 
-def _forge_test_cmd() -> list[str]:
+#: Scratch the campaign owns, inside the repo so a sandboxed child can write it,
+#: removed when the campaign ends.
+_CAMPAIGN_CACHE_DIRNAME = ".audit-core-mutation-cache"
+
+#: One seed for every run in a campaign. Nothing here is about finding bugs by
+#: fuzzing — the campaign asks whether the suite tells the mutant apart from the
+#: original — so a per-run random seed is pure noise in the comparison, and a
+#: fuzz test that flips on it reads as a kill the mutation did not earn.
+_CAMPAIGN_FUZZ_SEED = "0x3769"
+
+
+def _campaign_env(persist_dir: Path) -> dict[str, str]:
+    """Environment that makes one `forge test` run comparable with the next.
+
+    Two sources of difference that are not the mutation:
+
+    * **Forge persists invariant counterexamples** (`cache/invariant/failures`)
+      and replays them on the next run. Left alone, a counterexample a mutant
+      exposes is replayed against every LATER mutant, so one real kill cascades
+      into a run of kills nothing earned. Each mutant gets its own copy of the
+      baseline's persisted failures instead: the baseline's known failures still
+      replay deterministically, and a mutant's discovery dies with it. The
+      target's own `cache/invariant/failures` is left untouched — it is the
+      auditor's reproduction data, not ours to delete.
+    * **A random fuzz seed per run.** See `_CAMPAIGN_FUZZ_SEED`.
+
+    Both are honoured by forge's config-through-environment (verified against
+    forge 1.7.1 with `forge config`); an older forge that ignores them is no
+    worse off than before. (#3769)
+    """
+    return {
+        "FOUNDRY_INVARIANT_FAILURE_PERSIST_DIR": str(persist_dir),
+        "FOUNDRY_FUZZ_SEED": _CAMPAIGN_FUZZ_SEED,
+    }
+
+
+def target_has_own_foundry_tests(repo: Path) -> bool:
+    """Whether *repo* carries a Foundry test outside audit-core's generated dir.
+
+    Any ``.sol`` under the profile's test root that is not inside
+    ``test/<AUDIT_CORE_TEST_SUBDIR>/`` counts. That is deliberately generous —
+    a bare fixture or mock with no ``test`` function counts too — because the
+    generous answer keeps :func:`_forge_test_cmd` on the exclusion it has always
+    used, and the baseline's own 0-test gate still catches a tree whose only
+    non-generated files turn out to collect nothing.
+    """
+    test_root = runner.foundry_test_dir(repo)
+    if not test_root.is_dir():
+        return False
+    generated = test_root / runner.AUDIT_CORE_TEST_SUBDIR
+    for path in test_root.rglob("*.sol"):
+        if path == generated or generated in path.parents:
+            continue
+        return True
+    return False
+
+
+def _forge_test_cmd(repo: Path) -> list[str]:
     """`forge test`, with audit-core's own generated harnesses excluded.
 
     p5 deliberately emits regression properties that FAIL on the audited commit
@@ -503,11 +573,22 @@ def _forge_test_cmd() -> list[str]:
     baseline makes the suite permanently non-green and the campaign can never
     run. The mutation score is about the TARGET's suite, so score against that.
     (#3348)
+
+    The exclusion is applied only when it leaves something to run. On a target
+    staged with no test suite of its own — verified sources pulled from an
+    explorer, where ``test/audit-core/`` IS the whole suite — excluding it left
+    forge matching zero files, the baseline reported "0 tests executed", and the
+    campaign refused outright: 828 mutants planned, none run, adequacy
+    unmeasured. Scoring against the generated harnesses is strictly better than
+    not scoring at all, and needs nothing new to be safe, because those
+    harnesses are exactly the known-red baseline that :func:`failing_test_names`
+    already subtracts per mutant (#3769) — a property that is red before the
+    mutation is red after it too, and only a NEW failure kills. (#3778)
     """
-    return [
-        "forge", "test",
-        "--no-match-path", f"*/{runner.AUDIT_CORE_TEST_SUBDIR}/*",
-    ]
+    cmd = ["forge", "test"]
+    if target_has_own_foundry_tests(repo):
+        cmd += ["--no-match-path", f"*/{runner.AUDIT_CORE_TEST_SUBDIR}/*"]
+    return cmd
 
 
 #: Foundry's per-suite header, one per test contract that actually ran.
@@ -518,6 +599,79 @@ _TOTAL_TESTS_RE = re.compile(r"\((\d+) total tests?\)")
 
 #: What forge says when the filter selected nothing at all.
 _NO_TESTS_RE = re.compile(r"No tests? (?:match|to run|found)", re.I)
+
+#: The suite a following result line belongs to, from either forge's per-suite
+#: header (`Ran 12 tests for test/A.t.sol:ATest`) or its closing failure
+#: roll-up (`Encountered 8 failing tests in test/A.t.sol:ATest`).
+_SUITE_CONTEXT_RE = re.compile(
+    r"^(?:Ran \d+ tests? for|Encountered \d+ failing tests? in)\s+(\S+)", re.M)
+
+#: The head of a failure report. Both `[FAIL:` (forge 1.x) and `[FAIL. Reason:`
+#: (0.2.x) are accepted.
+_FAIL_HEAD_RE = re.compile(r"^\s*\[FAIL[.:]")
+
+#: A unit/fuzz failure, whose test name is on the same line as the reason. The
+#: reason is matched GREEDILY up to the last `]`, because a fuzz counterexample
+#: embeds its own brackets (`[FAIL: ...; args=[1234]] testFuzz_x(uint256)`) and
+#: a non-greedy `[^\]]*` stops at the first one and drops the test.
+_FAIL_LINE_RE = re.compile(
+    r"^\s*\[FAIL[.:].*\]\s+([A-Za-z_$][\w$]*\([^)]*\))")
+
+#: An INVARIANT failure names its test several lines below the reason, after the
+#: shrunk call sequence:
+#:
+#:     [FAIL: the deposit row stays empty: 1784 != 0]
+#:             [Sequence] (original: 11, shrunk: 1)
+#:                     sender=0x43370... calldata=depositTo(...) args=[...]
+#:      invariant_INV111_zeroAddressDepositRowIsEmpty() (runs: 3, calls: 192...)
+#:
+#: A same-line-only parser silently drops every invariant failure, and a mutant
+#: killed ONLY by an invariant would then be scored as a survivor. (#3769)
+_FAIL_CONTINUATION_RE = re.compile(
+    r"^\s*([A-Za-z_$][\w$]*\([^)]*\))\s+\((?:runs|gas|calls)\b")
+
+
+def failing_test_names(output: str) -> set[str]:
+    """The set of tests `forge test` reported as FAILING, suite-qualified.
+
+    Qualified with the owning suite (`test/A.t.sol:ATest::test_x()`) for two
+    reasons: forge prints each failure twice (once under its suite, once in the
+    closing `Failing tests:` roll-up) and the qualification makes those the same
+    element rather than two, and two suites may hold a test of the same name,
+    which unqualified would let a failure in one mask a NEW failure in the
+    other and score a killed mutant as survived.
+
+    This is the campaign's whole signal: the baseline set is subtracted from
+    each mutant's set, so a target whose own suite is legitimately red is scored
+    on what the mutation ADDED. (#3769)
+    """
+    text = output or ""
+    if not text.strip():
+        return set()
+    names: set[str] = set()
+    suite = ""
+    # True between an invariant failure's reason line and the line that finally
+    # names the test; see `_FAIL_CONTINUATION_RE`.
+    pending = False
+    for line in text.splitlines():
+        context = _SUITE_CONTEXT_RE.match(line)
+        if context:
+            suite, pending = context.group(1), False
+            continue
+        named = _FAIL_LINE_RE.match(line)
+        if named:
+            names.add(f"{suite}::{named.group(1)}" if suite else named.group(1))
+            pending = False
+            continue
+        if _FAIL_HEAD_RE.match(line):
+            pending = True
+            continue
+        if pending:
+            cont = _FAIL_CONTINUATION_RE.match(line)
+            if cont:
+                names.add(f"{suite}::{cont.group(1)}" if suite else cont.group(1))
+                pending = False
+    return names
 
 
 def executed_test_count(output: str) -> int | None:
@@ -542,13 +696,22 @@ def executed_test_count(output: str) -> int | None:
     return None
 
 
-def _forge_suite_is_green(repo: Path) -> tuple[bool, str, int | None]:
-    """Whether `forge test` passes on the unmutated tree, and how many tests ran.
+def _baseline_suite_state(
+    repo: Path, persist_dir: Path | None = None,
+) -> tuple[bool, str, int | None, frozenset[str]]:
+    """The unmutated tree's own result: usable, why not, tests run, tests failing.
 
-    Two ways to get a meaningless score, and both look like success:
+    A red suite is NOT a refusal. Whether a mutant is detectable is a question
+    about the *difference* its mutation makes, and a suite carrying known
+    failures still answers it: the baseline failure set is subtracted from each
+    mutant's, so only a NEW failure counts as a kill. Refusing on a non-zero
+    exit code (which is what this did) meant a target whose own suite records
+    confirmed protocol divergences — 43 of 183 on the ERC-4337 EntryPoint —
+    could never be scored, and the plan shipped with `mutationScore: null` on
+    every run. (#3769)
 
-    - **A red suite.** Every mutant is "killed" for the wrong reason and the
-      campaign reports perfect adequacy. That is the exit-code gate below.
+    Two things still are refusals, because neither leaves anything to diff:
+
     - **A suite that executed nothing.** Every run "passes", every mutant is
       recorded as surviving, and the campaign reports a **0% kill rate** — the
       single most alarming number a mutation report can carry, so it gets
@@ -556,33 +719,101 @@ def _forge_suite_is_green(repo: Path) -> tuple[bool, str, int | None]:
       broken invocation it is. A hand-run campaign hit exactly this: an anchored
       ``--match-test '^(name)$'`` matched nothing (forge matches the *signature*,
       ``name()``), 80/80 mutants "survived", and asserting a non-zero baseline
-      count turned that 0% into a real 55%. (#3530)
-
-    The second gate also catches the cause recorded in ``sol_scope.py``, where
-    81% of the plan landed in an uncompiled scratch tree and the reported
-    ``mutationScore: 0.0`` stood against a real 49%.
+      count turned that 0% into a real 55%. (#3530) This gate also catches the
+      cause recorded in ``sol_scope.py``, where 81% of the plan landed in an
+      uncompiled scratch tree and the reported ``mutationScore: 0.0`` stood
+      against a real 49%.
+    - **A non-zero exit with no readable failing test.** That is a build failure
+      or an output format this parser does not know, not a red suite. Every
+      mutant would fail the same way for the same reason, and each would be
+      scored killed for the compiler's work.
     """
-    proc = runner.run(_forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
+    proc = runner.run(
+        _forge_test_cmd(repo), cwd=repo, timeout=_FORGE_TEST_TIMEOUT,
+        env=_campaign_env(persist_dir) if persist_dir else None,
+    )
     rc = getattr(proc, "returncode", 1)
     out = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
     tests = executed_test_count(out)
-    if rc != 0:
-        reason = runner.result_skip_reason(proc) or (
-            f"`forge test` exited {rc}. If the target's own suite is red, fix or "
-            f"exclude those tests first; a mutation score against a red suite is "
-            f"meaningless"
-        )
-        return False, reason, tests
+    failing = frozenset(failing_test_names(out))
+    skipped = runner.result_skip_reason(proc)
+    if skipped:
+        return False, skipped, tests, frozenset()
     if tests == 0:
         return False, (
-            "the baseline `forge test` run exited 0 but executed 0 tests, so "
+            "the baseline `forge test` run executed 0 tests, so "
             "every mutant would 'pass' and be scored as surviving. A 0% kill "
             "rate from a run with no tests is a broken invocation, not a "
             "coverage result. Check the test filter (forge matches the test "
             "SIGNATURE, `name()`, so an anchored `--match-test '^name$'` "
             "matches nothing) and that the tests compile in this tree"
-        ), 0
-    return True, "", tests
+        ), 0, frozenset()
+    if rc != 0 and not failing:
+        return False, (
+            f"`forge test` exited {rc} and NOT ONE failing test name could be "
+            f"read from its output, so there is no baseline failure set to "
+            f"score a mutant's failures against. That is a build failure (or an "
+            f"unrecognised forge output format), not a red suite: every mutant "
+            f"would fail the same way and read as killed for the compiler's "
+            f"work"
+        ), tests, frozenset()
+    return True, "", tests, failing
+
+
+def _is_compiled(repo: Path, rel: str, roots: tuple[Path, ...]) -> bool:
+    """Whether *rel* is inside one of the roots ``forge build`` compiles.
+
+    ``runner.foundry_source_roots`` answers the same question for import
+    resolution (#3737); the campaign needs it because a mutation outside the
+    build is invisible to every test. (#3778)
+    """
+    try:
+        path = (repo / rel).resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            path.relative_to(root.resolve())
+        except (ValueError, OSError):
+            continue
+        return True
+    return False
+
+
+def _scope_needles_for(repo: Path, root: Path) -> list[str]:
+    """``inScope`` entries that really do restrict a plan to *root*. (#3779)
+
+    The obvious suggestion — the build root itself — does not work, and fails
+    SILENTLY. ``sol_scope.names_a_path`` only treats a needle as a path when it
+    carries a separator or a source suffix, so a single top-level segment
+    ("harness") never switches the "not listed in scope.inScope" rule on: on the
+    reported target that entry KEPT all 244 `contracts/` files and added 60 more
+    by overriding directory-name exclusions, for a plan larger than the unscoped
+    one. Suggesting it would have handed the operator a second silent no-op
+    after `--scope <dir>`.
+
+    So the suggestion is one level deeper: the root's immediate children that
+    hold Solidity, which do carry a separator. The trailing-slash form is not an
+    escape hatch either — ``scope_path_needles`` strips it.
+    """
+    rel = root.relative_to(repo).as_posix() if root.is_absolute() else root.as_posix()
+    if "/" in rel:
+        return [rel]
+    children: list[str] = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return [rel]
+    for child in entries:
+        if child.is_dir() and next(child.rglob("*.sol"), None) is not None:
+            children.append(f"{rel}/{child.name}")
+        elif child.is_file() and child.suffix == ".sol":
+            children.append(f"{rel}/{child.name}")
+    return children[:_MAX_SCOPE_SUGGESTIONS] or [rel]
+
+
+#: Enough to name a staged target's clusters, short enough to read in a note.
+_MAX_SCOPE_SUGGESTIONS = 6
 
 
 @contextlib.contextmanager
@@ -625,11 +856,17 @@ def _run_foundry_campaign(
     """Execute mutants against the target's Foundry suite.
 
     Returns ``(verdicts keyed by mutant id, note, baseline test count)``. For
-    each mutant: patch the
-    single source line, run `forge test`, and read the verdict off the exit code
-    — a failing suite **killed** the mutant, a passing suite means it
+    each mutant: patch the single source line, run `forge test`, and diff the
+    set of FAILING test names against the baseline's — a test that was passing
+    and now fails **killed** the mutant, an unchanged failure set means it
     **survived**, which is a concrete missing assertion. The source is restored
     in a ``finally`` so an interrupt cannot leave the target modified.
+
+    The verdict used to be the exit code, which forced the baseline to be green
+    and made the pass unusable on any target carrying known-red tests. The set
+    difference is what makes a red baseline scorable, and it is the same rule on
+    a green one: with an empty baseline set, any failure is a new failure.
+    (#3769)
 
     This is what turns "1,254 mutants enumerated, 0 executed" into a real
     adequacy number. The pass previously invoked the engine with no target and
@@ -637,19 +874,80 @@ def _run_foundry_campaign(
     reported 0 executed on every target it ever ran against. (#3348)
     """
     verdicts: dict[str, str] = {}
-    ok, why, baseline_tests = _forge_suite_is_green(repo)
+    cache_root = repo / _CAMPAIGN_CACHE_DIRNAME
+    baseline_persist = cache_root / "baseline"
+    mutant_persist = cache_root / "mutant"
+    try:
+        return _campaign_body(
+            repo, mutants, max_mutants, verdicts, baseline_persist, mutant_persist)
+    finally:
+        shutil.rmtree(cache_root, ignore_errors=True)
+
+
+def _campaign_body(
+    repo: Path, mutants: list[Mutant], max_mutants: int,
+    verdicts: dict[str, str], baseline_persist: Path, mutant_persist: Path,
+) -> tuple[dict[str, str], str, int | None]:
+    """The campaign proper. Split out so the scratch directory it writes is
+    removed by one ``finally`` rather than at every early return. (#3769)"""
+    ok, why, baseline_tests, baseline_failing = _baseline_suite_state(
+        repo, baseline_persist)
     if not ok:
         return verdicts, (
-            f"no campaign run: the baseline is not usable ({why}). "
-            f"Against a red suite every mutant reads as killed, and against an "
-            f"empty one every mutant reads as surviving; either way the score "
-            f"would be meaningless"
+            f"no campaign run: the baseline is not usable ({why}). With no "
+            f"baseline observation a mutant's own result has nothing to be "
+            f"different FROM, so every verdict would be an assumption"
         ), baseline_tests
 
-    selected = mutants if max_mutants <= 0 else mutants[:max_mutants]
+    # A mutant in a file `forge build` never compiles cannot change any test
+    # result, so running it records `survived` for a mutation the suite was
+    # never shown. That is not a coverage gap, it is a mutation that never
+    # happened. A target staged as pristine explorer sources PLUS a separate
+    # buildable harness puts the whole plan there (`src = "harness"` while the
+    # audit scope, correctly, names `contracts/`), and the campaign would report
+    # a 0% kill rate over hundreds of mutants none of which were ever compiled.
+    # Skipping them is the same rule `applied_mutant` already applies when the
+    # plan and the file disagree: unscoreable is not survived. The filter runs
+    # BEFORE the sampling cap, so a plan that mixes built and unbuilt files
+    # spends its budget on the mutants that can actually be scored. (#3778)
+    scoreable, unbuilt = mutants, 0
+    build_roots = runner.foundry_source_roots(repo)
+    if build_roots:
+        scoreable = [m for m in mutants if _is_compiled(repo, m.file, build_roots)]
+        unbuilt = len(mutants) - len(scoreable)
+    if not scoreable:
+        roots = ", ".join(str(r.relative_to(repo)) for r in build_roots)
+        # Name the remedy in the form the operator can run. "Scope the plan to
+        # the tree the Foundry profile actually builds" told them WHAT to do and
+        # not with what, and the mechanism it points at (`--scope`) takes a
+        # scope.json artefact rather than the source path it reads as. Two
+        # operators in a row spent a pass on `--scope <dir>`, which is silently
+        # a no-op. The suggestion is the profile's `src` root — the first entry,
+        # `libs` being dependency roots no mutation plan wants. (#3779)
+        needles = _scope_needles_for(repo, build_roots[0]) if build_roots else ["src"]
+        suggested = json.dumps(needles)
+        return verdicts, (
+            f"no campaign run: all {unbuilt} planned mutant(s) live in files "
+            f"`forge build` does not compile (this project builds {roots}), so "
+            f"every one would run against an unchanged binary and be scored as "
+            f"SURVIVED. A 0% kill rate from mutations the compiler never saw is "
+            f"a mis-targeted plan, not an adequacy result. Scope the plan to the "
+            f"tree the Foundry profile actually builds: write a scope.json whose "
+            f"`inScope` is {suggested} and pass it as `mutation-test --scope "
+            f"<that file>` (the flag takes the scope artefact, not a source path)"
+        ), baseline_tests
+
+    selected = scoreable if max_mutants <= 0 else scoreable[:max_mutants]
+
     deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
     executed = 0
     stopped_early = ""
+    #: Mutants under which a test that FAILED at baseline stopped failing. The
+    #: suite distinguished the mutant, but not by the rule this pass scores on,
+    #: so they are counted as survivors and the count is reported rather than
+    #: dropped: a run with many of these is one whose baseline is unstable
+    #: (a fuzz seed, a timestamp) and whose score deserves suspicion. (#3769)
+    recovered = 0
 
     # Group by file so each source is read and restored once per mutant rather
     # than once per file-load.
@@ -666,19 +964,72 @@ def _run_foundry_campaign(
                 # this mutant cannot be applied faithfully. Skipping it is
                 # correct; silently scoring it would not be.
                 continue
+            # Start this mutant from the baseline's persisted counterexamples,
+            # never from the previous mutant's. (#3769)
+            shutil.rmtree(mutant_persist, ignore_errors=True)
+            if baseline_persist.is_dir():
+                shutil.copytree(baseline_persist, mutant_persist)
             proc = runner.run(
-                _forge_test_cmd(), cwd=repo, timeout=_FORGE_TEST_TIMEOUT)
+                _forge_test_cmd(repo), cwd=repo, timeout=_FORGE_TEST_TIMEOUT,
+                env=_campaign_env(mutant_persist),
+            )
             rc = getattr(proc, "returncode", 1)
+            out = ((getattr(proc, "stdout", "") or "")
+                   + (getattr(proc, "stderr", "") or ""))
             if runner.result_skip_reason(proc):
                 verdicts[mut.id] = "timeout"
             else:
-                verdicts[mut.id] = "killed" if rc != 0 else "survived"
+                failing = failing_test_names(out)
+                if failing - baseline_failing:
+                    # A test that was not failing before is failing now: the
+                    # suite SAW the mutation. This is the only kill rule.
+                    verdicts[mut.id] = "killed"
+                elif rc != 0 and not failing:
+                    # Non-zero exit with no readable failure: the mutant did not
+                    # build, or the run aborted. The compiler caught it, which
+                    # is the verdict this pass has always given that case.
+                    verdicts[mut.id] = "killed"
+                else:
+                    verdicts[mut.id] = "survived"
+                    if baseline_failing - failing:
+                        recovered += 1
             executed += 1
 
     note = (
         f"executed {executed} of {len(mutants)} planned mutant(s) against the "
         f"target's Foundry suite"
     )
+    if unbuilt:
+        note += (
+            f"; {unbuilt} planned mutant(s) were NOT scored because their file "
+            f"is outside the Foundry build, so the mutation could not reach any "
+            f"test. They are unscoreable, not survivors"
+        )
+    if not target_has_own_foundry_tests(repo):
+        # The score is real, but it is not the project's. Saying "the target's
+        # Foundry suite" for a tree that has none would credit the project with
+        # adequacy that audit-core's own generated properties supplied. (#3778)
+        note += (
+            f"; the target carries NO test suite of its own, so this was "
+            f"scored against audit-core's own generated harnesses under "
+            f"{runner.AUDIT_CORE_TEST_SUBDIR}/. The number says what those "
+            f"properties detect, not what the project's tests detect"
+        )
+    if baseline_failing:
+        sample = ", ".join(sorted(baseline_failing)[:_BASELINE_FAILURE_SAMPLE])
+        note += (
+            f"; the baseline suite is RED: {len(baseline_failing)} test(s) "
+            f"already fail on the unmutated tree and are EXCLUDED from the kill "
+            f"signal, so a mutant counts as killed only when it adds a failing "
+            f"test the baseline did not have (e.g. {sample})"
+        )
+    if recovered:
+        note += (
+            f"; under {recovered} mutant(s) a baseline failure stopped failing. "
+            f"That is a difference the suite saw but not a new detection, so "
+            f"they are counted as SURVIVORS; a large count means the baseline "
+            f"itself is unstable and the score should be re-measured"
+        )
     if baseline_tests is None:
         # Not a refusal: the count is the only thing that could not be read, and
         # the exit-code gate still ran. Say so, because a score whose denominator
@@ -690,11 +1041,11 @@ def _run_foundry_campaign(
         )
     else:
         note += f", over a baseline of {baseline_tests} executed test(s)"
-    if max_mutants > 0 and len(mutants) > max_mutants:
+    if max_mutants > 0 and len(scoreable) > max_mutants:
         note += (
             f"; the plan was SAMPLED at {max_mutants} (pass max_mutants=0 for "
             f"the full census), so the score is an estimate over that sample, "
-            f"not over all {len(mutants)}"
+            f"not over all {len(scoreable)}"
         )
     if stopped_early:
         note += f". {stopped_early}"

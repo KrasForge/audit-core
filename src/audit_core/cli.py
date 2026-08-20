@@ -7350,8 +7350,8 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
     # `source` block precisely so provenance travels with the audit, and p7
     # already selects its severity rubric from it. The same signal selects the
     # disclosure policy.
-    detected = _platform_from_scope(
-        _load_json(None, p0_dir / "scope.json", None, "scope.json"))
+    scope = _load_json(None, p0_dir / "scope.json", None, "scope.json")
+    detected = _platform_from_scope(scope)
     chosen = args.platform or detected
     overrides = {"platform": chosen} if chosen else None
     if detected and not args.platform:
@@ -7371,6 +7371,12 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         vendor_ack_days=args.vendor_ack_days,
         fix_days=args.fix_days,
         policy=policy,
+        # The engagement-level deployed/live signal (#3700). `_is_deployed`
+        # reads a per-finding flag no producer in the pipeline writes, so
+        # without scope.json the private-live track was unreachable and a
+        # bounty on live mainnet contracts reported every finding as merely
+        # `embargoed`, with no safe-harbor reference cited.
+        scope=scope or None,
     )
 
     out_path = p8_dir / "disclosure.json"

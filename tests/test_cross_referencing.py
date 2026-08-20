@@ -1829,19 +1829,28 @@ class TestExtraReviewStemDedup:
 class TestSlitherPrintersSingleInvocation:
     """Low · the never-consumed human-summary Slither run is gone."""
 
+    @patch("audit_core.slither_multiroot.slither_compile_flags", return_value=[])
     @patch("audit_core.runner.save_raw")
     @patch("audit_core.runner.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch("audit_core.runner.which")
-    def test_only_vars_and_auth_invoked(self, mock_which, mock_run, mock_save):
+    def test_only_vars_and_auth_invoked(
+        self, mock_which, mock_sweep_which, mock_run, mock_save, mock_flags,
+        tmp_path,
+    ):
         import types
         mock_which.return_value = "/usr/bin/slither"
-        mock_run.return_value = types.SimpleNamespace(stdout="{}", stderr="")
-        data = run_slither_printers("repo")
+        mock_run.return_value = types.SimpleNamespace(
+            stdout="{}", stderr="", returncode=0)
+        data = run_slither_printers(tmp_path)
+        # One invocation, because a repo with one project root is one root.
+        # The point of this test is still that human-summary is NOT run. (#3774)
         assert mock_run.call_count == 1
         called_cmd = mock_run.call_args_list[0].args[0]
         assert "vars-and-auth" in called_cmd
         assert "human-summary" not in called_cmd
-        assert data == {"unguarded_writes": [], "high_complexity": []}
+        assert data["unguarded_writes"] == []
+        assert data["high_complexity"] == []
 
 
 class TestWholeWordMatching:
@@ -2215,7 +2224,12 @@ def _printer_writing(payload):
     def _run(cmd, cwd=None, timeout=600, **kwargs):
         if "--json" in cmd:
             Path(cmd[cmd.index("--json") + 1]).write_text(payload)
-        return _FakeRes("")
+        # The printer runs once per Solidity project root now, and the sweep
+        # reads slither's own `analyzed (N contracts)` line to tell a root that
+        # compiled from one that did not. A stand-in that omits it is a root
+        # that compiled nothing, and the sweep correctly discards its output.
+        # (#3774)
+        return _FakeRes(". analyzed (1 contracts)")
     return _run
 
 
@@ -2246,9 +2260,14 @@ class TestRunSlitherPrinters:
 
     def _run(self, monkeypatch, payload, tmp_path):
         import audit_core.runner as _runner
+        import audit_core.slither_multiroot as _sweep
         monkeypatch.setattr(_runner, "which", lambda _n: "/usr/bin/slither")
         monkeypatch.setattr(_runner, "run", _printer_writing(payload))
         monkeypatch.setattr(_runner, "save_raw", lambda *a, **k: None)
+        # `which` / `slither_compile_flags` were bound into the sweep module at
+        # import, so patching them on `runner` alone leaves the sweep unpatched.
+        monkeypatch.setattr(_sweep, "which", lambda _n: True)
+        monkeypatch.setattr(_sweep, "slither_compile_flags", lambda _r: [])
         return run_slither_printers(tmp_path, output_dir=tmp_path)
 
     def test_pretty_table_dict_name_does_not_crash(self, monkeypatch, tmp_path):

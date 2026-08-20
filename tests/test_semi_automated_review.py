@@ -3194,3 +3194,34 @@ def test_attack_checklist_objectives_come_from_unvalidated_hypotheses() -> None:
     )
     relevant = {i.objective for i in checklist if i.relevant}
     assert relevant == {8}, sorted(relevant)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  #3697 — 4B .sol gather: an npm scope directory is a vendored tree
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def test_sol_gather_skips_npm_scope_dirs(tmp_path: Path) -> None:
+    # The whole-repo fallback — the path every engagement that declares no
+    # `scope.inScope` takes — excluded vendored trees by literal directory NAME
+    # (`lib`, `node_modules`) and so could not see an npm SCOPE. An
+    # explorer-sourced target unpacks its standard-json under its own import
+    # paths, which puts stock OpenZeppelin at `contracts/<unit>/@openzeppelin/`
+    # and pulled it into the accounting / MEV / off-chain-actor scans as if it
+    # were the audit surface. (#3697)
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault { uint256 public fee; }")
+    _write(tmp_path / "src" / "@openzeppelin" / "contracts" / "ERC20.sol",
+           "contract ERC20 { uint256 public fee; }")
+    assert [p.name for p in _sol_files(tmp_path)] == ["Vault.sol"]
+
+
+def test_npm_scope_gather_matches_a_component_not_a_prefix(tmp_path: Path) -> None:
+    # A bare `@` directory, a `@@doubled` one and a *file* named `@Weird.sol`
+    # are not package scopes and stay in the gather. (#3697)
+    _write(tmp_path / "src" / "@" / "Odd.sol", "contract Odd {}")
+    _write(tmp_path / "src" / "@@doubled" / "Two.sol", "contract Two {}")
+    _write(tmp_path / "src" / "@Weird.sol", "contract Weird {}")
+    _write(tmp_path / "src" / "@chainlink" / "Feed.sol", "contract Feed {}")
+    assert {p.name for p in _sol_files(tmp_path)} == {
+        "Odd.sol", "Two.sol", "@Weird.sol",
+    }

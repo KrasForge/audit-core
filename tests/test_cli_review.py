@@ -49,6 +49,74 @@ def test_non_object_artifact_degrades(tmp_path: Path) -> None:
         assert _load_json(None, p, None, "scope.json") == {}
 
 
+# ── #3779: an explicit path is never silently swapped for the default ──────
+
+def test_explicit_artefact_path_that_cannot_be_read_is_an_error(tmp_path: Path) -> None:
+    # `--scope <path>` fell through to the phase's own artefact whenever the
+    # named path could not be read, so the run continued against a scope nobody
+    # asked for. `mutation-test --scope harness/veno/src` (a directory, and
+    # relative so it did not even exist from the invocation directory) produced
+    # a plan byte-identical to the no-flag run — which reads as a registered
+    # flag that does nothing. (#3779)
+    default = tmp_path / "scope.json"
+    default.write_text('{"inScope": ["contracts/"]}')
+
+    missing = tmp_path / "nope" / "harness"
+    with pytest.raises(SystemExit) as exc:
+        _load_json(missing, default, None, "scope.json")
+    assert "no such file" in str(exc.value)
+    assert str(missing) in str(exc.value)
+    assert "not a source path to filter on" in str(exc.value), (
+        "the misreading is that the flag takes a source path; say so here"
+    )
+
+    a_dir = tmp_path / "harness"
+    a_dir.mkdir()
+    with pytest.raises(SystemExit):
+        _load_json(a_dir, default, None, "scope.json")
+
+    not_json = tmp_path / "notes.txt"
+    not_json.write_text("harness/veno/src\n")
+    with pytest.raises(SystemExit):
+        _load_json(not_json, default, None, "scope.json")
+
+    # the default is still used when no explicit path was named
+    assert _load_json(None, default, None, "scope.json") == {"inScope": ["contracts/"]}
+    # and a readable explicit path still wins over it
+    named = tmp_path / "harness-scope.json"
+    named.write_text('{"inScope": ["harness/"]}')
+    assert _load_json(named, default, None, "scope.json") == {"inScope": ["harness/"]}
+
+
+def test_multi_scope_survey_still_degrades(tmp_path: Path) -> None:
+    # `targets --scopes a.json b.json` reports its own unreadable entries and
+    # must keep running on the readable ones: #3040 chose that deliberately, and
+    # #3779's hard exit would kill a multi-target run over one bad entry.
+    missing = tmp_path / "gone.json"
+    assert _load_json(missing, missing, None, "scope", require_explicit=False) == {}
+
+
+def test_mutation_test_scope_flag_documents_that_it_takes_a_file() -> None:
+    # A bare `--scope SCOPE` with no help is how the flag got read as a source
+    # filter in the first place. (#3779)
+    action = _subparser_action(build_parser())
+    mt = action.choices["mutation-test"]
+    scope = next(a for a in mt._actions if "--scope" in a.option_strings)
+    assert scope.help and "not a source directory" in scope.help
+
+
+def test_mutation_test_rejects_a_source_path_as_scope(tmp_path: Path) -> None:
+    """End to end: the no-op is now a refusal the operator cannot miss."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "V.sol").write_text("contract V { uint x = a + b; }\n")
+    proc = _run("mutation-test", str(repo), "--scope", str(repo / "src"),
+                "--skip-tools", "--no-campaign")
+    assert proc.returncode != 0, "a scope path that cannot be read is not a plan"
+    assert "cannot read the scope.json" in proc.stderr
+    assert "`inScope`" in proc.stderr
+
+
 # ── #2972: the audited repo must not supply the auditor's artefacts ────────
 
 def test_repo_root_cannot_supply_engagement_terms_or_scope(tmp_path: Path) -> None:

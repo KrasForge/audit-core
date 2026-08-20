@@ -79,3 +79,30 @@ Two things to keep straight:
   your next MCP call. Pass that on to whoever is orchestrating.
 
 `tool-debugger` is the only agent you may spawn if you are not a phase lead.
+
+## Close the phase on a dedup ratio, not a tool tally
+
+`severity_triage` writes `rootCause` and `duplicateOf` onto every record, and **Phase 8
+reports one write-up per canonical finding**. A run that leaves `duplicateOf` empty makes p8
+publish one report per *candidate* instead of per *bug*.
+
+Before you close:
+
+- Fill `rootCause` on every calibrated record — the mechanism at `file:line`, not the symptom.
+- Normalise near-duplicate `rootCause` strings so one mechanism carries one canonical text.
+  Otherwise the cluster count is inflated by wording alone.
+- Set `duplicateOf` on each non-canonical record to its canonical id, choosing the canonical by
+  strength of evidence: a passing PoC over a scaffold, then higher severity, then precision.
+- **Link, never delete.** A duplicate carries independent evidence and may match another
+  researcher's submission — on a public contest that comparison is the whole game.
+- Cluster on **mechanism**, never on symptom or wording. Two findings breaking the same
+  invariant by different mechanisms are not duplicates. When unsure leave them separate and say
+  so: over-merging destroys real findings and is worse than under-merging.
+- **Report the collapse ratio** — "61 High/Medium -> 18 canonical findings" — and name any pair
+  you deliberately did not merge.
+
+**Dispatch `dedup-dispute-analyst` only after `severity_triage` has written records.** It is a
+consumer. Dispatched early it finds an absent or empty `triaged-findings.json`, dedups nothing,
+and returns successfully — `validate` passes clean and no tool tally catches it. On the Datamine
+run it completed seven minutes in, before the file existed, and left `duplicateOf` populated on
+0 of 180 records.

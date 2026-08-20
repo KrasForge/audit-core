@@ -624,3 +624,67 @@ def test_each_source_file_is_read_once_per_run(tmp_path):
     # the shared pass must not cost the artefact any signal
     assert {c.referencedFile for c in result.outOfScopeReferenced} == {"src/Lib.sol"}
     assert result.dependencyReconciliation[0].recommendation == "review"
+
+
+# ── notes: "empty ≠ clean" for 0B itself (#3699) ─────────────────────────
+
+
+def test_notes_explains_a_vendored_dependency_only_result(tmp_path):
+    """Three empty lists used to ship with an empty ``notes``.
+
+    In-scope code that imports only vendored dependencies produces no 0B.1
+    conflict by design, and no 0B.2 row either when ``scope.dependencies`` is
+    empty. The artefact was then byte-identical to a genuinely clean
+    reconciliation, so an auditor read "0 conflicts" where the honest answer was
+    "these dependencies were reconciled by neither half". (#3699)
+    """
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "@openzeppelin/contracts/access/Ownable.sol";\n'
+        'import "./Lib.sol";\ncontract Vault {}\n',
+    )
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    scope = {
+        "inScope": ["src/Vault.sol", "src/Lib.sol"],
+        "outOfScope": ["vendor/openzeppelin/contracts/access/Ownable.sol"],
+        "dependencies": [],
+    }
+    result = run_semi_automated_scoping(tmp_path, scope)
+
+    # the classification itself is unchanged: a dependency import is not a conflict
+    assert result.outOfScopeReferenced == []
+    assert result.dependencyReconciliation == []
+    assert result.boundarySuggestions == []
+
+    assert "@openzeppelin/contracts" in result.notes
+    assert "scope.dependencies is empty" in result.notes
+    assert "2 in-scope source files" in result.notes
+
+
+def test_notes_reports_a_scope_that_resolved_to_no_file(tmp_path):
+    """``inScope`` naming paths that do not exist read as a clean scope. (#3699)"""
+    result = run_semi_automated_scoping(
+        tmp_path, {"inScope": ["contracts/Vault.sol", "contracts/Lib.sol"]},
+    )
+    assert result.outOfScopeReferenced == []
+    assert "Scanned 0 in-scope source files" in result.notes
+    assert "listed 2 entries" in result.notes
+
+
+def test_notes_do_not_claim_a_dependency_gap_when_deps_are_reconciled(tmp_path):
+    """The dependency-gap sentence is conditional on 0B.2 having no input. (#3699)"""
+    _write(tmp_path, "lib/solmate/src/ERC20.sol", "contract ERC20 {}\n")
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "lib/solmate/src/ERC20.sol";\ncontract Vault {}\n',
+    )
+    result = run_semi_automated_scoping(
+        tmp_path,
+        {
+            "inScope": ["src/Vault.sol"],
+            "dependencies": [{"name": "solmate", "type": "git-submodule"}],
+        },
+    )
+    assert result.dependencyReconciliation
+    assert "scope.dependencies is empty" not in result.notes
+    assert "lib" in result.notes

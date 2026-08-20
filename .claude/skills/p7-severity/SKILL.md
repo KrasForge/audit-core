@@ -23,6 +23,34 @@ binaries, so nothing here degrades.
    records yet). (#1959)
 3. Delegate to the **`severity-analyst`** lead; `/severity` drives this flow.
 
+## Dedup is p7's job, and p8 cannot do it for you
+
+`severity_triage` writes `rootCause` and `duplicateOf` onto every record, and **p8 reports
+one write-up per canonical finding** — so a run that leaves `duplicateOf` empty publishes one
+report per *candidate* instead of per *bug*. Close the phase by collapsing them:
+
+- Fill `rootCause` on every calibrated record: the mechanism at `file:line`, not the symptom.
+- **Normalise near-duplicate `rootCause` strings.** Two records describing the same mechanism
+  must carry the *same* canonical text, not two paraphrases — otherwise the cluster count is
+  inflated by wording alone.
+- Set `duplicateOf` on each non-canonical record to its canonical id. Pick the canonical by
+  strength of evidence: a passing PoC over a scaffold, then higher severity, then precision.
+- **Link, never delete.** A duplicate carries independent evidence and may match another
+  researcher's submission — on a public contest that comparison is the whole game.
+- Cluster on **mechanism**, not symptom or wording. Two findings that break the same invariant
+  by different mechanisms are *not* duplicates. When unsure, leave them separate and say so:
+  over-merging destroys real findings and is worse than under-merging.
+
+**Report the collapse ratio when you close** — "61 High/Medium → 18 canonical findings" — and
+name any pair you deliberately did not merge. A phase that closes without that ratio has not
+deduplicated, whatever its tool tally says.
+
+**Dispatch `dedup-dispute-analyst` only AFTER `severity_triage` has written records.** It is a
+consumer: dispatched early it finds an absent or empty `triaged-findings.json`, dedups nothing,
+and returns successfully. On the Datamine run it completed seven minutes in, before the file
+existed, and left `duplicateOf` populated on 0 of 180 records — which `validate` passes clean
+and no tool tally catches.
+
 ## Completeness
 
 Calibrate **every** confirmed finding — none left un-triaged. See [`checklist.md`](checklist.md)

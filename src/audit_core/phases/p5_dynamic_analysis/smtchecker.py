@@ -27,6 +27,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1068,6 +1069,7 @@ def _run_pragma_groups(
     engine: str,
     targets: list[str],
     timeout: int,
+    wall: int | None = None,
 ) -> dict | None:
     """Model-check each pragma group with its own solc, merged. (#3476)
 
@@ -1105,6 +1107,7 @@ def _run_pragma_groups(
         one = _run_one_group(
             repo, group_sources, one, solc=str(solc_path), version=version,
             options=options, engine=engine, targets=targets, timeout=timeout,
+            wall=wall,
         )
         solcs.append(".".join(str(part) for part in version))
         if one.get("ran"):
@@ -1160,8 +1163,14 @@ def _run_one_group(
     engine: str,
     targets: list[str],
     timeout: int,
+    wall: int | None = None,
 ) -> dict:
-    """One ``solc --standard-json`` model-check over *sources*. (#3476)"""
+    """One ``solc --standard-json`` model-check over *sources*. (#3476)
+
+    *wall* overrides the subprocess wall clock. A multi-root pass shares ONE
+    budget across every root, so a root that inherits the tail of it gets less
+    than the default 900s — see :func:`_run_project_roots`. (#3729)
+    """
     result["solc"] = ".".join(str(part) for part in version)
     can_prove = _PROVED_SAFE in options
     if not can_prove:
@@ -1171,11 +1180,14 @@ def _run_one_group(
         sources, engine, targets, timeout,
         remappings=remappings, options=options,
     ))
-    wall = 900 if timeout <= 0 else max(900, timeout // 1000 + 120)
+    seconds = default_wall(timeout) if wall is None else max(60, wall)
     try:
-        proc = _run_solc(solc, stdin, repo, wall)
+        proc = _run_solc(solc, stdin, repo, seconds)
     except subprocess.TimeoutExpired:
-        result["skippedReason"] = "solc SMTChecker timed out"
+        result["skippedReason"] = (
+            f"solc SMTChecker did not finish within {seconds}s, so it "
+            f"discharged nothing here"
+        )
         return result
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     no_solver = no_solver_reason(out, solc_version=str(result.get("solc") or ""))
@@ -1202,6 +1214,258 @@ def _run_one_group(
     result["violations"] = _to_violations(findings)
     result["provenProperties"] = _to_proven(proven, engine)
     result["testRuns"] = _to_test_runs(findings, proven, engine)
+    return result
+
+
+def default_wall(timeout: int) -> int:
+    """The subprocess wall clock for one solc model-check, in seconds. Pure.
+
+    *timeout* is the per-query ``modelChecker.timeout`` in ms; 0 means solc is
+    unbounded, so the wall clock is the only bound there is.
+    """
+    return 900 if timeout <= 0 else max(900, timeout // 1000 + 120)
+
+
+def _project_units(
+    repo: Path, sources: list[tuple[str, str]],
+) -> list[tuple[Path, list[tuple[str, str]]]]:
+    """*sources* split into one compile unit per Solidity project root. (#3729)
+
+    A staged multi-project engagement holds one project root per deployed
+    contract — 16 of them on the target that reported this — and they do NOT
+    share an import namespace: six of those roots remap ``@openzeppelin/`` into
+    their own ``lib/``, and the other ten carry a literal ``@openzeppelin/``
+    directory of their own at the root, at a different version. Compiled as one
+    unit from the repo root there is no remapping set that satisfies both, and
+    none was even looked for: ``gather_remappings(repo)`` asks the repo root and
+    ``src``/``contracts``' parent, which on this layout is the repo root twice,
+    so solc was handed NO base path and NO remappings and reported ``Source
+    "@openzeppelin/..." not found ... Searched the following locations: ""`` for
+    99 of 112 files. SMTChecker never ran and the row said 0 properties proven.
+
+    Compiled once per root, with cwd and remappings that root's own, all 16
+    resolve with zero errors. Each unit's source keys are re-expressed relative
+    to its root, because that is what makes the bare import resolve off cwd.
+
+    The deepest root that contains a file owns it; anything under no root stays
+    with *repo*. A single-root repo returns one unit holding every source, i.e.
+    exactly the corpus the caller had before.
+    """
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _find_solidity_project_roots,
+        _is_under,
+    )
+
+    roots = _find_solidity_project_roots(repo) or [repo]
+    ordered = sorted(roots, key=lambda r: (-len(r.parts), str(r)))
+    buckets: dict[Path, list[tuple[str, str]]] = {r: [] for r in roots}
+    unowned: list[tuple[str, str]] = []
+    for rel, text in sources:
+        target = (repo / rel).resolve()
+        for root in ordered:
+            if _is_under(target, root.resolve()):
+                key = Path(rel) if root == repo else (repo / rel).relative_to(root)
+                buckets[root].append((key.as_posix(), text))
+                break
+        else:
+            unowned.append((rel, text))
+    units = [(root, files) for root, files in buckets.items() if files]
+    if unowned:
+        existing = dict(units)
+        if repo in existing:
+            existing[repo].extend(unowned)
+        else:
+            units.append((repo, unowned))
+    if not units:
+        return [(repo, list(sources))]
+    return sorted(units, key=lambda item: (len(item[0].parts), str(item[0])))
+
+
+def _root_label(repo: Path, root: Path) -> str:
+    """*root* named the way the repo names it — ``.`` for the repo itself."""
+    try:
+        return root.resolve().relative_to(repo.resolve()).as_posix() or "."
+    except ValueError:
+        return str(root)
+
+
+def _anchor_findings(
+    findings: list[dict], repo: Path, root: Path,
+) -> list[dict]:
+    """Rewrite each finding's ``file`` from *root*-relative to repo-relative.
+
+    Every consumer downstream resolves a finding's file against the REPO root,
+    and across 16 project trees several root-relative paths collide with each
+    other (``contracts/core/Vault.sol`` exists in more than one). Anchoring is
+    what makes the per-root runs mergeable at all. (#3729)
+    """
+    if root == repo:
+        return findings
+    try:
+        prefix = root.resolve().relative_to(repo.resolve())
+    except ValueError:
+        return findings
+    for f in findings:
+        path = str(f.get("file") or "").strip()
+        if not path or path.startswith("/"):
+            continue
+        if (root / path).exists():
+            f["file"] = (prefix / path).as_posix()
+    return findings
+
+
+def _run_one_root(
+    root: Path,
+    sources: list[tuple[str, str]],
+    result: dict,
+    *,
+    engine: str,
+    targets: list[str],
+    timeout: int,
+    wall: int,
+) -> dict:
+    """Model-check ONE project root, from that root. (#3729)
+
+    The same decision the single-tree path makes — one compiler if one covers
+    the root's pragmas, per-pragma-group compilers when none does — taken
+    against *root* rather than against the repo, so ``gather_remappings`` and
+    solc's cwd are the ones that resolve this tree's imports.
+    """
+    one = dict(result)
+    one["findings"] = []
+    one["violations"] = []
+    one["provenProperties"] = []
+    one["testRuns"] = []
+    solc_path, version, options, why = select_solc(root, sources)
+    if solc_path is None:
+        groups = pragma_groups(root, sources)
+        if len(groups) > 1:
+            grouped = _run_pragma_groups(
+                root, groups, one, engine=engine, targets=targets,
+                timeout=timeout, wall=wall,
+            )
+            if grouped is not None:
+                return grouped
+        one["skippedReason"] = why
+        one[CAPABILITY_ABSENT] = True
+        return one
+    return _run_one_group(
+        root, sources, one, solc=str(solc_path), version=version,
+        options=options, engine=engine, targets=targets, timeout=timeout,
+        wall=wall,
+    )
+
+
+def _run_project_roots(
+    repo: Path,
+    units: list[tuple[Path, list[tuple[str, str]]]],
+    result: dict,
+    *,
+    engine: str,
+    targets: list[str],
+    timeout: int,
+) -> dict:
+    """Model-check every project root and merge the verdicts. (#3729)
+
+    One wall-clock budget is shared across the roots rather than granted to
+    each: CHC is exponential and one solc call already runs for minutes, so a
+    per-root wall would turn a 15-minute pass into a six-hour one on a 26-root
+    repo. A root the budget never reached is recorded by name as NOT analysed —
+    the whole point of the pass is that a target with no warning is either
+    proven or unexamined, and only the artefact can say which.
+
+    A target counts as proven only when EVERY root that ran proved it and no
+    root refuted it. Anything weaker would let one small tree's discharged
+    overflow check stand as a statement about code that was never compiled.
+    """
+    budget = default_wall(timeout)
+    deadline = time.monotonic() + budget
+
+    findings: list[dict] = []
+    violations: list[dict] = []
+    test_runs: list[dict] = []
+    proven_sets: list[set[str]] = []
+    refuted: set[str] = set()
+    solcs: list[str] = []
+    ran: list[str] = []
+    unresolved: list[str] = []
+    any_ran = False
+    no_solver = ""
+
+    for root, unit_sources in units:
+        label = _root_label(repo, root)
+        remaining = int(deadline - time.monotonic())
+        if remaining < 60 and any_ran:
+            unresolved.append(
+                f"{label} ({len(unit_sources)} file(s)): the pass's {budget}s "
+                f"budget was spent on earlier project roots (raise it with "
+                f"--timeout)"
+            )
+            continue
+        one = _run_one_root(
+            root, unit_sources, result, engine=engine, targets=targets,
+            timeout=timeout, wall=max(60, remaining),
+        )
+        if one.get("solc"):
+            solcs.append(str(one["solc"]))
+        if not one.get("ran"):
+            unresolved.append(
+                f"{label} ({len(unit_sources)} file(s)): "
+                + (one.get("skippedReason") or "no verdict")
+            )
+            no_solver = no_solver or (
+                one.get("skippedReason", "") if one.get(CAPABILITY_ABSENT) else ""
+            )
+            continue
+        any_ran = True
+        ran.append(f"{label} ({len(unit_sources)} file(s))")
+        unit_findings = _anchor_findings(one.get("findings") or [], repo, root)
+        unit_proven = [
+            str(p.get("property") or "") for p in (one.get("provenProperties") or [])
+        ]
+        findings.extend(unit_findings)
+        violations.extend(_to_violations(unit_findings))
+        test_runs.extend(_to_test_runs(unit_findings, unit_proven, engine))
+        proven_sets.append(set(unit_proven))
+        refuted |= {str(f.get("target") or "") for f in unit_findings}
+
+    if not any_ran:
+        # Nothing was model-checked anywhere. Report it as the single-tree path
+        # would, naming every root's own reason instead of the first one.
+        result["skippedReason"] = (
+            "SMTChecker did not run on any of the "
+            f"{len(units)} Solidity project root(s), so no property was "
+            "proven: " + "; ".join(unresolved[:6])
+        )
+        if no_solver:
+            result[CAPABILITY_ABSENT] = True
+        result["coverageLimitation"] = result["skippedReason"]
+        return result
+
+    proven = sorted(set.intersection(*proven_sets) - refuted) if proven_sets else []
+    result["available"] = True
+    result["ran"] = True
+    result["solc"] = ", ".join(sorted(set(solcs)))
+    result["findings"] = findings
+    result["violations"] = violations
+    result["provenProperties"] = _to_proven(proven, engine)
+    result["testRuns"] = test_runs
+    result["projectRoots"] = [
+        {"root": _root_label(repo, root), "files": len(src)} for root, src in units
+    ]
+    result["ok"] = not findings and bool(findings or proven)
+    note = (
+        f"multi-project repo: model-checked once per Solidity project root, "
+        f"{len(ran)} of {len(units)} root(s) analysed"
+    )
+    if unresolved:
+        note += (
+            f". NOT analysed, so UNKNOWN rather than clean: "
+            f"{'; '.join(unresolved[:6])}"
+        )
+    result["coverageLimitation"] = note
+    if not findings and not proven:
+        result["skippedReason"] = note
     return result
 
 
@@ -1274,6 +1538,15 @@ def run_smtchecker(
         result["skippedReason"] = "skipped (--skip-tools)"
         result[CAPABILITY_ABSENT] = True
         return result
+    # A repo holding several independent project roots has no single compile
+    # unit: their import namespaces differ and one solc invocation from the repo
+    # root resolves neither. Run each root from itself. A single-root repo takes
+    # the path below unchanged. (#3729)
+    units = _project_units(repo, sources)
+    if len(units) > 1:
+        return _run_project_roots(
+            repo, units, result, engine=engine, targets=targets, timeout=timeout,
+        )
     solc_path, version, options, why = select_solc(repo, sources)
     if solc_path is None:
         # No SINGLE compiler covers the whole tree. That is routine rather than
@@ -1308,7 +1581,7 @@ def run_smtchecker(
         sources, engine, targets, timeout,
         remappings=remappings, options=options,
     ))
-    wall = 900 if timeout <= 0 else max(900, timeout // 1000 + 120)
+    wall = default_wall(timeout)
     try:
         proc = _run_solc(solc, stdin, repo, wall)
     except subprocess.TimeoutExpired:
@@ -1443,12 +1716,18 @@ def build_run(result: dict) -> StaticAnalysisRun:
 
     reason = str(result.get("skippedReason") or "").strip()
     absent = bool(reason) and bool(result.get(CAPABILITY_ABSENT))
-    limitation = ""
+    # The pass's own coverage note is the row's coverage note. It used to be
+    # dropped here, so a run that model-checked 4 of 16 project roots (#3729) —
+    # or 2 of 5 pragma groups (#3476) — landed in `static-analysis.json` looking
+    # like a run over the whole target, and the one field a reader checks to
+    # tell "proven" from "never compiled" was empty.
+    notes = [str(result.get("coverageLimitation") or "").strip()]
     if dropped:
-        limitation = (
+        notes.append(
             f"{dropped} SMTChecker diagnostic(s) carried no resolvable "
             f"file:line and were not folded"
         )
+    limitation = ". ".join(n for n in notes if n)[:4000]
     return StaticAnalysisRun(
         tool="smtchecker",
         command=f"solc --model-checker-engine {result.get('engine') or 'chc'}",

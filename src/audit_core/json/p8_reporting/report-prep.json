@@ -38,7 +38,8 @@
       "duplicateOf": "",
       "requiredPrivilege": "",
       "access": "",
-      "pocVerified": false
+      "pocVerified": false,
+      "observedResult": ""
     }
   ],
   "platformTemplate": "",

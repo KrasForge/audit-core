@@ -504,6 +504,97 @@ def reconcile_dependencies(
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
+# How many distinct dependency roots the notes name before they are elided —
+# the string is a one-glance "what did 0B actually look at", not an inventory.
+_NOTES_MAX_ROOTS = 5
+
+
+def _dependency_root(import_target: str) -> str:
+    """The dependency a bare import spelling belongs to: ``@scope/pkg`` for a
+    scoped npm package, the first path segment otherwise. Used only to name what
+    0B.1 handed to 0B.2 in the notes — never to classify anything."""
+    parts = [p for p in import_target.split("/") if p]
+    if not parts:
+        return import_target
+    if parts[0].startswith("@") and len(parts) > 1:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def _scope_notes(
+    repo: Path,
+    in_scope: list[str],
+    remaps: Sequence[tuple[str, str]],
+    cache: ImportCache,
+    declared_deps: int,
+) -> str:
+    """What 0B examined, and what it could not reconcile — the artefact's
+    ``notes`` string.
+
+    Three empty lists and an empty ``notes`` is the one output shape this phase
+    could not explain: "the scope is clean" and "0B had nothing to look at" were
+    byte-identical on disk, which is exactly the "empty ≠ clean" failure the
+    degradation provenance exists to prevent (#1290). Two silent-empty cases in
+    particular reach an auditor as a clean reconciliation:
+
+    - ``inScope`` resolves to no source file at all (paths anchored at the wrong
+      root, or a scope of non-Solidity entries), so nothing was ever read;
+    - in-scope code imports vendored dependencies, which 0B.1 deliberately hands
+      to 0B.2 rather than reporting as conflicts, while ``scope.dependencies`` is
+      empty — so 0B.2 reconciles nothing and those imports are reported by
+      *neither* half.
+
+    Populated on every run, so ``notes == ""`` now means the producer did not
+    run rather than "it ran and had nothing to say". This is reporting only: it
+    changes no classification and adds no conflict. (#3699)
+    """
+    seeds = _scan_seeds(repo, in_scope)
+    listed = len([s for s in in_scope if isinstance(s, str)])
+    if not seeds:
+        return (
+            f"Scanned 0 in-scope source files. scope.inScope listed {listed} "
+            "entries, and none of them resolved to a source file in the repo. "
+            "The empty result is 'nothing was read', not 'the scope is clean'."
+        )
+
+    total_imports = 0
+    dep_roots: dict[str, int] = {}
+    for rel in seeds:
+        for imp in _imports_of(repo, rel, cache):
+            total_imports += 1
+            if _is_import_dependency(repo, rel, imp, remaps):
+                root = _dependency_root(imp)
+                dep_roots[root] = dep_roots.get(root, 0) + 1
+
+    parts = [
+        f"Scanned {len(seeds)} in-scope source files and {total_imports} "
+        f"import statements.",
+    ]
+    if not remaps:
+        parts.append(
+            "No remapping table was found at the repo root, so every "
+            "non-relative import was resolved as written.",
+        )
+    dep_imports = sum(dep_roots.values())
+    if dep_imports:
+        named = sorted(dep_roots.items(), key=lambda kv: (-kv[1], kv[0]))
+        shown = ", ".join(name for name, _ in named[:_NOTES_MAX_ROOTS])
+        if len(named) > _NOTES_MAX_ROOTS:
+            shown += f", and {len(named) - _NOTES_MAX_ROOTS} more"
+        parts.append(
+            f"External dependencies account for {dep_imports} of them ({shown}). "
+            "0B.1 does not report a dependency import as a scope conflict; "
+            "0B.2 reconciles it.",
+        )
+        if declared_deps == 0:
+            parts.append(
+                "scope.dependencies is empty, so 0B.2 had nothing to reconcile "
+                "and those dependencies appear nowhere in this artefact. "
+                "Check them by hand.",
+            )
+    return " ".join(parts)
+
+
 def _render_summary(result: ScopeConflicts) -> str:
     """A human-readable digest for ``raw/`` — deliberately *not* the JSON
     artefact (the caller owns the canonical ``scope-conflicts.json`` write)."""
@@ -568,6 +659,7 @@ def run_semi_automated_scoping(
         outOfScopeReferenced=out_of_scope,
         dependencyReconciliation=dep_recon,
         boundarySuggestions=boundary,
+        notes=_scope_notes(repo, in_scope, remaps, cache, len(dep_recon)),
     )
 
     # Persist a human-readable digest under raw/; the caller writes the canonical

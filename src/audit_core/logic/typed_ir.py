@@ -115,6 +115,53 @@ _REVERT_RE = re.compile(r"\brequire\s*\(|\brevert\b|\bassert\s*\(")
 _MINT_RE = re.compile(r"\b_?mint\b|\+\+|\+=")
 _BURN_RE = re.compile(r"\b_?burn\b|--|-=|\bdelete\b")
 
+#: A slot reference with its index / member accessors: `poolAmounts[_token]`,
+#: `pos.collateral`, `bal`.
+_SLOT_TMPL = r"\b{v}\b(?:\s*\[[^\]]*\]|\s*\.\w+)*"
+
+
+def _desugared_resource(line: str, written: list[str]) -> ResourceOp | None:
+    """The credit/debit `x = x + a` carries, which `+=` carries via `_MINT_RE`.
+
+    `x += a` and `x = x + a` are the SAME operation — the second is what the
+    first desugars to — and `_MINT_RE` / `_BURN_RE` could only see the first.
+    Solidity code writes both, so which of two identical statements the linear
+    layer recognised was a question of the author's habit. On the reported
+    target every ledger credit in `Vault` is written the long way
+    (`poolAmounts[_token] = poolAmounts[_token] + _amount`,
+    `feeReserves[_token] = feeReserves[_token] + feeAmount`), so the contract
+    lowered to ZERO resource ops, `conservation_scan` evaluated no law in it,
+    and the run row said the contract "credits value only by calling a mint
+    function" — which was false. (#3730)
+
+    Recognising the credit side alone would be unsound in the direction of
+    false positives, and for the very reason #3728 gives for not lowering a
+    call-style `mint(`: a debit written `x = x - a` was equally invisible, so a
+    function holding both would have gained a credit and kept no debit to clear
+    it. Both directions land together or neither does.
+
+    Deliberately narrow, and narrower than `+=` on the debit side:
+
+    * the written slot must be re-read on the right of its own assignment —
+      `totalTokenWeights = _totalTokenWeights + _tokenWeight` writes a
+      DIFFERENT variable than it reads and is not a self-increment;
+    * a credit takes either operand order (`x = x + a`, `x = a + x`), because
+      addition commutes;
+    * a debit takes only `x = x - a`. `x = a - x` is not a decrement of `x` by
+      `a`, and guessing there would invent a debit that clears a real credit.
+    """
+    for v in written:
+        slot = _SLOT_TMPL.format(v=re.escape(v))
+        assigned = re.search(rf"{slot}\s*=(?!=)(?P<rhs>.*)$", line)
+        if not assigned:
+            continue
+        rhs = assigned.group("rhs")
+        if re.search(rf"{slot}\s*\+", rhs) or re.search(rf"\+\s*{slot}", rhs):
+            return ResourceOp.MINT
+        if re.search(rf"{slot}\s*-(?!-)", rhs):
+            return ResourceOp.BURN
+    return None
+
 
 def _classify(line: str, state_vars: set[str]) -> tuple[Effect, ResourceOp | None]:
     if _EXTCALL_RE.search(line):
@@ -123,19 +170,20 @@ def _classify(line: str, state_vars: set[str]) -> tuple[Effect, ResourceOp | Non
         return Effect.TRANSFER, ResourceOp.MOVE
     if _REVERT_RE.search(line):
         return Effect.REVERT, None
-    writes = any(
+    written = [
+        v for v in sorted(state_vars)
         # Allow index / member accessors between the var and the operator, so a
         # mapping/array write (`shares[to] += a`, `pos.debt = x`) counts.
-        re.search(
-            rf"\b{re.escape(v)}\b(?:\s*\[[^\]]*\]|\s*\.\w+)*\s*(?:=(?!=)|[-+*/%]=|\+\+|--)",
+        if re.search(
+            rf"{_SLOT_TMPL.format(v=re.escape(v))}\s*(?:=(?!=)|[-+*/%]=|\+\+|--)",
             line,
         )
         or re.search(rf"\bdelete\s+{re.escape(v)}\b", line)
-        for v in state_vars
-    )
-    if writes:
+    ]
+    if written:
         resource = ResourceOp.MINT if _MINT_RE.search(line) else (
-            ResourceOp.BURN if _BURN_RE.search(line) else None
+            ResourceOp.BURN if _BURN_RE.search(line) else
+            _desugared_resource(line, written)
         )
         return Effect.SWRITE, resource
     reads = any(re.search(rf"\b{re.escape(v)}\b", line) for v in state_vars)

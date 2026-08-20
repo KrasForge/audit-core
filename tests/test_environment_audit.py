@@ -57,6 +57,18 @@ class TestAssumptionsFromFingerprint:
         result = _assumptions_from_fingerprint({"compiler": {"optimizer": {"enabled": True}}})
         assert any("optim" in a.assumption.lower() for a in result)
 
+    def test_unmeasured_optimizer_raises_no_assumption_and_no_error(self):
+        # `fingerprint.compiler.optimizer` is now `null` when no build setting
+        # was read, and the two-arg `.get("optimizer", {})` here returned that
+        # null and raised AttributeError, aborting the p2 assumption pass on
+        # every build-system-less target. An unmeasured optimizer is also not
+        # evidence the optimizer is on, so it states no assumption. (#3699)
+        result = _assumptions_from_fingerprint(
+            {"compiler": {"optimizer": None,
+                          "optimizerSource": "not-measured-no-build-config"}})
+        assert not any("optimis" in a.assumption.lower()
+                       or "optimiz" in a.assumption.lower() for a in result)
+
     def test_via_ir(self):
         result = _assumptions_from_fingerprint({"viaIR": True})
         assert any("ir" in a.assumption.lower() for a in result)

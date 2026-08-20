@@ -16,6 +16,8 @@
   "targetType": "",
   "testDir": "",
   "buildVerified": false,
+  "buildStatus": "not-attempted",
+  "buildNotAttemptedReason": "",
   "buildError": "",
   "lostProperties": 0,
   "notes": "",

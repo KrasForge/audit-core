@@ -127,3 +127,48 @@ class TestNoProducerHardcodesTheTestDir:
             and "audit_core_test_rel" not in (P5 / name).read_text()
         ]
         assert not missing, f"producers not wired to the helper: {missing}"
+
+
+class TestSourceRootsAreWhatTheProjectBuilds3737:
+    """Which directories `forge build` compiles, for a generator that has to
+    import a contract by relative path. (#3737)
+
+    A file outside these roots is not in the compilation, so its own imports
+    resolve under no remapping context and importing that copy fails on the
+    dependency. An explorer-staged target carries the same contract twice —
+    pristine dump and buildable harness — and only the second one works.
+    """
+
+    def test_the_configured_src_and_libs_are_returned(self, tmp_path):
+        from audit_core.runner import foundry_source_roots
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "harness"\nlibs = ["lib", "vendor"]\n')
+        for name in ("harness", "lib", "vendor", "contracts"):
+            (tmp_path / name).mkdir()
+        assert foundry_source_roots(tmp_path) == (
+            tmp_path / "harness", tmp_path / "lib", tmp_path / "vendor")
+
+    def test_a_root_that_does_not_exist_is_dropped(self, tmp_path):
+        """An absent root must not read as "nothing is in the build"."""
+        from audit_core.runner import foundry_source_roots
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "harness"\n')
+        assert foundry_source_roots(tmp_path) == ()
+
+    def test_no_foundry_toml_expresses_no_preference(self, tmp_path):
+        from audit_core.runner import foundry_source_roots
+
+        (tmp_path / "src").mkdir()
+        assert foundry_source_roots(tmp_path) == ()
+
+    def test_active_profile_wins_over_default(self, tmp_path, monkeypatch):
+        from audit_core.runner import foundry_source_roots
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "a"\n[profile.ci]\nsrc = "b"\n')
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        monkeypatch.setenv("FOUNDRY_PROFILE", "ci")
+        assert foundry_source_roots(tmp_path)[0] == tmp_path / "b"

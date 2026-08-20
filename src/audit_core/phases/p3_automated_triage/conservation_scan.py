@@ -15,7 +15,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from audit_core.frontend import parse_sources
+from audit_core.frontend import ContractNode, parse_sources
 from audit_core.kernel import strip_noncode
 from audit_core.logic.typed_ir import Effect, Instr, ResourceOp, lower_function
 from audit_core.models import StaticAnalysis, StaticAnalysisFinding, StaticAnalysisRun
@@ -202,8 +202,48 @@ def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
 _LIMITATION_NAME_CAP = 8
 
 
-def _credit_blind_contracts(sources: list[tuple[str, str]]) -> list[str]:
+#: Why the lowering recovered no credit, keyed to the sentence that says it.
+#: The limitation used to assert ONE cause for every blind contract -- "each
+#: credits value only by calling a mint function" -- which was a fixed string,
+#: not a measurement. On the reported target it was false for every contract it
+#: named: `Vault` writes its ledger credits as `poolAmounts[t] = poolAmounts[t]
+#: + a` (#3730, now lowered), and `LiquidCro` keeps its slots in a base contract
+#: in another file, so no line in it lowered to a state write at all. A reader
+#: acting on that sentence looks for a mint call that is not the reason, and the
+#: real reason -- which is fixable, and was -- stays invisible. Name the cause
+#: this contract actually hit. (#3731)
+_BLIND_CALL_STYLE = (
+    "credit value only by calling a mint function, and the linear lowering "
+    "carries a credit only on a state-variable write, so it recovered no "
+    "credit there"
+)
+_BLIND_INHERITED_STATE = (
+    "declare no state variable in their own file -- the slots they credit are "
+    "declared in a base contract, and the lowering resolves state per contract, "
+    "so no line in them lowered to a state write at all"
+)
+_BLIND_NAME_GATE = (
+    "do write a credit the lowering recovered, but to a slot whose name is not "
+    "value-shaped, so the value-name gate (#2685) withheld it"
+)
+
+
+def _blind_reason(
+    contract: ContractNode, state_vars: set[str], mint_instrs: int,
+) -> str:
+    """Which of the three blindnesses this contract hit. Pure. (#3731)"""
+    if mint_instrs:
+        return _BLIND_NAME_GATE
+    if not state_vars and contract.bases:
+        return _BLIND_INHERITED_STATE
+    return _BLIND_CALL_STYLE
+
+
+def _credit_blind_contracts(sources: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Contracts that credit value only through a call the lowering cannot see.
+
+    Returns ``(contract name, reason)`` pairs -- see :func:`_blind_reason` for
+    why the reason is measured per contract rather than asserted. (#3731)
 
     The typed IR attaches ``ResourceOp.MINT`` **only** to a line that writes a
     state variable (``typed_ir._classify``), so an inherited ``_mint(to, amt)``
@@ -222,7 +262,7 @@ def _credit_blind_contracts(sources: list[tuple[str, str]]) -> list[str]:
     stays unsourced by design even then. So the pass stays silent and says so.
     (#3728)
     """
-    blind: list[str] = []
+    blind: list[tuple[str, str]] = []
     for (_, text), unit in zip(sources, parse_sources(sources), strict=True):
         mappings = _mapping_state_vars(text)
         for contract in unit.contracts:
@@ -231,14 +271,16 @@ def _credit_blind_contracts(sources: list[tuple[str, str]]) -> list[str]:
                 continue
             state_vars = {v.name for v in contract.state_vars}
             state_vars |= mappings.get(contract.name, set())
-            recovered = any(
-                _is_value_credit(instr, state_vars)
+            mints = [
+                instr
                 for fn in contract.functions
                 for instr in lower_function(fn, state_vars).instrs
                 if instr.resource == ResourceOp.MINT
-            )
-            if not recovered:
-                blind.append(contract.name)
+            ]
+            if any(_is_value_credit(instr, state_vars) for instr in mints):
+                continue
+            blind.append(
+                (contract.name, _blind_reason(contract, state_vars, len(mints))))
     return blind
 
 
@@ -250,6 +292,9 @@ def coverage_limitation_for(repo: Path) -> str:
     row is indistinguishable from "conservation verified" for a contract on
     which nothing was checked. The sibling sound-analysis pass grew the same
     hook for the same reason (#3647, ``effect_scan``); this one never did.
+
+    One clause per cause, over the contracts that actually hit it, because a
+    single asserted cause was wrong about every contract it named (#3731).
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
@@ -259,16 +304,23 @@ def coverage_limitation_for(repo: Path) -> str:
         return ""
     if not blind:
         return ""
-    names = sorted(set(blind))
-    shown = ", ".join(names[:_LIMITATION_NAME_CAP])
-    if len(names) > _LIMITATION_NAME_CAP:
-        shown += f" and {len(names) - _LIMITATION_NAME_CAP} more"
+    by_reason: dict[str, set[str]] = {}
+    for name, reason in blind:
+        by_reason.setdefault(reason, set()).add(name)
+    total = len({name for name, _ in blind})
+    clauses = []
+    for reason in (_BLIND_CALL_STYLE, _BLIND_INHERITED_STATE, _BLIND_NAME_GATE):
+        names = sorted(by_reason.get(reason, ()))
+        if not names:
+            continue
+        shown = ", ".join(names[:_LIMITATION_NAME_CAP])
+        if len(names) > _LIMITATION_NAME_CAP:
+            shown += f" and {len(names) - _LIMITATION_NAME_CAP} more"
+        clauses.append(f"{len(names)} ({shown}) {reason}")
     return (
-        f"the conservation law was not evaluated in {len(names)} contract(s) "
-        f"({shown}). Each credits value only by calling a mint function, and "
-        f"the linear lowering carries a credit only on a state-variable write, "
-        f"so it recovered no credit there. Zero findings in those contracts is "
-        f"UNKNOWN, not clean"
+        f"the conservation law was not evaluated in {total} contract(s): "
+        + "; ".join(clauses)
+        + ". Zero findings in those contracts is UNKNOWN, not clean"
     )
 
 

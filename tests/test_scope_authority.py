@@ -363,3 +363,67 @@ class TestScanAllHonoursTheScope3723:
                     _sa_merge.drop_out_of_scope_findings.__doc__):
             assert "#3723" in doc
             assert "used to claim" in doc or "used to say" in doc
+
+
+class TestNestedLibPackageNamedInScope:
+    """An `inScope` entry through a nested `lib/<pkg>/` wins over the guess.
+
+    The two `lib`/`libs` rules in `_is_excluded_dir` were the only exclusions
+    in the module no engagement could answer: the override was expressed as a
+    segment NAME (`claimed_segments`), which intersects `_EXCLUDED_SEGMENTS`
+    only, and `lib` lives in `_ROOT_ONLY_EXCLUDED`. On a target whose
+    verified-source unpack preserved a remapping layout,
+    `contracts/*/lib/nft-staking-module/` is first-party code that scope.json
+    listed in `inScope`, and `out_of_scope_finding` dropped all 5 files -- the
+    NFT-custody base contract of a deployed staking contract among them --
+    while `select_sol_sources`, which had the per-path override from the
+    start, kept them. (#3306, #3514, #3723)
+    """
+
+    #: One tree, both directions: the engagement named the first package and
+    #: said nothing about the second.
+    OURS = "contracts/X/lib/nft-staking-module/contracts/StakingModuleInternal.sol"
+    VENDORED = "contracts/X/lib/openzeppelin-contracts/contracts/utils/Address.sol"
+    SCOPE = {"inScope": ["contracts/X/src/VenoStorm.sol", OURS], "outOfScope": []}
+
+    def test_the_named_package_is_kept(self):
+        assert out_of_scope_finding(self.OURS, self.SCOPE) == ""
+
+    def test_the_unnamed_package_beside_it_is_still_dropped(self):
+        # The claim is as narrow as the evidence. Blanket-un-excluding `lib`
+        # would pull every vendored dependency back in, which is #3306 in
+        # reverse and strictly worse than the bug it fixes.
+        assert out_of_scope_finding(self.VENDORED, self.SCOPE) == (
+            "lib/openzeppelin-contracts")
+
+    def test_the_nested_package_heuristic_survives_without_a_scope(self):
+        assert out_of_scope_finding(self.OURS) == "lib/nft-staking-module"
+        assert out_of_scope_finding(self.VENDORED) == "lib/openzeppelin-contracts"
+
+    def test_a_root_lib_is_still_excluded_unless_named(self):
+        assert out_of_scope_finding("lib/forge-std/src/Test.sol", self.SCOPE)
+
+    def test_a_generated_tree_is_not_resurrected_by_naming_it(self):
+        # The one exclusion an inScope entry may never override: p1's own
+        # flattened copies match an inScope entry by prefix. (#3306)
+        gen = "audit-output/p1_fingerprinting/flattened/VenoStorm.sol"
+        assert out_of_scope_finding(gen, {"inScope": [gen]}) == "audit-output"
+
+    def test_the_selector_and_the_finding_filter_agree(self, tmp_path: Path):
+        """The two rules disagreed on exactly this case while #3723's docstring
+        said they "are now one rule [...] by construction"."""
+        for rel in (self.OURS, self.VENDORED, "contracts/X/src/VenoStorm.sol",
+                    "contracts/X/lib/LibAsset.sol"):
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("contract C {}\n")
+        kept = set(select_sol_sources(tmp_path, self.SCOPE).files)
+        filtered = {
+            rel for rel in (self.OURS, self.VENDORED,
+                            "contracts/X/src/VenoStorm.sol",
+                            "contracts/X/lib/LibAsset.sol")
+            if not out_of_scope_finding(rel, self.SCOPE)
+        }
+        assert {Path(k).as_posix() for k in kept} == filtered
+        assert Path(self.OURS).as_posix() in filtered
+        assert Path(self.VENDORED).as_posix() not in filtered

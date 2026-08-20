@@ -215,11 +215,14 @@ class TestDefaultComparator:
 
 class TestIdenticalProfiles:
     def test_identical_evm_evm(self):
+        # This used to assert the defect: a self-comparison returned
+        # "low cross-chain semantic risk". Zero mismatches from one profile
+        # compared with itself is guaranteed, not measured. (#3697)
         evm = get_framework_profile("evm")
         inp = VmSemanticDiffInput(source=evm, dest=evm)
         report = build_vm_semantic_diff(inp)
         assert report.mismatches == []
-        assert "low" in report.riskSummary.lower() or "no mismatch" in report.riskSummary.lower()
+        assert report.riskSummary.startswith("unknown:")
 
     def test_identical_soroban_soroban(self):
         sor = get_framework_profile("soroban")
@@ -450,9 +453,20 @@ class TestMarkdownRendering:
         assert "require_auth()" in md
 
     def test_render_no_mismatches_says_so(self):
-        r = VmSemanticDiffReport()
+        # A report that actually compared two profiles and found nothing still
+        # says so. An EMPTY report used to render the same line, which is the
+        # defect the sibling test below pins. (#3697)
+        r = VmSemanticDiffReport(
+            source=ChainSemanticProfile(chain="A", authModel="msg.sender"),
+            dest=ChainSemanticProfile(chain="B", authModel="msg.sender"),
+        )
         md = _render_markdown(r)
         assert "No semantic mismatches detected" in md
+
+    def test_render_empty_report_is_unknown_not_clean(self):
+        md = _render_markdown(VmSemanticDiffReport())
+        assert "No semantic mismatches detected" not in md
+        assert "unknown:" in md
 
     def test_render_with_mismatches_has_table(self):
         r = VmSemanticDiffReport(
@@ -754,3 +768,66 @@ def test_soroban_upgrade_model_matches_pack_detector_pattern():
     p = get_framework_profile("soroban")
     assert p is not None
     assert _UPGRADE.search(p.upgradeModel) is not None
+
+
+# ── #3697: an unearned "low risk" from a self-comparison ─────────────
+
+
+class TestSelfComparisonIsUnknownNotLow:
+    """A diff of a profile against itself cannot yield a risk verdict.
+
+    Reported on an ERC-4337 EntryPoint audit: `vm_semantic_diff` was called
+    with source "ethereum" and dest "arbitrum". Both alias to the one `evm`
+    profile, so all eleven fields matched, the mismatch list was empty, and the
+    tool reported "No mismatches detected: low cross-chain semantic risk".
+    Nothing had been compared. (#3697)
+    """
+
+    def test_evm_to_evm_by_name_is_unknown(self):
+        report = build_vm_semantic_diff_from_names("ethereum", "arbitrum")
+        assert report.mismatches == []
+        assert report.riskSummary.startswith("unknown:")
+        assert "low cross-chain semantic risk" not in (
+            report.riskSummary.split("NOT")[0]
+        )
+
+    def test_unknown_summary_names_both_requested_chains(self):
+        report = build_vm_semantic_diff_from_names("ethereum", "arbitrum")
+        assert "'ethereum'" in report.riskSummary
+        assert "'arbitrum'" in report.riskSummary
+        # and which profiles exist at all, so the reader can tell whether this
+        # tool can ever be non-vacuous for the pair they care about
+        for name in list_framework_profiles():
+            assert name in report.riskSummary
+
+    def test_empty_profiles_are_unknown_not_low(self):
+        inp = VmSemanticDiffInput(
+            source=ChainSemanticProfile(),
+            dest=ChainSemanticProfile(),
+        )
+        report = build_vm_semantic_diff(inp)
+        assert report.riskSummary.startswith("unknown:")
+        assert "had nothing to assess" in report.riskSummary
+
+    def test_markdown_does_not_claim_no_mismatches_detected(self):
+        report = build_vm_semantic_diff_from_names("ethereum", "arbitrum")
+        md = _render_markdown(report)
+        assert "No semantic mismatches detected." not in md
+        assert "unknown:" in md
+
+    def test_real_cross_vm_pair_still_gets_a_verdict(self):
+        # The guard must not swallow a diff that did compare two profiles.
+        report = build_vm_semantic_diff_from_names("evm", "soroban")
+        assert report.mismatches
+        assert not report.riskSummary.startswith("unknown:")
+
+    def test_matching_distinct_profiles_report_what_was_compared(self):
+        # Two different chains whose compared fields agree is a real (if thin)
+        # result, so it keeps a low-risk verdict — but it must say how many
+        # categories carried data on both sides.
+        src = ChainSemanticProfile(chain="A", authModel="msg.sender")
+        dst = ChainSemanticProfile(chain="B", authModel="msg.sender")
+        report = build_vm_semantic_diff(VmSemanticDiffInput(source=src, dest=dst))
+        assert report.mismatches == []
+        assert "1 category(ies)" in report.riskSummary
+        assert "low cross-chain semantic risk" in report.riskSummary

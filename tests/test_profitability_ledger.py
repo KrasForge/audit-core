@@ -896,6 +896,117 @@ class TestUndeterminedRowsAreNotFlaggedAsProfitable:
         assert "Undetermined:** 1" in md
 
 
+class TestADefaultsOnlyRowIsUndeterminedNotProfitable:
+    """A protocol-level row built entirely on this module's own defaults must
+    not be flagged as a profitable attack. (#3771)
+
+    #3690 introduced `determined` and wired it into `PerCandidateEstimator`
+    only, so the four protocol-level estimators kept the dataclass default
+    `determined = True`. On a live ERC-4337 run the ledger's headline was
+    `flaggedCount: 1` from the direct-custody row: `attackProfit: 3000.0` off
+    `custodiedValueSource: "default"`, `attackCost: 29.7` off the default gas
+    units / gas price / ETH price, `confidence: "low"`, and a coverage
+    limitation saying nothing had been measured. The flag was decided by the
+    constants at the top of this module -- $3,000 profit clears $29.70 cost at
+    any safety factor -- so it fired on every target that never supplied a
+    value at risk, and p7 reads it as the likelihood axis. The run's own
+    Phase 5 had proved the opposite conclusion inductively.
+    """
+
+    def test_the_direct_custody_row_off_pure_defaults_is_undetermined(self):
+        res = run_profitability_ledger(_VALUE_FLOW, None, {}, skip_tools=True)
+        row = res["entries"][0]
+        assert row["inputs"]["custodiedValueSource"] == "default"
+        assert row["determined"] is False
+        assert row["flagged"] is False
+        assert res["flaggedCount"] == 0
+        assert res["undeterminedCount"] == 1
+
+    def test_a_partially_configured_economics_block_does_not_restore_the_flag(self):
+        # The gas side being configured says nothing about the value at risk,
+        # and the value at risk is what `flagged` claims was cleared.
+        res = run_profitability_ledger(
+            _VALUE_FLOW, None,
+            {"economics": {"gasUnits": 200_000, "gasPriceGwei": 0.1,
+                           "ethPriceUsd": 1_886.0}},
+            skip_tools=True)
+        row = res["entries"][0]
+        assert row["inputs"]["custodiedValueSource"] == "default"
+        assert row["determined"] is False
+        assert row["flagged"] is False
+
+    def test_a_configured_custodied_value_is_still_determined_and_flags(self):
+        # The fix must narrow nothing but the unquantified case: a real value
+        # at risk still prices, and still flags when it clears the cost.
+        res = run_profitability_ledger(_VALUE_FLOW, None, _CONFIG,
+                                       skip_tools=True)
+        row = res["entries"][0]
+        assert row["inputs"]["custodiedValueSource"] != "default"
+        assert row["determined"] is True
+        assert row["flagged"] is True
+        assert res["flaggedCount"] == 1
+
+    def test_a_trusted_set_with_no_params_is_undetermined(self):
+        # Same shape in the second copy: an actor-detected trusted set prices a
+        # default value at risk against a default per-member cost.
+        cfg = {"threatModel": {"actors": [
+            {"name": "oracle-committee", "type": "oracle"}]}}
+        res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+        row = _cost_rows(res)[0]
+        assert row["inputs"]["valueAtRiskSource"] == "default"
+        assert row["determined"] is False
+        assert row["flagged"] is False
+
+    def test_a_parameterised_trusted_set_still_flags(self):
+        res = run_profitability_ledger(None, None, _UNDER_BUDGETED,
+                                       skip_tools=True)
+        row = _cost_rows(res)[0]
+        assert row["determined"] is True
+        assert row["flagged"] is True
+
+    def test_an_optimistic_oracle_with_no_params_is_undetermined(self):
+        # Third copy. The default $100k settled value against the default $500
+        # bond flags by construction; the row must still SURFACE (unknown is
+        # not clean), it must not claim a measurement.
+        res = run_profitability_ledger(
+            None, {"unusualPatterns": ["assertTruth / settleAssertion (UMA)"]},
+            {}, skip_tools=True)
+        row = next(e for e in res["entries"] if "optimistic-oracle" in e["assumption"])
+        assert row["inputs"]["valueSettledSource"] == "default"
+        assert row["determined"] is False
+        assert row["flagged"] is False
+        assert res["undeterminedCount"] >= 1
+
+    def test_an_optimistic_oracle_with_a_configured_value_still_flags(self):
+        res = run_profitability_ledger(
+            None, None,
+            {"economics": {"optimisticOracle": {
+                "bondUsd": 500.0, "valueSettledUsd": 2_000_000.0}}},
+            skip_tools=True)
+        row = next(e for e in res["entries"] if "optimistic-oracle" in e["assumption"])
+        assert row["determined"] is True
+        assert row["flagged"] is True
+
+    def test_a_bribery_row_off_a_default_treasury_is_undetermined(self):
+        # Fourth copy. The vote-acquisition cost is priced from config; the
+        # extractable value is the default.
+        res = run_profitability_ledger(
+            None, None,
+            {"economics": {"governance": {
+                "votesToQuorum": 1_000, "tokenPriceUsd": 1.0}}},
+            skip_tools=True)
+        row = _bribery_row(res)
+        assert row["inputs"]["extractableValueSource"] == "default"
+        assert row["determined"] is False
+        assert row["flagged"] is False
+
+    def test_notes_report_the_defaults_only_ledger_as_saying_nothing(self):
+        res = run_profitability_ledger(_VALUE_FLOW, None, {}, skip_tools=True)
+        assert "UNDETERMINED" in res["notes"]
+        # "no rows flagged" would be a measured all-clear nobody performed.
+        assert "no rows flagged among" not in res["notes"]
+
+
 class TestAnUnavailableFlashLoanIsNotPriced:
     """#3760 — the direct-custody drain charged `value * feeBps` even when the
     scope's economics block declared `flashLoanAvailable: false`.

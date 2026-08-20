@@ -34,15 +34,20 @@ from audit_core.models import (
     TransferSite,
     UpgradeCheck,
 )
+from audit_core.phases.p0_scoping.scope_recon import is_npm_scope_dir
 from audit_core.review_routing import lane_routing_block
 from audit_core.runner import (
     log,
     run,
-    run_slither_json,
     save_raw,
-    slither_compile_flags,
     tool_skip_reason,
     which,
+)
+from audit_core.slither_multiroot import sweep_slither
+from audit_core.sol_scope import (
+    names_a_path,
+    path_matches_scope_entry,
+    scope_path_needles,
 )
 
 PHASE = "4A"
@@ -84,28 +89,76 @@ _SOL_EXCLUDE_DIRS: frozenset[str] = frozenset({
 })
 
 
-def _is_excluded_sol(path: Path, repo: Path) -> bool:
-    """True when *path* is a test/mock/vendored ``.sol`` file to be skipped. (#2443)"""
+def _out_of_scope_sol(rel_posix: str, scope: dict | None) -> bool:
+    """Whether the ENGAGEMENT's own scope excludes *rel_posix*.
+
+    4A walked `contracts/` under a directory-name heuristic alone and never
+    consulted the scope Phase 0 established and the client signed off, so its
+    file set could disagree with that scope and nothing surfaced the
+    disagreement: on the target that reported this, 45 files against
+    scope.json's 31, the 14 extra being stock OpenZeppelin vendored under an
+    npm scope directory. Every 4A.1/4A.2/4A.5 row is a line a human then reads,
+    so the cost is a reviewer sent into upstream library code. 4B has resolved
+    from ``scope["inScope"]`` since #2376; 4A was handed the same ``scope``
+    dict and used it only to choose the Soroban-vs-EVM code path.
+
+    ``inScope``/``outOfScope`` are untrusted upstream input, so both go through
+    the shared readers rather than a fresh substring test: `scope_path_needles`
+    takes only the leading path token of an annotated entry, and
+    `path_matches_scope_entry` anchors on segment boundaries (#3723). The
+    "not listed in inScope" rule fires only off a list that actually names
+    paths (`names_a_path`), because an inScope written as prose would otherwise
+    drop every file and blank the review rather than narrow it. (#3773)
+    """
+    if not isinstance(scope, dict):
+        return False
+    out_scope = scope_path_needles(scope.get("outOfScope"))
+    if any(path_matches_scope_entry(o, rel_posix) for o in out_scope):
+        return True
+    in_scope = scope_path_needles(scope.get("inScope"))
+    if not any(names_a_path(entry) for entry in in_scope):
+        return False
+    return not any(path_matches_scope_entry(s, rel_posix) for s in in_scope)
+
+
+def _is_excluded_sol(path: Path, repo: Path, scope: dict | None = None) -> bool:
+    """True when *path* is a test/mock/vendored ``.sol`` file to be skipped. (#2443)
+
+    Also drops what the engagement's *scope* excludes, when one is passed
+    (#3773), and any file under an npm scope directory: `_SOL_EXCLUDE_DIRS` is
+    a set of literal directory NAMES knowing only the `lib`/`node_modules`
+    conventions, while an npm scope is a SHAPE (`@openzeppelin/`,
+    `@layerzerolabs/`) that no fixed set can hold. That is the default layout
+    of every explorer-sourced engagement, whose source unpacks under its own
+    import paths. Same defect, same predicate as the p0 scope selector. (#3697)
+    """
     try:
         parts = path.relative_to(repo).parts
     except ValueError:
         parts = path.parts
     for seg in parts[:-1]:                       # directory segments only
-        if seg.lower() in _SOL_EXCLUDE_DIRS:
+        if seg.lower() in _SOL_EXCLUDE_DIRS or is_npm_scope_dir(seg):
             return True
+    if _out_of_scope_sol("/".join(parts), scope):
+        return True
     name = path.name.lower()
     if "mock" in name:
         return True
     return name.endswith((".t.sol", ".spec.sol")) or ".test." in name
 
 
-def _sol_files(repo: Path, dirs: list[Path]) -> list[Path]:
-    """Sorted non-test/mock ``.sol`` files under *dirs*, deduped. (#2443)"""
+def _sol_files(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[Path]:
+    """Sorted non-test/mock, in-scope ``.sol`` files under *dirs*, deduped.
+
+    (#2443; *scope* since #3773)
+    """
     seen: set[Path] = set()
     files: list[Path] = []
     for d in dirs:
         for f in sorted(d.rglob("*.sol")):
-            if f in seen or _is_excluded_sol(f, repo):
+            if f in seen or _is_excluded_sol(f, repo, scope):
                 continue
             seen.add(f)
             files.append(f)
@@ -119,6 +172,12 @@ def _rg_sol_globs() -> list[str]:
     (default) rg path and the fallback see one file set; the filename markers are
     applied by the shared ``_is_excluded_sol`` post-filter on the parsed hits so
     there is exactly one place that decides what counts as a source. (#2443)
+
+    The npm-scope shape (#3697) and the engagement scope (#3773) stay in that
+    post-filter for the same reason: expressing them as globs would need a
+    second, looser spelling of each rule (``!**/@*/**`` also excludes a
+    directory named ``@``), and two spellings of one rule is how the rg and
+    fallback paths came to disagree in the first place.
     """
     args = ["--glob", "*.sol"]
     for seg in sorted(_SOL_EXCLUDE_DIRS):
@@ -126,7 +185,9 @@ def _rg_sol_globs() -> list[str]:
     return args
 
 
-def _log_if_no_sol_sources(repo: Path, dirs: list[Path], what: str) -> None:
+def _log_if_no_sol_sources(
+    repo: Path, dirs: list[Path], what: str, scope: dict | None = None,
+) -> None:
     """Log when a scan read no sources, so empty is not mistaken for clean.
 
     4A.1/4A.2/4A.5 each return a plain list with no ``skippedReason`` field to
@@ -135,7 +196,7 @@ def _log_if_no_sol_sources(repo: Path, dirs: list[Path], what: str) -> None:
     result is already empty, so the extra walk costs nothing on a real scan.
     (#2443)
     """
-    if not _sol_files(repo, dirs):
+    if not _sol_files(repo, dirs, scope):
         _log(
             f"no Solidity sources found under {[str(d) for d in dirs]}, so "
             f"{what} read no files (empty result is 'not scanned', not 'clean')"
@@ -404,12 +465,12 @@ def scan_transfer_sites(
 
     dirs = _sol_dirs(repo)
     if not skip_tools and which("rg"):
-        sites = _scan_transfer_rg(repo, dirs)
+        sites = _scan_transfer_rg(repo, dirs, scope)
     else:
-        sites = _scan_transfer_py(repo, dirs)
+        sites = _scan_transfer_py(repo, dirs, scope)
 
     if not sites:
-        _log_if_no_sol_sources(repo, dirs, "transfer-site scan")
+        _log_if_no_sol_sources(repo, dirs, "transfer-site scan", scope)
     _log(f"found {len(sites)} transfer sites")
     return sites
 
@@ -473,7 +534,9 @@ def _rg_failed(returncode: int, pattern: str) -> bool:
     return False
 
 
-def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
+def _scan_transfer_rg(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[TransferSite]:
     """Use ripgrep for fast multi-pattern scan."""
     sites: list[TransferSite] = []
     stripped: dict[Path, list[str] | None] = {}
@@ -500,7 +563,7 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
                 continue
             # Same test/mock/vendor exclusion the Python walker applies, so both
             # paths agree on what counts as a source file. (#2443)
-            if _is_excluded_sol(repo / parsed.file, repo):
+            if _is_excluded_sol(repo / parsed.file, repo, scope):
                 continue
             # Drop hits that live only inside a comment — the auth/value paths
             # are otherwise comment-stripped and must agree (#1918). Re-check
@@ -572,12 +635,14 @@ def _parse_rg_line(
     )
 
 
-def _scan_transfer_py(repo: Path, dirs: list[Path]) -> list[TransferSite]:
+def _scan_transfer_py(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[TransferSite]:
     """Pure-Python fallback when rg is unavailable."""
     sites: list[TransferSite] = []
     compiled = [(re.compile(p), t) for p, t in _TRANSFER_PATTERNS]
     func_re = re.compile(r"function\s+(\w+)\s*\(")
-    for sol in _sol_files(repo, dirs):
+    for sol in _sol_files(repo, dirs, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -756,13 +821,13 @@ def extract_auth_surface(
     dirs = _sol_dirs(repo)
 
     if not skip_tools and which("slither"):
-        entries = _auth_slither(repo, dirs)
+        entries = _auth_slither(repo, dirs, scope)
 
     if not entries:
-        entries = _auth_py(repo, dirs)
+        entries = _auth_py(repo, dirs, scope)
 
     if not entries:
-        _log_if_no_sol_sources(repo, dirs, "auth-surface extraction")
+        _log_if_no_sol_sources(repo, dirs, "auth-surface extraction", scope)
     _log(f"found {len(entries)} auth-gated functions")
     return entries
 
@@ -901,62 +966,96 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
     return entries
 
 
-def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
-    """Use ``slither . --print vars-and-auth`` for precise extraction."""
-    # The report goes to a file rather than to stdout: ``--json -`` makes
-    # slither route its diagnostics into the JSON payload, so a run that dies
-    # before emitting it leaves nothing on either stream. (#3311)
-    result, raw_json = run_slither_json(
-        ["slither", ".", "--print", "vars-and-auth",
-         *slither_compile_flags(repo)],
-        repo,
-        output_dir=None,
-        raw_name="slither-vars-and-auth",
-        timeout=120,
+def _auth_slither(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[AuthEntry]:
+    """Use ``slither . --print vars-and-auth`` for precise extraction.
+
+    slither is pointed at the whole project, so its elements are filtered
+    through the same ``_is_excluded_sol`` the walkers and the rg paths apply
+    (#2443) — without it 4A.2 was the one path in 4A that reported test, mock,
+    vendored and out-of-scope functions, and it is the *preferred* path
+    whenever slither is installed, so the artefact a reviewer reads carried
+    them on exactly the runs the fallback would have dropped them. (#3773)
+    """
+    # Once per Solidity project root, not once per repo. `slither .` with
+    # cwd=repo is a single compilation unit and a staged multi-project target
+    # has none: on the 26-root explorer-export target that reported this,
+    # crytic-compile found no build system at the repo root, slither exited
+    # non-zero and this returned [] — so 4A.2, which the docstring calls the
+    # PREFERRED auth-extraction path whenever slither is installed, silently
+    # handed the whole job back to the regex fallback with nothing recording
+    # that it had. Per root, with the per-file fallback inside a root that
+    # compiles nothing. (#3774)
+    sweep = sweep_slither(
+        repo, ["--print", "vars-and-auth"],
+        json_raw_name="slither-vars-and-auth", timeout=120,
     )
-    if result.returncode != 0 or not raw_json:
-        return []
-    try:
-        data = json.loads(raw_json)
-    except json.JSONDecodeError:
+    if sweep.coverageLimitation:
+        _log(f"4A.2 vars-and-auth: {sweep.coverageLimitation}")
+    if not sweep.produced:
         return []
 
     entries: list[AuthEntry] = []
-    for printer in data.get("results", {}).get("printers", []):
-        for elem in printer.get("additional_fields", {}).get("elements", []):
-            if not isinstance(elem, dict):
-                continue
-            func = elem.get("name", "")
-            mods = [
-                m.get("name", "") for m in elem.get("modifiers", [])
-                if isinstance(m, dict)
-            ]
-            svars = [
-                v.get("name", "") for v in elem.get("state_variables_written", [])
-                if isinstance(v, dict)
-            ]
-            src = elem.get("source_mapping", {})
-            fname = src.get("filename_relative", "") if isinstance(src, dict) else ""
-            if not func:
-                continue
-            if mods:
-                # Guarded function — always surfaced with its modifier(s).
-                entries.append(AuthEntry(
-                    file=fname, function=func,
-                    modifiers=mods, stateVarsWritten=svars,
-                ))
-                continue
-            # No modifier: surface as an unguarded writer *only* when it truly
-            # writes state and is externally reachable — mirroring the EVM
-            # ``_scan_unguarded_writers`` gate so a view/getter that writes
-            # nothing does not flood 4B.4's ``unguardedStateWriters``. (#1918)
-            visibility = str(elem.get("visibility") or "").lower()
-            externally_reachable = visibility in ("", "public", "external")
-            if svars and externally_reachable:
-                entries.append(AuthEntry(
-                    file=fname, function=func,
-                    modifiers=[], stateVarsWritten=svars,
-                ))
+    seen: set[tuple[str, str]] = set()
+    for unit in sweep.units:
+        try:
+            data = json.loads(unit.jsonText or "{}")
+        except json.JSONDecodeError:
+            continue
+        for printer in data.get("results", {}).get("printers", []):
+            for elem in printer.get("additional_fields", {}).get("elements", []):
+                if not isinstance(elem, dict):
+                    continue
+                func = elem.get("name", "")
+                mods = [
+                    m.get("name", "") for m in elem.get("modifiers", [])
+                    if isinstance(m, dict)
+                ]
+                svars = [
+                    v.get("name", "")
+                    for v in elem.get("state_variables_written", [])
+                    if isinstance(v, dict)
+                ]
+                src = elem.get("source_mapping", {})
+                # slither reports the path relative to the root it ran from;
+                # `_is_excluded_sol` and every reviewer resolve it against the
+                # repo, and `contracts/core/Vault.sol` exists under several of
+                # the 26 roots. Anchor before either is asked. (#3774)
+                fname = unit.anchor(
+                    src.get("filename_relative", "")
+                    if isinstance(src, dict) else ""
+                )
+                if not func:
+                    continue
+                if fname and _is_excluded_sol(repo / fname, repo, scope):
+                    continue
+                # A per-file unit inlines its imports, so a base contract's
+                # functions are printed by every unit that imports it.
+                key = (fname, func)
+                if key in seen:
+                    continue
+                if mods:
+                    # Guarded function — always surfaced with its modifier(s).
+                    seen.add(key)
+                    entries.append(AuthEntry(
+                        file=fname, function=func,
+                        modifiers=mods, stateVarsWritten=svars,
+                    ))
+                    continue
+                # No modifier: surface as an unguarded writer *only* when it
+                # truly writes state and is externally reachable — mirroring the
+                # EVM ``_scan_unguarded_writers`` gate so a view/getter that
+                # writes nothing does not flood 4B.4's
+                # ``unguardedStateWriters``. (#1918)
+                visibility = str(elem.get("visibility") or "").lower()
+                externally_reachable = visibility in ("", "public", "external")
+                if svars and externally_reachable:
+                    seen.add(key)
+                    entries.append(AuthEntry(
+                        file=fname, function=func,
+                        modifiers=[], stateVarsWritten=svars,
+                    ))
     return entries
 
 
@@ -1215,7 +1314,9 @@ def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
     return out
 
 
-def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
+def _auth_py(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[AuthEntry]:
     """Pure-Python fallback for 4A.2 auth-surface extraction.
 
     Emits both halves of the auth surface so 4B can tell them apart:
@@ -1227,7 +1328,7 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
         pure functions are never flagged unguarded.
     """
     entries: list[AuthEntry] = []
-    for sol in _sol_files(repo, dirs):
+    for sol in _sol_files(repo, dirs, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -1521,7 +1622,7 @@ def check_upgradeability(
             ))
 
     # 2-step role check + Graph Analysis
-    checks.append(_two_step_role_check(repo, ga))
+    checks.append(_two_step_role_check(repo, ga, scope))
     checks.append(_graph_analysis_upgrade_check(ga))
 
     _log(f"completed {len(checks)} upgrade checks")
@@ -1707,19 +1808,30 @@ def _slither_upgrade_check(
     """
     findings: list[str] = []
 
-    # Slither upgrade-pattern detectors.
-    result = run(
-        ["slither", ".", "--detect",
-         "uninitialized-state,incorrect-modifier,suicidal,unimplemented-functions",
-         *slither_compile_flags(repo)],
-        cwd=repo,
+    # Slither upgrade-pattern detectors, once per Solidity project root. One
+    # `slither .` from cwd=repo is a single compilation unit; the 26-root
+    # explorer-export target that reported this has none, so the run exited
+    # non-zero having compiled nothing and the whole 4A.4 upgrade check was
+    # "inconclusive" for a reason that had nothing to do with the target's
+    # upgrade model. (#3774)
+    sweep = sweep_slither(
+        repo,
+        ["--detect",
+         "uninitialized-state,incorrect-modifier,suicidal,unimplemented-functions"],
         timeout=120,
     )
-    slither_errored = _slither_run_errored(result)
+    slither_errored = not sweep.produced
     if slither_errored:
-        findings.append("slither detector run did not execute, so the result is inconclusive")
+        findings.append(
+            "slither detector run did not execute in any project root, so the "
+            "result is inconclusive"
+        )
     else:
-        _collect_slither_lines(result.stdout, findings, result.stderr)
+        for unit in sweep.units:
+            _collect_slither_lines(unit.stdout, findings, unit.stderr)
+        if sweep.coverageLimitation:
+            findings.append(f"slither coverage: {sweep.coverageLimitation}")
+    detect_rc = 0 if sweep.produced else 1
 
     # slither-check-upgradeability needs a ContractName; skip cleanly if none.
     if contract:
@@ -1745,7 +1857,7 @@ def _slither_upgrade_check(
         upgrade_passed = False  # skipped is not passed
 
     # passed only when both analyses genuinely executed and were clean.
-    passed = (not slither_errored) and result.returncode == 0 and upgrade_passed
+    passed = (not slither_errored) and detect_rc == 0 and upgrade_passed
 
     return UpgradeCheck(
         tool="slither-upgrade-patterns",
@@ -1899,10 +2011,12 @@ def _gas_context_patterns(text: str, rel: str) -> list[GasPattern]:
     return out
 
 
-def _gas_context_files(repo: Path, dirs: list[Path]) -> list[GasPattern]:
+def _gas_context_files(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[GasPattern]:
     """``_gas_context_patterns`` over the same ``.sol`` set both 4A.5 paths use."""
     out: list[GasPattern] = []
-    for sol in _sol_files(repo, dirs):
+    for sol in _sol_files(repo, dirs, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -1951,12 +2065,12 @@ def scan_gas_patterns(
 
     dirs = _sol_dirs(repo)
     if not skip_tools and which("rg"):
-        patterns = _gas_rg(repo, dirs)
+        patterns = _gas_rg(repo, dirs, scope)
     else:
-        patterns = _gas_py(repo, dirs)
+        patterns = _gas_py(repo, dirs, scope)
 
     if not patterns:
-        _log_if_no_sol_sources(repo, dirs, "gas/DoS pattern scan")
+        _log_if_no_sol_sources(repo, dirs, "gas/DoS pattern scan", scope)
     _log(f"found {len(patterns)} gas/DoS patterns")
     return patterns
 
@@ -1989,7 +2103,9 @@ def _gas_rs(repo: Path) -> list[GasPattern]:
     return results
 
 
-def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
+def _gas_rg(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[GasPattern]:
     results: list[GasPattern] = []
     stripped: dict[Path, list[str] | None] = {}
     for pattern, label in _GAS_PATTERNS:
@@ -2018,7 +2134,7 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
             except ValueError:
                 pass
             # Same test/mock/vendor exclusion the Python walker applies. (#2443)
-            if _is_excluded_sol(repo / fpath, repo):
+            if _is_excluded_sol(repo / fpath, repo, scope):
                 continue
             # Drop hits that live only inside a comment (keep parity with the
             # comment-stripped Python path) (#1918). The single-line strip only
@@ -2044,7 +2160,7 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
             ))
     # The two whole-file labels can't be expressed as rg line patterns; run the
     # same pass the Python path runs so both keep reporting one set. (#2414, #2416)
-    results.extend(_gas_context_files(repo, dirs))
+    results.extend(_gas_context_files(repo, dirs, scope))
     # rg's parallel walk emits in thread-completion order, so ``gasPatterns`` was
     # ordered differently on every run and differently again from the Python
     # fallback. Sort so the artifact is reproducible. (#2447, #2449)
@@ -2052,10 +2168,12 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
     return results
 
 
-def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
-    results: list[GasPattern] = _gas_context_files(repo, dirs)
+def _gas_py(
+    repo: Path, dirs: list[Path], scope: dict | None = None,
+) -> list[GasPattern]:
+    results: list[GasPattern] = _gas_context_files(repo, dirs, scope)
     compiled = [(re.compile(p), lbl) for p, lbl in _GAS_PATTERNS]
-    for sol in _sol_files(repo, dirs):
+    for sol in _sol_files(repo, dirs, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -2568,7 +2686,9 @@ _ROLE_ACCEPT_RE = re.compile(
 )
 
 
-def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
+def _two_step_role_source_fallback(
+    repo: Path, scope: dict | None = None,
+) -> UpgradeCheck:
     """Two-step role verdict from the Solidity sources, when the graph is absent.
 
     ``_two_step_role_check`` derived its verdict solely from graph-analysis, so
@@ -2579,7 +2699,7 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
     the sources instead, and when there are none to read say so via
     ``skippedReason`` rather than passing. (#2418)
     """
-    files = _sol_files(repo, _sol_dirs(repo))
+    files = _sol_files(repo, _sol_dirs(repo), scope)
     if not files:
         return UpgradeCheck(
             tool="two-step-role-scan",
@@ -2635,7 +2755,9 @@ def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
     )
 
 
-def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
+def _two_step_role_check(
+    repo: Path, ga: dict, scope: dict | None = None,
+) -> UpgradeCheck:
     """Explicit capability scan for two-step roles to prevent admin key migration fat-finger errors."""
     findings = []
     passed = True
@@ -2656,7 +2778,7 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     # No graph facts to reason over — fall back to the sources rather than
     # reporting an unperformed check as a pass. (#2418)
     if not entries:
-        return _two_step_role_source_fallback(repo)
+        return _two_step_role_source_fallback(repo, scope)
 
     has_transfer = False
     has_accept = False

@@ -230,6 +230,64 @@ class TestMasksSecrets:
         assert "discord.com/api/webhooks/" in out  # host kept
         assert MASK in out
 
+    def test_certora_prover_anonymous_key(self):
+        """A Certora job URL's ``anonymousKey`` is a bearer credential.
+
+        It read as an ordinary parameter to every rule: the generic
+        ``key=value`` rule fires only on a listed stem (``api_key``,
+        ``access_key``, bare ``token``, ...) and ``anonymousKey`` is none of
+        them, so ``contains_secret`` called the string clean and a fail-closed
+        publish gate passed it through. Phase 5 inlines this URL verbatim into
+        ``test-results.json`` for every Certora run, and anyone holding it can
+        read that job's sources, spec and counterexamples.
+        """
+        token = "abcd1234ABCD5678efgh9012IJKL3456mnop7890"
+        url = (
+            "https://prover.certora.com/output/7039446/"
+            f"7e94ac770ff240b8a6edfda1ea5608ac?anonymousKey={token}"
+        )
+        out = redact(url)
+        assert token not in out
+        assert MASK in out
+        assert contains_secret(url)
+        # Structure kept, so a report can still cite the job.
+        assert "prover.certora.com/output/7039446/" in out
+        assert "anonymousKey=" in out
+
+    def test_certora_anonymous_key_masked_inside_code_block(self):
+        """The rule is not the ``key=value`` heuristic, which fences suppress.
+
+        A report quotes an artefact's JSON inside a fenced block, which is
+        exactly where the assignment heuristic is turned off — so a rule that
+        relied on it would leak the token in the deliverable while masking it
+        in prose.
+        """
+        token = "abcd1234ABCD5678efgh9012IJKL3456mnop7890"
+        text = (
+            "```json\n"
+            '  "job": "https://prover.certora.com/output/1/2'
+            f'?anonymousKey={token}"\n'
+            "```"
+        )
+        out = redact(text)
+        assert token not in out
+        assert MASK in out
+
+    def test_certora_anonymous_key_json_field(self):
+        # The same credential as a JSON field, the shape Certora's own job
+        # cache uses; the closing quote survives so the JSON stays parseable.
+        token = "0123456789abcdef0123456789abcdef01234567"
+        out = redact(f'  "anonymousKey": "{token}",')
+        assert token not in out
+        assert MASK in out
+        assert out.endswith('",')
+
+    def test_short_anonymous_key_value_untouched(self):
+        # The rule needs a 16+ char opaque token: a boolean or a short flag
+        # named `anonymousKey` is not a credential.
+        for text in ("anonymousKey=true", "anonymous_key: none"):
+            assert redact(text) == text, text
+
     def test_google_api_key(self):
         key = "AIza" + "0aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uVwX"  # AIza + 35 = 39 total
         assert len(key) == 39
@@ -680,3 +738,157 @@ class TestALabelledDigestIsNotAKey:
                 f"key is {self.PIN}.")
         assert "[REDACTED]" in str(redact(text))
         assert self.PIN not in str(redact(text))
+
+
+class TestBareTokenBeforeANumericValueIsAMeasurement:
+    """The credential-value rule masked ``payment token: <wei amount>``.
+
+    A bare ``token`` is a credential keyword (``token: <opaque secret>`` in a
+    config still masks — see ``test_a_bare_token_assignment_in_config_is_still
+    _masked``), but "token" is also the DeFi word for an ERC-20, and a wei
+    measurement right after it (``payment token: 4800000000000000``) has the same
+    ``token<sep><value>`` shape. A purely NUMERIC value carries no entropy and
+    cannot be a credential, so the replacer exempts a digits-and-separators value
+    after a bare ``token`` — and ONLY there. (bare-token ``payment token: <wei>``
+    regression)
+    """
+
+    WEI = "4800000000000000"
+
+    def test_payment_token_wei_survives(self):
+        # The reported symptom, verbatim: a wei amount must not be masked.
+        assert str(redact(f"payment token: {self.WEI}")) == f"payment token: {self.WEI}"
+
+    def test_bare_token_before_a_number_survives(self):
+        for text in (
+            f"the token: {self.WEI}",
+            "TCGV token count: 5632000000000000000000",  # 'token' not adjacent to ':'
+            "reward token = 1000000000000000000",
+            "token: 1_000_000_000_000",  # numeric literal with separators
+        ):
+            assert str(redact(text)) == text, text
+
+    def test_a_bare_token_before_an_OPAQUE_value_still_masks(self):
+        # The exemption is numeric-only: a config credential must still be caught.
+        for text, secret in (
+            ("token: s3cr3t-value-here", "s3cr3t-value-here"),
+            ("token=ghp_abcdefghijklmnopqrstuvwx", "ghp_abcdefghijklmnopqrstuvwx"),
+        ):
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert secret not in out, text
+
+    def test_a_qualified_secret_with_a_numeric_value_still_masks(self):
+        # The numeric exemption is scoped to the bare ``token`` keyword only.
+        for text, secret in (
+            ("password: 483920184756", "483920184756"),
+            ("auth_token = 998877665544", "998877665544"),
+        ):
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert secret not in out, text
+
+    def test_the_real_secret_shapes_are_untouched(self):
+        privkey = "ab" * 32
+        checks = (
+            ("bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJhbGci"),
+            (f"the key is {privkey}", privkey),
+            ("rpc https://mainnet.infura.io/v3/0123456789abcdef0123", "0123456789abcdef0123"),
+        )
+        for text, secret in checks:
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert secret not in out, text
+
+
+class TestBareTokenBeforeAnIdentifierIsAName:
+    """The credential-value rule masked ``"token": "depositToken"``.
+
+    Third leg of the same false positive: a bare ``token`` keyword in front of
+    a Solidity DECLARATION was exempted by ``_DECL_TYPE_RE`` (#3274) and in
+    front of a wei MEASUREMENT by the numeric exemption, but in front of an
+    ordinary identifier it still masked. The p8 approvals table records
+    ``{"token": "depositToken", "spender": "address(venoStorm)"}`` — metadata
+    naming which ERC-20 state variable a low-risk-approval finding is about —
+    and the guard destroyed it, leaving a finding that cannot say what it is
+    about. The exemption is word-structure-based, so an opaque credential of
+    the same character class still masks. (Veno/Fulcrom p8 disclosure gate)
+    """
+
+    APPROVAL_ROW = '"token": "depositToken",'
+
+    def test_the_reported_row_survives(self):
+        assert str(redact(self.APPROVAL_ROW)) == self.APPROVAL_ROW
+        assert contains_secret(self.APPROVAL_ROW) is False
+
+    def test_bare_token_before_an_identifier_survives(self):
+        for text in (
+            '"token": "depositToken",',
+            "token: stakingToken",
+            "token = venoStorm",
+            'token: "IERC20Token"',
+            "token: _depositToken",
+            "token: DEPOSIT_TOKEN",
+            "token: lpToken0",
+        ):
+            assert str(redact(text)) == text, text
+
+    def test_a_bare_token_before_an_OPAQUE_value_still_masks(self):
+        # The exemption reads word structure, not the character class: these are
+        # the same [A-Za-z0-9_] alphabet and must still be caught.
+        for text, secret in (
+            ('"token": "sk_live_abc123XYZ789secretvalue"', "sk_live_abc123XYZ789secretvalue"),
+            ('"token": "abc123XYZ789secretvalue"', "abc123XYZ789secretvalue"),
+            ("token: dGhpc2lzYXNlY3JldA", "dGhpc2lzYXNlY3JldA"),
+            ("token: abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),
+        ):
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert secret not in out, text
+
+    def test_a_qualified_secret_with_an_identifier_value_still_masks(self):
+        # The exemption is scoped to the BARE ``token`` keyword, as the numeric
+        # one is: a value that looks like a name is still a secret under a
+        # keyword that can only mean a credential.
+        for text, secret in (
+            ('"auth_token": "depositToken"', "depositToken"),
+            ('"access-token": "someOpaqueIdentifier"', "someOpaqueIdentifier"),
+            ("password: correctHorseBattery", "correctHorseBattery"),
+        ):
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert secret not in out, text
+
+
+class TestQualifiedTokenStemsAreCredentials:
+    """``api_token=<secret>`` matched no rule at all and leaked verbatim.
+
+    The bare ``token`` alternative rejects a preceding word character (so
+    ``inputToken:`` is not read as a credential, #3274), and the qualified stem
+    list held only ``auth_token`` / ``access_token``. Everything between the two
+    — ``api_token``, ``bot_token``, ``refresh_token``, ``session_token`` — was
+    therefore unmatched, and because no rule fired ``contains_secret`` reported
+    the text clean and the fail-closed publish gate let it through. The added
+    stems are auth-only on purpose: a generic ``\\w+[_-]token`` would mask
+    ``reward_token`` and ``deposit_token``.
+    """
+
+    SECRET = "ABCDEFGHIJKLMNOP1234"
+
+    def test_qualified_token_credentials_are_masked(self):
+        for key in ("api_token", "api-token", "bot_token", "refresh_token",
+                    "session_token", "bearer_token", "auth_token", "access_token"):
+            text = f"{key}={self.SECRET}"
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert self.SECRET not in out, text
+            assert contains_secret(text) is True, text
+
+    def test_defi_token_fields_are_not_credentials(self):
+        # The stems are a closed auth vocabulary, not ``<word>_token``.
+        for text in (
+            '"reward_token": "depositToken"',
+            '"deposit_token": "stakingToken"',
+            "payment token: 4800000000000000",
+        ):
+            assert str(redact(text)) == text, text

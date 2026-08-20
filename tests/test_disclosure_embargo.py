@@ -215,6 +215,65 @@ def test_per_finding_track_assigned():
     assert by_id["L-01"]["safeHarbor"] == ""
 
 
+def test_engagement_level_deployed_signal_reaches_private_live():
+    # #3700: `_is_deployed` reads a per-finding `deployed` / `live` / `status`
+    # flag that NO producer in the pipeline writes, so on a real run the
+    # private-live track was unreachable: a HackenProof bounty anchored to live
+    # Cronos mainnet addresses reported all 97 findings as plain `embargoed`
+    # with no safe-harbor reference. The engagement-level signal that does
+    # exist is scope.chains[].addresses.
+    triaged = {"findings": [
+        {"id": "C-01", "severity": "Critical"},
+        {"id": "L-01", "severity": "Low"},
+    ]}
+    terms = {"disclosure": {"policy": "coordinated", "embargoDays": 90},
+             "safeHarbor": {"exists": True, "reference": "HackenProof terms"}}
+    scope = {"chains": [{
+        "name": "cronos-mainnet", "chainId": 25,
+        "addresses": {"Vault": "0xa66a0fea27fb0a6f115be2b6feca472635594672"},
+    }]}
+    res = run_disclosure_embargo(triaged, terms, scope=scope)
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    assert by_id["C-01"]["track"] == "private-live"
+    assert by_id["C-01"]["safeHarbor"] == "HackenProof terms"
+    assert by_id["L-01"]["track"] == "private-live"
+
+
+def test_engagement_deployed_signal_is_not_manufactured():
+    # The other half of #3700: the fallback must stay OFF for a pre-deployment
+    # source review, so a placeholder address, an empty chain list and an
+    # absent scope all leave the pre-#3700 tracks untouched.
+    triaged = {"findings": [{"id": "C-01", "severity": "Critical"}]}
+    terms = {"disclosure": {"policy": "coordinated", "embargoDays": 90}}
+    for scope in (
+        None,
+        {},
+        {"chains": []},
+        {"chains": [{"name": "sepolia", "addresses": {}}]},
+        {"chains": [{"name": "mainnet", "addresses": {"Vault": ""}}]},
+        {"chains": [{"name": "mainnet", "addresses": {"Vault": "n/a"}}]},
+        {"chains": [{"name": "mainnet",
+                     "addresses": {"Vault": "0x" + "0" * 40}}]},
+    ):
+        res = run_disclosure_embargo(triaged, terms, scope=scope)
+        assert res["embargoes"][0]["track"] == "embargoed", scope
+
+
+def test_explicit_scope_deployed_flag_reaches_private_live():
+    # A scope may also say it outright, incl. a non-EVM pack target whose
+    # instances are not 0x-addresses.
+    triaged = {"findings": [{"id": "C-01", "severity": "Critical"}]}
+    for scope in (
+        {"deployed": True},
+        {"target": {"live": True}},
+        {"engagement": {"onDeployedTarget": True}},
+        {"chains": [{"name": "solana-mainnet",
+                     "addresses": {"pool": "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"}}]},
+    ):
+        res = run_disclosure_embargo(triaged, scope=scope)
+        assert res["embargoes"][0]["track"] == "private-live", scope
+
+
 def test_publication_rights_enum_mapped_to_party():
     # #1212: publicationRights (auditor|client|mutual) is an enum, not a party.
     terms = {"disclosure": {"publicationRights": "mutual",

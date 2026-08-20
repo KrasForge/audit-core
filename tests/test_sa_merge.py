@@ -397,3 +397,82 @@ class TestTheProvenanceAnchorResolves:
                 f"{mod.__name__} calls process_defect_scan.scan_repo without "
                 f"output_dir, so its provenance rows point at a path that does "
                 f"not exist")
+
+
+# ── #3733: the uniform `*-scan` fold appended, so a re-run duplicated its row ──
+
+
+class TestARerunOfADetectorReplacesItsRow:
+    """A detector re-run left BOTH its rows in the artefact.
+
+    Found re-running `conservation-scan` after a mid-run fix: the artefact came
+    back with two `conservation-scan` rows, the pre-fix one (0 findings, and a
+    `coverageLimitation` asserting why the detector had been silent) sitting
+    beside the post-fix one. Every consumer that sums a tool's findings counts
+    both, and a reader looking for why the pass was quiet finds the stale
+    explanation first. `merge_runs` has replaced by tool since #3290 (CLI) and
+    #3313 (MCP), but only on the analyzer sweep -- the ~70 uniform `*-scan`
+    detectors fold through `fold_into_static_analysis`, which appends.
+    """
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text(
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\n"
+            "contract A { uint256 public x; }\n")
+        return repo
+
+    def test_the_cli_fold_replaces_rather_than_appends(self, tmp_path):
+        import argparse
+        import json
+
+        from audit_core.cli import _fold_scan_into_static_analysis
+
+        repo = self._repo(tmp_path)
+        out = tmp_path / "out"
+        args = argparse.Namespace(repo=repo, output_dir=out, markdown=False)
+        _fold_scan_into_static_analysis(args, [], "conservation-scan")
+        _fold_scan_into_static_analysis(
+            args, [], "conservation-scan", limitation="second run")
+
+        sa = json.loads(
+            (out / "p3_automated_triage" / "static-analysis.json").read_text())
+        rows = [r for r in sa["runs"] if r["tool"] == "conservation-scan"]
+        assert len(rows) == 1, [r.get("coverageLimitation") for r in rows]
+        assert rows[0]["coverageLimitation"] == "second run", rows[0]
+
+    def test_another_producers_row_still_survives(self, tmp_path):
+        import argparse
+        import json
+
+        from audit_core.cli import _fold_scan_into_static_analysis
+
+        repo = self._repo(tmp_path)
+        out = tmp_path / "out"
+        sa_path = out / "p3_automated_triage" / "static-analysis.json"
+        sa_path.parent.mkdir(parents=True)
+        sa_path.write_text(json.dumps({"runs": [
+            {"tool": "smtchecker", "command": "solc", "pathFilters": [],
+             "findings": [], "status": "ok", "error": ""}]}))
+        args = argparse.Namespace(repo=repo, output_dir=out, markdown=False)
+        _fold_scan_into_static_analysis(args, [], "conservation-scan")
+
+        tools = [r["tool"] for r in json.loads(sa_path.read_text())["runs"]]
+        assert tools == ["smtchecker", "conservation-scan"], tools
+
+    def test_the_mcp_entrypoint_replaces_too(self, tmp_path):
+        import asyncio
+        import json
+
+        from audit_core.mcp_server import conservation_scan
+
+        repo = self._repo(tmp_path)
+        out = tmp_path / "out"
+        asyncio.run(conservation_scan(str(repo), str(out)))
+        asyncio.run(conservation_scan(str(repo), str(out)))
+
+        sa = json.loads(
+            (out / "p3_automated_triage" / "static-analysis.json").read_text())
+        rows = [r for r in sa["runs"] if r["tool"] == "conservation-scan"]
+        assert len(rows) == 1, sa["runs"]

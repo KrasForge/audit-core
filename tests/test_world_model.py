@@ -623,3 +623,45 @@ class TestVendorNeutralMessageDetection:
             "contract Plain { function f() external {} }")
         r = run_message_catalog(tmp_path, fingerprint={"category": "vault-erc4626"})
         assert "detector gap" not in r["notes"]
+
+
+class TestValueHoldingStateResolvesStructsAcrossFiles:
+    """Fifth copy of the per-file struct resolution #3766 fixed. (#3768)
+
+    `_value_holding_state` binds the `{ledger}` placeholder of every
+    cross-instance family to the target's own state. It resolved each file's
+    struct types against that file alone, so `mapping(address => DepositInfo)
+    deposits` was dropped whenever `struct DepositInfo` lived in the imported
+    interface — which is where Solidity puts it. On the ERC-4337 EntryPoint the
+    survey came back holding gas-offset constants and the nonce mapping, and
+    `{ledger}` bound to `PAYMASTER_VALIDATION_GAS_OFFSET`.
+    """
+
+    def _repo(self, tmp_path):
+        src = tmp_path / "contracts"
+        src.mkdir(parents=True)
+        (src / "IStakeManager.sol").write_text(
+            "pragma solidity ^0.8.28;\n"
+            "interface IStakeManager {\n"
+            "    struct DepositInfo { uint256 deposit; uint112 stake; }\n"
+            "}\n"
+        )
+        (src / "StakeManager.sol").write_text(
+            "pragma solidity ^0.8.28;\n"
+            'import "./IStakeManager.sol";\n'
+            "abstract contract StakeManager is IStakeManager {\n"
+            "    mapping(address => DepositInfo) private deposits;\n"
+            "    function depositTo(address a) public payable {\n"
+            "        DepositInfo storage info = deposits[a];\n"
+            "        info.deposit = info.deposit + msg.value;\n"
+            "    }\n"
+            "}\n"
+        )
+        return tmp_path
+
+    def test_struct_ledger_in_another_file_is_surveyed(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.world_model import (
+            _value_holding_state,
+        )
+
+        assert "deposits" in _value_holding_state(self._repo(tmp_path))

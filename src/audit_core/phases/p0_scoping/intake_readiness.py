@@ -21,6 +21,7 @@ from audit_core.models import (
     Intake,
     ReadinessItem,
 )
+from audit_core.phases.p0_scoping.scope_recon import is_npm_scope_dir
 from audit_core.runner import log
 
 PHASE = "0.9"
@@ -77,6 +78,11 @@ _VENDORED_DIRS = {
     "cache", "artifacts", "typechain", "typechain-types", "coverage",
     "broadcast", ".venv", "venv",
 }
+#: An npm scope directory (`@openzeppelin/`, `@uniswap/`) is vendored by the
+#: same argument and by construction, but is a *shape* rather than a name, so it
+#: is matched by `is_npm_scope_dir` beside this set. Without it a vendored
+#: `@openzeppelin/contracts/README.md` answered the documentation gate for the
+#: audited protocol — the exact substitution #2632 fixed for `lib/`. (#3697)
 
 
 def _walk_suffix(root: Path, *suffixes: str):
@@ -91,7 +97,9 @@ def _walk_suffix(root: Path, *suffixes: str):
     if not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d.lower() not in _VENDORED_DIRS]
+        dirnames[:] = [d for d in dirnames
+                       if d.lower() not in _VENDORED_DIRS
+                       and not is_npm_scope_dir(d)]
         for name in filenames:
             if suffixes and not name.endswith(suffixes):
                 continue

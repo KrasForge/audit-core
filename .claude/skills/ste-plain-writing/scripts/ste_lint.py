@@ -141,6 +141,65 @@ EMPTY_CLOSERS = [
     "in conclusion", "in summary", "to summarize", "all in all",
     "in essence", "at its core",
 ]
+# --- Meta-commentary ------------------------------------------------------
+# Prose that narrates the REPORT'S OWN CONSTRUCTION instead of stating the
+# finding: "so we answer it here rather than in an appendix", "PRIOR ART,
+# STATED FIRST", "we say why rather than inflating it". One Phase-8 run shipped
+# 32 of these and they were stripped by hand; this list is what stops the next
+# report-writer reintroducing them. The repair is always the same, delete the
+# framing clause and keep the substance it wrapped.
+#
+# These patterns are deliberately NARROW, and the asymmetry is the point. A
+# missed instance costs a sentence an editor removes. A false positive teaches
+# an author to delete a CALIBRATED HEDGE ("a triager could reasonably invalidate
+# this as trusted-admin"), a provenance label ("CORRECTION TO OUR OWN EARLIER
+# DRAFT"), a stated severity boundary or a recorded open question, all of which
+# this repo protects absolutely (see SKILL.md, "Preserve substance"). So every
+# pattern is anchored on a construction that can only be talking about the
+# document. Nothing here matches a bare "rather than": the tell is the
+# authoring verb in front of it, not the contrast.
+META_COMMENTARY = [
+    # "A triager will raise one objection, and it is the right objection, so we
+    # answer it here rather than in an appendix."
+    r"rather than in (?:an?\s+)?(?:appendix|footnote|annex)\b",
+    r"\ba triager will raise\b",
+    # "we say why rather than inflating it", "we report that rather than
+    # presenting the measurements as impact", "we say so rather than imply it".
+    # The verb list is closed and every member is a verb of AUTHORSHIP. It
+    # excludes "measured", because "we measured the count" is evidence.
+    r"\bwe (?:say|said|state|stated|report|reported|note|noted|write|wrote|"
+    r"present|presented|answer|answered|flag|flagged|record|recorded|grade|"
+    r"graded|call) [^.!?]{0,40}?\brather than\b",
+    r"\bwe would rather (?:say|state|report|put|write|call)\b",
+    # "so we attacked it rather than assuming it", "Two bounds are proven
+    # rather than assumed." The tail is the tell: the bound is the content and
+    # the contrast with assumption is the author praising the method.
+    #
+    # Only when the contrast is EMPTY, meaning the clause ends there or its
+    # object is a bare pronoun. "rather than assuming the briefing was skipped"
+    # and "rather than assuming a single set of values" name what the wrong
+    # assumption would have been, which is content, and a first cut without
+    # this restriction flagged 15 of those across this repo and nothing else.
+    r"\brather than assum(?:e|ed|es|ing)(?:\s+(?:it|this|that|them|so))?"
+    r"(?=\s*(?:[.,;:!?)\]\"']|$))",
+    # "PRIOR ART, STATED FIRST." / "SCOPE, STATED FIRST, BECAUSE A TRIAGER WILL
+    # RAISE IT." Section labels describing the running order of the argument.
+    r"\bstated first\b",
+    # "WHAT THE REVERT IS HOLDING BACK IS THE REASON THIS FINDING IS WORTH
+    # READING."
+    r"\bthis (?:finding|section|report|write-up|writeup) is worth reading\b",
+    # "and we state that line and what would move the finding in the write-up
+    # itself"
+    r"\bin the (?:write-up|writeup|report|finding) itself\b",
+    # "There is no attacker profit here, and that is the correct result rather
+    # than a weakness."
+    r"\bthe correct result rather than\b",
+    r"\band we do not claim (?:it|that|this)\b",
+    # "The argument has to be made in a specific order, because the obvious
+    # order invites a one-line dismissal."
+    r"\bthe (?:argument|case) (?:has to|must|needs to) be "
+    r"(?:made|presented|structured|ordered)\b",
+]
 
 BE = r"(?:am|is|are|was|were|be|been|being)"
 IRREGULAR_PARTICIPLE = (
@@ -235,6 +294,22 @@ def count_phrases(text: str, phrases: list[str]) -> tuple[int, list[str]]:
     return count, hits
 
 
+def count_patterns(text: str, patterns: list[str]) -> tuple[int, list[str]]:
+    """Count regex hits and return the matched text, not the pattern.
+
+    ``count_phrases`` can echo its own needle because the needle IS the hit. A
+    regex cannot, and the matched span is what an author needs to find the
+    sentence to delete.
+    """
+    count = 0
+    hits: list[str] = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.I | re.S):
+            count += 1
+            hits.append(" ".join(match.group(0).split()))
+    return count, hits
+
+
 def lint(text: str) -> dict[str, object]:
     raw = text
     text = strip_code(text)
@@ -308,6 +383,9 @@ def lint(text: str) -> dict[str, object]:
     # a comma or a full stop ("Status: Accepted . Relates to: #1984"). Use the
     # punctuation the sentence actually wants.
     violations["middle_dot"] = text.count("\u00b7")
+    # Narration of the report's own construction. Scored on the code-stripped
+    # text like every tell above, so an inlined PoC is never charged for it.
+    violations["meta_commentary"], meta_hits = count_patterns(text, META_COMMENTARY)
     violations["ai_tell"], _ = count_phrases(text, AI_TELLS)
     violations["empty_closer"], _ = count_phrases(text, EMPTY_CLOSERS)
     violations["not_just_but"] = len(
@@ -331,6 +409,7 @@ def lint(text: str) -> dict[str, object]:
         "longest_sentence_words": longest_sentence,
         "sample_marketing": list(dict.fromkeys(marketing_hits))[:6],
         "sample_banned": list(dict.fromkeys(banned_hits))[:6],
+        "sample_meta_commentary": list(dict.fromkeys(meta_hits))[:6],
     }
 
 

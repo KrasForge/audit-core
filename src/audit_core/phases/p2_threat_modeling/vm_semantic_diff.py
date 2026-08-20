@@ -299,9 +299,89 @@ def _test_hint(category: str, src: str, dst: str) -> str:
 #  Risk scoring
 # ---------------------------------------------------------------------------
 
-def _compute_risk_summary(mismatches: list[SemanticMismatch]) -> str:
+def _comparable_categories(
+    src: ChainSemanticProfile,
+    dst: ChainSemanticProfile,
+) -> list[str]:
+    """Categories where BOTH profiles carry data, so a comparison happened."""
+    return [
+        cat for cat in _diff_categories()
+        if getattr(src, _CATEGORY_FIELD.get(cat, ""), "").strip()
+        and getattr(dst, _CATEGORY_FIELD.get(cat, ""), "").strip()
+    ]
+
+
+def _vacuous_reason(
+    src: ChainSemanticProfile,
+    dst: ChainSemanticProfile,
+    requested: tuple[str, str] | None = None,
+) -> str:
+    """Why this diff could not reach a verdict, or ``""`` when it could.
+
+    A diff that compares a profile with ITSELF returns zero mismatches by
+    construction, and the old summary turned that into an affirmative
+    "low cross-chain semantic risk". The registry holds four profiles (evm,
+    cosmwasm, solana, soroban) and the alias table maps every EVM chain name
+    onto the single `evm` one, so an EVM-to-EVM pair — `ethereum` to
+    `arbitrum`, the common case for a multi-chain deployment — always took
+    that branch. The reader could not tell "compared and close" from "nothing
+    was compared". Zero mismatches is a verdict only when two DIFFERENT
+    profiles were actually compared. (#3697)
+    """
+    compared = _comparable_categories(src, dst)
+    if not compared:
+        return (
+            "unknown: no category carried data on both sides, so the diff "
+            "compared nothing. This is NOT 'low cross-chain semantic risk': "
+            "the analysis had nothing to assess. Populate both chain "
+            "profiles and run the diff again"
+        )
+    if all(
+        _fields_match(
+            getattr(src, _CATEGORY_FIELD[cat], ""),
+            getattr(dst, _CATEGORY_FIELD[cat], ""),
+        )
+        for cat in compared
+    ) and _normalise(src.chain) == _normalise(dst.chain):
+        asked = ""
+        if requested and _normalise(requested[0]) != _normalise(requested[1]):
+            asked = (
+                f" Source {requested[0]!r} and destination {requested[1]!r} "
+                f"both resolve to the registered profile "
+                f"{resolve_framework_name(requested[0])!r}."
+            )
+        return (
+            f"unknown: source and destination are the same profile "
+            f"{src.chain!r}, so the diff compared that profile with itself "
+            f"and the empty mismatch list is guaranteed by construction, not "
+            f"measured. This is NOT 'low cross-chain semantic risk': nothing "
+            f"was compared.{asked} audit-core holds profiles for "
+            f"{', '.join(list_framework_profiles())} only, so a pair of chains "
+            f"on the same VM cannot produce a mismatch. Compare the "
+            f"chain-specific deltas (EIP and opcode availability, ordering, "
+            f"fee model, finality) by hand"
+        )
+    return ""
+
+
+def _compute_risk_summary(
+    mismatches: list[SemanticMismatch],
+    src: ChainSemanticProfile | None = None,
+    dst: ChainSemanticProfile | None = None,
+    requested: tuple[str, str] | None = None,
+) -> str:
     """Heuristic risk summary (clearly labeled as heuristic)."""
     if not mismatches:
+        if src is not None and dst is not None:
+            reason = _vacuous_reason(src, dst, requested)
+            if reason:
+                return reason
+            n = len(_comparable_categories(src, dst))
+            return (
+                f"No mismatches detected across the {n} category(ies) that "
+                f"carried data on both sides, of {len(_diff_categories())}: "
+                f"low cross-chain semantic risk (heuristic)."
+            )
         return "No mismatches detected: low cross-chain semantic risk (heuristic)."
     scores = [m.riskScore for m in mismatches]
     avg = sum(scores) / len(scores)
@@ -388,7 +468,12 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
     lines.append("## Mismatches")
     lines.append("")
     if not report.mismatches:
-        lines.append("No semantic mismatches detected.")
+        # `_vacuous_reason` decides here too, so the table a human reads and the
+        # `riskSummary` a tool reads cannot disagree about whether the empty
+        # list is a measurement or an artefact of comparing a profile with
+        # itself. (#3697)
+        reason = _vacuous_reason(src, dst)
+        lines.append(reason if reason else "No semantic mismatches detected.")
     else:
         lines.append("| ID | Category | Risk | Confidence | Difference |")
         lines.append("|----|----------|------|------------|------------|")
@@ -449,6 +534,7 @@ def build_vm_semantic_diff(
     inp: VmSemanticDiffInput,
     *,
     output_dir: Path | None = None,
+    requested_names: tuple[str, str] | None = None,
 ) -> VmSemanticDiffReport:
     """Compare two chain semantic profiles and return a mismatch report.
 
@@ -458,6 +544,9 @@ def build_vm_semantic_diff(
         Input containing *source* and *dest* :class:`ChainSemanticProfile`.
     output_dir:
         Optional directory for raw output artefacts.
+    requested_names:
+        The ``(source, dest)`` chain names the caller asked for, before alias
+        resolution. Used only to name them when both resolve to one profile.
 
     Returns
     -------
@@ -491,7 +580,7 @@ def build_vm_semantic_diff(
 
     invariants = _generate_invariants(mismatches)
     harnesses = _generate_harnesses(mismatches)
-    risk_summary = _compute_risk_summary(mismatches)
+    risk_summary = _compute_risk_summary(mismatches, src, dst, requested_names)
 
     report = VmSemanticDiffReport(
         source=src,
@@ -536,4 +625,7 @@ def build_vm_semantic_diff_from_names(
             f"Registered: {list_framework_profiles()}"
         )
     inp = VmSemanticDiffInput(source=src, dest=dst, notes=notes)
-    return build_vm_semantic_diff(inp, output_dir=output_dir)
+    return build_vm_semantic_diff(
+        inp, output_dir=output_dir,
+        requested_names=(source_chain, dest_chain),
+    )

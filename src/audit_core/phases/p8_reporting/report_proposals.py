@@ -34,7 +34,7 @@ from audit_core.models import (
     ReportWriteupTask,
     ReportWriteupTasks,
 )
-from audit_core.redact import relativize_paths
+from audit_core.redact import redact, relativize_paths
 from audit_core.runner import log
 
 PHASE = "8C-proposals"
@@ -201,10 +201,27 @@ def apply_report_writeups(
       ``report-write`` — reintroducing exactly the ``/home/<user>/…`` leak #1967
       exists to prevent. It is not a trust question: a portable path is correct
       regardless of who wrote the prose.
-    * **Secret redaction does not.** Agent-drafted prose is stored verbatim and
-      *unredacted* — the connected MCP client is trusted, and render-time
-      redaction still masks secrets on the way out. Arbitrary Markdown/HTML in
-      the prose is likewise not sanitised here.
+    * **Secret redaction runs on each filled field, at write time.** This pass
+      used to leave agent-drafted prose verbatim and unredacted, reasoning that
+      "render-time redaction still masks secrets on the way out" — but
+      ``report.json`` is itself an outward-facing artefact (consumed directly
+      by ``bug_reports``/the Immunefi writer, and by anyone reading the JSON
+      rather than the rendered Markdown), and it is only re-scrubbed when the
+      full 8C ``report_write`` runs again afterward. When it does not — or when
+      a sibling field of the same finding was already masked by an *earlier*
+      ``report_write`` before this pass filled the rest — the two fields ship
+      in permanently different states: one correctly masked, the other raw,
+      because ``merge_report``'s "a non-blank existing value is the auditor's
+      edit, never touch it" rule means neither is ever revisited by a later
+      pass. A finding whose Impact sentence reads "keccak(...) == [REDACTED]"
+      while its Description spells out the same hash in full is worse than
+      either consistent choice: the value is not protected (it is one field
+      away in plain text) and the Impact sentence a reader scans first has had
+      its central evidence destroyed for nothing. Each newly-filled string
+      value now goes through :func:`~audit_core.redact.redact` before it is
+      stored, so ``report.json`` is self-consistent immediately, independent of
+      whether ``report_write`` is ever re-run. Arbitrary Markdown/HTML in the
+      prose is still not sanitised here.
 
     Pass *repo* (and *output_dir*) so the relativization has roots to strip;
     with neither, the pass is a no-op.
@@ -235,7 +252,11 @@ def apply_report_writeups(
             generated = set(report.get("generatedSummaryFields") or [])
             for key in _SUMMARY_FIELDS:
                 if fields.get(key) and (not report.get(key) or key in generated):
-                    report[key] = fields[key]
+                    # Redact at the point drafted prose enters report.json —
+                    # this write does not go through `finalize_report_hygiene`,
+                    # and nothing else is guaranteed to revisit this field.
+                    value = fields[key]
+                    report[key] = redact(value) if isinstance(value, str) else value
                     set_keys.append(key)
                     generated.discard(key)
             report["generatedSummaryFields"] = sorted(generated)
@@ -272,7 +293,13 @@ def apply_report_writeups(
             if not fields.get(key):
                 continue
             if not f.get(key) or key in seeded:
-                f[key] = fields[key]
+                # Same rationale as the summary loop above: redact here,
+                # because this write bypasses `finalize_report_hygiene` and a
+                # sibling field of the same finding may already have been
+                # masked by an earlier `report_write` — leaving the two
+                # permanently inconsistent if this one is never revisited.
+                value = fields[key]
+                f[key] = redact(value) if isinstance(value, str) else value
                 filled.append(key)
                 seeded.discard(key)
             else:

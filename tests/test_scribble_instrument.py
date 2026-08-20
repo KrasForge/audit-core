@@ -757,3 +757,324 @@ class TestFailedArmIsNotAZeroCount3758:
         assert res["skippedReason"] == ""
         assert res["testRuns"][0]["notes"] == "armed 2 annotation(s)"
         assert si.fold_into_test_results(None, res)["undecidedLanes"] == []
+
+
+# ── the annotation must land where scribble accepts it (#3771) ─────────
+
+
+#: The shape that broke it: the variable an invariant names is declared in a
+#: BASE file, so the only textual hits inside the target are a `return`
+#: statement and a same-named local.
+INHERITING = """// SPDX-License-Identifier: MIT
+pragma solidity 0.8.15;
+
+import "./Storage.sol";
+
+contract LiquidCro is Storage {
+    function stake(uint256 amount) external {
+        totalPooledCro += amount;
+    }
+
+    function getTotalPooledCro() public view returns (uint256) {
+        return totalPooledCro;
+    }
+
+    function convertToShare(uint256 croAmount) public view returns (uint256) {
+        uint256 totalSupply = totalSupply();
+        if (totalSupply == 0) return croAmount;
+        return (croAmount * totalSupply) / totalPooledCro;
+    }
+}
+"""
+
+STORAGE = """// SPDX-License-Identifier: MIT
+pragma solidity 0.8.15;
+
+contract Storage {
+    uint256 public totalPooledCro;
+
+    function totalSupply() public view virtual returns (uint256) {
+        return 0;
+    }
+}
+"""
+
+
+class TestMemberLevelAnchoring:
+    """A statement is not a declaration, and an anchor is not any match.
+
+    ``_STATE_VAR_RE`` matched ``return totalPooledCro;`` (reading ``return`` as
+    the type token) and the local ``uint256 totalSupply = totalSupply();``. Both
+    were then treated as state variables: they satisfied the bind check, made
+    ``_classify`` pick ``if_updated``, and handed the renderer an anchor inside
+    a ``view`` function's body. ``scribble --arm`` refused the file outright —
+    ``UnsupportedByTargetError: The "if_updated" annotation is not applicable
+    inside functions`` — so nothing at all was instrumented. (#3771)
+    """
+
+    def test_statements_and_locals_are_not_state_vars(self):
+        names = si.extract_state_vars(INHERITING)
+        assert "totalPooledCro" not in names   # a `return` statement
+        assert "totalSupply" not in names      # a local declaration
+
+    def test_state_vars_of_the_contract_itself_still_read(self):
+        assert si.extract_state_vars(STORAGE) == ["totalPooledCro"]
+        assert "totalPooledCro" in si._public_state_var_names(STORAGE)
+
+    def test_member_spans_exclude_function_bodies(self):
+        spans = si.contract_member_spans(INHERITING)
+        body = INHERITING.index("return totalPooledCro;")
+        decl = STORAGE.index("uint256 public totalPooledCro;")
+        assert si.at_member_level(spans, body) is False
+        assert si.at_member_level(
+            si.contract_member_spans(STORAGE), decl) is True
+
+    def test_annotation_is_never_placed_inside_a_function(self):
+        man = si.generate_annotations(
+            [Invariant("INV-090", "totalSupply() == 0 || totalPooledCro() > 0",
+                       "totalPooledCro stays positive")],
+            [EntryPoint("stake", ("uint256",), "nonpayable")],
+            "LiquidCro", si.extract_state_vars(INHERITING), INHERITING,
+            None, STORAGE)
+        out = si.render_annotated_source(INHERITING, man)
+        assert "/// #" in out
+        # The one place it must not be: above the getter's `return`.
+        assert "/// #if_updated" not in out
+        assert "#invariant" in out.split("contract LiquidCro")[0]
+
+    def test_an_anchor_inside_a_function_body_is_refused(self):
+        out = si._insert_above(
+            INHERITING, si._statevar_pattern("totalPooledCro"),
+            ["/// #if_updated {:msg \"x\"} true;"],
+            si._contract_span(INHERITING, "LiquidCro"), member_level=True)
+        assert out == INHERITING
+
+
+class TestInheritedVocabulary:
+    """A member declared by a base is in scope, and was called undeclared.
+
+    The vocabulary came from the target's own file, so ``totalSupply`` (from
+    ``ERC20Upgradeable``) and ``totalPooledCro`` (from ``LiquidCroStorage``)
+    both read as unbound: the bind check degraded the only derived property to
+    a TODO, and an inherited public state variable stayed written as a call the
+    armed source cannot compile. (#3772)
+    """
+
+    def test_inherited_members_bind_and_public_vars_read_directly(self):
+        man = si.generate_annotations(
+            [Invariant("INV-090", "totalSupply() == 0 || totalPooledCro() > 0",
+                       "totalPooledCro stays positive")],
+            [EntryPoint("stake", ("uint256",), "nonpayable")],
+            "LiquidCro", si.extract_state_vars(INHERITING), INHERITING,
+            None, STORAGE)
+        assert man["count"] == 1 and man["todoCount"] == 0
+        text = man["annotations"][0]["text"]
+        # The inherited public variable is READ, not called.
+        assert "totalPooledCro >" in text and "totalPooledCro()" not in text
+
+    def test_without_the_base_the_property_is_still_refused(self):
+        # The bind check is not loosened: with no base source, the names really
+        # are unbindable and the TODO is the right answer.
+        man = si.generate_annotations(
+            [Invariant("INV-090", "totalSupply() == 0 || totalPooledCro() > 0",
+                       "totalPooledCro stays positive")],
+            [EntryPoint("stake", ("uint256",), "nonpayable")],
+            "LiquidCro", si.extract_state_vars(INHERITING), INHERITING)
+        assert man["count"] == 0 and man["todoCount"] == 1
+
+    def test_bases_resolve_through_a_remapped_import(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "lib" / "oz").mkdir(parents=True)
+        (repo / "remappings.txt").write_text("@oz/=lib/oz/\n")
+        (repo / "lib" / "oz" / "Storage.sol").write_text(STORAGE)
+        (repo / "contracts" / "LiquidCro.sol").write_text(
+            INHERITING.replace('"./Storage.sol"', '"@oz/Storage.sol"'))
+        inherited = si.inherited_source_text(
+            repo, "contracts/LiquidCro.sol", "LiquidCro")
+        assert "uint256 public totalPooledCro;" in inherited
+
+
+class TestContextScopedRemappings:
+    """``context:prefix=target`` left the context glued to the prefix.
+
+    No import specifier can start with ``harness/veno/:@openzeppelin/``, so on a
+    monorepo whose every dependency mapping is context-scoped nothing resolved
+    at all: the staged workspace held the contract's own files and no
+    dependency. (#3773)
+    """
+
+    def test_context_is_split_off_the_prefix(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "harness" / "veno" / "lib" / "oz").mkdir(parents=True)
+        (repo / "remappings.txt").write_text(
+            "harness/veno/:@oz/=harness/veno/lib/oz/\n")
+        pairs = dict(si._remap_pairs(repo))
+        assert pairs["@oz/"] == "harness/veno/lib/oz"
+
+    def test_an_unscoped_mapping_wins_over_a_scoped_one(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "harness" / "veno" / "lib" / "oz").mkdir(parents=True)
+        (repo / "lib" / "oz").mkdir(parents=True)
+        (repo / "remappings.txt").write_text(
+            "harness/veno/:@oz/=harness/veno/lib/oz/\n@oz/=lib/oz/\n")
+        pairs = dict(si._remap_pairs(repo))
+        assert pairs["@oz/"] == "lib/oz"
+
+
+class TestArmInvocation:
+    """The argv, and the two files scribble refuses to run without. (#3774)"""
+
+    def test_argv_carries_the_arguments_scribble_requires(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "lib" / "oz").mkdir(parents=True)
+        (repo / "remappings.txt").write_text("@oz/=lib/oz/\n")
+        argv = si._arm_argv(repo, "scribble/src/Vault.sol")
+
+        # `--arm` is a no-op in the default `flat` output mode: it printed one
+        # flattened source to stdout, wrote nothing, exited 0 — and the wrapper
+        # reported `pass`.
+        assert argv[argv.index("--output-mode") + 1] == "files"
+        assert "--utils-output-path" in argv
+        # Without it: "Unable to detect project root to place instrumentation
+        # metadata file", before a single annotation is read.
+        assert argv[argv.index("--instrumentation-metadata-file") + 1] == str(
+            si.metadata_rel())
+        # scribble does not read remappings.txt.
+        assert "@oz/=scribble/lib/oz/" in argv[
+            argv.index("--path-remapping") + 1].split(";")
+
+    def test_remapping_points_at_the_staged_copy_not_the_target_tree(
+        self, tmp_path,
+    ):
+        repo = tmp_path / "repo"
+        (repo / "lib" / "oz").mkdir(parents=True)
+        (repo / "remappings.txt").write_text("@oz/=lib/oz/\n")
+        remap = si._arm_argv(repo, "x.sol")[-1]
+        # `--arm` rewrites in place. The target's own tree is evidence.
+        assert remap.startswith("@oz/=scribble/")
+
+    def test_a_stale_metadata_file_is_cleared_before_arming(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = _repo(tmp_path)
+        (repo / "scribble").mkdir(parents=True, exist_ok=True)
+        meta = repo / si.metadata_rel()
+        meta.write_text("{}")
+        seen: dict = {}
+
+        class _Proc:
+            returncode = 0
+            stdout = ARM_OUTPUT
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            seen["existed"] = meta.exists()
+            seen["env"] = kwargs.get("env") or {}
+            return _Proc()
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", _fake_run)
+        si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+        # scribble refuses to arm over its own previous metadata, and audit-core
+        # re-runs tools by design.
+        assert seen["existed"] is False
+        # solc-typed-ast caches compilers inside its own (root-owned) package
+        # directory otherwise, and `child_env` drops any variable no tool
+        # declared, so the operator cannot set it either. (#3775)
+        assert seen["env"].get("SOL_AST_COMPILER_CACHE")
+
+
+class TestArmedCountFromScribbleOutput:
+    """scribble 0.7.x says "Found N annotations", never "Instrumented N".
+
+    So a run that armed every property reported ``armed 0 annotation(s)`` —
+    the sentence #3758 introduced to mean the opposite. (#3776)
+    """
+
+    def test_found_line_is_read_as_the_armed_count(self):
+        out = "Found 1 annotations in 1 different files.\nScribble metadata"
+        assert si.parse_scribble_output(out)["instrumented"] == 1
+
+    def test_instrumented_line_still_wins_when_present(self):
+        assert si.parse_scribble_output(ARM_OUTPUT)["instrumented"] == 2
+
+
+class TestContractBlockIsContiguous:
+    """A doc comment binds only as an unbroken ``///`` run. (#3777)
+
+    TODO notes and ``#invariant`` lines were emitted interleaved in manifest
+    order, so a ``// TODO`` between two annotations split the block and
+    everything above the split was dropped — silently, with scribble exiting 0.
+    """
+
+    def test_todo_notes_are_emitted_before_the_annotations(self):
+        man = {
+            "contract": "Vault",
+            "annotations": [
+                {"kind": "invariant", "target": "Vault", "id": "a",
+                 "text": '/// #invariant {:msg "a"} totalSupply <= 1;'},
+                {"kind": "todo", "target": "Vault", "id": "b",
+                 "text": "// TODO: Scribble annotation for 'b': prose"},
+                {"kind": "invariant", "target": "Vault", "id": "c",
+                 "text": '/// #invariant {:msg "c"} totalSupply >= 0;'},
+            ],
+        }
+        out = si.render_annotated_source(VAULT, man)
+        block = out.split("contract Vault")[0].strip().splitlines()
+        # Nothing but `///` lines between the last TODO and the declaration.
+        tail = block[-2:]
+        assert all(line.startswith("/// #invariant") for line in tail)
+        assert block[-3].startswith("// TODO")
+
+    def test_a_dropped_annotation_is_reported_even_when_the_arm_exits_zero(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = "Found 0 annotations in 0 different files."
+            stderr = ""
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+        assert res["ok"] is True and res["annotationsArmed"] == 1
+        assert "scribble read 0 of the 1 annotation(s)" in res[
+            "coverageLimitation"]
+
+
+class TestArmedCountComesFromTheMetadata:
+    """scribble's stdout counts annotation COMMENTS, not properties. (#3777)
+
+    Three ``#invariant`` lines in one doc block above a contract are reported as
+    ``Found 1 annotations``, so a lane quoting stdout under-reports what it
+    armed. The metadata's ``propertyMap`` is the per-property record.
+    """
+
+    def test_property_map_wins_over_the_stdout_count(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = "Found 1 annotations in 1 different files."
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            meta = repo / si.metadata_rel()
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_text(json.dumps(
+                {"propertyMap": [{"id": 0}, {"id": 1}, {"id": 2}]}))
+            return _Proc()
+
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", _fake_run)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
+        assert res["testRuns"][0]["notes"] == "armed 3 annotation(s)"
+
+    def test_absent_metadata_falls_back_to_the_stdout_count(self, tmp_path):
+        assert si.armed_property_count(tmp_path) is None

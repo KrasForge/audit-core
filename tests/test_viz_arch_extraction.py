@@ -97,17 +97,20 @@ class TestRunSlitherCfg:
     def test_skip_when_not_installed(self, _w, tmp_path):
         assert run_slither_cfg(tmp_path, tmp_path) == []
 
-    @patch(f"{_MOD}.run")
+    # The CFG / DFG printers now run once per Solidity project root (#3774),
+    # so the invocation to stand in for is the sweep's, not this module's own.
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{_MOD}.which", return_value=True)
-    def test_success(self, _w, mock_run, tmp_path):
+    def test_success(self, _w, _sw, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
         # Simulate slither writing .dot files into its cwd during the run.
-        def _side_effect(cmd, cwd, timeout):
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             (Path(cwd) / "Token.transfer.dot").write_text("digraph { entry -> body }")
             (Path(cwd) / "Token.approve.dot").write_text("digraph { entry -> check }")
-            return _fake_run_ok("printed cfg")
+            return _fake_run_ok("printed cfg\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 
@@ -120,18 +123,19 @@ class TestRunSlitherCfg:
         # Generated .dot files cleaned up from the repo root (#1861)
         assert list(tmp_path.glob("*.dot")) == []
 
-    @patch(f"{_MOD}.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{_MOD}.which", return_value=True)
-    def test_ignores_preexisting_dot(self, _w, mock_run, tmp_path):
+    def test_ignores_preexisting_dot(self, _w, _sw, mock_run, tmp_path):
         """Stale/pre-existing .dot files must not be attributed to slither. (#1861)"""
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
         stale = tmp_path / "stale.dot"
         stale.write_text("digraph { pre existing }")
 
-        def _side_effect(cmd, cwd, timeout):
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             (Path(cwd) / "Token.transfer.dot").write_text("digraph { entry -> body }")
-            return _fake_run_ok("printed cfg")
+            return _fake_run_ok("printed cfg\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 
@@ -643,9 +647,10 @@ class TestRunVizArchExtractionSoroban:
 
 
 class TestRunSlitherCfgUndecodable:
-    @patch(f"{_MOD}.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{_MOD}.which", return_value=True)
-    def test_non_utf8_dot_does_not_abort_the_phase(self, _w, mock_run, tmp_path):
+    def test_non_utf8_dot_does_not_abort_the_phase(self, _w, _sw, mock_run, tmp_path):
         # A slither .dot containing a non-UTF-8 byte used to raise
         # UnicodeDecodeError out of phase 3.1.4, so the CFG step aborted and
         # every valid sibling .dot was lost — an auditor saw a crash instead of
@@ -653,10 +658,10 @@ class TestRunSlitherCfgUndecodable:
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
-        def _side_effect(cmd, cwd, timeout):
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             (Path(cwd) / "A.dot").write_bytes(b'digraph { "\xff\xfeX" }')
             (Path(cwd) / "B.dot").write_text("digraph { entry -> body }")
-            return _fake_run_ok("printed cfg")
+            return _fake_run_ok("printed cfg\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 
@@ -674,10 +679,10 @@ class TestRunSlitherCfgUndecodable:
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
 
-        def _side_effect(cmd, cwd, timeout):
+        def _side_effect(cmd, cwd, timeout, **kwargs):
             (Path(cwd) / "A.dot").write_bytes(b'digraph { "\xff\xfeX" }')
             (Path(cwd) / "B.dot").write_text("digraph { entry -> body }")
-            return _fake_run_ok("printed cfg")
+            return _fake_run_ok("printed cfg\n. analyzed (1 contracts)")
 
         mock_run.side_effect = _side_effect
 
@@ -696,9 +701,10 @@ class TestRunSlitherDfg:
         # by no test at all. (#2823)
         assert run_slither_dfg(tmp_path, tmp_path) == []
 
-    @patch(f"{_MOD}.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{_MOD}.which", return_value=True)
-    def test_success_writes_entry_and_file(self, _w, mock_run, tmp_path):
+    def test_success_writes_entry_and_file(self, _w, _sw, mock_run, tmp_path):
         # The data-dependency text must land in dfg/data-dependency.txt with an
         # entry whose path is relative to the output dir — otherwise the
         # artefact an auditor is pointed at cannot be opened. (#2823)
@@ -706,6 +712,7 @@ class TestRunSlitherDfg:
         out_dir.mkdir()
         mock_run.return_value = _fake_run_ok(
             "Contract Token\n  balances (state variable) depends on: amount\n"
+            ". analyzed (1 contracts)\n"
         )
 
         entries = run_slither_dfg(tmp_path, out_dir)
@@ -728,14 +735,16 @@ class TestRunSlitherDfg:
         assert run_slither_dfg(tmp_path, out_dir) == []
         assert not (out_dir / "dfg").exists()
 
-    @patch(f"{_MOD}.run")
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
     @patch(f"{_MOD}.which", return_value=True)
-    def test_raw_output_saved(self, _w, mock_run, tmp_path):
+    def test_raw_output_saved(self, _w, _sw, mock_run, tmp_path):
         # The raw stdout+stderr must be saved so a failed/partial printer run is
         # inspectable after the fact. (#2823)
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
-        mock_run.return_value = _fake_run_ok("deps", "warning: reduced output")
+        mock_run.return_value = _fake_run_ok(
+            "deps\n. analyzed (1 contracts)", "warning: reduced output")
         run_slither_dfg(tmp_path, out_dir)
         raw = out_dir / "raw" / "slither-dfg.txt"
         assert raw.exists()

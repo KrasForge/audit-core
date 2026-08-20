@@ -580,3 +580,104 @@ contract Pure {
         r = run_value_flow_completeness(_write(tmp_path, "Clean.sol", _CLEAN))
         assert r["status"] == "run"
         assert r["nodesAnalyzed"] > 0
+
+
+class TestStructLedgerAcrossFiles:
+    """A struct declared in the imported interface is still a ledger. (#3766)
+
+    The ERC-4337 EntryPoint keeps its whole native-ETH accounting in
+    ``mapping(address => DepositInfo) private deposits``, with ``DepositInfo``
+    declared in ``IStakeManager.sol``. Struct types were resolved against the
+    declaring file alone, so the mapping was not a value node at all and the
+    funnel reported ``declarationsSeen: 14, nodesKept: 0`` over a corpus whose
+    centre is that ledger. The byte-identical contract with the struct inlined
+    was seen.
+    """
+
+    _IFACE = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IStakeManagerLike {
+    struct DepositInfo {
+        uint256 deposit;
+        bool staked;
+        uint112 stake;
+    }
+}
+"""
+
+    _MANAGER = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "./IStakeManagerLike.sol";
+
+abstract contract StakeManagerLike is IStakeManagerLike {
+    mapping(address => DepositInfo) private deposits;
+
+    function balanceOf(address account) public view returns (uint256) {
+        return deposits[account].deposit;
+    }
+}
+"""
+
+    def test_imported_struct_resolves_to_a_value_node(self, tmp_path):
+        (tmp_path / "src").mkdir(exist_ok=True)
+        (tmp_path / "src" / "IStakeManagerLike.sol").write_text(self._IFACE)
+        (tmp_path / "src" / "StakeManagerLike.sol").write_text(self._MANAGER)
+        r = run_value_flow_completeness(tmp_path)
+        # The ledger reaches the funnel: it is a declaration the pass has seen,
+        # not a variable it was blind to.
+        assert r["nodeFunnel"]["declarationsSeen"] >= 1
+        # ...and it is still not KEPT, because every credit goes through a
+        # storage pointer no name-keyed pattern can attribute. Widening the
+        # node vocabulary must not manufacture a finding.
+        assert r["findings"] == []
+
+
+class TestUndecidedNoteClaimsOnlyWhatItCanSupport:
+    """The note must not convict the target of keeping no ledger. (#3767)
+
+    Everything counted in ``declarationsSeen`` has already passed the
+    value-node type filter; the only drop before ``nodesKept`` is the
+    never-credited guard. "This contract keeps no internal accounting state in
+    scope (N declaration(s) seen, none kept)" therefore contradicted itself,
+    and on the ERC-4337 EntryPoint it was false — as was the follow-on claim
+    that "its value surface is external custody".
+    """
+
+    _LEDGER_PLUS_EXTERNAL_READ = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IEntryPointLike {
+    function balanceOf(address account) external view returns (uint256);
+}
+
+contract Paymasterish {
+    IEntryPointLike public entryPoint;
+    uint256 private totalDeposits;
+
+    function getDeposit() public view returns (uint256) {
+        return entryPoint.balanceOf(address(this));
+    }
+
+    function total() external view returns (uint256) {
+        return totalDeposits;
+    }
+}
+"""
+
+    def test_seen_but_uncredited_declarations_do_not_convict_the_target(
+            self, tmp_path):
+        r = run_value_flow_completeness(
+            _write(tmp_path, "Paymasterish.sol", self._LEDGER_PLUS_EXTERNAL_READ))
+        assert r["status"] == "undecided"
+        assert r["nodeFunnel"]["declarationsSeen"] >= 1
+        assert r["nodeFunnel"]["nodesKept"] == 0
+        notes = r["notes"]
+        assert "keeps no internal accounting state" not in notes
+        assert "UNDETERMINED here" in notes
+        assert "UNKNOWN, not clean" in notes
+        # The custody read is real evidence, but it is no longer asserted to BE
+        # the target's value surface once declarations were seen.
+        assert "its value surface is external custody" not in notes
+        assert "externally-held value" in notes

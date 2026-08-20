@@ -76,6 +76,26 @@ STE bans semicolons and says nothing about the rest of this. Upstream names the 
 - **Filler vocabulary:** delve, tapestry, realm, ever-evolving, landscape of, navigating the, testament to, underscores the, at the end of the day, when it comes to, let's dive in, without further ado, unlock/harness the power, elevate your, game changer, deep dive into.
 - **Empty closers:** In conclusion, In summary, To summarize, All in all, In essence, At its core. Delete the sentence or state the actual conclusion.
 - **"Not just X, it's Y"** and "not only … but also". State the thing.
+- **Meta-commentary.** Prose that narrates the report's own construction, or the author's rhetorical choices, instead of stating the finding. One Phase-8 run shipped 32 of these and they were stripped by hand. Real examples, all from per-finding text in `report.json`:
+
+  - "A triager will raise one objection, and it is the right objection, so we answer it here rather than in an appendix."
+  - "PRIOR ART, STATED FIRST." and "SCOPE, STATED FIRST, BECAUSE A TRIAGER WILL RAISE IT."
+  - "We graded this Low despite the whole-bundle abort, and we say why rather than inflating it."
+  - "Two bounds are proven rather than assumed." The tail is the tell: the bounds are the content, and the contrast with assumption is the author grading their own method.
+
+  The repair is the same every time: delete the framing clause, keep the substance it wrapped. "A triager will raise one objection ... ERC-4337 assigns this guard to the account" becomes "ERC-4337 assigns this guard to the account."
+
+  **What it is not, and this boundary matters more than the rule.** A statement about the *evidence* stays, even where it sounds like the author speaking. Never cut any of these to satisfy the rule:
+
+  | keep | because it is |
+  |---|---|
+  | "A triager could reasonably invalidate this as trusted-admin." | a calibrated hedge |
+  | "WITHDRAWN FROM OUR OWN EARLIER DRAFT." | provenance on a corrected claim |
+  | "What would move this to Critical is a triager accepting that no specification text obliges a paymaster to bound maxCost." | a stated severity boundary |
+  | "One question is not closed: whether widely deployed production paymasters cap maxCost." | a recorded open question |
+  | "We measured the count." | evidence, once the "rather than assumed" narration is gone |
+
+  The test: **narration about the document fails, a statement about the evidence passes.** If deleting the sentence loses a fact, a number, a caveat or a provenance label, it was not meta-commentary. The linter scores this as `meta_commentary`, anchored on the narration constructions ("rather than in an appendix", "we say so rather than", "stated first", "rather than assumed" with nothing after it) and never on a bare "rather than". It will miss instances, and it is built that way. A false positive here teaches an author to delete a hedge, which costs far more than a missed sentence an editor can see.
 
 ### Converting an em dash
 

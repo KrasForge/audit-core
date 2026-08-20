@@ -146,6 +146,51 @@ class TestTheMergeLedgerIsNotRendered:
                 "F-029 in b.t.sol, DYN-001 in c.sol. Fix it.")
         assert drop_merge_ledger(text) == "The bug is real. Fix it."
 
+    def test_an_inlined_poc_keeps_its_indentation(self):
+        """#3780: the ledger's whitespace tidy-up flattened fenced Solidity.
+
+        The collapse exists to repair the double space the removed sentence
+        leaves behind in PROSE. Run over the assembled document it also hit
+        every fenced body, and each line of an inlined exploit arrived in the
+        submission indented by exactly one space -- the artefact a triager
+        reads to decide the bug is real.
+        """
+        poc = ("```solidity\n"
+               "    function test_drain() public {\n"
+               "        // F-042: the armed entry never expires.\n"
+               "        vm.warp(block.timestamp + 3650 days);\n"
+               "    }\n"
+               "```")
+        text = ("The bug is real.  Corroborating PoCs for the findings merged "
+                "into this one: F-004 in a.t.sol.\n\n" + poc)
+        out = drop_merge_ledger(text)
+        assert out.endswith(poc), "the fenced PoC must survive byte-identical"
+        # ... while the prose half still gets both the removal and the tidy-up.
+        assert out.startswith("The bug is real. \n\n")
+
+    def test_a_poc_comment_survives_the_scrub_as_valid_solidity(self):
+        """#3780: `// F-042: text` must stay a comment through the whole scrub.
+
+        The reported corruption (`/: text`, which does not compile) came from
+        outside audit-core, but the golden belongs here: the scrub crosses the
+        one boundary where an inlined PoC becomes a document a triager copies
+        and runs, and a comment marker it damaged would be invisible until then.
+        """
+        poc = ("```solidity\n"
+               "        // F-042: the armed entry never expires.\n"
+               "        assertEq(armed, 1, \"F-042 invariant broken\");\n"
+               "```")
+        out = scrub_submission(poc, {"f-042": "the never-expiring-arm finding"},
+                               tier_ids=True)
+        lines = out.splitlines()
+        assert lines[1] == ("        // the never-expiring-arm finding: "
+                            "the armed entry never expires.")
+        # The assertion beside the message is evidence and is bit-identical;
+        # only the human-readable half was ever in scope.
+        assert lines[2] == ("        assertEq(armed, 1, "
+                            "\"the never-expiring-arm finding invariant "
+                            "broken\");")
+
     def test_scrub_runs_both_passes(self):
         out = scrub_submission(
             "Corroborating PoCs for the findings merged into this one: F-001.",

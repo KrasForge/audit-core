@@ -44,6 +44,44 @@ def test_apply_fills_blank_prose_only():
     assert res["report"]["executiveSummary"] == "3 highs found"
 
 
+def test_apply_redacts_drafted_prose_containing_a_secret_shape():
+    """Prose filled by this pass never leaves report.json unredacted. (redact.py asymmetry)
+
+    ``apply_report_writeups`` writes ``report.json`` directly and used to skip
+    redaction on the theory that a later ``report_write`` (or render-time
+    redaction) would catch it. Neither is guaranteed: a sibling field of the
+    same finding may already have been masked by an *earlier* `report_write`
+    run, and `merge_report`'s "non-blank existing prose is the auditor's edit"
+    rule means neither field is ever revisited by a later pass. That produced
+    a real finding where a keccak digest was masked in one field and left in
+    plaintext one field away in the same record -- worse than either
+    consistent choice, since the value was not protected and the sentence a
+    reader scans first (Impact) had its central evidence destroyed. Every
+    newly-filled field must come out consistently redacted, independent of
+    whether report_write ever runs again.
+    """
+    digest = "fd06f6af3cc4641c1bedeb42248e26ef7f5b01e5027bd42af5dbdda2023bc981"
+    report = {"findings": [{
+        "id": "M-01", "title": "x", "recommendation": "",
+        "description": "", "attackScenario": "",
+        # already masked by an earlier report_write pass, non-blank -> preserved
+        "impact": "both keccak(abi.encode(StakeInfo)) == [REDACTED]",
+    }]}
+    res = apply_report_writeups(report, [
+        {"id": "M-01",
+         "description": f"Both give keccak(abi.encode(StakeInfo)) equal to "
+                         f"0x{digest}, with stake 1e18.",
+         "attackScenario": f"Both hash to 0x{digest}."},
+    ])
+    f = res["report"]["findings"][0]
+    assert digest not in f["description"]
+    assert "[REDACTED]" in f["description"]
+    assert digest not in f["attackScenario"]
+    assert "[REDACTED]" in f["attackScenario"]
+    # The preserved field stays exactly as it was -- untouched, not re-masked.
+    assert f["impact"] == "both keccak(abi.encode(StakeInfo)) == [REDACTED]"
+
+
 def test_apply_skips_unknown_finding():
     res = apply_report_writeups({"findings": []},
                                 [{"id": "Z-99", "title": "x"}])

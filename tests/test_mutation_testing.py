@@ -616,9 +616,12 @@ class TestFoundryCampaign:
         base.update(kw)
         return Mutant(**base)
 
-    def test_red_suite_blocks_the_campaign(self, tmp_path, monkeypatch):
-        """Against a red suite every mutant reads as killed — a perfect score
-        that measures nothing. That is worse output than no campaign."""
+    def test_a_baseline_that_failed_unreadably_blocks_the_campaign(
+            self, tmp_path, monkeypatch):
+        """A non-zero exit with no readable failing test is a BUILD failure, not
+        a red suite: every mutant fails the same way and would be scored killed
+        for the compiler's work. A red suite whose failures ARE readable is
+        scored on the delta instead — see TestRedButDiffableBaseline3769."""
         from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
 
         class _Red:
@@ -629,17 +632,170 @@ class TestFoundryCampaign:
         verdicts, note, _ = mt._run_foundry_campaign(tmp_path, [self._mut()], 10)
         assert verdicts == {}
         assert "not usable" in note
-        assert "red suite every mutant reads as killed" in note
+        assert "NOT ONE failing test name" in note
 
-    def test_generated_harnesses_are_excluded_from_the_baseline(self):
+    def test_generated_harnesses_are_excluded_from_the_baseline(self, tmp_path):
         """p5 regression properties and p6 PoCs are SUPPOSED to fail, so leaving
         them in makes the suite permanently red and the campaign never runs."""
         from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
             _forge_test_cmd,
         )
-        cmd = _forge_test_cmd()
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "Vault.t.sol").write_text("contract VaultTest {}\n")
+        (tmp_path / "test" / "audit-core").mkdir()
+        (tmp_path / "test" / "audit-core" / "P5.t.sol").write_text("contract P {}\n")
+        cmd = _forge_test_cmd(tmp_path)
         assert "--no-match-path" in cmd
         assert any("audit-core" in part for part in cmd)
+
+    def test_exclusion_is_dropped_when_it_would_leave_no_tests_at_all(
+            self, tmp_path):
+        """A target whose ONLY suite is audit-core's generated one must still be
+        scorable. Excluding `*/audit-core/*` unconditionally left forge matching
+        zero files, so the baseline read "0 tests executed" and the campaign
+        refused: 828 mutants planned, none run. The generated harnesses are a
+        known-red baseline, which #3769's per-mutant failure-set subtraction
+        already handles. (#3778)"""
+        from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+            _forge_test_cmd,
+            target_has_own_foundry_tests,
+        )
+        generated = tmp_path / "test" / "audit-core"
+        generated.mkdir(parents=True)
+        (generated / "Invariants.t.sol").write_text("contract I {}\n")
+        assert target_has_own_foundry_tests(tmp_path) is False
+        cmd = _forge_test_cmd(tmp_path)
+        assert "--no-match-path" not in cmd, (
+            "excluding the generated dir here selects nothing at all"
+        )
+        assert cmd == ["forge", "test"]
+
+    def test_generated_only_target_reaches_a_real_score(self, tmp_path, monkeypatch):
+        """End to end for #3778: the campaign must run — and produce real
+        killed/survived tallies — on a target whose whole suite lives under
+        test/audit-core/, instead of degrading to notRun with a 0 baseline."""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        generated = tmp_path / "test" / "audit-core"
+        generated.mkdir(parents=True)
+        (generated / "Invariants.t.sol").write_text("contract I {}\n")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("contract V { uint256 x = a + b; }\n")
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "src"\ntest = "test"\n')
+
+        # A red-but-diffable baseline: one property already fails unmutated.
+        baseline_out = (
+            "Ran 91 tests for test/audit-core/Invariants.t.sol:I\n"
+            "[FAIL: bridge inventory] invariant_P1_bridge()\n"
+        )
+        mutant_out = baseline_out + "[FAIL: new] test_deposit()\n"
+        seen: list[list[str]] = []
+
+        class _Proc:
+            def __init__(self, out):
+                self.returncode, self.stdout, self.stderr = 1, out, ""
+
+        def _run(cmd, **kw):
+            seen.append(list(cmd))
+            return _Proc(baseline_out if len(seen) == 1 else mutant_out)
+
+        monkeypatch.setattr(mt.runner, "run", _run)
+        verdicts, note, baseline_tests = mt._run_foundry_campaign(
+            tmp_path,
+            [self._mut(file="src/V.sol", line=1)],
+            10,
+        )
+        assert all("--no-match-path" not in cmd for cmd in seen), (
+            "the generated dir is this target's whole suite"
+        )
+        assert baseline_tests == 91, "the baseline must not be zeroed"
+        assert verdicts == {"M0001": "killed"}
+        assert "not usable" not in note
+        assert "NO test suite of its own" in note, (
+            "the score is real but it is not the project's, and must say so"
+        )
+
+    def test_mutants_outside_the_foundry_build_are_not_scored_as_survivors(
+            self, tmp_path, monkeypatch):
+        """A mutation in a tree `forge build` never compiles cannot reach a test,
+        so scoring it `survived` reports a 0% kill rate for mutations the
+        compiler never saw. A target staged as pristine explorer sources plus a
+        buildable harness puts the WHOLE plan there. (#3778)"""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "harness"\ntest = "test"\n')
+        (tmp_path / "harness").mkdir()
+        pristine = tmp_path / "contracts"
+        pristine.mkdir()
+        (pristine / "V.sol").write_text("contract V { uint256 x = a + b; }\n")
+        (tmp_path / "test" / "audit-core").mkdir(parents=True)
+        (tmp_path / "test" / "audit-core" / "I.t.sol").write_text("contract I {}\n")
+
+        class _Green:
+            returncode, stdout, stderr = 0, "Ran 12 tests for test/I.t.sol:I\n", ""
+
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Green())
+        verdicts, note, baseline_tests = mt._run_foundry_campaign(
+            tmp_path, [self._mut(file="contracts/V.sol", line=1)], 10)
+        assert verdicts == {}, "an uncompiled mutant has no verdict to give"
+        assert baseline_tests == 12
+        assert "does not compile" in note
+        assert "SURVIVED" in note
+
+    def test_refusal_names_a_scope_value_that_would_work(
+            self, tmp_path, monkeypatch):
+        """The refusal tells the operator to scope the plan, so it must name the
+        mechanism in a runnable form. It said "Scope the plan to the tree the
+        Foundry profile actually builds" and stopped there, and the flag that
+        reads like the way to do that (`--scope <dir>`) takes a scope.json
+        artefact instead. (#3779)"""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        (tmp_path / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "harness"\ntest = "test"\nlibs = ["lib"]\n')
+        (tmp_path / "harness" / "veno").mkdir(parents=True)
+        (tmp_path / "harness" / "veno" / "S.sol").write_text("contract S {}\n")
+        (tmp_path / "lib").mkdir()
+        pristine = tmp_path / "contracts"
+        pristine.mkdir()
+        (pristine / "V.sol").write_text("contract V { uint256 x = a + b; }\n")
+        (tmp_path / "test" / "audit-core").mkdir(parents=True)
+        (tmp_path / "test" / "audit-core" / "I.t.sol").write_text("contract I {}\n")
+
+        class _Green:
+            returncode, stdout, stderr = 0, "Ran 12 tests for test/I.t.sol:I\n", ""
+
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Green())
+        _verdicts, note, _baseline = mt._run_foundry_campaign(
+            tmp_path, [self._mut(file="contracts/V.sol", line=1)], 10)
+        # the refusal itself is unchanged
+        assert "does not compile" in note and "SURVIVED" in note
+        assert '`inScope` is ["harness/veno"]' in note, (
+            "the bare root 'harness' is not a path needle and silently keeps "
+            "every contracts/ file, so the suggestion goes one level deeper"
+        )
+        assert "not a source path" in note, (
+            "--scope <dir> is a silent no-op; the message must say so"
+        )
+        assert "lib" not in note.split("`inScope` is")[1], (
+            "libs are dependency roots, never a mutation plan's scope"
+        )
+
+        # The suggestion is only worth printing if it RESTRICTS. Pinned against
+        # the selector itself, so a change to what counts as a path needle
+        # breaks this rather than quietly making the advice a no-op again.
+        from audit_core.sol_scope import select_sol_sources
+        suggested = json.loads(note.split("`inScope` is ", 1)[1].split(" and pass")[0])
+        kept = [
+            f.as_posix() if hasattr(f, "as_posix") else str(f)
+            for f in select_sol_sources(tmp_path, {"inScope": suggested}).files
+        ]
+        assert kept and all(not k.startswith("contracts/") for k in kept), (
+            f"the suggested scope must drop the unbuilt tree, kept {kept}"
+        )
 
     def test_source_is_restored_even_when_the_run_raises(self, tmp_path):
         """A mutated contract left behind would corrupt every later phase."""
@@ -813,3 +969,225 @@ def test_an_explicit_cap_still_wins(tmp_path, monkeypatch):
     repo = _repo(tmp_path, body=body)
     res = run_mutation_testing(repo, skip_tools=True, max_per_file=5)
     assert res["totalMutants"] == 5
+
+
+# ── #3769: a red baseline is scored on the DELTA, not refused ──────────────
+
+
+_RED_BASELINE = (
+    "Ran 2 tests for test/V.t.sol:VTest\n"
+    "[FAIL: a confirmed protocol divergence] test_known_red() (gas: 11)\n"
+    "[PASS] test_sensitive() (gas: 12)\n"
+    "\n"
+    "Failing tests:\n"
+    "Encountered 1 failing test in test/V.t.sol:VTest\n"
+    "[FAIL: a confirmed protocol divergence] test_known_red() (gas: 11)\n"
+    "\n"
+    "Encountered a total of 1 failing test, 1 test succeeded\n"
+)
+
+#: The same suite under a mutant the tests DO catch: the known-red test still
+#: fails, and `test_sensitive` joins it.
+_RED_PLUS_NEW = _RED_BASELINE.replace(
+    "[PASS] test_sensitive() (gas: 12)",
+    "[FAIL: balance changed under the mutant: 1 != 2] test_sensitive() (gas: 12)",
+)
+
+_GREEN_BASELINE = (
+    "Ran 2 tests for test/V.t.sol:VTest\n"
+    "[PASS] test_known_red() (gas: 11)\n"
+    "[PASS] test_sensitive() (gas: 12)\n"
+)
+
+
+class _Proc:
+    def __init__(self, returncode: int, stdout: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = ""
+
+
+class TestRedButDiffableBaseline3769:
+    """A suite with known-red tests still distinguishes a mutant. (#3769)
+
+    The campaign gated on the baseline `forge test` exiting 0, so an ERC-4337
+    EntryPoint whose own 21-file audit suite records 43 confirmed protocol
+    divergences — over 183 executed tests — could never be scored: every run
+    reported `status: planned`, `mutationScore: null`, 207 mutants planned and
+    0 executed. The verdict is now the difference between the mutant's set of
+    FAILING test names and the baseline's.
+    """
+
+    def _mut(self, **kw):
+        from audit_core.models import Mutant
+        base = {"id": "M0001", "file": "src/V.sol", "line": 1,
+                "operator": "AOR", "original": "+", "mutated": "-",
+                "snippet": "a + b"}
+        base.update(kw)
+        return Mutant(**base)
+
+    def _repo_with_two_lines(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text(
+            "uint256 x = a + b;\n"
+            "uint256 y = c + d;\n"
+        )
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        return [self._mut(id="M0001", line=1),
+                self._mut(id="M0002", line=2, original="+", mutated="-")]
+
+    def test_failing_names_are_suite_qualified_and_deduped(self):
+        """Forge prints every failure twice (per-suite, then in the closing
+        roll-up), and two suites may hold a test of the same name — an
+        unqualified set would let one suite's baseline failure mask a NEW
+        failure in the other."""
+        names = mt.failing_test_names(_RED_BASELINE)
+        assert names == {"test/V.t.sol:VTest::test_known_red()"}
+
+    def test_a_fuzz_counterexample_does_not_hide_the_test_name(self):
+        """The FAIL reason embeds its own brackets, so a non-greedy match to the
+        first `]` drops the test from the set — and a dropped baseline failure
+        reads as a NEW failure under every mutant, i.e. a 100% kill rate."""
+        out = (
+            "Ran 1 test for test/V.t.sol:VTest\n"
+            "[FAIL: assertion failed; counterexample: calldata=0xab, "
+            "args=[1234, 5678]] testFuzz_x(uint256,uint256) "
+            "(runs: 1, \u03bc: 0, ~: 0)\n"
+        )
+        assert mt.failing_test_names(out) == {
+            "test/V.t.sol:VTest::testFuzz_x(uint256,uint256)"}
+
+    def test_an_invariant_failure_names_its_test_lines_later(self):
+        """Forge reports an invariant failure across several lines, with the
+        test named after the shrunk call sequence. A same-line-only parser drops
+        every one of them, and a mutant killed ONLY by an invariant is then
+        scored as a survivor. Both of the ERC-4337 target's invariant failures
+        were lost this way (41 names parsed against forge's own count of 43)."""
+        out = (
+            "Ran 3 tests for test/I.t.sol:InvTest\n"
+            "[FAIL: the deposit row stays empty: 1784 != 0]\n"
+            "\t[Sequence] (original: 11, shrunk: 1)\n"
+            "\t\tsender=0x4337 addr=[test/H.sol:Handler]0x2e23 "
+            "calldata=depositTo(uint256) args=[1784]\n"
+            " invariant_depositRowIsEmpty() (runs: 3, calls: 192, reverts: 0)\n"
+        )
+        assert mt.failing_test_names(out) == {
+            "test/I.t.sol:InvTest::invariant_depositRowIsEmpty()"}
+
+    def test_a_red_baseline_is_scored_on_the_delta(self, tmp_path, monkeypatch):
+        muts = self._repo_with_two_lines(tmp_path)
+        outputs = [_Proc(1, _RED_BASELINE),     # baseline: 1 known failure
+                   _Proc(1, _RED_PLUS_NEW),     # M0001: a NEW test fails
+                   _Proc(1, _RED_BASELINE)]     # M0002: same failures as before
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+
+        verdicts, note, tests = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert verdicts == {"M0001": "killed", "M0002": "survived"}, (
+            "a mutant is killed by the failure it ADDS, and the pre-existing "
+            "failure must not kill everything"
+        )
+        assert tests == 2
+        assert "baseline suite is RED" in note
+        assert "1 test(s) already fail" in note
+
+    def test_the_score_reaches_the_artefact(self, tmp_path, monkeypatch):
+        """The reported symptom was `mutationScore: null` on every run."""
+        self._repo_with_two_lines(tmp_path)
+        outputs = [_Proc(1, _RED_BASELINE), _Proc(1, _RED_PLUS_NEW),
+                   _Proc(1, _RED_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+        monkeypatch.setattr(mt.runner, "which", lambda n: "/usr/bin/forge")
+        # No engine on PATH: an installed vertigo would run first and eat the
+        # queued baseline output.
+        monkeypatch.setattr(mt, "_detect_engine",
+                            lambda: ("vertigo-rs", "vertigo", False))
+
+        res = run_mutation_testing(tmp_path, output_dir=tmp_path / "out",
+                                   run_campaign=True, max_mutants=2)
+        assert res["status"] == "run"
+        assert res["mutationScore"] == 0.5
+        assert (res["killed"], res["survived"]) == (1, 1)
+        assert res["baselineTestsExecuted"] == 2
+
+    def test_a_green_baseline_is_the_same_rule(self, tmp_path, monkeypatch):
+        """With an empty baseline failure set, any failure is a new failure —
+        the pre-#3769 behaviour, reached by the new rule."""
+        muts = self._repo_with_two_lines(tmp_path)
+        outputs = [_Proc(0, _GREEN_BASELINE),
+                   _Proc(1, _RED_PLUS_NEW.replace(
+                       "[FAIL: a confirmed protocol divergence] "
+                       "test_known_red() (gas: 11)",
+                       "[PASS] test_known_red() (gas: 11)")),
+                   _Proc(0, _GREEN_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+
+        verdicts, note, _ = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert verdicts == {"M0001": "killed", "M0002": "survived"}
+        assert "baseline suite is RED" not in note
+
+    def test_a_mutant_that_does_not_build_is_still_killed(
+            self, tmp_path, monkeypatch):
+        """Non-zero exit with no readable failure under a red baseline is the
+        compiler rejecting the mutation, which has always scored as a kill."""
+        muts = self._repo_with_two_lines(tmp_path)
+        outputs = [_Proc(1, _RED_BASELINE),
+                   _Proc(1, "Error: compiler error: type mismatch"),
+                   _Proc(1, _RED_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+
+        verdicts, _, _ = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert verdicts == {"M0001": "killed", "M0002": "survived"}
+
+    def test_each_mutant_starts_from_the_baseline_counterexamples(
+            self, tmp_path, monkeypatch):
+        """Forge REPLAYS a persisted invariant counterexample on the next run,
+        so a failure one mutant exposes would be replayed against every later
+        mutant and cascade into kills nothing earned. Each run gets its own copy
+        of the baseline's persisted failures, under scratch the campaign deletes
+        when it ends."""
+        muts = self._repo_with_two_lines(tmp_path)
+        seen: list[dict] = []
+        outputs = [_Proc(1, _RED_BASELINE), _Proc(1, _RED_PLUS_NEW),
+                   _Proc(1, _RED_BASELINE)]
+
+        def _run(cmd, **kw):
+            env = kw.get("env") or {}
+            seen.append(env)
+            persist = Path(env["FOUNDRY_INVARIANT_FAILURE_PERSIST_DIR"])
+            persist.mkdir(parents=True, exist_ok=True)
+            (persist / "counterexample").write_text("seq")
+            return outputs.pop(0)
+
+        monkeypatch.setattr(mt.runner, "run", _run)
+        mt._run_foundry_campaign(tmp_path, muts, 10)
+
+        assert len(seen) == 3
+        assert all(e.get("FOUNDRY_FUZZ_SEED") for e in seen), (
+            "a per-run random fuzz seed is noise in a comparison, and a fuzz "
+            "test that flips on it reads as a kill the mutation did not earn"
+        )
+        persists = [e["FOUNDRY_INVARIANT_FAILURE_PERSIST_DIR"] for e in seen]
+        assert persists[1] == persists[2] != persists[0]
+        assert not (tmp_path / mt._CAMPAIGN_CACHE_DIRNAME).exists(), (
+            "the campaign's scratch must not be left in the target"
+        )
+        assert not (tmp_path / "cache" / "invariant").exists(), (
+            "the target's own persisted counterexamples are the auditor's "
+            "reproduction data, not the campaign's to write or delete"
+        )
+
+    def test_a_disappearing_baseline_failure_is_a_survivor_and_is_counted(
+            self, tmp_path, monkeypatch):
+        """The suite saw a difference, but not a new detection. Scoring it as a
+        kill would credit adequacy to a baseline that moved under us (a fuzz
+        seed, a timestamp), so it survives and the count is reported."""
+        muts = self._repo_with_two_lines(tmp_path)
+        outputs = [_Proc(1, _RED_BASELINE),
+                   _Proc(0, _GREEN_BASELINE),
+                   _Proc(1, _RED_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+
+        verdicts, note, _ = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert verdicts == {"M0001": "survived", "M0002": "survived"}
+        assert "1 mutant(s) a baseline failure stopped failing" in note

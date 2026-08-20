@@ -328,6 +328,7 @@ def _value_holding_state(repo: Path) -> list[str]:
     """
     from audit_core.phases.p3_automated_triage.stuck_value_scan import (
         value_holding_names,
+        value_struct_names_across,
     )
     from audit_core.sol_scope import in_scope_sol_files
 
@@ -337,12 +338,21 @@ def _value_holding_state(repo: Path) -> list[str]:
         rels = in_scope_sol_files(root, None)
     except OSError:
         return []
+    texts: list[str] = []
     for rel in rels:
         try:
-            text = (root / rel).read_text(errors="replace")
+            texts.append((root / rel).read_text(errors="replace"))
         except OSError:
             continue
-        for n in value_holding_names(text):
+    # Resolve struct value types over the WHOLE corpus, not per file: `struct
+    # DepositInfo` lives in the interface the contract imports, so a per-file
+    # lookup dropped `mapping(address => DepositInfo) deposits` — the ERC-4337
+    # EntryPoint's entire native-ETH ledger — and the families then bound
+    # `{ledger}` to a gas-offset constant. #3766 fixed this in the p1 and p3
+    # copies and missed this one. (#3768)
+    corpus_structs = value_struct_names_across(texts)
+    for text in texts:
+        for n in value_holding_names(text, extra_structs=corpus_structs):
             if n not in names:
                 names.append(n)
     return names

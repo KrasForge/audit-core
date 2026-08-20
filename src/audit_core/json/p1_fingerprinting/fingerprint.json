@@ -12,11 +12,10 @@
   },
   "compiler": {
     "versions": [],
-    "optimizer": {
-      "enabled": false,
-      "runs": 0
-    },
-    "viaIR": false
+    "versionsSource": "",
+    "optimizer": null,
+    "optimizerSource": "",
+    "viaIR": null
   },
   "upgradeModel": "",
   "primaryContract": "",

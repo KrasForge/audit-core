@@ -44,8 +44,9 @@ not exist.
 
 from __future__ import annotations
 
+import posixpath
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from audit_core.phases.p8_reporting.poc_prose import (
     normalise_poc_prose,
@@ -183,9 +184,39 @@ _ESCALATION_RE = re.compile(
 #: mislabelling an explicit `requiredPrivilege` exists to prevent.
 _PERMISSIONLESS_PREFIX = "none, permissionless"
 
+#: How an AUTHOR says "no role is needed" when writing `requiredPrivilege` by
+#: hand. `_PERMISSIONLESS_PREFIX` is the label this module generates for itself;
+#: an explicit field is the auditor's own prose and is returned VERBATIM by
+#: `_required_privilege`, so the only forms `is_permissionless` used to accept
+#: were the ones the framework wrote. On a 29-finding run every explicit value
+#: opened with "None" ("None. Any address can submit the operation, …") and all
+#: 28 submissions came back `needsArgument`, each advising that the attack may
+#: be trusted-role abuse, on findings whose own field says the attacker needs
+#: nothing. (#3772)
+#:
+#: Matching is on the OPENER only: "None beyond a deposit" and "None inside the
+#: EntryPoint, because …" both state the role requirement first and qualify it
+#: afterwards, so the qualifier is a precondition and not a role. A value that
+#: opens with a role noun ("The aggregator must be staked …") never matches and
+#: still raises the caveat, which is the whole point of the gate.
+_NO_PRIVILEGE_OPENER_RE = re.compile(
+    r"""^\s*(?:
+          none
+        | no\ (?:privilege|role|permission)s?
+        | not\ privileged
+        | unprivileged
+        | permissionless
+        | any(?:\ address|\ caller|\ account|\ EOA|one)
+        | n\s*/\s*a | n\.\s*a\.
+        | -
+        )
+        (?=$|[\s.,;:)\]/-])
+    """,
+    re.IGNORECASE | re.VERBOSE)
+
 
 def is_permissionless(privilege: str) -> bool:
-    """Whether *privilege* says the attacker needs no role. (#3671)
+    """Whether *privilege* says the attacker needs no role. (#3671, #3772)
 
     One predicate, because there were two and they disagreed.
     `_trusted_role_concern` matched the label EXACTLY while `_risk_breakdown`
@@ -195,9 +226,20 @@ def is_permissionless(privilege: str) -> bool:
     "Any address can call it" AND the trusted-admin caveat, in the same
     document. That is #3281's regression -- an exact match where a tolerant one
     is required -- reappearing at a second site.
+
+    It reappeared a THIRD time, because unifying the two sites kept the strict
+    test: the predicate knew only the label this module generates, and an
+    auditor writing "None." in `requiredPrivilege` -- the strongest available
+    statement that no role is needed -- got the same verdict as "the contract
+    owner". `_scope_and_preconditions` had already been given a tolerant opener
+    test for this (#3281) and was the one site reading the field correctly, so
+    the vocabulary now lives in one place and both agree. (#3772)
     """
-    return str(privilege or "").strip().casefold().startswith(
-        _PERMISSIONLESS_PREFIX)
+    text = str(privilege or "").strip()
+    if not text:
+        return True
+    return (text.casefold().startswith(_PERMISSIONLESS_PREFIX)
+            or bool(_NO_PRIVILEGE_OPENER_RE.match(text)))
 
 
 def permissionless_qualifier(privilege: str) -> str:
@@ -205,10 +247,29 @@ def permissionless_qualifier(privilege: str) -> str:
 
     Kept because it is the reader's cue that a role noun sits nearby, which is
     the #3290 case that mis-gated 6 of 9 permissionless findings.
+
+    Only the GENERATED label carries this tail. An explicit field is free prose
+    whose remainder is a sentence, not a parenthetical, and slicing
+    ``len(_PERMISSIONLESS_PREFIX)`` characters off it returns a fragment cut
+    mid-word. (#3772)
     """
-    if not is_permissionless(privilege):
+    text = str(privilege or "").strip()
+    if not text.casefold().startswith(_PERMISSIONLESS_PREFIX):
         return ""
-    return str(privilege).strip()[len(_PERMISSIONLESS_PREFIX):].strip()
+    return text[len(_PERMISSIONLESS_PREFIX):].strip()
+
+
+def _privilege_phrase(privilege: str) -> str:
+    """*privilege* as it can be dropped INTO a sentence.
+
+    The field is free prose and the auditor usually ends it with a full stop.
+    Every site interpolated it mid-sentence anyway, so the reader got "must
+    hold: None. Any address can submit the operation., and no escalation …":
+    a stray ".," and a second ", and" clause running on from a value that
+    already had one. Trailing punctuation comes off, and the caller puts the
+    value at the END of its own sentence. (#3772)
+    """
+    return str(privilege or "").strip().rstrip(".,;: ")
 
 
 def _trusted_role_concern(finding: dict) -> str:
@@ -227,15 +288,19 @@ def _trusted_role_concern(finding: dict) -> str:
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
         _text(finding.get("description")), _text(finding.get("rootCause"))))
+    # The value ends the sentence it appears in, and the next clause starts a
+    # new one. Interpolating this field mid-sentence produced a run-on with a
+    # stray ".," in it, in a document a triager reads. (#3772)
+    phrase = _privilege_phrase(privilege)
     if _ESCALATION_RE.search(haystack):
         return (
-            f"the attacker must hold: {privilege}. The report cites a control "
+            f"the attacker must hold: {phrase}. The report cites a control "
             "this defeats, so the escalation argument exists. State it "
             "EXPLICITLY up front (a compromised key escaping the bound built to "
             "contain it), or a triager will read this as admin abuse and close it")
     return (
-        f"the attacker must hold: {privilege}, and no escalation past that "
-        "role's intended authority is argued. Most programmes exclude "
+        f"the attacker must hold: {phrase}. The report argues no escalation "
+        "past that role's intended authority. Most programmes exclude "
         "trusted-role abuse outright. Establish what bound is broken, or do "
         "not submit")
 
@@ -416,6 +481,11 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     out.append(
         "> Test against a mainnet fork only. Testing against mainnet or a "
         "public testnet is grounds for a permanent ban.\n")
+    # 7b. Observed Result — the verbatim terminal output proving the PoC ran.
+    # Omitted when unrecorded, so it never prints an empty section. (#3698)
+    observed = _observed_result_section(finding)
+    if observed:
+        out.append(observed)
     # The boundary. Applied to the ASSEMBLED text rather than per-field: prose
     # reaches here from three phases of generators plus agent-authored
     # narrative, and a per-producer fix covers only the producers that exist
@@ -429,8 +499,55 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
 #: A PoC reference names the file holding the exploit, e.g.
 #: "RUNNABLE PoC: test/audit-core/PoC_DecodeInflation.t.sol - `forge test ...`".
 _POC_PATH_RE = re.compile(r"([\w./-]+\.(?:t\.sol|sol|py|js|ts))")
-#: The command to reproduce it, when the author recorded one.
+#: The command to reproduce it, when the author recorded one INSIDE backticks
+#: (the narrative form, e.g. "RUNNABLE PoC: test/X.t.sol - `forge test -vv`").
 _POC_CMD_RE = re.compile(r"`(forge [^`]+|npx [^`]+|python[^`]*)`")
+#: The same command as a bare, unbackticked run line. The p5/p6 `poc` field is
+#: assembled as "<path> forge test --match-path <path> -vv" with no backticks
+#: (#3698), so `_POC_CMD_RE` never matched it and the whole raw `poc` string was
+#: mislabelled "Observed result". Match from the verb to end-of-line.
+_POC_CMD_PLAIN_RE = re.compile(
+    r"(forge (?:test|script|coverage|build|snapshot)\b[^\n`]*"
+    r"|npx [^\n`]+|python[^\n`]*)")
+
+
+def _extract_poc_command(poc: str) -> str | None:
+    """The reproduce command from a `poc` field, backticked or bare. (#3698)
+
+    Prefer the backticked narrative form; fall back to the bare run line the
+    p5/p6 harness records. Returns None when the `poc` field is a file
+    reference or prose with no command in it -- the caller then labels it
+    neutrally rather than as observed output.
+    """
+    backticked = _POC_CMD_RE.search(poc)
+    if backticked:
+        return backticked.group(1).strip()
+    bare = _POC_CMD_PLAIN_RE.search(poc)
+    if bare:
+        return bare.group(1).strip()
+    return None
+
+
+def _observed_result_section(finding: dict) -> str:
+    """The verbatim `forge test` terminal output as its own section. (#3698)
+
+    `observedResult` is the recorded evidence a PoC reproduced: the terminal
+    output of the passing test, verbatim. `immunefi_reports` never read it, so
+    the one artefact proving the exploit ran was absent from every Immunefi
+    submission while the `poc` COMMAND string was mislabelled "Observed result"
+    under Proof of Concept. Rendered here as a top-level section AFTER the PoC.
+
+    Some findings record a short prose note ("POC UNVERIFIED - ...",
+    "Demonstrated via ...") rather than captured output; those are rendered as
+    prose, not inside a code fence. When nothing is recorded the section is
+    omitted entirely rather than printed empty.
+    """
+    observed = _text(finding.get("observedResult"))
+    if not observed:
+        return ""
+    is_prose = observed.startswith(("POC UNVERIFIED", "Demonstrated via"))
+    body = observed if is_prose else f"```\n{observed}\n```"
+    return "## Observed Result\n\n" + body + "\n"
 
 
 def _has_runnable_poc(finding: dict) -> bool:
@@ -714,6 +831,64 @@ def poc_file_references(poc: str) -> list[str]:
     return out
 
 
+def _names_inlined_file(rel: str, inlined: list[Path]) -> bool:
+    """Is *rel* another spelling of a file already inlined here? (#3697)
+
+    PoC prose names its own exploit twice: once as the absolute path it was
+    written to, and again inside the reproduce command as the
+    `--match-path test-bridge/BridgeMintStrand.t.sol` argument, which is
+    relative to the harness working directory. Only the first resolves, so the
+    second read as a PoC file this run could not find, and 18 of 27 Datamine
+    submissions carried "the exploit code is missing: attach it before sending"
+    directly beneath the 400 lines of exploit code.
+
+    Matching on trailing path components rather than on the string is what
+    makes the two spellings meet. Resolving the relative one instead would be
+    worse: it would find the same file under a second root and inline the
+    exploit TWICE.
+    """
+    ref = PurePosixPath(posixpath.normpath(rel)).parts
+    for path in inlined:
+        have = PurePosixPath(posixpath.normpath(path.as_posix())).parts
+        if len(ref) <= len(have) and have[len(have) - len(ref):] == ref:
+            return True
+    return False
+
+
+def _unread_poc_notes(unread: list[str], inlined: list[Path]) -> list[str]:
+    """What to say about PoC path references that would not read. (#3697)
+
+    The hard warning claims THIS finding ships no exploit code, so it is only
+    true when nothing was inlined -- that case is real, and `_POC_UNREAD`
+    exists to make it countable rather than greppable (#3619). Once the
+    exploit is inlined, a further unreadable path is supporting material: a
+    corroborating test, a harness fixture, or the audited contract itself.
+    Datamine cited `bridge/fluxL2.sol` that way, and calling a target contract
+    the missing exploit code was false twice over.
+
+    Such a reference is still stated, never dropped, because a triager who
+    wants the fixture should learn it exists. It just does not claim the
+    submission is incomplete, and it does not enter the count.
+    """
+    notes: list[str] = []
+    for rel in unread:
+        if _names_inlined_file(rel, inlined):
+            continue  # the same file, under the spelling that did not resolve
+        if inlined:
+            notes.append(
+                f"> `{rel}` is cited by the PoC narrative and is not under any "
+                "source root this run tried, so it is not inlined. It is "
+                "supporting material: the exploit code for this finding is "
+                "inlined above.")
+            continue
+        _POC_UNREAD.append(rel)
+        notes.append(
+            f"> The PoC file `{rel}` could not be read from the audit "
+            "workspace, so its source is not inlined. A submission must "
+            "carry the exploit code itself: attach it before sending.")
+    return notes
+
+
 def _embed_poc(
     finding: dict, repo: Path | None, roots: list[Path] | None = None,
 ) -> str:
@@ -730,26 +905,34 @@ def _embed_poc(
         return "*none recorded*"
 
     parts: list[str] = []
-    cmd = _POC_CMD_RE.search(poc)
+    cmd = _extract_poc_command(poc)
     if cmd:
-        parts.append(f"**Reproduce**\n\n```bash\n{cmd.group(1)}\n```")
-    parts.append(f"**Observed result**\n\n{poc}")
+        parts.append(f"**Reproduce**\n\n```bash\n{cmd}\n```")
+    else:
+        # No command to run: the `poc` field is a bare file reference or prose.
+        # Label it neutrally. It was previously appended under "Observed
+        # result", which was wrong for a command AND wrong for a path -- the
+        # real observed output lives in `observedResult`, rendered by
+        # `_observed_result_section`. (#3698)
+        parts.append(f"**PoC file**\n\n{poc}")
 
     # Resolved through `source_roots` like `_embed_affected_code` does, so the
     # two readers of a repo-relative path agree. (#3619, #3455)
     candidates = roots if roots is not None else source_roots(repo)
+    # Two passes, because whether an unreadable reference is a MISSING EXPLOIT
+    # or a cross-reference depends on what the other references inlined, and
+    # the exploit is not always cited first. (#3697)
+    inlined: list[Path] = []
+    unread: list[str] = []
     for rel in poc_file_references(poc):
         resolved = _resolve_source(rel, candidates)
         path = resolved or ((Path(repo) / rel) if repo else Path(rel))
         try:
             source = path.read_text()
         except OSError:
-            _POC_UNREAD.append(rel)
-            parts.append(
-                f"> The PoC file `{rel}` could not be read from the audit "
-                "workspace, so its source is not inlined. A submission must "
-                "carry the exploit code itself: attach it before sending.")
+            unread.append(rel)
             continue
+        inlined.append(path)
         lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
         # The generated `// PoC for CAND-002 (F-005): ...` header sits INSIDE
         # the Solidity source and carries both namespaces at once, so the scrub
@@ -765,6 +948,7 @@ def _embed_poc(
         parts.append(
             f"**Exploit code: `{_exported_poc_path(rel, finding)}`**"
             f"\n\n```{lang}\n{body}\n```")
+    parts += _unread_poc_notes(unread, inlined)
     return "\n\n".join(parts)
 
 
@@ -870,7 +1054,7 @@ def _risk_breakdown(finding: dict) -> str:
     elif privilege == "not recorded":
         facts.append("The privilege an attacker needs is not recorded.")
     else:
-        facts.append(f"An attacker must already hold {privilege}.")
+        facts.append(f"An attacker must already hold {_privilege_phrase(privilege)}.")
 
     complexity = _complexity(finding)
     facts.append(
@@ -918,24 +1102,30 @@ def _scope_and_preconditions(finding: dict) -> str:
     # ``role_gated`` on, stamping four permissionless High findings with "reported
     # as a trusted-role / centralization risk" — which on a contest triage is the
     # difference between a paid High and an out-of-scope note. (#3281)
+    # "conditional …" stays here and NOT in `is_permissionless`: it states a
+    # precondition, so there is no role to argue about, but rendering it as
+    # "any address can call it" is the mislabelling the explicit field exists to
+    # prevent. Everything else defers to the one absence vocabulary. (#3772)
     role_gated = (privilege != "not recorded"
-                  and not privilege.strip().casefold().startswith(
-                      ("none", "conditional", "n/a", "any", "unprivileged")))
+                  and not privilege.strip().casefold().startswith("conditional")
+                  and not is_permissionless(privilege))
     if role_gated:
         haystack = " ".join((
             _text(finding.get("attackScenario")), _text(finding.get("impact")),
             _text(finding.get("description")), _text(finding.get("rootCause"))))
         if _ESCALATION_RE.search(haystack):
             parts.append(
-                f"This attack requires the caller to hold **{privilege}**, and it is "
-                "in scope because it escapes that role's intended authority. The "
+                "This attack requires the caller to hold "
+                f"**{_privilege_phrase(privilege)}**, and it is in scope "
+                "because it escapes that role's intended authority. The "
                 "finding defeats a control the role was never meant to bypass (see "
                 "the mechanism above), so it is an escalation, not sanctioned "
                 "trusted-role use.")
         else:
             parts.append(
-                f"This attack requires the caller to hold **{privilege}**. No "
-                "escalation past that role's intended authority is claimed, so it is "
+                "This attack requires the caller to hold "
+                f"**{_privilege_phrase(privilege)}**. No escalation past that "
+                "role's intended authority is claimed, so it is "
                 "reported as a trusted-role / centralization risk: the trust "
                 "assumption it depends on, stated so the reader can weigh it.")
     for pre in _unverified_preconditions(finding):

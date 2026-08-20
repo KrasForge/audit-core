@@ -116,6 +116,58 @@ _DECL_TYPE_RE = re.compile(
     r"immutable|constant|public|private|internal|external\s)*\s*$")
 
 
+#: A value made only of decimal digits and the separators that appear inside a
+#: numeric literal (``1_000_000``, ``4,800``, ``1.5``). Such a value carries no
+#: entropy and cannot be a credential — it is an amount, a count, a block number
+#: or a wei measurement.
+_NUMERIC_VALUE_RE = re.compile(r"[0-9][0-9_,.]*")
+
+
+#: One word of an ordinary program identifier: letters, then digits ONLY as a
+#: trailing suffix (``token0``, ``IERC20``). Digits in the middle of a word are
+#: what an opaque credential does and what a name does not.
+_IDENT_WORD_RE = re.compile(r"[A-Za-z]+[0-9]*")
+
+#: A camelCase boundary, so ``depositToken`` splits into ``deposit`` + ``Token``.
+_CASE_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+#: Bounds on what may pass as an identifier. A Solidity/JS name is short and its
+#: words are pronounceable-length; the caps stop a long all-alphabetic opaque
+#: string from slipping through the word-structure test below.
+_IDENT_MAX_LEN = 32
+_IDENT_MAX_WORD = 12
+
+
+def _is_identifier_value(value: str) -> bool:
+    """Whether *value* is shaped like an ordinary program identifier.
+
+    True for ``depositToken``, ``venoStorm``, ``staking_token``, ``IERC20Token``,
+    ``token0``; false for ``abc123XYZ789secretvalue``, ``s3cr3t-value-here``,
+    ``ghp_abcdefghijklmnopqrstuvwx`` and any base64/hex blob.
+
+    The separator is WORD STRUCTURE, not the character class: an identifier and
+    an opaque alphanumeric credential draw on the same characters, so
+    ``^[A-Za-z_]\\w*$`` alone would exempt real secrets. A name decomposes into
+    camelCase / snake_case words, each of them letters with digits only
+    trailing; a credential's entropy shows up as digits embedded mid-word, as a
+    non-word character, or as one run of letters far longer than any word.
+    """
+    if len(value) > _IDENT_MAX_LEN:
+        return False
+    core = value.strip("_")
+    if not core or not core[0].isalpha():
+        return False
+    for chunk in core.split("_"):
+        if not chunk:
+            return False
+        for word in _CASE_BOUNDARY_RE.split(chunk):
+            if _IDENT_WORD_RE.fullmatch(word) is None:
+                return False
+            if len(word.rstrip("0123456789")) > _IDENT_MAX_WORD:
+                return False
+    return True
+
+
 def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
     """Mask a ``name = value`` credential, unless it is a code declaration.
 
@@ -128,6 +180,32 @@ def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
         before = match.string[:match.start(0)]
         line_start = before.rfind("\n") + 1
         if _DECL_TYPE_RE.search(before[line_start:]):
+            return match.group(0)
+        # A bare ``token`` in front of a purely NUMERIC value is a measurement,
+        # not a credential. "token" is the DeFi word for an ERC-20, and
+        # ``payment token: 4800000000000000`` (a wei amount) has the exact
+        # ``token<sep><value>`` shape the rule fires on — so the guard masked a
+        # decimal measurement as if it were an auth token, destroying numeric
+        # evidence a finding rests on. Only the bare ``token`` keyword is
+        # exempted, and only for a digits-and-separators value: a QUALIFIED
+        # secret (``auth_token``/``access-token``/``password``…) with a numeric
+        # value is still a secret, and a bare ``token: <opaque string>`` config
+        # credential still masks. (bare-token ``payment token: <wei>`` regression)
+        #
+        # An IDENTIFIER-shaped value after a bare ``token`` is the same false
+        # positive with a name instead of an amount, and it is the third leg of
+        # the class after the Solidity declaration (#3274) and the wei
+        # measurement. ``"token": "depositToken"`` in the p8 approvals table
+        # names WHICH ERC-20 state variable a low-risk-approval finding is
+        # about, so masking it leaves a finding that cannot say what it is
+        # about. Only a value that decomposes into ordinary camel/snake words is
+        # exempt (:func:`_is_identifier_value`), and only after the bare keyword:
+        # ``auth_token: <name>`` and ``token: <opaque blob>`` both still mask.
+        keyword = match.group(1) or ""
+        value = match.group(group) or ""
+        if keyword.lower() == "token" and (
+            _NUMERIC_VALUE_RE.fullmatch(value) or _is_identifier_value(value)
+        ):
             return match.group(0)
         return inner(match)
 
@@ -366,6 +444,26 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
         ),
         _mask_group("", 2),
     ),
+    # Certora Prover job link: the ``anonymousKey`` query parameter is a
+    # bearer credential, not an identifier. Anyone holding
+    # ``https://prover.certora.com/output/<job>/<hash>?anonymousKey=<token>``
+    # gets read access to that job's output — the sources fed to the prover,
+    # the counterexamples, the spec. Phase 5 inlines the job URL verbatim into
+    # ``test-results.json`` for every Certora run, so a write-up that cites the
+    # formal-verification evidence carries the token into the deliverable.
+    # Matched on the PARAMETER NAME rather than the host: Certora has served
+    # the same link from ``vaas-stg.certora.com`` and other hosts, and a
+    # host-scoped rule (the QuickNode/Ankr shape above) would mask one of them
+    # and leak the rest. This rule is deliberately NOT the generic ``key=value``
+    # heuristic — that one is suppressed inside a fenced code block, which is
+    # exactly where a report quotes an artefact's JSON. Only the token is
+    # masked, so the report can still say "see the Certora job for rule X".
+    (
+        re.compile(
+            r"(?i)(anonymous[_-]?key['\"]?\s*[=:]\s*['\"]?)([A-Za-z0-9_-]{16,})"
+        ),
+        _mask_group("", 2),
+    ),
     # Seed mnemonic / seed phrase supplied as a *labeled* value. Its value spans
     # spaces, so the generic key=value rule below (whose value stops at the first
     # whitespace) would mask only the first word and leak the rest — even though
@@ -397,7 +495,18 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
             # explicitly: a bare ``access_key`` / ``access-key`` carries no
             # ``secret`` stem and is neither ``app_key`` nor ``access_token``,
             # so it slipped through until now.
+            # The ``…_token`` credential vocabulary is spelled out, stem by
+            # stem, because the bare ``token`` alternative below cannot see any
+            # of it: its lookbehind rejects a preceding word character, so
+            # ``api_token=<secret>``, ``bot_token``, ``refresh_token`` and
+            # ``session_token`` matched NO rule at all and left the credential
+            # verbatim — and `contains_secret` then reported the artefact clean,
+            # so the fail-closed publish gate passed it. Only unambiguous auth
+            # stems are listed: a generic ``\w+[_-]token`` would swallow
+            # ``reward_token`` / ``deposit_token``, which is the over-redaction
+            # this rule family keeps having to walk back.
             r"(?:api[_-]?key|apikey|app[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|"
+            r"api[_-]?token|bot[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|"
             r"secret|client[_-]?secret|private[_-]?key|passphrase|"
             r"mnemonic|seed[_-]?phrase|password|passwd|pwd|dkey)[a-z0-9_]*"
             # Bare ``token`` WITHOUT a suffix: ``token=`` is a credential, but
@@ -407,7 +516,10 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
             # identifier ending in "token", so ``inputToken:``, ``outputToken:``,
             # ``POS_TOKEN =`` and ``isInputBaseToken =`` were all read as
             # credential assignments. Reports inline Solidity, where those are
-            # ordinary field and variable names. (#3274)
+            # ordinary field and variable names. (#3274) A PURELY NUMERIC value
+            # after a bare ``token`` is exempted in the replacer: "token" is also
+            # the DeFi word for an ERC-20, and ``payment token: <wei amount>`` is
+            # a measurement, not an auth token.
             r"|(?<![A-Za-z0-9_])token"
             r")"
             r"(['\"]?\s*[=:]\s*)"

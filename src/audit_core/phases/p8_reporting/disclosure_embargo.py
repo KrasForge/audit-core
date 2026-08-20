@@ -74,6 +74,16 @@ _TRACK_COORDINATED = "coordinated"
 # Truthy status labels that mark a finding as sitting on deployed / live code.
 _DEPLOYED_STATUSES = {"deployed", "live", "production", "mainnet"}
 
+# Address values that are recorded as a stand-in for "not known / not deployed"
+# rather than as a real on-chain instance.
+_ADDRESS_PLACEHOLDERS = {
+    "", "n/a", "na", "none", "tbd", "unknown", "-", "?",
+    "0x", "0x0", "0x" + "0" * 40,
+}
+
+# Scope keys carrying an explicit engagement-level deployed/live statement.
+_DEPLOYED_FLAG_KEYS = ("deployed", "onDeployedTarget", "live")
+
 
 def _is_deployed(f: dict) -> bool:
     """True when *f* is against a deployed / live target (doc 8.6 §6.4).
@@ -83,20 +93,70 @@ def _is_deployed(f: dict) -> bool:
     (``deployed`` / ``onDeployedTarget`` / ``live``) or a deployed-ish
     ``status`` string, since report.json findings carry that signal.
     """
-    for key in ("deployed", "onDeployedTarget", "live"):
+    for key in _DEPLOYED_FLAG_KEYS:
         if bool(f.get(key)):
             return True
     return str(f.get("status", "")).strip().lower() in _DEPLOYED_STATUSES
 
 
-def _finding_track(f: dict, policy: str, terms_embargo: int) -> str:
+def _engagement_deployed(scope: dict | None) -> bool:
+    """True when p0 anchored the whole ENGAGEMENT to deployed code (#3700).
+
+    ``_is_deployed`` reads a per-finding flag that nothing in the pipeline
+    writes: no producer between p0 and p7 emits ``deployed`` / ``live`` /
+    ``status`` onto a finding record, so the private-live track was
+    unreachable on every real run and a bug-bounty engagement against live,
+    fund-holding mainnet contracts came out uniformly ``embargoed`` with no
+    safe-harbor citation — the exact case §6.4 is written for.
+
+    The signal that DOES exist is engagement-level: ``scope.chains[].addresses``
+    holds the on-chain instances the engagement is anchored to (a bounty on
+    deployed contracts has them; a pre-deployment source review does not), and
+    a scope may state it outright with a ``deployed`` / ``live`` flag. Either
+    makes every finding in the run a finding against live code.
+
+    Placeholder addresses (``""``, ``"n/a"``, the zero address) are not
+    instances, so a scope that lists a chain with nothing deployed on it yet
+    stays non-deployed.
+    """
+    if not isinstance(scope, dict):
+        return False
+    for holder in (scope, scope.get("target"), scope.get("engagement")):
+        if isinstance(holder, dict):
+            for key in _DEPLOYED_FLAG_KEYS:
+                if bool(holder.get(key)):
+                    return True
+    chains = scope.get("chains")
+    if not isinstance(chains, list):
+        return False
+    for chain in chains:
+        if not isinstance(chain, dict):
+            continue
+        addresses = chain.get("addresses")
+        if not isinstance(addresses, dict):
+            continue
+        for value in addresses.values():
+            # Not an EVM-address regex: the packs anchor to base58 / bech32 /
+            # policy-id instances too, and those are just as deployed.
+            if str(value).strip().lower() not in _ADDRESS_PLACEHOLDERS:
+                return True
+    return False
+
+
+def _finding_track(
+    f: dict, policy: str, terms_embargo: int, engagement_deployed: bool = False,
+) -> str:
     """Choose the per-finding disclosure track (doc 8.6 §6.4).
 
     Deployed / live targets default to private-live (private-first) regardless
     of the engagement policy; otherwise an explicit embargo (policy or window)
     yields the embargoed track, and everything else is coordinated.
+
+    *engagement_deployed* is the engagement-level fallback (#3700): when the
+    whole target is deployed, a finding that carries no flag of its own is
+    still a finding against live code.
     """
-    if _is_deployed(f):
+    if _is_deployed(f) or engagement_deployed:
         return _TRACK_PRIVATE_LIVE
     if policy == _TRACK_EMBARGOED or terms_embargo > 0:
         return _TRACK_EMBARGOED
@@ -147,6 +207,7 @@ def run_disclosure_embargo(
     vendor_ack_days: int = 3,
     fix_days: int = 30,
     policy: dict | None = None,
+    scope: dict | None = None,
 ) -> dict:
     """Build a disclosure / embargo plan with a public-release gate.
 
@@ -156,6 +217,11 @@ def run_disclosure_embargo(
     *policy* is a resolved disclosure policy (see
     :mod:`audit_core.phases.p8_reporting.disclosure_policy`); when omitted the
     built-in default policy is used, reproducing the pre-config behaviour.
+
+    *scope* is p0's ``scope.json``. It supplies the engagement-level
+    deployed/live signal the private-live track needs (see
+    :func:`_engagement_deployed`, #3700); omitting it falls back to the
+    per-finding flag alone.
     """
     policy = policy if policy is not None else default_policy()
     # Not the raw p7 record set: `triaged-findings.json` carries the whole
@@ -187,6 +253,7 @@ def run_disclosure_embargo(
     )
 
     rd = _parse_date(report_date)
+    engagement_deployed = _engagement_deployed(scope)
 
     embargoes: list[FindingEmbargo] = []
     max_embargo = 0
@@ -200,7 +267,8 @@ def run_disclosure_embargo(
         )
         max_embargo = max(max_embargo, days)
         public_on = (rd + timedelta(days=days)).isoformat() if rd else ""
-        track = _finding_track(f, terms_policy, terms_embargo)
+        track = _finding_track(
+            f, terms_policy, terms_embargo, engagement_deployed)
         # Cite the safe-harbor reference only where it bites: private-live
         # (deployed / live-funds) findings under §6.4.
         finding_sh = sh_reference if track == _TRACK_PRIVATE_LIVE else ""
@@ -323,6 +391,8 @@ def run_disclosure_embargo(
         f"{len(embargoes)} finding(s), policy '{terms_policy}', max embargo "
         f"{max_embargo}d; public release {'OPEN' if ready else 'CLOSED'}"
         + (f"; platform '{plat}' ({mode})" if plat else f"; {mode}")
+        + ("; engagement is anchored to deployed on-chain code, so findings "
+           "default to the private-live track" if engagement_deployed else "")
         + (f"; {len(suppressed)} non-disclosable p7 record(s) suppressed"
            if suppressed else "")
     )

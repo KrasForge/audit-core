@@ -296,6 +296,44 @@ class TestACorrectionCanBeRecorded:
         assert res["apply"]["appliedCount"] == 1 and res["apply"]["refusedCount"] == 0
         assert "justificationHistory" not in findings["findings"][0]
 
+    # A correction may CLEAR a field, not only re-point it. The apply loop
+    # skipped an empty proposal value unconditionally, so an auditor who
+    # over-clustered could never un-mark a `duplicateOf`: the correction API was
+    # one-directional. An explicit blank under `correctionReason` now clears.
+    def test_a_correction_can_clear_duplicate_of(self):
+        findings = {"findings": [{
+            "id": "F-009", "finalSeverity": "high", "duplicateOf": "CAND-010",
+        }]}
+        res = sp.apply_severity_decisions(findings, {"F-009": {
+            "finalSeverity": "high",
+            "correctionReason": "revert family merge to strict same-defect",
+            "duplicateOf": "",
+        }})
+        record = findings["findings"][0]
+        assert record["duplicateOf"] == ""
+        # The grade beside it is untouched, and the prior link is kept as
+        # provenance rather than silently dropped.
+        assert record["finalSeverity"] == "high"
+        history = record["justificationHistory"]
+        assert any(h["field"] == "duplicateOf"
+                   and h["supersededText"] == "CAND-010" for h in history)
+        assert res["apply"]["refusedCount"] == 0
+
+    def test_clearing_duplicate_of_needs_a_correction_reason(self):
+        # WITHOUT correctionReason the same blank is "nothing to say" and must
+        # NOT erase a real link -- the guard the clear path is carved out of.
+        findings = {"findings": [{"id": "F-009", "duplicateOf": "CAND-010"}]}
+        sp.apply_severity_decisions(findings, {"F-009": {"duplicateOf": ""}})
+        assert findings["findings"][0]["duplicateOf"] == "CAND-010"
+
+    def test_an_empty_final_severity_can_never_blank_a_grade(self):
+        # `finalSeverity` is excluded from the clearable set: an empty proposal
+        # under a correction must not drop a record's grade.
+        findings = {"findings": [{"id": "F-009", "finalSeverity": "high"}]}
+        sp.apply_severity_decisions(findings, {"F-009": {
+            "correctionReason": "typo", "finalSeverity": ""}})
+        assert findings["findings"][0]["finalSeverity"] == "high"
+
 
 # ── #3668: a task with no signals must refuse, not ask ──────────────────────
 

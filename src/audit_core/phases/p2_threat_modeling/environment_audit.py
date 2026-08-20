@@ -621,7 +621,11 @@ def _assumptions_from_fingerprint(fingerprint: dict) -> list[EnvironmentAssumpti
 
     # Compiler/optimiser assumptions
     compiler = fingerprint.get("compiler", {})
-    if compiler.get("optimizer", {}).get("enabled"):
+    # `optimizer: null` (the setting was never measured) makes the two-arg
+    # `.get("optimizer", {})` return None and raise, because the default covers
+    # an ABSENT key only. An unmeasured optimizer raises no assumption — it is
+    # not evidence the optimizer is on. (#3699)
+    if (compiler.get("optimizer") or {}).get("enabled"):
         results.append(EnvironmentAssumption(
             assumption="Compiler optimiser does not remove safety-critical checks",
             enforcedInCode=False,

@@ -81,3 +81,66 @@ class TestInstr:
         assert all(isinstance(i.effect, Effect) for i in tf.instrs)
         assert any(i.resource == ResourceOp.MOVE or i.resource == ResourceOp.BURN
                    for i in tf.instrs)
+
+
+DESUGARED = """
+contract Ledger {
+    mapping(address => uint256) public poolAmounts;
+    uint256 public totalWeights;
+
+    function credit(address t, uint256 a) external {
+        poolAmounts[t] = poolAmounts[t] + a;
+    }
+    function creditReversed(address t, uint256 a) external {
+        poolAmounts[t] = a + poolAmounts[t];
+    }
+    function debit(address t, uint256 a) external {
+        poolAmounts[t] = poolAmounts[t] - a;
+    }
+    function reassign(uint256 _totalWeights, uint256 w) external {
+        totalWeights = _totalWeights + w;
+    }
+    function flip(address t, uint256 a) external {
+        poolAmounts[t] = a - poolAmounts[t];
+    }
+}
+"""
+
+
+def _ledger(name):
+    unit = parse(DESUGARED)
+    contract = unit.contracts[0]
+    state = {"poolAmounts", "totalWeights"}
+    fn = next(f for f in contract.functions if f.name == name)
+    return lower_function(fn, state)
+
+
+class TestDesugaredCompoundAssignment:
+    """`x = x + a` is `x += a`, and the lowering saw only the second. (#3730)
+
+    The reported target writes every `Vault` ledger credit the long way, so the
+    contract lowered to zero resource ops and the conservation law was never
+    evaluated in it.
+    """
+
+    def test_self_increment_is_a_credit(self):
+        assert _ledger("credit").resource_delta() == 1
+
+    def test_addition_commutes(self):
+        assert _ledger("creditReversed").resource_delta() == 1
+
+    def test_self_decrement_is_a_debit(self):
+        # Both directions land together: recognising `x = x + a` alone would
+        # leave `x = x - a` invisible, and a function holding both would gain a
+        # credit with no debit to clear it.
+        assert _ledger("debit").resource_delta() == -1
+
+    def test_write_of_a_different_variable_is_not_a_credit(self):
+        # `totalWeights = _totalWeights + w` reads a DIFFERENT name than it
+        # writes, so it is an assignment, not a self-increment.
+        assert _ledger("reassign").resource_delta() == 0
+
+    def test_subtraction_from_is_not_a_debit(self):
+        # `x = a - x` does not decrement x by a; inventing a debit here would
+        # clear a real credit.
+        assert _ledger("flip").resource_delta() == 0

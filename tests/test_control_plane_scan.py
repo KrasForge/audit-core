@@ -1143,3 +1143,237 @@ contract C {
     assert result.custom_modifiers == []
     actors = _build_actors([result], [])
     assert not any(a.name == "foo" for a in actors)
+
+
+# ── #3698: actors.json must not assert a complete actor model ───────────────
+
+
+_ENTRYPOINT_LIKE = """
+// SPDX-License-Identifier: GPL-3.0
+pragma solidity ^0.8.28;
+
+contract EntryPointLike {
+    function handleOps(bytes[] calldata ops, address payable beneficiary)
+        external
+    {
+        this.innerHandleOp(ops[0]);
+        (bool ok, ) = beneficiary.call{value: 1}("");
+        require(ok, "AA91 failed send to beneficiary");
+    }
+
+    function innerHandleOp(bytes calldata op) external returns (uint256) {
+        require(msg.sender == address(this), "AA92 internal call only");
+        return op.length;
+    }
+}
+"""
+
+_BASE_PAYMASTER_LIKE = """
+pragma solidity ^0.8.28;
+
+abstract contract BasePaymasterLike is Ownable {
+    function withdrawTo(address payable to, uint256 a) public onlyOwner {}
+    function addStake(uint32 d) external payable onlyOwner {}
+}
+"""
+
+
+def _entrypoint_like_repo(tmp_path):
+    src = tmp_path / "contracts" / "core"
+    src.mkdir(parents=True)
+    (src / "EntryPointLike.sol").write_text(_ENTRYPOINT_LIKE)
+    (src / "BasePaymasterLike.sol").write_text(_BASE_PAYMASTER_LIKE)
+    return tmp_path
+
+
+def test_sender_compare_functions_found(tmp_path):
+    """A `require(msg.sender == …)` guard with no modifier is a real privilege
+    boundary the name-driven extractor cannot represent. (#3698)"""
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        evm_sender_compare_functions,
+    )
+
+    fns = evm_sender_compare_functions(_ENTRYPOINT_LIKE)
+    assert "innerHandleOp" in fns
+    assert "handleOps" not in fns
+
+
+def test_sender_compare_ignores_modifier_guarded(tmp_path):
+    """A function whose header already carries a modifier is discovered as an
+    actor power, so it must not be counted as unmodelled. (#3698)"""
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        evm_sender_compare_functions,
+    )
+
+    text = """
+contract C {
+    function f() external onlyOwner { require(msg.sender != address(0)); }
+}
+"""
+    assert evm_sender_compare_functions(text) == []
+
+
+def test_actors_disclose_the_discovery_mechanism(tmp_path):
+    """`coverageLimitation: ""` on an ERC-4337-shaped target read downstream as
+    "the actor model is complete".
+
+    The audited EntryPoint is ownerless and adminless: its roles are set by an
+    in-body `msg.sender` comparison and by calldata field position, and the one
+    actor the scan reports (`owner`) comes from the `BasePaymaster` reference
+    base class. The scan is right to find no more — it discovers actors by name
+    — but it must say so instead of shipping an empty limitation. (#3698)
+    """
+    repo = _entrypoint_like_repo(tmp_path)
+    result = run_control_plane_scan(repo, {}, {}, {}, skip_tools=True)
+
+    assert isinstance(result, Actors)
+    lim = result.coverageLimitation
+    assert lim, "an empty coverageLimitation asserts a complete actor model"
+    assert "msg.sender" in lim
+    assert "calldata field position" in lim
+    assert "UNKNOWN" in lim
+    # quantified, so a reader can go and look at the functions it names
+    assert "innerHandleOp" in lim
+
+
+def test_actors_disclose_no_scope_defined_actor(tmp_path):
+    """Every actor inferred from source, none declared in scope.json, is worth
+    saying: the one found here lives in a base class the target ships for
+    integrators to inherit. (#3698)"""
+    repo = _entrypoint_like_repo(tmp_path)
+    result = run_control_plane_scan(repo, {}, {}, {}, skip_tools=True)
+    assert [a.name for a in result.actors] == ["owner"]
+    assert "No actor came from scope.json" in result.coverageLimitation
+
+
+def test_actor_limitation_keeps_the_no_sources_clause(tmp_path):
+    """The #3561 clause must survive: no source file read is still UNKNOWN."""
+    empty = tmp_path / "empty"
+    (empty / "contracts").mkdir(parents=True)
+    result = run_control_plane_scan(empty, {}, {}, {}, skip_tools=True)
+    assert "missingAuthFunctions was not computed" in result.coverageLimitation
+    assert "Empty is UNKNOWN, not clean" in result.coverageLimitation
+
+
+def test_soroban_actors_also_disclose(tmp_path):
+    """Same defect, second copy: the Soroban path set `coverageLimitation`
+    nowhere at all. (#3698)"""
+    src = tmp_path / "src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text(
+        """
+#[contractimpl]
+impl Token {
+    pub fn set_admin(env: Env, new_admin: Address) {
+        new_admin.require_auth();
+    }
+}
+"""
+    )
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "t"\n')
+    result = run_control_plane_scan(
+        tmp_path, {}, {"framework": "soroban-sdk"}, {}, skip_tools=True,
+    )
+    assert "UNKNOWN" in result.coverageLimitation
+    assert "require_auth" in result.coverageLimitation
+
+
+# ── #3777: an access check called as an internal helper, not a modifier ──────
+
+
+_GMX_FORK_VAULT = """
+pragma solidity 0.6.12;
+contract Vault {
+    address public gov;
+    address public priceFeed;
+    bool public isSwapEnabled;
+    mapping (address => bool) public isLiquidator;
+
+    function setIsSwapEnabled(bool v) external { _onlyGov(); isSwapEnabled = v; }
+
+    function setLiquidator(address l, bool a) external {
+        _onlyGov();
+        isLiquidator[l] = a;
+    }
+
+    function setPriceFeed(address p) external {
+        _onlyGov();
+        _validate(p != address(0), 1);
+        priceFeed = p;
+    }
+
+    function setAnyoneCanCall(address p) external { priceFeed = p; }
+
+    // we have this validation as a function instead of a modifier to reduce
+    // contract size
+    function _onlyGov() private view { _validate(msg.sender == gov, 53); }
+
+    function _validate(bool cond, uint256 code) private view {
+        require(cond, "Vault: forbidden");
+    }
+}
+"""
+
+
+def test_inbody_auth_helper_call_is_not_an_unprotected_setter(tmp_path):
+    # #3777: GMX-v1 and its forks write the gov check as `_onlyGov();` in the
+    # body ("we have this validation as a function instead of a modifier to
+    # reduce contract size"), so the setter carries no modifier and no inline
+    # msg.sender comparison of its own. Every configuration setter on the fork
+    # was reported as "anyone to setX — unprotected setter", and Phase 2 budgeted
+    # whole review lanes to those false boundaries.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(_GMX_FORK_VAULT)
+    result = _scan_file(sol, "Vault.sol")
+    assert "setIsSwapEnabled" not in result.unprotected_setters
+    assert "setLiquidator" not in result.unprotected_setters
+    assert "setPriceFeed" not in result.unprotected_setters
+    boundaries = _detect_trust_boundaries([result], _build_actors([result], []))
+    assert not any("setPriceFeed" in b and "unprotected setter" in b
+                   for b in boundaries)
+
+
+def test_inbody_auth_helper_fix_keeps_the_real_unprotected_setter(tmp_path):
+    # #3777 (guard): the whole value of the pass is the setter that really is
+    # permissionless. `setAnyoneCanCall` calls no helper and must survive.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(_GMX_FORK_VAULT)
+    result = _scan_file(sol, "Vault.sol")
+    assert "setAnyoneCanCall" in result.unprotected_setters
+
+
+def test_auth_helper_resolved_by_body_not_by_name(tmp_path):
+    # #3777 (guard): a callee qualifies by what its BODY does, never by its
+    # name. `_onlyRecent` never reads msg.sender, so a setter calling it is
+    # still unprotected — guessing from the `_onlyX` spelling would have
+    # silenced a real finding.
+    sol = tmp_path / "V.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function setFee(uint256 f) external { _onlyRecent(); fee = f; }
+    function _onlyRecent() private view { require(block.timestamp > start); }
+}
+"""
+    )
+    result = _scan_file(sol, "V.sol")
+    assert "setFee" in result.unprotected_setters
+
+
+def test_auth_helper_must_be_called_as_a_statement(tmp_path):
+    # #3777 (guard): a `view` helper whose result is DISCARDED can only revert,
+    # which is what makes the pair sound. The same helper used as a value
+    # (`if (_isGov()) {...}`) decides nothing on its own and must not suppress.
+    sol = tmp_path / "V.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract V {
+    function setFee(uint256 f) external { if (_isGov()) { emit Noted(); } fee = f; }
+    function _isGov() private view returns (bool) { return msg.sender == gov; }
+}
+"""
+    )
+    result = _scan_file(sol, "V.sol")
+    assert "setFee" in result.unprotected_setters

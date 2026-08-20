@@ -173,6 +173,10 @@ class TestRegistry:
             # The gas deliverable, rendered standalone because Code4rena and
             # CodeHawks award and judge the gas pot separately (#3674).
             "gas-optimizations.json",
+            # The 0B scope reconciliation. #3078 moved the body next to its
+            # producer and never added the dispatch entry, so the artefact that
+            # argues the scope boundary shipped without a .md (#3700).
+            "scope-conflicts.json",
         }
         assert set(_RENDERERS.keys()) == expected
 
@@ -308,6 +312,20 @@ class TestEnvironment:
         assert "src/Vault.sol" in md
         assert "**PUSH0 risk:** Yes" in md
         assert "unused local" in md
+
+    def test_unmeasured_optimizer_does_not_render_as_disabled(self):
+        # `optimizer: null` is "nothing read the setting", and the renderer said
+        # "**Optimizer:** disabled" — the unset default reaching a human reader
+        # as a statement about the target. (#3699)
+        env = models.Environment(
+            framework="none (verified source fetched from an explorer)",
+            compilerVersions=["0.8.15"],
+            optimizerSource="not-measured-no-build-config",
+        )
+        md = _non_empty_md("environment.json", env.to_dict())
+        assert "**Optimizer:** not measured" in md
+        assert "not-measured-no-build-config" in md
+        assert "**Optimizer:** disabled" not in md
 
 
 class TestFingerprint:
@@ -1182,6 +1200,32 @@ def test_graph_analysis_sinks_table_has_no_dead_type_column():
     assert "| transfer | Vault |" in md
 
 
+def test_scope_conflicts_dispatches_to_its_producer_owned_renderer():
+    # #3078 moved the scope-conflicts body next to the producer that owns the
+    # schema and left render.py "only to dispatch to it" — but no `_RENDERERS`
+    # entry was ever added, so render() returned "" and both writers read that
+    # as "no renderer, JSON only". scope-conflicts.json was the one artefact in
+    # p0_scoping/ with no .md sibling, and it is the one an auditor hands the
+    # client to argue the scope boundary. Membership alone is not the test: the
+    # entry has to reach the producer's body. (#3700)
+    md = _non_empty_md("scope-conflicts.json", {
+        "outOfScopeReferenced": [{
+            "referencedFile": "src/Lib.sol",
+            "referencedBy": ["src/Vault.sol"],
+            "kind": "out-of-scope-referenced",
+            "suggestion": "add to in-scope: imported by in-scope code",
+            "note": "",
+        }],
+        "dependencyReconciliation": [],
+        "boundarySuggestions": [],
+        "notes": "Scanned 1 in-scope source file.",
+    })
+    assert "# Scope Conflicts" in md
+    assert "src/Lib.sol" in md
+    # the notes string is the "empty != clean" signal and must survive dispatch
+    assert "Scanned 1 in-scope source file." in md
+
+
 def test_zk_provenance_renders_and_keeps_unknown_verdicts_unknown():
     # zk-provenance.json had no `_RENDERERS` entry, so render() returned ""
     # and no zk-provenance.md was ever written — the vkMatch verdict, the
@@ -1434,6 +1478,21 @@ class TestVmSemanticDiffHarnesses:
         assert "None" not in row
 
 
+class TestVmSemanticDiffRiskSummary:
+    def test_risk_summary_reaches_the_markdown(self):
+        # The rendered .md carried the heading and the two chain names and
+        # nothing else, so a run whose diff reached no verdict rendered
+        # identically to one that did. (#3697)
+        from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+            build_vm_semantic_diff_from_names,
+        )
+
+        report = build_vm_semantic_diff_from_names("ethereum", "arbitrum")
+        md = _non_empty_md("vm-semantic-diff.json", report.to_dict())
+        assert "## Risk Summary" in md
+        assert "unknown:" in md
+
+
 # ── #3290: an extensionless artefact name is a caller bug, not absence ──────
 
 
@@ -1461,3 +1520,53 @@ class TestRenderRejectsAStem:
         from audit_core import render as render_mod
 
         assert [k for k in render_mod._RENDERERS if "." not in k] == []
+
+
+# ── #3770: a scalar row must not take the producer down ────────────────────
+
+
+class TestScalarRowsRenderInsteadOfRaising:
+    """`provenProperties: ["StakeLedger.ledgerSolvency", ...]` is the shape a
+    Certora rule list has before `_to_proven` wraps it, and it is what a
+    hand-bridged p5 artefact keeps. Calling `.get` on every entry raised
+    ``AttributeError: 'str' object has no attribute 'get'`` INSIDE the renderer,
+    which aborted `mutation_test`, `gas_dos_test` and `fork_test` over MCP after
+    each had already written its artefact — while the identical CLI subcommand
+    exited 0, because the CLI renders markdown only under ``--markdown``.
+    """
+
+    def _md(self, data):
+        from audit_core.render import render
+        return render("test-results.json", data)
+
+    def test_a_bare_property_name_renders_as_the_property(self):
+        md = self._md({
+            "testRuns": [], "violations": [],
+            "provenProperties": ["StakeLedger.ledgerSolvency"],
+        })
+        assert "StakeLedger.ledgerSolvency" in md, (
+            "the name is the only thing the row carries; dropping it would "
+            "trade a crash for a silently empty table"
+        )
+
+    def test_scalar_rows_in_every_list_of_the_artefact(self):
+        md = self._md({
+            "testRuns": ["forge"],
+            "violations": ["EntryPoint.depositNeverWraps"],
+            "provenProperties": [None],
+        })
+        assert "forge" in md
+        assert "EntryPoint.depositNeverWraps" in md
+
+    def test_a_record_row_is_unchanged(self):
+        md = self._md({
+            "testRuns": [{"method": "unit", "tool": "forge", "target": "T",
+                          "result": "pass", "duration": "1s"}],
+            "violations": [{"property": "P", "method": "unit", "tool": "forge",
+                            "severity": "high", "counterexample": "x"}],
+            "provenProperties": [{"property": "Q", "tool": "certora",
+                                  "scope": "S"}],
+        })
+        for expected in ("unit", "forge", "P", "high", "Q", "certora", "S"):
+            assert expected in md
+

@@ -4997,6 +4997,17 @@ class PocRun:
     #: protocol: profit arrives as a direct balance delta, not through a priced
     #: swap, and p6 already produces the figure the ledger wants. (#3533)
     measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    #: The `forge test -vv` terminal output this run produced, verbatim (ANSI
+    #: stripped, head/tail capped with an explicit elision marker). The run was
+    #: executed and its console output thrown away, so the one artefact that
+    #: PROVES the exploit reproduced -- the `[PASS]` line, the PoC's own
+    #: `Logs:`, the `Suite result:` -- existed for the length of one
+    #: `subprocess.run` and then only in a `raw/` side file no consumer reads.
+    #: `_observed_result_section` was written to render it (#3698) and no
+    #: producer ever wrote the field, so the section was absent from 97 of 97
+    #: findings on the reported run. Empty when forge never ran: an absent
+    #: measurement must stay distinguishable from a pass. (#3781)
+    consoleOutput: str = ""
     notes: str = ""
 
 
@@ -5058,6 +5069,15 @@ class PoCInfo:
     #: instead of a price model that does not fit the protocol's bug class.
     #: (#3533)
     measuredDeltas: list[MeasuredDelta] = field(default_factory=list)
+    #: The captured `forge test -vv` output of the run that produced
+    #: `verified`, carried from `PocRun.consoleOutput` so the evidence travels
+    #: with the finding instead of dying in p6. Written ONLY off a passing run,
+    #: for the same reason `measuredDeltas` is: output logged on the way to a
+    #: revert measures nothing, and a FAIL log rendered under "Observed Result"
+    #: in a client report reads as evidence for the very finding it refutes.
+    #: Empty means no PoC ran, which the renderer shows by omitting the
+    #: section rather than by printing an empty one. (#3781)
+    observedResult: str = ""
 
 
 @dataclass
@@ -6539,6 +6559,11 @@ class PreFilledFinding:
     #: `poc` a string, so the route was unreachable on the artefact it was
     #: built to read. (#3671)
     pocVerified: bool = False
+    #: The verbatim `forge test` output of the passing PoC, rejoined from p6's
+    #: `validated-findings.json` on the same id/sourceId keys `_poc_texts`
+    #: uses. Machine-owned evidence, not prose: it is re-derived from the p6
+    #: artefact every run and is never authored here. (#3781)
+    observedResult: str = ""
 
 
 @dataclass
@@ -6774,6 +6799,12 @@ class ReportFinding:
     #: `poc` text so #3539's dispositive permissionless route survives the
     #: p6 -> p8 copy. (#3671)
     pocVerified: bool = False
+    #: The passing PoC's verbatim terminal output. `_observed_result_section`
+    #: has rendered this since #3698 and nothing wrote it, so the section never
+    #: appeared in a generated report and the console blocks in the reports
+    #: that had them were pasted in by hand. This is the field that arrives
+    #: from p6 through `PreFilledFinding`. (#3781)
+    observedResult: str = ""
 
 
 @dataclass

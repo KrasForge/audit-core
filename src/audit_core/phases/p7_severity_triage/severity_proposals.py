@@ -58,6 +58,14 @@ VERDICT_LABELS: dict[str, str] = {
     "invalid-finding": "not-a-finding",
 }
 
+#: Free-form fields a CORRECTION (one carrying `correctionReason`) may CLEAR by
+#: supplying the key explicitly blank. `finalSeverity` is deliberately excluded:
+#: it is a graded value, and blanking it via an empty proposal would silently
+#: drop a record's grade rather than correct it.
+_CLEARABLE: frozenset[str] = frozenset({
+    "justification", "overrides", "duplicateOf",
+})
+
 _SCHEMA_HINT: dict[str, str] = {
     "finalSeverity": "string: Critical | High | Medium | Low | Info",
     "justification": "string: why this grade, citing the signals / rubric",
@@ -351,7 +359,27 @@ def apply_severity_decisions(
         for key in ("finalSeverity", "justification", "overrides",
                     "duplicateOf"):
             if not fields.get(key):
-                continue
+                # An empty value is normally "nothing to say" and is skipped, so
+                # having nothing to say cannot erase a real one. The one
+                # exception is a deliberate CORRECTION that EXPLICITLY carries
+                # the key blank (`key in fields`): that is a request to CLEAR the
+                # field -- un-mark an over-clustered `duplicateOf`, drop a stale
+                # `justification` -- which is the removal half of the
+                # `correctionReason` override the write path below otherwise only
+                # supports for RE-POINTING to a new value. Without this the API
+                # was one-directional: an auditor who mis-clustered could never
+                # revert it. Restricted to the free-form `_CLEARABLE` keys and to
+                # a record that actually has a value to clear, so an empty
+                # `finalSeverity` can never blank a grade and a no-op clear
+                # never fabricates a `setKeys` entry.
+                clearing = (
+                    bool(correction)
+                    and key in fields
+                    and key in _CLEARABLE
+                    and bool(f.get(key))
+                )
+                if not clearing:
+                    continue
             if f.get(key) and not correction:
                 skipped.append({"findingId": fid, "field": key,
                                 "refused": True,

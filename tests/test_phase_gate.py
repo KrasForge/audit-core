@@ -597,6 +597,63 @@ class TestARepoLessPhaseToolIsStillRecordable:
         assert set(repo_less) <= {"detector_benchmark"}, repo_less
 
 
+class TestThePreflightCanNameTheRunItBelongsTo:
+    """`check_external_server_env` ran, answered correctly, and was unrecordable.
+
+    #3555 put the p0 pre-flight in the ledger denominator — a pre-flight
+    invisible to closure is one a run can skip while still reporting the phase
+    closed. It did not give it a numerator: the tool's MCP schema took only
+    `name`, and `_record_phase_run` derives the ledger path from the call's OWN
+    arguments, so on any run with a non-default output dir there was no argument
+    that could place it. Observed on the account-abstraction run: the tool
+    returned readiness for ~50 servers and `phase_status` still reported p0
+    `expected 15, accounted 14, open ["check_external_server_env"]`. The only
+    exit was a waiver, which records "does not apply" about a tool that ran.
+
+    #3651 fixed the mirror-image case — `detector_benchmark` has `output_dir`
+    and no `repo` — and its guard above tests for exactly that shape, so a tool
+    with NEITHER slipped past it. The second test here pins the invariant that
+    was actually wanted. (#3698)
+    """
+
+    def test_the_preflight_records_against_the_named_output_dir(self, tmp_path):
+        from audit_core.mcp_server import (
+            _record_phase_run,
+            check_external_server_env,
+        )
+
+        args = {"output_dir": str(tmp_path)}
+        result = check_external_server_env(**args)
+        assert "error" not in result, "the probe itself must be unchanged"
+        _record_phase_run("check_external_server_env", args, result)
+        runs = pc.load_ledger(tmp_path).get("runs") or {}
+        assert runs.get("check_external_server_env", {}).get("status") == "ran"
+
+    def test_every_phase_tagged_tool_can_name_an_output_dir(self):
+        """The invariant #3651 meant: a tool the ledger counts must be able to
+        say WHICH run it ran in. Names a repo, an output dir, or both."""
+        import inspect
+
+        from audit_core import mcp_server
+        from audit_core.phase_surface import TOOLS
+
+        unplaceable = []
+        for name, _cli, _phase in TOOLS:
+            fn = getattr(mcp_server, name, None)
+            if fn is None or not callable(fn):
+                continue
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                continue
+            if not ({"repo", "output_dir"} & set(params)):
+                unplaceable.append(name)
+        assert unplaceable == [], (
+            "phase-tagged tools whose ledger row can never be written: "
+            f"{unplaceable}"
+        )
+
+
 class TestAToolThatRanAndDecidedNothing:
     """Accounted for and decided something were the same claim. (#3697)
 

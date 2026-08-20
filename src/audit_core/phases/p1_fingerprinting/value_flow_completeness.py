@@ -54,6 +54,7 @@ from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _has_egress,
     _has_inflow,
     value_holding_names,
+    value_struct_names_across,
 )
 from audit_core.runner import log
 
@@ -207,10 +208,15 @@ COVERAGE_LIMITATION = (
     "lock-never-cleared, write-only-mapping (plus suppressed-sink). "
     "read-never-written, unguarded-sink, oracle-no-staleness and "
     "unpausable-mutation are declared in the ruleset but no facts are fed to "
-    "them, so they can never fire. A node is a `uintN` state variable with an "
-    "explicit visibility keyword, a `mapping(... => uintN)`, or a `bool` on the "
-    "lock word list: arrays, structs, enums, locals, `address`/`bytes` state and "
-    "raw `balanceOf(address(this))` custody are all out of scope. Out-of-bounds "
+    "them, so they can never fire. A node is a `uintN` state variable "
+    "(visibility optional, #3625), a `mapping(... => uintN)`, a `mapping(... => "
+    "Struct)` whose struct declares a numeric member (resolved across the whole "
+    "corpus, #3766), or a `bool` on the lock word list: arrays, enums, locals, "
+    "struct FIELDS reached through a storage pointer, `address`/`bytes` state "
+    "and raw `balanceOf(address(this))` custody are all out of scope. A node is "
+    "kept only if a crediting site can be attributed to it by NAME, so a ledger "
+    "written as `Info storage i = m[k]; i.amount = ...` is seen as a "
+    "declaration and dropped as a node. Out-of-bounds "
     "writes, unconditional reverts and partial accounting (one `-=` anywhere in "
     "the corpus asserts outflow, so no rule compares the credit-site set against "
     "the debit-site set) are not modelled. A drain that exists in source but "
@@ -515,11 +521,27 @@ def run_value_flow_completeness(
     # value surface is a plain per-holder ledger — Connext's `routerBalances`
     # yielded "0 value node(s)" while being the only thing the contract
     # custodies. Widening the survey does NOT widen the findings. (#3306)
+    # Struct value types resolve against EVERY gathered source, not the
+    # scope-filtered corpus and not the declaring file: `struct DepositInfo`
+    # lives in `IStakeManager.sol` while `mapping(address => DepositInfo)
+    # deposits` lives in `StakeManager.sol`, and an engagement routinely puts
+    # the interface out of scope. A type name is not a value-flow fact, so
+    # looking it up cannot let an out-of-scope drain clear an in-scope sink the
+    # way #3192 guards against — it only decides whether an IN-SCOPE
+    # declaration is a ledger. Resolving per file made the ERC-4337 EntryPoint's
+    # entire native-ETH ledger invisible, and the artefact then asserted the
+    # target "keeps no internal accounting state". (#3766)
+    corpus_structs = value_struct_names_across(
+        strip_noncode(text) for _p, text in (raw_sources or ())
+        if isinstance(text, str)
+    )
     candidates = [
-        (path, text, value_holding_names(text)) for path, text in sources
+        (path, text, value_holding_names(text, extra_structs=corpus_structs))
+        for path, text in sources
     ]
     drain_candidates = {
-        path: set(_candidate_names(text)) for path, text in sources
+        path: set(_candidate_names(text, extra_structs=corpus_structs))
+        for path, text in sources
     }
     known_nodes = {n.lower() for _, _, names in candidates for n in names}
 
@@ -792,12 +814,36 @@ def run_value_flow_completeness(
                 "accounting state is UNDETERMINED here"
             )
         else:
+            # Everything in `declarations_seen` at this point ALREADY PASSED the
+            # value-node type filter — the only drop between the funnel's two
+            # counters is the "never credited" guard, which asks whether a
+            # textual credit site exists, not whether the variable is accounting
+            # state. So "this contract keeps no internal accounting state in
+            # scope (14 declaration(s) seen, none kept)" contradicted itself on
+            # its own terms, and on the ERC-4337 EntryPoint it was flatly false:
+            # `deposits` is the whole native-ETH ledger, credited exclusively
+            # through a `DepositInfo storage info = deposits[account]` pointer
+            # that no name-keyed pattern can see. Report the drop REASON, which
+            # the pass can support, instead of a verdict about the target, which
+            # it cannot. (#3767, was #3625)
             why = (
-                f"this contract keeps no internal accounting state in scope "
-                f"({len(declarations_seen)} declaration(s) seen, none kept)"
+                f"{len(declarations_seen)} value-holding declaration(s) were "
+                f"seen and every one was dropped before the rules ran, because "
+                f"no crediting site could be attributed to it (a ledger written "
+                f"through a storage pointer or a struct field looks exactly "
+                f"like this). Whether this contract keeps recoverable internal "
+                f"accounting state is UNDETERMINED here"
             )
         if custody:
-            why += f"; its value surface is external custody ({custody})"
+            # "its value surface IS external custody" is an inference that only
+            # holds under the retracted premise that there is no internal
+            # ledger. With declarations in hand it is an additional observation,
+            # not a characterisation of the target. (#3767)
+            why += (
+                f"; its value surface is external custody ({custody})"
+                if not declarations_seen else
+                f"; the corpus also shows externally-held value ({custody})"
+            )
         note = (
             f"value-flow completeness decided nothing: {why}. All three "
             f"negative-space templates reason about internal accounting state, "

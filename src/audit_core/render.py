@@ -4264,6 +4264,14 @@ def _render_report(d: dict) -> str:
                 parts.append(f"\n**Impact:** {f['impact']}")
             if f.get("poc"):
                 parts.append(f"\n**PoC:**\n```\n{f['poc']}\n```")
+            # What running that PoC actually printed. Same `**Label:**` + fence
+            # convention as the PoC block above it, and the same order the
+            # per-finding Immunefi renderer uses (reproduce, then result). The
+            # field is empty unless a PoC ran green, so a finding without a
+            # demonstration renders exactly as it did before. (#3781, #3698)
+            if f.get("observedResult"):
+                parts.append(
+                    f"\n**Observed Result:**\n```\n{f['observedResult']}\n```")
             if f.get("recommendation"):
                 parts.append(f"\n**Recommendation:** {f['recommendation']}")
             disc_line = _disclosure_summary(f)
@@ -7287,6 +7295,17 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                 )
             if not condensed and f.get("poc"):
                 parts.append(f"<pre>{_esc(f['poc'])}</pre>")
+            # The PoC's terminal output, beside the PoC in the HTML deliverable
+            # too. `report.md` and `report.html` render the same `report.json`,
+            # and a section present in one and missing from the other is two
+            # documents disagreeing about how well the finding is evidenced.
+            # `<pre>` because it is fixed-width output whose indentation is
+            # part of the evidence. (#3781)
+            if not condensed and f.get("observedResult"):
+                parts.append(
+                    f"<div class='field'><b>Observed Result:</b></div>"
+                    f"<pre>{_esc(f['observedResult'])}</pre>"
+                )
             # Per-finding disclosure track / embargo (#1207) — rendered nowhere
             # before. Kept out of the platform-submission body. (#2199)
             disc_line = _disclosure_summary(f)

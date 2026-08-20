@@ -11,6 +11,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+    calls_auth_check_helper,
+)
+
 from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
@@ -61,6 +65,30 @@ _AUTH_GUARD_RE = re.compile(
 # case-sensitive and is never applied to a body, where `restricted[msg.sender]`
 # is a blacklist lookup and not authorization. (#2563)
 _AUTH_MOD_RE = re.compile(r"\bonly[A-Z]\w*|\brestricted\b|\brequiresAuth\b")
+
+
+# The second copy of the p1 control-plane blind spot: an access check written as
+# an internal helper CALL in the body rather than as a modifier on the header.
+# `_AUTH_GUARD_RE` is a closed list of literal spellings (`onlyGovernance`,
+# `msg.sender ==`, `hasRole(` …), so a GMX-v1 fork's
+# `function setPriceFeed(address p) external { _onlyGov(); priceFeed = p; }`
+# matched none of them and was reported HIGH as an unprotected setter. The
+# callee is resolved by its BODY, never by its name, and the call site must be a
+# statement — see `evm_auth_check_helpers` in control_plane_scan for why that
+# pair is a caller check by construction. The statement-call rule itself is
+# imported rather than respelled here, because two spellings of one rule is how
+# the two copies came to disagree in the first place. (#3777)
+_HELPER_VIS_RE = re.compile(r"\b(?:internal|private)\b")
+_HELPER_VIEW_RE = re.compile(r"\b(?:view|pure)\b")
+
+
+def _auth_check_helpers(funcs: list[_Func]) -> set[str]:
+    """Names of ``internal``/``private`` ``view``/``pure`` functions in this file
+    whose body inspects ``msg.sender``. (#3777)"""
+    return {f.name for f in funcs
+            if _HELPER_VIS_RE.search(f.mods)
+            and _HELPER_VIEW_RE.search(f.mods)
+            and "msg.sender" in f.body}
 
 
 @dataclass(frozen=True)
@@ -207,6 +235,7 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
         text = strip_noncode(text)
         funcs = _functions(text)
         state_vars = _state_vars(text, funcs)
+        helpers = _auth_check_helpers(funcs)
         for f in funcs:
             # 1. unprotected initializer
             if (_INIT_NAME_RE.match(f.name) and _reachable(f)
@@ -228,7 +257,8 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
             if (_reachable(f) and "view" not in f.mods and "pure" not in f.mods
                     and not _INIT_NAME_RE.match(f.name)
                     and not _mods_guarded(f.mods)
-                    and not _AUTH_GUARD_RE.search(f.body)):
+                    and not _AUTH_GUARD_RE.search(f.body)
+                    and not calls_auth_check_helper(f.body, helpers)):
                 var = _writes_privileged(f.body, state_vars)
                 if var:
                     issues.append(AccessIssue(

@@ -266,3 +266,55 @@ class TestScanFindings:
         }
         """
         assert scan_findings([("A.sol", src)]) == []
+
+
+class TestInBodyAuthHelperCall:
+    """#3777: the second copy of the p1 control-plane blind spot.
+
+    ``_AUTH_GUARD_RE`` is a closed list of literal spellings, so a GMX-v1 fork's
+    ``function setPriceFeed(address p) external { _onlyGov(); priceFeed = p; }``
+    matched none of them and was reported HIGH as an unprotected setter.
+    """
+
+    _FORK = """
+    contract Vault {
+        address public gov;
+        address public priceFeed;
+        address public feeAdmin;
+
+        function setPriceFeed(address p) external { _onlyGov(); priceFeed = p; }
+        function setFeeAdmin(address f) external { _onlyGov(); feeAdmin = f; }
+        function setAnyoneCanCall(address p) external { priceFeed = p; }
+
+        // we have this validation as a function instead of a modifier to
+        // reduce contract size
+        function _onlyGov() private view { _validate(msg.sender == gov, 53); }
+        function _validate(bool c, uint256 e) private view { require(c); }
+    }
+    """
+
+    def _flagged(self, src: str) -> set[str]:
+        return {i.snippet for i in find_access_issues([("A.sol", src)])
+                if i.shape == "unprotected-setter"}
+
+    def test_helper_call_is_a_caller_check(self):
+        flagged = self._flagged(self._FORK)
+        assert "function setPriceFeed" not in flagged
+        assert "function setFeeAdmin" not in flagged
+
+    def test_real_unprotected_setter_still_flagged(self):
+        # #3777 (guard): the setter that calls no helper must survive the fix.
+        assert "function setAnyoneCanCall" in self._flagged(self._FORK)
+
+    def test_helper_resolved_by_body_not_by_name(self):
+        # #3777 (guard): `_onlyRecent` never reads msg.sender, so it is not a
+        # caller check and the setter stays flagged.
+        src = """
+        contract C {
+            address public owner;
+            uint256 start;
+            function setOwner(address o) external { _onlyRecent(); owner = o; }
+            function _onlyRecent() private view { require(block.timestamp > start); }
+        }
+        """
+        assert "function setOwner" in self._flagged(src)

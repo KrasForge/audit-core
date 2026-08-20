@@ -449,6 +449,11 @@ def polish_findings(
             requiredPrivilege=str(f.get("requiredPrivilege") or ""),
             access=str(f.get("access") or ""),
             pocVerified=bool(f.get("pocVerified")),
+            # The passing PoC's terminal output, carried the last hop into
+            # `report.json`. `_observed_result_section` has rendered this field
+            # since #3698 and 8C had nowhere to put it, so the section was
+            # absent from every generated finding. (#3781)
+            observedResult=str(f.get("observedResult") or ""),
         ))
 
     # 8A assigns ids by (severity, confidence, title) and numbers 01..NN in that

@@ -25,17 +25,17 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _as_str,
     _normalize_severity,
     _run_meta,
+    _worst_result,
     normalize_check_id,
 )
 from audit_core.runner import (
     log,
     run,
-    run_slither_json,
     save_raw,
     semgrep_env,
-    slither_compile_flags,
     which,
 )
+from audit_core.slither_multiroot import sweep_slither
 
 PHASE = "3.1.2"
 
@@ -597,29 +597,80 @@ def run_slither_custom_detector(
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``slither . --detect <detector>`` and parse findings."""
-    cmd = ["slither", ".", "--detect", detector_name, "--no-fail",
-           *slither_compile_flags(repo)]
+    """Run ``slither --detect <detector>`` over EVERY Solidity project root.
 
-    _log(f"slither --detect {detector_name}")
+    Once per root, not once per repo. `slither .` with cwd=repo is a single
+    compilation unit and a staged multi-project target has none: on the 26-root
+    explorer-export target that reported this, crytic-compile found no build
+    system at the repo root, slither logged `. analyzed (0 contracts)` and every
+    activated custom detector recorded 0 findings — which folds into
+    `static-analysis.json` and reads there as coverage. The general slither run
+    one module over already grew this fix (#3729/#3701); this call site is the
+    same defect in the detector-by-detector path. (#3774)
+    """
+    args = ["--detect", detector_name, "--no-fail"]
+    _log(f"slither --detect {detector_name} (per project root)")
     raw_name = f"slither-custom-{detector_name}"
-    result, raw_json = run_slither_json(
-        cmd, repo, output_dir=output_dir, raw_name=raw_name,
+    sweep = sweep_slither(
+        repo, args, output_dir=output_dir, json_raw_name=raw_name,
     )
 
-    findings = _parse_slither_json(raw_json)
+    findings: list[StaticAnalysisFinding] = []
+    seen: set[tuple[str, str, int, str]] = set()
+    worst: object = None
+    for unit in sweep.units:
+        worst = _worst_result(worst, unit)
+        for f in _parse_slither_json(unit.jsonText):
+            # slither reports the path relative to the root it ran from, and
+            # `contracts/core/Vault.sol` names a different file in each of 26
+            # roots — anchor before deduping or the key collides across trees.
+            f.file = unit.anchor(f.file)
+            key = (f.detector, f.file, f.line, f.description[:120])
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(f)
     _log(f"slither/{detector_name}: {len(findings)} findings")
 
-    return StaticAnalysisRun(
+    if not sweep.produced:
+        # No unit analysed a contract, so the detector NEVER RAN. Graded off
+        # the worst ATTEMPT rather than off `worst` (which is None here,
+        # because no unit produced anything, and `_run_meta(None)` grades that
+        # "ok" — a clean row over an empty sweep, the exact shape this defect
+        # consists of). The attempt carries the real stderr, so "solc not
+        # found" still reaches `error` instead of being replaced by a generic
+        # coverage sentence. (#2580, #3311, #3774)
+        failed = sweep.worstAttempt
+        row = StaticAnalysisRun(
+            **_run_meta(failed, raw_name=raw_name),
+            tool=f"slither-custom/{detector_name}",
+            command=" ".join(["slither", "<project root>", *args]),
+            pathFilters=[],
+            findings=[],
+        )
+        row.status = "error"
+        if not row.error:
+            row.error = (
+                f"slither --detect {detector_name} analysed no contract in any "
+                f"project root, so the detector did not run. This is UNKNOWN, "
+                f"not clean."
+            )
+        row.coverageLimitation = sweep.coverageLimitation
+        return row
+
+    run_row = StaticAnalysisRun(
         # Same as the semgrep wrapper: a target that will not compile exits
         # non-zero with no JSON, and that must not be recorded as a clean run.
         # (#2580, #2599)
-        **_run_meta(result, parsed_ok=bool(findings), raw_name=raw_name),
+        **_run_meta(worst, parsed_ok=bool(findings), raw_name=raw_name),
         tool=f"slither-custom/{detector_name}",
-        command=" ".join(cmd),
+        command=" ".join(["slither", "<project root>", *args]),
         pathFilters=[],
         findings=findings,
     )
+    if sweep.coverageLimitation:
+        run_row.coverageLimitation = sweep.coverageLimitation
+    return run_row
 
 
 # ── orchestrator ──────────────────────────────────────────────────────────

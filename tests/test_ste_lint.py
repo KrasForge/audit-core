@@ -269,3 +269,150 @@ class TestAiTellsAreScored:
 
     def test_middle_dots_inside_code_are_not_scored(self):
         assert ste.lint("Use `a · b` inline.\n")["violations"]["middle_dot"] == 0
+
+
+class TestMetaCommentaryIsFlagged:
+    """Prose that narrates the report's own construction, not the finding.
+
+    One Phase-8 run shipped 32 of these in `report.json` per-finding text and
+    they were stripped by hand. The operator asked for the rule to be enforced
+    so a later report-writer cannot reintroduce it. Each string below is a real
+    one that was removed.
+    """
+
+    def test_answering_an_objection_here_rather_than_in_an_appendix(self):
+        text = ("A triager will raise one objection, and it is the right "
+                "objection, so we answer it here rather than in an appendix.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] > 0
+
+    def test_pointing_at_the_write_up_itself(self):
+        text = ("and we state that line and what would move the finding in "
+                "the write-up itself\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_we_say_why_rather_than(self):
+        text = ("We graded this Low despite the whole-bundle abort, and we "
+                "say why rather than inflating it.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_we_report_that_rather_than(self):
+        text = ("and we report that rather than presenting the measurements "
+                "as impact\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_we_say_so_rather_than(self):
+        text = "One step is not closed and we say so rather than imply it.\n"
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_attacked_it_rather_than_assuming_it(self):
+        text = ("Unreachability is the load-bearing claim, so we attacked it "
+                "rather than assuming it.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_proven_rather_than_assumed(self):
+        """The bare tail, with no object at all. Same self-grading shape."""
+        assert ste.lint("Two bounds are proven rather than assumed.\n")[
+            "violations"]["meta_commentary"] == 1
+
+    def test_stated_first_section_labels(self):
+        for text in ("PRIOR ART, STATED FIRST.\n",
+                     "SCOPE, STATED FIRST, BECAUSE A TRIAGER WILL RAISE IT.\n",
+                     "PROVENANCE, ALSO STATED FIRST, BECAUSE IT IS THE "
+                     "STRONGEST PART.\n"):
+            assert ste.lint(text)["violations"]["meta_commentary"] > 0, text
+
+    def test_this_finding_is_worth_reading(self):
+        text = ("WHAT THE REVERT IS HOLDING BACK IS THE REASON THIS FINDING "
+                "IS WORTH READING.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_narrating_the_order_of_the_argument(self):
+        text = ("The argument has to be made in a specific order, because the "
+                "obvious order invites a one-line dismissal.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_we_would_rather_state_that_plainly(self):
+        text = "and we would rather state that plainly than argue past it\n"
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_the_correct_result_rather_than_a_weakness(self):
+        text = ("There is no attacker profit here, and that is the correct "
+                "result rather than a weakness.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 1
+
+    def test_it_counts_toward_the_score(self):
+        """Documented but unscored is the gap this closes for the em dash."""
+        clean = ste.lint("The account owns this guard.\n")["total"]
+        narrated = ste.lint("PRIOR ART, STATED FIRST. The account owns this "
+                            "guard.\n")["total"]
+        assert narrated > clean
+
+    def test_the_matched_span_is_reported_not_the_pattern(self):
+        """An author needs the sentence to find, so echo the hit, not a regex."""
+        result = ste.lint("One step is not closed and we say so rather than "
+                          "imply it.\n")
+        assert result["sample_meta_commentary"] == ["we say so rather than"]
+
+    def test_meta_commentary_inside_code_is_not_scored(self):
+        """Same rule as every other tell: a PoC is evidence, never scored."""
+        poc = "contract E {\n    // PRIOR ART, STATED FIRST. We say so.\n}\n"
+        assert ste.lint(poc)["violations"]["meta_commentary"] == 0
+        assert ste.lint(ste.extract_comments(poc))[
+            "violations"]["meta_commentary"] == 1
+
+
+class TestMetaCommentaryDoesNotEatSubstance:
+    """The boundary, which matters more than the rule itself.
+
+    A false positive here teaches an author to delete a calibrated hedge, a
+    provenance label, a stated severity boundary or a recorded open question.
+    `SKILL.md` protects all four absolutely, so each is pinned. Narration about
+    the document fails; a statement about the evidence passes.
+    """
+
+    def test_a_calibrated_hedge_survives(self):
+        text = "A triager could reasonably invalidate this as trusted-admin.\n"
+        assert ste.lint(text)["violations"]["meta_commentary"] == 0
+
+    def test_a_provenance_label_survives(self):
+        for text in ("WITHDRAWN FROM OUR OWN EARLIER DRAFT.\n",
+                     "CORRECTION TO OUR OWN EARLIER DRAFT.\n"):
+            assert ste.lint(text)["violations"]["meta_commentary"] == 0, text
+
+    def test_a_stated_severity_boundary_survives(self):
+        text = ("What would move this to Critical is a triager accepting that "
+                "no specification text obliges a paymaster to bound maxCost.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 0
+
+    def test_a_recorded_open_question_survives(self):
+        text = ("One question is not closed: whether widely deployed "
+                "production paymasters cap maxCost.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 0
+
+    def test_stating_that_something_was_measured_survives(self):
+        assert ste.lint("We measured the count.\n")[
+            "violations"]["meta_commentary"] == 0
+
+    def test_a_named_wrong_assumption_is_content(self):
+        """"rather than assuming X" names what the error would have been.
+
+        Only the EMPTY contrast is narration. Without this restriction the
+        pattern flagged 15 sentences across this repo and nothing else.
+        """
+        for text in ("Fall back to the generic lens rather than assuming the "
+                     "briefing was skipped.\n",
+                     "The model sweeps the range rather than assuming a "
+                     "single set of values.\n"):
+            assert ste.lint(text)["violations"]["meta_commentary"] == 0, text
+
+    def test_a_bare_contrast_is_not_flagged(self):
+        """No pattern may fire on "rather than" alone."""
+        text = ("The guard compares an absolute balance rather than the "
+                "delta, so the deposit is priced against the live balance.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 0
+
+    def test_ordinary_finding_prose_stays_clean(self):
+        text = ("ERC-4337 assigns this guard to the account. The paymaster "
+                "reads maxCost from the same struct at EntryPoint.sol:412, so "
+                "the bound never applies.\n")
+        assert ste.lint(text)["violations"]["meta_commentary"] == 0

@@ -41,6 +41,7 @@ from audit_core.models import (
     ReviewWorkspace,
     TokenFlowEdge,
 )
+from audit_core.phases.p0_scoping.scope_recon import is_npm_scope_dir
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
@@ -78,13 +79,20 @@ _SOL_EXCLUDE_DIRS: frozenset[str] = frozenset({
 def _is_excluded_sol(path: Path, repo: Path) -> bool:
     """True when *path* is a test/mock/build ``.sol`` file that must not pollute
     the source scans. Keyed on the path's directory segments (relative to *repo*)
-    and on the filename (``Mock*``/``*.t.sol``/``*.test.*``/``*.spec.sol``)."""
+    and on the filename (``Mock*``/``*.t.sol``/``*.test.*``/``*.spec.sol``).
+
+    A directory of npm-scope SHAPE (``@openzeppelin/``, ``@layerzerolabs/``) is
+    vendored too. ``_SOL_EXCLUDE_DIRS`` is a set of literal NAMES that knew only
+    the ``lib``/``node_modules`` conventions, so on the whole-repo fallback —
+    the path taken by every engagement that declares no ``scope.inScope`` — a
+    vendored OpenZeppelin tree was gathered as first-party source. Same defect
+    and same predicate as the p0 scope selector. (#3697)"""
     try:
         parts = path.relative_to(repo).parts
     except ValueError:
         parts = path.parts
     for seg in parts[:-1]:                       # directory segments only
-        if seg.lower() in _SOL_EXCLUDE_DIRS:
+        if seg.lower() in _SOL_EXCLUDE_DIRS or is_npm_scope_dir(seg):
             return True
     name = path.name.lower()
     if "mock" in name:

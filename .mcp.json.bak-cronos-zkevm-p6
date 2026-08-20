@@ -1,0 +1,89 @@
+{
+  "//": "Every stdio server is launched through `bash -c` so it can source ~/.config/audit-core/env (mode 0600, outside the repo) before exec'ing. Do NOT go back to \"env\": {\"KEY\": \"${KEY}\"} — Claude Code passes that placeholder through *literally* when the variable is absent from its own process environment, so servers silently ran unauthenticated (etherscan called the API with apikey=%24%7BETHERSCAN_API_KEY%7D). Sourcing in the child shell is independent of how the `claude` process itself was launched. The source is guarded by -f, so this file stays portable: on a machine without that env file every server still starts, just credential-less. Package versions are pinned so a supply-chain change doesn't land silently on `npx -y`. See .vscode/mcp.json for the VS Code equivalent and docs/external-tools.md.",
+
+  "mcpServers": {
+    "audit-core": {
+      "command": "bash",
+      "args": [
+        "-c",
+        "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; python3 -c 'import mcp' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0'; exec python3 -m audit_core.mcp_server --output-dir audit-output"
+      ],
+      "env": { "PYTHONPATH": "src", "AUDIT_CORE_MCP_TERSE": "1" }
+    },
+
+    "fetch": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec uvx mcp-server-fetch"]
+    },
+
+    "selectors": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y sourcify-4byte-mcp@1.0.1"]
+    },
+
+    "evm": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @mcpdotdirect/evm-mcp-server@2.0.4"]
+    },
+
+    "context7": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @upstash/context7-mcp@3.2.3"]
+    },
+
+    "duckduckgo": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y duckduckgo-mcp-server@0.1.2"]
+    },
+
+    "firecrawl": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y firecrawl-mcp@3.23.6"]
+    },
+
+    "etherscan": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y mcp-etherscan-server@1.1.2"]
+    },
+
+    "github": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @modelcontextprotocol/server-github@2025.4.8"]
+    },
+
+    "alchemy": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @alchemy/mcp-server@0.3.0"]
+    },
+
+    "starknet": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @mcpdotdirect/starknet-mcp-server@1.0.3"]
+    },
+
+    "sqlite-kb": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y mcp-server-sqlite@0.0.2 audit-output/knowledge-base.db"]
+    },
+
+    "defillama": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y mcp-defillama@1.0.0"]
+    },
+
+    "safe": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y mcp-safe@1.0.0"]
+    },
+
+    "coingecko": {
+      "command": "bash",
+      "args": ["-c", "[ -f \"$HOME/.config/audit-core/env\" ] && . \"$HOME/.config/audit-core/env\"; exec npx -y @coingecko/coingecko-mcp@6.0.1"]
+    },
+
+    "blockscout": {
+      "type": "http",
+      "url": "https://mcp.blockscout.com/mcp"
+    }
+  }
+}

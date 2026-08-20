@@ -86,13 +86,27 @@ def test_no_oracle_surface_yields_no_row():
 
 def test_surface_detected_from_fingerprint_degrades_to_default():
     # Detected from the fingerprint with no params → a default parametric row at
-    # low confidence, flagged (unknown bond degrades to "unknown", not "clean").
+    # low confidence. It must not read as "clean": an unknown bond is unknown.
+    #
+    # This asserted `flagged is True` when it was written (#1624, 2026-07), and
+    # that was the only way to say "unknown" while the ledger had two states.
+    # `LedgerEntry.determined` (#3690, a month later) added the third, and a row
+    # whose bond AND settled value are both this module's documented defaults
+    # would flag on those constants alone -- $100,000 settled against a $500
+    # bond, on every target with an OO surface and no params. So the row now
+    # says UNDETERMINED, which is the same claim ("not clean") without the
+    # fabricated measurement, and it is still counted and still surfaced.
+    # (#3771)
     res = run_profitability_ledger(None, _FINGERPRINT_UMA, None, skip_tools=True)
     row = _oo_row(res)
     assert row["confidence"] == "low"
     assert row["inputs"]["bondSource"] == "default"
     assert row["inputs"]["valueSettledSource"] == "default"
-    assert row["flagged"] is True
+    assert row["determined"] is False
+    assert row["flagged"] is False
+    # Not clean: the row exists, it is counted as unpriced, and `notes` says so.
+    assert res["undeterminedCount"] >= 1
+    assert "UNDETERMINED" in res["notes"]
     assert any(
         "no economics.optimisticOracle params" in lim
         for lim in res["coverageLimitations"]

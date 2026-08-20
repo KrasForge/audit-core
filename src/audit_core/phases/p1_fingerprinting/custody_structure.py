@@ -35,7 +35,9 @@ identical to "there is no such ledger".
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 
 from audit_core.phases.p3_automated_triage._solparse import (
     blank_member_bodies,
@@ -43,6 +45,7 @@ from audit_core.phases.p3_automated_triage._solparse import (
 from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _mapping_holds_value,
     value_struct_names,
+    value_struct_names_across,
 )
 
 #: `mapping(K => V) [visibility] name;`, including the nested form. Captures the
@@ -194,12 +197,18 @@ class _Acc:
     assets: list[CustodiedAsset] = field(default_factory=list)
 
 
-def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
+def find_ledgers(
+    text: str, rel_path: str, *, extra_structs: Iterable[str] = (),
+) -> list[Ledger]:
     """Ledger declarations plus the functions that credit and debit each. Pure.
 
     Credit is ``ledger[...] += x`` or ``= <expr including the ledger>``; debit is
     ``-=``. A function that both credits and debits appears in both lists, which
     is accurate: ``fulfill`` genuinely does both.
+
+    *extra_structs* carries value-holding struct names declared in OTHER files,
+    so ``mapping(address => DepositInfo) deposits`` still resolves when
+    ``DepositInfo`` lives in the imported interface. (#3766)
     """
     src = _blank_comments(text)
     # Contract scope only, for the scalar pass: without a mandatory visibility
@@ -207,7 +216,7 @@ def find_ledgers(text: str, rel_path: str) -> list[Ledger]:
     # Length-preserving, so `_line_of(scoped, …)` gives the real line. (#3625)
     scoped = blank_member_bodies(src)
 
-    structs = value_struct_names(src)
+    structs = value_struct_names(src) | set(extra_structs)
 
     decls: list[tuple[str, str, tuple[str, ...], int]] = []
     for m in _MAPPING_DECL.finditer(src):
@@ -296,16 +305,41 @@ def find_custodied_assets(text: str) -> list[CustodiedAsset]:
     return out
 
 
-def extract_custody(sources: list[tuple[str, str]]) -> dict:
+def extract_custody(
+    sources: list[tuple[str, str]], *, type_texts: Iterable[str] = (),
+) -> dict:
     """The structured custody block for ``value-flow.json``. Pure.
 
     ``sources`` is ``(repo-relative path, text)``. Ledgers are keyed by name
     across files, first declaration wins, so a contract and its interface do not
     produce two rows for one ledger.
+
+    *type_texts* are sources read for **type definitions only** — the caller
+    passes the files its scope filter removed. Every emitted fact still comes
+    from ``sources`` alone. (#3767)
     """
     acc = _Acc()
+    # A struct type is a definition, not a fact about this file: resolve the
+    # value type of every struct-valued mapping against the whole corpus, since
+    # the struct is normally declared in the interface the contract imports.
+    # (#3766)
+    #
+    # The corpus for that lookup deliberately reaches PAST the engagement's
+    # scope filter (`type_texts`), because the two halves of the idiom land on
+    # opposite sides of it: an engagement scopes `contracts/core/StakeManager.sol`
+    # and leaves `contracts/interfaces/IStakeManager.sol` out, so gathering
+    # struct names from the in-scope set alone supplied nothing and the ERC-4337
+    # EntryPoint's entire native-ETH ledger stayed invisible on a SCOPED run
+    # while an unscoped run over the same tree saw it. A type name is not a
+    # value-flow fact: it decides only whether an IN-SCOPE declaration is a
+    # ledger, and no row, asset or credit site is ever read out of a
+    # `type_texts` file, so this cannot let out-of-scope code clear or create an
+    # in-scope fact the way #3192 guards against. (#3767)
+    corpus_structs = value_struct_names_across(
+        chain((t for _rel, t in sources), type_texts),
+    )
     for rel, text in sources:
-        for ledger in find_ledgers(text, rel):
+        for ledger in find_ledgers(text, rel, extra_structs=corpus_structs):
             acc.ledgers.setdefault(ledger.name, ledger)
         for asset in find_custodied_assets(text):
             if not any(

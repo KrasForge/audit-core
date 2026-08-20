@@ -266,13 +266,34 @@ def strip_internal_ids(
     )
 
 
-def drop_merge_ledger(text: str) -> str:
-    """Remove the internal dedup ledger sentences from submission prose."""
-    if not isinstance(text, str) or not text:
-        return ""
+def _drop_merge_ledger_prose(text: str) -> str:
     # A space, not "": the match eats the whitespace that separated the ledger
     # from the sentence before it, and "real.Fix it." is its own defect.
     return re.sub(r"[ \t]{2,}", " ", _MERGE_LEDGER_RE.sub(" ", text))
+
+
+def drop_merge_ledger(text: str) -> str:
+    """Remove the internal dedup ledger sentences from submission PROSE.
+
+    Fenced bodies are skipped, for the same reason :func:`strip_internal_ids`
+    skips them: an inlined PoC is evidence, and a reader diffing it against the
+    on-disk test has to see the same text. The ledger is a generated English
+    sentence that never appears inside Solidity, so nothing is missed — but the
+    whitespace collapse that tidies up after it is not sentence-shaped at all,
+    and applied document-wide it re-indented every line of every inlined PoC to
+    a single leading space. A 40-line exploit arrived in the submission with its
+    nesting flattened, which is the artefact a triager reads to decide the bug
+    is real. (#3780)
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    # Odd-indexed chunks are the fenced bodies; `_FENCE_RE` keeps the fence
+    # markers with them so nothing is lost on the rejoin.
+    parts = _FENCE_RE.split(text)
+    return "".join(
+        _drop_merge_ledger_prose(part) if i % 2 == 0 else part
+        for i, part in enumerate(parts)
+    )
 
 
 def scrub_submission(

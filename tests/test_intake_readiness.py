@@ -285,6 +285,16 @@ def test_has_threat_model_still_sees_first_party_doc(tmp_path: Path) -> None:
     assert _has_threat_model(tmp_path) is True
 
 
+def test_has_threat_model_ignores_an_npm_scope_vendored_doc(tmp_path: Path) -> None:
+    # Same substitution as #2632, one directory convention further out: an
+    # explorer-sourced or Hardhat target vendors OpenZeppelin under
+    # `@openzeppelin/` rather than `lib/`, and its SECURITY.md answered the gate
+    # for the audited protocol. (#3697)
+    _write(tmp_path / "@openzeppelin" / "contracts" / "SECURITY.md",
+           "Our threat model is documented upstream.")
+    assert _has_threat_model(tmp_path) is False
+
+
 def test_has_diagram_ignores_vendored_images(tmp_path: Path) -> None:
     # A dependency's badge SVG is not the target's architecture diagram. (#2632)
     _write(tmp_path / "node_modules" / "dep" / "docs" / "flow.svg", "<svg/>")

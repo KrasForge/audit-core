@@ -1052,3 +1052,177 @@ class TestDualPragmaTargetsCompileInGroups:
         assert res["ran"] is True
         assert "pragmaGroups" not in res
         assert res["solc"] == "0.8.30"
+
+
+# ── one compile unit per project root (#3729) ──────────────────────────
+
+
+def _multi_root_repo(tmp_path: Path) -> Path:
+    """Two independent Solidity project roots, with different import roots.
+
+    ``Alpha`` remaps ``@openzeppelin/`` into its own ``lib/``; ``Beta`` carries
+    a literal ``@openzeppelin/`` directory of its own. No single remapping set
+    and no single base path satisfies both, which is the shape that made the
+    whole run report ``Source "@openzeppelin/..." not found ... Searched the
+    following locations: ""``.
+    """
+    repo = tmp_path / "repo"
+    alpha = repo / "contracts" / "Alpha"
+    (alpha / "src").mkdir(parents=True)
+    (alpha / "lib" / "openzeppelin-contracts").mkdir(parents=True)
+    (alpha / "lib" / "openzeppelin-contracts" / "ERC20.sol").write_text(GOOD)
+    (alpha / "remappings.txt").write_text(
+        "@openzeppelin/=lib/openzeppelin-contracts/\n")
+    (alpha / "src" / "Alpha.sol").write_text(GOOD)
+
+    beta = repo / "contracts" / "Beta"
+    (beta / "contracts").mkdir(parents=True)
+    (beta / "@openzeppelin").mkdir(parents=True)
+    (beta / "@openzeppelin" / "IERC20.sol").write_text(GOOD)
+    (beta / "contracts" / "Bad.sol").write_text(BAD)
+    return repo
+
+
+class TestProjectUnits:
+    """A staged multi-project repo has no single compile unit. (#3729)"""
+
+    def test_one_unit_per_root(self, tmp_path):
+        repo = _multi_root_repo(tmp_path)
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        units = smt._project_units(repo, gather_sources(repo))
+        labels = sorted(smt._root_label(repo, root) for root, _ in units)
+        assert labels == ["contracts/Alpha", "contracts/Beta"]
+
+    def test_keys_are_relative_to_their_own_root(self, tmp_path):
+        # This is what makes the bare import resolve off the root's own cwd.
+        repo = _multi_root_repo(tmp_path)
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        for root, sources in smt._project_units(repo, gather_sources(repo)):
+            for rel, _ in sources:
+                assert (root / rel).is_file(), f"{root}/{rel} does not exist"
+
+    def test_single_root_repo_keeps_one_unit(self, tmp_path):
+        repo = _repo(tmp_path)
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+        sources = gather_sources(repo)
+        units = smt._project_units(repo, sources)
+        assert units == [(repo, sources)]
+
+
+class TestEveryProjectRootIsModelChecked:
+    """One solc run from the repo root resolved nothing on a multi-root repo,
+    so the row read ``0 findings, 0 properties proven`` for a compile error —
+    UNKNOWN presented as a completed analysis. (#3729)"""
+
+    @staticmethod
+    def _run(monkeypatch, repo, per_root):
+        seen: list[str] = []
+
+        def fake(root, sources, result, **kwargs):
+            seen.append(smt._root_label(repo, root))
+            out = dict(result)
+            out.update(per_root(smt._root_label(repo, root), sources))
+            return out
+
+        monkeypatch.setattr(smt, "_run_one_root", fake)
+        result = smt.run_smtchecker(repo, respect_primary=False)
+        return seen, result
+
+    def test_every_root_is_model_checked(self, tmp_path, monkeypatch):
+        repo = _multi_root_repo(tmp_path)
+        seen, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: {
+                "ran": True, "available": True, "solc": "0.8.30",
+                "findings": [], "violations": [],
+                "provenProperties": [{"property": "overflow"}], "testRuns": [],
+            },
+        )
+        assert sorted(seen) == ["contracts/Alpha", "contracts/Beta"]
+        assert result["ran"] is True
+        assert "2 of 2 root(s) analysed" in result["coverageLimitation"]
+
+    def test_findings_are_anchored_back_to_the_repo(self, tmp_path, monkeypatch):
+        # `contracts/Bad.sol` exists under more than one root, so an unanchored
+        # path names the wrong file for every consumer downstream.
+        repo = _multi_root_repo(tmp_path)
+        _, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: {
+                "ran": True, "available": True, "solc": "0.8.30",
+                "findings": (
+                    [{"target": "assert", "file": "contracts/Bad.sol",
+                      "line": 5, "message": "m", "engine": "chc"}]
+                    if label == "contracts/Beta" else []
+                ),
+                "violations": [], "provenProperties": [], "testRuns": [],
+            },
+        )
+        assert [f["file"] for f in result["findings"]] == [
+            "contracts/Beta/contracts/Bad.sol"]
+        assert result["violations"][0]["file"] == "contracts/Beta/contracts/Bad.sol"
+
+    def test_a_root_that_failed_is_named_not_averaged_away(
+            self, tmp_path, monkeypatch):
+        repo = _multi_root_repo(tmp_path)
+        _, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: (
+                {"ran": True, "available": True, "solc": "0.8.30",
+                 "findings": [], "violations": [],
+                 "provenProperties": [{"property": "overflow"}], "testRuns": []}
+                if label == "contracts/Alpha"
+                else {"ran": False, "skippedReason": "compile error here"}
+            ),
+        )
+        assert "1 of 2 root(s) analysed" in result["coverageLimitation"]
+        assert "contracts/Beta" in result["coverageLimitation"]
+        assert "compile error here" in result["coverageLimitation"]
+
+    def test_proven_needs_every_root_that_ran(self, tmp_path, monkeypatch):
+        # A target discharged over one small tree is not a statement about the
+        # tree that never proved it.
+        repo = _multi_root_repo(tmp_path)
+        _, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: {
+                "ran": True, "available": True, "solc": "0.8.30",
+                "findings": [], "violations": [], "testRuns": [],
+                "provenProperties": (
+                    [{"property": "overflow"}, {"property": "assert"}]
+                    if label == "contracts/Alpha" else [{"property": "overflow"}]
+                ),
+            },
+        )
+        assert [p["property"] for p in result["provenProperties"]] == ["overflow"]
+
+    def test_nothing_ran_anywhere_is_not_a_clean_run(self, tmp_path, monkeypatch):
+        repo = _multi_root_repo(tmp_path)
+        _, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: {"ran": False, "skippedReason": "no solc"},
+        )
+        assert result["ran"] is False
+        assert result["ok"] is False
+        assert "did not run on any" in result["skippedReason"]
+        row = smt.build_run(result)
+        assert row.status == "error"
+
+    def test_the_row_carries_the_coverage_note(self, tmp_path, monkeypatch):
+        # The note is the only field that tells "proven" from "never compiled",
+        # and `build_run` used to drop it on the floor.
+        repo = _multi_root_repo(tmp_path)
+        _, result = self._run(
+            monkeypatch, repo,
+            lambda label, sources: (
+                {"ran": True, "available": True, "solc": "0.8.30",
+                 "findings": [], "violations": [],
+                 "provenProperties": [{"property": "overflow"}], "testRuns": []}
+                if label == "contracts/Alpha"
+                else {"ran": False, "skippedReason": "compile error here"}
+            ),
+        )
+        assert "1 of 2 root(s) analysed" in smt.build_run(result).coverageLimitation
