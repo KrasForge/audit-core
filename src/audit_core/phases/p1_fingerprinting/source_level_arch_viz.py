@@ -10,6 +10,7 @@ call graphs, inheritance graphs, and sequence diagrams.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -320,6 +321,42 @@ def run_surya_inheritance(
     return None
 
 
+def _keep_dots(repo: Path, dots: list[Path], dest_dir: Path) -> int:
+    """Move a printer's own .dot files out of the target tree and INTO the
+    deliverable, preserving each one's repo-relative path.
+
+    #955's remedy for "slither's dots linger in the audited repo" was to DELETE
+    them. That honours the no-write-into-evidence rule by throwing away output
+    the audit paid to produce, and it is out of step with every sibling
+    printer, whose dots are all collected: ``surya-inheritance.dot``,
+    ``slither-inheritance-graph.dot``, and the thousands of per-function CFGs
+    under ``visualizations/cfg/``. Only the call graphs were being dropped, so
+    they were lost from the DELIVERABLE and present in EVIDENCE, which is
+    exactly backwards. Moving satisfies both halves at once: the audited tree
+    is left as it was found, and the graphs reach the client.
+
+    The repo-relative path is kept rather than flattened to a basename because
+    every project root writes an ``all_contracts.call-graph.dot``, and a
+    three-root target would otherwise collapse three different graphs onto one
+    name. Disposal never raises: the combined graph has already been written by
+    the caller, so a failure here must not fail the phase. (#3789)
+    """
+    kept = 0
+    for f in dots:
+        try:
+            rel = f.relative_to(repo)
+        except ValueError:
+            rel = Path(f.name)
+        dest = dest_dir / rel
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dest))
+        except OSError:
+            continue
+        kept += 1
+    return kept
+
+
 def _run_slither_dot_printer(
     repo: Path,
     output_dir: Path,
@@ -333,8 +370,9 @@ def _run_slither_dot_printer(
     slither writes .dot files into the working directory; snapshotting the
     pre-existing set and diffing after the run keeps one printer's output from
     being re-collected by the next (e.g. call-graph dots polluting the
-    inheritance graph), and the produced dots are removed afterwards so they
-    do not linger in the target repo. (#955)
+    inheritance graph). The produced dots are then MOVED into the phase's
+    ``visualizations/<printer>/`` directory, which both leaves the audited tree
+    as it was found and keeps the graphs in the deliverable. (#955, #3789)
     """
     if not which("slither"):
         _log(f"slither not found, skipping {raw_label} printer")
@@ -349,22 +387,45 @@ def _run_slither_dot_printer(
     # so the before/after snapshot brackets each unit rather than the whole
     # sweep, and every root's dots are concatenated into the one destination
     # file this function has always returned. (#3774)
-    seen_dots: dict[Path, set[Path]] = {}
+    # The snapshot records (path -> mtime), not just the set of paths, because
+    # slither writes DETERMINISTIC filenames and OVERWRITES them in place. A
+    # set-difference of directory listings therefore cannot answer "is this
+    # file my output": a dot left behind by an earlier interrupted run already
+    # occupies the name the printer is about to write, so it is classified as
+    # pre-existing forever - never collected into the deliverable, and never
+    # disposed of either, because disposal only ever touched the diff. That
+    # state is ABSORBING: once one dot leaks, no later run can reclaim it. It
+    # is how a three-root target ended up with 65 orphaned *.call-graph.dot in
+    # the audited repo and ZERO in audit-output, with `callGraphs` reported as
+    # an empty list by a phase that logged success. A file is ours when it is
+    # new OR when this run rewrote it; a checked-in .dot the printer never
+    # touched keeps its mtime and is left strictly alone. (#3789)
+    seen_dots: dict[Path, dict[Path, int]] = {}
     produced_dots: list[Path] = []
+
+    def _mtimes(where: Path) -> dict[Path, int]:
+        stamps: dict[Path, int] = {}
+        for f in where.glob("*.dot"):
+            try:
+                stamps[f] = f.stat().st_mtime_ns
+            except OSError:
+                continue
+        return stamps
 
     def _snapshot(root: Path, target: str) -> None:
         # Not `root`: a per-file unit writes its dots BESIDE the source it was
         # given, not into the cwd. And snapshotted BEFORE the run, or the files
         # slither is about to write are counted as pre-existing. (#3774)
         where = SlitherUnit.dot_dir(root, target)
-        seen_dots.setdefault(where, set(where.glob("*.dot")))
+        seen_dots.setdefault(where, _mtimes(where))
 
     def _collect(unit: SlitherUnit) -> None:
         where = unit.dotDir
-        known = seen_dots.setdefault(where, set(where.glob("*.dot")))
-        fresh = sorted(set(where.glob("*.dot")) - known)
-        seen_dots[where] = known | set(fresh)
-        produced_dots.extend(fresh)
+        known = seen_dots.setdefault(where, _mtimes(where))
+        for f, stamp in sorted(_mtimes(where).items()):
+            if known.get(f) != stamp:
+                produced_dots.append(f)
+            known[f] = stamp
 
     sweep = sweep_slither(
         repo, ["--print", printer],
@@ -379,7 +440,7 @@ def _run_slither_dot_printer(
         combined = f"=== coverage: {sweep.coverageLimitation} ===\n{combined}"
     save_raw(output_dir, raw_label, combined)
 
-    new_dots = sorted(produced_dots)
+    new_dots = sorted(set(produced_dots))
     try:
         if not new_dots:
             _log(f"{raw_label} produced no .dot files")
@@ -396,13 +457,12 @@ def _run_slither_dot_printer(
             path=str(dest.relative_to(output_dir)),
         )
     finally:
-        # Remove this printer's dots so they neither linger in the target repo
-        # nor get re-collected by a subsequent printer.
-        for f in new_dots:
-            try:
-                f.unlink()
-            except OSError:
-                pass
+        # Take this printer's dots OUT of the target repo and INTO the
+        # deliverable, so they neither linger in evidence nor get re-collected
+        # by a subsequent printer. (#3789)
+        kept = _keep_dots(repo, new_dots, output_dir / printer)
+        if kept:
+            _log(f"{raw_label}: {kept} dot files moved into {printer}/")
 
 
 def run_slither_call_graph(

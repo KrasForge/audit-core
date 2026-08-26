@@ -1635,3 +1635,126 @@ class TestDeadCodeAndDocAccuracy:
         assert "    ContractError ..|> From" in diagram
         assert "    class Amount" in diagram
         assert "    Amount ..|> Into" in diagram
+
+
+class TestCallGraphDotsReachTheDeliverable:
+    """#3789 — the call-graph printer's dots were orphaned in the audited tree.
+
+    Measured on a three-root target: 65 untracked ``*.call-graph.dot`` in the
+    repo, ZERO ``*.call-graph.dot`` anywhere under audit-output, and
+    ``callGraphs`` reported as an empty list by a phase that logged success.
+
+    Two causes, and the test pins both, because either assertion alone admits
+    the wrong fix. Asserting only that the tree is clean is satisfied by
+    DELETING the graphs, which is #955's remedy and throws away output the
+    audit paid to produce. Asserting only that the deliverable has them is
+    satisfied by copying, which leaves the audited tree written to. The
+    deliverable must gain them AND the tree must lose them.
+    """
+
+    @staticmethod
+    def _multiroot(tmp_path: Path) -> Path:
+        for name in ("RootA", "RootB"):
+            root = tmp_path / name
+            (root / "contracts").mkdir(parents=True)
+            (root / "foundry.toml").write_text(
+                '[profile.default]\nsrc = "contracts"\n'
+            )
+            (root / "contracts" / f"{name}.sol").write_text(
+                f"pragma solidity ^0.8.24;\ncontract {name} {{}}\n"
+            )
+        return tmp_path
+
+    @staticmethod
+    def _slither_writes_dots(**_kw):
+        """slither's call-graph printer, including its overwrite-in-place."""
+        def _side_effect(cmd, cwd, timeout, **kwargs):
+            printer = cmd[cmd.index("--print") + 1]
+            if printer == "call-graph":
+                for stem in ("all_contracts", Path(cwd).name):
+                    (Path(cwd) / f"{stem}.call-graph.dot").write_text(
+                        f"digraph {{ {Path(cwd).name}_{stem} }}"
+                    )
+            return _fake_run_ok("ok\n. analyzed (1 contracts)")
+
+        return _side_effect
+
+    @patch("audit_core.slither_multiroot.slither_compile_flags", return_value=[])
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
+    def test_multiroot_dots_leave_the_tree_and_enter_the_output(
+        self, mock_which, mock_sweep_which, mock_run, mock_flags, tmp_path,
+    ):
+        repo = self._multiroot(tmp_path / "repo")
+        viz_dir = tmp_path / "audit-output" / "p1_fingerprinting" / "visualizations"
+        viz_dir.mkdir(parents=True)
+        mock_run.side_effect = self._slither_writes_dots()
+
+        entry = run_slither_call_graph(repo, viz_dir)
+
+        assert entry is not None
+        # Half one: nothing of the printer's is left in the audited tree.
+        assert list(repo.rglob("*.call-graph.dot")) == []
+        # Half two: and it is all present in the deliverable.
+        kept = sorted(p.name for p in viz_dir.rglob("*.call-graph.dot"))
+        assert kept, "call graphs were disposed of instead of collected"
+        # Per-root subpaths, because every root writes an `all_contracts`.
+        assert (viz_dir / "call-graph" / "RootA" / "all_contracts.call-graph.dot").exists()
+        assert (viz_dir / "call-graph" / "RootB" / "all_contracts.call-graph.dot").exists()
+
+    @patch("audit_core.slither_multiroot.slither_compile_flags", return_value=[])
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
+    def test_orphan_from_an_earlier_run_is_reclaimed(
+        self, mock_which, mock_sweep_which, mock_run, mock_flags, tmp_path,
+    ):
+        """The absorbing state: a leftover occupied the name and was lost.
+
+        slither writes deterministic filenames and overwrites them in place, so
+        a set-difference of directory listings classified a dot left by an
+        earlier interrupted run as pre-existing FOREVER. It was never collected
+        and, because disposal only touched the diff, never removed either. This
+        is the state the three-root target was actually found in.
+        """
+        repo = self._multiroot(tmp_path / "repo")
+        viz_dir = tmp_path / "out" / "visualizations"
+        viz_dir.mkdir(parents=True)
+        for name in ("RootA", "RootB"):
+            for stem in ("all_contracts", name):
+                (repo / name / f"{stem}.call-graph.dot").write_text("digraph {}")
+        mock_run.side_effect = self._slither_writes_dots()
+
+        entry = run_slither_call_graph(repo, viz_dir)
+
+        assert entry is not None, "orphans were classed pre-existing, so nothing was collected"
+        assert list(repo.rglob("*.call-graph.dot")) == []
+        assert len(list(viz_dir.rglob("*.call-graph.dot"))) == 4
+
+    @patch("audit_core.slither_multiroot.slither_compile_flags", return_value=[])
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=True)
+    def test_a_dot_this_run_did_not_write_is_left_alone(
+        self, mock_which, mock_sweep_which, mock_run, mock_flags, tmp_path,
+    ):
+        """The guard on the above: claiming by mtime, not by name pattern.
+
+        Reclaiming an orphan must not become licence to take any ``.dot`` that
+        happens to sit in the tree. A file the printer never wrote keeps its
+        mtime, is not this invocation's output, and moving it would be a write
+        into read-only evidence.
+        """
+        repo = self._multiroot(tmp_path / "repo")
+        viz_dir = tmp_path / "out" / "visualizations"
+        viz_dir.mkdir(parents=True)
+        checked_in = repo / "RootA" / "Documented.call-graph.dot"
+        checked_in.write_text("digraph { CHECKED_IN }")
+        mock_run.side_effect = self._slither_writes_dots()
+
+        run_slither_call_graph(repo, viz_dir)
+
+        assert checked_in.exists()
+        assert checked_in.read_text() == "digraph { CHECKED_IN }"
+        assert not (viz_dir / "call-graph" / "RootA" / "Documented.call-graph.dot").exists()
