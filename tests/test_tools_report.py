@@ -543,7 +543,7 @@ class TestAutoReconciliation:
         # and it would have to be re-tuned for every condition added after.
         na = {r["binary"] for r in d["tools"]
               if r["applicability"] == NOT_APPLICABLE}
-        assert na == set(BYTECODE_SUITE) | {"circom", "snarkjs"}
+        assert na == set(BYTECODE_SUITE) | {"circom", "snarkjs", "circomspect"}
         p1 = next(s for s in d["phaseSummary"] if s["phase"] == "p1")
         assert set(BYTECODE_SUITE) <= set(p1["notApplicableTools"])
         assert p1["undeterminedTools"] == []

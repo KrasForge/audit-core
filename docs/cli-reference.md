@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 264 subcommands (264 core +
+The complete `audit-core` command surface: 418 subcommands (265 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -200,6 +200,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching, writes `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril), writes `static-analysis.json` |
 | `mythril-analysis` | `myth-analysis` | Mythril symbolic execution, writes `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
+| `circomspect-analysis` | `circomspect` | circomspect ZK-circuit analysis (unconstrained / under-constrained signals, non-strict `Num2Bits`, unconstrained `LessThan` / division), writes `static-analysis.json` (`--timeout`) |
 | `reentrancy` | none | Dedicated reentrancy pass (classic / read-only / cross-function), writes `static-analysis.json` |
 | `smtcheck` | none | solc's built-in SMTChecker (CHC/BMC) over the sources; folds per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert rows into `static-analysis.json` (`--engine`, `--timeout`) |
 | `scan-all` | none | Run every curated source-level `*-scan` pass in one shot, writes `static-analysis.json` |

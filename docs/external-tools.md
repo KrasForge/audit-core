@@ -2,7 +2,7 @@
 
 <!-- BEGIN GENERATED: external-tools-intro (do not edit; see .claude/skills/sync-references/generate_external_tools.py) -->
 
-`audit-core` orchestrates 64 industry analysis tools but bundles none of them.
+`audit-core` orchestrates 65 industry analysis tools but bundles none of them.
 Every wrapped binary is optional: the framework is offline-first and its own
 phases never require an external tool to be present. When a tool is missing
 the wrapping subcommand no-ops with a `skippedReason` and the run keeps going,
@@ -182,17 +182,18 @@ tool listed for several phases is reused across them.
 > writes the model, the temporal properties and the AG(EF exit) reachability
 > verdicts, and records why the checker did not run.
 
-### ZK circuits & trusted setup (2)
+### ZK circuits & trusted setup (3)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | circom | `circom` | 1 | Circom circuit compiler: recompiles the circuit to an r1cs so the verifying key can be regenerated |
+| circomspect | `circomspect` | 3 | Circom circuit linter: unconstrained/under-constrained signals, non-strict Num2Bits, unconstrained LessThan and division |
 | snarkjs | `snarkjs` | 1 | Groth16/Plonk setup + verifying-key export and `zkey verify` for the trusted-setup ceremony |
 
 > **Only when the target ships ZK circuit sources (`*.circom`).** circom,
-> snarkjs carry that precondition, so on any other target they reconcile as
-> N/A rather than as a gap. `audit-core tools --repo <repo>` answers it per
-> target.
+> circomspect, snarkjs carry that precondition, so on any other target they
+> reconcile as N/A rather than as a gap. `audit-core tools --repo <repo>`
+> answers it per target.
 
 > circom and snarkjs are a set, not alternatives: `zk_provenance` gates on
 > `all(which(t) ...)`, so installing one of the two leaves the harness exactly
@@ -257,7 +258,7 @@ tool listed for several phases is reused across them.
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
 
-**64 tools in all.** `audit-core tools` probes every one of them and reports
+**65 tools in all.** `audit-core tools` probes every one of them and reports
 the same categories, phases and counts; the two cannot disagree because both
 read `tools_report.py::TOOLS`.
 

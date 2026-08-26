@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (19 tools, or 37 counting the
+`set_phase("p3")` keeps the orchestration group visible (20 tools, or 38 counting the
 always-on `core` utilities) and hides the 73 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
@@ -99,6 +99,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors, folds into `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `mythril_analysis` | Mythril symbolic execution: its own pass, not part of `standard_static_analyzers`. Minutes per contract, self-caps at 10 targets |
+| `circomspect_analysis` | circomspect over the target's Circom sources: unconstrained / under-constrained signals, non-strict `Num2Bits`, unconstrained `LessThan` and division. The only pass that reads circuit *constraints* — `precompile_crypto_scan` and `fiat_shamir_scan` read the Solidity verifier instead. Applies only to a target shipping `*.circom` |
 | `smtcheck` | solc's built-in SMTChecker (CHC/BMC): per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert. Picks the newest cached solc the target pragmas all admit, probes which model-checker options that binary accepts, and folds one run row into `static-analysis.json` |
 | `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |

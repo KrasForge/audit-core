@@ -242,13 +242,11 @@ def _circuit_files(root: object) -> tuple[int | None, str]:
     A count of ``None`` means the tree could not be searched — never ``0``,
     which is the positive claim that we looked and there is no circuit.
 
-    The vendored / test / mock filter is ``zk_provenance``'s own, imported
-    rather than re-derived: that module already learned which ``*.circom`` files
-    are not the audited artifact, twice and the hard way — a stubbed
-    ``MockVerifier.sol`` supplying the run's only VK fingerprint (#2938) and a
-    bundled circomlib transcript being verified in place of the project's
-    (#2940). A second copy of that rule here would drift from it, and the two
-    would then disagree about whether the target has a circuit at all.
+    Enumeration is :func:`fork_delta.iter_circuit_paths`, the shared circuit
+    selector the p3 circomspect pass also draws its corpus from, so the ✓/✗
+    report and the analyzer cannot disagree about which circuits the target
+    ships. That function carries the vendored / test / mock filter, which is in
+    turn ``zk_provenance``'s own (#2938, #2940).
     """
     from pathlib import Path
 
@@ -260,9 +258,9 @@ def _circuit_files(root: object) -> tuple[int | None, str]:
     if not base.is_dir():
         return None, f"{base} is not a readable directory"
     try:
-        from audit_core.phases.p1_fingerprinting.zk_provenance import _is_excluded
+        from audit_core.phases.p1_fingerprinting.fork_delta import iter_circuit_paths
 
-        found = [c for c in base.rglob("*.circom") if not _is_excluded(base, c)]
+        found = iter_circuit_paths(base)
     except OSError:
         return None, f"{base} could not be searched for circuit sources"
     if found:
@@ -587,6 +585,15 @@ TOOLS: list[ToolSpec] = [
              install=f"cargo install --git https://github.com/iden3/circom circom   (or {_INSTALLER})",
              applies_when="zk-circuits",
              role="Circom circuit compiler: recompiles the circuit to an r1cs so the verifying key can be regenerated"),
+    # p3, not p1: this one reads the circuit's CONSTRAINTS, where the sibling two
+    # only reproduce its verifying key. `--version` is deliberately not the
+    # liveness probe — circomspect's clap parser rejects the flag outright, so
+    # `--help` is its only cheap no-op that exits 0. (#3704)
+    ToolSpec("circomspect", "circomspect", "ZK", ("p3",),
+             install="cargo install circomspect",
+             applies_when="zk-circuits",
+             liveness=("--help",),
+             role="Circom circuit linter: unconstrained/under-constrained signals, non-strict Num2Bits, unconstrained LessThan and division"),
     ToolSpec("snarkjs", "snarkjs", "ZK", ("p1",),
              install=f"npm install -g snarkjs   (or {_INSTALLER})",
              applies_when="zk-circuits",
