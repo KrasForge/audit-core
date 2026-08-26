@@ -290,7 +290,7 @@ What each toolchain un-degrades:
 | `evmole` | 1/3 | npm | Function-selector & ABI extraction from bytecode |
 | `heimdall` | 1/3 | `get.heimdall.rs` (bifrost) | EVM bytecode decompiler / analysis toolkit |
 | `sol2uml`, `surya` | 1/3 | npm | UML / call-and-inheritance graphs |
-| `sol2seq` | 1 | pipx/pip | Sequence diagrams from Solidity call flows |
+| `sol2seq` | 1 | cargo (`sol2seq`) | Sequence diagrams from Solidity call flows |
 | `nashpy`, `radcad` | 5/6 | pip (`audit-core[sim]`) | Equilibrium mixed-strategy enrichment + radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
 | `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -33,7 +34,7 @@ from audit_core.toolchain_arch import (
     parse_install_record,
     platform_key,
 )
-from audit_core.tools_report import format_report, probe_tools, report_dict
+from audit_core.tools_report import TOOLS, format_report, probe_tools, report_dict
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / "scripts" / "install-audit-toolchains.sh"
@@ -240,7 +241,7 @@ _SYSTEM_BIN_DIRS = ("/usr/bin", "/bin")
 #: Tools whose *absence* is the precondition for the install path under test.
 #: If a host ships one of these in a system bin dir the sandbox cannot exclude,
 #: the test skips with that reason rather than reporting a false red.
-_MUST_BE_ABSENT = ("echidna", "aderyn", "slither")
+_MUST_BE_ABSENT = ("echidna", "aderyn", "slither", "sol2seq")
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -264,6 +265,8 @@ class TestInstallerScript:
         self, tmp_path: Path, machine: str, *,
         curl: str = "#!/bin/sh\nexit 22\n",
         tar_ok: bool = False,
+        mode: str = "--analysis",
+        stubs_override: dict[str, str] | None = None,
     ) -> dict:
         """Run the real script with every network/install binary stubbed.
 
@@ -291,6 +294,11 @@ class TestInstallerScript:
         for name in ("python", "pipx", "npm", "go", "cargo", "git",
                      "python3", "snarkjs"):
             _stub(stubs, name, "#!/bin/sh\nexit 1\n")
+        # A silent `exit 1` is the default because most of these tests only care
+        # THAT the install failed. The #3837 tests care why, so they hand the
+        # package manager a body that prints the real thing it prints.
+        for name, body in (stubs_override or {}).items():
+            _stub(stubs, name, body)
         _stub(stubs, "tar", "#!/bin/sh\nexit 0\n" if tar_ok else "#!/bin/sh\nexit 1\n")
         record = tmp_path / "toolchain-install.json"
         path = os.pathsep.join([str(stubs), *_SYSTEM_BIN_DIRS])
@@ -306,7 +314,7 @@ class TestInstallerScript:
         env["HOME"] = str(tmp_path / "home")
         (tmp_path / "home").mkdir()
         proc = subprocess.run(
-            ["bash", str(_SCRIPT), "--analysis"],
+            ["bash", str(_SCRIPT), mode],
             env=env, capture_output=True, text=True, timeout=600)
         assert proc.returncode == 0, proc.stderr[-2000:]
         assert record.is_file(), proc.stdout[-2000:]
@@ -379,3 +387,159 @@ class TestInstallerScript:
         rows = {r["binary"]: r for r in data["tools"]}
         assert rows["echidna"]["status"] == STATUS_FAILED
         assert rows["echidna"]["status"] != STATUS_NO_BUILD_FOR_ARCH
+
+
+# ── #3836 — sol2seq is a Rust crate, not a Python package ────────────────────
+
+
+class TestSol2seqIsACargoCrate:
+    """The installer asked pipx for a package that has never existed on PyPI.
+
+    `py_cli sol2seq sol2seq` resolved to a name that 404s, so the install failed
+    on every host the script has ever run on, `tools_report` carried an empty
+    install hint that reads as "no scripted install path exists", and p1 lost
+    its sequence diagrams silently on every run. sol2seq is the Rust crate
+    `sol2seq` (v0.2.5, github.com/sumitvekariya/sol2seq); `cargo install
+    sol2seq` puts it on PATH in about 20 seconds.
+    """
+
+    #: Binaries whose install hint may be empty because no scripted install path
+    #: exists. Olympix is proprietary — there is no command to print, and a
+    #: wrong one would be worse than none. sol2seq was the other empty hint and
+    #: it was an oversight, not a decision; this list is what keeps the two
+    #: apart, so an addition has to be argued for.
+    _NO_SCRIPTED_INSTALL: frozenset[str] = frozenset({"olympix"})
+
+    def test_the_hint_names_cargo(self):
+        spec = next(t for t in TOOLS if t.binary == "sol2seq")
+        assert "cargo install sol2seq" in spec.install
+        assert "pip" not in spec.install
+
+    def test_no_registered_tool_carries_an_empty_install_hint(self):
+        # An empty hint is indistinguishable from "we never worked out how to
+        # install this", which is exactly how sol2seq sat unfixed. If a tool
+        # genuinely has no scripted path, name it in _NO_SCRIPTED_INSTALL.
+        blank = [t.binary for t in TOOLS
+                 if not t.install.strip() and t.binary not in self._NO_SCRIPTED_INSTALL]
+        assert blank == []
+
+    def test_the_installer_no_longer_asks_pypi_for_sol2seq(self):
+        text = _SCRIPT.read_text(encoding="utf-8")
+        assert "cargo install sol2seq" in text
+        assert not re.search(r"^\s*py_cli\s+sol2seq", text, re.M), (
+            "sol2seq is a Rust crate; py_cli resolves it against PyPI, "
+            "where the name does not exist")
+
+
+# ── #3837 — the recorded install failure is measured, not guessed ────────────
+
+
+#: uv/pipx on a name that is not on PyPI. This is the verbatim shape of the
+#: message that produced the sol2seq report.
+_PIPX_NO_SUCH_PACKAGE = (
+    "#!/bin/sh\n"
+    'echo "  x No solution found when resolving tool dependencies:" >&2\n'
+    'echo "  Because slither-analyzer was not found in the package registry '
+    'and you require it, we can conclude that your requirements are '
+    'unsatisfiable." >&2\n'
+    "exit 1\n"
+)
+_PIP_NO_SUCH_PACKAGE = (
+    "#!/bin/sh\n"
+    'echo "ERROR: No matching distribution found for slither-analyzer" >&2\n'
+    "exit 1\n"
+)
+_UNREACHABLE = (
+    "#!/bin/sh\n"
+    'echo "ERROR: Could not resolve host: pypi.org" >&2\n'
+    "exit 1\n"
+)
+_NPM_E404 = (
+    "#!/bin/sh\n"
+    'echo "npm ERR! code E404" >&2\n'
+    'echo "npm ERR! 404 Not Found - GET https://registry.npmjs.org/solhint" >&2\n'
+    "exit 1\n"
+)
+#: 4000 columns of resolver progress in front of the one line that matters.
+_NOISY_UNKNOWN_FAILURE = (
+    "#!/bin/sh\n"
+    "i=0\n"
+    "while [ $i -lt 60 ]; do "
+    'echo "  Collecting a transitive dependency with a long descriptive name"; '
+    "i=$((i+1)); done\n"
+    'echo "ERROR: the build backend exited with status 137" >&2\n'
+    "exit 1\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestRecordedInstallFailureCause:
+    """py_cli/npm_cli used to assert one canned cause for every failure.
+
+    The string was "pipx/pip install of $pkg failed (network policy? pip/pipx
+    present?)", written to toolchain-install.json and printed by `audit-core
+    tools` as `unavailableReason`, where a reader takes it as measured. For
+    sol2seq the network was fine, pipx was fine, and the package was never on
+    PyPI: every claim it made was false. The installer is the only thing that
+    ever observes the real cause, so it now reads the output it used to discard.
+    """
+
+    #: Borrowed rather than inherited: subclassing TestInstallerScript would
+    #: re-run all six of its cases under this class's name as well.
+    _run = TestInstallerScript._run
+
+    def test_a_missing_package_is_not_blamed_on_the_network(self, tmp_path):
+        data = self._run(
+            tmp_path, "x86_64", mode="--pip-only",
+            stubs_override={"pipx": _PIPX_NO_SUCH_PACKAGE,
+                            "python": _PIP_NO_SUCH_PACKAGE})
+        reason = {r["binary"]: r["reason"] for r in data["tools"]}["slither"]
+        assert "PyPI has no package named slither-analyzer" == reason
+        assert "network" not in reason.lower()
+        assert "?" not in reason, "a recorded cause is an observation, not a guess"
+
+    def test_an_unreachable_registry_is_not_blamed_on_the_package(self, tmp_path):
+        # The mirror, and the reason transport is classified first: pip answers
+        # an unreachable index with the same "could not find a version that
+        # satisfies" sentence it uses for a name that does not exist, so reading
+        # that first would invent "PyPI has no package named X" out of a proxy
+        # outage.
+        data = self._run(
+            tmp_path, "x86_64", mode="--pip-only",
+            stubs_override={"pipx": _UNREACHABLE, "python": _UNREACHABLE})
+        reason = {r["binary"]: r["reason"] for r in data["tools"]}["slither"]
+        assert "could not reach PyPI" in reason
+        assert "has no package" not in reason
+
+    def test_npm_failures_go_through_the_same_classifier(self, tmp_path):
+        # npm_cli carried its own copy of the fabricated cause ("npm install -g
+        # $pkg failed (is npm present?)" — asked while npm was present and
+        # answering). Fixing only the Python half is how this recurs.
+        data = self._run(
+            tmp_path, "x86_64", mode="--pip-only",
+            stubs_override={"npm": _NPM_E404})
+        reason = {r["binary"]: r["reason"] for r in data["tools"]}["solhint"]
+        assert "the npm registry has no package named solhint" == reason
+        assert "present?" not in reason
+
+    def test_an_unrecognised_failure_is_quoted_and_bounded(self, tmp_path):
+        # An unclassified cause is still better than an invented one, but the
+        # whole resolver log must not land in one JSON field a human reads.
+        data = self._run(
+            tmp_path, "x86_64", mode="--pip-only",
+            stubs_override={"pipx": _NOISY_UNKNOWN_FAILURE,
+                            "python": _NOISY_UNKNOWN_FAILURE})
+        reason = {r["binary"]: r["reason"] for r in data["tools"]}["slither"]
+        assert "status 137" in reason
+        assert len(reason) <= 200, reason
+        assert "\n" not in reason
+
+    def test_sol2seq_failing_never_mentions_pip(self, tmp_path):
+        # #3836 end to end: with cargo present and failing, the recorded cause
+        # names cargo. The default stubs make every install fail, so this also
+        # pins that the viz section still reaches sol2seq at all.
+        data = self._run(tmp_path, "x86_64")
+        row = {r["binary"]: r for r in data["tools"]}["sol2seq"]
+        assert row["status"] in ("failed", "skipped")
+        assert "pip" not in row["reason"] and "PyPI" not in row["reason"]
+        assert "cargo" in row["reason"]

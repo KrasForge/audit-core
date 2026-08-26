@@ -380,9 +380,17 @@ TOOLS: list[ToolSpec] = [
     # Ethersplay was removed: it is a Binary Ninja plugin, not a PATH binary, so
     # `which` can never satisfy it and the liveness probe has nothing to run —
     # it could only ever report ✗ with no way to fix it.
+    # The hint used to be empty, with a comment reading "not on PyPI; the GitHub
+    # repo ships no pyproject.toml". Both halves are true and the conclusion was
+    # wrong: sol2seq ships no pyproject.toml because it is a *Rust crate*, and
+    # `cargo install sol2seq` puts v0.2.5 on PATH in about 20 seconds. An empty
+    # hint means "no scripted install path exists" here, so /doctor printed a
+    # bare ✗ with nothing to do about it and p1 lost its sequence diagrams on
+    # every run, while the installer went on trying `pipx install sol2seq`
+    # against a name that 404s. (#3836)
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
-             install="",
-             role="Sequence diagrams from Solidity call flows"),  # not on PyPI; the GitHub repo ships no pyproject.toml
+             install=f"cargo install sol2seq   (or {_INSTALLER})",
+             role="Sequence diagrams from Solidity call flows"),
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
     # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
     # `forge build`, but the p0 tag was missing — so the pre-flight filed

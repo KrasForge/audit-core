@@ -14,8 +14,8 @@
 #                               -> the formal-verification harnesses run.
 #   Bytecode (p1/p3):           evm-cfg-builder, evmole, heimdall -> CFG / selector +
 #                               ABI recovery for verified-source-less targets.
-#   Visualization (p1/p3):      sol2uml, surya, sol2seq -> call/inherit
-#                               graphs, UML, sequence diagrams.
+#   Visualization (p1/p3):      sol2uml, surya (npm), sol2seq (cargo) ->
+#                               call/inherit graphs, UML, sequence diagrams.
 #   Economic sim (p5/p6):       nashpy, radcad (pip) -> equilibrium mixed-strategy
 #                               enrichment + radCAD economic sweeps run.
 #   zk-provenance (p1):         circom + snarkjs -> VK reproduction + ceremony
@@ -154,31 +154,98 @@ writable_bindir() {
   return 1
 }
 
+# ── Why an install failed (#3837) ────────────────────────────────────────────
+# py_cli and npm_cli used to send the package manager's stderr to /dev/null and
+# record a fixed guess in its place: "pipx/pip install of $pkg failed (network
+# policy? pip/pipx present?)". That is not a hedge. It is written into
+# toolchain-install.json, and `audit-core tools` prints it as
+# `unavailableReason`, where a reader takes it as a measured cause. For sol2seq
+# the network was fine, pipx was fine, and the package was never on PyPI at all
+# — all three of the string's claims were false, and it sent the reader to
+# debug a proxy that was working. This script is the only thing that ever sees
+# WHY an install failed, so it now reads the real output and says which of
+# "no such package" / "cannot reach the registry" / something else happened.
+#
+# install_failure_reason <manager> <registry> <package> <output>
+# Prints one short line. The reason is read under pressure by someone deciding
+# whether a phase really ran, so it stays plain and bounded: a package manager
+# can print thousands of lines, and all of them would land in one JSON field.
+install_failure_reason() {
+  local manager="$1" registry="$2" pkg="$3" raw="$4" flat lower detail
+  flat="$(printf '%s' "$raw" | tr '\r\n\t' '   ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')"
+  lower="$(printf '%s' "$flat" | tr '[:upper:]' '[:lower:]')"
+  # The last line that names an error is the one that says what went wrong;
+  # everything above it is usually resolver progress.
+  detail="$(printf '%s\n' "$raw" \
+            | grep -aiE 'error|not found|no matching|no solution|unable|cannot|failed' \
+            | tail -1)"
+  [ -z "$detail" ] && detail="$flat"
+  detail="$(printf '%s' "$detail" | tr '\r\n\t' '   ' | tr -s ' ' \
+            | sed -e 's/^ //' -e 's/ $//' | cut -c1-120)"
+  # Transport is tested BEFORE "no such package", not after, and the order is
+  # load-bearing. pip answers an unreachable index with "Could not find a
+  # version that satisfies the requirement X" — the same sentence it prints for
+  # a name that does not exist. Reading that first would record "PyPI has no
+  # package named X" during a proxy outage, which is the original defect again
+  # with the blame pointing the other way. Any sign of a transport failure wins.
+  case "$lower" in
+    *"could not resolve host"*|*"temporary failure in name resolution"*|\
+    *"name or service not known"*|*"network is unreachable"*|\
+    *"connection refused"*|*"connection reset"*|*"read timed out"*|\
+    *"timed out"*|*"proxyerror"*|*"certificate verify failed"*|\
+    *"getaddrinfo"*|*"enotfound"*|*"etimedout"*|*"econnrefused"*|*"eai_again"*)
+      printf '%s could not reach %s: %s' "$manager" "$registry" "$detail" ;;
+    *"not found in the package registry"*|*"no matching distribution"*|\
+    *"could not find a version that satisfies"*|*"404 not found"*|*"e404"*|\
+    *"could not be found in registry"*|*"is not in the registry"*)
+      printf '%s has no package named %s' "$registry" "$pkg" ;;
+    "")
+      printf '%s install of %s failed and printed nothing' "$manager" "$pkg" ;;
+    *)
+      printf '%s install of %s failed: %s' "$manager" "$pkg" "$detail" ;;
+  esac
+}
+
 # Install a Python-based CLI tool. Prefer pipx (isolated), fall back to pip into
 # the current environment. $1 = binary probed on PATH, $2 = pip/pipx package.
 py_cli() {
-  local bin="$1" pkg="$2"
+  local bin="$1" pkg="$2" out="" err="" reason=""
   if have "$bin"; then ok "$bin already on PATH"; record "$bin" present ""; return 0; fi
-  if have pipx && pipx install "$pkg" >/dev/null 2>&1; then
-    ok "installed $pkg (pipx)"; record "$bin" installed ""; return 0
+  if have pipx; then
+    if out="$(pipx install "$pkg" 2>&1)"; then
+      ok "installed $pkg (pipx)"; record "$bin" installed ""; return 0
+    fi
+    err="$out"
   fi
-  if python -m pip install --quiet "$pkg" >/dev/null 2>&1; then
-    ok "installed $pkg (pip)"; record "$bin" installed ""; return 0
+  if have python; then
+    if out="$(python -m pip install --quiet "$pkg" 2>&1)"; then
+      ok "installed $pkg (pip)"; record "$bin" installed ""; return 0
+    fi
+    err="${err:+$err }$out"
   fi
-  warn "failed to install $pkg (network policy? pip/pipx present?) — $bin stays degraded"
-  record "$bin" failed "pipx/pip install of $pkg failed (network policy? pip/pipx present?)"
+  if ! have pipx && ! have python; then
+    reason="pipx and python are both absent"
+  else
+    reason="$(install_failure_reason "pipx/pip" PyPI "$pkg" "$err")"
+  fi
+  warn "failed to install $pkg — $bin stays degraded: $reason"
+  record "$bin" failed "$reason"
   return 1
 }
 
 # Install a global npm CLI tool. $1 = binary probed on PATH, $2 = npm package.
 npm_cli() {
-  local bin="$1" pkg="$2"
+  local bin="$1" pkg="$2" out="" reason=""
   if have "$bin"; then ok "$bin already on PATH"; record "$bin" present ""; return 0; fi
-  if have npm && npm install -g "$pkg" >/dev/null 2>&1; then
+  if ! have npm; then
+    reason="npm is not installed"
+  elif out="$(npm install -g "$pkg" 2>&1)"; then
     ok "installed $pkg (npm)"; record "$bin" installed ""; return 0
+  else
+    reason="$(install_failure_reason npm "the npm registry" "$pkg" "$out")"
   fi
-  warn "$bin not installed (npm present?) — $bin stays degraded"
-  record "$bin" failed "npm install -g $pkg failed (is npm present?)"
+  warn "$bin not installed — $reason"
+  record "$bin" failed "$reason"
   return 1
 }
 
@@ -433,10 +500,30 @@ echo "[mutation] vertigo-rs (pipx, RareSkills fork)"
 py_cli vertigo "git+https://github.com/RareSkills/vertigo-rs"
 
 # 8. Visualization (Phase 1/3) ------------------------------------------------
-echo "[viz] sol2uml / surya (npm) + sol2seq (pip)"
+echo "[viz] sol2uml / surya (npm) + sol2seq (cargo)"
 npm_cli sol2uml  sol2uml
 npm_cli surya    surya
-py_cli  sol2seq  sol2seq
+# sol2seq was installed with `py_cli sol2seq sol2seq`, which could never work:
+# there is no sol2seq on PyPI (the name 404s) and pipx answered "sol2seq was
+# not found in the package registry" on every host this script has ever run on.
+# sol2seq is a Rust crate — `cargo install sol2seq` builds v0.2.5 into
+# ~/.cargo/bin in about 20 seconds — so the entry looked installed-by-default
+# while p1 lost its sequence diagrams every single run, and the pre-flight
+# blamed the network for it. Shaped like the aderyn branch above: cargo builds
+# from source, so it serves every architecture rustc does. (#3836)
+if have sol2seq; then ok "sol2seq already on PATH"; record sol2seq present ""
+elif have cargo; then
+  if sol2seq_out="$(cargo install sol2seq 2>&1)"; then
+    ok "installed sol2seq (cargo)"; record sol2seq installed ""
+  else
+    sol2seq_reason="$(install_failure_reason cargo crates.io sol2seq "$sol2seq_out")"
+    warn "sol2seq not installed — $sol2seq_reason"
+    record sol2seq failed "$sol2seq_reason"
+  fi
+else
+  skip "sol2seq skipped (needs cargo) — p1 sequence diagrams stay degraded"
+  record sol2seq skipped "cargo is not installed"
+fi
 
 if [ "$mode" = "analysis" ]; then
   echo

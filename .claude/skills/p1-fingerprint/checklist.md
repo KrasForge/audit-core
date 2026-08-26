@@ -65,7 +65,7 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `sol2seq` (sol2seq)
+- [ ] `sol2seq` (sol2seq) — install: `cargo install sol2seq   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
