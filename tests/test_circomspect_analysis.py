@@ -17,6 +17,7 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from audit_core.phases.p3_automated_triage.circomspect_analysis import (
+    _MITIGATED_SEVERITY,
     _SEVERITY_BY_RULE,
     _UNMAPPED_SEVERITY,
     _is_finding,
@@ -33,13 +34,20 @@ _MOD = "audit_core.phases.p3_automated_triage.circomspect_analysis"
 _CANONICAL = {"Critical", "High", "Medium", "Low", "Informational"}
 
 
-def _result(rule: str, level: str, uri: str, line: int, msg: str, detail: str = "") -> dict:
+def _result(rule: str, level: str, uri: str, line: int, msg: str, detail: str = "",
+            related: tuple[str, ...] = ()) -> dict:
     return {
         "level": level,
         "ruleId": rule,
         "rule": {"id": rule},
         "message": {"text": msg},
-        "relatedLocations": [],
+        "relatedLocations": [
+            {"message": {"text": r},
+             "physicalLocation": {
+                 "artifactLocation": {"uri": uri},
+                 "region": {"startLine": line + 1}}}
+            for r in related
+        ],
         "locations": [{
             "id": 0,
             "message": {"text": detail},
@@ -107,6 +115,77 @@ class TestSeverityMap:
         # circomspect adds rules; an unmapped one must still reach triage.
         assert _severity_for("CS9999") == _UNMAPPED_SEVERITY
         assert _UNMAPPED_SEVERITY in _CANONICAL
+
+
+class TestSecondaryLabelsDecideSeverity:
+    """Three passes attach secondary labels, all meaning "it IS constrained here".
+
+    A flat rule map throws that away, and it is the half of the signal that
+    decides whether the finding is a bug: `c <-- a / b;` with `c * b === a;` is
+    the documented way to divide in Circom, and it lands on the same rule id as
+    an output nothing constrains.
+    """
+
+    _CONSTRAINED = "The signal `c` is constrained here."
+
+    def test_the_division_idiom_is_downgraded(self, tmp_path):
+        sarif = _sarif(_result(
+            "CS0005", "warning", "file:///t/a.circom", 6,
+            "Using the signal assignment operator `<--` does not constrain the "
+            "assigned signal.",
+            "The assigned signal `c` is not constrained here.",
+            related=(self._CONSTRAINED,)))
+        finding = parse_sarif(sarif, tmp_path)[0][0]
+        assert finding.severity == "Low"
+
+    def test_the_same_rule_unmitigated_is_high(self, tmp_path):
+        sarif = _sarif(_result(
+            "CS0005", "warning", "file:///t/a.circom", 6,
+            "Using the signal assignment operator `<--` does not constrain the "
+            "assigned signal.",
+            "The assigned signal `c` is not constrained here."))
+        finding = parse_sarif(sarif, tmp_path)[0][0]
+        assert finding.severity == "High"
+
+    def test_the_downgrade_says_why_in_the_finding_text(self, tmp_path):
+        # A reader seeing Low on an under-constraint rule has to be able to see
+        # the reason without opening the circuit.
+        sarif = _sarif(_result(
+            "CS0005", "warning", "file:///t/a.circom", 6, "msg", "detail",
+            related=(self._CONSTRAINED,)))
+        finding = parse_sarif(sarif, tmp_path)[0][0]
+        assert self._CONSTRAINED in finding.description
+
+    def test_partially_constrained_rules_drop_to_medium_not_low(self, tmp_path):
+        # CS0017 / CS0014 stay in the under-constrained family when mitigated:
+        # a bound exists, but whether it is sufficient is what circomspect
+        # cannot decide.
+        for rule, label in (
+            ("CS0017", "The intermediate signal `x` is constrained here."),
+            ("CS0014", "`v` is constrained to `32` bits here."),
+        ):
+            sarif = _sarif(_result(rule, "warning", "file:///t/a.circom", 3,
+                                   "m", "d", related=(label,)))
+            assert parse_sarif(sarif, tmp_path)[0][0].severity == "Medium", rule
+            bare = _sarif(_result(rule, "warning", "file:///t/a.circom", 3, "m", "d"))
+            assert parse_sarif(bare, tmp_path)[0][0].severity == "High", rule
+
+    def test_only_the_three_labelled_rules_are_context_sensitive(self):
+        # Every other rule must be decided by its id alone, or the map becomes
+        # unpredictable for rules whose labels mean something else entirely.
+        assert set(_MITIGATED_SEVERITY) == {"CS0005", "CS0017", "CS0014"}
+        for rule in _SEVERITY_BY_RULE:
+            if rule in _MITIGATED_SEVERITY:
+                continue
+            assert _severity_for(rule, mitigated=True) == _severity_for(rule), rule
+
+    def test_cs0013_is_not_context_sensitive_because_it_cannot_be(self):
+        # Verified against circomspect 0.9.0: CS0013 fires identically for
+        # `c <-- a*b; c === a*b;` (correct) and `c <-- a*b;` (forgeable), with
+        # no secondary label either time. It carries no soundness information,
+        # so it stays a Low style signal rather than being guessed upward.
+        assert _severity_for("CS0013") == "Low"
+        assert _severity_for("CS0013", mitigated=True) == "Low"
 
 
 class TestFindingVersusDiagnostic:

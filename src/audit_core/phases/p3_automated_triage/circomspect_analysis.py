@@ -32,6 +32,13 @@ high-severity circuit vulnerability, and — worse — would hide that the inclu
 templates were never analysed at all. They become the run's
 ``coverageLimitation`` instead, so a partly-analysed corpus can never read as a
 clean one.
+
+**Severity reads the secondary labels.** Three passes attach them, and all three
+say the same thing: here is where the flagged signal IS constrained. That is the
+half of the signal deciding whether the finding is a bug — `c <-- a / b;`
+followed by `c * b === a;` is the documented way to divide in Circom and lands
+on the same rule id as an output nothing constrains. See
+:data:`_MITIGATED_SEVERITY`.
 """
 
 from __future__ import annotations
@@ -87,7 +94,9 @@ _SEVERITY_BY_RULE: dict[str, str] = {
     # ── structural: the constraint system is not what the author described ──
     "CA02": "Medium",  # OneConstraintIntermediate
     "CA03": "Medium",  # NoOutputInInstance
-    "CS0005": "Medium",  # SignalAssignmentStatement — `<--` where `<==` is meant
+    # SignalAssignmentStatement: `<--` assigned this signal and — absent a
+    # secondary label — nothing constrains it. See _MITIGATED_SEVERITY.
+    "CS0005": "High",
     "CS0003": "Medium",  # FieldElementComparison
     "CS0004": "Medium",  # FieldElementArithmetic
     "CS0016": "Medium",  # Bn254SpecificCircuit
@@ -120,8 +129,43 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-def _severity_for(rule_id: str) -> str:
-    """Canonical severity for *rule_id*, defaulting an unknown analysis rule."""
+#: Severity when the finding carries a secondary label, for the three rules
+#: whose labels state that the flagged signal IS constrained somewhere.
+#:
+#: Exactly three of circomspect's passes attach secondary labels, and all three
+#: use them the same way — to name the place the concern is already handled:
+#: `CS0005` "The signal `c` is constrained here", `CS0017` "The intermediate
+#: signal is constrained here", `CS0014` "`v` is constrained to `N` bits here".
+#: They reach SARIF as ``relatedLocations``.
+#:
+#: A flat rule → severity map throws that away, and it throws away the half of
+#: the signal that decides whether the finding is a bug. `c <-- a / b;` followed
+#: by `c * b === a;` is the *documented* way to divide in Circom: circomspect
+#: reports it, attaches the constraint as a secondary label, and a flat map
+#: files the canonical correct idiom at the same severity as an output nothing
+#: constrains. Rating by rule alone is wrong in both directions here — it cries
+#: wolf on every well-written division and under-rates a forgeable signal.
+#: (#3704)
+_MITIGATED_SEVERITY: dict[str, str] = {
+    # The `<-- … ===` idiom, with circomspect pointing at the constraint.
+    "CS0005": "Low",
+    # Partially constrained: still the under-constrained family, so not Low.
+    "CS0017": "Medium",
+    # A bit-width bound exists; whether it is small enough relative to p/2 is
+    # what circomspect cannot decide, so this stays worth a look.
+    "CS0014": "Medium",
+}
+
+
+def _severity_for(rule_id: str, *, mitigated: bool = False) -> str:
+    """Canonical severity for *rule_id*.
+
+    *mitigated* is True when the finding carried a secondary label saying the
+    signal is constrained somewhere — see :data:`_MITIGATED_SEVERITY`. A rule
+    with no mitigated entry is unaffected by it, which is every rule but three.
+    """
+    if mitigated and rule_id in _MITIGATED_SEVERITY:
+        return _MITIGATED_SEVERITY[rule_id]
     return _SEVERITY_BY_RULE.get(rule_id, _UNMAPPED_SEVERITY)
 
 
@@ -186,10 +230,23 @@ def parse_sarif(text: str, repo: Path) -> tuple[list[StaticAnalysisFinding], lis
             detail = ""
             if locations and isinstance(locations[0], dict):
                 detail = str((locations[0].get("message") or {}).get("text") or "").strip()
+            # A secondary label names where the signal IS constrained, which is
+            # what separates the correct `<-- … ===` idiom from a forgeable
+            # signal. It travels into the description too: a reader seeing a
+            # downgraded severity has to be able to see the reason for it.
+            related = [
+                str((rl.get("message") or {}).get("text") or "").strip()
+                for rl in (res.get("relatedLocations") or [])
+                if isinstance(rl, dict)
+            ]
+            related = [r for r in related if r]
+            mitigated = bool(related)
             description = " ".join(p for p in (message, detail) if p)
+            if mitigated:
+                description += " circomspect also reports: " + " ".join(related)
             findings.append(StaticAnalysisFinding(
                 detector=rule_id,
-                severity=_severity_for(rule_id),
+                severity=_severity_for(rule_id, mitigated=mitigated),
                 rawSeverity=str(res.get("level") or ""),
                 file=_rel_path(uri, repo),
                 line=int(line) if isinstance(line, int) else 0,
