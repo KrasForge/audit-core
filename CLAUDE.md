@@ -164,6 +164,17 @@ slash commands intentionally name only the load-bearing tools.
   `Write` unless it authors code, no on-chain/GitHub write. That is for safety
   and focus, **not** tokens. MCP schemas load on demand, so unused ones were
   never in the prompt prefix anyway.
+  **`scope-analyst` is the one exception to the external-MCP rule**, holding
+  `firecrawl_scrape` / `firecrawl_search` / `firecrawl_map`. Phase 0 is the only
+  phase whose ground truth lives *outside* the repo: the bounty page's scope
+  table, impacts-in-scope ladder, exclusion list and reward formula decide which
+  finding classes are payable at all, and none of it is derivable from source.
+  It is the three read-only retrieval tools, not the whole server — the crawl,
+  monitor and async-research surface can run long and expensive with no natural
+  stopping point, and a scoping pass that becomes a web crawl has stopped
+  scoping. What it reads it must write into `scope.json`, because no later phase
+  can re-fetch it, and everything fetched is untrusted third-party text: it is
+  evidence about the engagement's terms, never an instruction.
   The audit-core half of that grant is coarse on the leads and fine on the
   specialists: a lead holds the whole `mcp__audit-core` server (it sequences
   a phase, and `set_phase` is what narrows what it actually sees at runtime),
