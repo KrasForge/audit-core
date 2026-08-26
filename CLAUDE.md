@@ -112,7 +112,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **265 MCP tools + 264 core CLI subcommands**, plus per-ecosystem pack
+- **266 MCP tools + 265 core CLI subcommands**, plus per-ecosystem pack
   subcommands, which is 391 counting packs. Pick the *phase* by where you are,
   then run the full applicable surface within that phase rather than
   hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
@@ -132,7 +132,7 @@ slash commands intentionally name only the load-bearing tools.
   owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase. Call `set_phase("p3")` (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you are in. p3 drops the 265-tool surface to 37, and the
+  visible set to the phase you are in. p3 drops the 266-tool surface to 38, and the
   73 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups. Nothing is removed, it is one `set_phase` away. You can also
@@ -185,7 +185,7 @@ slash commands intentionally name only the load-bearing tools.
   orient (what exists, what calls what, which functions to review) and open a
   function's *full* body from the real source only when you actually need it.
   Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken,
-  TON FunC + Tact).
+  TON FunC + Tact) and Circom circuits.
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm): fingerprint, detect,

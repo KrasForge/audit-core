@@ -139,8 +139,21 @@ def test_zkprovenance_to_dict_keys() -> None:
     d = ZkProvenance().to_dict()
     assert set(d) == {
         "circuitHash", "regeneratedVkHash", "deployedVkHash",
-        "vkMatch", "ceremonyVerified", "degraded", "notes",
+        "vkMatch", "ceremonyVerified",
+        # The public-signal arity, which `vkMatch` cannot see: a verifier
+        # reading the wrong number of them embeds the audited key and passes
+        # the key diff clean. (#3707)
+        "circuitPublicInputs", "verifierPublicInputs", "publicInputMatch",
+        "degraded", "notes",
     }
+
+
+def test_zkprovenance_arity_defaults_are_undetermined() -> None:
+    # None, never 0: "we could not read it" is not "it has none".
+    p = ZkProvenance()
+    assert p.circuitPublicInputs is None
+    assert p.verifierPublicInputs is None
+    assert p.publicInputMatch == "unknown"
 
 
 # ── VK constant extraction / hashing ─────────────────────────────────────────

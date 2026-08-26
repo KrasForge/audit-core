@@ -1464,6 +1464,13 @@ def _render_zk_provenance(d: dict) -> str:
         ["Check", "Value"],
         [["VK match", _tri(d.get("vkMatch"))],
          ["Ceremony verified", _tri(d.get("ceremonyVerified"))],
+         # The key can match while the verifier reads the wrong number of
+         # public signals, so this row is not implied by the one above. (#3707)
+         ["Public-input match", _tri(d.get("publicInputMatch"))],
+         ["Circuit public signals",
+          _code(str(d.get("circuitPublicInputs", "unknown")))],
+         ["Verifier public signals",
+          _code(str(d.get("verifierPublicInputs", "unknown")))],
          ["Circuit hash", _code(str(d.get("circuitHash", "unknown")))],
          ["Regenerated VK hash",
           _code(str(d.get("regeneratedVkHash", "unknown")))],

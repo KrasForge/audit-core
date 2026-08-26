@@ -350,10 +350,33 @@ class TestBytecodeSuitePrecondition:
             if spec.category == "Bytecode":
                 assert spec.applies_when == "bytecode-only", spec.binary
 
-    def test_the_rest_of_the_registry_stays_unconditional(self):
+    def test_the_whole_zk_category_is_conditional(self):
+        # Same rule for the ZK toolchain: circom/snarkjs apply only to a target
+        # that ships circuit sources, which is rare, so an untagged entry would
+        # hand every non-ZK audit one more N/A to reconcile by hand. (#3702)
         for spec in TOOLS:
-            if spec.category != "Bytecode":
-                assert spec.applies_when == "", spec.binary
+            if spec.category == "ZK":
+                assert spec.applies_when == "zk-circuits", spec.binary
+
+    def test_only_the_conditional_categories_are_conditional(self):
+        # This used to read "every non-Bytecode tool is unconditional", which
+        # was the same statement while bytecode-only was the only condition in
+        # the registry. Stated that way it also forbade ever adding a second
+        # one, so it is now pinned to the set of conditional categories: a tool
+        # outside them acquiring a precondition is still caught.
+        conditional = {"Bytecode": "bytecode-only", "ZK": "zk-circuits"}
+        for spec in TOOLS:
+            assert spec.applies_when == conditional.get(spec.category, ""), (
+                spec.binary
+            )
+
+    def test_every_declared_precondition_is_a_known_key(self):
+        # `tool_applicability` refuses to guess at an unknown key and returns
+        # undetermined, so a typo does not silently reconcile a tool away — but
+        # it would still leave the entry permanently undecidable. Catch it here.
+        for spec in TOOLS:
+            if spec.applies_when:
+                assert spec.applies_when in APPLICABILITY, spec.binary
 
 
 class TestToolApplicability:
@@ -392,6 +415,47 @@ class TestToolApplicability:
         assert verdict == UNDETERMINED
 
 
+class TestZkToolchainPrecondition:
+    """circom/snarkjs apply only to a target that ships circuit sources.
+
+    Both binaries were invoked by `zk_provenance` from the start and registered
+    nowhere, so `/doctor` could not answer for the ZK toolchain at all and its
+    absence surfaced only afterwards as `degraded: true`. (#3702)
+    """
+
+    _ZK = ToolSpec("C", "c", "ZK", ("p1",), applies_when="zk-circuits")
+
+    def test_both_binaries_are_registered_for_phase_1(self):
+        for binary in ("circom", "snarkjs"):
+            spec = next((t for t in TOOLS if t.binary == binary), None)
+            assert spec is not None, f"{binary} is invoked but unregistered"
+            assert spec.phases == ("p1",), binary
+
+    def test_a_circuit_bearing_target_applies(self):
+        facts = TargetFacts(circuit_files=2,
+                            circuit_evidence="2 ZK circuit source file(s) under z")
+        verdict, reason = tool_applicability(self._ZK, facts)
+        assert verdict == "applicable"
+        assert "2 ZK circuit source file(s)" in reason
+
+    def test_a_target_with_no_circuit_reconciles_to_not_applicable(self):
+        facts = TargetFacts(circuit_files=0,
+                            circuit_evidence="no ZK circuit source (*.circom) under z")
+        verdict, reason = tool_applicability(self._ZK, facts)
+        assert verdict == NOT_APPLICABLE
+        assert "no circuit to recompile" in reason
+
+    def test_not_having_looked_is_undetermined_not_na(self):
+        """`None` circuits is "we did not look", which is not "there are none".
+
+        Reconciling the ZK toolchain away on a target nobody searched is the
+        same "empty is not clean" failure the phase producers guard against.
+        """
+        verdict, reason = tool_applicability(self._ZK, TargetFacts())
+        assert verdict == UNDETERMINED
+        assert "not searched" in reason
+
+
 class TestTargetFacts:
     def test_a_repo_with_solidity_is_source_available(self, tmp_path):
         (tmp_path / "src").mkdir()
@@ -420,9 +484,47 @@ class TestTargetFacts:
         assert facts.source_available is False
         assert "no repository supplied" in facts.evidence
 
+    def test_a_repo_with_circuits_counts_them(self, tmp_path):
+        (tmp_path / "circuits").mkdir()
+        (tmp_path / "circuits" / "main.circom").write_text("template M() {}")
+        assert target_facts(tmp_path).circuit_files == 1
+
+    def test_vendored_and_test_circuits_do_not_count(self, tmp_path):
+        # The exclusion set is zk_provenance's own: a bundled circomlib circuit
+        # is not the audited artifact, which is the lesson of #2938 / #2940. A
+        # repo whose only *.circom lives in node_modules must not light up the
+        # ZK toolchain as applicable.
+        vendored = tmp_path / "node_modules" / "circomlib"
+        vendored.mkdir(parents=True)
+        (vendored / "poseidon.circom").write_text("template P() {}")
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "fixture.circom").write_text("template F() {}")
+        assert target_facts(tmp_path).circuit_files == 0
+
+    def test_a_solidity_only_repo_reports_zero_circuits_not_unknown(self, tmp_path):
+        # 0 is a real answer here — we looked. It is what lets the ZK entries
+        # reconcile to N/A instead of staying open on every EVM audit.
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Vault.sol").write_text("contract V {}")
+        facts = target_facts(tmp_path)
+        assert facts.circuit_files == 0
+        assert "no ZK circuit source" in facts.circuit_evidence
+
+    def test_no_repo_did_not_look_for_circuits(self):
+        facts = target_facts(None)
+        assert facts.circuit_files is None
+        assert "no repository supplied" in facts.circuit_evidence
+
+    def test_a_nonexistent_repo_did_not_look_either(self, tmp_path):
+        # `rglob` on a missing directory yields nothing instead of raising, so
+        # without the is_dir guard this reports a confident 0 and reconciles the
+        # ZK toolchain away against a tree that was never searched.
+        facts = target_facts(tmp_path / "nope")
+        assert facts.circuit_files is None
+
 
 class TestAutoReconciliation:
-    """The auditor does not hand-answer the bytecode block on every run."""
+    """The auditor does not hand-answer the conditional blocks on every run."""
 
     def test_report_marks_the_suite_na_on_a_source_available_target(
         self, tmp_path,
@@ -435,7 +537,13 @@ class TestAutoReconciliation:
         for binary in BYTECODE_SUITE:
             assert rows[binary]["applicability"] == NOT_APPLICABLE, binary
             assert "ships source" in rows[binary]["applicabilityReason"]
-        assert d["notApplicable"] == len(BYTECODE_SUITE)
+        # A Solidity target with no circuits reconciles the ZK pair away too, so
+        # the N/A set is named rather than counted: `== len(BYTECODE_SUITE)` was
+        # the same assertion only while bytecode-only was the sole condition,
+        # and it would have to be re-tuned for every condition added after.
+        na = {r["binary"] for r in d["tools"]
+              if r["applicability"] == NOT_APPLICABLE}
+        assert na == set(BYTECODE_SUITE) | {"circom", "snarkjs", "circomspect"}
         p1 = next(s for s in d["phaseSummary"] if s["phase"] == "p1")
         assert set(BYTECODE_SUITE) <= set(p1["notApplicableTools"])
         assert p1["undeterminedTools"] == []
@@ -449,7 +557,12 @@ class TestAutoReconciliation:
         rows = {r["binary"]: r for r in d["tools"]}
         for binary in BYTECODE_SUITE:
             assert rows[binary]["applicability"] == "applicable", binary
-        assert d["notApplicable"] == 0
+        # Nothing in the bytecode block is reconciled away here. The empty tree
+        # ships no circuits either, so the ZK pair is legitimately N/A — which
+        # is why this asserts over the block under test instead of over the
+        # report-wide `notApplicable` total.
+        assert not {r["binary"] for r in d["tools"]
+                    if r["applicability"] == NOT_APPLICABLE} & set(BYTECODE_SUITE)
 
     def test_availability_is_not_rewritten_by_applicability(self, tmp_path):
         """A tool that is both absent and N/A is still absent: a target fact

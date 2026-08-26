@@ -73,6 +73,7 @@ APPLICABILITY: dict[str, str] = {
     "bytecode-only": (
         "the target ships no source (bytecode-only or unverified deployment)"
     ),
+    "zk-circuits": "the target ships ZK circuit sources (`*.circom`)",
 }
 
 
@@ -158,6 +159,18 @@ class TargetFacts:
     onchain_addresses: int = 0
     #: How ``source_available`` was decided, for the recorded N/A reason.
     evidence: str = ""
+    #: ZK circuit sources found under the target, and how that was decided.
+    #: Separate from ``source_files`` because a circuit is not Solidity: the
+    #: Solidity enumerator globs ``*.sol`` and cannot see one, so a repo can be
+    #: source-available and circuit-less at the same time — the common case the
+    #: ZK toolchain must reconcile to N/A.
+    #:
+    #: ``None`` means *we did not look* (no repo supplied, or an unreadable
+    #: tree), which is not the same answer as ``0`` — "we found no circuit". Only
+    #: the latter may reconcile the ZK toolchain away; the former stays
+    #: undetermined, the same "empty is not clean" rule the phase producers keep.
+    circuit_files: int | None = None
+    circuit_evidence: str = ""
 
 
 #: Applicability verdicts. ``unconditional`` is the common case (the tool
@@ -198,12 +211,61 @@ def tool_applicability(
             f"applies: no source was found ({facts.evidence}), so bytecode is "
             f"the only description of the deployed behaviour"
         )
+    if spec.applies_when == "zk-circuits":
+        if facts.circuit_files is None:
+            return UNDETERMINED, (
+                f"applies only when {condition}; the target was not searched for "
+                f"circuit sources ({facts.circuit_evidence}), so this was not "
+                f"decided. Reconcile it by hand"
+            )
+        if facts.circuit_files:
+            return APPLICABLE, (
+                f"applies: {facts.circuit_evidence}, so the verifying key can be "
+                f"reproduced from the circuit and diffed against the deployed "
+                f"verifier"
+            )
+        return NOT_APPLICABLE, (
+            f"N/A: {facts.circuit_evidence}, so there is no circuit to recompile "
+            f"and no ceremony transcript to verify"
+        )
     # An unknown key is a registry bug, not a target verdict. Refusing to guess
     # keeps a typo from silently reconciling a tool away.
     return UNDETERMINED, (
         f"applies only when {condition}; audit-core has no rule for that "
         f"condition, so it was not decided"
     )
+
+
+def _circuit_files(root: object) -> tuple[int | None, str]:
+    """``(count, evidence)`` for the ZK circuit sources under *root*.
+
+    A count of ``None`` means the tree could not be searched — never ``0``,
+    which is the positive claim that we looked and there is no circuit.
+
+    Enumeration is :func:`fork_delta.iter_circuit_paths`, the shared circuit
+    selector the p3 circomspect pass also draws its corpus from, so the ✓/✗
+    report and the analyzer cannot disagree about which circuits the target
+    ships. That function carries the vendored / test / mock filter, which is in
+    turn ``zk_provenance``'s own (#2938, #2940).
+    """
+    from pathlib import Path
+
+    base = Path(str(root))
+    # ``rglob`` on a path that is not a directory yields nothing rather than
+    # raising, so without this guard a bogus target would report ``0`` — the
+    # positive claim that we searched and it ships no circuit — and reconcile
+    # the ZK toolchain away on a tree nobody ever looked at.
+    if not base.is_dir():
+        return None, f"{base} is not a readable directory"
+    try:
+        from audit_core.phases.p1_fingerprinting.fork_delta import iter_circuit_paths
+
+        found = iter_circuit_paths(base)
+    except OSError:
+        return None, f"{base} could not be searched for circuit sources"
+    if found:
+        return len(found), f"{len(found)} ZK circuit source file(s) under {base.name}"
+    return 0, f"no ZK circuit source (*.circom) under {base.name}"
 
 
 def target_facts(repo: object | None, scope: dict | None = None) -> TargetFacts:
@@ -214,11 +276,17 @@ def target_facts(repo: object | None, scope: dict | None = None) -> TargetFacts:
     ``scope.json`` narrowing it exactly as every other producer does. A repo
     with no readable contract source and at least one on-chain address is the
     bytecode-only case the bytecode suite exists for.
+
+    Circuit sources are enumerated separately: they are not Solidity, so
+    ``sol_scope`` cannot see one however the scope is written.
     """
     from pathlib import Path
 
     if repo is None:
-        return TargetFacts(evidence="no repository supplied")
+        return TargetFacts(
+            evidence="no repository supplied",
+            circuit_evidence="no repository supplied",
+        )
     root = Path(str(repo))
     files: list[str] = []
     if root.is_dir():
@@ -229,7 +297,11 @@ def target_facts(repo: object | None, scope: dict | None = None) -> TargetFacts:
         except OSError:
             # An unreadable tree is "we could not look", which must not read as
             # "no source": leave source_available False and say so.
-            return TargetFacts(evidence=f"{root} could not be read")
+            return TargetFacts(
+                evidence=f"{root} could not be read",
+                circuit_evidence=f"{root} could not be read",
+            )
+    circuits, circuit_evidence = _circuit_files(root)
     addresses = 0
     for chain in (scope or {}).get("chains") or []:
         addrs = chain.get("addresses") if isinstance(chain, dict) else None
@@ -245,6 +317,8 @@ def target_facts(repo: object | None, scope: dict | None = None) -> TargetFacts:
             f"{len(files)} in-scope Solidity source file(s)" if files
             else f"no in-scope Solidity source file under {root.name}"
         ),
+        circuit_files=circuits,
+        circuit_evidence=circuit_evidence,
     )
 
 
@@ -493,6 +567,37 @@ TOOLS: list[ToolSpec] = [
                      "and wrap it in a tlc launcher script on PATH",
              liveness=(),
              role="Explicit-state TLA+ model checker (`design-model-check`)"),
+    # ── ZK ───────────────────────────────────────────────────────────────
+    # Both binaries are Phase 1.9 (`zk_provenance`), which gates on
+    # `all(which(t) for t in ("circom", "snarkjs"))` and shells out to circom for
+    # the r1cs and to snarkjs for the setup, the VK export and the ceremony
+    # verify. They were invoked from day one and registered nowhere, so the ✓/✗
+    # report covered every other binary the pipeline runs and could not answer
+    # for these two at all — the toolchain's absence surfaced only afterwards, as
+    # `degraded: true` in an artefact nobody re-reads once the phase is closed.
+    # (#3702)
+    #
+    # `applies_when` is what keeps that registration from costing more than it
+    # pays: a ZK circuit is rare, so listing these unconditionally would hand
+    # every non-ZK audit two more entries to reconcile by hand, and a block that
+    # is habitually skipped trains the reader to skip blocks. (#3393)
+    ToolSpec("circom", "circom", "ZK", ("p1",),
+             install=f"cargo install --git https://github.com/iden3/circom circom   (or {_INSTALLER})",
+             applies_when="zk-circuits",
+             role="Circom circuit compiler: recompiles the circuit to an r1cs so the verifying key can be regenerated"),
+    # p3, not p1: this one reads the circuit's CONSTRAINTS, where the sibling two
+    # only reproduce its verifying key. `--version` is deliberately not the
+    # liveness probe — circomspect's clap parser rejects the flag outright, so
+    # `--help` is its only cheap no-op that exits 0. (#3704)
+    ToolSpec("circomspect", "circomspect", "ZK", ("p3",),
+             install="cargo install circomspect",
+             applies_when="zk-circuits",
+             liveness=("--help",),
+             role="Circom circuit linter: unconstrained/under-constrained signals, non-strict Num2Bits, unconstrained LessThan and division"),
+    ToolSpec("snarkjs", "snarkjs", "ZK", ("p1",),
+             install=f"npm install -g snarkjs   (or {_INSTALLER})",
+             applies_when="zk-circuits",
+             role="Groth16/Plonk setup + verifying-key export and `zkey verify` for the trusted-setup ceremony"),
     # ── Metrics ──────────────────────────────────────────────────────────
     # The generic line counter. tokei is the PRIMARY: one invocation answers for
     # every language, where cloc is invoked per-language. (#3392)
@@ -654,6 +759,13 @@ CATEGORY_NOTES: dict[str, str] = {
         "(`logic/absint/invariant_synth`), so the capability is owned, not "
         "shelled out."
     ),
+    "ZK": (
+        "circom and snarkjs are a set, not alternatives: `zk_provenance` gates on "
+        "`all(which(t) ...)`, so installing one of the two leaves the harness "
+        "exactly as degraded as installing neither, with `vkMatch` and "
+        "`ceremonyVerified` both left `unknown`. Both entries reconcile to N/A "
+        "on a target that ships no `*.circom`."
+    ),
     "Formal verification": (
         "The three model checkers are alternatives, not a set: `modelcheck.driver` "
         "picks the first that answers `which`, so installing any one of them "
@@ -677,6 +789,7 @@ CATEGORY_NOTES: dict[str, str] = {
 CATEGORY_HEADINGS: dict[str, str] = {
     "Dynamic": "Dynamic / fuzzing",
     "Toolchain": "Toolchain: EVM + non-EVM packs",
+    "ZK": "ZK circuits & trusted setup",
 }
 
 

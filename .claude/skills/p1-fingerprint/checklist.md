@@ -39,7 +39,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (27)
+## External binaries this phase invokes (29)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -52,6 +52,7 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `cargo-contract` (cargo-contract (ink!)) — install: `cargo install --force --locked cargo-contract`
 - [ ] `cargo-tarpaulin` (cargo-tarpaulin) — install: `cargo install cargo-tarpaulin`
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
+- [ ] `circom` (circom) — **only when:** the target ships ZK circuit sources (`*.circom`) — install: `cargo install --git https://github.com/iden3/circom circom   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `cloc` (cloc) — install: `npm install -g cloc   (fallback for tokei)`
 - [ ] `cosmwasm-check` (cosmwasm-check) — install: `cargo install cosmwasm-check`
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
@@ -65,6 +66,7 @@ An entry marked **only when** carries a *target-side* precondition: it is **N/A*
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+, npx ships with npm`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `snarkjs` (snarkjs) — **only when:** the target ships ZK circuit sources (`*.circom`) — install: `npm install -g snarkjs   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `sol2seq` (sol2seq)
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solidity-code-metrics` (solidity-code-metrics) — install: `npm install -g solidity-code-metrics`

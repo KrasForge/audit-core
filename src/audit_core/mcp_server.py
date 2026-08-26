@@ -2919,6 +2919,43 @@ async def bytecode_evm_analysis(
 
 
 @mcp.tool()
+async def circomspect_analysis(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    timeout: int = 600,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.74 — circomspect over the target's ZK circuits, folded into static-analysis.json.
+
+    Trail of Bits' Circom linter: unconstrained and under-constrained signals,
+    non-strict ``Num2Bits`` (field aliasing), unconstrained ``LessThan`` and
+    division. This is the only pass in the pipeline that reads circuit
+    CONSTRAINTS — ``precompile_crypto_scan`` and ``fiat_shamir_scan`` read the
+    Solidity verifier, and ``zk_provenance`` compiles the circuit only to diff
+    its verifying key. Degrades to a recorded ``skipped`` run when the binary is
+    absent or the target ships no ``*.circom``, never to a silent zero. (#3704)
+    """
+    from audit_core.phases.p3_automated_triage.circomspect_analysis import (
+        run_circomspect_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = await asyncio.to_thread(
+        run_circomspect_analysis,
+        r,
+        _upstream(o, "p0_scoping", "scope.json"),
+        output_dir=p3,
+        skip_tools=skip_tools,
+        timeout=timeout,
+    )
+    sa = p3 / "static-analysis.json"
+    return await _write_and_return(
+        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def mythril_analysis(
     repo: str,
     output_dir: str | None = None,

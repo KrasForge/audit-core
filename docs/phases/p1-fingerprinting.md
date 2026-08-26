@@ -60,7 +60,7 @@ and follows this order.
   verbatim. It is a light brace-matcher, no compiler. It blanks string/comment content
   to find real braces, so it works on partial or non-compiling trees. Covers Solidity plus
   the brace-based packs: Rust (Solana/CosmWasm/ink!/Soroban/Stylus), Cairo, Move, Sway,
-  Aiken, and TON (FunC + Tact). Read `skeleton.md` before any source: it is the whole
+  Aiken, TON (FunC + Tact) and Circom. Read `skeleton.md` before any source: it is the whole
   control surface at ~10-20% of raw-source tokens.
 
 ### 2. Surface scan, then route by category

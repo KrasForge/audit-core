@@ -41,7 +41,7 @@ ecosystem-agnostic, and only the domain layer changes:
 - **Provided per ecosystem (the pack):** source/artifact fingerprinting, tool
   integrations, the vulnerability taxonomy, dynamic analysis, and the detectors.
 
-EVM/Solidity is the primary target. The 11 non-EVM packs (Solana, Cairo,
+EVM/Solidity is the primary target. The 12 non-EVM packs (Solana, Cairo,
 Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON and Cardano, plus a generic
 `rust_wasm` pack, so 10 named ecosystems and `rust_wasm`) are self-contained
 under `src/audit_core/<pack>/`. Each exposes `<pack>-*` subcommands and bridges
@@ -66,7 +66,7 @@ Two mechanisms keep them from drifting:
 - **`_SCAN_SPECS` (cli) and `_SCAN_TOOL_SPECS` (mcp)** are twin tables registering
   the `*-scan` and `*_scan` detectors, guarded by
   `tests/test_cli_mcp_scan_parity.py`. `tests/test_readme_counts.py` holds the
-  `264 CLI subcommands` / `265 MCP tools` headline counts to the live surface.
+  `265 CLI subcommands` / `266 MCP tools` headline counts to the live surface.
 
 ```
         CLI  (cli.py, 248 core subcmds)        MCP  (mcp_server.py, 249 tools)
@@ -87,7 +87,7 @@ Engine core (`src/audit_core/`):
 
 | Module | Responsibility |
 |---|---|
-| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 264 core subcommands |
+| `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 265 core subcommands |
 | `mcp_server.py` | The FastMCP front-end; 239 tools, `audit://` resources, phase gating, terse returns, `_SCAN_TOOL_SPECS` |
 | `mcp_phases.py` | Tags each tool into a group (`p0`..`p10`, `core`, `p3-scan:*`) and computes the visible set for `set_phase` |
 | `phase_inputs.py` | Declarative producer-to-consumer contract per phase; the single input resolver both front-ends use |

@@ -317,14 +317,23 @@ Upgrade-safety storage-slot diff between two commits.
 | `safe` | `bool` | Upgrade-safe verdict |
 
 ### `zk-provenance.json`: `ZkProvenance`
-ZK circuit-to-verifying-key provenance (regenerate-and-match).
+ZK circuit-to-verifying-key provenance (regenerate-and-match), plus the
+circuit-to-verifier public-signal arity.
 
 | Field | Type | Notes |
 |---|---|---|
 | `circuitHash` / `regeneratedVkHash` / `deployedVkHash` | `str` | Hash chain |
 | `vkMatch` | `bool \| str` | VK match verdict |
 | `ceremonyVerified` | `bool \| str` | Trusted-setup check |
+| `circuitPublicInputs` / `verifierPublicInputs` | `int \| null` | Public-signal counts; `null` is undetermined, never 0 |
+| `publicInputMatch` | `bool \| str` | Arity verdict. Independent of `vkMatch`: a verifier reading the wrong number of public signals embeds the audited key and passes the key diff clean |
 | `degraded` | `bool` | Tooling-absent flag |
+
+The arity check reads both sides from source, so it still returns a verdict on a
+machine with no circom/snarkjs — the `vkMatch` half degrades there, this one
+does not. It refuses rather than guesses whenever the count is not certain (a
+parameterised array dimension, more than one `component main` in the tree), so
+`publicInputMatch` is `false` only on a disagreement it actually measured.
 
 ---
 

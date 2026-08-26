@@ -79,6 +79,7 @@ artifacts = [
   "src/audit_core/ink/templates/**/*.json",
   "src/audit_core/cosmwasm/templates/**/*.json",
   "src/audit_core/rust_wasm/templates/**/*.json",
+  "src/audit_core/circom/templates/**/*.json",
   "semgrep-rules/**/*.yaml",
 ]
 

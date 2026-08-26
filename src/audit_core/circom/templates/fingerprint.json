@@ -1,0 +1,14 @@
+{
+  "pack": "circom",
+  "circuitDir": "",
+  "pragmas": [],
+  "includes": [],
+  "templates": [],
+  "functions": [],
+  "main": null,
+  "signalCounts": {"input": 0, "output": 0, "intermediate": 0},
+  "publicSignals": [],
+  "ceremonyArtefacts": {"zkey": [], "ptau": [], "r1cs": []},
+  "sourceFiles": 0,
+  "notes": ""
+}

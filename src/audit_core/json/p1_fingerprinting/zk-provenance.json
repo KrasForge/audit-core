@@ -4,6 +4,9 @@
   "deployedVkHash": "unknown",
   "vkMatch": "unknown",
   "ceremonyVerified": "unknown",
+  "circuitPublicInputs": null,
+  "verifierPublicInputs": null,
+  "publicInputMatch": "unknown",
   "degraded": true,
   "notes": ""
 }

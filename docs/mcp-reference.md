@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **265 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **266 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 73 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 265-tool surface |
+| `set_phase("all")` | Restore the full 266-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -221,7 +221,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 | `economic_attack_paths` | 2.15: Economic attack-path search (sized multi-step paths). Hypothesis generation, so it runs before the PoC set is chosen |
 
-### `p3`: Automated triage (19 + 73 scanners)
+### `p3`: Automated triage (20 + 73 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -232,6 +232,7 @@ the four `p3-scan:*` sub-groups below.
 |---|---|
 | `standard_static_analyzers` | 3.1: Standard analyzers + custom patterns + bytecode + visualization |
 | `mythril_analysis` | 3.1: Mythril symbolic execution as its own opt-in pass -- it dominates p3 wall-clock, so it is split out of `standard_static_analyzers` rather than pushing that tool past the MCP timeout |
+| `circomspect_analysis` | 3.1.74: circomspect over the target's Circom circuits -- the only pass that reads circuit *constraints*; the ZK detectors either side of it read the Solidity verifier |
 | `custom_pattern_matching` | 3.1.2: Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
 | `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode) |
 | `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
@@ -446,7 +447,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`265 MCP tools` / `264 CLI subcommands` headline numbers. See the
+`266 MCP tools` / `265 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

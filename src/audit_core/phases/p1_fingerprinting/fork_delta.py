@@ -1462,6 +1462,64 @@ def gather_sources(
     return out
 
 
+#: ZK circuit sources. Kept apart from the Solidity extension on purpose — see
+#: :func:`iter_circuit_paths`.
+CIRCUIT_SUFFIXES: tuple[str, ...] = (".circom",)
+
+
+def iter_circuit_paths(repo: Path) -> list[Path]:
+    """Relative paths of the target's own ZK circuit sources, sorted.
+
+    Deliberately a *sibling* of :func:`iter_source_paths` rather than another
+    suffix inside it. Every p3 detector draws its corpus from that function and
+    every one of them is written against Solidity, so widening it would hand
+    ``.circom`` text to seventy-odd detectors whose regexes were never meant to
+    see it. Nothing could read a circuit before this: the glob is ``*.sol`` and
+    the walk filters on ``suffix == ".sol"``, so a circuit file was unreachable
+    from the pipeline however a detector asked for it. (#3703)
+
+    The vendored / test / mock filter is ``zk_provenance``'s own, imported
+    rather than restated: that module already learned twice which ``*.circom``
+    files are not the audited artifact — a bundled circomlib transcript verified
+    in place of the project's (#2940), a stub supplying the run's only
+    fingerprint (#2938). Two copies of that rule would drift, and the callers
+    would then disagree about which circuits the target actually ships.
+    """
+    repo = Path(repo)
+    from audit_core.phases.p1_fingerprinting.zk_provenance import _is_excluded
+
+    out: list[Path] = []
+    for suffix in CIRCUIT_SUFFIXES:
+        for path in repo.rglob(f"*{suffix}"):
+            if _is_excluded(repo, path):
+                continue
+            try:
+                out.append(path.relative_to(repo))
+            except ValueError:
+                continue
+    return sorted(set(out))
+
+
+def gather_circuit_sources(repo: Path) -> list[tuple[str, str]]:
+    """Read the target's own ZK circuit sources as ``(relpath, text)``.
+
+    The text-reading sibling of :func:`iter_circuit_paths`, mirroring what
+    :func:`gather_sources` is to :func:`iter_source_paths`. A source-level
+    circuit detector wants the text; the circomspect wrapper wants the paths,
+    because the binary opens the files itself. Both come off the same
+    enumerator, so the two can never disagree about which circuits are the
+    target's own. (#3703)
+    """
+    repo = Path(repo)
+    out: list[tuple[str, str]] = []
+    for rel in iter_circuit_paths(repo):
+        try:
+            out.append((str(rel), (repo / rel).read_text(errors="replace")))
+        except OSError:
+            continue
+    return out
+
+
 def _collect_sol_strings(node: object, out: set[str]) -> None:
     if isinstance(node, str):
         if node.endswith(".sol"):

@@ -35,8 +35,8 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: 265 MCP tools
-and 264 core CLI subcommands, or 391 with the 11 non-EVM packs, including 73
+sequences the tools and interprets the artifacts. The surface is large: 266 MCP tools
+and 265 core CLI subcommands, or 427 with the 12 non-EVM packs, including 73
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
@@ -201,7 +201,7 @@ diffing before a line of source is read top-to-bottom.
 **Gotchas.** **Read `skeleton.md` first.** It lists every function/modifier signature
 with bodies elided. Open full source only where it points you. Route detectors by
 protocol category, do not run everything blindly. Covers Solidity plus the brace-based
-packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact).
+packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact) and Circom circuits.
 
 ---
 
@@ -649,7 +649,7 @@ These are not tied to a single phase.
 
 ### `/pack-audit`: non-EVM ecosystems
 
-There are 11 non-EVM packs: `solana`, `cairo`, `move`, `cosmwasm`, `ink`, `soroban`,
+There are 12 non-EVM packs: `circom`, `solana`, `cairo`, `move`, `cosmwasm`, `ink`, `soroban`,
 `stylus`, `sway`, `ton`, `cardano`, plus `rust_wasm`. The pack steps are CLI
 subcommands (`<pack>-<verb>`, run via Bash, for example `audit-core <pack>-<verb> <repo>`, or
 `PYTHONPATH=src python3 -m audit_core.cli <pack>-<verb> <repo>`), not MCP tools. The

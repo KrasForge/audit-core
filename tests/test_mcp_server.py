@@ -147,7 +147,8 @@ def test_all_tools_registered() -> None:
         "assumption_liveness_analysis",
         "scenario_harness_generator",
         "standard_static_analyzers", "custom_pattern_matching",
-        "bytecode_evm_analysis", "mythril_analysis", "viz_arch_extraction",
+        "bytecode_evm_analysis", "mythril_analysis", "circomspect_analysis",
+        "viz_arch_extraction",
         "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
         # Registered in #3301 — sound-analysis passes that had no CLI subcommand
