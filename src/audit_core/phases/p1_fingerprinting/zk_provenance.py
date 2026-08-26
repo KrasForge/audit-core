@@ -257,6 +257,160 @@ def compare_vk(vk: dict, verifier_source: str) -> tuple[bool | str, str]:
     )
 
 
+# ── public-input arity (taxonomy 16.6, the other half) ──────────────────────
+#
+# `vkMatch` proves the deployed key belongs to this circuit. It cannot see
+# whether the verifier reads the right NUMBER of public signals, because the key
+# and the signal count are independent: a verifier declaring `uint[3]
+# _pubSignals` for a two-signal circuit embeds exactly the audited key and
+# passes the diff clean, while accepting a proof over a third input the caller
+# supplies freely. (#3707)
+
+#: The verifier's public-signal parameter and its declared width. The name
+#: vocabulary is `fiat_shamir_scan._PUBINPUT_RE`'s, extended with the `input` /
+#: `_input` the pre-0.6 snarkjs template used, since a verifier deployed years
+#: ago is exactly the one nobody re-derives by hand. The type must be a
+#: fixed-width `uint` array, so `uint[2] calldata _pA` (a proof point) cannot
+#: match on its own — the parameter NAME has to be a public-signal token.
+_VERIFIER_PUBINPUT_RE = re.compile(
+    r"uint\d*\s*\[\s*(\d+)\s*\]\s*(?:calldata|memory|storage)?\s*"
+    r"\b(?:_pubSignals|pubSignals|publicSignals|publicInputs|publicInput"
+    r"|publicSignal|instances|_input|input)\b"
+)
+
+#: An array dimension the source states as a plain integer. A dimension given as
+#: a template parameter (`signal output out[n]`) depends on the instantiation
+#: and is NOT resolvable here, which is why the source path refuses to guess.
+_LITERAL_DIM_RE = re.compile(r"^\[(\d+)\]$")
+
+
+def verifier_public_inputs(verifier_source: str) -> int | None:
+    """The number of public signals the deployed verifier declares, or None.
+
+    None when no public-signal parameter is found — the verifier may be
+    hand-written, or use a name outside the vocabulary — which is "we could not
+    tell", never 0.
+    """
+    m = _VERIFIER_PUBINPUT_RE.search(verifier_source or "")
+    if m is None:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def circuit_public_inputs_from_vk(vk: dict | None) -> int | None:
+    """``nPublic`` from a snarkjs verification key — the authoritative count.
+
+    This is the value the proving system itself derived from the circuit, so it
+    is preferred over anything read out of source. It is also the field
+    :func:`vk_field_elements` deliberately drops as non-key material, which is
+    why the two can live side by side without one polluting the other.
+    """
+    if not isinstance(vk, dict):
+        return None
+    raw = vk.get("nPublic")
+    if isinstance(raw, bool) or not isinstance(raw, int | str):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _flattened_size(dims: str) -> int | None:
+    """Element count for a signal's ``[a][b]`` dimensions, or None if unresolvable."""
+    if not dims:
+        return 1
+    total = 1
+    for part in re.findall(r"\[[^\]]*\]", dims):
+        m = _LITERAL_DIM_RE.match(part.strip())
+        if m is None:
+            return None  # a parameterised dimension; the size is instantiation-dependent
+        total *= int(m.group(1))
+    return total
+
+
+def circuit_public_inputs_from_source(repo: Path) -> int | None:
+    """The circuit's public-signal count read from source, or None.
+
+    The fallback for a machine without circom/snarkjs, which is the common case
+    — without it this check would report ``unknown`` on nearly every run and
+    catch nothing. A Groth16 public-signal vector is the entry template's
+    **outputs** followed by the inputs promoted in `component main {public […]}`,
+    so the count is the flattened size of both groups.
+
+    Returns None rather than a guess whenever the answer is not certain: no
+    resolvable entry template, or any public signal whose array dimension is a
+    template parameter rather than a literal. A wrong count here would announce
+    a public-input mismatch — one of the most severe ZK findings — about a
+    verifier that is correct, which is the #2944 failure in a new place.
+    """
+    from audit_core.circom.circuit import parse_sources
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        gather_circuit_sources,
+    )
+
+    sources = gather_circuit_sources(Path(repo))
+    if not sources:
+        return None
+    circuit = parse_sources(sources)
+    if circuit.main is None:
+        return None
+    if len(circuit.mains) > 1:
+        # More than one `component main` means the tree holds more than one
+        # circuit, and there is no way to know which one the deployed verifier
+        # belongs to. Picking either would compare one circuit's arity against
+        # another's verifier and report a mismatch that is an artefact of the
+        # guess. (#3707)
+        return None
+    entry = circuit.template_named(circuit.main.template)
+    if entry is None:
+        return None
+
+    declared = {s.name: s for s in entry.signals}
+    counted: list = list(entry.outputs)
+    for name in circuit.main.public_signals:
+        sig = declared.get(name)
+        if sig is None:
+            return None  # the public list names something we cannot see
+        if sig not in counted:
+            counted.append(sig)
+
+    total = 0
+    for sig in counted:
+        size = _flattened_size(sig.dims)
+        if size is None:
+            return None
+        total += size
+    return total
+
+
+def compare_public_inputs(
+    circuit_n: int | None, verifier_n: int | None,
+) -> tuple[bool | str, str]:
+    """Verdict and note for the circuit-vs-verifier public-signal arity."""
+    if circuit_n is None or verifier_n is None:
+        missing = "the circuit's" if circuit_n is None else "the verifier's"
+        return UNKNOWN, (
+            f"Public-input arity undetermined: {missing} public-signal count "
+            f"could not be read, so the match is unknown, not clean."
+        )
+    if circuit_n == verifier_n:
+        return True, (
+            f"The deployed verifier declares {verifier_n} public signal(s), "
+            f"matching the circuit."
+        )
+    return False, (
+        f"PUBLIC-INPUT MISMATCH: the circuit has {circuit_n} public signal(s) "
+        f"but the deployed verifier declares {verifier_n}. A verifier reading a "
+        f"different number of public signals than the circuit proves accepts a "
+        f"proof over inputs the circuit never constrained (taxonomy 16.6)."
+    )
+
+
 # ── source discovery ────────────────────────────────────────────────────────
 
 #: Directories whose contents are vendored, test-only or stand-in material
@@ -613,6 +767,14 @@ def run_zk_provenance(
         prov.circuitHash = _hash_file(circuit_path)
         _log(f"circuit: {circuit_path.name} hash={prov.circuitHash[:12]}")
 
+    # ── public-input arity (source-only, no toolchain) ──────────────────────
+    # Both sides are readable from source, so this half of 16.6 is decided
+    # before the toolchain gate rather than behind it. The VK's own nPublic
+    # overrides the source-derived count further down when a key was
+    # regenerated, since that is what the proving system itself derived.
+    prov.verifierPublicInputs = verifier_public_inputs(verifier_src)
+    prov.circuitPublicInputs = circuit_public_inputs_from_source(repo)
+
     # ── toolchain gate ──────────────────────────────────────────────────────
     toolchain = toolchain_available(skip_tools=skip_tools)
     if not toolchain or circuit_path is None:
@@ -629,6 +791,12 @@ def run_zk_provenance(
             "Match is UNKNOWN, not clean: wire the circom/snarkjs toolchain into "
             "the environment and provide the circuit sources to prove provenance."
         )
+        # The arity check needs no toolchain, so a degraded run still carries
+        # whatever verdict it reached rather than reporting unknown for both
+        # halves of 16.6 when only one of them was actually blocked.
+        prov.publicInputMatch, arity_note = compare_public_inputs(
+            prov.circuitPublicInputs, prov.verifierPublicInputs)
+        source_notes.append(arity_note)
         _log(f"degraded: {'; '.join(reasons)}")
         return _with_source_notes(prov, source_notes)
 
@@ -663,5 +831,17 @@ def run_zk_provenance(
         # verdict is real: a substituted on-chain verifying key is what this
         # Phase-1.9 harness exists to catch. (#3219)
         prov.vkMatch, prov.notes = compare_vk(regenerated_vk or {}, verifier_src)
-    _log(f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified}")
+
+    # The regenerated key states nPublic outright, so it supersedes the
+    # source-derived count whenever one was produced.
+    from_vk = circuit_public_inputs_from_vk(regenerated_vk)
+    if from_vk is not None:
+        prov.circuitPublicInputs = from_vk
+    prov.publicInputMatch, arity_note = compare_public_inputs(
+        prov.circuitPublicInputs, prov.verifierPublicInputs)
+    source_notes.append(arity_note)
+
+    _log(
+        f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified} "
+        f"publicInputMatch={prov.publicInputMatch}")
     return _with_source_notes(prov, source_notes)

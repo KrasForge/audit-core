@@ -119,6 +119,11 @@ class Circuit:
     includes: list[str] = field(default_factory=list)
     pragmas: list[str] = field(default_factory=list)
     main: MainComponent | None = None
+    #: Every `component main` seen across the tree. circom rejects more than one
+    #: per compilation, so two here means the tree holds two separate circuits
+    #: and `main` is an arbitrary pick between them. A caller that would compare
+    #: one circuit against another circuit's artefact has to be able to tell.
+    mains: list[MainComponent] = field(default_factory=list)
 
     def template_named(self, name: str) -> Template | None:
         for t in self.templates:
@@ -190,6 +195,8 @@ def parse_sources(sources: list[tuple[str, str]]) -> Circuit:
         for pragma in pragmas:
             if pragma not in circuit.pragmas:
                 circuit.pragmas.append(pragma)
-        if main is not None and circuit.main is None:
-            circuit.main = main
+        if main is not None:
+            circuit.mains.append(main)
+            if circuit.main is None:
+                circuit.main = main
     return circuit

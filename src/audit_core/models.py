@@ -3644,6 +3644,23 @@ class ZkProvenance(_Artefact):
     deployedVkHash: str = "unknown"
     vkMatch: bool | str = "unknown"
     ceremonyVerified: bool | str = "unknown"
+    #: How many public signals the circuit has, and how many the deployed
+    #: verifier declares. ``None`` means the side could not be determined —
+    #: never 0, which is the positive claim that it has none.
+    #:
+    #: `vkMatch` proves the deployed KEY is this circuit's (#3219). It says
+    #: nothing about whether the verifier reads the right NUMBER of public
+    #: signals, and a verifier indexing `_pubSignals[3]` for a two-signal
+    #: circuit passes the key diff clean while accepting a proof over inputs
+    #: the caller chose. The two artefacts that would have shown it never met:
+    #: this one held the circuit side, `precompile_crypto_scan`'s
+    #: `zk-input-not-context-bound` the verifier side. (#3707)
+    circuitPublicInputs: int | None = None
+    verifierPublicInputs: int | None = None
+    #: True when the two agree, False when they demonstrably disagree, and
+    #: ``"unknown"`` when either side is undetermined. Degrades on the same
+    #: terms as `vkMatch`: an infrastructure failure is not a verdict (#2944).
+    publicInputMatch: bool | str = "unknown"
     degraded: bool = True
     notes: str = ""
 

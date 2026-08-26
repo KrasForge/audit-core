@@ -1443,6 +1443,31 @@ def zk_provenance_leads(zk: dict | None) -> list[dict]:
                 "deployed VK != regenerated VK",
                 f"deployed={deployed[:16]} regenerated={regenerated[:16]}"),
         })
+    if z.get("publicInputMatch") is False:
+        circuit_n = z.get("circuitPublicInputs")
+        verifier_n = z.get("verifierPublicInputs")
+        out.append({
+            "lane": "business-logic",
+            "leadId": "L-zk-public-input-arity",
+            "question": (
+                f"The circuit has {circuit_n} public signal(s) but the deployed "
+                f"verifier declares {verifier_n}. Establish what the extra or "
+                f"missing slot is read as, and whether a caller choosing it "
+                f"changes what the accepted proof attests."
+            ),
+            "why": (
+                "a verifier reading a different number of public signals than "
+                "the circuit proves accepts a proof over inputs the circuit "
+                "never constrained, and the verifying-key diff passes clean "
+                "while it does"
+            ),
+            "factKind": "zk-provenance",
+            "factIds": ["publicInputMatch"],
+            "evidence": _evidence(
+                "circuit public signals != verifier public signals",
+                f"circuit={circuit_n} verifier={verifier_n}"),
+        })
+
     elif str(vk_match).strip().lower() == "unknown" and has_deployed:
         out.append({
             "lane": "business-logic",
