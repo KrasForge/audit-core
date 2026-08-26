@@ -24,8 +24,11 @@ It is language-aware only in the small ways that matter for brace-matching:
   nested ``{- -}`` (whose braces would otherwise wreck brace matching).
 
 Solidity plus the brace-based ecosystem packs — Rust
-(Solana/CosmWasm/ink!/Soroban/Stylus), Cairo, Move, Sway, Aiken, and TON
-(FunC + Tact) — are handled; other sources are passed through unchanged.
+(Solana/CosmWasm/ink!/Soroban/Stylus), Cairo, Move, Sway, Aiken, TON
+(FunC + Tact) and Circom — are handled; other sources are passed through
+unchanged. Circom keeps its `signal` declarations through the elision:
+they sit inside the template body and *are* the circuit's interface,
+where every other language here declares its interface outside one.
 """
 
 from __future__ import annotations
@@ -47,28 +50,59 @@ _MEMBER_SOL = re.compile(r"\b(function|constructor|modifier|fallback|receive)\b"
 _MEMBER_RS = re.compile(r"\bfn\b")
 _MEMBER_MOVE = re.compile(r"\bfun\b")
 _MEMBER_TACT = re.compile(r"\b(fun|init|receive|bounced)\b")
+_MEMBER_CIRCOM = re.compile(r"\b(template|function)\b")
+
+# Declarations re-emitted from inside an elided Circom template body:
+# the signal interface, and the `component main` instantiation that names
+# the entry template and its public inputs.
+_KEEP_CIRCOM = re.compile(r"\bsignal\b|\bcomponent\s+main\b")
 
 # Top-level declaration names we surface in the per-file summary.
 _DECL_SOL = re.compile(r"\b(?:abstract\s+contract|contract|interface|library)\s+(\w+)")
 _DECL_RS = re.compile(r"\b(?:struct|enum|trait|mod)\s+(\w+)")
 _DECL_MOVE = re.compile(r"\bmodule\s+(?:\w+::)?(\w+)")
 _DECL_TACT = re.compile(r"\b(?:contract|trait|struct|message)\s+(\w+)")
+_DECL_CIRCOM = re.compile(r"\b(?:template|function)\s+(\w+)")
+
+#: The two shapes an elided body renders as, for the ``functions`` count.
+#: The second is the keep-form a Circom template takes (declarations retained,
+#: the rest replaced by a ``N more lines`` marker). Counting only the first
+#: shape reported every signal-bearing template as ``functions: 0`` — elided in
+#: the text but absent from the tally the p1 summary reports. (#3703)
+_ELIDED_RE = re.compile(
+    r"\{ /\* (?:\d+ lines|…) \*/ \}"
+    r"|^[ \t]*/\* (?:\d+ more lines|…) \*/$",
+    re.MULTILINE,
+)
 _DECL_NONE = re.compile(r"(?!x)x")  # matches nothing (FunC has no type decls)
 
 
 class _Lang:
     __slots__ = ("member", "decl", "squote_string", "comment_style",
-                 "nested_block_comments")
+                 "nested_block_comments", "keep")
 
     def __init__(self, member: re.Pattern[str] | None, decl: re.Pattern[str],
                  squote_string: bool, comment_style: str = "c",
-                 nested_block_comments: bool = False) -> None:
+                 nested_block_comments: bool = False,
+                 keep: re.Pattern[str] | None = None) -> None:
         self.member = member          # what introduces an elidable body (None → all top-level)
         self.decl = decl              # what names a top-level declaration
         self.squote_string = squote_string  # is ``'`` a string delimiter here?
         self.comment_style = comment_style   # "c" (// /* */) or "func" (;; {- -})
         # Does ``/* */`` nest here? (Rust family — see ``_blank_noncode``.)
         self.nested_block_comments = nested_block_comments
+        #: Lines to re-emit verbatim from inside an elided body. ``None`` (every
+        #: language but Circom) elides the body whole, exactly as before.
+        #:
+        #: Circom needs this because it puts the declarations that ARE the
+        #: interface *inside* the body: a template's `signal input` / `signal
+        #: output` lines are its signature, where Solidity's state variables sit
+        #: outside every function body and survive elision for free. Eliding a
+        #: Circom template whole would hand a reviewer `template Foo(n) { /* 42
+        #: lines */ }` — the one file shape from which you cannot tell what the
+        #: circuit consumes or proves, which is the question the skeleton exists
+        #: to answer. (#3703)
+        self.keep = keep
 
 
 # ``'`` is a string delimiter in Solidity and Cairo (short strings); in the
@@ -89,6 +123,11 @@ _LANGS: dict[str, _Lang] = {
     ".tact": _Lang(_MEMBER_TACT, _DECL_TACT, False),
     # FunC: no member keyword, no module wrapper — every top-level {…} is a
     # function body; comments are ``;;`` / nested ``{- -}``.
+    # Circom: `template` / `function` bodies are the elidable members, and
+    # there is no wrapper declaration — a template IS the top-level decl.
+    # C-style comments; ``'`` is not a string delimiter (no char/short-string
+    # literal in the grammar), and ``/* */`` does not nest.
+    ".circom": _Lang(_MEMBER_CIRCOM, _DECL_CIRCOM, False, keep=_KEEP_CIRCOM),
     ".fc": _Lang(None, _DECL_NONE, False, "func"),
     ".func": _Lang(None, _DECL_NONE, False, "func"),
 }
@@ -252,6 +291,30 @@ def _blank_for(src: str, lang: _Lang) -> str:
                           lang.nested_block_comments)
 
 
+def _kept_lines(
+    src: str, code: str, open_idx: int, close_idx: int,
+    keep: re.Pattern[str] | None,
+) -> list[str]:
+    """Lines inside the body span that *keep* says to re-emit verbatim.
+
+    Matching runs against *code* — the blanked text — so a `signal` mentioned in
+    a comment or a string is not resurrected into the skeleton as if it were a
+    declaration. Blanking preserves length and newlines, so the blanked and
+    original slices split into the same number of lines at the same offsets and
+    the two can be zipped. Returns ``[]`` when the language sets no *keep*,
+    which is every language but Circom. (#3703)
+    """
+    if keep is None:
+        return []
+    original = src[open_idx:close_idx].splitlines()
+    blanked = code[open_idx:close_idx].splitlines()
+    return [
+        line.rstrip()
+        for line, scan in zip(original, blanked, strict=False)
+        if keep.search(scan)
+    ]
+
+
 def _skeletonize(src: str, lang: _Lang, code: str | None = None) -> str:
     """Return *src* with every member body elided to ``{ /* N lines */ }``.
 
@@ -298,7 +361,17 @@ def _skeletonize(src: str, lang: _Lang, code: str | None = None) -> str:
         out.append(src[last:open_idx])
         # Body content lines = interior newlines minus the one after `{`.
         n_lines = max(0, src[open_idx:close_idx].count("\n") - 1)
-        out.append(f"{{ /* {n_lines} lines */ }}" if n_lines else "{ /* … */ }")
+        kept = _kept_lines(src, code, open_idx, close_idx, lang.keep)
+        if kept:
+            body = "\n".join(kept)
+            rest = max(0, n_lines - len(kept))
+            tail = f"/* {rest} more lines */" if rest else "/* … */"
+            # Indent the marker like the declarations it follows, so the elided
+            # body reads as one block instead of a column-0 comment.
+            indent = kept[0][:len(kept[0]) - len(kept[0].lstrip())]
+            out.append("{\n" + body + f"\n{indent}{tail}\n}}")
+        else:
+            out.append(f"{{ /* {n_lines} lines */ }}" if n_lines else "{ /* … */ }")
         last = close_idx
     out.append(src[last:])
     text = "".join(out)
@@ -439,7 +512,7 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
         # elided, so they don't count. Match the exact rendered marker rather than
         # the ``{ /*`` prefix, which a retained struct/enum whose body opens with a
         # block comment would otherwise inflate.
-        n_funcs = len(re.findall(r"\{ /\* (?:\d+ lines|…) \*/ \}", skel))
+        n_funcs = len(_ELIDED_RE.findall(skel))
         files.append({
             "path": rel.as_posix(),
             "contracts": _declarations(src, lang, code),

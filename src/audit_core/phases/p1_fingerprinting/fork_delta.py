@@ -1500,6 +1500,26 @@ def iter_circuit_paths(repo: Path) -> list[Path]:
     return sorted(set(out))
 
 
+def gather_circuit_sources(repo: Path) -> list[tuple[str, str]]:
+    """Read the target's own ZK circuit sources as ``(relpath, text)``.
+
+    The text-reading sibling of :func:`iter_circuit_paths`, mirroring what
+    :func:`gather_sources` is to :func:`iter_source_paths`. A source-level
+    circuit detector wants the text; the circomspect wrapper wants the paths,
+    because the binary opens the files itself. Both come off the same
+    enumerator, so the two can never disagree about which circuits are the
+    target's own. (#3703)
+    """
+    repo = Path(repo)
+    out: list[tuple[str, str]] = []
+    for rel in iter_circuit_paths(repo):
+        try:
+            out.append((str(rel), (repo / rel).read_text(errors="replace")))
+        except OSError:
+            continue
+    return out
+
+
 def _collect_sol_strings(node: object, out: set[str]) -> None:
     if isinstance(node, str):
         if node.endswith(".sol"):

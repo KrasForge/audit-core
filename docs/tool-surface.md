@@ -173,7 +173,7 @@ at about 10-20% of the raw-source tokens. Orient on it (what exists, what calls
 what, what to review), then open a specific function's full body from source only
 when you actually review it. It is a light brace-matcher, not a compiler. It
 covers Solidity plus the brace-based packs: Rust (Solana/CosmWasm/ink!/Soroban/Stylus),
-Cairo, Move, Sway, Aiken, and TON (FunC + Tact). Other sources pass through
+Cairo, Move, Sway, Aiken, TON (FunC + Tact) and Circom. Other sources pass through
 unchanged.
 
 ---

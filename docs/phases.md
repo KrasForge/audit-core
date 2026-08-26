@@ -201,7 +201,7 @@ diffing before a line of source is read top-to-bottom.
 **Gotchas.** **Read `skeleton.md` first.** It lists every function/modifier signature
 with bodies elided. Open full source only where it points you. Route detectors by
 protocol category, do not run everything blindly. Covers Solidity plus the brace-based
-packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact).
+packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact) and Circom circuits.
 
 ---
 

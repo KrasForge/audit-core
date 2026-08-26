@@ -304,5 +304,5 @@ Notes:
 - **Graceful degradation is the contract**. A skipped tool (`ran:false` + `skippedReason`) is
   normal, not a failure. Surface it and keep going.
 - **The signature-level `skeleton`** (p1) covers the brace-based packs (Rust, Cairo, Move, Sway,
-  Aiken, TON FunC + Tact), so you can orient on a non-EVM target the same way you would on
+  Aiken, TON FunC + Tact, Circom), so you can orient on a non-EVM target the same way you would on
   Solidity. Read the control surface before the full source.

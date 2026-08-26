@@ -185,7 +185,7 @@ slash commands intentionally name only the load-bearing tools.
   orient (what exists, what calls what, which functions to review) and open a
   function's *full* body from the real source only when you actually need it.
   Covers Solidity plus the brace-based packs (Rust, Cairo, Move, Sway, Aiken,
-  TON FunC + Tact).
+  TON FunC + Tact) and Circom circuits.
 - **Ecosystem packs** (non-EVM) are self-contained under `src/audit_core/<pack>/`
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm): fingerprint, detect,
