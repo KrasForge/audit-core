@@ -7,7 +7,7 @@ detect, exploit-gen, dynamic and prove) and then hands its findings to the *reus
 p7 to p10 back half of severity, report, remediation and monitoring. Route to a pack
 whenever the target is not EVM or Solidity, and keep `/audit` for Solidity.
 
-There are 11 packs, each self-contained under `src/audit_core/<pack>/` and each
+There are 12 packs, each self-contained under `src/audit_core/<pack>/` and each
 exposing a family of `<pack>-*` CLI subcommands:
 
 | Pack | Prefix | Language / framework | Chain(s) |
@@ -23,6 +23,7 @@ exposing a family of `<pack>-*` CLI subcommands:
 | TON                  | `ton-`       | FunC + Tact                | TON |
 | Cardano / Aiken      | `cardano-`   | Aiken                      | Cardano (Plutus / UTxO) |
 | Rust to Wasm (generic)| `rust-wasm-` | Rust to Wasm              | any Rust/Wasm contract |
+| Circom (ZK circuits) | `circom-`    | Circom                     | any chain (the circuit, not the verifier) |
 
 ## The engine + packs model
 
@@ -64,7 +65,7 @@ sequence the pack verbs and interpret the artefacts.
 
 ## Capability matrix
 
-Rows are the 11 packs. Columns are the analysis capabilities beyond the `init`, `build`,
+Rows are the 12 packs. Columns are the analysis capabilities beyond the `init`, `build`,
 `doctor` and `taxonomy` plumbing. Legend: **✓** real or present, **~** thin (a scaffold or stub), **none** absent. Detector counts are the number of registered source
 detectors, verified against each pack's detector registry and equal to its taxonomy size.
 
@@ -81,6 +82,7 @@ detectors, verified against each pack's detector registry and equal to its taxon
 | **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **absent** |
 | **cardano**  | ✓ (blueprint) | **23** | `aiken check` † | ✓ | ✓ | `cardano-dynamic` (aiken test) | `fuzz-gen` | ~ `cardano-prove` (aiken test scaffold) |
 | **rust_wasm**| ✓ (crates)    | **22** | `clippy` | ✓ | ✓ | `rust-wasm-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
+| **circom**   | ✓ (templates) | **2** | `circomspect` | ✓ | ~ scaffold (witness forgery) | **none** | **none** | ~ `circom-prove` (compile + ceremony verify) |
 
 Reading the columns:
 
@@ -232,6 +234,35 @@ Reading the columns:
 - **Dynamic / prove:** `cardano-fuzz-gen` + `cardano-dynamic` (aiken tests); `cardano-prove`
   emits Aiken `test` property harnesses that run under `aiken check` (property scaffold, not a
   machine-checked proof).
+
+### circom: Circom ZK circuits
+
+- **Not a chain pack.** Every other pack targets a smart-contract language. This one targets the
+  **circuit** — the constraint system a proof is checked against — which has no calls, no state,
+  no ordering and no external world. It shares none of the DeFi check vocabulary: reentrancy,
+  oracles, vault shares and MEV have no meaning here.
+- **Interface:** the circuit itself. There is no IDL or ABI, so `circom-fingerprint` recovers the
+  interface from source — every `template`, its `signal input` / `signal output` declarations, the
+  `component main {public [...]}` entry point, the include graph, and the ceremony artefacts
+  (`*.zkey` / `*.ptau` / `*.r1cs`) sitting in the tree.
+- **Detectors (2):** deliberately few. Detection is mostly the wrapped `circomspect`, which ships
+  real dataflow (`taint_analysis`, `constraint_analysis`) where a source check can only
+  pattern-match; reimplementing its passes would trade a precision tool for noise. What lives in
+  the pack is what circomspect structurally does not do: `assert()` standing in for a constraint
+  (it has no such pass), and public-input binding (it never reads the `component main` public
+  list, so it cannot tell an unused private intermediate from an unbound public input).
+- **Wrapped tools:** `circomspect` for detection, `circom` + `snarkjs` for `circom-prove`. All
+  three are optional and each degrades with a `skippedReason`.
+- **Dynamic / prove:** no fuzzing — a circuit has no transaction sequence to fuzz. `circom-prove`
+  compiles the circuit and verifies the ceremony transcript; a toolchain failure is reported as
+  unknown, never as a failed ceremony.
+- **Exploit-gen is a scaffold, not a PoC.** An exploit against a circuit is a *witness*: values
+  satisfying every constraint while the statement is false. Producing one needs the circuit's own
+  input format and the ceremony proving key, so the scaffold is marked `runnable: false` with
+  what it is blocked on. Phase 6's rule stands — an unreproduced PoC is an unproven candidate.
+- **Relationship to the EVM path.** The pack audits the circuit; `precompile_crypto_scan`,
+  `fiat_shamir_scan` and `zk_provenance` audit the Solidity verifier that consumes its proofs.
+  A protocol shipping both wants both.
 
 ### rust_wasm: generic Rust to Wasm
 

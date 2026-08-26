@@ -41,7 +41,7 @@ ecosystem-agnostic, and only the domain layer changes:
 - **Provided per ecosystem (the pack):** source/artifact fingerprinting, tool
   integrations, the vulnerability taxonomy, dynamic analysis, and the detectors.
 
-EVM/Solidity is the primary target. The 11 non-EVM packs (Solana, Cairo,
+EVM/Solidity is the primary target. The 12 non-EVM packs (Solana, Cairo,
 Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON and Cardano, plus a generic
 `rust_wasm` pack, so 10 named ecosystems and `rust_wasm`) are self-contained
 under `src/audit_core/<pack>/`. Each exposes `<pack>-*` subcommands and bridges

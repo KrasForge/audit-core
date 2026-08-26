@@ -13398,6 +13398,9 @@ def _register_language_packs(sub: argparse._SubParsersAction) -> None:
     from audit_core.stylus.cli import register as _register_stylus
     _register_stylus(sub)
 
+    from audit_core.circom.cli import register as _register_circom
+    _register_circom(sub)
+
     from audit_core.sway.cli import register as _register_sway
     _register_sway(sub)
 

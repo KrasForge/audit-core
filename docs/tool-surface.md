@@ -8,7 +8,7 @@ The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **265 core subcommands** (418 with the 11 packs; 540 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| CLI | `audit-core <subcommand>` | **265 core subcommands** (427 with the 12 packs; 540 counting dash-aliases + packs) | humans, CI, `subprocess` |
 | MCP | `mcp__audit-core__<tool>` | **266 tools** | an LLM agent (Claude Code) |
 
 The two headline counts, `265 CLI subcommands` and `266 MCP tools`, are not
@@ -65,7 +65,7 @@ Subcommand families:
   (`solana-fingerprint`, `solana-detect`, `solana-threat-model`,
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
   `_register_language_packs` registers the packs, and they are excluded from the
-  "192 core" count (`build_parser(include_packs=False)`). With the 11 packs the
+  "192 core" count (`build_parser(include_packs=False)`). With the 12 packs the
   surface is 265 subcommands. See [ecosystem-packs.md](ecosystem-packs.md).
 
 Redaction is a module (`audit_core.redact`), not a subcommand. The renderer

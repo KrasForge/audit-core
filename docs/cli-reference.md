@@ -1,7 +1,7 @@
 # CLI reference
 
-The complete `audit-core` command surface: 418 subcommands (265 core +
-153 ecosystem-pack). This is the exhaustive lookup companion to the
+The complete `audit-core` command surface: 427 subcommands (265 core +
+162 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
 and for the non-EVM packs see [ecosystem packs](ecosystem-packs.md).
