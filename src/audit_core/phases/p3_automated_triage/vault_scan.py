@@ -16,7 +16,20 @@ from dataclasses import dataclass
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
-_VAULT_RE = re.compile(r"\bI?ERC4626\b")
+# Scoping token. Deliberately *unanchored*, like every sibling scan's gate
+# (`ERC-?7540`, `ERC777`, `ERC-?6909`): the old `\bI?ERC4626\b` required a word
+# boundary on both sides, and `ERC4626Upgradeable` is `ERC4626` followed by a
+# word char, so the whole `@openzeppelin/contracts-upgradeable` 4626 family --
+# which is what most proxy-deployed vaults inherit -- failed the gate and every
+# detector below was skipped for the file. The leading `\b` was equally wrong:
+# it rejected `__ERC4626_init` (the initializer every upgradeable vault calls)
+# and `xERC4626` (solmate's rewards-streaming vault). Nothing needs the
+# boundaries, because `strip_noncode` has already blanked comments and string
+# literals, so a bare spec reference such as "see ERC-4626" cannot reach here;
+# what remains is code, and any identifier spelling ERC4626 is vault code. A
+# gate is only a scope filter -- a spurious pass costs one wasted regex sweep,
+# a spurious *reject* costs a whole-class miss. (#3700)
+_VAULT_RE = re.compile(r"ERC-?4626")
 _CONVERT_RE = re.compile(r"convertTo(?:Shares|Assets)\s*\(")
 _TOTAL_ASSETS_RE = re.compile(r"totalAssets\s*\(")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")

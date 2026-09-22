@@ -47,6 +47,7 @@ from audit_core.slither_multiroot import sweep_slither
 from audit_core.sol_scope import (
     names_a_path,
     path_matches_scope_entry,
+    scope_excepts_path,
     scope_path_needles,
 )
 
@@ -113,7 +114,10 @@ def _out_of_scope_sol(rel_posix: str, scope: dict | None) -> bool:
     if not isinstance(scope, dict):
         return False
     out_scope = scope_path_needles(scope.get("outOfScope"))
-    if any(path_matches_scope_entry(o, rel_posix) for o in out_scope):
+    # An entry may except specific files back INTO scope; `scope_excepts_path`
+    # reads that clause, which the needle drops. (#3839)
+    if (any(path_matches_scope_entry(o, rel_posix) for o in out_scope)
+            and not scope_excepts_path(scope.get("outOfScope"), rel_posix)):
         return True
     in_scope = scope_path_needles(scope.get("inScope"))
     if not any(names_a_path(entry) for entry in in_scope):

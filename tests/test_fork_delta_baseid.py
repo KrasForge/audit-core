@@ -250,3 +250,50 @@ def test_genuine_forks_score_high_in_both_directions():
         assert m is not None, f"{label} lost its attribution"
         assert m.confidence >= 0.6, f"{label} forward coverage regressed"
         assert m.target_coverage >= 0.6, f"{label} reverse coverage {m.target_coverage}"
+
+
+# A WETH9 derivative: the ERC-20 core surface plus deposit()/withdraw(uint).
+# `pragma >=0.4.22 <0.6`, no OZ import, no `_transfer`/`_mint` internals, a
+# `function() external payable` fallback and `wad`-named amounts — nothing about
+# it descends from OpenZeppelin, whose 4.9 ERC20 needs `^0.8.0` to compile at all.
+WETH9_DERIVATIVE = """
+pragma solidity >=0.4.22 <0.6;
+contract WCBTC9 {
+    string public name = "Wrapped Citrea Bitcoin";
+    string public symbol = "WCBTC";
+    uint8 public decimals = 18;
+    mapping (address => uint) public balanceOf;
+    mapping (address => mapping (address => uint)) public allowance;
+    function() external payable { deposit(); }
+    function deposit() public payable { balanceOf[msg.sender] += msg.value; }
+    function withdraw(uint wad) public { balanceOf[msg.sender] -= wad; }
+    function totalSupply() public view returns (uint) { return address(this).balance; }
+    function approve(address guy, uint wad) public returns (bool) { return true; }
+    function transfer(address dst, uint wad) public returns (bool) { return true; }
+    function transferFrom(address src, address dst, uint wad) public returns (bool) { return true; }
+}
+"""
+
+
+def test_plain_erc20_surface_alone_is_not_a_lineage():
+    """Conformance to ERC-20 is not descent from an ERC-20 base.
+
+    `_MIN_COVERAGE` / `_MIN_TARGET_COVERAGE` are fractions and say nothing about
+    *which* selectors matched, so this WETH9 derivative was reported as a fork of
+    openzeppelin-contracts@4.9/ERC20 at 0.8182 in both directions — on the nine
+    ERC-20 functions every token declares, with OZ's own
+    increaseAllowance/decreaseAllowance the two that did not match.
+    """
+    m = match_contract("WCBTC9", extract_selectors(WETH9_DERIVATIVE))
+    assert m is None, f"expected no confident base, got {m.fork_base}/{m.base_contract}"
+
+
+def test_distinctiveness_gate_keeps_real_erc20_forks():
+    """The gate must cost nothing where the overlap does identify the base."""
+    for label, src, base in (
+        ("oz-erc20", OZ_ERC20_FORK, "openzeppelin-contracts"),
+        ("solmate-erc20", SOLMATE_ERC20_FORK, "solmate"),
+    ):
+        m = match_contract(label, extract_selectors(src))
+        assert m is not None, f"{label} lost its attribution"
+        assert m.fork_base == base

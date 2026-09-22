@@ -79,6 +79,56 @@ class TestNoFixFound:
         statuses = derive_statuses(remediation, RemediationReview())
         assert statuses[0].verdict == "reject"
 
+    # ── #3701 — an "incomplete fix" on a fix that does not exist ──────────
+    #
+    # With no fix branch, 9B.3's cross-ref has nothing "touched", so it flags
+    # every same-category location (including audit-core's own PoC scaffolds) as
+    # "still present" and sets `incompleteFix`. Reading that as `partial/reject`
+    # manufactures a "rejected, require rework" letter for a fix no one wrote.
+
+    def _no_fix_with_incomplete_review(self) -> tuple:
+        from audit_core.models import FixDiffReview
+        review = RemediationReview(reviews=[FixDiffReview(
+            findingId="M-01", incompleteFix=True,
+            incompleteFixLocations=[
+                "audit-tests/audit-core-poc/Exploit_CAND_002.t.sol.scaffold"],
+        )])
+        remediation = {"fixes": [
+            {"findingId": "M-01", "status": "no-fix-found",
+             "rootCauseAddressed": False},
+        ]}
+        return remediation, review
+
+    def test_no_fix_with_incomplete_flag_is_acknowledged(self):
+        remediation, review = self._no_fix_with_incomplete_review()
+        statuses = derive_statuses(remediation, review)
+        assert statuses[0].status == "acknowledged", (
+            "a fix that does not exist cannot be an 'incomplete' one"
+        )
+
+    def test_no_fix_with_incomplete_flag_is_never_rejected(self):
+        remediation, review = self._no_fix_with_incomplete_review()
+        statuses = derive_statuses(remediation, review)
+        assert statuses[0].verdict == "", (
+            "'rejected, require rework' asserts a fix was submitted and failed"
+        )
+
+    def test_a_real_incomplete_fix_still_rejects(self):
+        # The gate is not removed: a fix that DOES exist but left the pattern
+        # elsewhere is still partial/reject.
+        from audit_core.models import FixDiffReview
+        review = RemediationReview(reviews=[FixDiffReview(
+            findingId="H-03", incompleteFix=True,
+            incompleteFixLocations=["src/Router.sol"],
+        )])
+        remediation = {"fixes": [
+            {"findingId": "H-03", "status": "fix-identified",
+             "rootCauseAddressed": True},
+        ]}
+        statuses = derive_statuses(remediation, review)
+        assert statuses[0].status == "partial"
+        assert statuses[0].verdict == "reject"
+
     def test_the_suite_records_not_run_rather_than_a_pessimistic_default(self):
         from audit_core.phases.p9_remediation.automated_remediation import (
             REGRESSION_NOT_RUN,

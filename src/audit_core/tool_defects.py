@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,9 +53,10 @@ DEFECTS_FILE = "tool-defects.json"
 #: Two consequences, both handled rather than documented away:
 #:
 #: * the re-run goes through the **CLI**, in a fresh subprocess that imports
-#:   from disk (:func:`rerun_command`). CLI/MCP parity is a guarantee this repo
-#:   already enforces and tests, so the mirrored subcommand exists for every
-#:   tool and runs the same orchestrator;
+#:   from disk (:func:`rerun_command`). Every phase tool has a mirrored
+#:   subcommand running the same orchestrator — but NOT always under the
+#:   dash-case of its MCP name, so the spelling is read from
+#:   `phase_surface.TOOLS` rather than guessed (#3856);
 #: * the server stays stale for everything *else* until it is restarted, so
 #:   :func:`server_is_stale` says so and the record carries
 #:   `serverRestartRequired`.
@@ -95,9 +97,11 @@ class ToolDefect:
     #: The root cause in audit-core's own source, named concretely.
     diagnosis: str = ""
     verdict: str = "framework-defect"
+    #: Diagnosis and repair are separate: a confirmed bug may be deferred.
+    #: Empty preserves legacy inference from filesChanged.
+    repairStatus: str = ""
     #: Source files changed by the fix. Empty for every verdict but
-    #: `framework-defect` — and an empty list on THAT verdict is a
-    #: contradiction `validate` reports.
+    #: `framework-defect`. An empty list denotes a reported/deferred repair.
     filesChanged: list[str] = field(default_factory=list)
     #: The test that now pins the corrected behaviour. A fix with no regression
     #: test is a fix that will be undone by the next refactor.
@@ -136,6 +140,7 @@ class ToolDefect:
             "symptom": self.symptom,
             "diagnosis": self.diagnosis,
             "verdict": self.verdict,
+            "repairStatus": self.repairStatus or ("fixed" if self.filesChanged else "reported"),
             "filesChanged": list(self.filesChanged),
             "regressionTest": self.regressionTest,
             "rerun": self.rerun,
@@ -207,15 +212,39 @@ def server_is_stale() -> bool:
     return bool(mine and disk and mine != disk)
 
 
+def _cli_subcommand(tool: str) -> str:
+    """The CLI spelling of an MCP tool name. (#3856)
+
+    Falls back to the dash swap for a tool outside the phase surface — the
+    always-on core utilities, which are not phase-tagged and are spelled the
+    same on both entrypoints.
+    """
+    from audit_core.phase_surface import TOOLS
+
+    for mcp_tool, cli, _phase in TOOLS:
+        if mcp_tool == tool:
+            return cli or tool.replace("_", "-")
+    return tool.replace("_", "-")
+
+
 def rerun_command(tool: str, repo: str, output_dir: str | None = None) -> list[str]:
     """The argv that re-runs *tool* against current on-disk source. Pure.
 
-    A fresh interpreter, so the fix is actually loaded. *tool* is the MCP
-    snake_case name; the CLI's mirrored subcommand is the same name in
-    dash-case, which CLI/MCP parity guarantees exists.
+    A fresh interpreter, so the fix is actually loaded.
+
+    The subcommand comes from :data:`phase_surface.TOOLS`, which pairs each MCP
+    tool with its real CLI spelling. The dash-case swap this used to do is NOT a
+    parity guarantee: 21 phase tools are spelled differently on the CLI, most of
+    them the prepare/apply authoring pairs, where the MCP verb leads
+    (``apply_invariant_expressions``) and the CLI noun does
+    (``invariant-expressions-apply``). For every one of those the returned
+    `rerunCommand` named a subcommand that does not exist — so the one string
+    this module hands back precisely so the fix reaches a fresh interpreter
+    exited 2 on argparse instead. Same wrong assumption that left those tools
+    unrecordable in the phase ledger. (#3856)
     """
-    argv = ["python", "-m", "audit_core.cli",
-            str(tool or "").strip().replace("_", "-"), str(repo)]
+    name = str(tool or "").strip()
+    argv = ["python", "-m", "audit_core.cli", _cli_subcommand(name), str(repo)]
     if output_dir:
         argv += ["--output-dir", str(output_dir)]
     return argv
@@ -259,12 +288,42 @@ def record_defect(
 
 
 #: The only fields :func:`update_rerun` may write. Everything else in a row --
-#: the tool, the symptom, the diagnosis, the verdict, the files changed, the two
-#: framework revisions, who reported it and when -- is the EVIDENCE, and an
-#: update path that could rewrite it would let a run edit its own history. The
-#: re-run outcome is the one thing that is genuinely not known yet at the moment
-#: the row is written. (#3689)
-_UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence")
+#: the tool, the symptom, the diagnosis, the verdict, the two framework
+#: revisions, who reported it and when -- is the EVIDENCE, and an update path
+#: that could rewrite it would let a run edit its own history. The re-run
+#: outcome is the one thing that is genuinely not known yet at the moment the
+#: row is written. (#3689)
+_UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence", "repairStatus")
+
+#: Fields an update may FILL when they are empty, and may never overwrite. They
+#: are evidence like the rest, so rewriting one is still forbidden -- but a row
+#: filed BEFORE the fix exists has no honest value to put in them, and the
+#: immutability rule then locked that row into a `validate` error nothing could
+#: clear. (#3881)
+_FILLABLE = ("filesChanged", "regressionTest")
+
+
+def _fill(row: dict, index: int, key: str, value: list[str] | str) -> None:
+    """Fill *key* when the row leaves it empty; never overwrite it. (#3881)
+
+    A no-op when *value* is empty (the caller is only closing out a re-run) and
+    when it already matches, so completing the same row twice is idempotent
+    rather than an error.
+    """
+    if key not in _FILLABLE or not value:
+        return
+    current = row.get(key)
+    if not current:
+        row[key] = value
+        return
+    if current == value:
+        return
+    raise ValueError(
+        f"defects[{index}].{key} is already set and is EVIDENCE, so an update "
+        f"may fill it but never rewrite it. It currently reads {current!r}. "
+        f"If the earlier value is wrong, record why in the re-run evidence "
+        f"rather than editing the row"
+    )
 
 
 def update_rerun(
@@ -275,6 +334,9 @@ def update_rerun(
     rerun_via: str = "",
     at: str = "",
     evidence: str = "",
+    files_changed: Sequence[str] = (),
+    regression_test: str = "",
+    repair_status: str = "",
 ) -> dict:
     """Close out row *index*'s re-run in place. Returns the updated row.
 
@@ -289,15 +351,32 @@ def update_rerun(
     unnecessary. A gate that can be tripped and not cleared stops being read as
     a signal. (#3689)
 
-    Narrow on purpose: only :data:`_UPDATABLE` moves, so the row's evidence is
-    still immutable and no update can turn a `target-property` into a
-    `framework-defect` or invent a `filesChanged`. *index* is the 0-based
-    position `validate` already names in its message (`defects[16]`), so the
-    handle is the one the operator is reading.
+    Narrow on purpose: only :data:`_UPDATABLE` moves freely, so the row's
+    evidence is still immutable and no update can turn a `target-property` into
+    a `framework-defect`. *index* is the 0-based position `validate` already
+    names in its message (`defects[16]`), so the handle is the one the operator
+    is reading.
+
+    :data:`_FILLABLE` is the one concession, and it is a FILL, never an
+    overwrite. The immutability rule exists to stop a run rewriting its own
+    diagnosis after the fact, which is a real integrity concern -- but it also
+    blocked the ordinary two-step lifecycle "reported first, fixed second". An
+    agent that files a `framework-defect` from the phase where it HIT the bug,
+    before anyone has written a patch, has nothing honest to put in
+    ``filesChanged``; when the fix later lands there was no way to say so, and
+    the row sat on `validate`'s "recorded as a framework defect but changed no
+    source file" error permanently. The only escapes were a duplicate row --
+    which does not even clear the error, since the error is on the ORIGINAL row
+    -- or hand-editing the very file whose integrity the rule protects. That is
+    the rule defeating itself. Filling an empty field asserts something that was
+    not previously asserted; changing a non-empty one is rewriting history, so
+    it is refused rather than silently ignored. (#3881)
 
     Raises ``IndexError`` for a row that does not exist and ``ValueError`` for a
-    rerun state outside :data:`RERUN_STATES` -- both refusals, never an append,
-    because an update that silently becomes an append is the duplicate again.
+    rerun state outside :data:`RERUN_STATES`, or for an attempt to overwrite a
+    :data:`_FILLABLE` field that is already set -- all refusals, never an
+    append, because an update that silently becomes an append is the duplicate
+    again.
     """
     from audit_core.filelock import artifact_lock
     from audit_core.phase_closure import _now
@@ -305,6 +384,8 @@ def update_rerun(
     if rerun not in RERUN_STATES:
         raise ValueError(
             f"unknown rerun state {rerun!r}. Accepted: {', '.join(sorted(RERUN_STATES))}")
+    if repair_status and repair_status not in {"reported", "deferred", "fixed"}:
+        raise ValueError(f"unknown repair status {repair_status!r}")
 
     path = defects_path(output_dir)
     with artifact_lock(path):
@@ -316,6 +397,16 @@ def update_rerun(
         if not isinstance(rows[index], dict):
             raise ValueError(f"defects[{index}] is not a defect row")
         row = dict(rows[index])
+        _fill(row, index, "filesChanged", [str(f) for f in files_changed or ()])
+        _fill(row, index, "regressionTest", regression_test)
+        if repair_status:
+            if row.get("filesChanged") and repair_status != "fixed":
+                raise ValueError("a recorded source repair cannot be reset to reported/deferred")
+            if repair_status == "fixed" and not row.get("filesChanged"):
+                raise ValueError("a fixed repair must identify its changed source files")
+            row["repairStatus"] = repair_status
+        if row.get("filesChanged"):
+            row["repairStatus"] = "fixed"
         row["rerun"] = rerun
         if rerun_via:
             row["rerunVia"] = rerun_via
@@ -347,7 +438,20 @@ def validation_issues(output_dir: Path | str) -> list[tuple[str, str]]:
     changed, a non-defect verdict that changed files anyway, and any verdict
     or rerun state outside the vocabulary.
     """
-    out: list[tuple[str, str]] = []
+    from datetime import datetime
+
+    from audit_core.artifact_provenance import (
+        dependency_graph,
+        invalidation_closure,
+        stale_receipts,
+    )
+
+    root = Path(output_dir).resolve()
+    out: list[tuple[str, str]] = [
+        ("error", f"{rel}: stale artifact: {reason}")
+        for rel, reason in stale_receipts(root).items()
+    ]
+    graph = dependency_graph()
     for i, row in enumerate(load_defects(output_dir).get("defects") or []):
         if not isinstance(row, dict):
             continue
@@ -364,7 +468,10 @@ def validation_issues(output_dir: Path | str) -> list[tuple[str, str]]:
                                  f"Accepted: {', '.join(sorted(RERUN_STATES))}"))
 
         if verdict == "framework-defect":
-            if not changed:
+            repair = str(row.get("repairStatus") or ("fixed" if changed else "reported"))
+            if repair not in {"reported", "deferred", "fixed"}:
+                out.append(("error", f"{where}: unknown repair status {repair!r}"))
+            if not changed and (repair == "fixed" or rerun == "clean"):
                 out.append((
                     "error",
                     f"{where}: recorded as a framework defect but changed no "
@@ -372,13 +479,16 @@ def validation_issues(output_dir: Path | str) -> list[tuple[str, str]]:
                     f"is wrong and this is a target-property / unreproducible "
                     f"report",
                 ))
-            if not str(row.get("regressionTest") or "").strip():
+            if repair in {"reported", "deferred"}:
+                out.append(("warning", f"{where}: confirmed framework defect; repair "
+                            f"is {repair}. Affected coverage remains unresolved"))
+            if changed and not str(row.get("regressionTest") or "").strip():
                 out.append((
                     "warning",
                     f"{where}: fixed with no regression test named. The next "
                     f"refactor will undo it and nothing will notice",
                 ))
-            if rerun == "not-rerun":
+            if rerun == "not-rerun" and (repair == "fixed" or changed):
                 out.append((
                     "error",
                     f"{where}: the tool was fixed and never re-run, so its "
@@ -411,15 +521,29 @@ def validation_issues(output_dir: Path | str) -> list[tuple[str, str]]:
                     f"Restart it before the next MCP call, or later phases run "
                     f"on code this repo no longer contains",
                 ))
-            for art in (row.get("artifactsInvalidated") or []):
-                p = Path(output_dir) / str(art)
-                if p.exists():
+            seeds = [str(a) for a in row.get("artifactsInvalidated") or []]
+            # Downstream files that already exist also consumed the bad data.
+            # Do not require optional products that were never generated.
+            affected = invalidation_closure(seeds, graph)
+            for art in sorted(affected):
+                p = root / art
+                if not p.is_file():
+                    if art in seeds:
+                        out.append(("warning", f"{where}: {art} was invalidated "
+                                    "and is not on disk. Regenerate it"))
                     continue
-                out.append((
-                    "warning",
-                    f"{where}: {art} was invalidated by the fix and is not on "
-                    f"disk. Regenerate it, or say why the run does not need it",
-                ))
+                stamp = str(row.get("at") or "")
+                try:
+                    timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    threshold = timestamp.timestamp()
+                except (ValueError, OverflowError):
+                    out.append(("warning", f"{where}: freshness of {art} is "
+                                "unverified: no valid invalidation timestamp"))
+                    continue
+                if p.stat().st_mtime < threshold:
+                    out.append(("error", f"{where}: {art} is stale: it predates "
+                                "the defect/invalidation record; regenerate it "
+                                "and its downstream artifacts"))
         elif changed:
             out.append((
                 "error",
@@ -440,9 +564,16 @@ def coverage_note(output_dir: Path | str | None) -> str:
     """
     rows = [r for r in (load_defects(output_dir).get("defects") or [])
             if isinstance(r, dict)]
-    fixed = [r for r in rows if r.get("verdict") == "framework-defect"]
+    defects = [r for r in rows if r.get("verdict") == "framework-defect"]
+    fixed = [r for r in defects if r.get("filesChanged")]
+    pending = [r for r in defects if not r.get("filesChanged")]
+    pending_note = (
+        f"{len(pending)} confirmed framework defect(s) remain reported or deferred "
+        f"({', '.join(sorted({str(r.get('tool') or '?') for r in pending}))}); "
+        "their affected coverage is unresolved. "
+    ) if pending else ""
     if not fixed:
-        return ""
+        return pending_note + "See tool-defects.json" if pending else ""
     tools = sorted({str(r.get("tool") or "?") for r in fixed})
     revs = sorted({str(r.get("revBefore") or "") for r in fixed} |
                   {str(r.get("revAfter") or "") for r in fixed} - {""})
@@ -459,4 +590,4 @@ def coverage_note(output_dir: Path | str | None) -> str:
             f". {len(stale)} of them was not re-run clean, so that tool's "
             f"output is still the one the defect produced"
         )
-    return note + ". See tool-defects.json"
+    return pending_note + note + ". See tool-defects.json"

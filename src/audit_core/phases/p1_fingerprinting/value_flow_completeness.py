@@ -44,7 +44,11 @@ from audit_core.phases.p1_fingerprinting.composability_detectors import (
     _scope_paths,
 )
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-from audit_core.phases.p3_automated_triage._solparse import decl_start, strip_noncode
+from audit_core.phases.p3_automated_triage._solparse import (
+    decl_start,
+    literal_oob_index_writes,
+    strip_noncode,
+)
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
 from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _ACCUMULATOR_RE,
@@ -143,15 +147,6 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-#: `address[] memory path = new address[](2);` — a memory array whose length is a
-#: literal, so every index into it is decidable at read time.
-_FIXED_MEM_ARRAY_RE = re.compile(
-    r"\b\w[\w.\[\]]*\s+memory\s+(\w+)\s*=\s*new\s+[\w.]+\s*\[\s*\]\s*\(\s*(\d+)\s*\)")
-
-#: A write to a literal index of that array.
-_LITERAL_INDEX_WRITE_RE = re.compile(r"\b(\w+)\s*\[\s*(\d+)\s*\]\s*=")
-
-
 def constant_oob_writes(text: str) -> list[tuple[str, int, int, int]]:
     """``(array, length, index, offset)`` for provably out-of-bounds writes. Pure.
 
@@ -166,20 +161,14 @@ def constant_oob_writes(text: str) -> list[tuple[str, int, int, int]]:
     Decidable with no analysis: both the length and the index are literals in the
     same body. Anything computed is left alone, so this cannot fire on code whose
     bounds depend on runtime state.
+
+    The resolution itself is :func:`literal_oob_index_writes`, shared with p3's
+    `array_length_scan`, which held a second copy of this shape. Both copies
+    folded lengths into ONE flat name-keyed map over the text, so two ordinary
+    declarations of the same name — sibling `if`/`else` branches, or two
+    functions in one file — merged into an array that exists nowhere. (#3789)
     """
-    out: list[tuple[str, int, int, int]] = []
-    code = strip_noncode(text or "")
-    lengths: dict[str, int] = {}
-    for m in _FIXED_MEM_ARRAY_RE.finditer(code):
-        lengths[m.group(1)] = int(m.group(2))
-    if not lengths:
-        return out
-    for m in _LITERAL_INDEX_WRITE_RE.finditer(code):
-        name, idx = m.group(1), int(m.group(2))
-        length = lengths.get(name)
-        if length is not None and idx >= length:
-            out.append((name, length, idx, m.start()))
-    return out
+    return literal_oob_index_writes(strip_noncode(text or ""))
 
 
 #: What this pass structurally cannot reach — stamped on EVERY run, not only the

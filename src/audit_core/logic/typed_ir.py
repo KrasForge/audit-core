@@ -97,7 +97,8 @@ class TypedFunction:
         return delta
 
 
-_EXTCALL_RE = re.compile(r"\.call\s*[({]|\.delegatecall|\.staticcall")
+_EXTCALL_RE = re.compile(
+    r"\.call\s*[({]|\.delegatecall|\.function(?:Delegate)?Call(?:WithValue)?\s*\(")
 _TRANSFER_RE = re.compile(r"\.transfer\s*\(|\.send\s*\(|safeTransfer(?:From)?\s*\(")
 _REVERT_RE = re.compile(r"\brequire\s*\(|\brevert\b|\bassert\s*\(")
 # A resource op rides on a *state write* only: `_MINT_RE` / `_BURN_RE` are read
@@ -198,5 +199,5 @@ def lower_function(fn: FunctionNode, state_vars: set[str], *, base_line: int = 0
         if not line or line in ("{", "}"):
             continue
         effect, resource = _classify(line, state_vars)
-        instrs.append(Instr(effect, line[:120], base_line + i, resource))
+        instrs.append(Instr(effect, line, base_line + i, resource))
     return TypedFunction(fn.name, tuple(instrs))

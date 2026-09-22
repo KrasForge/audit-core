@@ -11,11 +11,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+    BIND_REVERT,
+    BOUND_FILE,
     Property,
     build,
     encodable,
+    find_concrete_binding,
     free_bindings,
     function_name,
+    has_concrete_binding,
     infer_target_type,
     is_statement_sequence,
     named_types,
@@ -1119,21 +1123,24 @@ class TestTheSuiteIsBound3705:
             "contract MyInvariants is ConsolidatedInvariants { }")
         assert has_concrete_binding(tmp_path) is True
 
-    def test_the_generated_stub_does_not_count_as_a_binding(self):
+    def test_the_generated_stub_does_not_count_as_a_binding(self, tmp_path: Path):
         """Otherwise the second run reads its own stub as the auditor's fixture
-        and stops emitting it."""
-        import tempfile
+        and stops emitting it.
 
+        The fixture is the source `render_bound` actually emits, not a
+        hand-shortened stand-in for it: the stub is now recognised by the
+        `BIND_REVERT` sentinel in its `_deployTarget()` rather than by its
+        filename, so a fixture that does not carry that sentinel is not the
+        stub this test is about. (#3874)
+        """
         from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
             BOUND_FILE,
             has_concrete_binding,
         )
 
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            (root / BOUND_FILE).write_text(
-                "contract ConsolidatedInvariantsBound is ConsolidatedInvariants {}")
-            assert has_concrete_binding(root) is False
+        _result, sources = build(_art([CHECKABLE]))
+        (tmp_path / BOUND_FILE).write_text(sources[BOUND_FILE])
+        assert has_concrete_binding(tmp_path) is False
 
 
 class TestTheArtefactNamesTheFunctionItEmitted3372:
@@ -1202,6 +1209,154 @@ class TestTheBindingDetectorDoesNotReadItsOwnDocs3372:
             "// contract Old is ConsolidatedInvariants {}") is False
         assert binds_suite_concretely(
             "contract Real is ConsolidatedInvariants {}") is True
+
+
+class TestABindingIsDetectedByContentNotFilename3874:
+    """`has_concrete_binding` skipped `ConsolidatedInvariantsBound.t.sol`.
+
+    The generated stub's own header tells the auditor to replace the body of
+    `_deployTarget()` in that file. Doing exactly that was invisible, because
+    the detector refused to read that filename at all — so the next run wrote
+    the reverting stub back over the fixture, and `invariant-suite.json`
+    reported `pendingBinding: true` / `decided: false` over 24 properties that
+    compiled and ran.
+
+    The skip was load-bearing in INTENT (reading its own stub back as a hand
+    binding is the #3372 inversion) and wrong in MECHANISM: a filename cannot
+    tell a stub from the fixture that replaced it. The stub's `BIND_REVERT`
+    sentinel can, and `invariant_kill_rate._binder_paths` was already using it.
+    """
+
+    def _stub(self) -> str:
+        _result, sources = build(_art([CHECKABLE]))
+        return sources[BOUND_FILE]
+
+    def test_an_implemented_binding_in_the_generated_filename_counts(
+        self, tmp_path: Path,
+    ):
+        implemented = self._stub().replace(
+            f'revert(\n            "{BIND_REVERT}"\n        );',
+            "return new Token();")
+        assert BIND_REVERT not in implemented
+        (tmp_path / BOUND_FILE).write_text(implemented)
+        assert has_concrete_binding(tmp_path) is True
+        assert find_concrete_binding(tmp_path) == tmp_path / BOUND_FILE
+
+    def test_the_unimplemented_stub_in_that_filename_still_does_not(
+        self, tmp_path: Path,
+    ):
+        (tmp_path / BOUND_FILE).write_text(self._stub())
+        assert has_concrete_binding(tmp_path) is False
+        assert find_concrete_binding(tmp_path) is None
+
+    def test_a_binder_the_generator_does_not_own_wins(self, tmp_path: Path):
+        """Reported in preference to one in the generator's own filename: it is
+        the binding audit-core can never reclaim."""
+        implemented = self._stub().replace(
+            f'revert(\n            "{BIND_REVERT}"\n        );',
+            "return new Token();")
+        (tmp_path / BOUND_FILE).write_text(implemented)
+        (tmp_path / "MyBinding.t.sol").write_text(
+            "contract MyInv is ConsolidatedInvariants { }")
+        assert find_concrete_binding(tmp_path) == tmp_path / "MyBinding.t.sol"
+
+    def test_the_artefact_names_the_file_that_bound_the_suite(self):
+        result, sources = build(
+            _art([CHECKABLE]), emit_binding=False,
+            binding_path="test/audit-core/MyBinding.t.sol")
+        assert BOUND_FILE not in sources
+        assert result.pendingBinding is False
+        assert result.decided is True
+        assert result.bindingPath == "test/audit-core/MyBinding.t.sol"
+        # Not the generator's filename, so there is nothing to warn about.
+        assert result.bindingOverwriteRisk == ""
+
+    def test_a_binding_in_the_generated_filename_is_flagged_as_at_risk(self):
+        """Honoured, and reported as durable-only-while-it-binds: the generator
+        owns that name and rewrites it the first run it stops binding."""
+        result, _sources = build(
+            _art([CHECKABLE]), emit_binding=False,
+            binding_path=f"test/audit-core/{BOUND_FILE}")
+        assert result.pendingBinding is False
+        assert BOUND_FILE in result.bindingOverwriteRisk
+        assert "OWNS" in result.bindingOverwriteRisk
+        assert BOUND_FILE in result.notes
+
+    def test_the_reported_fields_follow_a_test_dir_override(self, tmp_path: Path):
+        """The invocation shape the engagement actually uses.
+
+        `run_invariant_suite` writes to `test_dir` when given one, but detects
+        the binding by walking the REPO. Nothing tied the two together, so this
+        pins that a binder found under an overridden test dir still reaches
+        `bindingPath` / `pendingBinding` / `decided` rather than being detected
+        and then reported against a default path. (#3874)
+        """
+        repo = tmp_path / "repo"
+        dest = repo / "test" / "audit-core-generated"
+        dest.mkdir(parents=True)
+        (repo / "src").mkdir()
+        (repo / "src" / "Token.sol").write_text(
+            "pragma solidity ^0.8.20;\ncontract Token {\n"
+            "  uint256 public totalSupply;\n"
+            "  function balanceOf(address) external view returns (uint256) "
+            "{ return totalSupply; }\n}\n")
+        (dest / "MyBinding.t.sol").write_text(
+            "pragma solidity ^0.8.20;\n"
+            "contract MyInv is ConsolidatedInvariants {\n"
+            "  function _deployTarget() internal override returns (Token) "
+            "{ return new Token(); }\n}\n")
+
+        result = run_invariant_suite(
+            repo, _art([CHECKABLE]), target_type="Token",
+            output_dir=tmp_path / "out", test_dir=dest, verify=False)
+
+        assert result.pendingBinding is False
+        assert result.decided is True
+        assert result.bindingPath.endswith("MyBinding.t.sol")
+        assert result.undecidedReason == ""
+
+    def test_the_binding_survives_the_compile_isolation_branch(self):
+        """Isolation replaces `notes` wholesale, dropping the binding prose.
+
+        On any target where some hand-authored expression does not compile the
+        isolation branch runs on EVERY run, so `notes` permanently lost the
+        only sentence saying whether the shipped properties actually run.
+        """
+        result, _sources = build(
+            _art([CHECKABLE]), emit_binding=False,
+            binding_path=f"test/audit-core-generated/{BOUND_FILE}")
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            binding_note,
+        )
+
+        # What the isolation branch appends to the notes it rewrote.
+        note = binding_note(result)
+        assert "bound by" in note
+        assert BOUND_FILE in note
+        assert "OWNS" in note
+
+    def test_an_unbound_suite_says_so_through_the_isolation_branch_too(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            binding_note,
+        )
+
+        result, _sources = build(_art([CHECKABLE]))
+        assert result.bindingPath == ""
+        assert "NOT RUN" in binding_note(result)
+
+    def test_both_lanes_agree_on_whether_the_tree_is_bound(self, tmp_path: Path):
+        """`invariant_kill_rate` split implemented from unimplemented binders on
+        the sentinel while this module asked by filename, so the two lanes
+        disagreed about the same file. One predicate now."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            binds_suite_runnably,
+        )
+
+        implemented = self._stub().replace(
+            f'revert(\n            "{BIND_REVERT}"\n        );',
+            "return new Token();")
+        assert binds_suite_runnably(implemented) is True
+        assert binds_suite_runnably(self._stub()) is False
 
 
 # ── #3705: a pass is not evidence when the property was never evaluated ──────
@@ -1537,3 +1692,460 @@ class TestGhostAccessorsAreCheckedAgainstTheBoundContract3737:
         assert skipped[0]["kind"] == "accessor-off-target"
         assert "upgradeTime" in skipped[0]["reason"]
         assert "Elsewhere" in skipped[0]["reason"]
+
+
+# ── #3764: statement-form expressions interpolated into expression position ──
+
+class TestStatementFormIsNeverInterpolatedIntoAnExpression:
+    """A `for` loop authored as an invariant `expression` was emitted as
+    ``return for (uint256 i = 1; …`` in the Echidna file and ``assert(for (…``
+    in the Halmos file. Both are parse errors, and solc aborts at parse — so one
+    un-lowerable expression cost the whole generated suite, including the 60-odd
+    invariants that WERE well-formed. Three of five generated files failed to
+    parse on the reported target; after the fix, none do and the encoded count
+    is unchanged.
+
+    A `for` header's semicolons live inside its parens and its body's inside
+    braces, so the string has no TOP-LEVEL `;` and does not end in `;` or `}`.
+    Every shape test that decided this before therefore read it as a predicate.
+    """
+
+    _LOOP = (
+        "for (uint256 i = 1; i <= Mapper(mapper).mapCounter(); i++) "
+        "{ if (i > 0) { assertTrue(target.dailyLimits(bytes32(i), a) != 0); } } "
+        "assertTrue(target.dailyLimits(bytes32(0), a) == 0);"
+    )
+
+    def test_a_leading_loop_is_a_scenario_not_a_predicate(self):
+        text, kind = normalise_property(self._LOOP)
+        assert kind == "scenario"
+        assert text == self._LOOP          # nothing is silently rewritten
+        assert is_statement_sequence(self._LOOP)
+
+    def test_a_leading_while_and_a_bare_block_are_scenarios_too(self):
+        assert normalise_property("while (a < b) { f(); }")[1] == "scenario"
+        assert normalise_property("{ f(); g(); }")[1] == "scenario"
+
+    def test_an_identifier_starting_with_a_keyword_stays_a_predicate(self):
+        # `\b` is load-bearing: `for_`/`ifTrue` are ordinary identifiers, and
+        # widening this to silence a parse error would cost real properties.
+        assert normalise_property("for_(target.a()) > 1")[1] == "expression"
+        assert normalise_property("ifEnabled(target.a())")[1] == "expression"
+
+    def test_the_loop_reaches_the_foundry_file_and_neither_fuzz_file(self, tmp_path):
+        # One property lost with a reason beats a suite that cannot build, but
+        # losing it is not necessary here: Foundry CAN run a statement sequence.
+        loop = {**CHECKABLE, "id": "INV-501", "expression": self._LOOP}
+        _result, sources = build(_art([CHECKABLE, loop]))
+        foundry = sources["ConsolidatedInvariants.t.sol"]
+        assert "INV_501" in foundry
+        for name in ("EchidnaConsolidated.sol", "HalmosConsolidated.t.sol"):
+            assert "INV_501" not in sources[name], f"{name} got a scenario"
+
+    def test_no_generated_file_interpolates_a_statement_into_an_expression(
+            self, tmp_path):
+        # The end state, checked the way solc checks it: no `return`/`assert(`
+        # is ever handed a statement keyword.
+        loop = {**CHECKABLE, "id": "INV-501", "expression": self._LOOP}
+        block = {**CHECKABLE, "id": "INV-502",
+                 "expression": "{ target.f(); assertTrue(target.g()); }"}
+        _result, sources = build(_art([CHECKABLE, loop, block]))
+        for name, text in sources.items():
+            for line in text.splitlines():
+                stripped = line.strip()
+                assert not stripped.startswith(
+                    ("return for", "return while", "return if", "return {",
+                     "assert(for", "assert(while", "assert(if", "assert({")), (
+                    f"{name}: {stripped[:80]}")
+
+
+class TestTargetTypeArbitration:
+    """One entry's locus outvoted 63 expressions that named a different contract.
+
+    The Whitechain bridge's suite declared `ERC20Upgradeable internal target`,
+    a VENDORED OpenZeppelin base outside the Foundry `src` path, because exactly
+    one of 64 encoded entries carried a type-shaped `locus` and
+    `infer_target_type` returns the first such entry it meets. The other 63
+    called `gasAccumulated()`, `receiveTokens()` and `dailyLimits()` -- Bridge
+    members, none of which exists on an ERC-20 -- so the harness could not
+    type-check against its own properties whatever fixture was supplied.
+    (#3762)
+    """
+
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "Bridge.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    function gasAccumulated() public view returns (uint256) {}\n"
+            "    function usedHashes(bytes32 h) public view returns (bool) {}\n"
+            "}\n",
+        )
+        (repo / "src" / "ERC20Upgradeable.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract ERC20Upgradeable {\n"
+            "    function totalSupply() public view returns (uint256) {}\n"
+            "}\n",
+        )
+        return repo
+
+    @staticmethod
+    def _props() -> list[Property]:
+        return [
+            Property(id="INV-001", fn="a", description="",
+                     expression="target.totalSupply() >= 0", evidence=""),
+            Property(id="INV-002", fn="b", description="",
+                     expression="target.gasAccumulated() >= 0", evidence=""),
+            Property(id="INV-003", fn="c", description="",
+                     expression="target.usedHashes(bytes32(0)) == false",
+                     evidence=""),
+        ]
+
+    def test_the_members_outvote_a_single_locus(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            resolve_target_type,
+        )
+
+        repo = self._tree(tmp_path)
+        entries = [{"id": "INV-001", "locus": "ERC20Upgradeable"},
+                   {"id": "INV-002", "locus": ""},
+                   {"id": "INV-003", "locus": ""}]
+        assert infer_target_type(entries, self._props()) == "ERC20Upgradeable"
+        assert resolve_target_type(repo, entries, self._props()) == "Bridge"
+
+    def test_a_locus_the_members_agree_with_still_wins(self, tmp_path):
+        """The arbitration only bites on disagreement; nothing else changes."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            resolve_target_type,
+        )
+
+        repo = self._tree(tmp_path)
+        entries = [{"id": "INV-002", "locus": "Bridge"}]
+        props = [self._props()[1]]
+        assert resolve_target_type(repo, entries, props) == "Bridge"
+
+
+class TestAlreadyAssertedExpressions:
+    """An authored expression that carries its own assertion was wrapped twice.
+
+    `assertTrue(...)` returns void, so `assertTrue(assertTrue(x), "INV-074")`,
+    `return assertTrue(x);` in the Echidna file and `assert(assertTrue(x))` in
+    the Halmos file are all type errors. `normalise_property` unwrapped exactly
+    one spelling, `assert(`, which is the one auditors use least. (#3763)
+    """
+
+    def test_assert_true_is_unwrapped_to_its_predicate(self):
+        assert normalise_property("assertTrue(target.a() > 1)") == (
+            "target.a() > 1", "expression")
+
+    def test_the_failure_message_argument_is_dropped(self):
+        assert normalise_property('assertTrue(target.a(), "INV-1")')[0] == \
+            "target.a()"
+
+    def test_assert_eq_becomes_a_comparison(self):
+        assert normalise_property("assertEq(target.a(), target.b())") == (
+            "(target.a()) == (target.b())", "expression")
+
+    def test_assert_false_is_negated(self):
+        assert normalise_property("assertFalse(target.a())")[0] == "!(target.a())"
+
+    def test_an_unlowerable_assertion_is_emitted_as_a_statement(self):
+        """`assertApproxEqAbs` needs the delta; guessing would change it."""
+        assert normalise_property("assertApproxEqAbs(target.a(), 1, 2)") == (
+            "assertApproxEqAbs(target.a(), 1, 2)", "scenario")
+
+    def test_a_partial_match_is_still_refused(self):
+        """`assertTrue(a) || f(b)` is not one assertion call."""
+        assert normalise_property("assertTrue(a) || f(b)")[0] == \
+            "assertTrue(a) || f(b)"
+
+
+class TestStatementFormProperties:
+    """A statement-shaped expression was emitted in an expression position.
+
+    `for (uint256 i = 1; i <= n(); i++) { … } assertTrue(…)` has no TOP-LEVEL
+    `;` -- the loop header's are inside parens and the body's inside braces --
+    and does not end in `;` or `}`, so it read as a predicate and was emitted as
+    `return for (uint256 i = …` in the Echidna file and `assert(for (…` in the
+    Halmos file. solc aborts at parse, so those were the only diagnostics the
+    whole suite ever produced. (#3764)
+    """
+
+    def test_a_leading_for_is_a_scenario(self):
+        expr = "for (uint256 i = 1; i <= target.n(); i++) { assertTrue(p(i)); }"
+        assert normalise_property(expr)[1] == "scenario"
+
+    def test_a_loop_followed_by_an_assertion_is_a_scenario(self):
+        expr = ("for (uint256 i = 1; i <= target.n(); i++) { assertTrue(p(i)); }"
+                " assertTrue(target.q())")
+        assert normalise_property(expr) == (expr, "scenario")
+
+    def test_an_identifier_beginning_with_a_keyword_is_not_a_statement(self):
+        assert not is_statement_sequence("target.f(for_(0; 1; 2))")
+
+    def test_a_block_tail_gets_no_empty_statement_after_it(self):
+        """`} };` is not Solidity: there is no empty statement."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            _statements,
+        )
+
+        out = _statements("for (uint256 i; i < 2; i++) { assertTrue(p(i)); }")
+        assert out == ["for (uint256 i; i < 2; i++) { assertTrue(p(i)); }"]
+
+
+class TestNestedStructTypesAreQualified:
+    """A struct inherited from an interface was declared with its bare name.
+
+    `Bridge is IBridge` writes `function receiveTokens(ReceiveTokensParams
+    calldata …)`, because the struct is in scope there. The harness inherits
+    nothing, so copying that spelling into `ReceiveTokensParams internal p;`
+    is `Identifier not found or not unique` -- a declaration-block error, so it
+    is in EVERY candidate subset and the whole suite is rolled back. (#3765)
+    """
+
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "IBridge.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "interface IBridge {\n"
+            "    struct ReceiveTokensParams { uint256 amount; }\n"
+            "}\n",
+        )
+        (repo / "src" / "Bridge.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge is IBridge {\n"
+            "    function receiveTokens(ReceiveTokensParams calldata p) "
+            "external {}\n"
+            "}\n",
+        )
+        return repo
+
+    def test_a_nested_struct_is_qualified_with_its_container(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            qualify_nested_type,
+        )
+
+        repo = self._tree(tmp_path)
+        assert qualify_nested_type(repo, "ReceiveTokensParams") == \
+            "IBridge.ReceiveTokensParams"
+
+    def test_a_top_level_type_is_left_alone(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            qualify_nested_type,
+        )
+
+        repo = self._tree(tmp_path)
+        assert qualify_nested_type(repo, "Bridge") == ""
+
+    def test_the_binder_type_reaches_the_declaration_qualified(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_bindings import (
+            resolve_binder_types,
+        )
+
+        repo = self._tree(tmp_path)
+        assert resolve_binder_types(
+            repo, ["target.receiveTokens(p)"], target_type="Bridge",
+        ) == {"p": "IBridge.ReceiveTokensParams"}
+
+    def test_the_container_is_what_gets_imported(self):
+        """`IBridge.ReceiveTokensParams` resolves to no file; `IBridge` does."""
+        p = Property(id="INV-001", fn="a", description="", expression="target.f(p)",
+                     evidence="", binders=("IBridge.ReceiveTokensParams p",))
+        assert named_types([p]) == ["IBridge"]
+
+
+class TestIsolationSeesEveryEmittedProperty:
+    """The compile-isolation search was given a SMALLER id set than it emits.
+
+    The pre-pass calls `encodable` with no `members`, so it cannot rebind
+    protocol notation (`gasAccumulated()`) onto the harness receiver; `build`
+    can, and encodes strictly more. An id missing from the search's list can
+    never be put in `exclude`, so it survives into every candidate subset -- and
+    if it is the property that does not compile, every build fails, no good
+    subset is found and the ENTIRE suite is quarantined. That is precisely the
+    all-or-nothing outcome the isolation pass exists to prevent. On the
+    Whitechain bridge 19 of 64 were invisible to the search and 0 shipped.
+    (#3766)
+    """
+
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "Bridge.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    function gasAccumulated() public view returns (uint256) {}\n"
+            "}\n",
+        )
+        return repo
+
+    ENTRIES = [
+        {"id": "INV-A", "description": "gas is bounded", "evidence": "",
+         "locus": "Bridge", "expression": "target.gasAccumulated() >= 0"},
+        {"id": "INV-B", "description": "gas is positive", "evidence": "",
+         "locus": "Bridge", "expression": "gasAccumulated() >= 1"},
+    ]
+
+    def test_the_search_is_given_the_ids_build_emitted(self, tmp_path, monkeypatch):
+        import audit_core.phases.p5_dynamic_analysis.invariant_suite as mod
+
+        repo = self._tree(tmp_path)
+        # The pre-pass cannot see INV-B: nothing has told it what `target`'s
+        # members are, so `gasAccumulated()` does not rebind.
+        pre, _ = encodable([dict(e) for e in self.ENTRIES])
+        assert [p.id for p in pre] == ["INV-A"]
+
+        seen: list[list[str]] = []
+
+        def _spy(repo_, dest, make, ids, log):  # noqa: ANN001
+            seen.append(list(ids))
+            result, sources = make(frozenset())
+            return result, sources, [], {}
+
+        monkeypatch.setattr(mod, "build_check_reason", lambda _repo: "")
+        monkeypatch.setattr(mod, "verify_build", lambda _repo: (False, "Error (1): x"))
+        monkeypatch.setattr(mod, "_isolate_compiling_subset", _spy)
+        mod.run_invariant_suite(
+            repo, {"invariants": [dict(e) for e in self.ENTRIES]},
+            test_dir=tmp_path / "harness",
+        )
+        assert seen, "the isolation search was never reached"
+        assert sorted(seen[0]) == ["INV-A", "INV-B"]
+
+
+class TestAProxyFixtureIsFuzzable3861:
+    """`targetContract` alone leaves an upgradeable target with nothing to call.
+
+    Foundry resolves a registered ADDRESS to the artifact whose deployed
+    bytecode sits at it. On any upgradeable target the fixture must return a
+    proxy — a bare UUPS implementation runs `_disableInitializers()` in its
+    constructor, so every role-gated entry point reverts — and the bytecode at a
+    proxy is the proxy's, whose ABI is a constructor and a fallback and nothing
+    callable. Every `invariant_*` then failed with "failed to set up invariant
+    testing environment: No contracts to fuzz.", which reads as a broken harness
+    rather than as the whole stateful lane deciding nothing; narrowing to the
+    `test_*` half gives a green run that never made a call. Verified against
+    forge 1.7.1: with `targetInterface` the same proxy fixture drives 15 calls
+    and falsifies a violable property. (#3861)
+    """
+
+    @staticmethod
+    def _forge_std(repo: Path, *, with_interface: bool) -> None:
+        std = repo / "lib" / "forge-std" / "src"
+        std.mkdir(parents=True)
+        body = "abstract contract StdInvariant {\n"
+        if with_interface:
+            body += (
+                "    struct FuzzInterface { address addr; string[] artifacts; }\n"
+                "    function targetInterface(FuzzInterface memory i) internal {}\n"
+            )
+        (std / "StdInvariant.sol").write_text(body + "}\n")
+
+    def _suite(self, tmp_path: Path, *, with_interface: bool) -> str:
+        self._forge_std(tmp_path, with_interface=with_interface)
+        run_invariant_suite(tmp_path, _art([CHECKABLE]),
+                            test_dir=tmp_path / "t", verify=False)
+        return (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+
+    def test_the_implementation_abi_is_registered_at_the_fixture_address(
+        self, tmp_path,
+    ):
+        suite = self._suite(tmp_path, with_interface=True)
+        assert 'string[] memory _targetAbi = new string[](1);' in suite
+        assert '_targetAbi[0] = "Token";' in suite
+        assert ("targetInterface(FuzzInterface(address(target), _targetAbi));"
+                in suite)
+
+    def test_the_address_registration_is_kept(self, tmp_path):
+        # Additive, not a swap: a directly deployed target must be fuzzed
+        # exactly as it was before, and both registrations together are what
+        # covers the two deployment shapes with one emitted setUp.
+        assert ("targetContract(address(target));"
+                in self._suite(tmp_path, with_interface=True))
+
+    def test_an_old_forge_std_gets_no_call_it_cannot_compile(self, tmp_path):
+        # `targetInterface` arrived later than StdInvariant.sol itself, and a
+        # repo pinning an old forge-std to keep a pre-0.8.13 pragma compiling
+        # has the file without the function. Emitting the call there costs the
+        # whole build rather than one property, so the probe reads the source.
+        suite = self._suite(tmp_path, with_interface=False)
+        assert "targetInterface(" not in suite
+        assert "targetContract(address(target));" in suite
+
+    def test_the_generated_shim_carries_it_so_the_call_is_emitted(self, tmp_path):
+        # No forge-std at all: audit-core emits its own StdInvariant, and that
+        # one declares targetInterface, so the registration is expressible.
+        run_invariant_suite(tmp_path, _art([CHECKABLE]),
+                            test_dir=tmp_path / "t", verify=False)
+        suite = (tmp_path / "t" / "ConsolidatedInvariants.t.sol").read_text()
+        shim = (tmp_path / "t" / "AuditCoreStdInvariant.sol").read_text()
+        assert "function targetInterface(" in shim
+        assert ("targetInterface(FuzzInterface(address(target), _targetAbi));"
+                in suite)
+
+    def test_below_0_8_the_call_is_not_emitted_but_the_reader_is_told(self):
+        # Returning FuzzInterface[] needs a nested dynamic struct array, which
+        # solc 0.6 rejects even under ABIEncoderV2 — the same limit that costs
+        # targetSelector its selector list. Silence there would reproduce the
+        # defect with no explanation, so setUp says what to do instead.
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            render_foundry,
+        )
+
+        props, _ = encodable([dict(CHECKABLE)])
+        suite = render_foundry(props, "Token", "^0.6.12")
+        assert "targetInterface(" not in suite
+        assert "No contracts to" in suite
+        assert "targetContract(address(target));" in suite
+
+    def test_the_binding_hook_docs_stop_being_silent_about_proxies(self, tmp_path):
+        suite = self._suite(tmp_path, with_interface=True)
+        assert "Returning a PROXY is fine and expected" in suite
+
+
+class TestTargetInterfaceProbe3861:
+    """The probe reads the STdInvariant source, not just the file's presence."""
+
+    @staticmethod
+    def _write(repo: Path, lib: str, text: str) -> None:
+        std = repo / lib / "forge-std" / "src"
+        std.mkdir(parents=True)
+        (std / "StdInvariant.sol").write_text(text)
+
+    def test_a_declaring_forge_std_is_detected(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_target_interface,
+        )
+
+        self._write(tmp_path, "lib",
+                    "function targetInterface(FuzzInterface memory i) internal {}")
+        assert has_target_interface(tmp_path) is True
+
+    def test_node_modules_counts_too(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_target_interface,
+        )
+
+        self._write(tmp_path, "node_modules",
+                    "function targetInterface(FuzzInterface memory i) internal {}")
+        assert has_target_interface(tmp_path) is True
+
+    def test_a_forge_std_without_it_is_not_detected(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_target_interface,
+        )
+
+        self._write(tmp_path, "lib", "abstract contract StdInvariant {}\n")
+        assert has_target_interface(tmp_path) is False
+
+    def test_no_forge_std_at_all_is_not_detected(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            has_target_interface,
+        )
+
+        assert has_target_interface(tmp_path) is False

@@ -1,6 +1,6 @@
 ---
 name: p5-dynamic
-description: Phase 5 dynamic analysis of a smart-contract audit target — turn the discovered invariants into runnable fuzz/formal harnesses and drive them: invariant fuzzing (Echidna/Medusa/Foundry), formal/symbolic (Halmos/SMTChecker/Certora/Scribble), and mutation/gas-DoS/fork testing. Use when running dynamic analysis, or when you need the exhaustive Phase-5 tool checklist. Drives all three technique families, not just one.
+description: "Phase 5 dynamic analysis of a smart-contract audit target — turn the discovered invariants into runnable fuzz/formal harnesses and drive them: invariant fuzzing (Echidna/Medusa/Foundry), formal/symbolic (Halmos/SMTChecker/Certora/Scribble), and mutation/gas-DoS/fork testing. Use when running dynamic analysis, or when you need the exhaustive Phase-5 tool checklist. Drives all three technique families, not just one."
 ---
 
 # Phase 5 — Dynamic analysis
@@ -47,6 +47,23 @@ campaign that checked anything:
 - **`0 violations` + `0 provenProperties` means nothing was decided — not that the target is
   clean.** Say "no property was decided", never "no violations found".
 - An invariant recorded `unimplemented` is *untested*, not passing.
+
+**Every derived invariant must reach a recorded decision, and the phase now enforces it.**
+`consolidate_invariants` registers the invariant set as the denominator; from then on p5
+**cannot close** while any of them is undecided. Record each one with `record_property`
+(CLI `audit-core record-property --invariant <ID> --state ...`):
+
+| state | means | requires |
+|---|---|---|
+| `holds` | checked and held | the campaign/test that decided it |
+| `violated` | broken | `--evidence`, the counterexample |
+| `undecidable` | genuinely could not be decided | `--blocker`, naming what stopped it |
+
+`undecidable` is the honest escape and it is the exact analogue of an N/A tool waiver — a
+signed-oracle payload you cannot forge, a fixture that will not stand up. Use it freely and
+name the blocker. What is no longer possible is leaving a property silently undecided: that
+is an untested property, and a tool tally cannot tell it apart from a checked one. `validate`
+reports any undecided invariant as an **error**. (#3733)
 
 Close with a property tally — how many **asserted**, how many **unimplemented**, how many
 **decided** — alongside the tool tally. Full playbook:

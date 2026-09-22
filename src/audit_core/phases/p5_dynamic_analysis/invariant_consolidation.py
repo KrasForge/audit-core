@@ -232,6 +232,30 @@ def _receipt_expressions(receipt: object) -> dict[str, str]:
     return out
 
 
+def _invariant_text(entry: dict) -> str:
+    """What the p2 record SAYS, under either of the two names p2 writes it as.
+
+    `description` is the canonical stored name (`spec_reconstruction` emits it,
+    `_render_invariants` prints it), and `statement` is the alias p2's own
+    authoring API accepts: `invariant_expressions._insert_record` reads
+    ``fields["statement"] or fields["description"]`` and its rejection text says
+    "a new invariant needs a statement (statement/description)". So a p2 record
+    keyed `statement` is a shape the framework itself asks for, and it arrived
+    here unreadable — this reader required `description` and `continue`d past
+    everything else, silently, without even a `bySource` row to say a source had
+    been read and had contributed nothing.
+
+    Measured on the DeltaPrime run: 57 p2 invariants, 55 carrying a
+    hand-authored Solidity expression through the documented
+    prepare -> author -> apply cycle (`prepare` confirmed "55 already carry
+    one"), and consolidation reported 0 of them. `invariant_suite` then encoded
+    1 of 126 properties and every generated harness was a scaffold. The whole
+    p2 authoring flow that exists to raise the encoded fraction was disconnected
+    from the only consumer that encodes. (#3758)
+    """
+    return _text(entry.get("description")) or _text(entry.get("statement"))
+
+
 def from_p2_invariants(data: object) -> list[Candidate]:
     """p2 ``invariants.json`` — family-keyed lists, so there is no ``invariants`` key."""
     out: list[Candidate] = []
@@ -239,7 +263,11 @@ def from_p2_invariants(data: object) -> list[Candidate]:
         return out
     for family in ("accounting", "authorization", "lifecycle", "economic"):
         for e in _entries(data, family):
-            desc = _text(e.get("description"))
+            # An entry with no expression is still a candidate: it consolidates
+            # as descriptive-only and is counted in `noExpressionAuthored`,
+            # which is the closable-gap number an auditor acts on. Dropping it
+            # would under-report the gap rather than close it.
+            desc = _invariant_text(e)
             if not desc:
                 continue
             out.append(Candidate(

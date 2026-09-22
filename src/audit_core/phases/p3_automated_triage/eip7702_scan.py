@@ -5,9 +5,11 @@ contract) while keeping its address and nonce. That breaks two assumptions
 contracts have relied on for years and adds a couple of fresh ones:
 
 * "is this address an EOA?" checks — ``tx.origin == msg.sender``,
-  ``extcodesize(a) == 0``, ``a.code.length == 0``, ``isContract(a)`` — no
+  ``extcodesize(a) == 0``, ``a.code.length == 0``, ``!isContract(a)`` — no
   longer distinguish humans from contracts, because a 7702 EOA has code and can
-  re-enter or make arbitrary calls;
+  re-enter or make arbitrary calls. Only that *no-code* polarity is a 7702
+  hazard: ``require(isContract(impl))`` and friends are code-existence sanity
+  checks, which 7702 leaves intact (#3712);
 * a delegation target is shared storage: re-delegating an EOA to a new
   implementation reuses the same storage slots, so a target that writes fixed
   (non-namespaced) slots collides with whatever the previous delegate stored;
@@ -28,15 +30,128 @@ from audit_core.phases.p3_automated_triage.p3_facts import (
     func_bodies as _func_bodies,
 )
 
+from ._solparse import brace_end as _brace_end
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
 # Classic "is this an EOA" idioms — all broken by 7702.
 _TXORIGIN_RE = re.compile(r"tx\.origin\s*==\s*msg\.sender")
 _EXTCODESIZE_RE = re.compile(r"\bextcodesize\s*\(")
-_CODELEN_RE = re.compile(r"\.code\.length\s*==\s*0|\.code\.length\s*>\s*0"
-                         r"|0\s*==\s*\w+\.code\.length")
+_CODELEN_RE = re.compile(r"\.code\.length\b")
 _ISCONTRACT_RE = re.compile(r"\bisContract\s*\(")
+
+# -- polarity ---------------------------------------------------------------
+# Only the *no-code* sense of a code test is the 7702 hazard. A 7702 account has
+# code, so it defeats a check concluding "this address has no code, therefore it
+# is a plain EOA". The opposite direction — `require(isContract(impl))`,
+# `require(size > 0)`, `if (!isContract(x)) revert` — is a code-*existence*
+# sanity check on a config/implementation address. 7702 does not break it, and
+# these matched it: bare `\bisContract\s*\(` and `\bextcodesize\s*\(` token
+# regexes with no polarity test, and a `_CODELEN_RE` that spelled out `> 0`
+# alongside `== 0`. Every stock `Address.isContract` existence check — OZ
+# ERC1967 `_setImplementation`, the EIP-2535 `enforceHasContractCode`, any
+# `require(Address.isContract(pool))` — drew a medium `broken-eoa-check` whose
+# rationale asserted two things that were false of it: that the check proves the
+# address is a plain EOA, and that the address is the caller. The same polarity
+# rule is already enforced in the two sibling detectors that read these idioms —
+# `encoding_scan._codesize_blocks` (#2628) and p1 `EVM_EXTCODESIZE_CHECK`
+# (#3136); this module was the third copy and was missed. (#3712)
+_QUAL = r"[\w.]*"  # `Address.` / `AddressUpgradeable.` before `isContract`
+# The code test concludes "no code" (the EOA idiom).
+_NO_CODE_RE = re.compile(
+    r"(?:\bextcodesize\s*\([^)]*\)|\.\s*code\s*\.\s*length)\s*(?:==|<=)\s*0"
+    r"|(?:\bextcodesize\s*\([^)]*\)|\.\s*code\s*\.\s*length)\s*<\s*1"
+    r"|0\s*(?:==|>=)\s*(?:\bextcodesize\s*\(|\w+\s*\.\s*code\s*\.\s*length)"
+    rf"|!\s*{_QUAL}\bisContract\s*\("
+    rf"|\b{_QUAL}isContract\s*\([^)]*\)\s*==\s*false")
+# The code test concludes "has code" (an existence check, not a 7702 hazard).
+_HAS_CODE_RE = re.compile(
+    r"(?:\bextcodesize\s*\([^)]*\)|\.\s*code\s*\.\s*length)\s*(?:>|!=|>=)\s*\d"
+    r"|0\s*(?:<|!=)\s*(?:\bextcodesize\s*\(|\w+\s*\.\s*code\s*\.\s*length)"
+    rf"|(?<![!\w.]){_QUAL}\bisContract\s*\(")
+# The size is routinely captured first and compared later — the canonical
+# assembly gate is `size := extcodesize(x)` on one line and `require(size == 0)`
+# (or `> 0`) on the next, which is exactly `DiamondStorageLib.enforceHasContractCode`.
+_CAPTURE_RE = re.compile(r"(\w+)\s*(?::=|=)(?!=)\s*[^;]*$")
+_STMT_BOUNDARY = ";{}"
+# `if (<code test>) revert` / `require(false)` asserts the *negation* of the
+# test, so `if (!isContract(x)) revert NotAContract(x)` is an existence check
+# spelled in custom-error style — the same conclusion as
+# `require(isContract(x))`, and the form DeltaPrime's Pool.sol uses.
+_IF_RE = re.compile(r"\bif\s*\(")
+_REVERTS_RE = re.compile(r"\brevert\b|\brequire\s*\(\s*false\b")
+
+
+def _downstream(text: str, var: str, rx: re.Pattern[str]) -> bool:
+    """Whether *var* is later compared in the sense *rx* describes."""
+    body = rf"\b{re.escape(var)}\b"
+    if rx is _NO_CODE_RE:
+        pat = (rf"{body}\s*(?:==|<=)\s*0|{body}\s*<\s*1"
+               rf"|0\s*(?:==|>=)\s*{body}|!\s*{body}\b")
+    else:
+        pat = (rf"{body}\s*(?:>|!=|>=)\s*\d|0\s*(?:<|!=)\s*{body}")
+    return re.search(pat, text) is not None
+
+
+def _if_inverts(text: str, start: int, pos: int) -> bool:
+    """Whether the code test at *pos* sits in an `if (...) revert` consequent.
+
+    Such an `if` asserts the *opposite* of its condition, so it flips the
+    polarity of the test inside it. (#3712)
+    """
+    m = _IF_RE.search(text, start, pos)
+    if m is None:
+        return False
+    depth, j = 0, m.end() - 1
+    while j < len(text):  # walk to the `)` closing the if-condition
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    else:
+        return False
+    tail = text[j + 1:]
+    brace = tail.find("{")
+    semi = tail.find(";")
+    if brace != -1 and (semi == -1 or brace < semi) and not tail[:brace].strip():
+        end = _brace_end(tail, brace)
+        consequent = tail[brace:end if end != -1 else len(tail)]
+    else:
+        consequent = tail[:semi + 1] if semi != -1 else tail[:120]
+    return _REVERTS_RE.search(consequent) is not None
+
+
+def _asserts_no_code(text: str, pos: int) -> bool:
+    """Whether the code test at *pos* concludes the address has NO code.
+
+    That is the only sense EIP-7702 breaks. Requires positive evidence: a test
+    whose polarity cannot be established is not reported, because the finding's
+    rationale makes a claim about the code that we would not have evidence
+    for. (#3712)
+    """
+    start = max((text.rfind(c, 0, pos) for c in _STMT_BOUNDARY), default=-1) + 1
+    end = min((e for e in (text.find(c, pos) for c in _STMT_BOUNDARY) if e != -1),
+              default=len(text))
+    stmt = text[start:end + 1]
+    if _NO_CODE_RE.search(stmt):
+        polarity = True
+    elif _HAS_CODE_RE.search(stmt):
+        polarity = False
+    else:
+        cap = _CAPTURE_RE.search(text[start:pos])
+        if cap is None:
+            return False
+        rest = text[end:]
+        if _downstream(rest, cap.group(1), _NO_CODE_RE):
+            polarity = True
+        elif _downstream(rest, cap.group(1), _HAS_CODE_RE):
+            polarity = False
+        else:
+            return False
+    return polarity != _if_inverts(text, start, pos)
 
 # 7702 / delegation scope markers. Gate on a *real* 7702 signal only. Bare
 # `delegate`/`authorize` are ordinary voting / access-control / upgradeable
@@ -166,21 +281,30 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
         is_delegation = bool(_DELEGATION_RE.search(text))
 
         # 1. Broken is-EOA checks (all four idioms).
-        for rx, label in (
-            (_TXORIGIN_RE, "tx.origin == msg.sender"),
-            (_EXTCODESIZE_RE, "extcodesize(a)"),
-            (_CODELEN_RE, "a.code.length == 0"),
-            (_ISCONTRACT_RE, "isContract(a)"),
+        #
+        # Take the first match whose polarity is the no-code sense, not simply
+        # the first match. Under the old `rx.search`, one affirmative existence
+        # check early in a file both produced a false positive *and* hid every
+        # genuine EOA gate below it — DeltaPrime's Pool.sol reported the
+        # `require(isContract(ratesCalculator_))` on its init args and masked
+        # the `!isContract` sites 40 lines further down. One finding per idiom
+        # per file is kept; only which match wins changes. (#3712)
+        for rx, label, polar in (
+            (_TXORIGIN_RE, "tx.origin == msg.sender", False),
+            (_EXTCODESIZE_RE, "extcodesize(a) == 0", True),
+            (_CODELEN_RE, "a.code.length == 0", True),
+            (_ISCONTRACT_RE, "!isContract(a)", True),
         ):
-            m = rx.search(text)
+            m = next((h for h in rx.finditer(text)
+                      if not polar or _asserts_no_code(text, h.start())), None)
             if m:
                 issues.append(Eip7702Issue(
                     "broken-eoa-check", path, _line_of(text, m.start()),
                     m.group(0).strip()[:80],
-                    f"`{label}` used to distinguish an EOA from a contract; an "
-                    "EIP-7702 account has code and still reports as a direct "
-                    "caller, so this check no longer proves the caller is a "
-                    "plain EOA (and such accounts can re-enter or make calls)"))
+                    f"`{label}` used to prove an address is a plain EOA; an "
+                    "EIP-7702 account has code, so this check no longer holds "
+                    "for a delegated EOA (and such an account can re-enter or "
+                    "make arbitrary calls)"))
 
         # 4. ERC-7914 standing native-ETH allowance on a 7702-delegated EOA.
         if _ERC7914_RE.search(text):

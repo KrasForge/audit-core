@@ -45,6 +45,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core.models import InvariantSuite, InvariantSuiteFile
+from audit_core.phases.p5_dynamic_analysis._sol_lower import (
+    is_assertion_call,
+    lower_assertion_call,
+)
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME as TEST_SHIM_FILE,
 )
@@ -242,11 +246,10 @@ def _balanced(text: str) -> bool:
     return depth == 0
 
 
-#: ``assert(<predicate>);`` — a *statement* wrapping the predicate an auditor
-#: actually meant. Unwrapping recovers the predicate, which matters because a
-#: predicate becomes a fuzzer-driven ``invariant_`` while a statement can only
-#: become a ``test_`` that runs once.
-_ASSERT_WRAP_RE = re.compile(r"^assert\s*\((?P<pred>.*)\)\s*;?$", re.DOTALL)
+#: A Solidity STATEMENT keyword in leading position. `\b` matters: `for_(…)` is
+#: an identifier, and an existing test pins that it stays an expression.
+_STMT_KEYWORD_RE = re.compile(
+    r"^(?:for|while|if|do|try|unchecked|return|revert|emit)\b|^\{")
 
 
 def normalise_property(expr: str) -> tuple[str, str]:
@@ -265,13 +268,28 @@ def normalise_property(expr: str) -> tuple[str, str]:
     a predicate is checked by all three engines and driven by the fuzzer. (#3312)
     """
     text = expr.strip()
+    # A leading statement keyword settles it before anything else looks at the
+    # shape. `for (uint256 i = …; …; …) { … } assertTrue(…)` has no top-level
+    # `;` (the loop header's are inside parens, the body's inside braces) and
+    # does not end in `;` or `}`, so it read as an EXPRESSION and was emitted as
+    # `return for (uint256 i = …` in the Echidna file and `assert(for (…` in the
+    # Halmos file. Both are parse errors, and solc aborts at parse, so they were
+    # the only three diagnostics the whole suite ever got to report. (#3764)
+    if _STMT_KEYWORD_RE.match(text):
+        return text, "scenario"
     if len(_statements(text)) > 1:
         return text, "scenario"
-    m = _ASSERT_WRAP_RE.match(text)
-    if m:
-        pred = m.group("pred").strip()
-        if pred and _balanced(pred):
-            return pred, "expression"
+    # An already-asserted expression, in every spelling forge-std offers rather
+    # than only `assert(`. Recovering the predicate keeps it fuzzer-driven and
+    # keeps Echidna and Halmos able to take it; wrapping it a second time was a
+    # type error in all three files. (#3763)
+    lowered = lower_assertion_call(text)
+    if lowered and _balanced(lowered):
+        return lowered, "expression"
+    # Recognised as an assertion but not reducible to a predicate
+    # (`assertApproxEqAbs`): emit it as the statement it already is.
+    if is_assertion_call(text):
+        return text, "scenario"
     if text.endswith((";", "}")):
         return text, "scenario"
     return text, "expression"
@@ -993,6 +1011,10 @@ def property_type_names(p: Property) -> set[str]:
     names = {m.group(1) for m in _NAMED_TYPE_RE.finditer(p.expression)}
     for b in p.binders:
         head = b.rsplit(" ", 1)[0] if b else ""
+        # `IBridge.ReceiveTokensParams` needs `IBridge` imported, not the dotted
+        # string -- which resolves to no file, so no import was emitted at all
+        # and the declaration died at "Identifier not found". (#3765)
+        head = head.split(".", 1)[0]
         if head[:1].isupper():
             names.add(head)
     return names
@@ -1224,7 +1246,10 @@ def _statements(expr: str) -> list[str]:
             start = i + 1
     tail = expr[start:].strip()
     if tail:
-        out.append(tail if tail.endswith(";") else tail + ";")
+        # A tail that already closes a BLOCK (`for (…) { … }`) is a complete
+        # statement. Appending `;` to it emitted `} };`, and Solidity has no
+        # empty statement, so the whole file failed to parse. (#3764)
+        out.append(tail if tail.endswith((";", "}")) else tail + ";")
     return out
 
 
@@ -1316,9 +1341,15 @@ def _extra_import_lines(paths: Sequence[object]) -> str:
 def render_foundry(
     props: Sequence[Property], target_type: str, pragma: str,
     *, target_import: str = "", std_invariant: bool = True,
+    target_interface: bool = True,
     extra_imports: Sequence[object] = (),
 ) -> str:
-    """The stateful Foundry baseline, abstract over the fixture's deployment."""
+    """The stateful Foundry baseline, abstract over the fixture's deployment.
+
+    *target_interface* says whether the ``StdInvariant`` in scope declares
+    ``targetInterface``; see :func:`has_target_interface` for why the
+    registration needs it.
+    """
     body = "\n\n".join(_check_function(p) for p in props)
     bindings = render_bindings(*_all_bindings(props))
     # Two independent reasons the real forge-std may be unusable, and they
@@ -1343,6 +1374,49 @@ def render_foundry(
         )
         test_import_line = _named_import("forge-std/Test.sol", "Test")
     register = "        targetContract(address(target));\n"
+    if target_interface and not needs_shim(pragma):
+        # `targetContract` alone registers an ADDRESS, and Foundry resolves that
+        # address to the artifact whose DEPLOYED bytecode is at it. On any
+        # upgradeable target the fixture returns a PROXY -- the only correct way
+        # to deploy one, since a bare implementation has `_disableInitializers()`
+        # in its constructor -- and the bytecode there is the proxy's, whose ABI
+        # is a constructor and a fallback and nothing callable. So the campaign
+        # died with "failed to set up invariant testing environment: No contracts
+        # to fuzz." on EVERY `invariant_*`, which reads as a harness problem
+        # rather than as the total coverage loss it is: narrowing to the `test_*`
+        # half then gives a green run whose stateful half never made a call.
+        # `targetInterface` registers the implementation ABI at that address,
+        # which is what StdInvariant provides it for. It is additive -- a
+        # directly deployed target keeps the `targetContract` registration and
+        # is fuzzed exactly as before. (#3861)
+        register += (
+            f'        string[] memory _targetAbi = new string[](1);\n'
+            f'        _targetAbi[0] = "{_sol_string(target_type)}";\n'
+            "        targetInterface(FuzzInterface(address(target), _targetAbi));\n"
+        )
+    elif needs_shim(pragma):
+        # Below 0.8 the shim cannot carry `targetInterface`: returning
+        # `FuzzInterface[]` needs a nested dynamic struct array, which solc 0.6
+        # rejects even under ABIEncoderV2 (the same limit that costs
+        # `targetSelector` its selector list). Say so where the reader is,
+        # rather than leaving a proxy fixture to fail as "No contracts to
+        # fuzz." with no explanation. (#3861)
+        register = (
+            "        // If _deployTarget() returns a PROXY, this registration finds no\n"
+            "        // callable ABI at that address (Foundry resolves it from the\n"
+            "        // deployed bytecode) and the campaign reports \"No contracts to\n"
+            "        // fuzz.\" `targetInterface` is the fix and is not expressible\n"
+            "        // below 0.8, so target the implementation from your binding.\n"
+        ) + register
+    proxy_note = (
+        "///      Returning a PROXY is fine and expected: setUp registers the\n"
+        f"///      {target_type} ABI at the fixture's address as well as the\n"
+        "///      address itself, so the campaign has functions to call either way."
+        if target_interface and not needs_shim(pragma) else
+        "///      NOTE: if your fixture returns a PROXY, see the comment in setUp --\n"
+        "///      this pragma cannot express the interface registration that makes a\n"
+        "///      proxy fuzzable, so point the campaign at the implementation."
+    )
     handler_decl, handler_hook, handler_bind, handler_import = _handler_parts(props)
     return f"""// SPDX-License-Identifier: MIT
 // Generated by audit-core from invariants-consolidated.json. Do not hand-edit:
@@ -1361,6 +1435,7 @@ pragma solidity {pragma};
 ///      Deployment is deliberately NOT generated: it is the expensive half and
 ///      the half a generator cannot guess. Nothing here is stubbed, so a suite
 ///      that compiles is a suite that asserts.
+{proxy_note}
 abstract contract ConsolidatedInvariants is {inherit} {{
     {target_type} internal target;
 {handler_decl}{bindings}
@@ -1685,6 +1760,57 @@ def _under(path: Path, root: Path) -> bool:
     return True
 
 
+#: A type declared INSIDE a contract/interface: `struct X {`, `enum X {`. Indented
+#: on purpose -- a FILE-level struct is already in scope wherever the file is
+#: imported and must not be qualified.
+_NESTED_TYPE_TMPL = r"^[ \t]+(?:struct|enum)\s+{}\b"
+
+
+def qualify_nested_type(repo: Path, type_name: str) -> str:
+    """``ReceiveTokensParams`` → ``IBridge.ReceiveTokensParams``, or ``""``.
+
+    A struct declared inside an interface is in scope *unqualified* for that
+    interface and everything inheriting it, so ``Bridge.sol`` writes
+    ``function receiveTokens(ReceiveTokensParams calldata …)`` and the signature
+    reader copies that spelling out verbatim. The harness does not inherit
+    ``IBridge``, so the copied spelling is ``Identifier not found or not
+    unique`` and the whole file is rolled back. Qualifying it with the
+    declaring container is the spelling that is legal from outside. (#3765)
+
+    Returns ``""`` when the name is already qualified, is a top-level type
+    (contract/interface/library, or a file-level struct), or is not found --
+    every one of those is already legal as written.
+    """
+    if not type_name or "." in type_name or not type_name[:1].isupper():
+        return ""
+    if find_type_source(repo, type_name) is not None:
+        return ""
+    pattern = re.compile(
+        _NESTED_TYPE_TMPL.format(re.escape(type_name)), re.MULTILINE)
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in sorted(filenames):
+            if not name.endswith(".sol"):
+                continue
+            try:
+                text = (Path(dirpath) / name).read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            m = pattern.search(text)
+            if m is None:
+                continue
+            # The enclosing container is the last contract/interface/library
+            # declared before the struct.
+            owners = [
+                d.group(1) for d in _CONTRACT_DECL_RE.finditer(text)
+                if d.start() < m.start()
+            ]
+            if owners:
+                return f"{owners[-1]}.{type_name}"
+    return ""
+
+
 def _declaring_files(repo: Path, type_name: str) -> list[Path]:
     """Every ``.sol`` under *repo* declaring *type_name*, in walk order."""
     if not type_name:
@@ -1763,6 +1889,37 @@ def has_std_invariant(repo: Path) -> bool:
         (repo / lib / "forge-std" / "src" / "StdInvariant.sol").is_file()
         for lib in ("lib", "node_modules")
     )
+
+
+#: How ``StdInvariant`` declares the address-plus-artifact registration. Present
+#: in a modern forge-std, absent from the old ones a pre-0.8.13 tree has to pin.
+_TARGET_INTERFACE_RE = re.compile(r"function\s+targetInterface\s*\(")
+
+
+def has_target_interface(repo: Path) -> bool:
+    """Whether this repo's ``StdInvariant`` declares ``targetInterface``.
+
+    The generated suite needs it to register the implementation ABI at a proxy
+    address (#3861), and it arrived in forge-std later than ``StdInvariant.sol``
+    itself, so file presence is not enough — a repo pinning an old forge-std to
+    keep a pre-0.8.13 pragma compiling has the file and not the function, and
+    emitting the call there costs the whole build rather than one property.
+
+    Mirrors :func:`has_std_invariant` deliberately: same two library roots, same
+    "absent means no" direction, so the two cannot disagree about which
+    forge-std the harness is compiled against.
+    """
+    for lib in ("lib", "node_modules"):
+        source = repo / lib / "forge-std" / "src" / "StdInvariant.sol"
+        if not source.is_file():
+            continue
+        try:
+            text = source.read_text(errors="replace")
+        except OSError:
+            continue
+        if _TARGET_INTERFACE_RE.search(text):
+            return True
+    return False
 
 
 #: A member called on ``target``, in an expression or a ghost accessor.
@@ -1989,6 +2146,62 @@ def infer_target_from_members(repo: Path, props: Sequence[Property]) -> str:
     return max(owners, key=lambda k: owners[k]) if owners else ""
 
 
+def target_members_called(props: Sequence[Property]) -> set[str]:
+    """Every distinct member the properties call through ``target``. Pure."""
+    out: set[str] = set()
+    for p in props:
+        probe = p.expression + "\n" + "\n".join(p.accessors)
+        out |= set(_TARGET_MEMBER_RE.findall(probe))
+    return out
+
+
+def member_support(repo: Path, props: Sequence[Property], contract: str) -> int:
+    """How many of the called ``target.<member>`` names *contract* exposes.
+
+    Counts inherited members too (``contract_family``), so a contract that gets
+    ``hasRole`` from a base is not scored as if it lacked it. The closure is a
+    lower bound, which is fine here: this is only ever used to COMPARE two
+    candidates, and both are scored the same way.
+    """
+    wanted = target_members_called(props)
+    if not contract or not wanted:
+        return 0
+    have: set[str] = set()
+    for name in contract_family(repo, contract) or {contract}:
+        have |= set(public_members(repo, name))
+    return len(wanted & have)
+
+
+def resolve_target_type(
+    repo: Path, entries: Sequence[Mapping], props: Sequence[Property],
+) -> str:
+    """The type to declare ``target`` as, arbitrating locus against members.
+
+    :func:`infer_target_type` reads the type off the first encoded entry whose
+    ``locus`` is a bare contract name, and that is a single vote. On the
+    Whitechain bridge exactly ONE of 64 encoded entries carried a type-shaped
+    locus -- a generic ERC-20 supply property whose locus was the VENDORED
+    ``ERC20Upgradeable`` base -- while the other 63 called ``gasAccumulated()``,
+    ``receiveTokens()``, ``usedHashes()`` and ``dailyLimits()``, every one of
+    them a ``Bridge`` member. Locus-first won unconditionally, so the harness
+    declared ``ERC20Upgradeable internal target`` and could not type-check
+    against its own properties no matter what fixture was supplied. The
+    member-derived inference already existed and already answered ``Bridge``;
+    it was only ever reached when the locus path returned nothing. (#3762)
+
+    So the locus still decides, except when the members disagree AND the
+    member-derived candidate actually exposes more of what the properties call.
+    A single-contract target, where both paths agree, is unchanged.
+    """
+    locus = infer_target_type(entries, props)
+    from_members = infer_target_from_members(repo, props)
+    if not locus or not from_members or locus == from_members:
+        return locus or from_members
+    if member_support(repo, props, locus) >= member_support(repo, props, from_members):
+        return locus
+    return from_members
+
+
 def gate_entries(
     entries: Sequence[Mapping], discharge: Mapping | None,
 ) -> tuple[list[Mapping], DischargeGate]:
@@ -2013,6 +2226,7 @@ def build(
     pragma: str = "^0.8.0",
     target_import: str = "",
     std_invariant: bool = True,
+    target_interface: bool = True,
     members: Sequence[str] = (),
     extra_imports: Sequence[object] = (),
     exclude_ids: frozenset[str] = frozenset(),
@@ -2023,6 +2237,7 @@ def build(
     instance_map: Mapping[str, str] | None = None,
     foreign_accessors: Mapping[str, str] | None = None,
     emit_binding: bool = True,
+    binding_path: str = "",
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
@@ -2035,6 +2250,11 @@ def build(
     *discharge* is an ``invariant-discharge.json`` payload. A property it
     classified degenerate is never encoded, and a contingent one is encoded
     first; without it the pool is unchanged. (#3369)
+
+    *binding_path* is where the caller found an existing runnable binding, and
+    is reported rather than acted on: it is what lets the artefact say the
+    suite is bound *by this file*, and warn when that file is one the generator
+    owns and would overwrite. (#3874)
     """
     # A caller-supplied `target_type` reached the emitter as a Solidity type
     # name with NO validation that it names a declared contract, so
@@ -2132,7 +2352,8 @@ def build(
     sources: dict[str, str] = {
         FOUNDRY_FILE: render_foundry(
             props, target, pragma, target_import=target_import,
-            std_invariant=std_invariant, extra_imports=extra),
+            std_invariant=std_invariant, target_interface=target_interface,
+            extra_imports=extra),
     }
     # `forge test` instantiates nothing abstract, so without a concrete
     # subclass the whole suite is unrun while the artefact says it built.
@@ -2175,6 +2396,13 @@ def build(
         for p in props
         if not p.is_scenario and vacuity_guard(p.expression)
     ]
+    # The binding is honoured wherever it lives, but living in the generator's
+    # own filename is a durability risk worth naming: the moment that file stops
+    # binding the suite — reverted, half-edited, restored from the stub — this
+    # generator owns the name again and writes over it. Saying so is the half
+    # that lets an auditor keep the fixture somewhere audit-core will not
+    # reclaim, instead of finding out from a diff. (#3874)
+    owned_binding = bool(binding_path) and Path(binding_path).name == BOUND_FILE
     return InvariantSuite(
         status="generated",
         consolidatedTotal=len(entries),
@@ -2192,6 +2420,15 @@ def build(
         vacuityGuards=guards,
         pendingBinding=emit_binding,
         boundContract=BOUND_CONTRACT if emit_binding else "",
+        bindingPath=binding_path,
+        bindingOverwriteRisk=(
+            f"the binding lives in {binding_path}, a filename audit-core's "
+            f"`invariant-suite` generator OWNS: it is left alone only while it "
+            f"binds the suite runnably, and is rewritten to the reverting stub "
+            f"on the first run where it does not. Keep a copy under a name the "
+            f"generator does not emit"
+            if owned_binding else ""
+        ),
         # An unbound suite is instantiated by nothing, so `forge test` runs it
         # zero times. It compiled; it decided nothing. Those are different
         # claims and only `buildVerified` was ever reported. (#3705)
@@ -2218,11 +2455,37 @@ def build(
                 f"suite with no concrete subclass is instantiated by nothing "
                 f"and reads exactly like a clean one"
                 if emit_binding else
-                ". A concrete binding already exists in the test tree, so the "
-                "suite runs against your fixture"
+                ". A concrete binding already exists in the test tree"
+                + (f" ({binding_path})" if binding_path else "")
+                + ", so the suite runs against your fixture"
+                + (f". NOTE: {binding_path} is a filename this generator owns "
+                   f"and will rewrite to the reverting stub on the first run "
+                   f"where it no longer binds the suite, so keep a copy under "
+                   f"a name audit-core does not emit" if owned_binding else "")
             )
         ),
     ), sources
+
+
+def binding_note(result: InvariantSuite) -> str:
+    """The one sentence saying whether the shipped properties actually RUN.
+
+    Read off the result's own binding fields so it cannot drift from
+    ``bindingPath`` / ``decided``, and appended by the compile-isolation
+    branch, which replaces ``notes`` wholesale and therefore used to discard
+    the binding prose ``build`` had put there. On any target holding a
+    hand-authored expression that does not compile, isolation runs on EVERY
+    run, so that loss was permanent rather than occasional. (#3874)
+    """
+    if result.bindingPath:
+        note = (f" The suite is bound by {result.bindingPath}, so these "
+                f"properties run against that fixture.")
+        if result.bindingOverwriteRisk:
+            note += f" NOTE: {result.bindingOverwriteRisk}."
+        return note
+    return (f" The suite is NOT RUN: nothing in the test tree binds "
+            f"{FOUNDRY_CONTRACT} concretely, so `forge test` instantiates it "
+            f"never, and these properties are unrun rather than passing.")
 
 
 def _skip_kinds(skipped: Sequence[Mapping]) -> dict[str, int]:
@@ -2497,25 +2760,69 @@ def binds_suite_concretely(text: str) -> bool:
     return bool(_CONCRETE_BINDING_RE.search(_strip_comments(text)))
 
 
-def has_concrete_binding(repo: Path) -> bool:
-    """Whether the tree already binds the generated suite by hand. (#3705)
+def binds_suite_runnably(text: str) -> bool:
+    """Whether *text* holds a concrete binding that will actually DEPLOY.
+
+    Two conditions, and the second is the one that used to be asked by
+    filename. A binding is runnable when it is concrete (:func:`
+    binds_suite_concretely`) **and** it is not still the generated stub, whose
+    ``_deployTarget()`` reverts with :data:`BIND_REVERT`. The revert string is
+    the stub's own signature: it is emitted by :func:`render_bound` and by
+    nothing else, and implementing the hook is exactly the edit that removes it.
+
+    ``has_concrete_binding`` asked the second question as ``name ==
+    BOUND_FILE``, i.e. it refused to look inside the generator's own filename at
+    all. The intent was right — reading its own reverting stub back as "the
+    auditor already bound this" is the #3372 inversion — but a filename cannot
+    tell a stub from the fixture that replaced it. So an auditor who did what
+    the stub's header tells them to do, and implemented ``_deployTarget()`` in
+    place, got the worst of both: the binding was invisible, so the next run
+    **overwrote their fixture with the reverting stub again**, and the artefact
+    reported ``pendingBinding: true`` / ``decided: false`` over 24 properties
+    that compiled and ran. (#3874)
+
+    ``invariant_kill_rate._binder_paths`` already split implemented from
+    unimplemented binders this way, on this same sentinel, which is why the
+    kill-rate lane could see a binding this one could not. One predicate now,
+    for the same reason :func:`binds_suite_concretely` is one.
+    """
+    return binds_suite_concretely(text) and BIND_REVERT not in text
+
+
+def find_concrete_binding(repo: Path) -> Path | None:
+    """The file that binds the generated suite runnably, or ``None``. (#3705)
 
     Emitting the reverting stub over a fixture the auditor has already written
     would take a green suite red, which is the exact inversion of the point.
+
+    A binder that is NOT in the generator-owned filename wins, so that a tree
+    holding both reports the one audit-core will never overwrite. Returning the
+    path rather than a bool is what lets the caller say *which* file bound the
+    suite, and warn when that file is one audit-core owns. (#3874)
     """
+    owned: Path | None = None
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-        for name in filenames:
-            if not name.endswith(".sol") or name == BOUND_FILE:
+        for name in sorted(filenames):
+            if not name.endswith(".sol"):
                 continue
+            path = Path(dirpath) / name
             try:
-                text = (Path(dirpath) / name).read_text(
-                    encoding="utf-8", errors="replace")
+                text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if binds_suite_concretely(text):
-                return True
-    return False
+            if not binds_suite_runnably(text):
+                continue
+            if name == BOUND_FILE:
+                owned = owned or path
+                continue
+            return path
+    return owned
+
+
+def has_concrete_binding(repo: Path) -> bool:
+    """Whether the tree already binds the generated suite by hand. (#3705)"""
+    return find_concrete_binding(repo) is not None
 
 
 def _target_sources(repo: Path) -> list[tuple[str, str]]:
@@ -2586,9 +2893,10 @@ def run_invariant_suite(
     instances = instance_types(target_sources)
     props, _skipped = encodable(entries, instance_map=instances)
     # Locus first (a p2/p5 entry names its contract), then the members the
-    # properties actually call — a finding-derived property has no locus.
-    inferred = (target_type or infer_target_type(entries, props)
-                or infer_target_from_members(repo, props))
+    # properties actually call — a finding-derived property has no locus. The
+    # two are ARBITRATED rather than ordered: one entry's locus used to outvote
+    # 63 expressions calling members that type does not have. (#3762)
+    inferred = target_type or resolve_target_type(repo, entries, props)
 
     # The harness shares a compilation unit with the CONTRACT UNDER TEST, so its
     # pragma comes from that contract's own source — the rule the sibling
@@ -2665,18 +2973,33 @@ def run_invariant_suite(
 
     # A binding somebody already wrote wins: emitting a second, reverting one
     # would turn a working suite red. (#3705)
-    emit_binding = not has_concrete_binding(repo)
+    binder = find_concrete_binding(repo)
+    emit_binding = binder is None
+    binding_path = ""
+    if binder is not None:
+        with contextlib.suppress(ValueError):
+            binder = binder.relative_to(repo)
+        binding_path = str(binder)
+        log(PHASE, f"the suite is already bound by {binding_path}, so the "
+                   f"reverting stub is not emitted")
+
+    # The generated StdInvariant shim declares `targetInterface` itself, so the
+    # only StdInvariant that cannot express it is a REAL forge-std predating it.
+    # (#3861)
+    std_invariant = has_std_invariant(repo)
+    target_interface = has_target_interface(repo) if std_invariant else True
 
     def _make(exclude: frozenset[str]) -> tuple[InvariantSuite, dict[str, str]]:
         suite, srcs = build(
             consolidated, target_type=inferred, pragma=pragma,
-            target_import=target_import, std_invariant=has_std_invariant(repo),
+            target_import=target_import, std_invariant=std_invariant,
+            target_interface=target_interface,
             members=members, extra_imports=extra_imports,
             exclude_ids=exclude | frozenset(cross_pragma),
             type_hints=type_hints, ghost_hints=ghost_hints, discharge=discharge,
             declared_types=declared, instance_map=instances,
             foreign_accessors=foreign,
-            emit_binding=emit_binding,
+            emit_binding=emit_binding, binding_path=binding_path,
         )
         suite.skipped = list(suite.skipped) + [
             {"id": pid, "reason": f"dropped: {why}", "evidence": ""}
@@ -2748,8 +3071,21 @@ def run_invariant_suite(
             # ship the rest. (#3312)
             log(PHASE, f"harness did not compile ({error}); isolating the "
                        f"property/properties responsible")
+            # The ids `build` ACTUALLY EMITTED, not the pre-pass `props`. The
+            # pre-pass calls `encodable` without `members`/`type_hints`, so it
+            # encodes strictly fewer properties than `build` does -- and an id
+            # missing from this list can never be put in `exclude`, so it is in
+            # every candidate subset the search tries. One such property that
+            # does not compile therefore fails every build, the search finds no
+            # good subset at all, and the whole suite is quarantined: exactly
+            # the all-or-nothing outcome the isolation pass exists to prevent.
+            # On the Whitechain bridge that was 19 of 64 invisible to the search
+            # and 0 properties shipped. (#3766)
             result, sources, written, rejected = _isolate_compiling_subset(
-                repo, dest, _make, [p.id for p in props], log,
+                repo, dest, _make,
+                [str(p.get("id") or "") for p in result.properties] or
+                [p.id for p in props],
+                log,
             )
             if not sources:
                 _remove(written, dest)
@@ -2774,6 +3110,16 @@ def run_invariant_suite(
                 f"Dropping only the offenders keeps the rest of the suite, "
                 f"which an all-or-nothing rollback would have discarded."
             )
+            # This branch REPLACES `notes` wholesale, so the binding prose
+            # `build` put there is gone by the time anyone reads it -- and on a
+            # target where isolation runs every time (any suite with a
+            # hand-authored expression that does not compile) that is every
+            # run. The machine-readable fields survive because they live on the
+            # result, but an auditor reading `notes` alone was told which
+            # properties compiled and nothing about whether any of them RUN.
+            # Same source as `bindingPath`/`decided`, appended rather than
+            # re-derived. (#3874)
+            result.notes += binding_note(result)
             log(PHASE, f"shipped {result.encoded} property/properties, "
                        f"dropped {len(rejected)} that do not compile")
             return result

@@ -21,6 +21,7 @@ from audit_core.models import (
     PreviousAuditEntry,
     ScopeArtefact,
     ScopeDependency,
+    ScopeProject,
     TargetRepo,
 )
 from audit_core.phases.p0_scoping.prior_audits import (
@@ -231,8 +232,15 @@ def _is_soroban_project(repo: Path) -> bool:
 # (lib/), tests, mocks, and deploy scripts. Per methodology 0.5 §5.1 lib/ is
 # out of scope (it's picked up as dependencies, not in-scope source).
 _NON_SOURCE_DIRS = {
-    "lib", "test", "tests", "mock", "mocks", "script", "scripts",
+    "test", "tests", "mock", "mocks", "script", "scripts",
     "node_modules",
+    # Soldeer's vendored tree. `_PROJECT_SKIP_DIRS` has always treated it as
+    # vendored when hunting for a project root, but the file classifier did
+    # not, so the same directory was a dependency to one half of Phase 0 and
+    # audited source to the other — and it reached p3's filter-paths as
+    # neither. Kept OUT of `_ALWAYS_NON_SOURCE` so the relaxed pass can still
+    # rescue a project that really does keep its sources there. (#3741)
+    "dependencies",
 }
 
 
@@ -250,7 +258,12 @@ _BUILD_OUTPUT_DIRS = {"out", "cache", "artifacts", "typechain", "typechain-types
 #: ignore: the reported target keeps ALL of its audited source under `test/`,
 #: which is where its own contest README links. Excluding those names is right
 #: by default and wrong when they are the only place source exists. (#3498)
-_ALWAYS_NON_SOURCE = {"lib", "node_modules", "mock", "mocks"}
+_ALWAYS_NON_SOURCE = {"node_modules", "mock", "mocks"}
+
+# ``lib`` is a dependency convention only when it is directly under a build
+# root. Treating the word as globally reserved excluded first-party paths such
+# as ``src/lib/Math.sol``. ``libs`` follows the same root-level convention.
+_ROOT_DEPENDENCY_DIRS = frozenset({"lib", "libs"})
 
 #: An npm *scope* directory component: `@` followed by a package namespace.
 #: A bare `@` is not a scope, and a *file* whose name merely starts with `@`
@@ -285,22 +298,17 @@ def is_npm_scope_dir(name: str) -> bool:
     return bool(_NPM_SCOPE_RE.match(name))
 
 
-def _configured_source_dirs(repo: Path) -> list[str]:
-    """Source directories declared by foundry.toml / hardhat.config.*.
+#: Directory names a Solidity project conventionally keeps its own sources in,
+#: probed relative to each project root. Named once because
+#: `_configured_source_dirs` and `select_solidity_files` both need them and used
+#: to spell the tuple out separately — which is how the second list stayed
+#: anchored at the repo root while the first learned about nested roots.
+_CONVENTIONAL_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
-    Only globbing four hard-coded top-level names meant a monorepo or any custom
-    layout produced ``inScope: []`` while the framework probe still succeeded —
-    so the caller believed recon had worked, and every downstream ``if in_scope:``
-    silently fell back to whole-repo behaviour. (#2687)
 
-    The config is read at the *discovered* project root, and each declared
-    directory is returned relative to *repo*, so a nested project's `src`/
-    `sources` setting is honoured and the returned paths still resolve from the
-    repo the caller passed. (#3406)
-    """
+def _declared_source_dirs_at(root: Path) -> list[str]:
+    """Source directories a build config sitting *directly* in *root* declares."""
     dirs: list[str] = []
-    root, _ = find_project_root(repo)
-    prefix = project_root_rel(repo)
     toml = root / "foundry.toml"
     if toml.is_file():
         try:
@@ -319,11 +327,73 @@ def _configured_source_dirs(repo: Path) -> list[str]:
             continue
         for m in re.finditer(r"""sources\s*:\s*["'`]([^"'`]+)["'`]""", text):
             dirs.append(m.group(1).lstrip("./").rstrip("/"))
-    scoped = [f"{prefix}/{d}" if prefix else d for d in dirs]
-    return [d for d in dict.fromkeys(scoped) if d]
+    return dirs
 
 
-def _excluded_sol(rel: str, *, relaxed: bool = False) -> bool:
+def _configured_source_dirs(repo: Path) -> list[str]:
+    """Source directories declared by foundry.toml / hardhat.config.*.
+
+    Only globbing four hard-coded top-level names meant a monorepo or any custom
+    layout produced ``inScope: []`` while the framework probe still succeeded —
+    so the caller believed recon had worked, and every downstream ``if in_scope:``
+    silently fell back to whole-repo behaviour. (#2687)
+
+    The config is read at the *discovered* project root, and each declared
+    directory is returned relative to *repo*, so a nested project's `src`/
+    `sources` setting is honoured and the returned paths still resolve from the
+    repo the caller passed. (#3406)
+
+    EVERY project root is read, not just the one `find_project_root` elects.
+    #3406 deliberately unified the framework / dependency / source-dir probes
+    onto a single root, which is right for the "where do I build" question and
+    wrong for "what am I auditing": on a container of nine separately-deployed
+    Foundry projects it enumerated one root's `src` — one file of sixty-six —
+    and, because the enumeration was non-empty, the #2687 whole-repo fallback
+    below never fired and `degraded` stayed False at `completeness: 1.0`. The
+    sibling roots' sources were not out of scope; they were never looked at, and
+    nothing in the artefact said so. That is the container-root-reads-as-clean
+    failure of #3341 in a second code path. Each root also contributes its
+    conventional directory names *under its own prefix*, so a sibling project
+    that declares no `src` is still enumerated. (#3741)
+    """
+    dirs: list[str] = []
+    # `find_project_root`'s answer first, so a single-root repo builds exactly
+    # the list it always did and the fallback below is unreachable for it.
+    roots = [find_project_root(repo)[0], *project_roots(repo)]
+    seen_roots: set[Path] = set()
+    for root in roots:
+        if root in seen_roots:
+            continue
+        seen_roots.add(root)
+        try:
+            rel = root.relative_to(repo).as_posix()
+        except ValueError:
+            continue
+        prefix = "" if rel == "." else rel
+        declared = _declared_source_dirs_at(root)
+        # A nested root's conventional names are relative to IT. At the repo
+        # root they are added by `select_solidity_files` already, so they are
+        # not repeated here and the single-root list is unchanged.
+        if prefix:
+            declared = [*declared, *_CONVENTIONAL_SOURCE_DIRS]
+        dirs += [f"{prefix}/{d}" if prefix else d for d in declared]
+    return [d for d in dict.fromkeys(dirs) if d]
+
+
+def _under_root_dependency_dir(repo: Path, rel: str) -> bool:
+    """True when *rel* is directly below a project's ``lib/`` or ``libs/``."""
+    path = repo / rel
+    for root in [repo, *project_roots(repo)]:
+        try:
+            root_rel = path.relative_to(root)
+        except ValueError:
+            continue
+        if root_rel.parts and root_rel.parts[0].lower() in _ROOT_DEPENDENCY_DIRS:
+            return True
+    return False
+
+
+def _excluded_sol(repo: Path, rel: str, *, relaxed: bool = False) -> bool:
     """Whether *rel* is out of scope. *relaxed* keeps only the unambiguous names.
 
     The relaxed pass is the second chance a `test/`-rooted project gets: see
@@ -333,6 +403,8 @@ def _excluded_sol(rel: str, *, relaxed: bool = False) -> bool:
     parts = {p.lower() for p in components}
     non_source = _ALWAYS_NON_SOURCE if relaxed else _NON_SOURCE_DIRS
     if parts & non_source or parts & _BUILD_OUTPUT_DIRS:
+        return True
+    if _under_root_dependency_dir(repo, rel):
         return True
     # An npm scope is vendored whatever the layout, so it is excluded on the
     # relaxed pass too — the relaxed pass exists for a project whose own source
@@ -390,8 +462,7 @@ def select_solidity_files(
     output. Both halves are returned so the exclusion decision can be recorded
     in the artifact rather than discarded. (#2964)
     """
-    source_dirs = [*_configured_source_dirs(repo),
-                   "src", "contracts", "solidity", "protocol"]
+    source_dirs = [*_configured_source_dirs(repo), *_CONVENTIONAL_SOURCE_DIRS]
     files: list[str] = []
     excluded: list[str] = []
     seen: set[str] = set()
@@ -407,7 +478,7 @@ def select_solidity_files(
             if rel in seen:
                 continue
             seen.add(rel)
-            (excluded if _excluded_sol(rel) else files).append(rel)
+            (excluded if _excluded_sol(repo, rel) else files).append(rel)
 
     # Nothing under any configured or conventional directory: fall back to a
     # whole-repo walk so a nested layout is still discovered rather than
@@ -421,7 +492,7 @@ def select_solidity_files(
             if rel in seen:
                 continue
             seen.add(rel)
-            (excluded if _excluded_sol(rel) else files).append(rel)
+            (excluded if _excluded_sol(repo, rel) else files).append(rel)
 
     # Still nothing: re-walk with only the unambiguous exclusions. A project
     # whose canonical sources live under `test/` is not exotic, and the previous
@@ -436,7 +507,7 @@ def select_solidity_files(
                 rel = str(sol.relative_to(repo))
             except ValueError:
                 continue
-            if not _excluded_sol(rel, relaxed=True):
+            if not _excluded_sol(repo, rel, relaxed=True):
                 files.append(rel)
                 relaxed = True
         if relaxed and notes is not None:
@@ -476,20 +547,35 @@ def _excluded_prefixes(repo: Path) -> set[str]:
     for every file beneath them. (#2964)
     """
     out: set[str] = set()
-    names = sorted(_NON_SOURCE_DIRS | _BUILD_OUTPUT_DIRS)
-    # A top-level npm scope (`@openzeppelin/` committed beside `contracts/`) is
-    # the same case as `lib/`: never walked, so never enumerated, so without a
-    # prefix it reaches p3's filter-paths as if it were audited source. (#3697)
-    try:
-        names += [p.name for p in repo.iterdir()
-                  if p.is_dir() and is_npm_scope_dir(p.name)]
-    except OSError:
-        pass
-    for name in names:
-        if name == ".git":
+    # Every project root, not only the repo root. A container of sibling Foundry
+    # projects vendors under `<root>/lib` and `<root>/dependencies`, so a
+    # repo-root-only probe emitted no prefix at all and p3's slither
+    # `--filter-paths` was handed nothing to filter — the shape that let a
+    # hand-built `lib/` contribute 32% of one run's findings. (#3741)
+    bases: list[tuple[Path, str]] = [(repo, "")]
+    for root in project_roots(repo):
+        try:
+            rel = root.relative_to(repo).as_posix()
+        except ValueError:
             continue
-        if (repo / name).is_dir() and any((repo / name).rglob("*.sol")):
-            out.add(f"{name}/")
+        if rel != ".":
+            bases.append((root, f"{rel}/"))
+    for base, prefix in bases:
+        names = sorted(_NON_SOURCE_DIRS | _BUILD_OUTPUT_DIRS | _ROOT_DEPENDENCY_DIRS)
+        # An npm scope (`@openzeppelin/` committed beside `contracts/`) is the
+        # same case as `lib/`: never walked, so never enumerated, so without a
+        # prefix it reaches p3's filter-paths as if it were audited source.
+        # (#3697)
+        try:
+            names += [p.name for p in base.iterdir()
+                      if p.is_dir() and is_npm_scope_dir(p.name)]
+        except OSError:
+            pass
+        for name in names:
+            if name == ".git":
+                continue
+            if (base / name).is_dir() and any((base / name).rglob("*.sol")):
+                out.add(f"{prefix}{name}/")
     return out
 
 
@@ -1163,6 +1249,56 @@ def run_scope_recon(
                 + detect_dependencies_npm(project_root))
     scope.dependencies = deps
     _log(f"found {len(deps)} dependencies")
+
+    # Preserve the complete build topology instead of forcing a monorepo into
+    # the singular compatibility fields on ``target``.  Each project's
+    # dependency set is resolved relative to that root, so sibling manifests do
+    # not disappear behind whichever root ``find_project_root`` selected first.
+    if framework != "soroban":
+        for root in project_roots(repo):
+            try:
+                rel = root.relative_to(repo).as_posix()
+            except ValueError:
+                continue
+            root_deps = (
+                detect_dependencies_foundry(root) + detect_dependencies_npm(root)
+            )
+            scope.projects.append(ScopeProject(
+                root="." if rel == "." else rel,
+                framework=_framework_at(root),
+                dependencies=root_deps,
+            ))
+        if not scope.projects and in_files:
+            scope.projects.append(ScopeProject(root=".", framework=""))
+
+    # ── one artefact, more than one build ───────────────────────────────
+    # `inScope` and `projects` now span every project root, but the legacy
+    # `target.projectRoot` / `target.framework` compatibility view is still
+    # singular. Consumers that have not migrated to ``projects`` therefore need
+    # a per-root run, so completeness remains bounded rather than over-claimed.
+    # (#3741)
+    if framework != "soroban":
+        all_roots = project_roots(repo)
+        if len(all_roots) > 1:
+            labels = []
+            for root in all_roots:
+                try:
+                    rel = root.relative_to(repo).as_posix()
+                except ValueError:
+                    continue
+                labels.append("." if rel == "." else rel)
+            scope.completeness = min(scope.completeness, 0.9)
+            note = (
+                f"{len(all_roots)} independent build roots were found "
+                f"({', '.join(labels[:12])}"
+                f"{', …' if len(labels) > 12 else ''}). inScope and "
+                f"scope.projects span all of them, while target.projectRoot / "
+                f"target.framework remain the legacy primary view of "
+                f"{project_rel or '.'}. Consumers that still resolve a single "
+                f"build from target.projectRoot must run per project."
+            )
+            scope.notes = "; ".join(filter(None, [scope.notes, note]))
+            _log(note)
 
     # ── the half-failure, said out loud ─────────────────────────────────
     # Source files but no build config anywhere is almost always a layout this

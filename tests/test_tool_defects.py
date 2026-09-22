@@ -127,6 +127,7 @@ class TestAFixMustActuallyReachTheRun:
         (tmp_path / "p3_automated_triage").mkdir()
         (tmp_path / "p3_automated_triage" / "triage.json").write_text("{}")
         record_defect(tmp_path, _fixed(
+            at="2020-01-01T00:00:00Z",
             artifactsInvalidated=["p3_automated_triage/triage.json"]))
         assert validation_issues(tmp_path) == []
 
@@ -163,6 +164,37 @@ class TestTheStaleServerTrap:
 
     def test_the_rerun_command_omits_an_absent_output_dir(self):
         assert "--output-dir" not in rerun_command("validate", "/repo")
+
+    @pytest.mark.parametrize("tool,subcommand", [
+        ("prepare_invariant_expressions", "invariant-expressions-prepare"),
+        ("apply_invariant_expressions", "invariant-expressions-apply"),
+        ("apply_severity_decisions", "severity-decisions-apply"),
+        ("vm_semantic_diff", "vm-diff"),
+        ("tools_report", "doctor"),
+        ("known_exploit_matching", "known-exploits"),
+    ])
+    def test_the_rerun_command_uses_the_real_subcommand(self, tool, subcommand):
+        """Dash-case is not parity for 21 phase tools. (#3856)
+
+        `rerun_command` dash-swapped the MCP name, so for every prepare/apply
+        authoring pair — where the MCP verb leads and the CLI noun does — the
+        one string this module exists to hand back named a subcommand argparse
+        rejects. An agent following it would conclude the fix could not be
+        re-run at all.
+        """
+        assert rerun_command(tool, "/repo")[3] == subcommand
+
+    def test_every_rerun_command_is_a_subcommand_argparse_accepts(self):
+        """The guarantee, over the whole surface rather than six samples."""
+        from audit_core.cli import _subparser_action, build_parser
+        from audit_core.phase_surface import TOOLS
+
+        known = set(_subparser_action(build_parser()).choices)
+        bad = sorted(
+            t for t, cli, _p in TOOLS
+            if cli and rerun_command(t, "/repo")[3] not in known
+        )
+        assert not bad, f"rerunCommand names non-existent subcommands: {bad}"
 
 
 class TestTheReportCarriesIt:
@@ -347,3 +379,105 @@ class TestClosingOutARerun:
         with pytest.raises(SystemExit):
             args.func(args)
         assert not (tmp_path / "tool-defects.json").exists()
+
+
+class TestReportFirstRowCanBeCompleted3881:
+    """A `framework-defect` filed BEFORE the patch could never be completed.
+
+    The row is filed from the phase that HIT the bug, so `filesChanged` is
+    honestly empty -- no patch exists yet. When the fix landed there was no way
+    to say so: `update_rerun` accepted the fields and dropped them, and the row
+    sat on `validate`'s "recorded as a framework defect but changed no source
+    file" error permanently. Recording the defect AGAIN does not clear it
+    either, because the error is on the ORIGINAL row, so the only escape was
+    hand-editing the very file the immutability rule protects.
+
+    The fix is a FILL, never an overwrite, so the integrity property the rule
+    exists for is unchanged: a row that already names its files still cannot be
+    rewritten.
+    """
+
+    def _reported(self, tmp_path):
+        """A report-first row: real verdict, no fix yet."""
+        record_defect(tmp_path, _fixed(
+            filesChanged=[], regressionTest="", rerun="not-rerun", rerunVia=""))
+        return tmp_path
+
+    def test_a_report_first_row_preserves_unresolved_coverage(self, tmp_path):
+        self._reported(tmp_path)
+        assert any(sev == "warning" and "repair is reported" in msg
+                   for sev, msg in validation_issues(tmp_path))
+
+    def test_the_fix_can_be_filled_in_afterwards(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._reported(tmp_path)
+        row = update_rerun(
+            tmp_path, 0, rerun="clean", rerun_via="cli",
+            evidence="python -m audit_core.cli value-flow-scan repo -> 4 ledgers",
+            files_changed=["src/audit_core/phases/p1_fingerprinting/x.py"],
+            regression_test="tests/test_x.py::test_bare_scalar",
+        )
+        assert row["filesChanged"] == [
+            "src/audit_core/phases/p1_fingerprinting/x.py"]
+        assert row["regressionTest"] == "tests/test_x.py::test_bare_scalar"
+        assert validation_issues(tmp_path) == [], (
+            "completing the row is the only sanctioned way to clear the error"
+        )
+
+    def test_completing_a_row_does_not_append_a_second_one(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._reported(tmp_path)
+        update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli",
+                     files_changed=["src/a.py"], regression_test="tests/t.py::x")
+        assert len(load_defects(tmp_path)["defects"]) == 1
+
+    def test_a_set_field_is_refused_not_overwritten(self, tmp_path):
+        """The integrity property. Rewriting evidence after the fact is the
+        thing the immutability rule exists to stop, and it still stops it."""
+        from audit_core.tool_defects import update_rerun
+
+        record_defect(tmp_path, _fixed(rerun="not-rerun", rerunVia=""))
+        with pytest.raises(ValueError, match="never rewrite"):
+            update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli",
+                         files_changed=["src/audit_core/SOMETHING_ELSE.py"])
+        row = load_defects(tmp_path)["defects"][0]
+        assert row["filesChanged"] == [
+            "src/audit_core/phases/p1_fingerprinting/x.py"]
+        assert row["rerun"] == "not-rerun", (
+            "a refused update must not half-apply the re-run fields either"
+        )
+
+    def test_refilling_the_same_value_is_idempotent(self, tmp_path):
+        from audit_core.tool_defects import update_rerun
+
+        self._reported(tmp_path)
+        for _ in range(2):
+            update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli",
+                         files_changed=["src/a.py"],
+                         regression_test="tests/t.py::x")
+        assert load_defects(tmp_path)["defects"][0]["filesChanged"] == ["src/a.py"]
+
+    def test_the_diagnosis_and_verdict_are_still_immutable(self, tmp_path):
+        from audit_core.tool_defects import _FILLABLE, _UPDATABLE, update_rerun
+
+        self._reported(tmp_path)
+        before = dict(load_defects(tmp_path)["defects"][0])
+        after = update_rerun(
+            tmp_path, 0, rerun="clean", rerun_via="cli",
+            files_changed=["src/a.py"], regression_test="tests/t.py::x")
+        for key, value in before.items():
+            if key in _UPDATABLE or key in _FILLABLE:
+                continue
+            assert after[key] == value, f"update rewrote immutable field {key!r}"
+        for key in ("tool", "symptom", "diagnosis", "verdict", "revBefore"):
+            assert key not in _UPDATABLE and key not in _FILLABLE
+
+    def test_closing_out_a_re_run_alone_still_touches_nothing_else(self, tmp_path):
+        """The #3696 path is unchanged: no files given, nothing filled."""
+        from audit_core.tool_defects import update_rerun
+
+        self._reported(tmp_path)
+        row = update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli")
+        assert row["filesChanged"] == [] and row["regressionTest"] == ""

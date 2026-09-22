@@ -346,6 +346,7 @@ def build_allocation(
     threat_model: dict | None,
     *,
     budget_hours: int = DEFAULT_BUDGET_HOURS,
+    scope: dict | None = None,
     triage: dict | None = None,
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
@@ -360,7 +361,10 @@ def build_allocation(
     account-abstraction lanes reachable; both optional, and their absence narrows
     the routing rather than failing it. (#3413)
     """
-    queue = _rows(threat_model, "reviewQueue")
+    from audit_core.sol_scope import review_scope_reason
+
+    queue = [entry for entry in _rows(threat_model, "reviewQueue")
+             if not review_scope_reason(entry, scope)]
     if not queue:
         reason = (
             "threat-model.json is absent. Run review-planning first; its review "
@@ -575,6 +579,7 @@ def run_review_allocation(
     threat_model: dict | None = None,
     *,
     budget_hours: int = DEFAULT_BUDGET_HOURS,
+    scope: dict | None = None,
     triage: dict | None = None,
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
@@ -583,7 +588,7 @@ def run_review_allocation(
     """Allocate the review budget and write ``review-allocation.json``. The shell."""
     _log(f"allocating {budget_hours} reviewer-hour(s) across the review queue")
     result = build_allocation(
-        threat_model, budget_hours=budget_hours, triage=triage,
+        threat_model, budget_hours=budget_hours, triage=triage, scope=scope,
         expected_policies=expected_policies, fingerprint=fingerprint,
     )
     if result.status == "skipped":

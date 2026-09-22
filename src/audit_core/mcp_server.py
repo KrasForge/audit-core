@@ -107,7 +107,11 @@ def _load_json_file(path: Path) -> dict:
     """
     if path.exists():
         try:
-            data = json.loads(path.read_text())
+            raw = path.read_text()
+            data = json.loads(raw)
+            from audit_core.artifact_provenance import observe_read
+
+            observe_read(path, raw)
         except (json.JSONDecodeError, OSError):
             return {}
         if isinstance(data, dict):
@@ -480,7 +484,9 @@ async def _write_and_return(
     # No artifact may point at a path the engagement excluded. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    from audit_core.artifact_io import atomic_write_text
+
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
     # own, so no tool reports a skip it never earned. (#3597)
     view = _own_lane_view(data, own_tool) if own_tool else data
@@ -1346,7 +1352,7 @@ async def metadata_fingerprint(
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
     record_fingerprint_coverage(
-        existing_fp, "metadataFingerprints", result, scope,
+        existing_fp, "metadataFingerprints", result, scope, r,
     )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
@@ -1376,7 +1382,7 @@ async def selector_fingerprint(
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
     record_fingerprint_coverage(
-        existing_fp, "selectorFingerprints", result, scope,
+        existing_fp, "selectorFingerprints", result, scope, r,
     )
     existing_fp["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(r, existing_fp)
@@ -1408,7 +1414,7 @@ async def abi_fingerprint(
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["abiFingerprints"] = [asdict(f) for f in result]
     record_fingerprint_coverage(
-        existing_fp, "abiFingerprints", result, scope,
+        existing_fp, "abiFingerprints", result, scope, r,
     )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
@@ -1437,7 +1443,7 @@ async def structural_fingerprint(
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
     record_fingerprint_coverage(
-        existing_fp, "structuralFingerprints", result, scope,
+        existing_fp, "structuralFingerprints", result, scope, r,
     )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
@@ -2110,6 +2116,7 @@ async def review_allocation(
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
+        scope=_upstream(o, "p0_scoping", "scope.json"),
         expected_policies=expected_policies or None,
         fingerprint=fingerprint or None)
     return await _write_and_return(
@@ -2468,6 +2475,7 @@ async def state_machine_analysis(
     repo: str,
     output_dir: str | None = None,
     ctx: Context | None = None,
+    coupling_spec: dict | None = None,
 ) -> dict:
     """Phase 2.11 — State machine analysis: extract state enums, transitions, guards, and detect lifecycle risks."""
     from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
@@ -2477,7 +2485,9 @@ async def state_machine_analysis(
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
-    result = run_state_machine_analysis(r, graph_analysis=ga, output_dir=p2)
+    sc = _upstream(o, "p0_scoping", "scope.json")
+    result = run_state_machine_analysis(
+        r, graph_analysis=ga, scope=sc, output_dir=p2, coupling_spec=coupling_spec)
     return await _write_and_return(
         p2 / "state-machine-analysis.json",
         _stamped("state_machine_analysis", o, result.to_dict()), ctx,
@@ -2838,7 +2848,11 @@ async def standard_static_analyzers(
     from audit_core.phases.p3_automated_triage._sa_merge import merge_into
 
     existing_sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
-    merged = merge_into(existing_sa or None, result.to_dict())
+    # Name the producer so the rows this pass did NOT refresh can be dated
+    # and marked carried-forward instead of reading as current. (#3742)
+    merged = merge_into(
+        existing_sa or None, result.to_dict(),
+        producer="standard_static_analyzers")
     return await _write_and_return(p3 / "static-analysis.json", merged, ctx)
 
 
@@ -4222,6 +4236,8 @@ async def add_finding(
     file: str | None = None,
     line: int | None = None,
     lane: str | None = None,
+    discoveryId: str | None = None,
+    briefId: str | None = None,
     status: str | None = None,
     riskCluster: str | None = None,
     attackObjective: int | None = None,
@@ -4260,6 +4276,8 @@ async def add_finding(
         p4,
         lane_shard=lane_shard,
         lane=lane,
+        discoveryId=discoveryId,
+        briefId=briefId,
         status=status,
         severity=severity,
         title=title,
@@ -5307,6 +5325,7 @@ async def halmos_check(
     target: str | None = None,
     skip_tools: bool = False,
     force: bool = False,
+    generate_only: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
@@ -5315,6 +5334,7 @@ async def halmos_check(
     symbolic input) under test/audit-core/, runs halmos, and folds any
     counterexamples into violations and proved functions into provenProperties in
     test-results.json. Degrades gracefully when halmos is absent.
+    skip_tools skips generation and execution; generate_only prepares without running.
 
     Halmos is the FALLBACK prover. It duplicates much of Certora's coverage at a
     much higher wall-clock cost, so it is held back until Certora fails to
@@ -5337,6 +5357,7 @@ async def halmos_check(
         # actionable. (#2340)
         output_dir=p5, skip_tools=skip_tools,
         respect_primary=not force,
+        generate_only=generate_only,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
@@ -5423,7 +5444,8 @@ async def scribble_arm(
     result = run_scribble(
         r, invariants_data=inv or None,
         manual_findings=mf or None,
-        untested_invariants=ui or None, target_name=target, skip_tools=skip_tools,
+        untested_invariants=ui or None, target_name=target,
+        output_dir=p5, skip_tools=skip_tools,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
@@ -7297,6 +7319,10 @@ async def disclosure(
     # 90-day default, and following that means missing the judging deadline —
     # the only deadline a contest has. (#3541)
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # …and its sibling: the addresses p0 DISCOVERED, for the engagement where
+    # scope.chains[] is `[]` because nothing ever asked the client to declare
+    # them by hand (#3703).
+    deployment_set = _upstream(o, "p0_scoping", "deployment-set.json")
     detected = str(
         ((scope or {}).get("source") or {}).get("platform") or "").strip().lower()
     chosen = platform or detected
@@ -7313,6 +7339,7 @@ async def disclosure(
         # private-live track needs — the per-finding `deployed` flag it used
         # to read is written by nothing in the pipeline. (#3700)
         scope=scope or None,
+        deployment_set=deployment_set or None,
     )
     return await _write_and_return(p8 / "disclosure.json", result, ctx)
 
@@ -9212,6 +9239,76 @@ def record_specialist(
 
 
 @mcp.tool()
+def record_property(
+    repo: str,
+    invariant: str,
+    state: str,
+    evidence: str = "",
+    blocker: str = "",
+    output_dir: str | None = None,
+) -> dict:
+    """Record how one derived invariant was DECIDED. Dynamic analysis gates on it.
+
+    The tool ledger has always enforced "run / N/A / skipped" per tool. Nothing
+    enforced the same per property, and the gap was not cosmetic: measured
+    across ten engagements, 983 invariants carried 2 expressions and
+    ``invariant_suite`` encoded 0 of 2705 properties — so every fuzz campaign
+    that ran decided nothing, and every phase still closed green, because
+    closure counted tools. A campaign that checks 174 properties and one that
+    emits 174 ``revert("not implemented")`` stubs look identical on a tool tally.
+
+    *state* is one of:
+
+    ``holds``        checked and held. Say in *evidence* what decided it, and
+                     prefer "held under campaign" to "proven" unless a prover
+                     actually discharged it.
+    ``violated``     broken. *evidence* is REQUIRED and carries the
+                     counterexample.
+    ``undecidable``  genuinely could not be decided. *blocker* is REQUIRED and
+                     names what stopped it — a signed oracle payload you cannot
+                     forge, a fixture that will not stand up. This is the honest
+                     escape and the exact analogue of an N/A tool waiver.
+
+    Unlike ``record_specialist`` this one BLOCKS: p5 cannot close while a
+    registered invariant is undecided, and ``validate`` reports one as an error.
+    An undecided invariant is UNTESTED, and letting the phase close over it is
+    how "0 violations" gets read as "clean". (#3733)
+    """
+    from audit_core.phase_closure import record_property as _record
+
+    _r, o = _resolve(repo, output_dir)
+    try:
+        return _record(o, invariant, state=state, evidence=evidence,
+                       blocker=blocker)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def seed_properties(
+    repo: str,
+    invariant: str = "",
+    output_dir: str | None = None,
+) -> dict:
+    """Register the invariant set this run must decide.
+
+    "Every invariant was decided" is unenforceable without a denominator, and
+    this establishes it. ``consolidate_invariants`` calls this for you, so reach
+    for it directly only when you derived properties some other way.
+
+    Idempotent, and re-seeding UNIONS rather than replaces: a later
+    consolidation that adds invariants must not be able to shrink what the phase
+    still owes. Pass *invariant* as a comma-separated list to register ids
+    explicitly, or leave it empty to discover them from the derived artefacts.
+    """
+    from audit_core.phase_closure import seed_properties as _seed
+
+    _r, o = _resolve(repo, output_dir)
+    ids = tuple(i.strip() for i in invariant.split(",") if i.strip())
+    return _seed(o, ids=ids)
+
+
+@mcp.tool()
 def record_tool_defect(
     repo: str,
     tool: str,
@@ -9221,6 +9318,7 @@ def record_tool_defect(
     phase: str = "",
     verdict: str = "framework-defect",
     files_changed: str = "",
+    repair_status: str = "",
     regression_test: str = "",
     rerun: str = "not-rerun",
     rerun_via: str = "",
@@ -9259,11 +9357,19 @@ def record_tool_defect(
     the record is written before the re-run (this call is what hands back
     `rerunCommand`), so `rerun` starts at `not-rerun` and something has to be
     able to move it. Without that, the only ways to say "it has been re-run"
-    were a duplicate row or a hand-edit. Only the re-run fields move — the
-    symptom, diagnosis, verdict and files changed stay immutable. Note that an
-    update from a STALE server is still a write of the agent's own claim rather
-    than a re-run, so it is safe here; the *re-run itself* still goes through
-    the CLI. (#3696)
+    were a duplicate row or a hand-edit. The symptom, diagnosis and verdict
+    stay immutable. Note that an update from a STALE server is still a write of
+    the agent's own claim rather than a re-run, so it is safe here; the *re-run
+    itself* still goes through the CLI. (#3696)
+
+    *files_changed* and *regression_test* are FILLED by an update when the row
+    leaves them empty, and can never be rewritten. That is the report-first
+    lifecycle: an agent files a `framework-defect` from the phase where it HIT
+    the bug, has nothing honest to put in `files_changed` because no patch
+    exists yet, and the fix lands afterwards. There was no way to say so, and
+    the row sat on `validate`'s "recorded as a framework defect but changed no
+    source file" error permanently — a duplicate row does not clear it either,
+    since the error is on the ORIGINAL row. (#3881)
     """
     from audit_core.phase_closure import _now
     from audit_core.tool_defects import (
@@ -9283,9 +9389,17 @@ def record_tool_defect(
 
     if update_index is not None:
         try:
+            # `files_changed` / `regression_test` are FILLED when the row leaves
+            # them empty -- the report-first lifecycle, where the row is filed
+            # from the phase that HIT the bug and the patch lands later. They
+            # were accepted and silently dropped here, so completing such a row
+            # looked successful while `validate` kept erroring on it. (#3881)
             row = update_rerun(
                 o, int(update_index), rerun=rerun, rerun_via=rerun_via,
                 evidence=rerun_evidence,
+                files_changed=_split(files_changed),
+                regression_test=regression_test,
+                repair_status=repair_status,
             )
         except (IndexError, ValueError) as exc:
             return {"error": str(exc)}
@@ -9310,6 +9424,7 @@ def record_tool_defect(
         symptom=symptom,
         diagnosis=diagnosis,
         verdict=verdict,
+        repairStatus=repair_status,
         filesChanged=_split(files_changed),
         regressionTest=regression_test,
         rerun=rerun,
@@ -9527,6 +9642,45 @@ def set_verbosity(mode: str) -> dict:
     global _terse
     _terse = str(mode).strip().lower() in ("terse", "digest", "summary", "1", "true", "on")
     return {"mode": "terse" if _terse else "full"}
+
+
+@mcp.tool()
+def explain_finding(finding_id: str, output_dir: str) -> dict:
+    """Trace a finding's phase records, identities, input hashes and evidence gaps."""
+    from audit_core.evidence import explain_finding as explain
+
+    return explain(Path(output_dir), finding_id)
+
+
+@mcp.tool()
+def bundle_poc(repo: str, destination: str, finding_id: str, test_path: str,
+               test_name: str, revision: str = "HEAD", seed: int = 1,
+               chain_id: int | None = None, fork_block: int | None = None,
+               harness: str = "", regression_test: str = "") -> dict:
+    """Export a portable Foundry PoC with source, dependencies, version and seed."""
+    from audit_core.replay import bundle_poc as export
+
+    return export(Path(repo), Path(destination), finding_id, test_path, test_name,
+                  revision=revision, seed=seed, chain_id=chain_id, fork_block=fork_block,
+                  harness=Path(harness) if harness else None, regression_test=regression_test)
+
+
+@mcp.tool()
+def replay(bundle: str, rpc_env: str = "", timeout: int = 180) -> dict:
+    """Execute a verified replay bundle in a temporary copy and compare its outcome."""
+    from audit_core.replay import replay as execute
+
+    return execute(Path(bundle), rpc_env=rpc_env, timeout=timeout)
+
+
+@mcp.tool()
+def verify_fix(bundle: str, repo: str, fixed_revision: str, rpc_env: str = "",
+               timeout: int = 180, result: str = "") -> dict:
+    """Verify a patch against the same exploit and legitimate-behavior controls."""
+    from audit_core.replay import verify_fix as compare
+
+    return compare(Path(bundle), Path(repo), fixed_revision, rpc_env=rpc_env,
+                   timeout=timeout, output=Path(result) if result else None)
 
 
 # Snapshot the full registry once, at import time, after every tool (including
@@ -9853,6 +10007,7 @@ def _install_gated_call_diagnostic() -> None:
         from audit_core.phase_closure import reset_decisions
 
         reset_decisions()
+        from audit_core.artifact_provenance import begin_run, end_run
 
         # THIS SESSION'S phase decides, and the registry only decides where to
         # dispatch from. The order used to be the other way round -- present in
@@ -9874,19 +10029,23 @@ def _install_gated_call_diagnostic() -> None:
             else mcp_phases.active_tool_names(_GROUP_MAP, groups)
         )
         if name in permitted:
-            if tm.get_tool(name) is not None:
-                result = await original(
-                    name, arguments, context=context,
-                    convert_result=convert_result)
-            else:
-                # Entitled but not advertised (a startup `--phase` narrower than
-                # this session's). Dispatch from the snapshot so cross-session
-                # state cannot deny a call this session may make.
-                result = await _ALL_TOOLS[name].run(
-                    arguments, context=context, convert_result=convert_result,
-                )
-            _record_phase_run(name, arguments, result)
-            return result
+            begin_run(name)
+            try:
+                if tm.get_tool(name) is not None:
+                    result = await original(
+                        name, arguments, context=context,
+                        convert_result=convert_result)
+                else:
+                    # Entitled but not advertised (a startup `--phase` narrower than
+                    # this session's). Dispatch from the snapshot so cross-session
+                    # state cannot deny a call this session may make.
+                    result = await _ALL_TOOLS[name].run(
+                        arguments, context=context, convert_result=convert_result,
+                    )
+                _record_phase_run(name, arguments, result)
+                return result
+            finally:
+                end_run()
         # Not permitted. A tool absent from `_ALL_TOOLS` entirely is not a
         # gating question at all -- hand it back to the original dispatcher so
         # an unknown name still reports as unknown.

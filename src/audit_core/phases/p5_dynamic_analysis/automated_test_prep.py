@@ -401,6 +401,45 @@ def parse_hardhat_coverage(raw: str) -> dict:
     return overall
 
 
+def _rel(path: Path, repo: Path) -> str:
+    """*path* relative to *repo*, ``""`` for the repo root itself."""
+    try:
+        rel = Path(path).relative_to(repo).as_posix()
+    except ValueError:
+        return str(path)
+    return "" if rel == "." else rel
+
+
+def suite_roots(repo: Path, framework: str) -> list[Path]:
+    """Every directory *framework*'s suite can be driven from, shallowest first.
+
+    5A.1 detected the framework with the nested-aware `find_project_root`
+    (#3406) and then ran the suite tool with ``cwd=repo`` regardless. On a
+    per-chain monorepo — `repo/ether/hardhat.config.ts`, `repo/tron/…`, nothing
+    at the top — that is `npx hardhat test` in a directory holding no Hardhat
+    config, so the tool dies with ``HHE3: No Hardhat config file found``, exits
+    1, parses to zero tests, and the #1123 guard stamps the result
+    ``compile-failed``. A 122-test suite that passes in 10s was recorded as a
+    codebase that does not compile, and 5B's mutation lane was about to take
+    that as its baseline — where a red/absent baseline makes every mutant a
+    false SURVIVOR and the mutation score fiction. (#3801)
+
+    The resolution is deliberately NOT a fourth private copy: it is
+    `environment_setup._build_roots` (#3708), the same function
+    `hardhat_coverage` and `coverage_analysis` already import, so a root-
+    discovery rule that improves in one module cannot leave this one behind.
+    Frameworks with no EVM build config (ape, cargo, soroban) keep running at
+    the repo root, which is where their own manifests are resolved from.
+    """
+    if framework not in ("foundry", "hardhat"):
+        return [repo]
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _build_roots,
+    )
+
+    return _build_roots(repo, framework) or [repo]
+
+
 def _collect_coverage(
     repo: Path,
     framework: str,
@@ -554,11 +593,24 @@ def run_existing_test_suite(
     if not gate.allowed:
         return _not_run(framework, gate.reason)
 
+    # WHERE the suite tool is invoked, not just which one. See `suite_roots`:
+    # the framework string was already nested-aware and the working directory
+    # was not. (#3801)
+    roots = suite_roots(repo, framework)
+    run_root = roots[0]
+    if run_root != repo:
+        _log(f"suite root: {_rel(run_root, repo)} (no {framework} config at "
+             f"the repo root)")
+    if len(roots) > 1:
+        _log(f"{len(roots)} {framework} roots found "
+             f"({', '.join(_rel(r, repo) or '.' for r in roots)}); driving "
+             f"{_rel(run_root, repo) or '.'} - the others were NOT run")
+
     results: ExistingSuiteResults | None = None
     if framework == "foundry" and which("forge"):
         cmd = ["forge", "test", "--json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+        result = run(cmd, cwd=run_root, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
                      env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-test", combined)
@@ -567,7 +619,7 @@ def run_existing_test_suite(
     elif framework == "hardhat" and which("npx"):
         cmd = ["npx", "hardhat", "test", "--reporter", "json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+        result = run(cmd, cwd=run_root, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
                      env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         # Hardhat < ~2.11 has no `--reporter` param on the `test` task and dies
@@ -577,7 +629,7 @@ def run_existing_test_suite(
             cmd = ["npx", "hardhat", "test"]
             _log("hardhat rejected --reporter json (HH305); retrying: "
                  f"{' '.join(cmd)}")
-            result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT,
+            result = run(cmd, cwd=run_root, timeout=_SUITE_TIMEOUT,
                          sandbox=gate.sandbox, env_passthrough=FORK_ENV)
             combined = (result.stdout or "") + "\n" + (result.stderr or "")
             save_raw(output_dir, "hardhat-test", combined)
@@ -589,7 +641,7 @@ def run_existing_test_suite(
     elif framework == "ape" and which("ape"):
         cmd = ["ape", "test", "-q"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+        result = run(cmd, cwd=run_root, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
                      env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "ape-test", combined)
@@ -603,7 +655,7 @@ def run_existing_test_suite(
         # (false negative into 5B/5C). (#1793)
         cmd = ["cargo", "test", "--all"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+        result = run(cmd, cwd=run_root, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
                      env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "cargo-test", combined)
@@ -660,7 +712,10 @@ def run_existing_test_suite(
              f"{', '.join(results.credentialsExposed)}")
 
     # Coverage report (doc 5A.1): zero-coverage entries feed 5B's gap agg.
-    results.coverage = _collect_coverage(repo, framework, output_dir=output_dir)
+    results.projectRoot = _rel(run_root, repo)
+    results.candidateRoots = [_rel(r, repo) or "." for r in roots]
+    results.coverage = _collect_coverage(
+        run_root, framework, output_dir=output_dir)
     return results
 
 

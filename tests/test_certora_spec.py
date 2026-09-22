@@ -202,6 +202,52 @@ class TestGenerateSpec:
         # invariant take an env argument.
         assert "envfree;" in g_line
 
+    def test_an_invariant_calling_a_non_envfree_getter_is_refused(self):
+        """The generator contradicted itself inside one file, fatally. (#3697)
+
+        `_methods_block` worked out that `totalAssets` reads `block.` and
+        deliberately declared it WITHOUT `envfree` (#3655) -- and that result was
+        then never consulted when deciding whether an invariant expression was
+        bindable, because `unbound_identifiers` asks only whether the name is
+        DECLARED. So the spec carried both `function totalAssets() external
+        returns (uint256);  // NOT envfree` and `invariant INV_041()
+        totalAssets() >= 0;`, and the typechecker rejected the whole file:
+        "Missing environment parameter to non-envfree function". CVL
+        typechecking is all-or-nothing, so that one block cost every rule.
+        """
+        src = ("contract Vault { uint256 e; "
+               "function totalAssets() public view returns (uint256) "
+               "{ return block.timestamp < e ? 0 : e; } "
+               "function totalSupply() public view returns (uint256) "
+               "{ return e; } }")
+        eps = [
+            EntryPoint("totalAssets", (), "view", ("uint256",)),
+            EntryPoint("totalSupply", (), "view", ("uint256",)),
+        ]
+        invs = [
+            Invariant("INV_041", "target.totalAssets() >= 0", "never reverts"),
+            Invariant("INV_042", "target.totalSupply() >= 0", "supply sane"),
+        ]
+        spec = cs.generate_cvl_spec(invs, "Vault", eps, source_text=src)
+        # Refused: commented out, with the reason, exactly like an UNBINDABLE.
+        assert not re.search(r"^\s*invariant INV_041\(", spec, re.M)
+        assert "ENV-DEPENDENT INVARIANT: never reverts" in spec
+        assert "// invariant INV_041()" in spec
+        # The refusal names the offending call, so the reader can rewrite it.
+        assert "totalAssets() reads block/msg/tx" in spec
+        # The refusal is targeted: an envfree getter still yields a live rule,
+        # so this must not become a blanket ban on invariants.
+        assert re.search(r"^invariant INV_042\(", spec, re.M)
+        assert "1 of 2 invariant(s) encoded" in spec
+
+    def test_env_dependent_calls_only_flags_calls(self):
+        # A bare name that merely COLLIDES with a non-envfree method name is not
+        # a call to it, and refusing it would lose a rule for nothing.
+        assert cs.env_dependent_calls("totalAssets() >= 0", {"totalAssets"}) == [
+            "totalAssets()"]
+        assert cs.env_dependent_calls("totalAssets >= 0", {"totalAssets"}) == []
+        assert cs.env_dependent_calls("totalSupply() >= 0", {"totalAssets"}) == []
+
     def test_return_types_flow_from_source_to_spec(self):
         # extract_entry_points parses the `returns (...)` clause from source, so
         # the spec's methods block reflects the contract's real getter types.
@@ -705,6 +751,80 @@ class TestSetupErrorsAreNotViolations2250:
         assert [u["name"] for u in parsed["inconclusive"]] == ["solvency"]
 
 
+# Verbatim tail of a real certoraRun 8.17.1 console log (Whitechain Bridge).
+# Both properties are `invariant` blocks, which is what `generate_cvl_spec`
+# emits, and their verdicts are printed in this MULTI-line shape. (#3860)
+INVARIANT_VIOLATION_OUTPUT = """\
+Finished verification request
+ERROR: Prover found violations:
+
+[rule] INV_044:\x20
+    [func] bridgeTokens(((uint256,uint256,bytes32),(bytes32,bytes32,bytes32,uint64,uint8)))
+    [func] upgradeToAndCall(address,bytes)
+[rule] INV_073:\x20
+    [func] bridgeTokens(((uint256,uint256,bytes32),(bytes32,bytes32,bytes32,uint64,uint8)))
+    [func] upgradeToAndCall(address,bytes)
+report url: https://prover.certora.com/output/7039446/5c1123fb5d2e4f2b889546ebca8325fc?anonymousKey=2546a43ccb3cd712a432f6bc4f38a592d37d5ac9
+
+Violations were found
+"""
+
+
+class TestInvariantVerdictsAreMultiLine3860:
+    def test_multi_line_invariant_violations_are_parsed(self):
+        # Every single-line matcher needs the status token on the rule's own
+        # line, and this shape has no status token at all, so BOTH violated
+        # invariants were dropped and the run was recorded as "emitted no rule
+        # verdicts ... UNDECIDED". (#3860)
+        parsed = cs.parse_certora_output(
+            INVARIANT_VIOLATION_OUTPUT, known_rules={"INV_044", "INV_073"})
+        assert [v["name"] for v in parsed["violations"]] == ["INV_044", "INV_073"]
+        assert parsed["proven"] == []
+        assert parsed["inconclusive"] == []
+
+    def test_violating_methods_are_kept_as_the_counterexample(self):
+        parsed = cs.parse_certora_output(INVARIANT_VIOLATION_OUTPUT)
+        ce = parsed["violations"][0]["counterexample"]
+        assert "upgradeToAndCall(address,bytes)" in ce
+        assert "bridgeTokens(" in ce
+
+    def test_report_url_line_ends_the_report(self):
+        # The `report url:` line is not a verdict; nothing after the report may
+        # be folded into it.
+        parsed = cs.parse_certora_output(INVARIANT_VIOLATION_OUTPUT)
+        assert len(parsed["violations"]) == 2
+
+    def test_block_with_no_func_lines_is_still_a_violation(self):
+        # The `[func]` lines are an invariant's per-method breakdown, not the
+        # verdict. The header already said these are violations, so a bare
+        # block stays a violation rather than being demoted to silence.
+        out = "ERROR: Prover found violations:\n\n[rule] solvency:\n\nreport url: x\n"
+        parsed = cs.parse_certora_output(out, known_rules={"solvency"})
+        assert [v["name"] for v in parsed["violations"]] == ["solvency"]
+
+    def test_unknown_rule_name_is_still_cross_checked(self):
+        # The #2293 guard still applies to the new shape.
+        parsed = cs.parse_certora_output(
+            INVARIANT_VIOLATION_OUTPUT, known_rules={"INV_044"})
+        assert [v["name"] for v in parsed["violations"]] == ["INV_044"]
+
+    def test_a_clean_run_gains_no_violations(self):
+        # The parser only reads the region under the violations header, so it
+        # can never invent a verdict for a run that printed none.
+        assert cs.parse_certora_output("  solvency: SUCCESS\n")["violations"] == []
+
+    def test_per_method_success_does_not_outrank_the_final_verdict(self):
+        # An invariant that passes on most methods and fails on two IS violated;
+        # the progress stream's SUCCESS lines must not win the `seen` race.
+        out = (
+            "Result for INV_044: INV_044: Induction base: SUCCESS\n"
+            + INVARIANT_VIOLATION_OUTPUT
+        )
+        parsed = cs.parse_certora_output(out, known_rules={"INV_044", "INV_073"})
+        assert parsed["proven"] == []
+        assert [v["name"] for v in parsed["violations"]] == ["INV_044", "INV_073"]
+
+
 class TestProvenPropertiesAreRealRules2293:
     def test_json_progress_line_does_not_become_a_proof(self):
         # `_KV_RE` matched any `identifier: STATUS` line, so a JSON progress
@@ -798,8 +918,11 @@ class TestVacuousRuleGuard:
             "rule alsoVacuous() {\n"
             "    assert 1 == 1, 'nope';\n"
             "}\n"
+            # `assert totalAssets() >= 0` used to be this fixture's example of a
+            # REAL assertion, which is the belief #3698 is about: on an unsigned
+            # return it cannot fail. Swapped for a property that can. (#3698)
             "rule real() {\n"
-            "    assert totalAssets() >= 0;\n"
+            "    assert totalAssets() == totalSupply();\n"
             "}\n"
         )
         assert cs.vacuous_rule_names(spec) == {"vacuous", "alsoVacuous"}
@@ -809,13 +932,80 @@ class TestVacuousRuleGuard:
         spec.write_text(
             "rule mixed() {\n"
             "    assert true;\n"
-            "    assert totalAssets() >= 0;\n"
+            "    assert totalAssets() == totalSupply();\n"
             "}\n"
         )
         assert cs.vacuous_rule_names(spec) == set()
 
     def test_missing_spec_file_is_not_an_error(self, tmp_path):
         assert cs.vacuous_rule_names(tmp_path / "nope.spec") == set()
+
+
+class TestVacuitySeesInvariantsAndTypeTautologies3698:
+    """The vacuity guard could not see the one construct the generator emits.
+
+    On the reported target `certora_prep`'s only live proof obligation out of 236
+    consolidated invariants was `invariant INV_041() totalAssets() >= 0;`, which
+    the prover discharges as a PASS for every state. `vacuous_rule_names` missed
+    it twice: `_RULE_HEAD` matched only `rule`, so every CVL `invariant` block was
+    outside the filter, and `_VACUOUS_BODY` knew only the literal `assert true`
+    family, so an unsigned-vs-zero comparison was not a tautology it recognised.
+    The p4 invariant it came from (UI-006) says so itself: "The comparison is
+    trivially true by type; the property under test is that the CALL completes."
+    (#3698)
+    """
+
+    def test_an_invariant_body_that_cannot_fail_is_vacuous(self, tmp_path):
+        spec = tmp_path / "Vault.spec"
+        spec.write_text(
+            "invariant INV_041()\n"
+            "    totalAssets() >= 0;\n"
+            "\n"
+            "invariant INV_042()\n"
+            "    totalAssets() >= totalPendingExitAssets();\n"
+        )
+        assert cs.vacuous_rule_names(spec) == {"INV_041"}
+
+    def test_the_unsigned_tautology_family(self):
+        for expr in (
+            "totalAssets() >= 0",
+            "0 <= totalAssets()",
+            "  ( balanceOf(currentContract) >= 0 )  ",
+            "totalSupply() <= max_uint256",
+            "totalSupply() < 2^256",
+        ):
+            assert cs._is_type_tautology(expr), expr
+        for expr in (
+            "totalAssets() >= totalSupply()",
+            "totalAssets() > 0",
+            "totalAssets() >= 0 && totalSupply() == 1",
+            # A mathint really can be negative, so this is a no-underflow
+            # property rather than a tautology. Flagging it would discard work.
+            "to_mathint(a) - to_mathint(b) >= 0",
+        ):
+            assert not cs._is_type_tautology(expr), expr
+
+    def test_a_commented_out_invariant_is_not_counted(self, tmp_path):
+        # The generator emits every refused invariant commented out, and those
+        # bodies are full of `>= 0`. They never reach the prover, so they are not
+        # vacuous PASSes and must not be reported as rules at all.
+        spec = tmp_path / "Vault.spec"
+        spec.write_text(
+            "// UNBINDABLE INVARIANT: something\n"
+            "// invariant INV_007()\n"
+            "//     totalAssets() >= 0;\n"
+        )
+        assert cs.vacuous_rule_names(spec) == set()
+
+    def test_a_rule_asserting_the_same_tautology_is_vacuous(self, tmp_path):
+        # Same mistake, written as a rule instead of an invariant.
+        spec = tmp_path / "Vault.spec"
+        spec.write_text(
+            'rule liveness() {\n'
+            '    assert totalAssets() >= 0, "totalAssets must not revert";\n'
+            '}\n'
+        )
+        assert cs.vacuous_rule_names(spec) == {"liveness"}
 
 
 class TestConfResolution:
@@ -839,6 +1029,57 @@ class TestConfResolution:
         assert pkgs == ["@openzeppelin/contracts=node_modules/@openzeppelin/contracts"]
         # a relative import is not a package, and unimported deps are excluded
         assert not any(p.startswith("@babel") or p.startswith("lodash") for p in pkgs)
+
+    def test_a_dependencys_own_remapping_reaches_the_conf(
+        self, tmp_path, monkeypatch,
+    ):
+        """A remapping declared by a DEPENDENCY never reached ``packages``.
+
+        ``_certora_packages`` asked ``_dependency_remappings``, which reads only
+        what the project itself declares. Arcadia's ``accounts-v2`` resolves
+        ``@uniswap/v4-core/`` through ``lib/v4-periphery``'s own
+        ``remappings.txt``, composed against the parent path by ``forge
+        remappings`` and by nothing else, so the prefix was absent from the conf
+        and certoraRun fell back to the ``package.json``/``remappings.txt``
+        discovery this function exists to replace — aborting in build-config
+        resolution with no rule reaching a solver. (#3849)
+        """
+        import subprocess
+
+        from audit_core.phases.p3_automated_triage import (
+            standard_static_analyzers as sa,
+        )
+
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "lib" / "v4-periphery" / "lib" / "v4-core" / "src").mkdir(
+            parents=True)
+        (repo / "foundry.toml").write_text(
+            "[profile.default]\nsrc = 'src'\nlibs = ['lib']\n")
+        # The mapping lives in the DEPENDENCY's file, not in the project's.
+        (repo / "lib" / "v4-periphery" / "remappings.txt").write_text(
+            "@uniswap/v4-core/=lib/v4-core/\n")
+        (repo / "src" / "V.sol").write_text(
+            'import "@uniswap/v4-core/src/types/PoolKey.sol";\n'
+            "contract V { function f() external {} }\n"
+        )
+
+        def fake_run(cmd, cwd, timeout=600, **kwargs):
+            assert cmd == ["forge", "remappings"]
+            return subprocess.CompletedProcess(
+                cmd, 0, "@uniswap/v4-core/=lib/v4-periphery/lib/v4-core/\n", "")
+
+        monkeypatch.setattr(
+            sa, "which", lambda name: "/usr/bin/forge" if name == "forge" else None)
+        monkeypatch.setattr(sa, "run", fake_run)
+
+        # What matters is that certoraRun receives it, not that a helper
+        # returned it.
+        conf = cs.generate_certora_conf(
+            repo, "V", "0.8.19",
+            source_rel="src/V.sol", spec_rel="certora/specs/V.spec")
+        assert conf.get("packages") == [
+            "@uniswap/v4-core=lib/v4-periphery/lib/v4-core"]
 
     def test_absent_compiler_is_reported_not_silently_emitted(self, tmp_path):
         """certoraRun resolves the compiler by name, so a conf naming a binary
@@ -888,6 +1129,90 @@ class TestANonZeroExitIsNotSilence:
         (tmp_path / "package.json").write_text("{not json")
         (tmp_path / "remappings.txt").write_text("a/=b/\n")
         assert cs._conflicting_package_keys(tmp_path) == []
+
+
+class TestTheFailureCauseComesFromTheConsole3737:
+    """A guessed cause must not be stated as the cause. (#3737)
+
+    #3737: the non-zero-exit branch called `_conflicting_package_keys`, which
+    reads only file contents, and asserted the collision as FACT without ever
+    looking at `proc.stdout`. Nearly every Hardhat+Foundry repo has overlapping
+    keys, so on DeltaPrime the artefact blamed remappings for a run whose
+    console said "Contract IGmxV2Facet has no bytecode ... the contract is
+    abstract". The wrong explanation sent the phase-5 follow-up chasing
+    remappings and hid the real defect (#3736) behind it.
+    """
+
+    #: The DeltaPrime console, verbatim: an upgrade nag, a progress line, and
+    #: the real abort -- which carries no `Error:` prefix to match on.
+    CONSOLE = (
+        "WARNING: You are using certora-cli version 8.17.1; however, version "
+        "8.18.0 is available. It is recommended to upgrade by running: pip "
+        "install certora-cli --upgrade\n"
+        "or\n"
+        "pip3 install certora-cli --upgrade\n"
+        "Compiling contracts/interfaces/facets/IGmxV2Facet.sol...\n"
+        "\n"
+        "Contract IGmxV2Facet has no bytecode. It may be caused because the "
+        "contract is \nabstract, or is missing constructor code. Please check "
+        "the output of the \nSolidity compiler.\n"
+    )
+
+    def test_console_diagnostic_keeps_the_abort_and_drops_the_nag(self) -> None:
+        diag = cs._console_diagnostic(self.CONSOLE)
+        assert "has no bytecode" in diag
+        assert "abstract" in diag
+        assert "certora-cli version" not in diag
+        assert "pip3 install" not in diag
+        assert "Compiling contracts/" not in diag
+
+    def test_console_diagnostic_is_empty_when_only_noise_was_printed(self) -> None:
+        assert cs._console_diagnostic(
+            "WARNING: upgrade available\nCompiling src/Vault.sol...\n") == ""
+        assert cs._console_diagnostic("") == ""
+
+    def _run_with(self, tmp_path, monkeypatch, console: str):
+        repo = _repo(tmp_path)
+        out = tmp_path / "out"
+        _with_invariants(out)
+        _with_fingerprint(out)
+        # Overlapping keys in BOTH files: the static guess would fire.
+        (repo / "package.json").write_text(
+            '{"dependencies": {"@openzeppelin/contracts": "^4.0.0"}}')
+        (repo / "remappings.txt").write_text(
+            "@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/\n")
+
+        class _Proc:
+            returncode = 1
+            stdout = console
+            stderr = ""
+
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+        return cs.run_certora(
+            repo, output_dir=out,
+            invariants=[Invariant(
+                id="solvency", expression="target.totalAssets() >= 0",
+                description="assets non-negative")])
+
+    def test_a_console_cause_wins_over_the_package_key_guess(
+            self, tmp_path, monkeypatch) -> None:
+        res = self._run_with(tmp_path, monkeypatch, self.CONSOLE)
+        reason = res["skippedReason"]
+        assert "UNDECIDED" in reason
+        assert "has no bytecode" in reason
+        # The unverified remappings story must not be asserted alongside it.
+        assert "package.json and remappings.txt" not in reason
+
+    def test_a_silent_abort_marks_the_package_key_cause_as_a_guess(
+            self, tmp_path, monkeypatch) -> None:
+        res = self._run_with(
+            tmp_path, monkeypatch, "WARNING: upgrade available\n")
+        reason = res["skippedReason"]
+        assert "the console output names no cause" in reason
+        assert "a likely candidate" in reason
+        assert "@openzeppelin/contracts" in reason
 
 
 # ── #3426-#3428: the generated spec has to reach a solver ───────────────────
@@ -1309,3 +1634,78 @@ class TestAnUnrunnableCompilerIsNotAProverRun:
         assert result["ran"] is False
         assert result["skipReasonKind"] == "not-installed"
         assert "neither on PATH nor an executable file" in result["skippedReason"]
+
+
+class TestEnvFreeIsTransitive:
+    """#3801: the envfree check was own-body-only, so a getter that reached
+    `block.timestamp` through a callee was still declared envfree, and
+    `envfreeFuncsStaticCheck` -- which is all-or-nothing and runs BEFORE any
+    rule -- aborted the whole verification. Nothing was decided for the target.
+    """
+
+    SRC = (
+        "contract Vault { uint256 e; "
+        "function totalAssets() public view returns (uint256) "
+        "{ return block.timestamp - e; } "
+        "function convertToAssets(uint256 s) public view returns (uint256) "
+        "{ return s * totalAssets(); } "
+        "function previewStartExit(uint256 s) external view returns (uint256) "
+        "{ return convertToAssets(s); } "
+        "function totalSupply() public view returns (uint256) { return e; } }"
+    )
+
+    def test_a_caller_two_hops_from_block_timestamp_is_not_envfree(self):
+        readers = cs.env_reading_functions(self.SRC)
+        assert "totalAssets" in readers          # direct, as before
+        assert "convertToAssets" in readers      # one hop
+        assert "previewStartExit" in readers     # two hops -- the reported miss
+        # Still targeted: a getter that reaches no env member keeps envfree,
+        # or the fix would trade one aborted run for a spec of env-taking rules.
+        assert "totalSupply" not in readers
+
+    def test_the_methods_block_withholds_envfree_from_the_caller(self):
+        eps = [
+            EntryPoint("previewStartExit", ("uint256",), "view", ("uint256",)),
+            EntryPoint("totalSupply", (), "view", ("uint256",)),
+        ]
+        spec = cs.generate_cvl_spec([], "Vault", eps, source_text=self.SRC)
+        preview = next(
+            ln for ln in spec.splitlines() if "previewStartExit" in ln)
+        supply = next(ln for ln in spec.splitlines() if "totalSupply" in ln)
+        assert "envfree;" not in preview and "NOT envfree" in preview
+        assert "envfree;" in supply
+
+    def test_the_env_read_may_live_in_an_INHERITED_body(self, tmp_path):
+        """Resolution is by name over the text handed in, so the scaffold
+        writer has to hand it the bases too: on the reported target the hop
+        that reaches `block.timestamp` (`convertToAssets`) is defined in
+        ERC4626Upgradeable, not in the verified file."""
+        (tmp_path / "src").mkdir(parents=True)
+        (tmp_path / "src/Base.sol").write_text(
+            "pragma solidity ^0.8.20;\n"
+            "contract Base {\n"
+            "  function totalAssets() public view virtual returns (uint256) "
+            "{ return 1; }\n"
+            "  function convertToAssets(uint256 s) public view returns (uint256) "
+            "{ return s * totalAssets(); }\n"
+            "}\n")
+        (tmp_path / "src/Vault.sol").write_text(
+            "pragma solidity ^0.8.20;\n"
+            'import {Base} from "./Base.sol";\n'
+            "contract Vault is Base {\n"
+            "  uint256 e;\n"
+            "  function totalAssets() public view override returns (uint256) "
+            "{ return block.timestamp - e; }\n"
+            "  function previewStartExit(uint256 s) external view "
+            "returns (uint256) { return convertToAssets(s); }\n"
+            "}\n")
+        text = (tmp_path / "src/Vault.sol").read_text()
+        eps = [EntryPoint("previewStartExit", ("uint256",), "view",
+                          ("uint256",))]
+        manifest = cs.write_certora_scaffold(
+            tmp_path, "Vault", "src/Vault.sol", eps, [], source_text=text)
+        spec = (tmp_path / manifest["specPath"]).read_text()
+        preview = next(
+            ln for ln in spec.splitlines() if "previewStartExit" in ln)
+        assert "envfree;" not in preview, preview
+        assert "NOT envfree" in preview

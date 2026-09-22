@@ -40,6 +40,7 @@ defects consists of.
 
 from __future__ import annotations
 
+import shutil
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -54,6 +55,7 @@ from audit_core.runner import (
 )
 
 __all__ = [
+    "DotCollector",
     "SlitherSweep",
     "SlitherUnit",
     "solidity_project_roots",
@@ -149,6 +151,131 @@ class SlitherUnit:
         if not path or self.label == ".":
             return path
         return f"{self.label}/{path}"
+
+
+@dataclass
+class DotCollector:
+    """Reclaim the ``.dot`` files ONE sweep's units wrote into the target tree.
+
+    A slither DOT printer (``call-graph``, ``inheritance-graph``, ``cfg``) does
+    not write to stdout: it writes files, into the directory the invocation ran
+    from — which for a sweep is a PROJECT ROOT INSIDE THE AUDITED REPO. A caller
+    that runs such a printer and only keeps ``sweep.text()`` therefore leaves
+    its whole real output behind in the evidence it is auditing. Measured on a
+    three-repo target: 194 untracked ``*.call-graph.dot`` across the three
+    working trees and none in audit-output, which is enough to make
+    ``git status`` useless and to pollute the diff that the p9 remediation
+    tools and ``review_diff`` are scoped by. The audit must not mutate the
+    target. (#3789, #3812)
+
+    Hook it into :func:`sweep_slither` as ``before_unit=`` / ``on_unit=`` and
+    call :meth:`move_into` afterwards. Ownership is decided by ``(path ->
+    mtime)`` rather than by a set-difference of directory listings: slither
+    writes DETERMINISTIC names and overwrites them in place, so a dot left by
+    an earlier interrupted run already occupies the name the printer is about
+    to write and a set-difference classifies it as pre-existing forever — never
+    collected and never disposed of, an absorbing state where one leaked dot
+    can never be reclaimed. A file is ours when it is new OR when this run
+    rewrote it; a checked-in ``.dot`` the printer never touched keeps its mtime
+    and is left strictly alone.
+    """
+
+    repo: Path
+    #: Per directory, the (path -> mtime_ns) known before this sweep touched it.
+    _seen: dict[Path, dict[Path, int]] = field(default_factory=dict)
+    #: Every dot this sweep wrote, in collection order.
+    produced: list[Path] = field(default_factory=list)
+
+    @staticmethod
+    def _mtimes(where: Path) -> dict[Path, int]:
+        stamps: dict[Path, int] = {}
+        for f in where.glob("*.dot"):
+            try:
+                stamps[f] = f.stat().st_mtime_ns
+            except OSError:
+                continue
+        return stamps
+
+    def before_unit(self, root: Path, target: str) -> None:
+        """Snapshot a unit's dot directory BEFORE slither runs in it.
+
+        Not *root*: a per-file unit writes beside the source it was given, not
+        into the cwd. And before the run, or the files slither is about to
+        write count as pre-existing and nothing is ever collected. (#3774)
+        """
+        where = SlitherUnit.dot_dir(Path(root), target)
+        self._seen.setdefault(where, self._mtimes(where))
+
+    def on_unit(self, unit: SlitherUnit) -> None:
+        """Collect what this unit wrote, while its cwd is still the live one."""
+        where = unit.dotDir
+        known = self._seen.setdefault(where, self._mtimes(where))
+        for f, stamp in sorted(self._mtimes(where).items()):
+            if known.get(f) != stamp:
+                self.produced.append(f)
+            known[f] = stamp
+
+    def dots(self) -> list[Path]:
+        """The collected dots, deduplicated and ordered."""
+        return sorted(set(self.produced))
+
+    @property
+    def repoLabel(self) -> str:
+        """The audited tree's own directory name, for the destination path.
+
+        Resolved, because ``Path(".").name`` is the empty string and a caller
+        that passes a relative repo would otherwise file every dot at the top
+        of the destination — the collision this prefix exists to prevent.
+        """
+        return Path(self.repo).resolve().name or "repo"
+
+    def move_into(self, dest_dir: Path | None) -> int:
+        """MOVE the collected dots out of the target tree and into *dest_dir*.
+
+        #955's remedy for "slither's dots linger in the audited repo" was to
+        DELETE them, which honours the no-write-into-evidence rule by throwing
+        away output the audit paid to produce. Moving satisfies both halves:
+        the audited tree is left as it was found, and the graphs reach the
+        deliverable. Never raises — disposal must not fail a phase whose
+        analysis already succeeded.
+
+        Each dot is filed under ``<repo name>/<its path relative to repo>``,
+        never flattened to a basename, because ``all_contracts.call-graph.dot``
+        is the name EVERY compilation unit writes. The repo-relative half
+        separates the roots of one multi-root sweep; the repo-name half
+        separates repeated invocations, which is how a target with no unified
+        ``foundry.toml`` is actually audited — the tool run once per build root
+        with one shared output directory, where three runs would otherwise
+        overwrite each other's graph and the last one would look like the whole
+        engagement.
+
+        With no *dest_dir* the dots are DELETED instead, because a caller
+        running without an output directory writes no artefacts anywhere and
+        leaving them would be pollution with nothing gained. Either way the
+        audited tree ends up as it was found, which is the invariant that
+        matters and the one a conditional "keep them where they are" would
+        break for exactly the runs nobody inspects.
+        """
+        kept = 0
+        for f in self.dots():
+            if dest_dir is None:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+                continue
+            try:
+                rel = f.relative_to(self.repo)
+            except ValueError:
+                rel = Path(f.name)
+            dest = dest_dir / self.repoLabel / rel
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(f), str(dest))
+            except OSError:
+                continue
+            kept += 1
+        return kept
 
 
 @dataclass

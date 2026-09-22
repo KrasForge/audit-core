@@ -140,7 +140,21 @@ class SourceUnit:
 # ── Structural parser ───────────────────────────────────────────────────────
 
 _PRAGMA_RE = re.compile(r"^\s*pragma\s+([^\n;]+);", re.MULTILINE)
-_IMPORT_RE = re.compile(r"""^\s*import\s+[^\n;]*?["']([^"']+)["']""", re.MULTILINE)
+#: Any Solidity import, in any of its forms and ACROSS HOWEVER MANY LINES it is
+#: written: `import "x";`, `import {A} from "x";`, `import * as L from "x";`, and
+#: the brace list broken over several lines that OpenZeppelin v5 / LayerZero
+#: house style uses. The body used to be `[^\n;]*?`, which cannot cross a
+#: newline, so a multi-line brace import was invisible to every consumer of this
+#: pattern -- the IR's `imports` tuple silently dropped it, and the p5 scribble
+#: workspace (which carried a byte-identical copy of this regex) staged an
+#: import closure with holes in it, so `scribble --arm` died on "Couldn't find
+#: <dep>" and armed NONE of the derived annotations. Excluding the quote
+#: characters instead of the newline keeps the match bounded to one statement.
+#: (#3800)
+IMPORT_SPEC_RE = re.compile(r"""^\s*import\s+[^;"']*["']([^"']+)["']""",
+                            re.MULTILINE)
+#: Back-compat alias for this module's own use.
+_IMPORT_RE = IMPORT_SPEC_RE
 _CONTRACT_RE = re.compile(
     r"\b(?P<abstract>abstract\s+)?(?P<kind>contract|interface|library)\s+"
     r"(?P<name>\w+)(?P<bases>[^{]*)\{",

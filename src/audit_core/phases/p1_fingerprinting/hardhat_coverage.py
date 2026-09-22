@@ -25,6 +25,7 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     classify_zero_coverage,
     find_untested_critical_paths,
     find_untested_privileged_functions,
+    measurable_records,
 )
 from audit_core.runner import (
     invalidate_build_info,
@@ -231,12 +232,22 @@ def parse_hardhat_coverage_json(
         f_total = len(f_map)
         f_hit = sum(1 for v in f_map.values() if isinstance(v, (int, float)) and v > 0) if f_total else 0
 
-        s_pct = round(s_hit / s_total * 100, 2) if s_total else 0.0
-        # A branchless file is N/A (sentinel -1), not 0% branch coverage, so it
-        # is excluded from low-branch flagging rather than dragging the file
-        # down. (#925)
+        # "0 of 0" is N/A, not 0% — the same -1 sentinel, for the same reason,
+        # on all four metrics. Only BRANCHES carried it (#925), so a pure
+        # `interface` (no statements, no functions: `"s": {}, "f": {}`) came back
+        # as `line 0.0, function 0.0` — byte-for-byte the record a contract
+        # nobody tested produces. `_is_zero_coverage` then read the interface as
+        # a test gap, `find_untested_critical_paths` cross-referenced it against
+        # the lifecycle states declared on it, and three interface files became
+        # seven `untestedCriticalPaths` entries on a target measured at 100%
+        # line/branch/function. p2 review planning reads those straight into the
+        # lane queue, so the cost is review lanes sent after gaps that do not
+        # exist. The flags are emitted alongside so a consumer that classifies
+        # per-metric (p3's coverage_analysis `_has_lines` / `_has_branches`) gets
+        # the denominator without re-deriving it from the percentage. (#3706)
+        s_pct = round(s_hit / s_total * 100, 2) if s_total else -1.0
         b_pct = round(b_hit / b_total * 100, 2) if b_total else -1.0
-        f_pct = round(f_hit / f_total * 100, 2) if f_total else 0.0
+        f_pct = round(f_hit / f_total * 100, 2) if f_total else -1.0
         l_pct = s_pct  # Istanbul treats lines ≈ statements
 
         records.append({
@@ -245,6 +256,8 @@ def parse_hardhat_coverage_json(
             "statement": s_pct,
             "branch": b_pct,
             "function": f_pct,
+            "hasLines": s_total > 0,
+            "hasBranch": b_total > 0,
         })
 
     return records
@@ -375,6 +388,164 @@ def hardhat_test_files(repo: Path) -> list[str]:
     return seen
 
 
+def hardhat_coverage_roots(repo: Path) -> list[Path]:
+    """Directories to run ``npx hardhat coverage`` from, shallowest first. (#3854)
+
+    This runner spawned ``npx hardhat coverage`` with ``cwd=repo``
+    unconditionally and read ``repo/coverage/coverage-final.json``, so on any
+    layout that puts the Hardhat project *below* the repo root it invoked the
+    tool where no config exists. The observed target holds an `ether/` Hardhat
+    project and a `tron/` TronBox project and nothing at the root: hardhat
+    answered ``Error HHE3: No Hardhat config file found``, exit 1 became
+    ``degraded: "hardhat coverage failed (exit 1) and wrote no coverage report
+    this run"``, and that landed in ``attack-surface.json testCoverage`` for a
+    project whose in-scope contracts are at 100% statement/branch/function/line
+    coverage. An affirmative "untested" claim, produced by a run that never
+    reached a compiler, feeding the p5 coverage dashboard and the p8 coverage
+    limitations.
+
+    It is `environment_setup._build_roots` (#3708) one module over — the same
+    "no manifest at the root" layout and the same fix, which is why the root
+    resolution is *that* function rather than a second implementation of it.
+    Phase 1.5.0 already built and tested `ether/` successfully on this exact
+    repo while 1.5.2 called it unbuildable.
+
+    Falling back to ``[repo]`` when no config is found anywhere keeps the
+    no-Hardhat-project case reporting the tool's own real failure instead of
+    silently measuring nothing, and leaves every single-root layout byte-for-byte
+    as it was.
+    """
+    # Imported lazily: environment_setup pulls in the rest of Phase 1.5, and a
+    # module-level import here would make that cycle load-bearing.
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _MAX_BUILD_ROOTS,
+        _build_roots,
+    )
+
+    root = Path(repo)
+    # The same cap Phase 1.5.0 applies: each root costs a full instrumented
+    # compile plus the target's whole suite, under a 900s timeout apiece.
+    roots = _build_roots(root, "hardhat")[:_MAX_BUILD_ROOTS]
+    return roots or [root]
+
+
+def _root_label(root: Path, repo: Path) -> str:
+    """Repo-relative name of *root*, or ``"."`` for the repo root itself."""
+    try:
+        rel = root.relative_to(repo).as_posix()
+    except ValueError:
+        return str(root)
+    return rel or "."
+
+
+def _coverage_for_root(
+    root: Path,
+    repo: Path,
+    output_dir: Path | None,
+    *,
+    suffix: str,
+) -> tuple[list[dict], str | None]:
+    """Run coverage in one project root; return ``(records, degraded)``.
+
+    *records* carry REPO-relative paths whichever root produced them, because
+    every consumer (``attackSurface[].target``, ``lifecycle[].files``) holds
+    repo-relative ones. *suffix* disambiguates this root's raw captures.
+    """
+    records: list[dict] = []
+    degraded: str | None = None
+
+    json_path = root / "coverage" / "coverage-final.json"
+    # Snapshot the report's mtime *before* the run so a coverage-final.json
+    # the (untrusted) target ships in git — or one a previous run left
+    # behind — can be told apart from one this run wrote. (#3065)
+    pre_mtime = _mtime(json_path)
+    result = _run_hardhat_coverage(root, timeout=900)
+    # Whatever the outcome, the build cache is now describing INSTRUMENTED
+    # sources: solidity-coverage rewrites every `.sol` in place, compiles,
+    # and restores the originals, so `artifacts/` survives with source maps
+    # for text that is no longer on disk -- and NEWER than the sources, so
+    # every mtime freshness check reads it as maximally current. p1 runs
+    # coverage and p3 runs slither, so on the ordinary pipeline order
+    # slither died with `InvalidCompilation: ... falls outside the cached
+    # source` and contributed 0 findings while 73 other detectors reported
+    # normally. Invalidated unconditionally: a run that failed part-way
+    # through instrumentation leaves the same wrong artifacts. (#3474)
+    # Per-root, because that is where the instrumented artifacts landed.
+    dropped = invalidate_build_info(root)
+    if dropped:
+        _log(
+            f"dropped {', '.join(dropped)}: the build cache now describes "
+            f"coverage-instrumented sources, so the next slither run must "
+            f"recompile"
+        )
+    save_raw(output_dir, f"hardhat-coverage-stdout{suffix}", result.stdout)
+    if result.stderr:
+        save_raw(output_dir, f"hardhat-coverage-stderr{suffix}", result.stderr)
+
+    if result.returncode == 0:
+        # Primary: JSON coverage report
+        if json_path.exists():
+            # Pass ``root`` so the absolute Istanbul keys land as
+            # root-relative paths the cross-reference can match. (#2898)
+            records = parse_hardhat_coverage_json(json_path, root)
+            _log(f"parsed {len(records)} records from coverage-final.json")
+
+        # Fallback: terminal table (regex-based)
+        if not records:
+            records = parse_hardhat_coverage(result.stdout)
+            _log(f"parsed {len(records)} contract coverage records from terminal (fallback)")
+
+        # Save lcov.info if generated
+        lcov_path = root / "coverage" / "lcov.info"
+        if lcov_path.exists():
+            lcov_content = lcov_path.read_text(errors="replace")
+            save_raw(output_dir, f"hardhat-coverage-lcov{suffix}", lcov_content)
+            _log("saved lcov.info")
+    else:
+        _log(f"hardhat coverage failed (exit {result.returncode})")
+
+        # The JSON fallback used to fire on *any* non-zero exit and on the
+        # mere existence of coverage/coverage-final.json — so an unusable
+        # npx (127) or a killed run (124) still passed off a report the
+        # target committed to git (or a stale one from an earlier run) as
+        # this run's measured coverage, i.e. "no coverage gaps" straight out
+        # of a file the untrusted target controls. A tool that could not run
+        # must no-op, so those two codes read no report at all; any other
+        # non-zero exit (a failing test in the target suite is routine on an
+        # audit snapshot) may still use the report — but only the one this
+        # run actually wrote. (#3065)
+        post_mtime = _mtime(json_path)
+        wrote_report = post_mtime is not None and post_mtime != pre_mtime
+        if result.returncode in (124, 127):
+            degraded = (
+                f"hardhat coverage could not run (exit {result.returncode}); "
+                "any coverage-final.json on disk is not this run's and was "
+                "not read"
+            )
+            _log(degraded)
+        elif wrote_report:
+            records = parse_hardhat_coverage_json(json_path, root)
+            _log(f"parsed {len(records)} records from coverage-final.json (fallback)")
+            degraded = (
+                f"hardhat coverage exited {result.returncode} (failing tests "
+                "in the target suite); coverage read from the "
+                "coverage-final.json this run still wrote"
+            )
+        else:
+            degraded = (
+                f"hardhat coverage failed (exit {result.returncode}) and "
+                "wrote no coverage report this run"
+            )
+            _log(degraded)
+
+    prefix = _root_label(root, repo)
+    if prefix not in (".", ""):
+        for rec in records:
+            rec["file"] = f"{prefix}/{rec['file']}"
+
+    return records, degraded
+
+
 def run_hardhat_coverage(
     repo: Path,
     scope: dict,
@@ -402,90 +573,41 @@ def run_hardhat_coverage(
     # asked, which is the other half of how the gate was bypassable. (#3332)
     gate = untrusted_build_gate()
 
+    roots = hardhat_coverage_roots(repo)
+
     if not skip_tools and which("npx") and gate.allowed:
         _log("running npx --no-install hardhat coverage (scrubbed env)")
-        json_path = repo / "coverage" / "coverage-final.json"
-        # Snapshot the report's mtime *before* the run so a coverage-final.json
-        # the (untrusted) target ships in git — or one a previous run left
-        # behind — can be told apart from one this run wrote. (#3065)
-        pre_mtime = _mtime(json_path)
-        result = _run_hardhat_coverage(repo, timeout=900)
-        # Whatever the outcome, the build cache is now describing INSTRUMENTED
-        # sources: solidity-coverage rewrites every `.sol` in place, compiles,
-        # and restores the originals, so `artifacts/` survives with source maps
-        # for text that is no longer on disk -- and NEWER than the sources, so
-        # every mtime freshness check reads it as maximally current. p1 runs
-        # coverage and p3 runs slither, so on the ordinary pipeline order
-        # slither died with `InvalidCompilation: ... falls outside the cached
-        # source` and contributed 0 findings while 73 other detectors reported
-        # normally. Invalidated unconditionally: a run that failed part-way
-        # through instrumentation leaves the same wrong artifacts. (#3474)
-        dropped = invalidate_build_info(repo)
-        if dropped:
+        if roots != [Path(repo)]:
             _log(
-                f"dropped {', '.join(dropped)}: the build cache now describes "
-                f"coverage-instrumented sources, so the next slither run must "
-                f"recompile"
+                "hardhat project(s) below the repo root: "
+                f"{', '.join(_root_label(r, Path(repo)) for r in roots)}"
             )
-        save_raw(output_dir, "hardhat-coverage-stdout", result.stdout)
-        if result.stderr:
-            save_raw(output_dir, "hardhat-coverage-stderr", result.stderr)
+        # One result per root, kept apart so that one root's *absence* of a
+        # Hardhat config can never overwrite another root's real measurement.
+        # (#3854)
+        failures: list[str] = []
+        measured: list[str] = []
+        for root in roots:
+            label = _root_label(root, Path(repo))
+            suffix = "" if label == "." else "-" + label.replace("/", "-")
+            root_records, root_degraded = _coverage_for_root(
+                root, Path(repo), output_dir, suffix=suffix,
+            )
+            records.extend(root_records)
+            if root_records:
+                measured.append(label)
+            if root_degraded:
+                failures.append(f"{label}: {root_degraded}")
 
-        if result.returncode == 0:
-            # Primary: JSON coverage report
-            if json_path.exists():
-                # Pass ``repo`` so the absolute Istanbul keys land as
-                # repo-relative paths the cross-reference can match. (#2898)
-                records = parse_hardhat_coverage_json(json_path, repo)
-                _log(f"parsed {len(records)} records from coverage-final.json")
-
-            # Fallback: terminal table (regex-based)
-            if not records:
-                records = parse_hardhat_coverage(result.stdout)
-                _log(f"parsed {len(records)} contract coverage records from terminal (fallback)")
-
-            # Save lcov.info if generated
-            lcov_path = repo / "coverage" / "lcov.info"
-            if lcov_path.exists():
-                lcov_content = lcov_path.read_text(errors="replace")
-                save_raw(output_dir, "hardhat-coverage-lcov", lcov_content)
-                _log("saved lcov.info")
-        else:
-            _log(f"hardhat coverage failed (exit {result.returncode})")
-
-            # The JSON fallback used to fire on *any* non-zero exit and on the
-            # mere existence of coverage/coverage-final.json — so an unusable
-            # npx (127) or a killed run (124) still passed off a report the
-            # target committed to git (or a stale one from an earlier run) as
-            # this run's measured coverage, i.e. "no coverage gaps" straight out
-            # of a file the untrusted target controls. A tool that could not run
-            # must no-op, so those two codes read no report at all; any other
-            # non-zero exit (a failing test in the target suite is routine on an
-            # audit snapshot) may still use the report — but only the one this
-            # run actually wrote. (#3065)
-            post_mtime = _mtime(json_path)
-            wrote_report = post_mtime is not None and post_mtime != pre_mtime
-            if result.returncode in (124, 127):
-                degraded = (
-                    f"hardhat coverage could not run (exit {result.returncode}); "
-                    "any coverage-final.json on disk is not this run's and was "
-                    "not read"
-                )
-                _log(degraded)
-            elif wrote_report:
-                records = parse_hardhat_coverage_json(json_path, repo)
-                _log(f"parsed {len(records)} records from coverage-final.json (fallback)")
-                degraded = (
-                    f"hardhat coverage exited {result.returncode} (failing tests "
-                    "in the target suite); coverage read from the "
-                    "coverage-final.json this run still wrote"
-                )
-            else:
-                degraded = (
-                    f"hardhat coverage failed (exit {result.returncode}) and "
-                    "wrote no coverage report this run"
-                )
-                _log(degraded)
+        if failures and not measured:
+            degraded = "; ".join(failures)
+        elif failures:
+            # Something WAS measured, so the artifact must not say the run
+            # produced nothing — but the roots that failed still get named.
+            degraded = (
+                f"coverage measured under {', '.join(measured)}; "
+                + "; ".join(failures)
+            )
     elif skip_tools:
         degraded = "hardhat coverage not run (--skip-tools)"
         _log("skipping npx (--skip-tools)")
@@ -503,8 +625,20 @@ def run_hardhat_coverage(
     # also exits 0 and reports every contract at 0%. Same rule -- a run that
     # collected no test measured nothing, however well-formed its report is.
     # Both halves required, for the reasons the forge sibling documents.
-    test_files = hardhat_test_files(repo)
-    all_zero = bool(records) and all(_is_zero_coverage(r) for r in records)
+    # Counted per root: a nested Hardhat project keeps its suite under
+    # `<root>/test/`, and looking only at `<repo>/test/` would call a fully
+    # tested project untested — the very claim #3854 is about.
+    test_files = [
+        f"{_root_label(root, Path(repo))}/{name}".removeprefix("./")
+        for root in roots
+        for name in hardhat_test_files(root)
+    ]
+    # Only files with something to cover take part in the all-zero judgement:
+    # once an uncoverable interface stops counting as zero it must stop counting
+    # in the quantifier too, or a repo of interfaces plus genuinely untested
+    # contracts would no longer trip this check. (#3706)
+    measurable = measurable_records(records)
+    all_zero = bool(measurable) and all(_is_zero_coverage(r) for r in measurable)
     if all_zero and not test_files and not degraded:
         degraded = (
             f"no test file under test/ or tests/: hardhat coverage "
@@ -513,6 +647,19 @@ def run_hardhat_coverage(
         )
         _log(degraded)
         records = []
+
+    # The mirror of the forge sibling's empty-but-not-degraded hole (#3835):
+    # `npx hardhat coverage` can exit 0 and write no report a parser can read
+    # (no compilable project under this root, a config that resolves to no
+    # source), and every `degraded` assignment above keys on a NON-ZERO exit or
+    # on the tool being unavailable. The raw text said UNKNOWN and the artifact
+    # said nothing.
+    if not records and not degraded:
+        degraded = (
+            "hardhat coverage ran but produced no parseable coverage data (no "
+            "contract was measured), so coverage is UNKNOWN here, not clean"
+        )
+        _log(degraded)
 
     # Classify (reuse forge_coverage classifiers)
     zero_cov = classify_zero_coverage(records)

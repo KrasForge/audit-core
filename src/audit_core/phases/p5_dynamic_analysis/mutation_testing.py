@@ -50,8 +50,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -59,6 +62,7 @@ from pathlib import Path
 from audit_core import runner
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.models import (
+    CampaignIntensity,
     DynamicAnalysisResults,
     FileMutationSummary,
     Mutant,
@@ -496,12 +500,61 @@ def _summarise(mutants: list[Mutant]) -> tuple[dict[str, int], list[FileMutation
 #: default samples; ``max_mutants=0`` runs the census.
 DEFAULT_MAX_MUTANTS = 100
 
-#: Per-mutant `forge test` ceiling. A mutant can turn a bounded loop unbounded,
-#: so a mutant that hangs is a *timeout* verdict, not a stuck campaign.
+#: FLOOR for one campaign `forge test`, seconds. A mutant can turn a bounded
+#: loop unbounded, so a mutant that hangs is a *timeout* verdict rather than a
+#: stuck campaign — but "hung" is only meaningful RELATIVE to how long the
+#: unmutated suite takes, which is why this is now a floor and not the ceiling
+#: itself. See :func:`run_timeout`. (#3880)
 _FORGE_TEST_TIMEOUT = 180
 
 #: The whole campaign's wall-clock ceiling.
 _CAMPAIGN_TIMEOUT = 3600
+
+#: How many times the BASELINE's measured duration a mutant may take before it
+#: is called hung. A mutant runs the same tests as the baseline, so a healthy
+#: one lands within a small multiple of it; three leaves room for the slower
+#: paths a mutation opens without admitting an unbounded loop.
+_MUTANT_TIMEOUT_FACTOR = 3
+
+#: The largest share of the campaign's wall-clock budget any ONE `forge test`
+#: may consume. The per-mutant deadline is checked BEFORE a run starts, so the
+#: campaign can overrun `_CAMPAIGN_TIMEOUT` by at most one run's ceiling; at a
+#: half share that overrun is bounded and a slow baseline still leaves budget
+#: for mutants to be scored at all.
+_RUN_BUDGET_SHARE = 0.5
+
+#: Operator override for the per-run ceiling, in seconds, when the derived one
+#: is still wrong for the tree in front of them. ``0``/unparseable means "use
+#: the derived value", never "no ceiling".
+TEST_TIMEOUT_VAR = "AUDIT_CORE_FORGE_TEST_TIMEOUT"
+
+#: `forge config --json` reads the merged configuration and runs nothing, so it
+#: is fast; this only exists so a wedged forge cannot stall the campaign before
+#: it starts.
+_CONFIG_TIMEOUT = 60
+
+#: Settings that decide how HARD the suite is run, i.e. what a mutation score is
+#: a score *of*. `FOUNDRY_PROFILE` is on the child-environment allowlist
+#: unconditionally; the rest reach the child only when an operator widens it
+#: with `AUDIT_CORE_ENV_PASSTHROUGH` / `AUDIT_CORE_ENV_INHERIT`, which is
+#: exactly what an operator does to get a large suite under a ceiling. (#3880)
+_INTENSITY_ENV: tuple[str, ...] = (
+    "FOUNDRY_PROFILE",
+    "FOUNDRY_FUZZ_RUNS",
+    "FOUNDRY_FUZZ_MAX_TEST_REJECTS",
+    "FOUNDRY_INVARIANT_RUNS",
+    "FOUNDRY_INVARIANT_DEPTH",
+    "FOUNDRY_INVARIANT_FAIL_ON_REVERT",
+    "FOUNDRY_INVARIANT_SHRINK_RUN_LIMIT",
+)
+
+#: Intensity-shaped variables audit-core sets ITSELF (see `_campaign_env`).
+#: They make one run comparable with the next rather than changing the suite's
+#: power, so reporting them as operator overrides would cry wolf on every run.
+_AUDIT_CORE_SET_ENV = frozenset({
+    "FOUNDRY_INVARIANT_FAILURE_PERSIST_DIR",
+    "FOUNDRY_FUZZ_SEED",
+})
 
 #: How many baseline-failing test names the campaign note quotes. The whole set
 #: can be dozens (43 on the ERC-4337 EntryPoint), and `notes` is read inline.
@@ -543,25 +596,222 @@ def _campaign_env(persist_dir: Path) -> dict[str, str]:
     }
 
 
-def target_has_own_foundry_tests(repo: Path) -> bool:
-    """Whether *repo* carries a Foundry test outside audit-core's generated dir.
+def _timeout_override() -> int:
+    """The operator's per-run ceiling, or 0 for "derive it". (#3880)"""
+    try:
+        value = int(os.environ.get(TEST_TIMEOUT_VAR, "") or 0)
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
 
-    Any ``.sol`` under the profile's test root that is not inside
-    ``test/<AUDIT_CORE_TEST_SUBDIR>/`` counts. That is deliberately generous —
-    a bare fixture or mock with no ``test`` function counts too — because the
-    generous answer keeps :func:`_forge_test_cmd` on the exclusion it has always
-    used, and the baseline's own 0-test gate still catches a tree whose only
-    non-generated files turn out to collect nothing.
+
+def run_timeout(baseline_seconds: float | None = None) -> int:
+    """Ceiling for one campaign `forge test`, in seconds. (#3880)
+
+    A fixed 180s served as both the hang detector AND the ceiling, and those are
+    different jobs. The baseline run has no mutation applied, so it cannot be
+    hung by one: capping it at the hang detector's threshold turns "this suite
+    is large" into "the baseline is not usable", and the whole pass then reports
+    ``status: planned`` / ``mutationScore: null`` for a suite that is perfectly
+    healthy. Observed on a 198-test Phase-5 baseline, which needs more than 180s
+    at the intensity the project configures. The operator's workaround — drive
+    the campaign at a reduced intensity through the environment — makes it score
+    again, at settings the project does not ship, which is the SECOND half of
+    the same defect (see :func:`campaign_intensity`).
+
+    So the budget guard is the campaign's, not the run's: *baseline_seconds*
+    ``None`` (the baseline) gets the whole per-run budget, and a mutant gets a
+    multiple of what the baseline actually took — a real hang detector, because
+    it is calibrated against the same tests taking a known time — clamped into
+    ``[_FORGE_TEST_TIMEOUT, budget]``. ``_CAMPAIGN_TIMEOUT`` still stops the
+    campaign either way, so nothing here makes a run unbounded.
+    """
+    override = _timeout_override()
+    if override:
+        return override
+    budget = max(_FORGE_TEST_TIMEOUT, int(_CAMPAIGN_TIMEOUT * _RUN_BUDGET_SHARE))
+    if baseline_seconds is None:
+        return budget
+    derived = math.ceil(max(0.0, baseline_seconds) * _MUTANT_TIMEOUT_FACTOR)
+    return max(_FORGE_TEST_TIMEOUT, min(derived, budget))
+
+
+def campaign_intensity(repo: Path, env: dict[str, str]) -> CampaignIntensity:
+    """What `forge test` will actually run at, in *repo* under *env*. (#3880)
+
+    Read back from ``forge config --json`` rather than parsed out of
+    ``foundry.toml``, because the file is not the whole answer: forge merges the
+    profile, the environment and its own defaults, and the environment is the
+    part that moves. Run with the campaign's own *env* through the same
+    :func:`runner.child_env` allowlist the campaign's ``forge test`` goes
+    through, so what is recorded is what was used and not what a second code
+    path believes was used.
+
+    Never raises and never refuses: an unreadable intensity is a caveat carried
+    in ``reason``, because the score is still worth having with a note that its
+    conditions are unknown, and losing the whole campaign to a `forge config`
+    hiccup would be a far worse trade.
+    """
+    effective = runner.child_env(env)
+    overrides = sorted(
+        name for name in _INTENSITY_ENV
+        if name in effective and name not in _AUDIT_CORE_SET_ENV
+    )
+    proc = runner.run(
+        ["forge", "config", "--json"], cwd=repo, timeout=_CONFIG_TIMEOUT, env=env,
+    )
+    skip = runner.result_skip_reason(proc)
+    if skip:
+        return CampaignIntensity(
+            envOverrides=overrides, reason=f"`forge config --json` {skip}")
+    try:
+        cfg = json.loads(getattr(proc, "stdout", "") or "")
+    except (ValueError, TypeError):
+        return CampaignIntensity(
+            envOverrides=overrides,
+            reason="`forge config --json` output could not be parsed")
+    if not isinstance(cfg, dict):
+        return CampaignIntensity(
+            envOverrides=overrides,
+            reason="`forge config --json` did not return an object")
+    raw_fuzz, raw_inv = cfg.get("fuzz"), cfg.get("invariant")
+    fuzz: dict = raw_fuzz if isinstance(raw_fuzz, dict) else {}
+    invariant: dict = raw_inv if isinstance(raw_inv, dict) else {}
+
+    def _int(value: object) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return CampaignIntensity(
+        source="forge config --json",
+        profile=effective.get("FOUNDRY_PROFILE", "") or "default",
+        fuzzRuns=_int(fuzz.get("runs")),
+        invariantRuns=_int(invariant.get("runs")),
+        invariantDepth=_int(invariant.get("depth")),
+        envOverrides=overrides,
+    )
+
+
+def intensity_note(intensity: CampaignIntensity | None) -> str:
+    """The clause that makes a score interpretable. (#3880)
+
+    Always states the settings the run used, because "62.5%" and "37.5%" from
+    the same tree and the same plan differ only in how hard the suite was
+    driven. When the environment overrode the project's configuration it says
+    so in the terms a reader needs: the survivors are a LOWER bound, and the
+    kills were earned against a weaker suite than the project ships.
+    """
+    if intensity is None:
+        return ""
+    if not intensity.source:
+        return (
+            "; the fuzz/invariant intensity this was measured at could NOT be "
+            f"read ({intensity.reason or 'no reason recorded'}), so the score "
+            f"cannot be compared with another run's"
+        )
+    parts = []
+    if intensity.fuzzRuns is not None:
+        parts.append(f"fuzz {intensity.fuzzRuns} run(s)")
+    if intensity.invariantRuns is not None or intensity.invariantDepth is not None:
+        parts.append(
+            f"invariant {intensity.invariantRuns}x{intensity.invariantDepth}")
+    measured = ", ".join(parts) or "settings forge did not report"
+    note = f"; measured at {measured} (profile `{intensity.profile}`)"
+    if intensity.envOverrides:
+        note += (
+            f". Those settings were imposed from the ENVIRONMENT "
+            f"({', '.join(intensity.envOverrides)}), not by the project, so "
+            f"this score is not the one the project's own configuration would "
+            f"produce: a mutant that survived here may well be killed at the "
+            f"configured intensity, making every SURVIVOR a lower bound and "
+            f"every kill one earned against a weaker suite"
+        )
+    return note
+
+
+#: Header text marking a `.sol` under the test root as audit-core's OWN output
+#: rather than the target's. The first is what the p5/p6 generators actually
+#: write (`invariant_suite`, `certora_spec`, `harness_shim`, the p6 PoC
+#: templates); the second is the banner an auditor puts on a harness they hand-
+#: wrote for the engagement.
+_AUDIT_CORE_TEST_MARKERS = ("Generated by audit-core", "AUDIT INFRASTRUCTURE")
+
+#: How much of a file's head is searched for one of those markers. They live in
+#: the licence/provenance header, and scanning the whole file would let a
+#: target's own test disqualify itself by merely *mentioning* audit-core.
+_MARKER_HEAD_BYTES = 4096
+
+
+def _is_audit_core_test(path: Path, test_root: Path) -> bool:
+    """Whether *path* under *test_root* is audit-core's own test output.
+
+    Two signals, because neither alone covers what a real engagement tree holds:
+
+    * **The directory name.** ``test/<AUDIT_CORE_TEST_SUBDIR>/`` is where
+      :func:`runner.audit_core_test_dir` writes, but a run accumulates SIBLINGS
+      of it — a second generation pass lands in ``test/audit-core-generated/``,
+      and every one of those files is audit-core's too. Hence the ``audit-core``
+      *prefix* rather than the one literal segment.
+    * **The header marker.** A hand-authored harness for the engagement can sit
+      anywhere (``test/p5-fork/``), and no directory rule will ever enumerate
+      those names. What it does carry is the banner.
+
+    Getting this wrong in the permissive direction is the expensive one: a file
+    misread as the target's makes :func:`target_has_own_foundry_tests` claim a
+    suite the project does not have, and the campaign is then scored against a
+    baseline the exclusion has gutted. (#3781)
+    """
+    try:
+        rel = path.relative_to(test_root)
+    except ValueError:  # pragma: no cover - callers pass paths under the root
+        return False
+    for part in rel.parts[:-1]:
+        if part == runner.AUDIT_CORE_TEST_SUBDIR or part.startswith(
+                f"{runner.AUDIT_CORE_TEST_SUBDIR}-"):
+            return True
+    try:
+        with path.open("r", errors="replace") as fh:
+            head = fh.read(_MARKER_HEAD_BYTES)
+    except OSError:
+        return False
+    return any(marker in head for marker in _AUDIT_CORE_TEST_MARKERS)
+
+
+def _audit_core_test_dirs(test_root: Path) -> list[str]:
+    """Names of the directories under *test_root* that are wholly audit-core's.
+
+    Only whole directories, because ``--no-match-path`` is the only lever forge
+    gives us and a directory holding both a generated harness and a target test
+    cannot be excluded without taking the target test with it. In that case the
+    generated file stays in the baseline, which is the conservative side: it is
+    a known-red test the per-mutant failure-set subtraction already handles.
+    """
+    dirs: list[str] = []
+    for child in sorted(test_root.iterdir()):
+        if not child.is_dir():
+            continue
+        sols = list(child.rglob("*.sol"))
+        if sols and all(_is_audit_core_test(p, test_root) for p in sols):
+            dirs.append(child.name)
+    return dirs
+
+
+def target_has_own_foundry_tests(repo: Path) -> bool:
+    """Whether *repo* carries a Foundry test of its OWN.
+
+    Any ``.sol`` under the profile's test root that :func:`_is_audit_core_test`
+    does not claim counts. That is deliberately generous — a bare fixture or
+    mock with no ``test`` function counts too — because the generous answer
+    keeps :func:`_forge_test_cmd` on the exclusion it has always used, and the
+    baseline's own 0-test gate still catches a tree whose only non-generated
+    files turn out to collect nothing.
     """
     test_root = runner.foundry_test_dir(repo)
     if not test_root.is_dir():
         return False
-    generated = test_root / runner.AUDIT_CORE_TEST_SUBDIR
-    for path in test_root.rglob("*.sol"):
-        if path == generated or generated in path.parents:
-            continue
-        return True
-    return False
+    return any(
+        not _is_audit_core_test(path, test_root)
+        for path in test_root.rglob("*.sol")
+    )
 
 
 def _forge_test_cmd(repo: Path) -> list[str]:
@@ -584,11 +834,23 @@ def _forge_test_cmd(repo: Path) -> list[str]:
     harnesses are exactly the known-red baseline that :func:`failing_test_names`
     already subtracts per mutant (#3769) — a property that is red before the
     mutation is red after it too, and only a NEW failure kills. (#3778)
+
+    The glob is built from the directories that are ACTUALLY audit-core's, not
+    from the one literal ``audit-core`` segment. A tree carrying a second
+    generated dir (``test/audit-core-generated/``) was scored with only
+    ``*/audit-core/*`` excluded, so the older, weaker harness stayed in and
+    counted as the target's own suite while the larger hand-curated one was
+    dropped: 49 tests in the baseline where the tree collects 193. Forge's
+    globset takes brace alternation, verified against forge 1.7.1. (#3781)
     """
     cmd = ["forge", "test"]
-    if target_has_own_foundry_tests(repo):
-        cmd += ["--no-match-path", f"*/{runner.AUDIT_CORE_TEST_SUBDIR}/*"]
-    return cmd
+    if not target_has_own_foundry_tests(repo):
+        return cmd
+    names = _audit_core_test_dirs(runner.foundry_test_dir(repo))
+    if not names:
+        return cmd
+    glob = names[0] if len(names) == 1 else "{" + ",".join(names) + "}"
+    return cmd + ["--no-match-path", f"*/{glob}/*"]
 
 
 #: Foundry's per-suite header, one per test contract that actually ran.
@@ -630,6 +892,41 @@ _FAIL_LINE_RE = re.compile(
 _FAIL_CONTINUATION_RE = re.compile(
     r"^\s*([A-Za-z_$][\w$]*\([^)]*\))\s+\((?:runs|gas|calls)\b")
 
+#: The same-line form again, but for the case where the REASON carries a literal
+#: newline, so the `]` that closes it and the test name it precedes land several
+#: lines below the `[FAIL:` that opened it:
+#:
+#:     [FAIL: vm.createSelectFork: ... HTTP error 400 with body: {...}
+#:
+#:     HTTP diagnostics:
+#:     cf-ray: a3171f72cfb7b4c5-TXL
+#:     server: cloudflare] setUp() (gas: 0)
+#:
+#: `_FAIL_LINE_RE` needs the whole `[FAIL: …] name()` on one line and never
+#: fires; `_FAIL_CONTINUATION_RE` needs the name to START its line and does not
+#: fire either, because `server: cloudflare] ` precedes it. So the failure was
+#: dropped in silence — and on a target where EVERY failure has this shape (an
+#: RPC provider rejecting every `createSelectFork` in `setUp`) the baseline
+#: failure set came back empty, `_baseline_suite_state` read that as a build
+#: failure, and the campaign refused with 35 real named failing tests on screen.
+#: The leading `.*` is greedy so it takes the LAST `]` on the line, matching
+#: `_FAIL_LINE_RE`'s reason for being greedy: a fuzz counterexample embeds its
+#: own brackets. The `(runs|gas|calls)` / end-of-line tail is what keeps this
+#: from matching an arbitrary trace or log line inside the pending block. (#3812)
+_FAIL_TAIL_RE = re.compile(
+    r".*\]\s+([A-Za-z_$][\w$]*\([^)]*\))(?:\s+\((?:runs|gas|calls)\b|\s*$)")
+
+#: Lines that end a failure block whose test was never named. Without them
+#: `pending` stayed True until the next suite header, so a dropped failure could
+#: still claim an unrelated later line. (#3812)
+_FAIL_PENDING_END_RE = re.compile(
+    r"^\s*(?:Suite result:|Failing tests:|Encountered a total of|Ran \d+ test)")
+
+#: How many lines after a `[FAIL:` head may still name its test. Foundry's own
+#: worst case is the invariant shrink block; an unbounded window would let a
+#: never-closed failure reason attribute a name from far downstream. (#3812)
+_FAIL_PENDING_MAX_LINES = 60
+
 
 def failing_test_names(output: str) -> set[str]:
     """The set of tests `forge test` reported as FAILING, suite-qualified.
@@ -650,27 +947,33 @@ def failing_test_names(output: str) -> set[str]:
         return set()
     names: set[str] = set()
     suite = ""
-    # True between an invariant failure's reason line and the line that finally
-    # names the test; see `_FAIL_CONTINUATION_RE`.
-    pending = False
+    # Lines of budget left in which the open failure block may still name its
+    # test; 0 means no block is open. See `_FAIL_CONTINUATION_RE` (the invariant
+    # shrink block) and `_FAIL_TAIL_RE` (a reason carrying a literal newline).
+    pending = 0
     for line in text.splitlines():
         context = _SUITE_CONTEXT_RE.match(line)
         if context:
-            suite, pending = context.group(1), False
+            suite, pending = context.group(1), 0
             continue
         named = _FAIL_LINE_RE.match(line)
         if named:
             names.add(f"{suite}::{named.group(1)}" if suite else named.group(1))
-            pending = False
+            pending = 0
             continue
         if _FAIL_HEAD_RE.match(line):
-            pending = True
+            pending = _FAIL_PENDING_MAX_LINES
             continue
         if pending:
-            cont = _FAIL_CONTINUATION_RE.match(line)
+            if _FAIL_PENDING_END_RE.match(line):
+                pending = 0
+                continue
+            cont = _FAIL_CONTINUATION_RE.match(line) or _FAIL_TAIL_RE.match(line)
             if cont:
                 names.add(f"{suite}::{cont.group(1)}" if suite else cont.group(1))
-                pending = False
+                pending = 0
+                continue
+            pending -= 1
     return names
 
 
@@ -698,8 +1001,8 @@ def executed_test_count(output: str) -> int | None:
 
 def _baseline_suite_state(
     repo: Path, persist_dir: Path | None = None,
-) -> tuple[bool, str, int | None, frozenset[str]]:
-    """The unmutated tree's own result: usable, why not, tests run, tests failing.
+) -> tuple[bool, str, int | None, frozenset[str], float]:
+    """The unmutated tree's own result: usable, why not, tests run, failing, secs.
 
     A red suite is NOT a refusal. Whether a mutant is detectable is a question
     about the *difference* its mutation makes, and a suite carrying known
@@ -727,18 +1030,24 @@ def _baseline_suite_state(
       or an output format this parser does not know, not a red suite. Every
       mutant would fail the same way for the same reason, and each would be
       scored killed for the compiler's work.
+
+    The run is TIMED, and the elapsed seconds are returned, because a mutant's
+    own ceiling is derived from it: "this mutant is hung" only means anything
+    next to how long the same tests take unmutated. (#3880)
     """
+    started = time.monotonic()
     proc = runner.run(
-        _forge_test_cmd(repo), cwd=repo, timeout=_FORGE_TEST_TIMEOUT,
+        _forge_test_cmd(repo), cwd=repo, timeout=run_timeout(),
         env=_campaign_env(persist_dir) if persist_dir else None,
     )
+    elapsed = time.monotonic() - started
     rc = getattr(proc, "returncode", 1)
     out = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
     tests = executed_test_count(out)
     failing = frozenset(failing_test_names(out))
     skipped = runner.result_skip_reason(proc)
     if skipped:
-        return False, skipped, tests, frozenset()
+        return False, skipped, tests, frozenset(), elapsed
     if tests == 0:
         return False, (
             "the baseline `forge test` run executed 0 tests, so "
@@ -747,7 +1056,7 @@ def _baseline_suite_state(
             "coverage result. Check the test filter (forge matches the test "
             "SIGNATURE, `name()`, so an anchored `--match-test '^name$'` "
             "matches nothing) and that the tests compile in this tree"
-        ), 0, frozenset()
+        ), 0, frozenset(), elapsed
     if rc != 0 and not failing:
         return False, (
             f"`forge test` exited {rc} and NOT ONE failing test name could be "
@@ -756,8 +1065,8 @@ def _baseline_suite_state(
             f"unrecognised forge output format), not a red suite: every mutant "
             f"would fail the same way and read as killed for the compiler's "
             f"work"
-        ), tests, frozenset()
-    return True, "", tests, failing
+        ), tests, frozenset(), elapsed
+    return True, "", tests, failing, elapsed
 
 
 def _is_compiled(repo: Path, rel: str, roots: tuple[Path, ...]) -> bool:
@@ -816,15 +1125,189 @@ def _scope_needles_for(repo: Path, root: Path) -> list[str]:
 _MAX_SCOPE_SUGGESTIONS = 6
 
 
+#: The sandbox is a sibling of the target, hidden, and removed when the campaign
+#: ends. A sibling rather than a child because a copy of the target INSIDE the
+#: target is a tree every source-walking producer would then scan twice.
+_SANDBOX_PREFIX = ".audit-core-mutation-sandbox-"
+
+#: Pruned from the sandbox at its ROOT only: forge's own build output, which the
+#: sandbox rebuilds, and a run's artefacts, which the campaign never reads. Not
+#: matched deeper, because a dependency under `node_modules/` or `lib/` may
+#: legitimately ship a directory of one of these names and the campaign needs the
+#: dependency tree intact to compile at all.
+_SANDBOX_PRUNE_AT_ROOT = frozenset({
+    "out", "cache", "artifacts", "broadcast", "audit-output", "coverage",
+})
+
+
+def _sandbox_ignore(repo: Path):
+    """`shutil.copytree` ignore callable for the mutation sandbox."""
+    root = repo.resolve()
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        # `.git` is pruned everywhere: it is the largest thing in most targets,
+        # `forge test` does not read it, and a copied `.git` invites someone to
+        # run git in a tree that is not the engagement's.
+        drop = {n for n in names
+                if n == ".git" or n.startswith(".audit-core-")}
+        if Path(directory).resolve() == root:
+            drop |= {n for n in names if n in _SANDBOX_PRUNE_AT_ROOT}
+        return drop
+
+    return _ignore
+
+
+def _make_sandbox(repo: Path) -> tuple[Path | None, str]:
+    """Copy *repo* to a scratch tree. Returns ``(tree, note)``; tree is None on
+    failure and *note* then says why."""
+    dest: Path | None = None
+    try:
+        parent = repo.parent
+        if not os.access(parent, os.W_OK):
+            parent = Path(tempfile.gettempdir())
+        dest = Path(tempfile.mkdtemp(prefix=_SANDBOX_PREFIX, dir=parent))
+        shutil.copytree(repo, dest, symlinks=True, dirs_exist_ok=True,
+                        ignore=_sandbox_ignore(repo))
+    except shutil.Error as exc:
+        # A per-file failure (an unreadable file in an npm cache, a dangling
+        # entry) is not a reason to abandon the campaign: the mutants whose
+        # files DID copy are still scoreable, and one whose file did not will
+        # fail to build and be reported rather than scored.
+        failed = exc.args[0] if exc.args and isinstance(exc.args[0], list) else []
+        return dest, (
+            f"{len(failed) or 1} file(s) could not be copied into the mutation "
+            f"sandbox, so a mutant in one of them cannot build there"
+        )
+    except OSError as exc:
+        if dest is not None:
+            shutil.rmtree(dest, ignore_errors=True)
+        return None, (
+            f"an isolated copy of the target could not be made "
+            f"({type(exc).__name__}: {exc}). The campaign does NOT fall back to "
+            f"mutating the target in place"
+        )
+    return dest, ""
+
+
+@contextlib.contextmanager
+def mutation_sandbox(repo: Path) -> Iterator[tuple[Path | None, str]]:
+    """Yield an isolated copy of *repo* to run a mutation campaign in.
+
+    **Every mutant is applied here, never to the engagement tree.** The campaign
+    used to patch the target's own working tree — apply, `forge test`, restore —
+    and Phase 5's own design fans four specialists out CONCURRENTLY (harness,
+    fuzzing, formal, mutation-coverage; see `.claude/agents/dynamic-analyst.md`,
+    which launches the last three in parallel by construction). So for the whole
+    length of a campaign the source every other lane was compiling and measuring
+    carried a seeded fault, and nothing on disk recorded which measurements those
+    were. On the run that found this, a 2000x200 stateful invariant campaign
+    scored a 16.7% revert rate that was the mutant's, not the target's. That is
+    not a race a careful operator can avoid; it is guaranteed by the fan-out.
+    (#3819)
+
+    Yields ``(tree, note)``. *tree* is None when the copy could not be made, and
+    the caller must then degrade — falling back to the engagement tree is the
+    defect this exists to remove. A non-empty *note* on a live sandbox is a
+    partial copy, and belongs in the pass's own notes.
+
+    The copy costs one tree walk and one full recompile per campaign, against N
+    full `forge test` runs. It is also what makes the campaign's writes — forge's
+    `out/`, `cache/`, its own scratch — land somewhere that is not the evidence.
+    """
+    tree, note = _make_sandbox(repo)
+    if tree is None:
+        yield None, note
+        return
+    try:
+        yield tree, note
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+
+
+#: Written to the target's root for exactly as long as a mutant is applied to
+#: one of its sources. The `finally` below restores the file and removes this;
+#: if the file is still here at the start of the next run, the process that
+#: wrote it died without unwinding and the source is still mutated. (#3790)
+_INFLIGHT_JOURNAL = ".audit-core-mutant-inflight.json"
+
+
+def restore_pending_mutant(repo: Path) -> str:
+    """Undo a mutant an earlier, hard-killed run left applied. Returns a note.
+
+    The restore in `applied_mutant` is a ``finally``, which covers every way the
+    campaign can exit *in process* — an early return, an exception, a
+    ``KeyboardInterrupt``. It cannot cover the ways this pass actually dies:
+    the OOM killer, an MCP worker torn down at its timeout, a cancelled tool
+    call. Each of those is a ``SIGKILL``, no frame unwinds, and the target is
+    left carrying a live mutant — a *deleted `require`* — with nothing on disk
+    saying so. Every tool and agent that reads the tree afterwards reads the
+    mutated source as the target's own, and the next mutation run plans against
+    it and restores it never. That is silent corruption of the evidence, and an
+    in-memory guarantee is the wrong shape of guarantee against it. (#3790)
+
+    The journal records the mutated text as well as the original, and the
+    restore only fires when what is on disk is still exactly what audit-core
+    wrote. A file edited since (by a human, by `git checkout`) is left alone and
+    reported, because overwriting an edit to undo our own is a worse failure
+    than the one this repairs.
+    """
+    journal = repo / _INFLIGHT_JOURNAL
+    try:
+        record = json.loads(journal.read_text())
+    except (OSError, ValueError):
+        return ""
+    rel = str(record.get("file") or "")
+    original = record.get("original")
+    mutated = record.get("mutated")
+    if not rel or not isinstance(original, str) or not isinstance(mutated, str):
+        journal.unlink(missing_ok=True)
+        return ""
+    path = repo / rel
+    try:
+        current = path.read_text()
+    except OSError:
+        journal.unlink(missing_ok=True)
+        return ""
+    journal.unlink(missing_ok=True)
+    if current == original:
+        return ""  # already back — nothing to repair, nothing to report
+    if current != mutated:
+        return (
+            f"a previous mutation run was killed with a mutant applied to "
+            f"{rel} ({record.get('mutantId') or 'unknown mutant'}), and that "
+            f"file has been modified since, so audit-core did NOT restore it. "
+            f"Check {rel} against version control before trusting any result "
+            f"read from it"
+        )
+    path.write_text(original)
+    return (
+        f"a previous mutation run was killed with a mutant applied to {rel} "
+        f"({record.get('mutantId') or 'unknown mutant'}); the pristine source "
+        f"has been restored. Any tool that read {rel} in between read a mutated "
+        f"contract"
+    )
+
+
 @contextlib.contextmanager
 def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
     """Patch *mut*'s single source line for the duration of the block.
+
+    *repo* here is a `mutation_sandbox` tree, **never** the engagement working
+    tree: this function writes to the source, and a concurrent lane reading a
+    seeded fault as the target's own is silent evidence corruption (#3819).
+    Both call sites enter the sandbox first, and `tests/test_mutation_testing.py`
+    pins that they do.
 
     Yields False when the plan and the file disagree (the source moved under
     us) — the mutant cannot be applied faithfully, and scoring it anyway would
     invent a verdict. The source is restored in a ``finally`` so an interrupt
     cannot leave the target modified: a mutated contract left behind would
     corrupt every later phase of the audit.
+
+    A ``finally`` only reaches interrupts this process survives, so the pristine
+    text is also journalled to disk *before* the patch and the journal removed
+    *after* the restore. `restore_pending_mutant` reads it on the next run and
+    repairs a tree whose mutation campaign was SIGKILLed. (#3790)
 
     Extracted from the campaign loop so `invariant_kill_rate` drives the same
     mutants the same way. Two implementations of "patch, run, restore" is one
@@ -842,12 +1325,26 @@ def applied_mutant(repo: Path, mut: Mutant) -> Iterator[bool]:
     if not (0 <= idx < len(lines)) or mut.original not in lines[idx]:
         yield False
         return
+    lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
+    patched = "".join(lines)
+    journal = repo / _INFLIGHT_JOURNAL
     try:
-        lines[idx] = lines[idx].replace(mut.original, mut.mutated, 1)
-        path.write_text("".join(lines))
+        # The journal lands BEFORE the patch: written after it, a kill in the
+        # window between the two leaves the mutant unrecorded, which is the
+        # whole failure being fixed.
+        journal.write_text(json.dumps({
+            "mutantId": mut.id, "file": mut.file, "line": mut.line,
+            "operator": mut.operator, "original": original, "mutated": patched,
+        }))
+    except OSError:
+        journal = None  # type: ignore[assignment]
+    try:
+        path.write_text(patched)
         yield True
     finally:
         path.write_text(original)
+        if journal is not None:
+            journal.unlink(missing_ok=True)
 
 
 def _run_foundry_campaign(
@@ -859,8 +1356,10 @@ def _run_foundry_campaign(
     each mutant: patch the single source line, run `forge test`, and diff the
     set of FAILING test names against the baseline's — a test that was passing
     and now fails **killed** the mutant, an unchanged failure set means it
-    **survived**, which is a concrete missing assertion. The source is restored
-    in a ``finally`` so an interrupt cannot leave the target modified.
+    **survived**, which is a concrete missing assertion. Every patch lands in a
+    `mutation_sandbox` copy of the tree, so the engagement working tree is never
+    modified and a concurrent p5 lane never compiles a seeded fault (#3819); the
+    source is restored in a ``finally`` on top of that.
 
     The verdict used to be the exit code, which forced the baseline to be green
     and made the pass unusable on any target carrying known-red tests. The set
@@ -874,14 +1373,23 @@ def _run_foundry_campaign(
     reported 0 executed on every target it ever ran against. (#3348)
     """
     verdicts: dict[str, str] = {}
-    cache_root = repo / _CAMPAIGN_CACHE_DIRNAME
-    baseline_persist = cache_root / "baseline"
-    mutant_persist = cache_root / "mutant"
-    try:
-        return _campaign_body(
-            repo, mutants, max_mutants, verdicts, baseline_persist, mutant_persist)
-    finally:
-        shutil.rmtree(cache_root, ignore_errors=True)
+    with mutation_sandbox(repo) as (tree, sandbox_note):
+        if tree is None:
+            # No isolated tree, no campaign. The alternative is to mutate the
+            # engagement tree, which is the defect, not the fallback. (#3819)
+            return verdicts, f"no campaign run: {sandbox_note}", None
+        cache_root = tree / _CAMPAIGN_CACHE_DIRNAME
+        baseline_persist = cache_root / "baseline"
+        mutant_persist = cache_root / "mutant"
+        try:
+            scored, note, baseline_tests = _campaign_body(
+                tree, mutants, max_mutants, verdicts,
+                baseline_persist, mutant_persist)
+        finally:
+            shutil.rmtree(cache_root, ignore_errors=True)
+        if sandbox_note:
+            note += f"; {sandbox_note}"
+        return scored, note, baseline_tests
 
 
 def _campaign_body(
@@ -890,14 +1398,28 @@ def _campaign_body(
 ) -> tuple[dict[str, str], str, int | None]:
     """The campaign proper. Split out so the scratch directory it writes is
     removed by one ``finally`` rather than at every early return. (#3769)"""
-    ok, why, baseline_tests, baseline_failing = _baseline_suite_state(
+    ok, why, baseline_tests, baseline_failing, baseline_secs = _baseline_suite_state(
         repo, baseline_persist)
     if not ok:
-        return verdicts, (
+        note = (
             f"no campaign run: the baseline is not usable ({why}). With no "
             f"baseline observation a mutant's own result has nothing to be "
             f"different FROM, so every verdict would be an assumption"
-        ), baseline_tests
+        )
+        if why.startswith("timed out"):
+            # A baseline cannot be hung by a mutation it does not carry, so a
+            # timeout here means the ceiling is wrong for this tree, not that
+            # the suite is. Name the knob, because the alternative an operator
+            # reaches for — driving the campaign at a reduced intensity through
+            # the environment — silently changes what gets measured. (#3880)
+            note += (
+                f". The baseline runs UNMUTATED, so this is a suite that is "
+                f"large rather than one that hangs: raise the ceiling with "
+                f"{TEST_TIMEOUT_VAR}=<seconds> rather than reducing the fuzz "
+                f"or invariant intensity, which would score a different suite "
+                f"than the project ships"
+            )
+        return verdicts, note, baseline_tests
 
     # A mutant in a file `forge build` never compiles cannot change any test
     # result, so running it records `survived` for a mutation the suite was
@@ -939,6 +1461,9 @@ def _campaign_body(
 
     selected = scoreable if max_mutants <= 0 else scoreable[:max_mutants]
 
+    # Calibrated against the baseline that just ran the SAME tests, so "hung"
+    # is a claim about this tree rather than about a constant. (#3880)
+    mutant_timeout = run_timeout(baseline_secs)
     deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
     executed = 0
     stopped_early = ""
@@ -970,7 +1495,7 @@ def _campaign_body(
             if baseline_persist.is_dir():
                 shutil.copytree(baseline_persist, mutant_persist)
             proc = runner.run(
-                _forge_test_cmd(repo), cwd=repo, timeout=_FORGE_TEST_TIMEOUT,
+                _forge_test_cmd(repo), cwd=repo, timeout=mutant_timeout,
                 env=_campaign_env(mutant_persist),
             )
             rc = getattr(proc, "returncode", 1)
@@ -1009,11 +1534,33 @@ def _campaign_body(
         # The score is real, but it is not the project's. Saying "the target's
         # Foundry suite" for a tree that has none would credit the project with
         # adequacy that audit-core's own generated properties supplied. (#3778)
+        #
+        # State the OBSERVATION, not a verdict on the client's engineering.
+        # This said "the target carries NO test suite of its own", which is a
+        # universal claim built from a Foundry-scoped look: `forge test` is the
+        # only thing this campaign can drive, so a project that tests in
+        # Hardhat, Truffle or Brownie is invisible to it. On a real engagement
+        # that sentence was emitted about a target carrying a 122-test Hardhat
+        # suite at 100% statement/branch/function/line coverage. Phase 8 reads
+        # this artefact, so the sentence was one hop from a client report --
+        # not a missing measurement but a confident false assertion about the
+        # client's codebase, which is the worst thing an audit tool can do. It
+        # also quietly reframed the score, turning "audit-core's generated
+        # properties caught 21%" into an implied claim about the project's own
+        # test adequacy. (#3882)
+        searched = runner.foundry_test_dir(repo)
+        try:
+            where = str(searched.relative_to(repo))
+        except ValueError:
+            where = str(searched)
         note += (
-            f"; the target carries NO test suite of its own, so this was "
-            f"scored against audit-core's own generated harnesses under "
-            f"{runner.AUDIT_CORE_TEST_SUBDIR}/. The number says what those "
-            f"properties detect, not what the project's tests detect"
+            f"; NO Foundry test of the target's own was found under {where}/, "
+            f"so this was scored against audit-core's own generated harnesses "
+            f"under {runner.AUDIT_CORE_TEST_SUBDIR}/. The number says what "
+            f"those properties detect, and it is NOT a measurement of the "
+            f"project's own tests either way: a suite written for Hardhat, "
+            f"Truffle or Brownie cannot be driven by `forge test` and is "
+            f"neither measured nor denied by this result"
         )
     if baseline_failing:
         sample = ", ".join(sorted(baseline_failing)[:_BASELINE_FAILURE_SAMPLE])
@@ -1069,8 +1616,9 @@ def run_mutation_testing(
 
     *run_campaign* drives the mutants against the target's own Foundry suite —
     patch a line, ``forge test``, read the verdict off the exit code, restore.
-    It defaults to **False** here because it edits the target's working tree and
-    costs one full test run per mutant; the ``mutation-test`` CLI command and the
+    It defaults to **False** here because it costs one full test run per mutant
+    (it edits an isolated `mutation_sandbox` copy of the tree, never the
+    engagement tree — #3819); the ``mutation-test`` CLI command and the
     ``mutation_test`` MCP tool both turn it on, which is where a real audit picks
     it up. Without it this pass only ever *plans*, which is why it reported
     "1,254 mutants enumerated, 0 executed" on every target it had ever run
@@ -1079,6 +1627,11 @@ def run_mutation_testing(
     *max_mutants* caps the campaign (0 = the full census). The default samples,
     because each mutant is a full ``forge test``.
     """
+    # Repair the tree BEFORE the plan is read off it: a mutant an earlier
+    # SIGKILLed run left applied would otherwise be planned against as if it
+    # were the target's own source. (#3790)
+    recovery_note = restore_pending_mutant(repo)
+
     # Surface what the scope filter dropped: a silent exclusion made
     # `filesAnalyzed` under-report with no indication anything was skipped. (#2318)
     selection = select_sol_sources(repo, scope)
@@ -1123,10 +1676,19 @@ def run_mutation_testing(
     # fuller campaign than the sample below. (#3348)
     campaign_note = ""
     baseline_tests: int | None = None
+    intensity: CampaignIntensity | None = None
     if (run_campaign and not skip_tools and mutants
             and runner.which("forge") and (repo / "foundry.toml").is_file()):
+        # Read next to the campaign, not inside it: `forge config --json`
+        # resolves the merged configuration and writes nothing (verified against
+        # forge 1.7.1), and the sandbox is a copy of this tree carrying the same
+        # `foundry.toml` under the same environment, so the settings it reports
+        # are the ones the campaign's own `forge test` will use. (#3880)
+        intensity = campaign_intensity(
+            repo, _campaign_env(repo / _CAMPAIGN_CACHE_DIRNAME / "baseline"))
         campaign_verdicts, campaign_note, baseline_tests = _run_foundry_campaign(
             repo, mutants, max_mutants)
+        campaign_note += intensity_note(intensity)
         if campaign_verdicts and _apply_verdicts(mutants, campaign_verdicts) > 0:
             status = "run"
 
@@ -1219,6 +1781,11 @@ def run_mutation_testing(
     if blind:
         notes = f"{blind} {notes}"
 
+    # First, because it is about the integrity of the tree every other phase
+    # reads, not about this pass's own result. (#3790)
+    if recovery_note:
+        notes = f"RECOVERED: {recovery_note}. {notes}"
+
     result = MutationResults(
         engine=engine,
         engineAvailable=available,
@@ -1237,6 +1804,7 @@ def run_mutation_testing(
         uncovered=counts["uncovered"],
         mutationScore=score,
         baselineTestsExecuted=baseline_tests,
+        campaignIntensity=intensity,
         mutants=mutants,
         survivors=survivors,
         byFile=by_file,

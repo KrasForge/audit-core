@@ -12,6 +12,11 @@ import re
 import struct
 from pathlib import Path
 
+from audit_core.build_roots import (
+    foundry_out_dirs,
+    hardhat_build_info_dirs,
+    roots_searched_note,
+)
 from audit_core.models import CborMetadata, ContractMetadataFingerprint, Optimizer
 from audit_core.runner import build_info_input_files, log, run, save_raw, which
 
@@ -430,12 +435,16 @@ def _opt_label(opt: Optimizer | None) -> str:
 
 
 def _find_foundry_artifacts(repo: Path) -> list[Path]:
-    """Find Foundry build artifacts in out/."""
-    out_dir = repo / "out"
-    if not out_dir.is_dir():
-        return []
+    """Find Foundry build artifacts in out/.
+
+    Every build root's ``out/``, not ``<repo>/out`` alone. A workspace whose
+    Foundry projects are all one level down answered the old probe with a
+    directory that does not exist, and the phase reported zero compiler
+    versions, zero optimizer settings and zero evmVersions for a target that
+    pins three different solc profiles. (#3744)
+    """
     artifacts = []
-    for p in out_dir.rglob("*.json"):
+    for p in _foundry_artifact_paths(repo):
         # Skip the debug sidecar (``Foo.dbg.json``) and cache. The substring
         # test ``"debug" in p.name.lower()`` that used to sit here also dropped
         # every real in-scope contract whose name contains "debug"
@@ -446,7 +455,12 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
         if ".dbg." in p.name or "cache" in p.parts:
             continue
         artifacts.append(p)
-    return sorted(artifacts)
+    return sorted(set(artifacts))
+
+
+def _foundry_artifact_paths(repo: Path) -> list[Path]:
+    """Every ``*.json`` under every build root's ``out/``. (#3744)"""
+    return [p for base in foundry_out_dirs(repo) for p in base.rglob("*.json")]
 
 
 def _find_hardhat_build_info(repo: Path) -> list[Path]:
@@ -458,11 +472,14 @@ def _find_hardhat_build_info(repo: Path) -> list[Path]:
     ``parse_hardhat_build_info`` minted a second fingerprint for every contract
     reporting compiler ``""``, evmVersion ``""`` and the optimizer off, and
     stamped it ``buildArtifactMatch=True``.
+
+    Every build root's ``artifacts/build-info``, not ``<repo>/artifacts``
+    alone — the Hardhat half of the same root-only blind spot. (#3744)
     """
-    bi_dir = repo / "artifacts" / "build-info"
-    if not bi_dir.is_dir():
-        return []
-    return build_info_input_files(bi_dir)
+    files: list[Path] = []
+    for bi_dir in hardhat_build_info_dirs(repo):
+        files.extend(build_info_input_files(bi_dir))
+    return sorted(set(files))
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -745,6 +762,27 @@ def _similarity_empty_reason(repo: Path | None, scope: dict | None = None) -> st
     )
 
 
+def _no_input_reason(repo: Path | None) -> str:
+    """Why a bytecode-tier producer is empty on an address-free scope. (#3744)
+
+    Four of the five producers ALSO have a local-build bucket, so
+    :data:`_NO_BYTECODE_REASON` — "this producer had no input" — was only ever
+    half the story, and on a workspace with a populated ``out/`` in every
+    project root it was the wrong half: the run that prompted this stamped
+    "no input" over three build trees holding 491 artefacts, because the finders
+    looked in ``<repo>/out`` and the projects are one level down. The stamp now
+    names what the artefact search actually covered, so "built, and there is
+    nothing of this kind in it" and "the build output was never located" stop
+    reading identically.
+
+    Falls back to the bare reason when no *repo* is available, which is what a
+    caller that cannot say where it looked should report.
+    """
+    if repo is None:
+        return _NO_BYTECODE_REASON
+    return f"{_NO_BYTECODE_REASON}. Local build artefacts: {roots_searched_note(repo)}"
+
+
 def record_fingerprint_coverage(
     fingerprint: dict, field: str, results: list, scope: dict,
     repo: Path | None = None,
@@ -799,6 +837,6 @@ def record_fingerprint_coverage(
         elif field == "similarityFingerprints":
             coverage[field] = _similarity_empty_reason(repo, scope)
         else:
-            coverage[field] = _NO_BYTECODE_REASON
+            coverage[field] = _no_input_reason(repo)
     fingerprint["fingerprintCoverage"] = coverage
     return fingerprint

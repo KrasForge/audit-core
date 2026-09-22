@@ -1,0 +1,14 @@
+Investigation date: 2026-09-05
+Source: /home/ik/audit-core, HEAD 204d72da plus pre-existing working-tree changes.
+
+Existing regression command:
+python -m pytest -q tests/test_build_roots.py tests/test_scope_authority.py tests/test_nested_cast_external_call.py tests/test_crosstier_dedup.py tests/test_manual_exploit_development.py::TestPreserveManualFields tests/test_sa_merge.py tests/test_economic_modeling.py tests/test_automated_remediation.py tests/test_tool_defects.py
+
+Result: 414 passed, 1 skipped in 17.54s.
+
+Scratch mechanism probes:
+python .audit-defect-drafts/root-cause-analysis-2026-09-05/reproduce.py
+
+Observed results: probe-results.json.
+No full audit rerun, network-dependent analyzer execution, or historical downstream-artifact regeneration was performed.
+The record index quotes prior diagnoses; it does not independently certify all historical fixes.

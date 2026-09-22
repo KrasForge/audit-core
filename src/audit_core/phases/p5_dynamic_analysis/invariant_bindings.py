@@ -253,7 +253,27 @@ def resolve_binder_types(
                 if (_BARE_NAME_RE.match(arg) and arg not in _LITERALS
                         and arg not in resolved):
                     resolved[arg] = params[i]
-    return resolved
+    return _qualified(repo, resolved)
+
+
+def _qualified(repo: Path, resolved: Mapping[str, str]) -> dict[str, str]:
+    """*resolved* with every nested struct/enum type named as the harness must.
+
+    The signature is read out of the contract that DECLARES the function, where
+    a struct inherited from the interface is spelled bare. The harness inherits
+    nothing, so the bare spelling does not resolve there. (#3765)
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        qualify_nested_type,
+    )
+
+    lookup: dict[str, str] = {}
+    out: dict[str, str] = {}
+    for name, type_name in resolved.items():
+        if type_name not in lookup:
+            lookup[type_name] = qualify_nested_type(repo, type_name)
+        out[name] = lookup[type_name] or type_name
+    return out
 
 
 def ghost_types(

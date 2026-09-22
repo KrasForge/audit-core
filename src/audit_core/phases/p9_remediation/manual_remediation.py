@@ -347,12 +347,28 @@ def derive_statuses(
         if poc_refutes or regression_fails:
             # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
             status = "partial"
+        elif rv is not None and rv.classification == "mitigation" and (
+            poc != "exploit-neutralised" or regression != "pass"
+        ):
+            status = "unverified"
         elif rv is not None and rv.classification == "mitigation":
             status = "mitigated"
-        elif rv is not None and rv.incompleteFix:
+        elif rv is not None and rv.incompleteFix and not unverifiable:
+            # `incompleteFix` says "this fix left the same pattern elsewhere". A
+            # fix that does not exist cannot be an incomplete one: with
+            # `no-fix-found` there is no diff and `files_touched` is empty, so
+            # 9B.3 flags every same-category location as "still present" and
+            # this branch stamped `partial → reject → require rework` on a
+            # finding no one ever attempted to fix. Same worst-direction error
+            # #3542 fixed for the PoC/regression signals — gate it on a
+            # verifiable fix so no-fix falls through to `acknowledged`. (#3701)
             status = "partial"
         elif fix_status == "no-fix-found":
             status = "acknowledged"
+        elif fix_status == "fix-identified" and (
+            poc != "exploit-neutralised" or regression != "pass"
+        ):
+            status = "unverified"
         elif fix_status == "fix-identified" and root_cause:
             status = "fixed"
         elif fix_status == "fix-identified":
@@ -362,7 +378,8 @@ def derive_statuses(
 
         # verdict + note — derived from status; never auto-accept an unreviewed
         # or unresolved finding.
-        note = ""
+        note = ("fix verification incomplete: require a neutralised PoC and passing regression suite"
+                if status == "unverified" else "")
         if rv is not None and rv.suspicious:
             verdict = "reject"
             note = "; ".join(rv.suspiciousReasons)

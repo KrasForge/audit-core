@@ -220,3 +220,149 @@ def test_extract_emission_rate_and_cap():
     assert any(r.identifier == "rewardPerBlock" for r in p.rates)
     assert any(c.identifier == "MAX_SUPPLY" for c in p.caps)
     assert p.found()
+
+
+# ── divisor evidence (#3700) ──────────────────────────────────────────────────
+
+# DeltaPrime declares two different percentage bases in one repo, so the
+# magnitude heuristic must get one of them wrong: ``140`` over
+# ``_PERCENTAGE_PRECISION = 1000`` is a 14% liquidation fee (it was reported as
+# 1.4%), while ``800`` over ``MAX_BPS = 10000`` really is 8%. Only the divisor at
+# the use site separates them.
+# The accessor is a branching one, exactly as DeltaPrime writes it: a whole-body
+# ``function f() { return C; }`` pattern matched neither tier.
+_TWO_BASES_SRC = """
+pragma solidity 0.8.17;
+
+contract Liquidation {
+    uint256 public constant LIQUIDATION_FEE_PERCENT_BASIC = 140;
+    uint256 public constant LIQUIDATION_FEE_PERCENT_PREMIUM = 70;
+    uint256 private constant MAX_BPS = 10000;
+    uint256 private constant LIQUIDATION_BONUS_BPS = 800;
+
+    function getLiquidationFeePercent() public view returns (uint256) {
+        if (isPremium()) {
+            return LIQUIDATION_FEE_PERCENT_PREMIUM;
+        } else {
+            return LIQUIDATION_FEE_PERCENT_BASIC;
+        }
+    }
+
+    function liquidate(uint256 initialDebt, uint256 snapshot) external pure {
+        uint256 fee = initialDebt * getLiquidationFeePercent()
+            / DeploymentConstants.getPercentagePrecision();
+        uint256 maxLoss = (snapshot * LIQUIDATION_BONUS_BPS) / MAX_BPS;
+    }
+}
+"""
+
+# The precision constant lives in a ``lib`` directory, which the extraction
+# corpus skips — so it is reachable only through the wider evidence corpus.
+_PRECISION_LIB_SRC = """
+pragma solidity 0.8.17;
+
+library DeploymentConstants {
+    uint256 private constant _PERCENTAGE_PRECISION = 1000;
+    function getPercentagePrecision() internal pure returns (uint256) {
+        return _PERCENTAGE_PRECISION;
+    }
+}
+"""
+
+
+def test_divisor_evidence_beats_magnitude_guess_both_ways():
+    scan = [("contracts/facets/Liq.sol", _TWO_BASES_SRC)]
+    evidence = scan + [
+        ("contracts/lib/avalanche/DeploymentConstants.sol", _PRECISION_LIB_SRC)]
+    p = extract_liquidation_params(scan, evidence)
+    by_ident = {b.identifier: b for b in p.bonuses}
+
+    # 140 / _PERCENTAGE_PRECISION(1000) == 14%, not the 1.4% a bps guess gave.
+    fee = by_ident["LIQUIDATION_FEE_PERCENT_BASIC"]
+    assert fee.basis == "divisor-1000"
+    assert abs(fee.fraction - 0.14) < 1e-9
+    assert fee.percent == "14%"
+
+    # The other tier is reached through the same branching accessor. A "plain
+    # integer <= 100 is a percent" guess read it as 70%.
+    premium = by_ident["LIQUIDATION_FEE_PERCENT_PREMIUM"]
+    assert premium.basis == "divisor-1000"
+    assert abs(premium.fraction - 0.07) < 1e-9
+
+    # 800 / MAX_BPS(10000) really is 8% — the same repo, the other basis.
+    bonus = by_ident["LIQUIDATION_BONUS_BPS"]
+    assert bonus.basis == "divisor-10000"
+    assert abs(bonus.fraction - 0.08) < 1e-9
+    assert bonus.percent == "8%"
+
+
+def test_divisor_evidence_corpus_is_not_an_extraction_corpus():
+    # A parameter declared only in the evidence corpus is never extracted from it.
+    lib = [("contracts/lib/Other.sol",
+            "contract O { uint256 constant LIQUIDATION_BONUS = 10500; }")]
+    p = extract_liquidation_params([("contracts/facets/Liq.sol", _TWO_BASES_SRC)],
+                                   lib)
+    assert "LIQUIDATION_BONUS" not in {b.identifier for b in p.bonuses}
+
+
+def test_divisor_unresolvable_keeps_heuristic():
+    # Without the library, ``getPercentagePrecision()`` resolves to nothing; the
+    # magnitude heuristic still runs rather than the extractor going silent.
+    p = extract_liquidation_params([("contracts/facets/Liq.sol", _TWO_BASES_SRC)])
+    fee = {b.identifier: b for b in p.bonuses}["LIQUIDATION_FEE_PERCENT_BASIC"]
+    assert fee.basis == "bps"
+
+
+def test_divisor_evidence_falls_back_when_use_site_absent():
+    # No division of the constant anywhere: the magnitude heuristic still runs.
+    p = extract_liquidation_params(
+        [("Lending.sol", "uint256 constant LIQUIDATION_BONUS = 10500;")])
+    assert p.bonuses[0].basis == "bps"
+
+
+def test_divisor_evidence_ignores_conflicting_use_sites():
+    # Two use sites disagreeing on the denominator is not evidence; fall back.
+    src = """
+    contract C {
+        uint256 constant LIQUIDATION_FEE = 140;
+        function a(uint256 x) external pure { uint256 y = x * LIQUIDATION_FEE / 1000; }
+        function b(uint256 x) external pure { uint256 y = x * LIQUIDATION_FEE / 10000; }
+    }
+    """
+    p = extract_liquidation_params([("C.sol", src)])
+    assert p.bonuses[0].basis == "bps"
+
+
+def test_divisor_evidence_rejects_implausible_ratio():
+    # A supply divided by 1e18 is not a percentage; the ratio guard keeps the
+    # mantissa rendering the supply display depends on.
+    src = """
+    contract C {
+        uint256 constant MAX_SUPPLY = 1_000_000e18;
+        function share(uint256 x) external pure { uint256 y = x * MAX_SUPPLY / 1e18; }
+    }
+    """
+    p = extract_governance_params([("C.sol", src)])
+    assert p.supplies[0].basis == "mantissa-1e18"
+
+
+def test_gather_evidence_sources_reaches_lib_the_scan_corpus_skips(tmp_path):
+    # The scan corpus skips every ``lib`` path, which is where DeltaPrime keeps
+    # its precision constant; the evidence corpus must still read it.
+    from audit_core.phases.p6_exploit_development.protocol_params import (
+        gather_evidence_sources,
+        gather_sources,
+    )
+    (tmp_path / "contracts" / "facets").mkdir(parents=True)
+    (tmp_path / "contracts" / "lib" / "avalanche").mkdir(parents=True)
+    (tmp_path / "contracts" / "node_modules").mkdir(parents=True)
+    (tmp_path / "contracts" / "facets" / "Liq.sol").write_text(_TWO_BASES_SRC)
+    (tmp_path / "contracts" / "lib" / "avalanche" / "DeploymentConstants.sol"
+     ).write_text(_PRECISION_LIB_SRC)
+    (tmp_path / "contracts" / "node_modules" / "Dep.sol").write_text("contract D {}")
+
+    scan = {p for p, _ in gather_sources(tmp_path)}
+    evidence = {p for p, _ in gather_evidence_sources(tmp_path)}
+    assert not any("lib" in p for p in scan)
+    assert any("DeploymentConstants.sol" in p for p in evidence)
+    assert not any("node_modules" in p for p in evidence)

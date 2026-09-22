@@ -39,7 +39,7 @@ import re
 from pathlib import Path
 
 from audit_core.artifact_io import atomic_write_text
-from audit_core.autofix import STDLIB, apply_rule
+from audit_core.autofix import STDLIB, apply_rule, declined_rewrites
 from audit_core.models import AutofixPatch, FilePatch, UnmatchedRule
 from audit_core.runner import log, which
 
@@ -142,6 +142,19 @@ def rules_for(file_name: str, findings: dict[str, list[str]]) -> list:
     ]
 
 
+def _declined_reason(count: int) -> str:
+    """Why a rule that MATCHED the source still emitted nothing. (#3907)"""
+    return (
+        f"the source has the shape at {count} site(s), but at each one the "
+        f"applier bound a fragment rather than whole arguments, so the rewrite "
+        f"was declined. A Solidity named-argument call, `f({{ to: to, amount: "
+        f"amount }})`, is the usual cause: renaming the callee cannot rename "
+        f"the argument labels, and `safeTransfer` declares that parameter "
+        f"`value` where `transfer` declares it `amount`, so the emitted diff "
+        f"would not compile. This is NOT a clean site. Apply the fix by hand"
+    )
+
+
 def build_autofix_patch(
     report: dict | None,
     sources: list[tuple[str, str]] | None = None,
@@ -172,6 +185,8 @@ def build_autofix_patch(
     engine = "" if skip_tools else next((e for e in ENGINES if which(e)), "")
     patches: list[FilePatch] = []
     fired: set[str] = set()
+    #: rule id -> how many matches the applier refused to rewrite. (#3907)
+    declined: dict[str, int] = {}
     for path, text in (sources or []):
         if not isinstance(text, str):
             continue
@@ -182,6 +197,9 @@ def build_autofix_patch(
         current = text
         applied: list[str] = []
         for rule in rules:
+            refused = declined_rewrites(rule, current)
+            if refused:
+                declined[rule.id] = declined.get(rule.id, 0) + len(refused)
             current, made = apply_rule(rule, current)
             if made:
                 applied.append(rule.id)
@@ -202,6 +220,8 @@ def build_autofix_patch(
             id=rule.id,
             description=rule.description,
             reason=(
+                _declined_reason(declined[rule.id])
+                if declined.get(rule.id) else
                 "a finding justified this rule but the source did not have the "
                 "shape it rewrites"
                 if any(rule in rules_for(n, findings) for n in findings) else
@@ -255,6 +275,13 @@ def build_autofix_patch(
             "independently. Review each diff, apply it yourself, then re-run "
             "remediation-check"
             + (f". DEPENDENCY GAP: {gap}" if gap else "")
+            + (
+                f". DECLINED: {sum(declined.values())} structural match(es) "
+                f"across {', '.join(sorted(declined))} were NOT rewritten "
+                f"because the applier could not bind whole arguments at them. "
+                f"Those sites still need the fix, by hand"
+                if declined else ""
+            )
         ),
     )
 

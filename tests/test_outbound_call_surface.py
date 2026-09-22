@@ -705,6 +705,87 @@ class TestScopeAddressShapes:
             assert scope_addresses(junk) == []
 
 
+class TestANonEvmChainIdDoesNotSinkThePass:
+    """`scope_addresses` did a bare `int()` over every `chains[].chainId`, so a
+    dual-VM scope — an EVM<->Tron bridge, whose Tron side legitimately records
+    `chainId: "network_id 1 (TVM)"` because TVM has no EVM chain id — raised
+    ValueError out of the shared selector and ended the whole p3 bytecode pass
+    with exit 1, no artifact and no skippedReason, before one EVM bytecode was
+    collected. A chain this module cannot address is skipped WITH A REASON, and
+    the EVM chains beside it still run. (#3801)"""
+
+    ADDR = "0x" + "ab" * 20
+    TRON = {"name": "tron", "chainId": "network_id 1 (TVM)",
+            "addresses": {"Bridge": "0x" + "cd" * 20}}
+
+    def test_a_non_numeric_chain_id_does_not_raise(self):
+        from audit_core.bytecode_source import scope_addresses
+
+        assert scope_addresses({"chains": [self.TRON]}) == []
+
+    def test_the_evm_chains_beside_it_still_resolve(self):
+        from audit_core.bytecode_source import scope_addresses
+
+        rows = scope_addresses({"chains": [
+            self.TRON,
+            {"name": "ethereum", "chainId": 1, "addresses": {"V": self.ADDR}},
+        ]})
+        assert [(r["name"], r["chainId"]) for r in rows] == [("V", 1)]
+
+    def test_the_skipped_chain_is_reported_with_a_reason(self):
+        from audit_core.bytecode_source import unresolved_chains
+
+        skipped = unresolved_chains({"chains": [
+            self.TRON, {"name": "ethereum", "chainId": 1}]})
+        assert [s["name"] for s in skipped] == ["tron"]
+        assert "network_id 1 (TVM)" in skipped[0]["reason"]
+
+    def test_a_non_evm_id_is_not_silently_read_as_chain_zero(self):
+        """0 means "no chain id given" and sends the fetch to the DEFAULT RPC.
+        Reading Tron as 0 would query an EVM endpoint for a Tron address and
+        report the empty result as "this address holds no code"."""
+        from audit_core.bytecode_source import numeric_chain_id
+
+        assert numeric_chain_id("network_id 1 (TVM)") is None
+        assert numeric_chain_id("") == 0
+        assert numeric_chain_id(None) == 0
+
+    def test_an_eth_chainid_style_hex_string_is_still_a_chain(self):
+        from audit_core.bytecode_source import numeric_chain_id
+
+        assert numeric_chain_id("0x753") == 1875
+        assert numeric_chain_id("1875") == 1875
+        assert numeric_chain_id(1875) == 1875
+
+    def test_a_per_address_non_numeric_id_falls_back_to_the_chain(self):
+        from audit_core.bytecode_source import scope_addresses
+
+        rows = scope_addresses({"chains": [{"chainId": 1, "addresses": [
+            {"address": self.ADDR, "chainId": "TVM"}]}]})
+        assert rows[0]["chainId"] == 1
+
+    def test_a_non_numeric_target_chain_id_does_not_raise(self):
+        from audit_core.bytecode_source import scope_addresses
+
+        rows = scope_addresses(
+            {"target": {"chainId": "network_id 1 (TVM)",
+                        "addresses": {"V": self.ADDR}}})
+        assert rows[0]["chainId"] == 0
+
+    def test_p1s_own_address_reader_survives_it_too(self):
+        """The same shape was implemented twice; p1's `_extract_addresses`
+        passed the raw id through to an `int()` further down the pass."""
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            _extract_addresses,
+        )
+
+        rows = _extract_addresses({"chains": [
+            self.TRON,
+            {"name": "ethereum", "chainId": 1, "addresses": {"V": self.ADDR}},
+        ]})
+        assert [r["address"] for r in rows] == [self.ADDR]
+
+
 class TestTheResolverIsCachedAndHonest:
     def test_the_cache_is_read_before_the_rpc(self, tmp_path):
         from audit_core import bytecode_source

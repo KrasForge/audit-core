@@ -778,6 +778,31 @@ contract Cast {
         assert any("balanceOf" in c for c in calls)
         assert "price-feed" in types and "balance-check" in types
 
+    def test_interface_cast_with_call_argument(self, tmp_path):
+        # #3700: the cast argument is very often itself a call, and
+        # `IERC20(asset()).balanceOf(address(this))` is the canonical ERC-4626
+        # `totalAssets()` body. The flat `[^()]*` cast-argument class could not
+        # cross the parens of `asset()`, so the donation-manipulable balance
+        # read of every 4626 vault was invisible while the same contract's
+        # plain-identifier reads (`IERC20(token).balanceOf(...)`) were found.
+        self._write_sol(tmp_path, "Vault.sol", """
+contract Vault {
+    function totalAssets() public view returns (uint256) {
+        return IERC20(asset()).balanceOf(address(this));
+    }
+    function nested() public view returns (uint256) {
+        return IERC20(registry.tokenFor(id)).balanceOf(address(this));
+    }
+}
+""")
+        deps = _scan_external_state_dependencies(tmp_path, {})
+        by_func = {d.function: d for d in deps}
+        assert "totalAssets" in by_func, [d.function for d in deps]
+        assert by_func["totalAssets"].externalCall == "IERC20.balanceOf()"
+        assert by_func["totalAssets"].dependencyType == "balance-check"
+        assert by_func["totalAssets"].inTxManipulable is True
+        assert "nested" in by_func, [d.function for d in deps]
+
     def test_vault_state(self, tmp_path):
         self._write_sol(tmp_path, "Strategy.sol", """
 contract Strategy {
@@ -1830,3 +1855,92 @@ impl Pool {
 """)
     deps = _scan_soroban_external_state_dependencies(tmp_path, {})
     assert [d.dependencyType for d in deps] == ["client-instantiation"]
+
+
+# ── validation window must not read across a function boundary (#3702) ──────
+
+_CROSS_BOUNDARY_SRC = """\
+contract Vault {
+    function asset() public view returns (address) { return _asset; }
+
+    function previewCancelExit(address user, uint256 exitId) external view returns (uint256) {
+        PendingExit memory pendingExit = pendingExits[user][exitId];
+        require(pendingExit.assets > 0, "xCTR: Invalid exit");
+        require(block.timestamp < pendingExit.startTime + pendingExit.minExitDuration, "matured");
+        return pendingExit.assets;
+    }
+
+    /// @notice Returns the total assets available to shareholders
+    function totalAssets() public view virtual override returns (uint256) {
+        uint256 balance = IERC20(asset()).balanceOf(address(this));
+        return balance - totalPendingExitAssets;
+    }
+}
+"""
+
+
+def _balance_read_line(src: str) -> tuple[list[str], int]:
+    lines = src.splitlines()
+    idx = next(i for i, ln in enumerate(lines) if "balanceOf(address(this))" in ln)
+    return lines, idx
+
+
+def test_neighbouring_functions_guard_does_not_validate_this_call() -> None:
+    """A guard in the *previous* function must not grade this call ``low``.
+
+    On xCitreaToken the unvalidated ``IERC20(asset()).balanceOf(address(this))``
+    in ``totalAssets`` sits 12 lines below the ``require(block.timestamp < ...)``
+    closing the unrelated ``previewCancelExit``. The raw +/-15 window found that
+    require and reported ``validationFound: true`` / ``risk: low`` /
+    ``temporalWindow: validated`` on a donation-manipulable balance read with no
+    validation whatsoever.
+    """
+    lines, idx = _balance_read_line(_CROSS_BOUNDARY_SRC)
+    assert _extract_function_name(lines, idx) == "totalAssets"
+    assert _has_validation(lines, idx) is False
+    assert _classify_risk("balanceOf", _has_validation(lines, idx)) != "low"
+
+
+def test_own_functions_guard_still_validates_the_call() -> None:
+    """The clamp must not throw away a guard the call's own function carries.
+
+    Uses ``require(block.timestamp ...)`` because that is what
+    ``_VALIDATION_PATTERNS`` actually recognises — the list is a narrow
+    oracle-staleness vocabulary, not a general guard detector.
+    """
+    src = _CROSS_BOUNDARY_SRC.replace(
+        "        uint256 balance = IERC20(asset()).balanceOf(address(this));",
+        '        require(block.timestamp >= lastSettlement, "not settled");\n'
+        "        uint256 balance = IERC20(asset()).balanceOf(address(this));",
+    )
+    lines, idx = _balance_read_line(src)
+    assert _extract_function_name(lines, idx) == "totalAssets"
+    assert _has_validation(lines, idx) is True
+
+
+def test_header_line_is_inside_the_clamped_window() -> None:
+    """The start bound is the ``function`` header line *inclusive*.
+
+    A validation token can sit on the signature itself — here a staleness bound
+    passed to a modifier. Clamping to the line *after* the header would drop it.
+    """
+    src = _CROSS_BOUNDARY_SRC.replace(
+        "    function totalAssets() public view virtual override returns (uint256) {",
+        "    function totalAssets() public view freshOracle(maxAge) returns (uint256) {",
+    )
+    lines, idx = _balance_read_line(src)
+    assert _has_validation(lines, idx) is True
+
+
+def test_multiblock_window_is_clamped_too() -> None:
+    """``_has_multiblock_protection`` shares the window and the defect (#3702).
+
+    It feeds the same ``temporalWindow`` field, so leaving it unclamped would
+    keep reporting ``validated`` on the very row the clamp was added to fix.
+    """
+    src = _CROSS_BOUNDARY_SRC.replace(
+        '        require(block.timestamp < pendingExit.startTime + pendingExit.minExitDuration, "matured");',
+        "        uint256 twap = oracle.consult(token, 1800);",
+    )
+    lines, idx = _balance_read_line(src)
+    assert _has_multiblock_protection(lines, idx) is False

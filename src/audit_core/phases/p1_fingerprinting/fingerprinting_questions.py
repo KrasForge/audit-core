@@ -48,6 +48,7 @@ from audit_core.models import (
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, save_raw
+from audit_core.sol_scope import claimed_segments, excluded_segment
 
 PHASE = "1.4"
 
@@ -69,25 +70,42 @@ def _find_source_root(repo: Path) -> Path:
     return repo
 
 
-def _collect_source_files(repo: Path) -> list[Path]:
-    """Collect source .sol files, excluding tests and deps."""
+def _collect_source_files(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Collect source .sol files, excluding tests and deps.
+
+    The dependency exclusion is `sol_scope.excluded_segment`, i.e. the same rule
+    `select_sol_sources` applies, rather than a fourth local copy of it. It used
+    to be `repo/lib` and `repo/node_modules` tested with `is_relative_to`, which
+    anchors the whole notion of "vendored" to the REPO ROOT. In a monorepo the
+    dependency roots are one level down (`token-bridge/lib/forge-std/`,
+    `system-contracts/lib/openzeppelin-contracts/`) and nothing matched, so every
+    vendored .sol was scanned as first-party source. Q13 then published 17
+    lifecycle states that are not the target's: `AccountAccessKind.*` and
+    `BroadcastTxType.*` out of forge-std's `Vm.sol` cheatcode ABI, `State.*` out
+    of OpenZeppelin's `RefundEscrow`, `ModelType.*` out of LayerZero's
+    `PriceFeed`. p2's `spec_reconstruction` turns each terminal one into an
+    invariant, so `invariants.json` — the denominator p5 must DECIDE — carried 20
+    statements about Foundry and OpenZeppelin as properties of the client's
+    protocol. The sibling p1 collectors were each given a depth-independent
+    version of this (#2674, #2806, #2876); these two were missed. (#3702)
+
+    *scope* is the engagement's `scope.json`: a segment an `inScope` entry
+    actually traverses is not an exclusion on this target, which is what keeps a
+    repo whose audited sources live under `test/` visible. (#3514)
+    """
     # Scan from the detected source root (mirrors _collect_rs_source_files) so a
     # re-run doesn't pick up .sol under audit-output/ (exploit PoCs written by
     # later phases) as production source. The audit-output guard below still
     # applies when the root falls back to the repo itself. (#1766)
     root = _find_source_root(repo)
     all_sol = list(root.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+    claimed = claimed_segments(scope)
 
     source_files: list[Path] = []
     for f in all_sol:
-        parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
-            continue
-        if any(p in ("test", "tests", "mock", "mocks", "audit-output") for p in parts):
+        rel = f.relative_to(repo)
+        parts = rel.parts
+        if excluded_segment(rel, claimed):
             continue
         if f.name.endswith(".t.sol") or f.name.startswith("Test"):
             continue
@@ -2471,7 +2489,7 @@ def run_fingerprinting_questions(
         _log(f"scanning {len(source_files)} Rust source files (Soroban)")
         scans = [_scan_rs_file(f, str(f.relative_to(repo))) for f in source_files]
     else:
-        source_files = _collect_source_files(repo)
+        source_files = _collect_source_files(repo, scope)
         _log(f"scanning {len(source_files)} source files")
         scans = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 

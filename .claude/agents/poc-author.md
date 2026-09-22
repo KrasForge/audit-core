@@ -1,6 +1,6 @@
 ---
 name: poc-author
-model: opus
+model: gpt-5.6-sol
 effort: xhigh
 description: Phase 6 PoC-authoring specialist. Use to complete the exploit scaffolds into compiling, running proofs of concept that demonstrate each finding's exploit condition.
 tools: Read, Grep, Glob, Bash, Edit, Write, Agent, mcp__audit-core__exploit_prep, mcp__audit-core__exploit_validation, mcp__audit-core__record_tool_defect

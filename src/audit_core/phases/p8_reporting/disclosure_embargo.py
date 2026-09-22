@@ -99,7 +99,58 @@ def _is_deployed(f: dict) -> bool:
     return str(f.get("status", "")).strip().lower() in _DEPLOYED_STATUSES
 
 
-def _engagement_deployed(scope: dict | None) -> bool:
+def _deployment_set_deployed(deployment_set: dict | None) -> bool:
+    """True when p0's ``deployment-set.json`` holds a live mainnet instance.
+
+    The other half of the engagement-level signal (#3703). ``scope.chains[]``
+    is a HAND-DECLARED intake field — the template ships it as an empty stub and
+    no p0 producer fills it in; `deployment_enumeration` only *reads* it, as one
+    input among several, and writes what it discovers to the sibling
+    ``deployment-set.json`` instead. So on a bounty engagement discovered from
+    the repo's own ``deployments/*.json`` (the client never hand-declares
+    addresses, because nothing asks them to), the artifact that proves the
+    target is live is populated and the one `_engagement_deployed` consulted is
+    ``[]`` — and every finding on a live, fund-holding protocol came out
+    ``coordinated`` with no safe-harbor citation, which is the case #3700 was
+    written to fix and only half fixed.
+
+    Narrow on purpose, in two ways, so an absent or local deployment set can
+    never manufacture the live track:
+
+    * only ``chains[]`` entries with a registry-resolved ``chainId`` count.
+      `deployment_enumeration` sets ``chainId`` from the chain registry and
+      leaves it ``0`` for a name it cannot resolve — ``localhost``,
+      ``*_devnet``, ``*_alpha``, the synthetic ``by-factory`` group. A repo
+      whose only deployment artifact is a hardhat localhost run is not a live
+      target;
+    * placeholder addresses are excluded with the same predicate the scope path
+      uses.
+    """
+    if not isinstance(deployment_set, dict):
+        return False
+    chains = deployment_set.get("chains")
+    if not isinstance(chains, list):
+        return False
+    for chain in chains:
+        if not isinstance(chain, dict):
+            continue
+        if _safe_int(chain.get("chainId")) <= 0:
+            continue
+        instances = chain.get("instances")
+        if not isinstance(instances, list):
+            continue
+        for inst in instances:
+            if not isinstance(inst, dict):
+                continue
+            addr = str(inst.get("address", "")).strip().lower()
+            if addr and addr not in _ADDRESS_PLACEHOLDERS:
+                return True
+    return False
+
+
+def _engagement_deployed(
+    scope: dict | None, deployment_set: dict | None = None,
+) -> bool:
     """True when p0 anchored the whole ENGAGEMENT to deployed code (#3700).
 
     ``_is_deployed`` reads a per-finding flag that nothing in the pipeline
@@ -118,7 +169,15 @@ def _engagement_deployed(scope: dict | None) -> bool:
     Placeholder addresses (``""``, ``"n/a"``, the zero address) are not
     instances, so a scope that lists a chain with nothing deployed on it yet
     stays non-deployed.
+
+    *deployment_set* is p0's ``deployment-set.json``, the DISCOVERED half of the
+    same question (#3703): this is an OR, because the two artifacts express
+    "deployed" for two different engagement styles and only one of them is
+    populated on any given run. An absent deployment set decides nothing, so a
+    pre-deployment source review is untouched.
     """
+    if _deployment_set_deployed(deployment_set):
+        return True
     if not isinstance(scope, dict):
         return False
     for holder in (scope, scope.get("target"), scope.get("engagement")):
@@ -208,6 +267,7 @@ def run_disclosure_embargo(
     fix_days: int = 30,
     policy: dict | None = None,
     scope: dict | None = None,
+    deployment_set: dict | None = None,
 ) -> dict:
     """Build a disclosure / embargo plan with a public-release gate.
 
@@ -222,6 +282,10 @@ def run_disclosure_embargo(
     deployed/live signal the private-live track needs (see
     :func:`_engagement_deployed`, #3700); omitting it falls back to the
     per-finding flag alone.
+
+    *deployment_set* is p0's ``deployment-set.json``. It carries the same signal
+    for the engagement style where nobody hand-declares addresses in scope and
+    p0 discovers them from the repo's own deployment artifacts instead (#3703).
     """
     policy = policy if policy is not None else default_policy()
     # Not the raw p7 record set: `triaged-findings.json` carries the whole
@@ -253,7 +317,7 @@ def run_disclosure_embargo(
     )
 
     rd = _parse_date(report_date)
-    engagement_deployed = _engagement_deployed(scope)
+    engagement_deployed = _engagement_deployed(scope, deployment_set)
 
     embargoes: list[FindingEmbargo] = []
     max_embargo = 0

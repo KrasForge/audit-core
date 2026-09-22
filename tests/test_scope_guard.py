@@ -92,6 +92,26 @@ class TestItReportsAndNeverDrops:
         twice = stamp_scope_violations(once, SCOPE)
         assert twice["scopeViolations"]["count"] == 1
 
+    def test_a_stale_block_is_cleared_when_the_violation_is_gone(self):
+        """A corrected re-run must produce a corrected artefact. (#3840)
+
+        `scopeViolations` is derived state, recomputed from the payload at
+        every write, and `_walk` deliberately never descends into it -- so the
+        no-hits branch returning `data` untouched meant nothing could ever
+        clear a block an earlier write had left. A producer that merges into an
+        existing artefact carried it for the life of the run: after the #3839
+        needle bug was fixed and the tool re-run through the CLI,
+        fingerprint.json still showed the two false violations, which is the
+        state `validate` reads to decide whether a mid-run fix landed.
+        """
+        stale = stamp_scope_violations({"a": "gost/build/A.sol"}, SCOPE)
+        assert stale["scopeViolations"]["count"] == 1
+        corrected = dict(stale, a="gost/test/swivel/Swivel.sol")
+        out = stamp_scope_violations(corrected, SCOPE)
+        assert "scopeViolations" not in out
+        # …without mutating the caller's dict, as everywhere else here.
+        assert "scopeViolations" in corrected
+
 
 class TestTheProposalsRefuseTheBadAnchor:
     """40 of 40 tasks pointed at the excluded tree. Refusing to emit one

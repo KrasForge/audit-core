@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -1226,3 +1227,60 @@ class TestEveryProjectRootIsModelChecked:
             ),
         )
         assert "1 of 2 root(s) analysed" in smt.build_run(result).coverageLimitation
+
+
+class TestNestedDependencyRemappingsReachSolc:
+    """A remapping declared by a DEPENDENCY never reached solc's input.
+
+    ``gather_remappings`` asked ``_dependency_remappings``, which reads only
+    what the project itself declares. Arcadia's ``accounts-v2`` resolves
+    ``@uniswap/v4-core/`` through ``lib/v4-periphery``'s own
+    ``remappings.txt``, composed against the parent path by ``forge
+    remappings`` and by nothing else, so solc was handed a short list and
+    reported ``Source "@uniswap/v4-core/src/types/PoolKey.sol" not found ...
+    Searched the following locations: ""``. The row read 0 findings for a
+    compile error on 137 of 155 files. (#3849)
+    """
+
+    @staticmethod
+    def _repo_with_nested_dep(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "lib" / "periphery" / "lib" / "core" / "src").mkdir(parents=True)
+        (repo / "foundry.toml").write_text(
+            "[profile.default]\nsrc = 'src'\nlibs = ['lib']\n")
+        # The mapping lives in the DEPENDENCY's file, not in the project's.
+        (repo / "lib" / "periphery" / "remappings.txt").write_text(
+            "@dep/=lib/core/src/\n")
+        (repo / "lib" / "periphery" / "lib" / "core" / "src" / "Core.sol").write_text(
+            GOOD)
+        (repo / "src" / "A.sol").write_text(GOOD)
+        return repo
+
+    def test_the_mapping_forge_composes_lands_in_the_standard_json(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo_with_nested_dep(tmp_path)
+        from audit_core.phases.p3_automated_triage import (
+            standard_static_analyzers as sa,
+        )
+
+        def fake_run(cmd, cwd, timeout=600, **kwargs):
+            assert cmd == ["forge", "remappings"]
+            return subprocess.CompletedProcess(
+                cmd, 0, "@dep/=lib/periphery/lib/core/src/\n", "")
+
+        monkeypatch.setattr(
+            sa, "which", lambda name: "/usr/bin/forge" if name == "forge" else None)
+        monkeypatch.setattr(sa, "run", fake_run)
+
+        entries = smt.gather_remappings(repo)
+        assert any(entry.startswith("@dep/=") for entry in entries), entries
+        # What matters is that solc receives it, not that a helper returned it.
+        payload = smt.build_standard_json(
+            [("src/A.sol", GOOD)], "chc", ["overflow"], 0, remappings=entries,
+        )
+        assert any(
+            entry == f"@dep/={repo}/lib/periphery/lib/core/src/"
+            for entry in payload["settings"]["remappings"]
+        ), payload["settings"]["remappings"]

@@ -2242,11 +2242,27 @@ def select_target_contract(
     could never match: the tools reported "not declared anywhere in scope" for
     a contract declared in scope, and wrote no scaffold. Rank the file's
     contracts, do not resolve to one of them. (#3721)
+
+    Only *instantiable* declarations are ranked. The #3721 rewrite fell back to
+    :func:`_declared_names` for a file declaring no plain ``contract``, which
+    re-admitted ``interface`` / ``library`` / ``abstract contract`` — and the
+    ranking then systematically PREFERRED them, because an interface's functions
+    are all `external` and none are `view`, so every one counts as
+    state-changing. On a Diamond/facet codebase a 31-function facet *interface*
+    outscored every real contract in the repo, and certora_prep pointed the
+    prover at `interface IGmxV2Facet`, which the prover rejected with "has no
+    bytecode … may be caused because the contract is abstract": the whole
+    formal lane decided ZERO properties. A file with no concrete contract now
+    contributes no candidate at all, so the ranking falls through to a real one.
+    The sibling guard in ``two_instance_harness._target_source`` fixed the same
+    class of defect at one consumer's ``new`` expression; this is the shared
+    selector all three generators (certora / halmos / scribble) go through.
+    (#3736)
     """
     best: tuple[str, str, str, list[EntryPoint]] | None = None
     best_key = (0, 0)
     for path, text in sources:
-        candidates = _concrete_contracts(text) or _declared_names(text)
+        candidates = _concrete_contracts(text)
         if target_name:
             candidates = [c for c in candidates if c == target_name]
         bases = _in_file_base_contracts(text)

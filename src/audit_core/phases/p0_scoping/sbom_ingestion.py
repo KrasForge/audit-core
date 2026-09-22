@@ -662,28 +662,22 @@ def _dedup_pins(pins: list[DependencyPin]) -> list[DependencyPin]:
 
 # ── foundry submodules ──────────────────────────────────────────────────────
 
-def parse_submodules(
-    repo: Path, *, output_dir: Path | None = None,
-) -> tuple[list[DependencyPin], list[UnpinnedDep]]:
-    """Foundry lib/ pins from .gitmodules + git submodule status.
 
-    When ``output_dir`` is given, the raw ``git submodule status`` output is
-    persisted under ``<output_dir>/raw/`` for provenance (it is otherwise only
-    consumed to extract the pinned SHAs and then discarded).
+def parse_gitmodules(text: str) -> tuple[list[str], dict[str, str]]:
+    """``(declared paths, path → tracked branch)`` from a ``.gitmodules`` body.
+
+    Key order inside a ``[submodule]`` section is not constrained by git, and
+    hand-edited / tool-written files routinely put url or branch before path.
+    The old scan never reset state on a section header, so a branch declared
+    ahead of its own path was attributed to the *previous* submodule — one
+    false "floating branch" plus one genuinely floating submodule missed
+    entirely, both in sbom.unpinned. Collect per section and associate only at
+    the section end. (#2730)
+
+    Split out of :func:`parse_submodules` so ``provenance_check`` reads
+    declarations through the same parser rather than growing a second one that
+    drifts from this. (#3742)
     """
-    gm = repo / ".gitmodules"
-    if not gm.is_file():
-        return [], []
-
-    # Parse .gitmodules for path + optional branch (branch => unpinned).
-    # Key order inside a [submodule] section is not constrained by git, and
-    # hand-edited / tool-written files routinely put url or branch before path.
-    # The old scan never reset state on a section header, so a branch declared
-    # ahead of its own path was attributed to the *previous* submodule — one
-    # false "floating branch" plus one genuinely floating submodule missed
-    # entirely, both in sbom.unpinned. Collect per section and associate only at
-    # the section end. (#2730)
-    text = gm.read_text(errors="replace")
     branches: dict[str, str] = {}
     paths: list[str] = []
     cur_path = ""
@@ -707,6 +701,31 @@ def parse_submodules(
         elif re.match(r"branch\s*=", line):
             cur_branch = line.partition("=")[2].strip()
     _flush_section()
+    return paths, branches
+
+
+def parse_submodules(
+    repo: Path, *, output_dir: Path | None = None, rel_prefix: str = "",
+) -> tuple[list[DependencyPin], list[UnpinnedDep]]:
+    """Foundry lib/ pins from .gitmodules + git submodule status.
+
+    When ``output_dir`` is given, the raw ``git submodule status`` output is
+    persisted under ``<output_dir>/raw/`` for provenance (it is otherwise only
+    consumed to extract the pinned SHAs and then discarded).
+
+    *rel_prefix* anchors the recorded paths back to the repo when *repo* is a
+    build root one level down; ``git submodule status`` prints relative to the
+    directory it is asked. Every other half of this SBOM already reads every
+    project root (#3549) and this one still read the repo root alone, so a
+    workspace whose `.gitmodules` lives in a member project reported
+    ``submodules: 0``. (#3742)
+    """
+    gm = repo / ".gitmodules"
+    if not gm.is_file():
+        return [], []
+
+    # Parse .gitmodules for path + optional branch (branch => unpinned).
+    paths, branches = parse_gitmodules(gm.read_text(errors="replace"))
 
     # git submodule status gives the pinned commit SHA per path.
     shas: dict[str, str] = {}
@@ -714,7 +733,11 @@ def parse_submodules(
 
     if which("git"):
         r = run(["git", "submodule", "status"], cwd=repo)
-        save_raw(output_dir, "submodule-status", r.stdout)
+        # One raw file per root, or the last root overwrites every earlier one.
+        label = "submodule-status"
+        if rel_prefix:
+            label += "-" + rel_prefix.replace("/", "-")
+        save_raw(output_dir, label, r.stdout)
         if r.returncode == 0:
             for line in r.stdout.splitlines():
                 parts = line.strip().lstrip("-+U").split()
@@ -725,9 +748,14 @@ def parse_submodules(
     unpinned: list[UnpinnedDep] = []
     for path in paths:
         sha = shas.get(path, "")
+        anchored = f"{rel_prefix}/{path}" if rel_prefix else path
         pins.append(DependencyPin(
             name=Path(path).name, version=sha, source="submodule",
-            resolvedPath=path))
+            resolvedPath=anchored))
+        if not sha:
+            unpinned.append(UnpinnedDep(
+                name=Path(path).name, declared=anchored,
+                reason="unresolved-submodule-pin", source="submodule"))
         if path in branches:
             unpinned.append(UnpinnedDep(
                 name=Path(path).name, declared=branches[path],
@@ -760,7 +788,7 @@ def detect_compiler(repo: Path) -> tuple[str, bool]:
         if m:
             v = m.group(1)
     if v:
-        return v, not v.startswith(("^", "~", ">", "<"))
+        return v, bool(re.fullmatch(r"=?\s*\d+\.\d+\.\d+", v))
 
     # Fall back to scanning pragmas across the source.
     exact: set[str] = set()
@@ -776,10 +804,8 @@ def detect_compiler(repo: Path) -> tuple[str, bool]:
                 continue
             for m in re.finditer(r"pragma\s+solidity\s+([^;]+);", text):
                 spec = " ".join(m.group(1).split())
-                if spec.startswith("="):
-                    exact.add(spec.lstrip("="))
-                elif re.match(r"^\d", spec):
-                    exact.add(spec)
+                if re.fullmatch(r"=?\s*\d+\.\d+\.\d+", spec):
+                    exact.add(spec.lstrip("=").strip())
                 else:
                     ranged.add(spec)
     if len(exact) == 1 and not ranged:
@@ -1078,9 +1104,19 @@ def run_sbom(
             f"Read {len(roots)} project(s): "
             f"{', '.join(sbom.projectsScanned)}. Dependencies and compilers are "
             f"the union across them.")
-    sub_pins, sub_unpinned = parse_submodules(repo, output_dir=output_dir)
-    sbom.submodules = sub_pins
-    sbom.unpinned.extend(sub_unpinned)
+    # Every project root, not the repo root alone — a workspace keeps its
+    # `.gitmodules` in the member project that declares the dependency. (#3742)
+    seen_submodules: set[str] = set()
+    for root in roots:
+        rel = "" if root == repo else str(root.relative_to(repo)).replace("\\", "/")
+        sub_pins, sub_unpinned = parse_submodules(
+            root, output_dir=output_dir, rel_prefix=rel)
+        for pin in sub_pins:
+            if pin.resolvedPath in seen_submodules:
+                continue
+            seen_submodules.add(pin.resolvedPath)
+            sbom.submodules.append(pin)
+        sbom.unpinned.extend(sub_unpinned)
     _apply_provenance(sbom, provenance)
 
     # One compiler per project. `compiler` keeps the shallowest for the callers
@@ -1088,28 +1124,29 @@ def run_sbom(
     # of them: a target pinned to a buggy solc passing silently because a
     # sibling project shadowed it is the exact failure the check exists to
     # stop, and with `compiler == ""` it could not run at all. (#3549)
-    per_project: list[tuple[str, str, bool]] = []
+    per_project: list[tuple[str, str, bool, str]] = []
     for root in roots:
         version, pinned = detect_compiler(root)
         if version:
             per_project.append(
-                (str(root.relative_to(repo)) or ".", version, pinned))
+                (str(root.relative_to(repo)) or ".", version, pinned,
+                 _detect_evm_version(root)))
     if per_project:
         sbom.compiler, sbom.compilerPinned = per_project[0][1], per_project[0][2]
-    if len({(v, p) for _r, v, p in per_project}) > 1:
+    if len({(v, p) for _r, v, p, _evm in per_project}) > 1:
         sbom.compilersByProject = [
             f"{rel}: {v}{'' if pinned else ' (unpinned)'}"
-            for rel, v, pinned in per_project
+            for rel, v, pinned, _evm in per_project
         ]
         # A workspace is only as pinned as its loosest member.
-        sbom.compilerPinned = all(p for _r, _v, p in per_project)
-    for rel, version, pinned in per_project:
+        sbom.compilerPinned = all(p for _r, _v, p, _evm in per_project)
+    for rel, version, pinned, _evm in per_project:
         if not pinned:
             sbom.unpinned.append(UnpinnedDep(
                 name="solc", declared=version,
                 reason="unpinned-compiler", source=f"pragma ({rel})"))
     seen_bug_versions: set[str] = set()
-    for rel, version, pinned in per_project:
+    for rel, version, pinned, _evm in per_project:
         if not pinned or version in seen_bug_versions:
             continue
         seen_bug_versions.add(version)
@@ -1127,13 +1164,19 @@ def run_sbom(
     # PUSH0 opcode by default (evmVersion shanghai/cancun), which reverts on
     # chains lacking the Shanghai upgrade. Flag unless the build pins a
     # pre-Shanghai evmVersion or every scoped target chain supports PUSH0.
-    push0_versions = sorted(
-        {v for _r, v, p in per_project if p and _emits_push0_by_default(v)}
-    )
-    if push0_versions:
-        mitigated = _detect_evm_version(repo) in _PRE_PUSH0_EVM_VERSIONS
+    push0_projects = [
+        (rel, version, evm)
+        for rel, version, pinned, evm in per_project
+        if pinned and _emits_push0_by_default(version)
+    ]
+    if push0_projects:
         pre_shanghai, all_targets_safe = _classify_targets(scope)
-        if not mitigated and not all_targets_safe:
+        for rel, version, evm in push0_projects:
+            # evmVersion belongs to the project that owns this compiler. A root
+            # `paris` pin must never suppress a sibling project's `cancun`
+            # hazard in a monorepo.
+            if evm in _PRE_PUSH0_EVM_VERSIONS or all_targets_safe:
+                continue
             if pre_shanghai:
                 severity = "medium"
                 note = ("scoped target chain(s) without the Shanghai PUSH0 "
@@ -1142,13 +1185,16 @@ def run_sbom(
                 severity = "low"
                 note = ("target chain unconfirmed: verify PUSH0 support or "
                         "pin evmVersion=paris")
+            if len(per_project) > 1:
+                note += f"; project {rel} uses evmVersion={evm or '(default)'}"
             advisory = (
-                f"PUSH0 emitted by default (solc {sbom.compiler} >= 0.8.20). It "
+                f"PUSH0 emitted by default (solc {version} >= 0.8.20). It "
                 "breaks chains without the Shanghai opcode (set evmVersion=paris)"
             )
-            sbom.compilerKnownBugs.append(advisory)
+            if advisory not in sbom.compilerKnownBugs:
+                sbom.compilerKnownBugs.append(advisory)
             sbom.advisoriesMatched.append(AdvisoryMatch(
-                dependency="solc", version=sbom.compiler,
+                dependency="solc", version=version,
                 advisory=advisory, severity=severity, note=note))
 
     # Cross-reference resolved dependency pins (npm + submodules) against the

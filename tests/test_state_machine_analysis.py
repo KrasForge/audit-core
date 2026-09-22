@@ -2112,3 +2112,66 @@ contract Thing is IThing {
         by_enum = {u.enum: u for u in
                    self._report(tmp_path).enumsWithoutMachines}
         assert by_enum["DocumentStatus"].declaredIn == "IThing"
+
+
+class TestMonorepoVendoredTreesAreNotMachines3702:
+    """The second copy of the root-anchored dependency test. (#3702)
+
+    `_collect_sol_files` carried the same `repo / "lib"` + `is_relative_to`
+    check as p1's `_collect_source_files`, so a monorepo's
+    `token-bridge/lib/forge-std/src/Vm.sol` was extracted as a target state
+    machine. Both feed the same lifecycle claim by different routes, so fixing
+    one alone leaves the contamination reachable.
+    """
+
+    def _collect(self, repo, scope=None):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _collect_sol_files,
+        )
+        return sorted(str(p.relative_to(repo))
+                      for p in _collect_sol_files(repo, scope))
+
+    def test_nested_dependency_root_is_not_source(self, tmp_path):
+        src = tmp_path / "token-bridge" / "src"
+        src.mkdir(parents=True)
+        (src / "Bridge.sol").write_text("contract Bridge {}\n")
+        vm = tmp_path / "token-bridge" / "lib" / "forge-std" / "src"
+        vm.mkdir(parents=True)
+        (vm / "Vm.sol").write_text("interface VmSafe {}\n")
+        nm = tmp_path / "packages" / "core" / "node_modules" / "oz"
+        nm.mkdir(parents=True)
+        (nm / "ERC20.sol").write_text("contract ERC20 {}\n")
+        assert self._collect(tmp_path) == ["token-bridge/src/Bridge.sol"]
+
+    def test_no_vendored_state_machine_is_extracted(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+            _collect_sol_files,
+            _discover_enums,
+        )
+        src = tmp_path / "token-bridge" / "src"
+        src.mkdir(parents=True)
+        (src / "Bridge.sol").write_text(
+            "contract Bridge {\n"
+            "    enum Phase { Pending, Settled }\n"
+            "    Phase public phase;\n"
+            "}\n"
+        )
+        vm = tmp_path / "token-bridge" / "lib" / "forge-std" / "src"
+        vm.mkdir(parents=True)
+        (vm / "Vm.sol").write_text(
+            "interface VmSafe {\n"
+            "    enum AccountAccessKind { Call, DelegateCall, Resume }\n"
+            "}\n"
+        )
+        enums = _discover_enums(_collect_sol_files(tmp_path), tmp_path)
+        names = {e["name"] for e in enums}
+        assert "Phase" in names
+        assert "AccountAccessKind" not in names
+
+    def test_a_targets_own_nested_lib_file_is_kept(self, tmp_path):
+        # #3306: `contracts/lib/LibAsset.sol` is the target's own library
+        # folder, not a vendored package. Depth past `lib` discriminates.
+        src = tmp_path / "contracts" / "lib"
+        src.mkdir(parents=True)
+        (src / "LibAsset.sol").write_text("library LibAsset {}\n")
+        assert self._collect(tmp_path) == ["contracts/lib/LibAsset.sol"]

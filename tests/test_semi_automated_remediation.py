@@ -171,6 +171,42 @@ def test_detect_incomplete_fix_from_suspicious_bucket() -> None:
     assert "src/D.sol" in locs
 
 
+def test_detect_incomplete_fix_ignores_poc_scaffold_and_test_locations() -> None:
+    # #3701: on a run with no fix branch nothing is "touched", so 9B.3 reported
+    # every same-category location as "still present" — including audit-core's
+    # own emitted PoC scaffolds and the auditor's PoC harness, which carry the
+    # finding's pattern by construction. A hit inside a test/PoC/scaffold or
+    # audit-core's artifact tree is not evidence the production code is unfixed.
+    finding = {"impactCategory": "reentrancy", "file": "src/Vault.sol"}
+    triage = {"findings": [
+        {"impactCategory": "reentrancy",
+         "file": "audit-tests/audit-core-poc/Exploit_CAND_002.t.sol.scaffold"},
+        {"impactCategory": "reentrancy",
+         "file": "audit-tests/mechanisms/FeeBenchmark.t.sol"},
+        {"impactCategory": "reentrancy",
+         "file": "/home/x/deltaprime-audit-output/p6/Exploit.sol"},
+        {"impactCategory": "reentrancy", "file": "test/Reentrancy.t.sol"},
+    ]}
+    locs = detect_incomplete_fix(finding, triage, [])  # no fix branch
+    assert locs == [], (
+        "a pattern hit inside a test/PoC/scaffold or audit-core's own artifact "
+        "tree is not evidence the vuln is unremediated"
+    )
+
+
+def test_detect_incomplete_fix_still_reports_real_source() -> None:
+    # The scaffold/test exclusion must not suppress a genuine same-category hit
+    # in production source that the fix left untouched. (#3701)
+    finding = {"impactCategory": "reentrancy", "file": "src/Vault.sol"}
+    triage = {"findings": [
+        {"impactCategory": "reentrancy", "file": "src/Router.sol"},
+        {"impactCategory": "reentrancy",
+         "file": "audit-tests/audit-core-poc/E.t.sol.scaffold"},
+    ]}
+    locs = detect_incomplete_fix(finding, triage, ["src/Vault.sol"])
+    assert locs == ["src/Router.sol"]
+
+
 def test_scan_fix_induced_delegatecall() -> None:
     diff = "+++ b/src/V.sol\n+        addr.delegatecall(data);\n"
     assert "delegatecall-introduced" in scan_fix_induced(diff)

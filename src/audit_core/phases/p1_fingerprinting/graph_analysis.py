@@ -1742,13 +1742,41 @@ _RE_CONTRACT_DECL = re.compile(
 # detector could not fire on it. Accept any modifier-shaped token (an
 # identifier, optionally with an argument list) alongside the built-ins.
 # (#2625, #2695)
+#
+# That widening left the qualifier run as a `+` over an alternation whose last
+# branch (`\w+`) OVERLAPPED every other branch, and the whole run only commits
+# once the REQUIRED trailing `{` is found. So a run of N qualifier tokens had
+# exponentially many ways to be split between the branches, and a declaration
+# with no body -- `function f(...) internal view virtual returns (...);`, i.e.
+# every abstract contract and every interface -- has no `{` and made the engine
+# enumerate all of them before failing. Measured on the old pattern: 0.01 s /
+# 0.10 s / 6.4 s for one / two / three qualifiers. One 13 KB abstract contract
+# was enough to absorb a whole 900 s `exploit_chains` run, which then wrote no
+# artefact and logged nothing at all.
+#
+# The run is now a single UNAMBIGUOUS repetition instead: either one
+# identifier-or-whitespace character, or one balanced parenthesised group. The
+# two branches start with disjoint characters, so there is exactly one way to
+# match any given span, and a failure costs O(n) rather than O(2^n). That is
+# the same LANGUAGE the alternation described -- built-in keywords and
+# user-defined modifiers are both just identifier characters, `onlyRole(ADMIN)`
+# and `returns (...)` are the group branch -- with the ambiguity removed rather
+# than the coverage.
+#
+# Merely forbidding the backtracking (a possessive `)++` on the old
+# alternation) is NOT equivalent and was rejected: `returns (function(bytes
+# memory) pure fnOut)`, the function-type return in forge-std's `console.sol`
+# and `StdUtils.sol`, matched only by backtracking out of the
+# `returns\s*\([^)]*\)` branch -- which stops at the first `)` -- into the
+# nesting-aware one, so a possessive run silently stops parsing those
+# functions. `[\w\s]` rather than a broader "not `{`" class for the same
+# reason in the other direction: Yul defines functions too, and `function
+# min(a, b) -> c {` inside an `assembly` block is not a Solidity function. It
+# is excluded because `-` is not an identifier character, exactly as the
+# alternation excluded it. (#3905)
 _RE_FUNC_DECL = re.compile(
     r"\bfunction\s+(\w+)\s*\(((?:[^()]|\([^()]*\))*)\)\s+"
-    r"((?:(?:external|public|internal|private|view|pure|payable"
-    r"|virtual|override(?:\s*\([^)]*\))?"
-    r"|returns\s*\([^)]*\)"
-    r"|\w+\s*\((?:[^()]|\([^()]*\))*\)"
-    r"|\w+)\s*)+)\{",
+    r"((?:[\w\s]|\((?:[^()]|\([^()]*\))*\))+)\{",
 )
 
 # State variable assignment patterns. The bare `identifier =` form missed the

@@ -1,6 +1,6 @@
 ---
 name: monitoring-engineer
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 10 monitoring specialist. Use to design the post-deployment monitor set, the incident-response runbook, and the continuous re-audit triggers for a deployed target.
 tools: Read, Grep, Glob, Bash, Agent, SendMessage, mcp__audit-core

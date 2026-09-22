@@ -27,10 +27,15 @@ _TRANSFERFROM = re.compile(r"\.\s*transferFrom\s*\(")
 # An IERC721 / ERC721 type reference or cast on the same line marks the call as
 # an NFT move rather than an ERC20 transfer.
 _ERC721_HINT = re.compile(r"\bI?ERC721[A-Za-z0-9]*\s*\(")
-# A call whose final argument is named like a token id (an NFT signal, when the
-# receiver is not an explicit cast).
+# A call carrying an argument named like a token id (an NFT signal, when the
+# receiver is not an explicit cast). Two argument forms: positional, where the id
+# is the final argument (``transferFrom(a, b, tokenId)``), and Solidity's named
+# form, where it is an entry in the brace group and may sit anywhere in it
+# (``transferFrom({from: a, to: b, tokenId: id})``). Recognising only the
+# positional tail left a named-argument ERC721 move looking like an ERC20
+# transfer to the callers that share this classification. (#3702)
 _TOKENID_ARG = re.compile(
-    r",\s*(?:tokenId|_tokenId|tokenID|nftId|_nftId|id|_id)\s*\)")
+    r"[,{]\s*(?:tokenId|_tokenId|tokenID|nftId|_nftId|id|_id)\s*[):]")
 # A raw ERC721 ``approve(to, tokenId)`` -- same 2-arg shape as ERC20 approve, but
 # it returns void, so it is not an unchecked-return / allowance-race concern.
 _APPROVE_CALL = re.compile(r"\.\s*approve\s*\(")

@@ -252,6 +252,9 @@ def atomic_write_text(path: str | Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, p)
+        from audit_core.artifact_provenance import record_write
+
+        record_write(p, text)
     finally:
         # os.replace consumes tmp on success; on a failed write drop the
         # leftover sibling so a crash never strands a partial file next to the

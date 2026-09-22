@@ -17,6 +17,7 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _EXPECTED_SOLIDITY_ANALYZERS,
     _RE_EXTERNAL_CALL,
     TOOL_NAMES,
     _build_filter_paths,
@@ -1586,6 +1587,13 @@ class TestRunStandardStaticAnalyzers:
         assert result.customRuleSets == []
 
     def test_no_tools_available(self, tmp_path: Path):
+        """Every absent analyzer leaves a `skipped` row naming its binary.
+
+        This asserted ``runs == []`` — the shape the fix removes. An absent row
+        and a stale row look the same from the consumer's side, and neither is
+        distinguishable from a clean result, which is how a pass that ran 2 of
+        10 analyzers produced an artefact ten agents read as complete. (#3742)
+        """
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     return_value=False):
             result = run_standard_static_analyzers(
@@ -1593,7 +1601,13 @@ class TestRunStandardStaticAnalyzers:
                 output_dir=tmp_path,
             )
 
-        assert result.runs == []
+        assert [r.tool for r in result.runs] == [
+            t for t, _ in _EXPECTED_SOLIDITY_ANALYZERS]
+        assert {r.status for r in result.runs} == {"skipped"}
+        assert all("not found on PATH" in r.skippedReason for r in result.runs)
+        assert result.analyzersRun == 0
+        assert result.analyzersExpected == len(_EXPECTED_SOLIDITY_ANALYZERS)
+        assert result.degraded is True
 
     def test_slither_only(self, tmp_path: Path):
         slither_out = json.dumps({
@@ -1614,10 +1628,23 @@ class TestRunStandardStaticAnalyzers:
                 output_dir=tmp_path,
             )
 
-        assert len(result.runs) == 2  # slither + slitherin (both need slither)
-        assert result.runs[0].tool == "slither"
-        assert result.runs[1].tool == "slitherin"
+        assert [r.tool for r in result.runs][:2] == ["slither", "slitherin"], (
+            "slither + slitherin (both need slither)"
+        )
+        assert result.runs[0].status == "ok"
         assert len(result.runs[0].findings) == 1
+        # …and the eight that were not on PATH are recorded rather than
+        # omitted, so 1 of 10 cannot read as 10 of 10. (#3742)
+        assert result.analyzersRun == 1, "only slither produced a result"
+        assert result.analyzersExpected == len(_EXPECTED_SOLIDITY_ANALYZERS)
+        assert result.degraded is True
+        # Every roster analyzer now has a row: slither ran, slitherin skipped
+        # itself (the plugin is not installed), and the other eight are
+        # recorded as skipped naming the binary that was not on PATH.
+        assert {r.tool for r in result.runs} == {
+            t for t, _ in _EXPECTED_SOLIDITY_ANALYZERS}
+        off_path = [r for r in result.runs if "not found on PATH" in r.skippedReason]
+        assert len(off_path) == 8, [r.tool for r in off_path]
 
     def test_code_hygiene_normalized_run_appended(self, tmp_path: Path):
         # #1592: a wrapped hygiene lint (slither dead-code) is normalized into a
@@ -4075,7 +4102,10 @@ class TestNoTargetRunIsNotClean:
             result = run_standard_static_analyzers(
                 tmp_path, {}, {}, {}, {}, output_dir=tmp_path,
             )
-        assert [r.status for r in result.runs] == ["skipped"]
+        # Every row is a skip: pyrometer's own (nothing to analyse) plus the
+        # nine analyzers that were not on PATH, each naming its binary. (#3742)
+        assert {r.status for r in result.runs} == {"skipped"}
+        assert "pyrometer" in {r.tool for r in result.runs}
         assert result.degraded is True
 
 
@@ -4600,6 +4630,177 @@ class TestDependencyRemappings:
         assert "@openzeppelin/contracts/=" in cfg
         shutil.rmtree(staged, ignore_errors=True)
 
+    def test_staged_project_reaches_the_un_staged_tree_by_import(self, tmp_path: Path):
+        """The staged project can still resolve unremapped imports. (#3849)
+
+        A remapping only answers an import carrying a remapped PREFIX. A direct
+        path import (``import "lib/forge-std/src/interfaces/IERC165.sol"``) and
+        a relative import that climbs out of the staged subtree
+        (``src/Bridge.sol`` -> ``../lib/WitnessUtils.sol``) both resolve
+        against the project root instead, and the staged copy has no ``lib/``.
+        wake died in the parser on both, before a single detector ran, so two
+        of citrea's three roots recorded zero findings and were UNDECIDED.
+        """
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Bridge.sol").write_text(
+            'import "../lib/WitnessUtils.sol";\n'
+            'import "lib/forge-std/src/interfaces/IERC165.sol";\n'
+        )
+        (tmp_path / "lib" / "forge-std" / "src").mkdir(parents=True)
+        (tmp_path / "lib" / "WitnessUtils.sol").write_text("library W {}")
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _WAKE_IMPORT_MIRROR,
+            _stage_wake_project,
+        )
+        staged = _stage_wake_project(tmp_path, ["src/Bridge.sol"])
+        assert staged is not None
+        try:
+            mirror = staged / _WAKE_IMPORT_MIRROR
+            assert f'include_paths = ["{mirror.as_posix()}"]' in (
+                staged / "wake.toml").read_text()
+            # The un-staged tree is reachable through the mirror...
+            assert (mirror / "lib" / "WitnessUtils.sol").is_file()
+            # ...and the staged one is NOT also reachable through it. solc
+            # calls a source unit name found under both the base path and an
+            # include path `ParserError: Ambiguous import` rather than
+            # preferring one, so linking `src` here would trade two dead roots
+            # for three.
+            assert not (mirror / "src").exists()
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+    def test_import_mirror_is_hidden_from_wake_source_discovery(self, tmp_path: Path):
+        """``wake detect`` finds sources with ``glob.iglob(root/"**/*.sol")``,
+        which does not descend into a dot-directory. That is what keeps a
+        vendored ``lib/`` out of the compiled graph — the 5.5 GB OOM the
+        staging exists to prevent — while an import can still resolve through
+        it. (#3849)"""
+        import glob
+
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _WAKE_IMPORT_MIRROR,
+            _stage_wake_project,
+        )
+        assert _WAKE_IMPORT_MIRROR.startswith(".")
+        (tmp_path / "lib" / "huge").mkdir(parents=True)
+        (tmp_path / "lib" / "huge" / "Vendored.sol").write_text("contract V {}")
+        (tmp_path / "A.sol").write_text("contract A {}")
+        staged = _stage_wake_project(tmp_path, ["A.sol"])
+        assert staged is not None
+        try:
+            found = glob.glob(str(staged / "**/*.sol"), recursive=True)
+            assert [Path(f).name for f in found] == ["A.sol"]
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+    def test_sarif_path_through_the_mirror_is_rebased(self):
+        """A source read through the mirror is a real file of the project, and
+        must not reach the pipeline named after audit-core's symlink dir: the
+        path would resolve nowhere and `out_of_scope_finding` would drop the
+        finding as pipeline-generated. (#3849)"""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _WAKE_IMPORT_MIRROR,
+            _parse_wake_sarif,
+        )
+        raw = json.dumps({"runs": [{"results": [{
+            "rule": {"id": "reentrancy"},
+            "level": "warning",
+            "message": {"text": "x"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {
+                    "uri": f"/stage/{_WAKE_IMPORT_MIRROR}/lib/WitnessUtils.sol"},
+                "region": {"startLine": 7},
+            }}],
+        }]}]})
+        findings = _parse_wake_sarif(raw, Path("/stage"))
+        assert [f.file for f in findings] == ["lib/WitnessUtils.sol"]
+
+
+class TestWakeCompilerSettings:
+    """The staged project compiles the way the real project does. (#3849)"""
+
+    def _forge_config(self, monkeypatch, payload: dict):
+        import audit_core.phases.p3_automated_triage.standard_static_analyzers as ssa
+
+        monkeypatch.setattr(ssa, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(
+            ssa, "run",
+            lambda cmd, **kw: SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr=""),
+        )
+
+    def test_via_ir_from_a_per_file_compilation_restriction(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        # citrea's system-contracts pins only `src/Bridge.sol` to via_ir, and
+        # under wake's default (off) the root stopped at `CompilerError: Stack
+        # too deep` on Bridge.sol:301 — the deposit path of the Bitcoin peg —
+        # having run no detector at all. wake has no per-file restrictions, so
+        # the choice is between compiling that file the way the project does
+        # and not compiling it.
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _wake_compiler_settings,
+        )
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        self._forge_config(monkeypatch, {
+            "optimizer": True,
+            "optimizer_runs": 200,
+            "via_ir": False,
+            "compilation_restrictions": [
+                {"paths": "src/Bridge.sol", "via_ir": True},
+            ],
+        })
+        cfg = _wake_compiler_settings(tmp_path)
+        assert "via_IR = true" in cfg
+        assert "[compiler.solc.optimizer]\nenabled = true\nruns = 200" in cfg
+        # The sub-table has to come last or it swallows the keys after it.
+        assert cfg.index("via_IR") < cfg.index("[compiler.solc.optimizer]")
+
+    def test_project_that_asks_for_nothing_keeps_wake_defaults(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _wake_compiler_settings,
+        )
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        self._forge_config(monkeypatch, {"optimizer": False, "via_ir": False})
+        assert _wake_compiler_settings(tmp_path) == ""
+
+    def test_no_foundry_project_does_not_shell_out(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _wake_compiler_settings,
+        )
+        assert _wake_compiler_settings(tmp_path) == ""
+
+
+class TestProjectRemappings:
+    """One selector for every remapping the project compiles under. (#3849)"""
+
+    def test_forge_derived_nested_remapping_is_carried(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        # `forge remappings` derives a DEPENDENCY's own nested remapping, which
+        # no scan of this project's top-level `lib/` can produce. Without it
+        # wake died on citrea's token-bridge at `openzeppelin-contracts/
+        # contracts/access/Ownable2Step.sol not found`, with the whole bridge
+        # surface UNDECIDED.
+        import audit_core.phases.p3_automated_triage.standard_static_analyzers as ssa
+
+        nested = tmp_path / "lib" / "oz-upgradeable" / "lib" / "oz"
+        nested.mkdir(parents=True)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        monkeypatch.setattr(ssa, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(
+            ssa, "run",
+            lambda cmd, **kw: SimpleNamespace(
+                returncode=0,
+                stdout="openzeppelin-contracts/=lib/oz-upgradeable/lib/oz/\n",
+                stderr="",
+            ),
+        )
+        remaps = ssa.project_remappings(tmp_path)
+        assert f"openzeppelin-contracts/={nested}/" in remaps
+
 
 class TestDegradedReflectsErroredRuns:
     """A partial run is degraded coverage, not clean coverage."""
@@ -4870,6 +5071,155 @@ class TestWrappedAnalyzersSeeTheInScopeSet:
         assert _scope_was_reached("no paths here", ["contracts/B.sol"]) == ""
         assert _scope_was_reached("", ["contracts/B.sol"]) == ""
         assert _scope_was_reached("node_modules/x.sol", []) == ""
+
+
+class Test4naly3erResolvesImportsOutOfTree:
+    """#3851: 4naly3er never reads ``foundry.toml``, so a Foundry project that
+    declares its remappings there and ships no ``remappings.txt`` missed on
+    every remapped import and the root died in solc's import callback. The
+    mapping is handed over as a symlink farm under a temp basePath, because the
+    audited tree is read-only evidence."""
+
+    def _project(self, tmp_path: Path) -> Path:
+        repo = tmp_path / "token-bridge"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "A.sol").write_text("pragma solidity 0.8.7;\ncontract A {}\n")
+        dep = repo / "lib" / "oz" / "contracts"
+        dep.mkdir(parents=True)
+        (dep / "Ownable.sol").write_text("pragma solidity 0.8.7;\ncontract O {}\n")
+        (repo / "foundry.toml").write_text(
+            '[profile.default]\nsrc = "src"\n'
+            'remappings = ["@openzeppelin/contracts/=lib/oz/contracts/"]\n'
+        )
+        return repo
+
+    def test_the_remapping_resolves_under_the_staged_base_path(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _stage_4naly3er_base,
+        )
+
+        repo = self._project(tmp_path)
+        base = _stage_4naly3er_base(repo)
+        assert base is not None
+        try:
+            # Resolution root ONE in `findImports`: `<basePath>/node_modules/
+            # <import>`. Reached before the `remappings.txt` branch, which is
+            # not safe to feed — it rewrites the path in place, line by line.
+            linked = base / "node_modules" / "@openzeppelin" / "contracts"
+            assert (linked / "Ownable.sol").is_file()
+            # A direct-path import, and the scope file's own existsSync check.
+            assert (base / "src" / "A.sol").is_file()
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_the_audited_tree_is_not_written_to(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        repo = self._project(tmp_path)
+        before = sorted(p.name for p in repo.iterdir())
+        seen: dict = {}
+
+        def _capture(cmd, *a, **kw):
+            seen["cmd"] = list(cmd)
+            seen["cwd"] = str(kw.get("cwd", ""))
+            return _FakeResult(stdout="Scope: [ 'src/A.sol' ]")
+
+        with patch(f"{MOD}.run", side_effect=_capture):
+            r = run_4naly3er(repo, ["src/A.sol"], output_dir=tmp_path / "out")
+
+        assert sorted(p.name for p in repo.iterdir()) == before
+        assert not (repo / "remappings.txt").exists()
+        # basePath and cwd are both the staged mirror, never the target.
+        assert seen["cmd"][1] != str(repo)
+        assert seen["cwd"] != str(repo)
+        # `command` still records the logical invocation: the temp mirror is
+        # gone by the time anyone reads the artefact.
+        assert str(repo) in r.command
+
+
+class Test4naly3erSkipsWhatItsSolcCorpusCannotCompile:
+    """#3851: 4naly3er picks a compiler with ``require('solc-<version>')`` over
+    the packages vendored into its own ``node_modules`` (… 0.8.23). A file with
+    a newer pragma is handed to no compiler at all, keeps ``ast: undefined``,
+    and the first detector to reach it kills the whole root."""
+
+    def test_a_root_entirely_above_the_corpus_is_skipped_with_the_reason(
+        self, tmp_path: Path,
+    ):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text(
+            "pragma solidity 0.8.33;\ncontract A {}\n")
+        with patch(f"{MOD}._4naly3er_solc_corpus", return_value=[(0, 8, 23)]), \
+                patch(f"{MOD}.run") as runner:
+            r = run_4naly3er(tmp_path, ["src/A.sol"], output_dir=tmp_path / "out")
+
+        runner.assert_not_called()
+        assert r.status == "skipped"
+        assert "0.8.23" in r.skippedReason
+        assert "UNDECIDED" in r.coverageLimitation
+
+    def test_a_mixed_root_analyses_the_rest_and_says_what_it_dropped(
+        self, tmp_path: Path,
+    ):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "New.sol").write_text(
+            "pragma solidity ^0.8.26;\ncontract N {}\n")
+        (tmp_path / "src" / "Old.sol").write_text(
+            "pragma solidity ^0.8.4;\ncontract O {}\n")
+        seen: dict = {}
+
+        def _capture(cmd, *a, **kw):
+            seen["cmd"] = list(cmd)
+            return _FakeResult(stdout="Scope: [ 'src/Old.sol' ]")
+
+        with patch(f"{MOD}._4naly3er_solc_corpus", return_value=[(0, 8, 23)]), \
+                patch(f"{MOD}.run", side_effect=_capture):
+            r = run_4naly3er(tmp_path, ["src/New.sol", "src/Old.sol"],
+                             output_dir=tmp_path / "out")
+
+        scope = (tmp_path / "out" / "4naly3er-scope.txt").read_text().split()
+        assert scope == ["src/Old.sol"]
+        assert r.pathFilters == ["src/Old.sol"]
+        assert r.status == "ok"
+        assert "src/New.sol" in r.coverageLimitation
+
+
+class Test4naly3erSaysWhenItsCorpusIsUnknown:
+    """#3851: the solc corpus is read off the 4naly3er CHECKOUT, which is
+    unversioned local state. When it cannot be found the pragma filter degrades
+    to "hand over everything", and the row must say so — otherwise the reader
+    sees a bare TypeError and has to re-derive the whole diagnosis."""
+
+    def test_an_unlocatable_checkout_is_named_in_the_row(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            run_4naly3er,
+        )
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text(
+            "pragma solidity 0.8.33;\ncontract A {}\n")
+        crash = "TypeError: Cannot read properties of undefined (reading 'nodeType')"
+        with patch(f"{MOD}._4naly3er_solc_corpus", return_value=[]), \
+                patch(f"{MOD}.run",
+                      return_value=_FakeResult(stdout="Scope: [ 'src/A.sol' ]",
+                                               stderr=crash, returncode=1)):
+            r = run_4naly3er(tmp_path, ["src/A.sol"], output_dir=tmp_path / "out")
+
+        # No filter was applied, so the file was still handed over.
+        assert r.pathFilters == ["src/A.sol"]
+        assert "could not be located" in r.coverageLimitation
+        assert "FOUR_NALY3ER_HOME" in r.coverageLimitation
+        assert "UNDECIDED, not clean" in r.coverageLimitation
 
 
 class TestMythrilGetsTheWholeProject:
@@ -5492,3 +5842,163 @@ class TestEveryProjectRootIsAnalysed:
         assert _rebase_filters(filters, Path("/repo"), Path("/repo/contracts/Alpha")) == [
             "lib/oz/ERC20.sol", "test/", "/abs/path",
         ]
+
+
+class TestPyrometerCrashIsNotAParseFailure:
+    """A crashed or killed pyrometer must be named as such. (#3737)
+
+    On citrea-hp the row read "pyrometer produced 1090 byte(s) of output and
+    the parser extracted 0 finding(s). That is a parse failure, not a clean
+    run" — over 1090 bytes that were a Rust panic message. The guard on that
+    branch excluded pyrometer's own `This is a bug` self-report but not a
+    panic, so a CRASH in upstream Rust was filed as a defect in audit-core's
+    parser and sent the next reader to fix a parser that works. Two of the
+    same root's targets had also been killed at the 600s timeout, and
+    `_worst_result` keeps only the FIRST non-zero result, so the timeout — and
+    an OOM kill, which arrives by the same route — was invisible in every
+    field of the row.
+    """
+
+    PANIC = (
+        "here1234\n\nthread 'main' (2776077) panicked at "
+        "/home/x/primitive-types-0.12.2/src/lib.rs:60:1:\n"
+        "assertion `left == right` failed\n  left: 4\n right: 32\n"
+    )
+    BOUNDS = "\x1b[36mInfo:\x1b[0m bounds\n    ╭─[C.sol:12:5]\n"
+
+    @staticmethod
+    def _write(tmp_path: Path, names: list[str]) -> None:
+        for n in names:
+            (tmp_path / n).write_text(f"contract {Path(n).stem} {{ }}")
+
+    def _run(self, tmp_path: Path, names: list[str], fake):
+        self._write(tmp_path, names)
+        with patch(f"{MOD}.which", side_effect=lambda t: t == "pyrometer"), \
+                patch(f"{MOD}.run", side_effect=fake):
+            return run_pyrometer(tmp_path, names, output_dir=tmp_path)
+
+    def test_a_panic_is_not_called_a_parse_failure(self, tmp_path: Path):
+        def _fake(cmd, *a, **k):
+            return SimpleNamespace(returncode=101, stdout=self.PANIC, stderr="")
+
+        row = self._run(tmp_path, ["A.sol", "B.sol"], _fake)
+
+        assert "parse failure" not in row.coverageLimitation
+        assert "panic" in row.coverageLimitation.lower()
+        assert "A.sol" in row.coverageLimitation
+        assert row.status == "error"
+
+    def test_a_kill_is_named_even_when_a_panic_came_first(self, tmp_path: Path):
+        def _fake(cmd, *a, **k):
+            if cmd[-1].endswith("A.sol"):
+                return SimpleNamespace(
+                    returncode=101, stdout=self.PANIC, stderr="")
+            if cmd[-1].endswith("B.sol"):
+                killed = SimpleNamespace(
+                    returncode=124, stdout="",
+                    stderr="[runner] `pyrometer` timed out after 600s")
+                killed.skipped_reason = "timed out after 600s"
+                return killed
+            return SimpleNamespace(returncode=0, stdout=self.BOUNDS, stderr="")
+
+        row = self._run(tmp_path, ["A.sol", "B.sol", "C.sol"], _fake)
+
+        assert "timed out" in row.coverageLimitation, (
+            "the timeout was masked by the panic `_worst_result` kept"
+        )
+        assert "B.sol" in row.coverageLimitation
+        # Successes, not attempts: only C.sol reached a verdict. The old row
+        # claimed `analysedTargets == len(targets)` on the run where it
+        # panicked, which `phase_closure._row_partial` cannot read as partial.
+        assert row.analysedTargets == 1
+        assert row.totalTargets == 3
+        assert "partly decided" in row.coverageLimitation
+
+    def test_an_oom_kill_is_named_as_a_kill(self, tmp_path: Path):
+        # The failure this box actually produces: pyrometer runs uncapped, the
+        # global OOM killer takes it, and `runner.run` stamps "killed by signal
+        # 9". That must not read as a clean run and must not read as a parse
+        # failure either. (#3737)
+        def _fake(cmd, *a, **k):
+            oomed = SimpleNamespace(returncode=-9, stdout="", stderr="")
+            oomed.skipped_reason = "killed by signal 9"
+            return oomed
+
+        row = self._run(tmp_path, ["A.sol"], _fake)
+
+        assert "killed by signal 9" in row.coverageLimitation
+        assert "parse failure" not in row.coverageLimitation
+        assert row.analysedTargets == 0
+
+    def test_a_real_parse_failure_is_still_called_one(self, tmp_path: Path):
+        # The narrow case the message was written for: the tool exited 0, said
+        # something, and the parser got nothing out of it. That must keep its
+        # diagnosis.
+        def _fake(cmd, *a, **k):
+            return SimpleNamespace(
+                returncode=0, stdout="some unparseable output", stderr="")
+
+        row = self._run(tmp_path, ["A.sol"], _fake)
+
+        assert "parse failure, not a clean run" in row.coverageLimitation
+
+
+class TestMergedRootsDoNotContradictTheirFindings:
+    """A root that produced findings is not a root where nothing ran. (#3737)
+
+    `_merge_runs_by_root` used `status == "ok"` as its only predicate, so every
+    non-`ok` root was announced as "No detector ran over <root>, so those
+    root(s) are UNDECIDED rather than clean". pyrometer and mythril run per
+    file: one target's crash errors the row while the rest were analysed. The
+    citrea-hp record said no detector ran over token-bridge in the same field
+    that carried two findings anchored in token-bridge files, so a reader
+    asking whether the root was covered got opposite answers from one row.
+    """
+
+    def test_a_root_with_findings_is_partial_not_undecided(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _merge_runs_by_root,
+        )
+
+        rooted = [
+            ("alpha", StaticAnalysisRun(
+                tool="pyrometer", status="error", returnCode=101,
+                error="panicked", findings=[])),
+            ("bravo", StaticAnalysisRun(
+                tool="pyrometer", status="error", returnCode=101,
+                error="panicked",
+                findings=[StaticAnalysisFinding(
+                    detector="pyrometer", severity="Low",
+                    file="bravo/src/X.sol", line=45,
+                    description="pyrometer diagnostic")])),
+        ]
+        merged = _merge_runs_by_root(rooted, 2)[0]
+        note = merged.coverageLimitation
+
+        undecided = note.split("Partial coverage")[0]
+        assert "bravo" not in undecided, (
+            "bravo produced a finding, so a detector demonstrably ran there"
+        )
+        assert "No detector ran over alpha" in note
+        assert "Partial coverage on bravo" in note
+
+    def test_a_root_claiming_partial_coverage_is_partial_too(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _merge_runs_by_root,
+        )
+
+        rooted = [
+            ("alpha", StaticAnalysisRun(
+                tool="pyrometer", status="error", returnCode=101,
+                error="panicked", findings=[],
+                analysedTargets=3, totalTargets=10)),
+            ("bravo", StaticAnalysisRun(
+                tool="pyrometer", status="error", returnCode=101,
+                error="panicked", findings=[],
+                analysedTargets=0, totalTargets=10)),
+        ]
+        merged = _merge_runs_by_root(rooted, 2)[0]
+        note = merged.coverageLimitation
+
+        assert "Partial coverage on alpha" in note
+        assert "No detector ran over bravo" in note

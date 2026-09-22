@@ -311,7 +311,10 @@ def test_detect_source_shapes_proxy_and_factory(tmp_path: Path) -> None:
            "internal {} }")
     _write(tmp_path / "src" / "Factory.sol",
            "contract F { event InstanceDeployed(address a); "
-           "function createVault() external { emit InstanceDeployed(address(0)); } }")
+           "function createVault() external { "
+           # A factory is a CREATE site, not a `create…`-shaped name: this used
+           # to emit `address(0)` and still be detected. (#3702)
+           "emit InstanceDeployed(address(new Vault())); } }")
     scope = {"inScope": ["src/Proxy.sol", "src/Factory.sol"]}
     proxy_types, factories = detect_source_shapes(tmp_path, scope)
     assert "uups" in proxy_types

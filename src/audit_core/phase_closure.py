@@ -679,6 +679,242 @@ def _specialist_closure(data: dict, phase: str) -> dict:
     }
 
 
+#: A derived invariant's terminal state. The point is the same as
+#: :data:`ACCOUNTED` for tools and :data:`SPECIALIST_ACCOUNTED` for lanes: a
+#: RECORDED decision. `holds` and `violated` are the two ways a property gets
+#: decided; `undecidable` is the honest third, and it is the analogue of a tool
+#: waiver — the property could not be decided and the BLOCKER is named.
+#: The phase that derives and checks invariants, and therefore the only one
+#: that carries property debt.
+PROPERTY_PHASE = "p5"
+
+PROPERTY_STATES = ("holds", "violated", "undecidable")
+
+#: Every state accounts for a property. A registered invariant with no record is
+#: the one thing that reads as undecided, which is exactly the gap this closes.
+PROPERTY_ACCOUNTED: frozenset[str] = frozenset(PROPERTY_STATES)
+
+#: Where the invariant set is read from when seeding the denominator, most
+#: specific first. You cannot enforce "every invariant was decided" without
+#: knowing how many there are.
+PROPERTY_SOURCES = (
+    "p5_dynamic_analysis/invariants-consolidated.json",
+    "p2_threat_modeling/invariants.json",
+)
+
+
+def discover_properties(output_dir: Path) -> tuple[str, tuple[str, ...]]:
+    """The invariant ids this run must decide, and where they came from.
+
+    Reads the consolidated p5 set when it exists and falls back to the raw p2
+    categories. Returns ``("", ())`` when neither is present — a run that has
+    not derived invariants yet owes nothing.
+    """
+    import json
+
+    for rel in PROPERTY_SOURCES:
+        path = output_dir / rel
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        ids: list[str] = []
+        if isinstance(data, dict):
+            invs = data.get("invariants")
+            if isinstance(invs, list):
+                ids = [str(i.get("id")) for i in invs
+                       if isinstance(i, dict) and i.get("id")]
+            else:
+                # p2 shape: one list per category.
+                for value in data.values():
+                    if isinstance(value, list):
+                        ids.extend(
+                            str(i.get("id")) for i in value
+                            if isinstance(i, dict) and i.get("id"))
+        if ids:
+            return rel, tuple(sorted(dict.fromkeys(ids)))
+    return "", ()
+
+
+def property_aliases(output_dir: Path) -> dict[str, str]:
+    """Origin invariant id → the consolidated id it was merged into. (#3733)
+
+    ``consolidate_invariants`` renumbers everything it merges to ``INV-001…N``
+    and keeps each contributing id in ``sources[].id``. Without this map a
+    decision recorded against the id the auditor actually reasoned about
+    (``INV-AC-07``, ``INV-LIQ-01`` — the semantic ids p2 derived and every
+    harness and report uses) never matches the consolidated denominator: it
+    lands as an orphan, the property it decided stays "undecided", and the gate
+    fires on a property somebody did decide. Recording must key on the id the
+    human used, not the one the merge assigned.
+    """
+    import json
+
+    path = output_dir / PROPERTY_SOURCES[0]
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    for inv in (data.get("invariants") or []) if isinstance(data, dict) else []:
+        if not isinstance(inv, dict) or not inv.get("id"):
+            continue
+        canonical = str(inv["id"])
+        for src in inv.get("sources") or ():
+            if isinstance(src, dict) and src.get("id"):
+                # First writer wins: an origin id merged into two consolidated
+                # records resolves to the first, and the second still closes on
+                # its own id.
+                out.setdefault(str(src["id"]), canonical)
+    return out
+
+
+def seed_properties(
+    output_dir: Path, *, ids: tuple[str, ...] = (), source: str = "",
+) -> dict:
+    """Register the invariant set p5 must decide. Idempotent.
+
+    Called with no ids it discovers them. Re-seeding UNIONS rather than
+    replaces, so a later consolidation that adds invariants cannot silently
+    shrink the denominator a phase is measured against.
+    """
+    from audit_core.filelock import artifact_lock
+
+    if not ids:
+        source, ids = discover_properties(output_dir)
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        reg = data.setdefault("propertyRegistry", {})
+        known = set(reg.get("ids", ())) | set(ids)
+        reg["ids"] = sorted(known)
+        reg["total"] = len(known)
+        if source:
+            reg["source"] = source
+        reg["seededAt"] = _now()
+        _save(output_dir, data)
+    return {"total": len(known), "source": source}
+
+
+def record_property(
+    output_dir: Path,
+    invariant: str,
+    *,
+    state: str,
+    evidence: str = "",
+    blocker: str = "",
+) -> dict:
+    """Record how one derived invariant was decided.
+
+    Measured across ten engagements, 983 invariants carried 2 expressions and
+    `invariant_suite` encoded 0 of 2705 properties, so every fuzz campaign that
+    ran decided nothing — and the phase still closed, because closure counted
+    TOOLS. A tool tally cannot see the difference between a campaign that
+    checked 174 properties and one that emitted 174 `revert("not implemented")`
+    stubs. This is the property half of the same contract the tool ledger
+    already enforces.
+
+    Unlike a specialist record, this one GATES: see :func:`_property_closure`.
+    An undecided invariant is an untested one, and letting p5 close over it is
+    how "0 violations" gets read as "clean".
+    """
+    from audit_core.filelock import artifact_lock
+
+    if state not in PROPERTY_STATES:
+        raise ValueError(
+            f"unknown property state: {state} "
+            f"(expected one of {', '.join(PROPERTY_STATES)})")
+    if state == "undecidable" and not blocker.strip():
+        raise ValueError(
+            "an undecidable property needs a named blocker, the same way an N/A "
+            "tool needs a reason. Without one it is indistinguishable from a "
+            "property nobody tried to decide")
+    if state == "violated" and not evidence.strip():
+        raise ValueError(
+            "a violated property needs its counterexample recorded as evidence")
+
+    # Which consolidated record this decision covers, resolved once at write
+    # time and stored on the record so closure stays a pure function of the
+    # ledger. Keyed by the id the AUDITOR used, never by the resolution:
+    # `consolidate_invariants` merges many semantic invariants into one record
+    # (all seven INV-AC-* landed on one), so keying by the resolution made each
+    # write clobber the last — and a later `holds` silently replaced an earlier
+    # `violated`, which is the exact loss this whole ledger exists to prevent.
+    resolved = property_aliases(output_dir).get(invariant, invariant)
+
+    path = ledger_path(output_dir)
+    with artifact_lock(path):
+        data = load_ledger(output_dir)
+        data.setdefault("properties", {})[invariant] = {
+            "state": state, "at": _now(),
+            **({"resolvesTo": resolved} if resolved != invariant else {}),
+            **({"evidence": evidence.strip()} if evidence.strip() else {}),
+            **({"blocker": blocker.strip()} if blocker.strip() else {}),
+        }
+        # A property decided before anyone seeded the set still counts toward
+        # the denominator, so recording can never shrink what is owed.
+        reg = data.setdefault("propertyRegistry", {})
+        known = set(reg.get("ids", ())) | {resolved}
+        reg["ids"] = sorted(known)
+        reg["total"] = len(known)
+        _save(output_dir, data)
+    return {"invariant": invariant, "state": state,
+            **({"resolvesTo": resolved} if resolved != invariant else {})}
+
+
+def _property_closure(data: dict) -> dict:
+    """The property half of p5's reconciliation. (#3733)
+
+    Degrades to closed and empty when no invariant set was ever registered: a
+    run that derived no invariants owes no decisions, and this must not wedge
+    ledgers written before it existed.
+    """
+    registry = data.get("propertyRegistry", {})
+    known = tuple(registry.get("ids", ()) or ())
+    records = data.get("properties", {})
+    mine = {
+        pid: rec for pid, rec in records.items()
+        if isinstance(rec, dict) and rec.get("state") in PROPERTY_ACCOUNTED
+    }
+
+    def by(state: str) -> tuple[str, ...]:
+        return tuple(sorted(p for p, r in mine.items() if r.get("state") == state))
+
+    # A decision covers the consolidated record it resolves to, and its own id.
+    covered: set[str] = set()
+    per_record: dict[str, set[str]] = {}
+    for pid, rec in mine.items():
+        target = str(rec.get("resolvesTo") or pid)
+        covered.add(target)
+        covered.add(pid)
+        per_record.setdefault(target, set()).add(str(rec.get("state")))
+
+    # One consolidated record carrying both a violation and a pass is not a
+    # tie to be broken by write order — it is a real disagreement, and the
+    # violation is the half that must survive.
+    conflicts = tuple(sorted(
+        t for t, states in per_record.items()
+        if "violated" in states and len(states) > 1
+    ))
+
+    undecided = tuple(sorted(set(known) - covered))
+    return {
+        "expected": len(known),
+        "decided": len(set(known) & covered),
+        "holds": by("holds"),
+        "violated": by("violated"),
+        "undecidable": by("undecidable"),
+        "undecided": undecided,
+        "conflicting": conflicts,
+        "source": registry.get("source", ""),
+        "closed": not undecided,
+    }
+
+
 #: A waiver's kind. Two very different decisions used to land in the same shape.
 #:
 #: `not_applicable` is the legitimate one the completeness contract asks for:
@@ -767,6 +1003,8 @@ class PhaseClosure:
     open_tools: tuple[str, ...] = ()
     degraded: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
+    errored: tuple[str, ...] = ()
+    attempted: int = 0
     #: Accounted tools that ran and DECIDED NOTHING — the coverage fact the four
     #: statuses cannot carry. Reported, never gating. (#3697)
     undecided: tuple[str, ...] = ()
@@ -779,10 +1017,18 @@ class PhaseClosure:
     #: which the lead ran itself, and which nothing accounts for. See
     #: :func:`_specialist_closure`. Never affects :meth:`closed`. (#3697)
     specialists: dict = field(default_factory=dict)
+    #: The property half, for the phase that derives and checks invariants.
+    #: Unlike `specialists` this DOES gate: an invariant nobody decided is an
+    #: untested one, and a tool tally cannot see it. (#3733)
+    properties: dict = field(default_factory=dict)
     started: bool = False
 
     def closed(self) -> bool:
-        return not self.open_tools
+        if self.open_tools:
+            return False
+        # Only the phase that owns invariant checking carries this debt; every
+        # other phase gets an empty, already-closed report.
+        return bool(self.properties.get("closed", True))
 
     def to_dict(self) -> dict:
         return {
@@ -792,6 +1038,9 @@ class PhaseClosure:
             "open": list(self.open_tools),
             "degraded": list(self.degraded),
             "skipped": list(self.skipped),
+            "errored": list(self.errored),
+            "attempted": self.attempted,
+            "neverRun": [t for t in self.open_tools if t not in self.errored],
             # "accounted for" and "decided something" are different claims, and
             # only the first was ever reported. (#3697)
             "undecided": list(self.undecided),
@@ -808,6 +1057,13 @@ class PhaseClosure:
                 for k, v in self.specialists.items()
             },
             "specialistsClosed": bool(self.specialists.get("closed", True)),
+            # "the campaign ran" and "the properties were decided" are different
+            # claims, and only the first was ever reported. (#3733)
+            "properties": {
+                k: (list(v) if isinstance(v, tuple) else v)
+                for k, v in self.properties.items()
+            },
+            "propertiesClosed": bool(self.properties.get("closed", True)),
             "started": self.started,
             "closed": self.closed(),
         }
@@ -854,7 +1110,12 @@ def _phase_closure(data: dict, phase: str) -> PhaseClosure:
             and waivers[t].get("kind") == WAIVER_ORDERING_OVERRIDE
         )),
         specialists=_specialist_closure(data, phase),
-        started=bool(accounted),
+        properties=_property_closure(data) if phase == PROPERTY_PHASE else {},
+        errored=tuple(sorted(t for t in expected
+                             if isinstance(runs.get(t), dict)
+                             and runs[t].get("status") == ERRORED)),
+        attempted=len(expected & set(runs)),
+        started=bool(accounted or expected & set(runs)),
     )
 
 

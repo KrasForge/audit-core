@@ -36,7 +36,7 @@ the complete tool and artifact set, the subagent team and the gotchas:
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: 266 MCP tools
-and 265 core CLI subcommands, or 391 with the 11 non-EVM packs, including 73
+and 268 core CLI subcommands, or 421 with the 11 non-EVM packs, including 73
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.
 
 ## Reading conventions

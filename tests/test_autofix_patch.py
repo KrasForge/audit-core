@@ -152,3 +152,47 @@ class TestShell:
             assert build_autofix_patch(bad, [VAULT]).status == "skipped"
         assert build_autofix_patch(REPORT, None).status == "run"
         assert build_autofix_patch(REPORT, [("x.sol", None)]).status == "run"
+
+
+BRIDGE = ("contracts/Bridge.sol", """import {SafeERC20Upgradeable} from "oz/SafeERC20Upgradeable.sol";
+contract Bridge {
+    function _executeTokenTransfer(bool useTransfer, address to, uint256 amount) private {
+        if (useTransfer) {
+            IERC20Upgradeable(token).transfer({ to: to, amount: amount });
+        } else {
+            IERC20Upgradeable(token).safeTransfer({ to: to, value: amount });
+        }
+    }
+}
+""")
+BRIDGE_REPORT = {"findings": [
+    {"file": "contracts/Bridge.sol", "title": "Unchecked ERC-20 return value",
+     "description": "the transfer return value is dropped; use SafeERC20"},
+]}
+
+
+class TestUnbuildablePatch:
+    """A patch that cannot compile is worse than no patch. (#3907)
+
+    The applier renamed the callee and left the named argument alone, emitting
+    `safeTransfer({ to: to, amount: amount })` where `safeTransfer` declares
+    that parameter `value`. `filesPatched: 2` read as a successful run.
+    """
+
+    def test_a_named_argument_call_site_yields_no_patch(self) -> None:
+        r = build_autofix_patch(BRIDGE_REPORT, [BRIDGE])
+        assert r.patches == []
+        assert r.filesPatched == 0
+        assert "safeTransfer({ to: to, amount: amount })" not in str(r.to_dict())
+
+    def test_the_declined_site_is_named_not_called_shapeless(self) -> None:
+        r = build_autofix_patch(BRIDGE_REPORT, [BRIDGE])
+        reason = next(u.reason for u in r.unmatchedRules
+                      if u.id == "unsafe-to-safe-transfer")
+        assert "did not have the shape" not in reason
+        assert "declined" in reason
+        assert "by hand" in reason
+
+    def test_the_notes_carry_the_declined_count(self) -> None:
+        r = build_autofix_patch(BRIDGE_REPORT, [BRIDGE])
+        assert "DECLINED: 1 structural match(es)" in r.notes

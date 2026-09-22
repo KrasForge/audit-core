@@ -26,6 +26,7 @@ from pathlib import Path
 
 from audit_core.keccak import function_selector
 from audit_core.kernel import strip_noncode
+from audit_core.output_location import default_output_dir, legacy_output_dir
 from audit_core.phases.p1_fingerprinting.similarity_fingerprint import source_hash
 
 
@@ -232,6 +233,41 @@ _MIN_BASE_SELECTORS = 5
 # missing base silently resolves to a wrong one, and a wrong lineage sends the
 # reviewer to diff against upstream code the target never derived from.
 _MIN_TARGET_COVERAGE = 0.6
+
+# ...and the overlap that carries the match must contain something the base did
+# not get from a public standard. Both floors above are *fractions*, so they say
+# nothing about WHICH selectors matched, and the ERC-20 core surface is nine
+# selectors wide — above `_MIN_BASE_SELECTORS`, and large enough to carry both
+# directions on its own. A WETH9 derivative (`pragma >=0.4.22 <0.6`, no OZ
+# import, no `_transfer`/`_mint` internals, `deposit()`/`withdraw(uint)`) was
+# therefore reported as a fork of openzeppelin-contracts@4.9/ERC20 at confidence
+# 0.8182 in both directions — on exactly the nine ERC-20 functions every token in
+# existence declares. The two selectors that would have been evidence of OZ
+# specifically, `increaseAllowance`/`decreaseAllowance`, are precisely the two
+# that did NOT match.
+#
+# Implementing a standard is conformance, not lineage. A base whose entire
+# matched overlap lies inside a ubiquitous standard surface cannot be told apart
+# from an independently-written implementation of that standard, which is the
+# same reason `_MIN_BASE_SELECTORS` withholds a three-selector base — so it is
+# withheld from coverage matching too, and only an exact source-hash match can
+# attribute it. This costs nothing on a real fork of any shipped base: an OZ
+# ERC20 fork carries increase/decreaseAllowance, solmate's carries
+# permit/nonces/DOMAIN_SEPARATOR, UniswapV2ERC20 and Comp carry more still.
+#
+# Scoped deliberately to ERC-20's own surface rather than to "any standard": it
+# is the single most-shared selector set in Solidity, and widening this to
+# ERC-4626 (whose registry bases are 16 selectors that a conforming vault also
+# declares wholesale) would delete real attributions instead of false ones. The
+# ERC-4626 ambiguity is already reported, as `alternatives` (#2857).
+_ERC20_STANDARD_SIGNATURES = (
+    "name()", "symbol()", "decimals()", "totalSupply()", "balanceOf(address)",
+    "transfer(address,uint256)", "allowance(address,address)",
+    "approve(address,uint256)", "transferFrom(address,address,uint256)",
+)
+
+#: Selectors that are evidence of standard conformance rather than of lineage.
+_UBIQUITOUS_SELECTORS = frozenset(_selectors_for(_ERC20_STANDARD_SIGNATURES))
 
 _TYPE_ALIASES = {"uint": "uint256", "int": "int256", "byte": "bytes1"}
 
@@ -535,7 +571,9 @@ def match_contract(
     base. An exact normalised-source-hash match wins outright (confidence 1.0);
     otherwise the base contract with the highest coverage is chosen, with the
     overlap count breaking ties, subject to the coverage and overlap floors and
-    to the base being large enough to be distinctive (``_MIN_BASE_SELECTORS``).
+    to the base being large enough to be distinctive (``_MIN_BASE_SELECTORS``)
+    and to the overlap carrying at least one selector from outside a ubiquitous
+    standard surface (``_ERC20_STANDARD_SIGNATURES``).
     Base contracts that tie the winner exactly are recorded on the match as
     ``alternatives`` rather than silently discarded.
     """
@@ -554,9 +592,15 @@ def match_contract(
             base_sels = set(c.selectors)
             if len(base_sels) < _MIN_BASE_SELECTORS:
                 continue
-            matched = len(target & base_sels)
+            overlap = target & base_sels
+            matched = len(overlap)
             coverage = matched / len(base_sels)
             if coverage < _MIN_COVERAGE or matched < _MIN_MATCHED:
+                continue
+            # The overlap must say something about THIS base, per
+            # _ERC20_STANDARD_SIGNATURES: an overlap made up entirely of a
+            # ubiquitous standard's own surface is conformance, not lineage.
+            if not overlap - _UBIQUITOUS_SELECTORS:
                 continue
             # Both directions, per _MIN_TARGET_COVERAGE: a base that explains a
             # minority of the target is an embedded component, not the lineage.
@@ -1092,22 +1136,56 @@ _DOC_DIRS = ("docs", "doc")
 _DOC_MAX = 40
 
 
+#: Ceiling on how many docs are read in total, across every project root. The
+#: per-directory `_DOC_MAX` alone bounded a single-root repo; a container repo
+#: with a dozen projects multiplies it.
+_DOC_TOTAL_MAX = 200
+
+
 def gather_provenance_docs(repo: Path) -> list[tuple[str, str]]:
     """The README and `docs/` prose, as ``(relpath, text)``. (#3565)
 
     Read for self-declared upstreams only — never for matching, which stays over
     the source. On the Mochi target the README named Keydonix as the CSSR
     upstream outright.
+
+    Every PROJECT root is read, not just the repo root. This looked only at
+    ``<repo>/README.md`` and ``<repo>/docs``, which is the single-project shape
+    — but :func:`source_roots` has handled a container repo (sibling projects,
+    a workspace) since #3341, and in that shape the repo root usually has no
+    README at all: each project carries its own. A BOB target had no
+    root-level README and nine nested projects, one of which
+    (``repo/bitcoin-spv/README.md``) opened with "Forked from
+    keep-network/bitcoin-spv which was forked from summa-tx/bitcoin-spv" — the
+    tree's most explicit lineage statement, about a whole in-scope root, in the
+    one file this function could not reach. `selfDeclaredUpstreams` named 28
+    upstreams from source comments and neither of those two, so the artefact
+    read as "no lineage declared for bitcoin-spv" when the lineage was written
+    down in plain markdown. Walk each source root's parent as well. (#3832)
     """
     repo = Path(repo)
     out: list[tuple[str, str]] = []
-    paths: list[Path] = [repo / n for n in _DOC_NAMES]
-    for d in _DOC_DIRS:
-        if (repo / d).is_dir():
-            paths += sorted((repo / d).rglob("*.md"))[:_DOC_MAX]
+    paths: list[Path] = []
+    bases: list[Path] = [repo]
+    for root in source_roots(repo):
+        parent = root.parent
+        if parent != repo and parent not in bases:
+            bases.append(parent)
+    for base in bases:
+        paths += [base / n for n in _DOC_NAMES]
+        for d in _DOC_DIRS:
+            if (base / d).is_dir():
+                paths += sorted((base / d).rglob("*.md"))[:_DOC_MAX]
+    seen: set[Path] = set()
     for p in paths:
-        if not p.is_file():
+        # The cap counts docs actually READ, not candidate paths: `_DOC_NAMES`
+        # contributes four mostly-absent paths per base, so capping the
+        # candidate list would spend the budget on files that do not exist.
+        if len(out) >= _DOC_TOTAL_MAX:
+            break
+        if p in seen or not p.is_file():
             continue
+        seen.add(p)
         try:
             out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))
         except (OSError, ValueError):
@@ -1176,8 +1254,7 @@ def run_fork_delta(
                 f"base identified as {match.fork_base}@{match.version}/"
                 f"{match.base_contract}, but no upstream snapshot is available, "
                 f"so no diff was computed. This is NOT 'no changes': the fork "
-                f"has not been compared. Vendor the base source under "
-                f"{_base_path(match)} or allow the fetch to run"
+                f"has not been compared. {_vendor_hint(match)}"
             )
             undiffed.append(path)
         else:
@@ -1219,17 +1296,6 @@ def run_fork_delta(
             "(interface or purely abstract) or exposes no selector. Nothing was "
             "compared against the registry. UNKNOWN, not clean"
         )
-        if declared:
-            # A four-entry curated registry will never cover a real contest
-            # field, and the target already told us. Point at the lead rather
-            # than closing on "no match". (#3565)
-            named = ", ".join(str(d["repo"]) for d in declared[:5])
-            more = " and others" if len(declared) > 5 else ""
-            result["coverageLimitation"] = str(result["coverageLimitation"]) + (
-                f". The tree names {len(declared)} upstream(s) itself: "
-                f"{named}{more}. None of them is in the registry. Diff against "
-                f"those by hand"
-            )
     elif undiffed:
         # `reviewOrder` is the field a consumer skims, and an empty one reads as
         # "nothing to review here". Say plainly that the queue is empty because
@@ -1241,7 +1307,56 @@ def run_fork_delta(
             f"{' …' if len(undiffed) > 5 else ''}. An empty reviewOrder here "
             f"means 'not compared', NOT 'unchanged'"
         )
+
+    # The self-declared pointer used to live inside the `not forks` branch, so a
+    # single incidental match anywhere in the tree deleted it. On a BOB target
+    # the only two matches were vendored OpenZeppelin files that the artefact
+    # itself flagged as out of scope, and that was enough to suppress a list of
+    # 28 upstreams the tree names in its own comments — among them
+    # `keep-network/tbtc-v2`, declared in six IN-SCOPE files, and
+    # `summa-tx/relays` in `FullRelay.sol`. The reader was left with
+    # "2 forks, no snapshot" and no hint that the real lineage was elsewhere.
+    # A four-entry registry cannot cover a contest field whether or not it
+    # happened to match something, so the pointer belongs on every outcome.
+    # (#3833)
+    uncovered = _declared_not_in_registry(declared)
+    if uncovered:
+        # Named strongest-first, not alphabetically. `declared` is sorted by
+        # repo name, and on BOB the first five alphabetically were all
+        # vendored-dependency noise (`Arachnid/…`, `Brechtpd/base64`, …) while
+        # `keep-network/tbtc-v2` — declared in six IN-SCOPE files, and the
+        # actual lead — sat at index 21 and never made the list. How many
+        # files declare an upstream is the available proxy for how much of the
+        # target derives from it.
+        ranked = sorted(
+            uncovered,
+            key=lambda d: (-len(d.get("declaredIn") or ()), str(d.get("repo", ""))),
+        )
+        named = ", ".join(str(d["repo"]) for d in ranked[:5])
+        more = " and others" if len(uncovered) > 5 else ""
+        prefix = str(result["coverageLimitation"]) + ". " if result.get(
+            "coverageLimitation") else ""
+        result["coverageLimitation"] = prefix + (
+            f"The tree names {len(uncovered)} upstream(s) itself that are not "
+            f"in the registry: {named}{more}. Nothing was diffed against "
+            f"those. Diff them by hand"
+        )
     return result
+
+
+def _declared_not_in_registry(declared: list[dict]) -> list[dict]:
+    """The self-declared upstreams the curated registry cannot cover. (#3833)
+
+    Matched on ``owner/repo`` taken from each base's ``sourceUrl``, so a target
+    that declares the very base that matched does not get told to diff it by
+    hand.
+    """
+    covered: set[str] = set()
+    for base in load_fork_bases():
+        m = _UPSTREAM_URL_RE.search(base.source_url or "")
+        if m:
+            covered.add(f"{m.group(1)}/{m.group(2).removesuffix('.git')}".lower())
+    return [d for d in declared if str(d.get("repo", "")).lower() not in covered]
 
 
 def _version_caveat(match: ForkMatch, engagement_date: str) -> dict:
@@ -1289,6 +1404,35 @@ def _release_year(version: str) -> int:
 def _year_of(date: str) -> int:
     head = str(date or "").strip()[:4]
     return int(head) if head.isdigit() else 0
+
+
+def _vendor_hint(match: ForkMatch) -> str:
+    """How to obtain the missing base source, for the ``skippedReason``.
+
+    The instruction used to be "Vendor the base source under {_base_path(match)}
+    or allow the fetch to run", and both halves could be wrong at once.
+    ``_base_path`` is the contract's path *inside the upstream repo*
+    (``contracts/Governance/Comp.sol``) — never where :func:`_vendored_source`
+    looks, and empty for every descriptor written without a ``path`` (which is
+    all four OZ contracts, all of solmate and all of uniswap-v2-core). So a
+    reader was told to vendor the file "under " — nothing at all — and to allow a
+    fetch that cannot run either, because a base with no ``repo`` block has an
+    empty ``repo_url`` and is snapshot-only by construction.
+
+    Fabricated remediation is worse than none: it is acted on, it fails, and the
+    tool looks broken in a way that has nothing to do with the real cause. Name
+    the path the loader actually reads, and offer the fetch only when the base is
+    fetchable.
+    """
+    path = sources_root() / f"{match.fork_base}@{match.version}" / \
+        f"{match.base_contract}.sol"
+    base = fork_base_index().get(f"{match.fork_base}@{match.version}")
+    if base is not None and base.repo_url:
+        return f"Vendor the base source at {path} or allow the fetch to run"
+    return (
+        f"Vendor the base source at {path}: this base registers no upstream "
+        f"repo, so it is snapshot-only and no fetch can supply it"
+    )
 
 
 def _base_path(match: ForkMatch) -> str:
@@ -1372,8 +1516,11 @@ def iter_source_paths(repo: Path, scope: dict | None = None) -> list[Path]:
     reading every file — which is what lets a producer record ``analysedTargets``
     and refuse to render a zero-source run as clean. (#3341)
     """
+    from audit_core.sol_scope import explicitly_in_scope, out_of_scope_finding, scope_path_needles
+
     repo = Path(repo)
-    in_scope = _scope_in_scope_entries(repo, scope)
+    scope = _load_engagement_scope(repo, scope)
+    in_scope = scope_path_needles(scope.get("inScope"))
     seen: set[Path] = set()
     out: list[Path] = []
     for base in source_roots(repo):
@@ -1393,7 +1540,7 @@ def iter_source_paths(repo: Path, scope: dict | None = None) -> list[Path]:
             except ValueError:
                 rel = p
             rel_posix = rel.as_posix()
-            explicit = any(rel_posix.startswith(s) for s in in_scope)
+            explicit = explicitly_in_scope(rel_posix, scope)
             if not explicit and _SKIP_DIRS & set(rel.parts):
                 continue
             if rel not in seen:
@@ -1405,11 +1552,35 @@ def iter_source_paths(repo: Path, scope: dict | None = None) -> list[Path]:
     # said one thing and every detector silently scanned another. (#3341)
     for entry in in_scope:
         candidate = repo / entry
-        rel = Path(entry)
-        if candidate.is_file() and candidate.suffix == ".sol" and rel not in seen:
-            seen.add(rel)
-            out.append(rel)
-    return out
+        candidates = sorted(candidate.rglob("*.sol")) if candidate.is_dir() else [candidate]
+        for path in candidates:
+            if not path.is_file() or path.suffix != ".sol":
+                continue
+            try:
+                rel = path.relative_to(repo)
+                path.resolve().relative_to(repo.resolve())
+            except ValueError:
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+
+    return [p for p in out if not out_of_scope_finding(p.as_posix(), scope)]
+
+
+def _scope_search_roots(repo: Path) -> list[Path]:
+    """Output roots to look for this repo's ``p0_scoping/scope.json`` under.
+
+    Ordered most- to least-authoritative, de-duplicated while keeping order:
+    the current default for *repo* (sibling, or an in-repo tree that already
+    holds a run), then the pre-#3509 in-repo location. Both come from
+    :mod:`audit_core.output_location` so this cannot drift from the real layout.
+    """
+    roots: list[Path] = []
+    for candidate in (default_output_dir(repo), legacy_output_dir(repo)):
+        if candidate not in roots:
+            roots.append(candidate)
+    return roots
 
 
 def _scope_in_scope_entries(repo: Path, scope: dict | None) -> list[str]:
@@ -1420,16 +1591,38 @@ def _scope_in_scope_entries(repo: Path, scope: dict | None) -> list[str]:
     and it takes no scope argument, so it could only ever apply the
     ``_SKIP_DIRS`` heuristic. Auto-discovering the engagement scope here is what
     makes the docstring's "in-scope Solidity sources" true. (#3301)
+
+    The discovery used to join ``audit-output`` onto *repo* itself. #3509 then
+    moved the default output tree to a **sibling** (``<repo>-audit-output``) so
+    that no producer walking the target can reach audit-core's own artifacts —
+    and that silently killed this lookup: the hardcoded path no longer existed,
+    ``read_text`` raised, and ``_SKIP_DIRS`` won unconditionally again. #3301 was
+    dead on every audit using the current default layout, with no artifact
+    recording the contradiction (on one engagement, 42 in-scope
+    ``contracts/lib/*.sol`` files were invisible to every regex detector in
+    p1/p2/p3 while scope.json listed them in scope).
+
+    So the candidates are now derived from :mod:`audit_core.output_location`,
+    which is the module that *owns* the layout, rather than re-spelled here:
+    ``default_output_dir`` already resolves "sibling, unless an in-repo tree
+    holds a run", so a future move of the default follows automatically instead
+    of rotting a copy. ``legacy_output_dir`` stays as an explicit fallback so a
+    pre-#3509 run's artifacts are still found.
     """
-    if scope is None:
-        candidate = Path(repo) / "audit-output" / "p0_scoping" / "scope.json"
-        try:
-            scope = json.loads(candidate.read_text())
-        except (OSError, ValueError):
-            return []
-    if not isinstance(scope, dict):
-        return []
+    scope = _load_engagement_scope(repo, scope)
     return [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+
+
+def _load_engagement_scope(repo: Path, scope: dict | None) -> dict:
+    """Load both inclusions and exclusions from the same engagement."""
+    if scope is None:
+        for root in _scope_search_roots(repo):
+            try:
+                scope = json.loads((root / "p0_scoping" / "scope.json").read_text())
+            except (OSError, ValueError):
+                continue
+            break
+    return scope if isinstance(scope, dict) else {}
 
 
 def gather_sources(

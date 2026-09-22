@@ -1,0 +1,902 @@
+--- a/src/audit_core/artifact_provenance.py
++++ b/src/audit_core/artifact_provenance.py
+@@ -54,9 +54,29 @@
+     manifest = root / MANIFEST
+     with artifact_lock(manifest):
+         rows = load_receipts(root)
+-        rows[str(path.relative_to(root))] = {
++        rel = str(path.relative_to(root))
++        previous = rows.get(rel, {})
++        reads = _READS.get() or {}
++        inherited = []
++        unverified = ""
++        if str(path) in reads:
++            # Reading the output before writing may carry old contributions.
++            # Keep their original hashes, including conflicting snapshots of
++            # an input reread by the new producer. A complete rebuild that does
++            # not consume the old artifact starts a fresh lineage instead.
++            inherited = list(previous.get("inheritedInputs") or [])
++            if previous.get("inputs"):
++                inherited.append(previous["inputs"])
++            unverified = previous.get("unverified", "")
++            if not previous or (previous.get("runId") != run[0]
++                                and previous.get("sha256") != reads[str(path)]):
++                unverified = "merged input has no matching producer receipt"
++        unique = {json.dumps(row, sort_keys=True): row for row in inherited}
++        rows[rel] = {
+             "runId": run[0], "producer": run[1], "sha256": _digest(text),
+-            "inputs": {p: digest for p, digest in (_READS.get() or {}).items()
++            "inheritedInputs": list(unique.values()),
++            "unverified": unverified,
++            "inputs": {p: digest for p, digest in reads.items()
+                        if p != str(path)},
+         }
+         atomic_write_text(manifest, json.dumps(rows, indent=2) + "\n")
+@@ -78,6 +98,13 @@
+         if not all(isinstance(p, str) and isinstance(h, str)
+                    for p, h in receipt["inputs"].items()):
+             raise ValueError(f"invalid input hashes in artifact receipt: {rel}")
++        inherited = receipt.get("inheritedInputs", [])
++        if not isinstance(inherited, list) or not all(
++            isinstance(row, dict) and all(isinstance(p, str) and isinstance(h, str)
++                                         for p, h in row.items())
++            for row in inherited
++        ):
++            raise ValueError(f"invalid inherited input hashes: {rel}")
+     return data
+ 
+ 
+@@ -131,7 +158,10 @@
+             continue
+         if digest(root / rel) != receipt.get("sha256"):
+             stale[rel] = "output changed since its producer receipt"
+-        for raw, expected in (receipt.get("inputs") or {}).items():
++        if receipt.get("unverified"):
++            stale[rel] = str(receipt["unverified"])
++        snapshots = [receipt.get("inputs") or {}, *receipt.get("inheritedInputs", [])]
++        for raw, expected in (item for snapshot in snapshots for item in snapshot.items()):
+             path = Path(raw)
+             if digest(path) != expected:
+                 stale[rel] = f"input changed or disappeared: {path}"
+--- a/src/audit_core/phase_inputs.py
++++ b/src/audit_core/phase_inputs.py
+@@ -19,6 +19,7 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ from collections.abc import Callable, Mapping
+ from dataclasses import dataclass, field
+ from pathlib import Path
+@@ -1579,7 +1580,12 @@
+             return "missing"
+         if reader is not None:
+             try:
+-                if artifact_incompleteness(reader(path)):
++                # Optional-input readers may swallow JSON errors. Validate the
++                # required artifact independently before trusting their result.
++                raw = json.loads(path.read_text())
++                if not isinstance(raw, dict):
++                    return "missing"
++                if artifact_incompleteness(raw) or artifact_incompleteness(reader(path)):
+                     return "incomplete"
+             except Exception:  # noqa: BLE001 — an unreadable input is a missing one
+                 return "missing"
+--- a/src/audit_core/phases/p0_scoping/sbom_ingestion.py
++++ b/src/audit_core/phases/p0_scoping/sbom_ingestion.py
+@@ -784,7 +784,7 @@
+         if m:
+             v = m.group(1)
+     if v:
+-        return v, not v.startswith(("^", "~", ">", "<"))
++        return v, bool(re.fullmatch(r"=?\s*\d+\.\d+\.\d+", v))
+ 
+     # Fall back to scanning pragmas across the source.
+     exact: set[str] = set()
+@@ -800,10 +800,8 @@
+                 continue
+             for m in re.finditer(r"pragma\s+solidity\s+([^;]+);", text):
+                 spec = " ".join(m.group(1).split())
+-                if spec.startswith("="):
+-                    exact.add(spec.lstrip("="))
+-                elif re.match(r"^\d", spec):
+-                    exact.add(spec)
++                if re.fullmatch(r"=?\s*\d+\.\d+\.\d+", spec):
++                    exact.add(spec.lstrip("=").strip())
+                 else:
+                     ranged.add(spec)
+     if len(exact) == 1 and not ranged:
+--- a/src/audit_core/phases/p1_fingerprinting/fork_delta.py
++++ b/src/audit_core/phases/p1_fingerprinting/fork_delta.py
+@@ -1516,8 +1516,11 @@
+     reading every file — which is what lets a producer record ``analysedTargets``
+     and refuse to render a zero-source run as clean. (#3341)
+     """
++    from audit_core.sol_scope import explicitly_in_scope, out_of_scope_finding, scope_path_needles
++
+     repo = Path(repo)
+-    in_scope = _scope_in_scope_entries(repo, scope)
++    scope = _load_engagement_scope(repo, scope)
++    in_scope = scope_path_needles(scope.get("inScope"))
+     seen: set[Path] = set()
+     out: list[Path] = []
+     for base in source_roots(repo):
+@@ -1537,7 +1540,7 @@
+             except ValueError:
+                 rel = p
+             rel_posix = rel.as_posix()
+-            explicit = any(rel_posix.startswith(s) for s in in_scope)
++            explicit = explicitly_in_scope(rel_posix, scope)
+             if not explicit and _SKIP_DIRS & set(rel.parts):
+                 continue
+             if rel not in seen:
+@@ -1549,11 +1552,20 @@
+     # said one thing and every detector silently scanned another. (#3341)
+     for entry in in_scope:
+         candidate = repo / entry
+-        rel = Path(entry)
+-        if candidate.is_file() and candidate.suffix == ".sol" and rel not in seen:
+-            seen.add(rel)
+-            out.append(rel)
+-    return out
++        candidates = sorted(candidate.rglob("*.sol")) if candidate.is_dir() else [candidate]
++        for path in candidates:
++            if not path.is_file() or path.suffix != ".sol":
++                continue
++            try:
++                rel = path.relative_to(repo)
++                path.resolve().relative_to(repo.resolve())
++            except ValueError:
++                continue
++            if rel not in seen:
++                seen.add(rel)
++                out.append(rel)
++
++    return [p for p in out if not out_of_scope_finding(p.as_posix(), scope)]
+ 
+ 
+ def _scope_search_roots(repo: Path) -> list[Path]:
+@@ -1597,19 +1609,20 @@
+     of rotting a copy. ``legacy_output_dir`` stays as an explicit fallback so a
+     pre-#3509 run's artifacts are still found.
+     """
++    scope = _load_engagement_scope(repo, scope)
++    return [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
++
++
++def _load_engagement_scope(repo: Path, scope: dict | None) -> dict:
++    """Load both inclusions and exclusions from the same engagement."""
+     if scope is None:
+         for root in _scope_search_roots(repo):
+             try:
+-                scope = json.loads(
+-                    (root / "p0_scoping" / "scope.json").read_text())
++                scope = json.loads((root / "p0_scoping" / "scope.json").read_text())
+             except (OSError, ValueError):
+                 continue
+             break
+-        else:
+-            return []
+-    if not isinstance(scope, dict):
+-        return []
+-    return [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
++    return scope if isinstance(scope, dict) else {}
+ 
+ 
+ def gather_sources(
+--- a/src/audit_core/phases/p6_exploit_development/economic_modeling.py
++++ b/src/audit_core/phases/p6_exploit_development/economic_modeling.py
+@@ -488,6 +488,50 @@
+     return 0.10 if protected else 0.30
+ 
+ 
++def _candidate_gas_price(scope: dict, candidate: dict, prices: dict) -> tuple[float | None, str]:
++    """Resolve gas in the candidate's chain; unattributed live quotes cannot cross chains."""
++    chains = [c for c in _scope_chains(scope) if isinstance(c, dict)]
++    key = str(candidate.get("chainId") or candidate.get("chain") or "")
++    selected = [c for c in chains if key in {
++        str(c.get("chainId") or ""), str(c.get("name") or "")
++    }] if key else chains
++    if len(selected) > 1 or (key and not selected):
++        return None, "unknown candidate chain"
++    chain = selected[0] if selected else {}
++
++    def number(raw: object) -> float | None:
++        try:
++            text = str(raw).strip().removeprefix("~").strip()
++            value = float(re.sub(r"\s*(?:gwei|navax)$", "", text, flags=re.I))
++            return value if 0 <= value < float("inf") else None
++        except ValueError:
++            return None
++
++    declared = number(chain.get("gasPrice") or chain.get("gas") or "")
++    if declared is not None:
++        return declared, "scope"
++    source = str(prices.get("gas_source") or "default")
++    quote_chain = str(prices.get("gas_chain_id") or (1 if source == "etherscan" else ""))
++    profile = chain_registry.resolve(chain.get("name") or chain.get("network") or chain.get("chainId"))
++    matches_quote = quote_chain in {
++        str(chain.get("chainId") or ""), str(chain.get("name") or ""),
++        str(profile.chain_id) if profile is not None else "",
++    } if quote_chain else len(chains) <= 1
++    if not chains and not key:
++        matches_quote = True  # legacy scope: the quote's own denomination
++    if matches_quote and source != "default":
++        live = number(prices.get("gas_price_gwei"))
++        if live is not None:
++            return live, source
++    if profile is not None:
++        default = number(profile.gas_default)
++        if default is not None:
++            return default, "chain-registry"
++    if matches_quote:
++        return number(prices.get("gas_price_gwei", 30.0)), "default"
++    return None, "unknown chain gas price"
++
++
+ def calculate_attack_profitability(
+     exploit_prep: dict,
+     value_flow: dict,
+@@ -506,82 +550,14 @@
+     # (#3436)
+     at_risk = resolve_value_at_risk(scope)
+     tvl_str = at_risk.raw
+-    gas_price_str = ""
+-    chains = _scope_chains(scope)
+-    for ch in chains:
+-        if isinstance(ch, dict):
+-            gp = ch.get("gasPrice") or ch.get("gas") or ""
+-            if gp:
+-                gas_price_str = str(gp)
+-                break
+-
+-    # Fallback: if no explicit gas price was provided in scope, consult the
+-    # central chain registry using the chain's name / id.
+-    #
+-    # Kept in its OWN variable rather than assigned into ``gas_price_str``. The
+-    # two are not the same kind of evidence and must not share a precedence
+-    # slot: a scope-declared gasPrice is an auditor's measurement and rightly
+-    # beats a live API, but ``profile.gas_default`` is a hardcoded per-chain
+-    # constant ("~30 gwei" for ethereum) and is the weakest input there is.
+-    # Folding it into ``gas_price_str`` gave it the auditor's authority, so a
+-    # gas price that ``resolve_live_prices`` had just successfully fetched and
+-    # logged was overwritten by the constant on every scope that names a
+-    # registry-known chain — which is nearly all of them. On the run that
+-    # motivated this the tool logged a live 0.1356 gwei and priced all 113 rows
+-    # at 30 gwei, overstating attacker gas cost ~221x; an overstated COST makes
+-    # a thin-margin attack read unprofitable, so the error direction hides
+-    # findings. Registry defaults now apply only when there is no live figure
+-    # either. (#3866)
+-    registry_gas_str = ""
+-    if not gas_price_str:
+-        for ch in chains:
+-            if not isinstance(ch, dict):
+-                continue
+-            profile = chain_registry.resolve(
+-                ch.get("name") or ch.get("network") or ch.get("chainId")
+-            )
+-            if profile is not None:
+-                registry_gas_str = profile.gas_default
+-                break
+-
+     tvl = _parse_usd(tvl_str)
+     candidates = exploit_prep.get("candidates") or []
+     results: list[AttackProfitabilityResult] = []
+-    # How many rows the pre-screen never decided reachability for — reported as
+-    # a coverage limitation so an "undetermined" row states its own cause. (#3702)
+     undetermined_privilege_count = 0
+-    # Same, for the rows the taxonomy never classified. (#3811)
+     undetermined_classification_count = 0
+-
+-    # Resolve the gas figure and its provenance ONCE, before the loop. It is
+-    # loop-invariant, and recomputing it per candidate was how the value and the
+-    # label came apart: the loop overwrote ``gas_price_gwei`` from the
+-    # scope/registry string while ``notes`` went on reading ``gas_source`` off
+-    # ``live_prices``, so the artefact printed the registry's 30.0 gwei
+-    # attributed to "etherscan" — one sentence, two different gas prices'
+-    # provenance. Resolving value and source together makes that unrepresentable.
+-    # (#3866)
+     lp = live_prices or {}
+     eth_price_usd = lp.get("eth_price_usd", 3000.0)
+-    gas_price_gwei = lp.get("gas_price_gwei", 30.0)
+-    gas_source = lp.get("gas_source", "default")
+-    if gas_price_str:
+-        # Auditor-declared: beats everything, including a live fetch.
+-        try:
+-            gas_price_gwei = float(re.sub(r"[^0-9.]", "", gas_price_str.split()[0]))
+-            gas_source = "scope"
+-        except ValueError:
+-            pass
+-    elif gas_source == "default" and registry_gas_str:
+-        # No live measurement either — only now may the hardcoded per-chain
+-        # constant speak, and it says so in its own name. (#3866)
+-        try:
+-            gas_price_gwei = float(
+-                re.sub(r"[^0-9.]", "", registry_gas_str.split()[0])
+-            )
+-            gas_source = "chain-registry"
+-        except ValueError:
+-            pass
++    gas_quotes: set[tuple[str, str]] = set()
+ 
+     for cand in candidates:
+         # A malformed candidates list may hold non-dict entries; skip them rather
+@@ -619,8 +595,12 @@
+         extractable = tvl * extract_ratio * exploitability if tvl else 0.0
+ 
+         # Cost estimate: gas (median Foundry exploit ~500k gas × gas price).
+-        # ``gas_price_gwei`` / ``eth_price_usd`` are resolved once above. (#3866)
++        # Resolve price and provenance together for this candidate's chain.
+         native_price, denomination = _native_price(scope, cand, lp)
++        gas_price_gwei, gas_source = _candidate_gas_price(scope or {}, cand, lp)
++        gas_label = _fmt_gwei(gas_price_gwei) if gas_price_gwei is not None else "unknown"
++        gas_quotes.add((gas_label, gas_source))
++        cost_known = native_price is not None and gas_price_gwei is not None
+         measured_gas = cand.get("gasUsed")
+         if measured_gas is None and isinstance(cand.get("poc"), dict):
+             measured_gas = cand["poc"].get("gasUsed")
+@@ -633,7 +613,7 @@
+             gas_units_source = "candidate measurement"
+         except (TypeError, ValueError, OverflowError):
+             gas_units, gas_units_source = 500_000, "assumed"
+-        gas_cost_usd = gas_units * gas_price_gwei * 1e-9 * (native_price or 0.0)
++        gas_cost_usd = gas_units * (gas_price_gwei or 0.0) * 1e-9 * (native_price or 0.0)
+ 
+         # Flash-loan availability is pre-screened by 6A from attack-surface.json
+         # and stored per candidate; re-deriving it from scope.dependencies (the
+@@ -742,7 +722,7 @@
+         # true and useful thing this tool says about that family. (#3811)
+         undetermined = priv != "trusted" and (
+             _classification_undetermined(cls)
+-            or (bool(value_class) and native_price is None)
++            or (bool(value_class) and not cost_known)
+             or (bool(value_class) and (not tvl or _privilege_undetermined(priv)))
+         )
+         if undetermined:
+@@ -759,13 +739,13 @@
+                 classification=cls,
+                 extractableValueUsd=_fmt_usd(extractable) if extractable else "unknown",
+                 costs=AttackCostBreakdown(
+-                    gasCostUsd=_fmt_usd(gas_cost_usd) if native_price is not None else "unknown",
++                    gasCostUsd=_fmt_usd(gas_cost_usd) if cost_known else "unknown",
+                     flashLoanFeeUsd=_fmt_usd(flash_fee_usd),
+                     capitalCostUsd=_fmt_usd(capital_cost_usd),
+                     mevCostUsd=_fmt_usd(mev_cost_usd),
+-                    totalCostUsd=_fmt_usd(total_cost) if native_price is not None else "unknown",
++                    totalCostUsd=_fmt_usd(total_cost) if cost_known else "unknown",
+                 ),
+-                netProfitUsd=_fmt_usd(net_profit) if extractable and native_price is not None else "unknown",
++                netProfitUsd=_fmt_usd(net_profit) if extractable and cost_known else "unknown",
+                 profitabilityRatio=(
+                     "undetermined" if undetermined
+                     else f"{ratio:.1f}x" if total_cost > 0 else "unknown"),
+@@ -780,6 +760,7 @@
+                     "Estimates derived from TVL context and classification; "
+                     "replace with on-chain data for final report. "
+                     f"Gas units: {gas_units} ({gas_units_source}); denomination: {denomination}. "
++                    f"Gas price: {gas_label} (gas source: {gas_source}). "
+                     + ("Native-token USD price is unknown; supply nativeCurrency and "
+                        "nativeTokenPriceUsd in the chain scope." if native_price is None else "")
+                 ),
+@@ -844,6 +825,12 @@
+         )
+         base = (limitation or "").rstrip().rstrip(".")
+         limitation = f"{base}. Also, {cls_clause}" if base else cls_clause
++    if not gas_quotes:
++        price, source = _candidate_gas_price(scope or {}, {}, lp)
++        gas_quotes.add((_fmt_gwei(price) if price is not None else "unknown", source))
++    gas_summary = "; ".join(f"{price} (gas source: {source})"
++                            for price, source in sorted(gas_quotes))
++    chain_gas = next(iter(gas_quotes))[0] if len(gas_quotes) == 1 else "per-candidate; see results"
+     return AttackProfitabilityReport(
+         results=results,
+         tvlContext=tvl_str,
+@@ -851,13 +838,12 @@
+         # registry string it may have been overridden by. These were the same
+         # field before, so an artefact whose rows were priced off a live figure
+         # still advertised the registry's "~30 gwei" in its header. (#3866)
+-        chainGasPrice=_fmt_gwei(gas_price_gwei),
++        chainGasPrice=chain_gas,
+         coverageLimitation=limitation,
+         notes=(
+             f"Price source: {price_source}. "
+             f"Reference ETH quote=${eth_price_usd:.0f}; per-row denomination applies. "
+-            f"gas={_fmt_gwei(gas_price_gwei)} "
+-            f"(gas source: {gas_source}). "
++            f"gas={gas_summary}. "
+             "Extractable value assumes attacker captures stated percentage of TVL."
+         ),
+     )
+--- a/src/audit_core/phases/p9_remediation/automated_remediation.py
++++ b/src/audit_core/phases/p9_remediation/automated_remediation.py
+@@ -287,17 +287,53 @@
+         result = run(parts, cwd=repo, timeout=180)
+     except Exception:
+         return "not-runnable"
+-    if result.returncode == 0:
+-        return "exploit-still-works"
+-    # A timeout (runner.run returns rc 124) means the PoC never finished, not
+-    # that the exploit was neutralised — reading it as a fix would be a false
+-    # positive. Treat it as inconclusive/not-runnable.
+-    if result.returncode == 124:
++    return classify_poc_result(parts, result.returncode, result.stdout or "", result.stderr or "")
++
++
++def classify_poc_result(command: list[str], returncode: int, stdout: str, stderr: str) -> str:
++    """Require an observed target-test outcome; process failure is not a fix."""
++    if returncode not in (0, 1):
+         return "not-runnable"
+-    output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
+-    if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
++    output = f"{stdout}\n{stderr}"
++    if any(sig in output.lower() for sig in _POC_SETUP_ERROR_SIGNATURES):
+         return "not-runnable"
+-    return "exploit-neutralised"
++    outcomes: list[tuple[str, str]] = []
++    # Forge text and JSON are the supported evidence formats. Unknown runners
++    # remain unverified rather than inferring an outcome from their exit code.
++    for match in re.finditer(r"\[(PASS|FAIL)(?::[^\]\n]*)?\]\s+([^\s(]+)\(", output):
++        outcomes.append((match.group(2), match.group(1)))
++    try:
++        payload = json.loads(stdout)
++    except (ValueError, TypeError):
++        payload = {}
++    for suite in payload.values() if isinstance(payload, dict) else []:
++        if not isinstance(suite, dict):
++            continue
++        tests = suite.get("test_results") or {}
++        for name, row in tests.items() if isinstance(tests, dict) else []:
++            if isinstance(row, dict) and row.get("status") in {"Success", "Failure"}:
++                outcomes.append((name.split("(")[0],
++                                 "PASS" if row["status"] == "Success" else "FAIL"))
++    target = ""
++    for i, arg in enumerate(command):
++        if arg in {"--match-test", "-mt"} and i + 1 < len(command):
++            target = command[i + 1]
++        elif arg.startswith("--match-test="):
++            target = arg.split("=", 1)[1]
++    try:
++        selected = [v for name, v in outcomes
++                    if not target or re.search(target, name)]
++    except re.error:
++        return "not-runnable"
++    # Without an explicit selector only a single test is attributable to this
++    # PoC. A broad suite's unrelated failures cannot neutralise the exploit.
++    if not selected or (not target and len(set(outcomes)) != 1):
++        return "not-runnable"
++    if all(v == "PASS" for v in selected):
++        return "exploit-still-works" if returncode == 0 else "not-runnable"
++    if all(v == "FAIL" for v in selected) and returncode == 1:
++        return "exploit-neutralised"
++    return "not-runnable"
+ 
+ 
+ def _collect_fix_commits(
+@@ -568,7 +604,7 @@
+ 
+     executed = executed_test_count(
+         f"{result.stdout or ''}\n{result.stderr or ''}")
+-    if executed == 0:
++    if not executed or result.returncode not in (0, 1):
+         return REGRESSION_NOT_RUN
+     return "pass" if result.returncode == 0 else "fail"
+ 
+--- a/src/audit_core/phases/p9_remediation/manual_remediation.py
++++ b/src/audit_core/phases/p9_remediation/manual_remediation.py
+@@ -347,6 +347,10 @@
+         if poc_refutes or regression_fails:
+             # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
+             status = "partial"
++        elif rv is not None and rv.classification == "mitigation" and (
++            poc != "exploit-neutralised" or regression != "pass"
++        ):
++            status = "unverified"
+         elif rv is not None and rv.classification == "mitigation":
+             status = "mitigated"
+         elif rv is not None and rv.incompleteFix and not unverifiable:
+@@ -361,6 +365,10 @@
+             status = "partial"
+         elif fix_status == "no-fix-found":
+             status = "acknowledged"
++        elif fix_status == "fix-identified" and (
++            poc != "exploit-neutralised" or regression != "pass"
++        ):
++            status = "unverified"
+         elif fix_status == "fix-identified" and root_cause:
+             status = "fixed"
+         elif fix_status == "fix-identified":
+@@ -370,7 +378,8 @@
+ 
+         # verdict + note — derived from status; never auto-accept an unreviewed
+         # or unresolved finding.
+-        note = ""
++        note = ("fix verification incomplete: require a neutralised PoC and passing regression suite"
++                if status == "unverified" else "")
+         if rv is not None and rv.suspicious:
+             verdict = "reject"
+             note = "; ".join(rv.suspiciousReasons)
+--- a/src/audit_core/models.py
++++ b/src/audit_core/models.py
+@@ -7751,7 +7751,7 @@
+ @dataclass
+ class RemediationStatus:
+     findingId: str = ""
+-    # fixed | partial | mitigated | acknowledged | disputed
++    # fixed | partial | mitigated | acknowledged | disputed | unverified
+     status: str = ""
+     verdict: str = ""  # accept | reject
+     note: str = ""
+--- a/tests/test_gather_sources_nested_roots.py
++++ b/tests/test_gather_sources_nested_roots.py
+@@ -114,7 +114,7 @@
+     assert "protocol/Odd.sol" in names, (
+         "a path the auditor named in scope must be scanned wherever it lives"
+     )
+-    assert "contracts/Main.sol" in names
++    assert "contracts/Main.sol" not in names  # explicit scope is an allowlist
+ 
+ 
+ def test_no_solidity_anywhere_still_returns_empty(tmp_path: Path) -> None:
+--- a/tests/test_manual_remediation.py
++++ b/tests/test_manual_remediation.py
+@@ -23,7 +23,8 @@
+ 
+ def test_derive_statuses_fixed() -> None:
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     from audit_core.models import RemediationReview
+     statuses = derive_statuses(remediation, RemediationReview())
+@@ -35,7 +36,8 @@
+     # A "symptom-only" agent verdict surfaces as a note hint but must NOT change
+     # the derived status/verdict — the accountable decision stays with the auditor.
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     from audit_core.models import RemediationReview
+     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "symptom-only",
+@@ -50,7 +52,8 @@
+ 
+ def test_rootcause_verdict_fixed_adds_no_note() -> None:
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     from audit_core.models import RemediationReview
+     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "fixed-root-cause"}]}
+@@ -112,9 +115,10 @@
+     # reconciliation this hit the else branch and was silently demoted to
+     # "acknowledged" — a verified fix downgraded. It must now be honoured and map
+     # to "fixed", even without the separate rootCauseAddressed flag, since
+-    # "verified" already asserts a complete, root-caused fix.
+-    from audit_core.models import RemediationReview
+-    remediation = {"fixes": [{"findingId": "H-01", "status": "verified"}]}
++    # "verified" asserts root-cause coverage; execution evidence is still required.
++    from audit_core.models import RemediationReview
++    remediation = {"fixes": [{"findingId": "H-01", "status": "verified",
++                               "pocResult": "now-reverts", "regressionResult": "pass"}]}
+     statuses = derive_statuses(remediation, RemediationReview())
+     assert statuses[0].status == "fixed"
+     assert statuses[0].verdict == "accept"
+@@ -133,6 +137,7 @@
+     for doc_status, expected in cases.items():
+         remediation = {"fixes": [{
+             "findingId": "H-01", "status": doc_status,
++            "pocResult": "now-reverts", "regressionResult": "pass",
+             "rootCauseAddressed": True,
+         }]}
+         statuses = derive_statuses(remediation, RemediationReview())
+@@ -199,7 +204,8 @@
+ 
+ def test_run_finalise_signed(tmp_path: Path) -> None:
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     rv = run_semi_automated_remediation(tmp_path, remediation)
+     result = run_manual_remediation(
+@@ -287,7 +293,8 @@
+     # terminal phase with an AttributeError from `.get` on a str/list.
+     from audit_core.models import RemediationReview
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     # H-01 has a real fix, so its malformed override is ignored and it falls
+     # through to normal derivation ("fixed"). X-99 is known only via a malformed
+@@ -308,7 +315,8 @@
+     # status from the remediation/review alone and needs no findings argument.
+     from audit_core.models import RemediationReview
+     remediation = {"fixes": [
+-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
++        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
++         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
+     ]}
+     statuses = derive_statuses(remediation, RemediationReview())
+     assert statuses[0].status == "fixed"
+--- a/tests/test_p9_review_gates.py
++++ b/tests/test_p9_review_gates.py
+@@ -60,7 +60,7 @@
+ def test_genuine_mitigation_is_still_accepted() -> None:
+     clean = {"fixes": [{
+         "findingId": "F-1", "status": "fix-identified",
+-        "pocResult": "exploit-refuted", "regressionResult": "pass",
++        "pocResult": "exploit-neutralised", "regressionResult": "pass",
+     }]}
+     status = derive_statuses(clean, _review("mitigation"))[0]
+     assert (status.status, status.verdict) == ("mitigated", "accept")
+--- a/tests/test_remediation_expansion.py
++++ b/tests/test_remediation_expansion.py
+@@ -37,7 +37,7 @@
+         return_value=True,
+     ), patch(
+         "audit_core.phases.p9_remediation.automated_remediation.run",
+-        return_value=_result(0),
++        return_value=_result(0, stdout="[PASS] testExploit() (gas: 100)"),
+     ):
+         assert reexecute_poc(Path("/tmp"), poc) == "exploit-still-works"
+ 
+@@ -49,7 +49,7 @@
+         return_value=True,
+     ), patch(
+         "audit_core.phases.p9_remediation.automated_remediation.run",
+-        return_value=_result(1),
++        return_value=_result(1, stdout="[FAIL: assertion failed] testExploit() (gas: 100)"),
+     ):
+         assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+ 
+@@ -103,7 +103,7 @@
+         return_value=True,
+     ), patch(
+         "audit_core.phases.p9_remediation.automated_remediation.run",
+-        return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit"),
++        return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit() (gas: 100)"),
+     ):
+         assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+ 
+@@ -171,7 +171,7 @@
+         return_value=True,
+     ), patch(
+         "audit_core.phases.p9_remediation.automated_remediation.run",
+-        return_value=_result(1),
++        return_value=_result(1, stdout="[FAIL: assertion failed] testExploit() (gas: 100)"),
+     ):
+         fixes = verify_fixes(
+             tmp_path, findings, validated_findings=validated, skip_tools=False,
+@@ -205,7 +205,7 @@
+         return_value=True,
+     ), patch(
+         "audit_core.phases.p9_remediation.automated_remediation.run",
+-        return_value=_result(0),
++        return_value=_result(0, stdout="[PASS] testExploit() (gas: 100)"),
+     ):
+         result = run_automated_remediation(
+             tmp_path, findings, validated_findings=validated, skip_tools=False,
+--- /dev/null
++++ b/tests/test_all_phase_review_fixes.py
+@@ -0,0 +1,218 @@
++"""Regression cases from the 2026-09-05 cross-phase review."""
++import json
++
++import pytest
++
++from audit_core.artifact_io import atomic_write_text
++from audit_core.artifact_provenance import begin_run, end_run, observe_read, stale_receipts
++from audit_core.models import RemediationReview
++from audit_core.phase_inputs import check_preconditions, get_spec
++from audit_core.phases.p0_scoping.sbom_ingestion import detect_compiler
++from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
++from audit_core.phases.p6_exploit_development.economic_modeling import (
++    calculate_attack_profitability,
++)
++from audit_core.phases.p9_remediation.automated_remediation import classify_poc_result
++from audit_core.phases.p9_remediation.manual_remediation import derive_statuses
++
++
++@pytest.mark.parametrize('raw', ['{broken', '[]', 'null', '"scope"'])
++@pytest.mark.parametrize('entrypoint', ['cli', 'mcp'])
++def test_required_gate_rejects_invalid_payload(tmp_path, raw, entrypoint):
++    from audit_core.cli import _load_json
++    from audit_core.mcp_server import _load_json_file
++    spec = get_spec('report_write')
++    for art in spec.artifacts:
++        p = tmp_path / art.phase_dir / art.filename
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text('{}')
++    required = spec.required_singles()[0]
++    p = tmp_path / required.phase_dir / required.filename
++    p.write_text(raw)
++    reader = _load_json_file if entrypoint == 'mcp' else lambda p: _load_json(None, p, None, p.name)
++    assert not check_preconditions('report_write', tmp_path, reader=reader).ok()
++    p.write_text('{}')
++    assert check_preconditions('report_write', tmp_path, reader=reader).ok()
++
++
++@pytest.mark.parametrize('rc,output,expected', [
++    (137, 'Killed', 'not-runnable'), (-11, '', 'not-runnable'),
++    (1, '', 'not-runnable'), (0, 'No tests found', 'not-runnable'),
++    (1, '[FAIL: assertion failed] testExploit() (gas: 100)', 'exploit-neutralised'),
++    (0, '[PASS] testExploit() (gas: 100)', 'exploit-still-works'),
++    (1, '[FAIL: assertion failed] testOther() (gas: 100)', 'not-runnable'),
++    (137, '[FAIL: assertion failed] testExploit() (gas: 100)', 'not-runnable'),
++    (1, '[FAIL: assertion failed] testExploit()\ncompilation failed', 'not-runnable'),
++])
++def test_poc_requires_target_test_evidence(rc, output, expected):
++    assert classify_poc_result(['forge', 'test', '--match-test', '^testExploit$'], rc, output, '') == expected
++
++
++def test_poc_json_evidence():
++    raw = json.dumps({'test/Exploit.t.sol:Exploit': {'test_results': {'testExploit()': {'status': 'Failure'}}}})
++    assert classify_poc_result(['forge', 'test', '--json'], 1, raw, '') == 'exploit-neutralised'
++
++
++@pytest.mark.parametrize('poc,regression', [('not-runnable', 'not-run'), ('exploit-neutralised', 'not-run'), ('', 'pass')])
++def test_unverified_fix_is_not_accepted(poc, regression):
++    fixes = {'fixes': [{'findingId': 'F-1', 'status': 'fix-identified', 'rootCauseAddressed': True,
++                        'pocResult': poc, 'regressionResult': regression}]}
++    result = derive_statuses(fixes, RemediationReview())[0]
++    assert result.status == 'unverified'
++    assert result.verdict != 'accept'
++    assert result.note
++    manual = derive_statuses(fixes, RemediationReview(), {'F-1': {'status': 'fixed', 'verdict': 'accept'}})[0]
++    assert manual.verdict == 'accept'
++
++
++def test_verified_fix_can_be_accepted():
++    fixes = {'fixes': [{'findingId': 'F-1', 'status': 'fix-identified', 'rootCauseAddressed': True,
++                        'pocResult': 'exploit-neutralised', 'regressionResult': 'pass'}]}
++    assert derive_statuses(fixes, RemediationReview())[0].verdict == 'accept'
++
++
++def test_merge_preserves_conflicting_old_hash_and_full_rebuild_clears_it(tmp_path):
++    source = tmp_path / 'input.json'
++    source.write_text('{}')
++    output = tmp_path / 'p3_automated_triage' / 'static-analysis.json'
++    output.parent.mkdir()
++    try:
++        begin_run('a')
++        observe_read(source, source.read_text())
++        atomic_write_text(output, '{"runs":["a"]}')
++        end_run()
++        source.write_text('{"changed":true}')
++        begin_run('b')
++        observe_read(output, output.read_text())
++        observe_read(source, source.read_text())
++        atomic_write_text(output, '{"runs":["a","b"]}')
++        end_run()
++        assert 'p3_automated_triage/static-analysis.json' in stale_receipts(tmp_path)
++        begin_run('full-rebuild')
++        observe_read(source, source.read_text())
++        atomic_write_text(output, '{"runs":["rebuilt"]}')
++        end_run()
++        assert not stale_receipts(tmp_path)
++    finally:
++        end_run()
++
++
++@pytest.mark.parametrize('autoload', [False, True])
++def test_shared_corpus_honors_scope(tmp_path, autoload):
++    repo = tmp_path / 'repo'
++    (repo / 'src').mkdir(parents=True)
++    for name in ('Included', 'Excluded'):
++        (repo / 'src' / f'{name}.sol').write_text(f'contract {name} {{}}')
++    scope = {'inScope': ['src/Included.sol'], 'outOfScope': ['src/Excluded.sol']}
++    if autoload:
++        output = tmp_path / 'repo-audit-output' / 'p0_scoping'
++        output.mkdir(parents=True)
++        (output / 'scope.json').write_text(json.dumps(scope))
++    assert [p for p, _ in gather_sources(repo, None if autoload else scope)] == ['src/Included.sol']
++
++
++def test_multichain_candidate_price_is_order_independent():
++    chains = [{'chainId': 1, 'gasPrice': '100 gwei', 'nativeTokenPriceUsd': 3000},
++              {'chainId': 43114, 'gasPrice': '1 gwei', 'nativeTokenPriceUsd': 20}]
++    prep = {'candidates': [{'id': 'C-1', 'chainId': 43114, 'gasUsed': 1000000}]}
++    for order in (chains, chains[::-1]):
++        row = calculate_attack_profitability(prep, {}, {'chains': order}).results[0]
++        assert row.costs.gasCostUsd == '$0.02'
++
++
++def test_unattributed_live_gas_cannot_price_another_chain():
++    from audit_core.phases.p6_exploit_development.economic_modeling import _candidate_gas_price
++    scope = {'chains': [{'chainId': 1}, {'chainId': 43114}]}
++    live = {'gas_source': 'etherscan', 'gas_price_gwei': 12345}
++    price, source = _candidate_gas_price(scope, {'chainId': 43114}, live)
++    assert price != 12345 and source != 'etherscan'
++    assert _candidate_gas_price(scope, {}, live)[0] is None
++
++
++@pytest.mark.parametrize('spec,pinned', [('0.8.20 || 0.8.21', False), ('0.8.20 - 0.8.25', False),
++                                       ('>=0.8.20 <0.9.0', False), ('^0.8.20', False),
++                                       ('0.8.20', True), ('=0.8.20', True)])
++@pytest.mark.parametrize('origin', ['pragma', 'config'])
++def test_compiler_pin_means_exact_version(tmp_path, spec, pinned, origin):
++    if origin == 'config':
++        (tmp_path / 'foundry.toml').write_text(f'[profile.default]\nsolc_version = "{spec}"\n')
++    else:
++        (tmp_path / 'src').mkdir()
++        (tmp_path / 'src' / 'Vault.sol').write_text(f'pragma solidity {spec}; contract Vault {{}}')
++    assert detect_compiler(tmp_path)[1] is pinned
++
++
++def test_merge_of_unreceipted_artifact_stays_unverified(tmp_path):
++    output = tmp_path / 'p3_automated_triage' / 'static-analysis.json'
++    output.parent.mkdir()
++    output.write_text('{"runs":["legacy"]}')
++    try:
++        begin_run('append')
++        observe_read(output, output.read_text())
++        atomic_write_text(output, '{"runs":["legacy","new"]}')
++        end_run()
++        assert 'p3_automated_triage/static-analysis.json' in stale_receipts(tmp_path)
++    finally:
++        end_run()
++
++
++def test_same_named_poc_in_two_suites_cannot_hide_a_passing_exploit():
++    raw = json.dumps({
++        'A': {'test_results': {'testExploit()': {'status': 'Success'}}},
++        'B': {'test_results': {'testExploit()': {'status': 'Failure'}}},
++    })
++    assert classify_poc_result(['forge', 'test', '--match-test', 'testExploit'], 1, raw, '') == 'not-runnable'
++
++
++def test_scope_can_name_directory_outside_standard_roots(tmp_path):
++    (tmp_path / 'src').mkdir()
++    (tmp_path / 'src' / 'Outside.sol').write_text('contract Outside {}')
++    (tmp_path / 'protocol').mkdir()
++    (tmp_path / 'protocol' / 'Inside.sol').write_text('contract Inside {}')
++    assert [p for p, _ in gather_sources(tmp_path, {'inScope': ['protocol/']})] == ['protocol/Inside.sol']
++
++
++@pytest.mark.parametrize('output,expected', [('', 'not-run'), ('No tests found', 'not-run'),
++                                           ('Ran 1 test for test/A.t.sol:A\n[PASS] testA()', 'pass')])
++def test_regression_suite_requires_execution(tmp_path, output, expected):
++    from subprocess import CompletedProcess
++    from unittest.mock import patch
++
++    from audit_core.phases.p9_remediation.automated_remediation import _run_regression_suite
++    (tmp_path / 'foundry.toml').write_text('[profile.default]\n')
++    with patch('audit_core.phases.p9_remediation.automated_remediation.which', return_value='forge'), patch(
++        'audit_core.phases.p9_remediation.automated_remediation.run',
++        return_value=CompletedProcess(['forge'], 0, output, ''),
++    ):
++        assert _run_regression_suite(tmp_path) == expected
++
++
++def test_live_gas_in_scientific_notation_preserves_magnitude():
++    from audit_core.phases.p6_exploit_development.economic_modeling import _candidate_gas_price
++    price, source = _candidate_gas_price({'chains': [{'chainId': 1}]}, {},
++                                         {'gas_source': 'etherscan', 'gas_price_gwei': 1e-5})
++    assert price == pytest.approx(1e-5)
++    assert source == 'etherscan'
++
++
++def test_same_run_repeated_write_does_not_invalidate_its_own_merge(tmp_path):
++    source = tmp_path / 'source.json'
++    source.write_text('{}')
++    output = tmp_path / 'p3_automated_triage' / 'static-analysis.json'
++    output.parent.mkdir()
++    try:
++        begin_run('initial')
++        observe_read(source, source.read_text())
++        atomic_write_text(output, '{"runs":["a"]}')
++        end_run()
++        begin_run('merge')
++        observe_read(output, output.read_text())
++        atomic_write_text(output, '{"runs":["a","b"]}')
++        # A phase shell and CLI emitter can both write within one invocation.
++        atomic_write_text(output, '{"runs":["a","b"],"notes":"complete"}')
++        end_run()
++        assert not stale_receipts(tmp_path)
++        source.write_text('{"changed":true}')
++        assert 'p3_automated_triage/static-analysis.json' in stale_receipts(tmp_path)
++    finally:
++        end_run()

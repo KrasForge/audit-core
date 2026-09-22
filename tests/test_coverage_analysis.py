@@ -322,8 +322,28 @@ class TestBuildNotes:
         assert _build_notes([], [], [], []) == "No coverage data available"
 
     def test_all_adequate(self):
+        """The note names its own denominator: the MEASURED contracts. (#3861)"""
         records = [{"file": "a.sol"}]
-        assert _build_notes(records, [], [], []) == "All contracts have adequate coverage"
+        assert (
+            _build_notes(records, [], [], [])
+            == "The single measured contract has adequate coverage"
+        )
+        two = [{"file": "a.sol"}, {"file": "b.sol"}]
+        assert (
+            _build_notes(two, [], [], [])
+            == "All 2 measured contracts have adequate coverage"
+        )
+
+    def test_partial_scope_never_claims_blanket_adequacy(self):
+        """29 of 155 contracts measured, none of the 29 with a problem, and the
+        note read "All contracts have adequate coverage". (#3861)"""
+        records = [{"file": "a.sol"}]
+        note = _build_notes(records, [], [], [], {
+            "inScopeContracts": 155, "measuredContracts": 29,
+            "unmeasuredContracts": 126, "partial": True,
+        })
+        assert "29 of 155 in-scope contracts" in note
+        assert "126 not measured" in note
 
     def test_zero_coverage(self):
         records = [{"file": "a.sol"}]
@@ -1615,3 +1635,300 @@ class TestUnmeasuredCoverageIsNotZeroCoverage:
         result = run_coverage_analysis(tmp_path, {}, {})
         assert result["measured"] is False
         assert "UNKNOWN" in result["coverageLimitation"]
+
+
+# ── #3705: the build project is not always at the repo root ────────────────
+
+def _nested_hardhat_repo(tmp_path: Path) -> Path:
+    """A repo whose Hardhat project is `ether/`, with nothing at the root."""
+    repo = tmp_path / "target"
+    (repo / "ether" / "contracts").mkdir(parents=True)
+    (repo / "ether" / "hardhat.config.ts").write_text("export default {};\n")
+    (repo / "ether" / "contracts" / "Bridge.sol").write_text("contract Bridge {}\n")
+    (repo / "tron").mkdir()
+    return repo
+
+
+# One covered contract and one interface with nothing to cover (`LF:0`), the
+# two shapes the reused records have to keep apart.
+P1_LCOV = """\
+TN:
+SF:{repo}/ether/contracts/Bridge.sol
+FN:10,deposit
+FNF:1
+FNH:1
+LF:20
+LH:20
+BRF:4
+BRH:4
+end_of_record
+TN:
+SF:{repo}/ether/contracts/IBridge.sol
+FNF:0
+FNH:0
+LF:0
+LH:0
+BRF:0
+BRH:0
+end_of_record
+"""
+
+
+class TestNestedProjectRoot:
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_the_runner_runs_where_the_config_is(self, mock_which, mock_run, tmp_path):
+        """The runners spawned with ``cwd=repo`` unconditionally, so a repo whose
+        Hardhat project sits in `ether/` answered ``HHE3: No Hardhat config file
+        found`` and the phase wrote ``measured: false`` over a project at 100%.
+        (#3705)"""
+        repo = _nested_hardhat_repo(tmp_path)
+        cov = repo / "ether" / "coverage"
+        cov.mkdir()
+        (cov / "coverage-final.json").write_text(json.dumps({
+            "contracts/Bridge.sol": {
+                "s": {"1": 3}, "b": {"1": [2, 1]}, "f": {"1": 4},
+            },
+        }))
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout="")
+
+        result = run_coverage_analysis(repo, {"framework": "hardhat"}, {})
+        cwds = [str(call.kwargs.get("cwd")) for call in mock_run.call_args_list]
+        assert str(repo / "ether") in cwds
+        assert result["measured"] is True
+        # Repo-relative, whichever root produced it: every consumer holds those.
+        assert result["contractsScanned"] == 1
+        assert result["zeroCoverage"] == []
+
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_reuses_the_coverage_phase_1_already_measured(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        """p1 measures the same repo with the same tools and leaves the raw LCOV
+        in the artefact tree. Re-deriving it costs a second instrumented compile,
+        and when the re-derivation misses, this phase reported UNKNOWN over a
+        measurement on disk in the same output directory. (#3705)"""
+        repo = _nested_hardhat_repo(tmp_path)
+        out = tmp_path / "audit-output"
+        raw = out / "p1_fingerprinting" / "raw"
+        raw.mkdir(parents=True)
+        (raw / "hardhat-coverage-lcov-ether.txt").write_text(
+            P1_LCOV.format(repo=repo))
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout="")
+
+        result = run_coverage_analysis(
+            repo, {"framework": "hardhat"}, {},
+            output_dir=out / "p3_automated_triage",
+        )
+        assert result["measured"] is True
+        assert "phase 1 lcov" in result["tool"]
+        assert result["coverageLimitation"] == ""
+        assert result["contractsScanned"] == 2
+        # No coverage runner was spawned: the measurement already existed.
+        # (The gas snapshot and the mutation pass are separate steps and still run.)
+        spawned = [c.args[0] for c in mock_run.call_args_list if c.args]
+        assert not [cmd for cmd in spawned if "coverage" in cmd]
+        # `ether/contracts/IBridge.sol` has LF:0 -- nothing to cover, which is
+        # not the same claim as 0% covered. (#2783/#3156)
+        assert result["zeroCoverage"] == []
+        assert result["reviewTargets"] == []
+
+
+# ── partial scope: measured, but measured of WHAT (#3861) ──────────────────
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (  # noqa: E402
+    _repo_relative,
+    _scope_coverage,
+)
+
+
+def _three_root_workspace(tmp_path: Path) -> Path:
+    """Three sibling Foundry roots, each with its own ``src/``.
+
+    The shape of the reported target: `accounts-v2` (2 contracts here),
+    `asset-managers` (2) and `lending-v2` (2), of which only the last has any
+    coverage output.
+    """
+    repo = tmp_path / "workspace"
+    for root, names in (
+        ("accounts-v2", ("Factory.sol", "Registry.sol")),
+        ("asset-managers", ("Rebalancer.sol", "Compounder.sol")),
+        ("lending-v2", ("LendingPool.sol", "Tranche.sol")),
+    ):
+        src = repo / root / "src"
+        src.mkdir(parents=True)
+        (repo / root / "foundry.toml").write_text('[profile.default]\nsrc = "src"\n')
+        for name in names:
+            (src / name).write_text(f"contract {name[:-4]} {{}}\n")
+    return repo
+
+
+#: lcov for `lending-v2` ONLY, written the way forge writes it: relative to the
+#: root it ran in, so nothing in the file says which of the three roots it is.
+_ONE_ROOT_LCOV = """\
+TN:
+SF:src/LendingPool.sol
+FN:10,deposit
+FNF:1
+FNH:1
+LF:20
+LH:20
+BRF:4
+BRH:4
+end_of_record
+TN:
+SF:src/Tranche.sol
+FN:5,mint
+FNF:1
+FNH:1
+LF:10
+LH:10
+BRF:2
+BRH:2
+end_of_record
+"""
+
+
+class TestMultiRootAnchoring:
+    def test_the_root_that_holds_the_file_wins(self, tmp_path):
+        """`anchor_source_path` cannot break a tie between three roots that each
+        have a `src/`: asked about a root that does NOT hold the file, its
+        "exists nowhere" fallback still returns that root's prefix. Taking the
+        first root whose answer merely changed the path filed lending-v2's
+        records under `accounts-v2/src/*`, paths that do not exist. (#3861)"""
+        repo = _three_root_workspace(tmp_path)
+        roots = [
+            repo / "accounts-v2", repo / "asset-managers", repo / "lending-v2",
+        ]
+        assert _repo_relative("src/LendingPool.sol", repo, roots) == (
+            "lending-v2/src/LendingPool.sol"
+        )
+        assert _repo_relative("src/Factory.sol", repo, roots) == (
+            "accounts-v2/src/Factory.sol"
+        )
+
+    def test_a_file_no_root_holds_still_anchors(self, tmp_path):
+        """Unchanged behaviour for a path nothing on disk backs."""
+        repo = _three_root_workspace(tmp_path)
+        roots = [repo / "accounts-v2", repo / "lending-v2"]
+        assert _repo_relative("src/Ghost.sol", repo, roots) == (
+            "accounts-v2/src/Ghost.sol"
+        )
+
+
+class TestScopeCoverage:
+    def test_unmeasured_roots_are_named(self, tmp_path):
+        repo = _three_root_workspace(tmp_path)
+        roots = [
+            repo / "accounts-v2", repo / "asset-managers", repo / "lending-v2",
+        ]
+        records = [
+            {"file": "lending-v2/src/LendingPool.sol", "lh": 20},
+            {"file": "lending-v2/src/Tranche.sol", "lh": 10},
+        ]
+        scope = _scope_coverage(repo, None, roots, records)
+        assert scope["inScopeContracts"] == 6
+        assert scope["measuredContracts"] == 2
+        assert scope["unmeasuredContracts"] == 4
+        assert scope["partial"] is True
+        assert {d["root"] for d in scope["unmeasuredRoots"]} == {
+            "accounts-v2", "asset-managers",
+        }
+        assert "accounts-v2/src/Factory.sol" in scope["unmeasuredContractFiles"]
+
+    def test_records_outside_scope_are_counted_not_credited(self, tmp_path):
+        """forge's lcov reports the project's own tests alongside `src/`, so
+        `contractsScanned` counts records this scope check does not credit.
+        Counting them is what stops 29 scanned against 8 measured reading as a
+        contradiction. (#3861)"""
+        repo = _three_root_workspace(tmp_path)
+        roots = [repo / "lending-v2"]
+        records = [
+            {"file": "lending-v2/src/LendingPool.sol"},
+            {"file": "lending-v2/test/LendingPool.t.sol"},
+            {"file": "lending-v2/test/utils/mocks/Asset.sol"},
+        ]
+        scope = _scope_coverage(repo, None, roots, records)
+        assert scope["measuredContracts"] == 1
+        assert scope["recordsOutsideScope"] == 2
+
+    def test_full_scope_is_not_partial(self, tmp_path):
+        """A run that measured everything must stay quiet: `partial` is a claim
+        about the measurement, not an alarm about coverage. (#3861)"""
+        repo = _three_root_workspace(tmp_path)
+        roots = [
+            repo / "accounts-v2", repo / "asset-managers", repo / "lending-v2",
+        ]
+        records = [
+            {"file": f"{root}/src/{name}"}
+            for root, names in (
+                ("accounts-v2", ("Factory.sol", "Registry.sol")),
+                ("asset-managers", ("Rebalancer.sol", "Compounder.sol")),
+                ("lending-v2", ("LendingPool.sol", "Tranche.sol")),
+            )
+            for name in names
+        ]
+        scope = _scope_coverage(repo, None, roots, records)
+        assert scope["measuredContracts"] == 6
+        assert scope["unmeasuredContracts"] == 0
+        assert scope["partial"] is False
+        assert scope["unmeasuredRoots"] == []
+
+    def test_scope_json_is_the_authority(self, tmp_path):
+        """p0's `inScope` is the engagement's own answer and can be narrower
+        than the tree. (#3861)"""
+        repo = _three_root_workspace(tmp_path)
+        out = tmp_path / "audit-output"
+        (out / "p0_scoping").mkdir(parents=True)
+        (out / "p0_scoping" / "scope.json").write_text(json.dumps({
+            "inScope": [
+                "lending-v2/src/LendingPool.sol", "lending-v2/src/Tranche.sol",
+            ],
+        }))
+        records = [
+            {"file": "lending-v2/src/LendingPool.sol"},
+            {"file": "lending-v2/src/Tranche.sol"},
+        ]
+        scope = _scope_coverage(
+            repo, out / "p3_automated_triage", [repo / "lending-v2"], records)
+        assert scope["inScopeContracts"] == 2
+        assert scope["partial"] is False
+
+
+class TestPartialScopeIsReported:
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.run")
+    @patch("audit_core.phases.p3_automated_triage.coverage_analysis.which")
+    def test_one_root_measured_of_three(self, mock_which, mock_run, tmp_path):
+        """The reported defect: a three-root workspace whose only lcov covers
+        one root was written down as ``measured: true``, ``coverageLimitation:
+        ""``, "All contracts have adequate coverage" -- 29 of 155 contracts, and
+        nothing in the artefact said which 29. Records for the other roots are
+        not zero, they are ABSENT, so they leave every denominator. (#3861)"""
+        repo = _three_root_workspace(tmp_path)
+        out = tmp_path / "audit-output"
+        raw = out / "p1_fingerprinting" / "raw"
+        raw.mkdir(parents=True)
+        (raw / "forge-coverage-lcov.txt").write_text(_ONE_ROOT_LCOV)
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout="")
+
+        result = run_coverage_analysis(
+            repo, {"framework": "foundry"}, {},
+            output_dir=out / "p3_automated_triage",
+        )
+
+        # The two contracts that WERE measured stay measured.
+        assert result["measured"] is True
+        assert result["contractsScanned"] == 2
+        # ...and the artefact now says so out loud.
+        assert result["scopeCoverage"]["inScopeContracts"] == 6
+        assert result["scopeCoverage"]["measuredContracts"] == 2
+        assert result["scopeCoverage"]["partial"] is True
+        limitation = result["coverageLimitation"]
+        assert "2 of 6 in-scope contracts" in limitation
+        assert "accounts-v2" in limitation and "asset-managers" in limitation
+        assert "All contracts have adequate coverage" not in result["notes"]
+        assert "not measured" in result["notes"]

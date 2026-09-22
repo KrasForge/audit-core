@@ -37,7 +37,7 @@ def test_reexecute_poc_exploit_still_works() -> None:
         return_value=True,
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
-        return_value=_result(0),
+        return_value=_result(0, stdout="[PASS] testExploit() (gas: 100)"),
     ):
         assert reexecute_poc(Path("/tmp"), poc) == "exploit-still-works"
 
@@ -49,7 +49,7 @@ def test_reexecute_poc_exploit_neutralised() -> None:
         return_value=True,
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
-        return_value=_result(1),
+        return_value=_result(1, stdout="[FAIL: assertion failed] testExploit() (gas: 100)"),
     ):
         assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
 
@@ -103,7 +103,7 @@ def test_reexecute_poc_genuine_revert_still_neutralised() -> None:
         return_value=True,
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
-        return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit"),
+        return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit() (gas: 100)"),
     ):
         assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
 
@@ -171,7 +171,7 @@ def test_verify_fixes_populates_poc_result(tmp_path: Path) -> None:
         return_value=True,
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
-        return_value=_result(1),
+        return_value=_result(1, stdout="[FAIL: assertion failed] testExploit() (gas: 100)"),
     ):
         fixes = verify_fixes(
             tmp_path, findings, validated_findings=validated, skip_tools=False,
@@ -205,7 +205,7 @@ def test_run_remediation_wires_validated_findings(tmp_path: Path) -> None:
         return_value=True,
     ), patch(
         "audit_core.phases.p9_remediation.automated_remediation.run",
-        return_value=_result(0),
+        return_value=_result(0, stdout="[PASS] testExploit() (gas: 100)"),
     ):
         result = run_automated_remediation(
             tmp_path, findings, validated_findings=validated, skip_tools=False,

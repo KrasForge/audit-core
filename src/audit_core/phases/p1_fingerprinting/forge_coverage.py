@@ -232,6 +232,56 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
     return records
 
 
+#: Explicit "this file has something to cover" signals a producer may carry:
+#: the boolean flags the Istanbul-JSON readers set, and the LCOV found-counts.
+_COVERABLE_FLAGS = ("hasLines", "hasBranch")
+_COVERABLE_COUNTS = ("lf", "fnf", "brf")
+
+
+def _positive(value: object) -> bool:
+    try:
+        return float(value) > 0  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _metric(value: object) -> float:
+    """A coverage percentage as a float, with anything unreadable as N/A."""
+    if value is None:
+        return -1.0
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return -1.0
+
+
+def has_coverable_code(r: dict) -> bool:
+    """Whether *r* describes a file a test could cover at all. (#3706)
+
+    "0 of 0" and "0 of N" are different claims and only the second is a test
+    gap, but a percentage alone cannot tell them apart: an `interface` and a
+    contract nobody tested both read 0.0. Every producer therefore carries the
+    denominator in one of three forms, and this is the one place that asks for
+    it — the explicit ``hasLines`` / ``hasBranch`` flags, the LCOV ``lf`` /
+    ``fnf`` / ``brf`` found-counts, or the ``-1`` N/A sentinel on the
+    percentages themselves. Absent all three the record is assumed coverable,
+    which keeps a parser that reports only percentages (the Istanbul terminal
+    table) reporting genuine gaps.
+    """
+    signals = [bool(r[flag]) for flag in _COVERABLE_FLAGS if flag in r]
+    signals += [_positive(r[count]) for count in _COVERABLE_COUNTS if count in r]
+    if signals:
+        return any(signals)
+    # `_metric`, not `r.get(key) or -1.0`: 0.0 is falsy, so the `or` form turns
+    # every genuine 0%-covered file into the N/A sentinel and silently suppresses
+    # exactly the gaps this predicate exists to preserve. The repo's own
+    # terminal-table fixture caught it.
+    return any(
+        _metric(r.get(key)) >= 0.0
+        for key in ("line", "statement", "function", "branch")
+    )
+
+
 def _is_zero_coverage(r: dict) -> bool:
     """Whether *r* is instrumentable code of which none was executed.
 
@@ -240,9 +290,31 @@ def _is_zero_coverage(r: dict) -> bool:
     metrics is N/A and the other is a genuine 0% (a file with functions but no
     instrumentable lines, say). A record where BOTH are N/A has nothing to
     report and is neither covered nor uncovered. (#3156)
+
+    The sentinel is only ONE of the three ways a producer says "nothing to
+    cover" (see :func:`has_coverable_code`), and reading only that one is how
+    three pure-`interface` files were reported as zero-coverage — and then
+    cross-referenced into seven ``untestedCriticalPaths`` lifecycle entries —
+    on a target measured at 100% line/branch/function. Those strings are review
+    targets: p2 review planning reads them straight into the lane queue, so the
+    consequence is bug-hunting lanes dispatched at test gaps that do not exist.
+    (#3706)
     """
+    if not has_coverable_code(r):
+        return False
     measured = [v for v in (r["line"], r["function"]) if v >= 0.0]
     return bool(measured) and all(v == 0.0 for v in measured)
+
+
+def measurable_records(records: list[dict]) -> list[dict]:
+    """The records that have something to cover, for an all-zero judgement.
+
+    The "the runner executed no test" check (#3468) asks whether EVERY file
+    came back at zero. Once an uncoverable file stops counting as zero, it must
+    stop counting in that quantifier too, or a repo of interfaces plus genuinely
+    untested contracts would no longer trip the check. (#3706)
+    """
+    return [r for r in records if has_coverable_code(r)]
 
 
 def records_to_test_coverage(
@@ -823,6 +895,24 @@ def run_forge_coverage(
         # `review_planning` amplify into "path has no test coverage" across
         # every core contract.
         records = []
+
+    # The tool ran, exited 0 and yielded nothing parseable -- the "Nothing to
+    # compile" shape a container repo with no root foundry.toml produces, since
+    # each sub-project carries its own. The raw analysis text below has always
+    # said "coverage is UNKNOWN here, not clean" for this case, but the sentence
+    # stopped at the .txt: `degraded` stayed "", so the block a consumer reads
+    # was four empty lists from a producer claiming a real measurement, which is
+    # indistinguishable from "forge ran and found nothing untested". It also
+    # outranked a genuine hardhat measurement in `merge_coverage_blocks`, which
+    # refuses a degraded result but INTERSECTS two real ones -- so an empty
+    # non-degraded forge block erased every zero-coverage file hardhat had
+    # measured. (#3835)
+    if not records and not degraded:
+        degraded = (
+            "forge coverage ran but produced no parseable coverage data (no "
+            "contract was measured), so coverage is UNKNOWN here, not clean"
+        )
+        _log(degraded)
 
     # Classify coverage
     zero_cov = classify_zero_coverage(records)

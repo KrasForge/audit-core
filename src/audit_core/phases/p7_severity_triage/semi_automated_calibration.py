@@ -31,6 +31,9 @@ from audit_core.models import (
     SeverityCalibration,
     SeverityCalibrationFinding,
 )
+from audit_core.phases.p6_exploit_development.chain_substrate import (
+    is_poc_verified,
+)
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _NUMERIC_PATTERN,
     resolve_confidence,
@@ -124,17 +127,52 @@ _REFUTED_RE = re.compile(r"\brefut\w*|\bnot a bug\b|\bfalse positive\b",
                          re.IGNORECASE)
 
 
-def _is_refuted(pf: dict) -> bool:
+def _is_refuted(pf: dict, validated: dict | None = None) -> bool:
+    """Whether the audit argued this record is NOT a bug.
+
+    ``validated`` is the finding's own p6 record (``validated-findings.json``),
+    joined by id — the prep finding 7A hands to 7B carries neither a status nor
+    a PoC block, so the demonstration signal is only reachable there.
+
+    An explicit refuting *status* is the phase's own verdict and is checked
+    first: it outranks everything, including a PoC that ran.
+
+    Below that, ``poc.verified`` outranks the prose fallback, which is the same
+    correction #3906 made to the identical pattern in
+    ``chained_exploit.chain_exclusion()``. The fallback reads a title, and a
+    title is where a careful audit SCOPES what it refuted: the run this was
+    found on graded exactly one High, whose title reads "(mechanism reproduced;
+    drain refuted on the economics)" — a refuted sub-argument on a finding whose
+    PoC passed 15/15 on a live fork. ``refut\\w*`` matched it, so 7B.1 held the
+    run's strongest finding at its upstream grade and told the reader "this
+    record is marked refuted ... a finding the audit argued against", which is
+    the opposite of what that record says. Penalising precise, self-critical
+    titling is backwards, and it fails in the severity-SUPPRESSING direction on
+    exactly the findings that earned an escalation.
+
+    The fallback still fires on every genuinely refuted lead — a record kept as
+    a negative so a later phase does not re-derive it ("LEAD-1 REFUTED ...")
+    has no verified PoC by construction, which is what keeps the #3443 case
+    (an Informational "REFUTED reentry path" promoted to Critical) caught.
+    (#3907)
+    """
     status = str(pf.get("status") or "").strip().lower()
     if status in ("refuted", "invalid", "rejected", "withdrawn"):
         return True
+    if is_poc_verified(pf) or (validated is not None and is_poc_verified(validated)):
+        return False
     return bool(_REFUTED_RE.search(str(pf.get("title") or "")))
 
 
 def suggest_severity(
     prep_findings: list[dict],
+    findings: list[dict] | None = None,
 ) -> list[SeverityCalibrationFinding]:
     """7B.1 — Generate severity suggestions from 7A prep data.
+
+    ``findings`` are the p6 validated findings, joined by id purely so the
+    refutation guard can see ``poc.verified``. Omit them and the guard degrades
+    to the prep record alone, which is the pre-#3907 behaviour.
 
     Reads the upstream grade, which it previously did not: it consulted the
     platform rubric and `typicalSeverity` and nothing else, so it had no opinion
@@ -146,6 +184,14 @@ def suggest_severity(
     """
     results: list[SeverityCalibrationFinding] = []
     moved = 0
+
+    validated_map: dict[str, dict] = {}
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        fid = f.get("id") or f.get("candidateId") or ""
+        if fid:
+            validated_map[str(fid)] = f
 
     for pf in prep_findings:
         finding_id = pf.get("findingId", "")
@@ -170,7 +216,7 @@ def suggest_severity(
         # A record the audit refuted must not be escalated. Hold it at the grade
         # it came in with and say why, rather than letting a classification
         # prior lift a documented non-bug to the top of the table.
-        if upstream and suggested and _is_refuted(pf):
+        if upstream and suggested and _is_refuted(pf, validated_map.get(finding_id)):
             up_rank = _SEVERITY_RANK.get(_norm_severity(upstream))
             new_rank = _SEVERITY_RANK.get(_norm_severity(suggested))
             if up_rank is not None and new_rank is not None and new_rank > up_rank:
@@ -1176,7 +1222,7 @@ def run_semi_automated_calibration(
 
     # 7B.1
     _log("── 7B.1 Severity Suggestion ──")
-    calibration_findings = suggest_severity(prep_findings)
+    calibration_findings = suggest_severity(prep_findings, findings)
 
     if not calibration_findings:
         _log("no findings to calibrate")

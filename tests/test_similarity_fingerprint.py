@@ -2011,3 +2011,73 @@ class TestDiffyscanInvocationAndFailureReporting:
         )
         reason = diffyscan_failure_reason(raw, 1)
         assert "Explorer token not found" in reason
+
+
+# ── #3834 — an on-chain row must say when nothing was compared ────────────
+
+
+class TestMissingComparisonSubstrate:
+    """A row with `similarTo: []` and `confidenceScore: 0.0` reads as
+    "compared, nothing similar". On a BOB target all 14 on-chain rows looked
+    like that while both inputs were absent: the local registry was empty (the
+    target had no build output the tool could find) and
+    `fingerprint.selectorFingerprints` was empty, so `targetSelectors` was 0
+    everywhere. Nothing had been compared. This is the same shape #3697 fixed
+    one branch below, for diffyscan."""
+
+    _SCOPE = {"chains": [{
+        "chainId": 60808,
+        "rpcUrl": "https://rpc.example.invalid",
+        "addresses": {"lightRelay": "0x9fe7ef727da3d79e0308ff43f31ea1d077ee9f41"},
+    }]}
+
+    def _run(self, tmp_path, monkeypatch, fingerprint, *, bytecode=True):
+        monkeypatch.setattr(
+            sfp, "which", lambda n: "/usr/bin/cast" if n == "cast" else None)
+        monkeypatch.setattr(
+            sfp, "_fetch_bytecode_cast",
+            lambda a, r, p: ("0x" + "60806040" * 800) if bytecode else "")
+        monkeypatch.setattr(sfp, "_run_sourcify_lookup", lambda *a, **k: {})
+        monkeypatch.setattr(sfp, "_run_etherscan_lookup", lambda *a, **k: {})
+        return run_similarity_fingerprint(
+            tmp_path, scope=self._SCOPE, fingerprint=fingerprint,
+            environment={}, skip_tools=False,
+        )
+
+    def test_no_registry_and_no_selectors_says_undecided(self, tmp_path, monkeypatch):
+        result = self._run(tmp_path, monkeypatch, {})
+        assert len(result) == 1
+        row = result[0]
+        # It really did have the bytecode — that is what made the empty row
+        # look like a result.
+        assert row.bytecodeHash and row.codeSize
+        assert "UNDECIDED" in row.notes
+        assert "selector_fingerprint" in row.notes
+        assert row.selectorOverlap["selectorDataUnavailable"] is True
+
+    def test_no_selectors_alone_names_the_half_that_ran(self, tmp_path, monkeypatch):
+        _make_foundry_artifact(tmp_path, "Token", "608060405200")
+        result = self._run(tmp_path, monkeypatch, {})
+        row = result[0]
+        assert "selector overlap was not computed" in row.notes
+        assert "only the bytecode-hash comparison ran" in row.notes
+
+    def test_a_real_comparison_gets_no_note(self, tmp_path, monkeypatch):
+        _make_foundry_artifact(tmp_path, "Token", "608060405200")
+        fingerprint = {"selectorFingerprints": [{
+            "address": "0x9fe7ef727da3d79e0308ff43f31ea1d077ee9f41",
+            "detectedSelectors": [{"selector": "a9059cbb"}],
+        }]}
+        result = self._run(tmp_path, monkeypatch, fingerprint)
+        row = result[0]
+        assert "UNDECIDED" not in row.notes
+        assert "selectorDataUnavailable" not in row.selectorOverlap
+        assert row.selectorOverlap["targetSelectors"] == 1
+
+    def test_the_no_bytecode_branch_is_noted_too(self, tmp_path, monkeypatch):
+        # Worse than the branch above: without bytecode there is no hash
+        # comparison either, so the row is entirely empty.
+        result = self._run(tmp_path, monkeypatch, {}, bytecode=False)
+        row = result[0]
+        assert not row.bytecodeHash
+        assert "UNDECIDED" in row.notes

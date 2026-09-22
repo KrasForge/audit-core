@@ -1,0 +1,2389 @@
+--- a/src/audit_core/artifact_io.py
++++ b/src/audit_core/artifact_io.py
+@@ -252,6 +252,9 @@
+             fh.flush()
+             os.fsync(fh.fileno())
+         os.replace(tmp, p)
++        from audit_core.artifact_provenance import record_write
++
++        record_write(p, text)
+     finally:
+         # os.replace consumes tmp on success; on a failed write drop the
+         # leftover sibling so a crash never strands a partial file next to the
+--- /dev/null
++++ b/src/audit_core/artifact_provenance.py
+@@ -0,0 +1,143 @@
++"""Input content receipts and transitive invalidation for audit artifacts."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++from contextvars import ContextVar
++from pathlib import Path
++from uuid import uuid4
++
++_RUN: ContextVar[tuple[str, str] | None] = ContextVar("artifact_run", default=None)
++_READS: ContextVar[dict[str, str] | None] = ContextVar("artifact_reads", default=None)
++MANIFEST = ".artifact-provenance.json"
++
++
++def begin_run(producer: str) -> None:
++    """Start isolated bookkeeping for one CLI command or asynchronous MCP call."""
++    _RUN.set((uuid4().hex, producer))
++    _READS.set({})
++
++
++def end_run() -> None:
++    _RUN.set(None)
++    _READS.set({})
++
++
++def observe_read(path: Path, text: str) -> None:
++    if _RUN.get() is not None:
++        _READS.set({**(_READS.get() or {}), str(path.resolve()): _digest(text)})
++
++
++def _digest(text: str) -> str:
++    return hashlib.sha256(text.encode("utf-8")).hexdigest()
++
++
++def _root(path: Path) -> Path | None:
++    from audit_core.phase_inputs import PHASE_DIRS
++
++    return next((p.parent for p in path.parents if p.name in PHASE_DIRS), None)
++
++
++def record_write(path: Path, text: str) -> None:
++    """Record the exact inputs read, not the contents found after execution."""
++    run = _RUN.get()
++    if run is None or path.suffix not in {".json", ".md"} or path.name == MANIFEST:
++        return
++    path = path.resolve()
++    root = _root(path)
++    if root is None:
++        return
++    from audit_core.artifact_io import atomic_write_text
++    from audit_core.filelock import artifact_lock
++
++    manifest = root / MANIFEST
++    with artifact_lock(manifest):
++        rows = load_receipts(root)
++        rows[str(path.relative_to(root))] = {
++            "runId": run[0], "producer": run[1], "sha256": _digest(text),
++            "inputs": {p: digest for p, digest in (_READS.get() or {}).items()
++                       if p != str(path)},
++        }
++        atomic_write_text(manifest, json.dumps(rows, indent=2) + "\n")
++
++
++def load_receipts(root: Path) -> dict:
++    try:
++        data = json.loads((root / MANIFEST).read_text())
++    except FileNotFoundError:
++        return {}
++    if not isinstance(data, dict):
++        raise ValueError("provenance manifest must be an object")
++    for rel, receipt in data.items():
++        path = Path(rel)
++        if path.is_absolute() or ".." in path.parts or not isinstance(receipt, dict):
++            raise ValueError(f"invalid artifact receipt: {rel}")
++        if not isinstance(receipt.get("sha256"), str) or not isinstance(receipt.get("inputs"), dict):
++            raise ValueError(f"missing hashes in artifact receipt: {rel}")
++        if not all(isinstance(p, str) and isinstance(h, str)
++                   for p, h in receipt["inputs"].items()):
++            raise ValueError(f"invalid input hashes in artifact receipt: {rel}")
++    return data
++
++
++def dependency_graph() -> dict[str, set[str]]:
++    """Artifact edges derived from the existing CLI/MCP input contracts."""
++    from audit_core.phase_inputs import PHASE_INPUTS
++
++    graph: dict[str, set[str]] = {}
++    for spec in PHASE_INPUTS.values():
++        output = f"{spec.output_phase}/{spec.output_file}"
++        for art in spec.artifacts:
++            source = f"{art.phase_dir}/{art.filename}"
++            if source != output:
++                graph.setdefault(source, set()).add(output)
++    return graph
++
++
++def invalidation_closure(seeds: list[str], graph: dict[str, set[str]]) -> set[str]:
++    """Pure transitive closure, including seeds and tolerating merge cycles."""
++    found = set(seeds)
++    pending = list(seeds)
++    while pending:
++        for child in graph.get(pending.pop(), set()) - found:
++            found.add(child)
++            pending.append(child)
++    return found
++
++
++def stale_receipts(root: Path) -> dict[str, str]:
++    """Find changed inputs/outputs and propagate staleness through receipts."""
++    root = root.resolve()
++    try:
++        receipts = load_receipts(root)
++    except (OSError, ValueError) as exc:
++        return {MANIFEST: f"cannot verify artifact provenance: {exc}"}
++    stale: dict[str, str] = {}
++    graph = dependency_graph()
++    cache: dict[str, str | None] = {}
++
++    def digest(path: Path) -> str | None:
++        key = str(path)
++        if key not in cache:
++            try:
++                cache[key] = _digest(path.read_text())
++            except (OSError, UnicodeError):
++                cache[key] = None
++        return cache[key]
++
++    for rel, receipt in receipts.items():
++        if not isinstance(receipt, dict):
++            continue
++        if digest(root / rel) != receipt.get("sha256"):
++            stale[rel] = "output changed since its producer receipt"
++        for raw, expected in (receipt.get("inputs") or {}).items():
++            path = Path(raw)
++            if digest(path) != expected:
++                stale[rel] = f"input changed or disappeared: {path}"
++            if path.is_relative_to(root):
++                graph.setdefault(str(path.relative_to(root)), set()).add(rel)
++    for rel in invalidation_closure(list(stale), graph):
++        if (root / rel).exists():
++            stale.setdefault(rel, "an upstream artifact is stale")
++    return stale
+--- a/src/audit_core/build_roots.py
++++ b/src/audit_core/build_roots.py
+@@ -246,3 +246,44 @@
+     have a path and no parse.
+     """
+     return _PROFILE_SUFFIX_RE.sub("", Path(path).stem)
++
++
++def compiler_allowed_paths(root: Path, remappings: list[str]) -> list[Path]:
++    """Resolved import directories, including pnpm and workspace symlink targets.
++
++    Give solc the actual destinations the build configuration declares, not
++    just the working directory. Context-qualified remappings split at `=` in
++    exactly the same way; the context is part of the prefix, not the path.
++    """
++    allowed = {root.resolve()}
++    for remapping in remappings:
++        if not isinstance(remapping, str) or "=" not in remapping:
++            continue
++        target = remapping.split("=", 1)[1].strip()
++        if not target:
++            continue
++        path = (root / target).resolve()
++        allowed.add(path.parent if path.is_file() else path)
++    return sorted(allowed)
++
++
++def foundry_root_for_paths(repo: Path, paths: list[str]) -> tuple[Path | None, str]:
++    """Resolve a harness's build root without electing an unrelated sibling."""
++    repo = repo.resolve()
++    roots = [root for root in build_roots(repo) if (root / "foundry.toml").is_file()]
++    if len(roots) == 1:
++        return roots[0], ""
++    selected = set()
++    for raw in paths:
++        if not raw:
++            continue
++        path = (repo / raw).resolve()
++        owners = [root for root in roots if path.is_relative_to(root)]
++        if owners:
++            selected.add(max(owners, key=lambda root: len(root.parts)))
++    if len(selected) == 1:
++        return next(iter(selected)), ""
++    if roots:
++        return None, "harness paths do not identify one Foundry build root: " + ", ".join(
++            str(root.relative_to(repo)) for root in roots)
++    return None, "no Foundry project build root was discovered"
+--- a/src/audit_core/cli.py
++++ b/src/audit_core/cli.py
+@@ -93,7 +93,11 @@
+                 sys.exit(_explicit_load_failure(p, label, "no such file"))
+             continue
+         try:
+-            data = json.loads(p.read_text())
++            raw = p.read_text()
++            data = json.loads(raw)
++            from audit_core.artifact_provenance import observe_read
++
++            observe_read(p, raw)
+         except (json.JSONDecodeError, OSError) as exc:
+             if strict:
+                 sys.exit(_explicit_load_failure(p, label, str(exc)))
+@@ -350,13 +354,15 @@
+     # because three separate modules made that mistake independently. (#3521)
+     data = stamp_scope_violations(data, scope_beside(path))
+     path.parent.mkdir(parents=True, exist_ok=True)
+-    path.write_text(json.dumps(data, indent=2))
++    from audit_core.artifact_io import atomic_write_text
++
++    atomic_write_text(path, json.dumps(data, indent=2))
+     if not quiet:
+         print(json.dumps(data, indent=2))
+     if markdown:
+         md = _render_md(path.name, data)
+         if md:
+-            path.with_suffix(".md").write_text(md + "\n")
++            atomic_write_text(path.with_suffix(".md"), md + "\n")
+ 
+ 
+ def _today_iso() -> str:
+@@ -721,6 +727,7 @@
+                 evidence=args.rerun_evidence or "",
+                 files_changed=_split(args.file_changed),
+                 regression_test=args.regression_test or "",
++                repair_status=getattr(args, "repair_status", "") or "",
+             )
+         except (IndexError, ValueError) as exc:
+             sys.exit(f"error: {exc}")
+@@ -745,6 +752,7 @@
+         symptom=args.symptom,
+         diagnosis=args.diagnosis,
+         verdict=args.verdict,
++        repairStatus=getattr(args, "repair_status", "") or "",
+         filesChanged=changed,
+         regressionTest=args.regression_test or "",
+         rerun=args.rerun,
+@@ -3187,6 +3195,7 @@
+     )
+     result = run_review_allocation(
+         threat_model or None,
++        scope=_load_json(None, output_dir / "p0_scoping" / "scope.json", None, "scope.json"),
+         budget_hours=getattr(args, "budget_hours", 40),
+         triage=triage or None,
+         expected_policies=expected_policies or None,
+@@ -5594,6 +5603,7 @@
+         # (#2340)
+         output_dir=p5_dir,
+         skip_tools=args.skip_tools,
++        generate_only=getattr(args, "generate_only", False),
+     )
+ 
+     tr_path = p5_dir / "test-results.json"
+@@ -8092,6 +8102,8 @@
+         p4,
+         lane_shard=lane_shard,
+         lane=args.lane,
++        discoveryId=getattr(args, "discovery_id", None),
++        briefId=getattr(args, "brief_id", None),
+         status=args.status,
+         severity=args.severity,
+         title=args.title,
+@@ -9183,6 +9195,9 @@
+         choices=sorted(_TOOL_DEFECT_VERDICTS),
+         help="What the investigation concluded. Only framework-defect may "
+              "carry a code change")
++    p_tdefect.add_argument("--repair-status", default="",
++                          choices=["reported", "deferred", "fixed"],
++                          help="Repair state, separate from the defect diagnosis")
+     p_tdefect.add_argument(
+         "--file-changed", action="append", default=[], metavar="PATH",
+         help="Source file the fix touched; repeatable or comma-separated")
+@@ -11621,7 +11636,9 @@
+     p_hc.add_argument("repo", type=Path, help="Path to the target repository")
+     p_hc.add_argument("--invariants", type=Path, default=None)
+     p_hc.add_argument("--target", type=str, default=None, help="Target contract name")
+-    p_hc.add_argument("--skip-tools", action="store_true", help="Do not invoke halmos")
++    p_hc.add_argument("--skip-tools", action="store_true", help="Skip harness generation and execution")
++    p_hc.add_argument("--generate-only", action="store_true",
++                      help="Prepare the harness without executing Halmos")
+     p_hc.add_argument(
+         "--force", action="store_true",
+         help="Run halmos even when Certora already delivered a verdict. Halmos "
+@@ -13095,6 +13112,10 @@
+     p_af.add_argument("--file", type=str, default=None)
+     p_af.add_argument("--line", type=int, default=None)
+     p_af.add_argument("--lane", type=str, default=None)
++    p_af.add_argument("--discovery-id", default=None,
++                      help="Origin of the independent investigation; reuse for copied findings")
++    p_af.add_argument("--brief-id", default=None,
++                      help="Shared brief identity; findings from one brief do not corroborate independently")
+     p_af.add_argument("--status", type=str, default=None)
+     p_af.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
+     # The int is intentional (models.Finding.attackObjective, and the
+@@ -13744,8 +13765,14 @@
+     # One command per process here, but the reset keeps the recorder honest when
+     # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
+     reset_decisions()
+-    args.func(args)
+-    _record_phase_run(args, gate_output)
++    from audit_core.artifact_provenance import begin_run, end_run
++
++    begin_run(str(args.command))
++    try:
++        args.func(args)
++        _record_phase_run(args, gate_output)
++    finally:
++        end_run()
+ 
+ 
+ if __name__ == "__main__":
+--- a/src/audit_core/mcp_server.py
++++ b/src/audit_core/mcp_server.py
+@@ -107,7 +107,11 @@
+     """
+     if path.exists():
+         try:
+-            data = json.loads(path.read_text())
++            raw = path.read_text()
++            data = json.loads(raw)
++            from audit_core.artifact_provenance import observe_read
++
++            observe_read(path, raw)
+         except (json.JSONDecodeError, OSError):
+             return {}
+         if isinstance(data, dict):
+@@ -480,7 +484,9 @@
+     # No artifact may point at a path the engagement excluded. (#3521)
+     data = stamp_scope_violations(data, scope_beside(path))
+     path.parent.mkdir(parents=True, exist_ok=True)
+-    path.write_text(json.dumps(data, indent=2) + "\n")
++    from audit_core.artifact_io import atomic_write_text
++
++    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
+     # The FILE keeps every lane's verdict; the RETURN is scoped to the caller's
+     # own, so no tool reports a skip it never earned. (#3597)
+     view = _own_lane_view(data, own_tool) if own_tool else data
+@@ -2110,6 +2116,7 @@
+     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+     result = run_review_allocation(
+         tm or None, budget_hours=budget_hours, triage=triage or None,
++        scope=_upstream(o, "p0_scoping", "scope.json"),
+         expected_policies=expected_policies or None,
+         fingerprint=fingerprint or None)
+     return await _write_and_return(
+@@ -4228,6 +4235,8 @@
+     file: str | None = None,
+     line: int | None = None,
+     lane: str | None = None,
++    discoveryId: str | None = None,
++    briefId: str | None = None,
+     status: str | None = None,
+     riskCluster: str | None = None,
+     attackObjective: int | None = None,
+@@ -4266,6 +4275,8 @@
+         p4,
+         lane_shard=lane_shard,
+         lane=lane,
++        discoveryId=discoveryId,
++        briefId=briefId,
+         status=status,
+         severity=severity,
+         title=title,
+@@ -5313,6 +5324,7 @@
+     target: str | None = None,
+     skip_tools: bool = False,
+     force: bool = False,
++    generate_only: bool = False,
+     ctx: Context | None = None,
+ ) -> dict:
+     """Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
+@@ -5321,6 +5333,7 @@
+     symbolic input) under test/audit-core/, runs halmos, and folds any
+     counterexamples into violations and proved functions into provenProperties in
+     test-results.json. Degrades gracefully when halmos is absent.
++    skip_tools skips generation and execution; generate_only prepares without running.
+ 
+     Halmos is the FALLBACK prover. It duplicates much of Certora's coverage at a
+     much higher wall-clock cost, so it is held back until Certora fails to
+@@ -5343,6 +5356,7 @@
+         # actionable. (#2340)
+         output_dir=p5, skip_tools=skip_tools,
+         respect_primary=not force,
++        generate_only=generate_only,
+     )
+     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+     tr = fold_into_test_results(existing_tr or None, result)
+@@ -9303,6 +9317,7 @@
+     phase: str = "",
+     verdict: str = "framework-defect",
+     files_changed: str = "",
++    repair_status: str = "",
+     regression_test: str = "",
+     rerun: str = "not-rerun",
+     rerun_via: str = "",
+@@ -9383,6 +9398,7 @@
+                 evidence=rerun_evidence,
+                 files_changed=_split(files_changed),
+                 regression_test=regression_test,
++                repair_status=repair_status,
+             )
+         except (IndexError, ValueError) as exc:
+             return {"error": str(exc)}
+@@ -9407,6 +9423,7 @@
+         symptom=symptom,
+         diagnosis=diagnosis,
+         verdict=verdict,
++        repairStatus=repair_status,
+         filesChanged=_split(files_changed),
+         regressionTest=regression_test,
+         rerun=rerun,
+@@ -9950,6 +9967,7 @@
+         from audit_core.phase_closure import reset_decisions
+ 
+         reset_decisions()
++        from audit_core.artifact_provenance import begin_run, end_run
+ 
+         # THIS SESSION'S phase decides, and the registry only decides where to
+         # dispatch from. The order used to be the other way round -- present in
+@@ -9971,19 +9989,23 @@
+             else mcp_phases.active_tool_names(_GROUP_MAP, groups)
+         )
+         if name in permitted:
+-            if tm.get_tool(name) is not None:
+-                result = await original(
+-                    name, arguments, context=context,
+-                    convert_result=convert_result)
+-            else:
+-                # Entitled but not advertised (a startup `--phase` narrower than
+-                # this session's). Dispatch from the snapshot so cross-session
+-                # state cannot deny a call this session may make.
+-                result = await _ALL_TOOLS[name].run(
+-                    arguments, context=context, convert_result=convert_result,
+-                )
+-            _record_phase_run(name, arguments, result)
+-            return result
++            begin_run(name)
++            try:
++                if tm.get_tool(name) is not None:
++                    result = await original(
++                        name, arguments, context=context,
++                        convert_result=convert_result)
++                else:
++                    # Entitled but not advertised (a startup `--phase` narrower than
++                    # this session's). Dispatch from the snapshot so cross-session
++                    # state cannot deny a call this session may make.
++                    result = await _ALL_TOOLS[name].run(
++                        arguments, context=context, convert_result=convert_result,
++                    )
++                _record_phase_run(name, arguments, result)
++                return result
++            finally:
++                end_run()
+         # Not permitted. A tool absent from `_ALL_TOOLS` entirely is not a
+         # gating question at all -- hand it back to the original dispatcher so
+         # an unknown name still reports as unknown.
+--- a/src/audit_core/models.py
++++ b/src/audit_core/models.py
+@@ -2343,6 +2343,7 @@
+ class ReviewQueueEntry:
+     priority: int = 0
+     entryPoint: str = ""
++    file: str = ""
+     callChain: list[str] = field(default_factory=list)
+     stateVarsReadWritten: list[str] = field(default_factory=list)
+     externalCalls: list[str] = field(default_factory=list)
+@@ -7399,6 +7400,8 @@
+ class Finding:
+     id: str = ""
+     lane: str = ""
++    discoveryId: str = ""
++    briefId: str = ""
+     status: str = ""
+     severity: str = ""
+     title: str = ""
+--- a/src/audit_core/phase_closure.py
++++ b/src/audit_core/phase_closure.py
+@@ -1003,6 +1003,8 @@
+     open_tools: tuple[str, ...] = ()
+     degraded: tuple[str, ...] = ()
+     skipped: tuple[str, ...] = ()
++    errored: tuple[str, ...] = ()
++    attempted: int = 0
+     #: Accounted tools that ran and DECIDED NOTHING — the coverage fact the four
+     #: statuses cannot carry. Reported, never gating. (#3697)
+     undecided: tuple[str, ...] = ()
+@@ -1036,6 +1038,9 @@
+             "open": list(self.open_tools),
+             "degraded": list(self.degraded),
+             "skipped": list(self.skipped),
++            "errored": list(self.errored),
++            "attempted": self.attempted,
++            "neverRun": [t for t in self.open_tools if t not in self.errored],
+             # "accounted for" and "decided something" are different claims, and
+             # only the first was ever reported. (#3697)
+             "undecided": list(self.undecided),
+@@ -1106,7 +1111,11 @@
+         )),
+         specialists=_specialist_closure(data, phase),
+         properties=_property_closure(data) if phase == PROPERTY_PHASE else {},
+-        started=bool(accounted),
++        errored=tuple(sorted(t for t in expected
++                             if isinstance(runs.get(t), dict)
++                             and runs[t].get("status") == ERRORED)),
++        attempted=len(expected & set(runs)),
++        started=bool(accounted or expected & set(runs)),
+     )
+ 
+ 
+--- a/src/audit_core/phase_inputs.py
++++ b/src/audit_core/phase_inputs.py
+@@ -870,6 +870,7 @@
+         cli_handler="_cmd_review_allocation",
+         mcp_tool="review_allocation",
+         artifacts=(
++            Artifact("scope", "p0_scoping", "scope.json", produced_by="scope-recon"),
+             Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                      required=True, produced_by="review-planning"),
+             Artifact("triage", "p3_automated_triage", "triage.json",
+--- a/src/audit_core/runner.py
++++ b/src/audit_core/runner.py
+@@ -450,6 +450,7 @@
+     memory_mb: int | None = None,
+     max_procs: int | None = None,
+     max_file_mb: int | None = None,
++    input_text: str | None = None,
+ ) -> subprocess.CompletedProcess:
+     """Run a subprocess, capture output, never raise on non-zero exit or timeout.
+ 
+@@ -519,6 +520,9 @@
+         spawn["start_new_session"] = True
+         if mem or procs or fsize:
+             spawn["preexec_fn"] = _resource_guard(mem, procs, fsize)
++
++    if input_text is not None:
++        spawn["input"] = input_text
+ 
+     try:
+         proc = subprocess.run(
+--- a/src/audit_core/sol_scope.py
++++ b/src/audit_core/sol_scope.py
+@@ -337,6 +337,18 @@
+     dot = text.rfind(".")
+     return dot != -1 and text[dot:].lower() in _SOURCE_SUFFIXES
+ 
++
++
++def scope_names_paths(entries: object) -> bool:
++    """Retain a directory's trailing slash as evidence it names a path.
++
++    Matching normalizes ``src/`` to ``src``. Classification must happen before
++    that normalization or an explicit directory allowlist becomes prose.
++    """
++    if not isinstance(entries, (list, tuple)):
++        return False
++    return any(names_a_path(str(entry).strip().replace("\\", "/").split()[0])
++               for entry in entries if str(entry or "").strip())
+ 
+ def path_matches_scope_entry(needle: str, path: str) -> bool:
+     """Whether *path* IS *needle*, or lies under it -- on segment boundaries.
+@@ -438,7 +450,7 @@
+     # scope whose `inScope` is prose ("all contracts in the repo") yields no
+     # needles, and dropping everything would be worse than the leak. (#3723)
+     in_scope = scope_path_needles((scope or {}).get("inScope"))
+-    if (any(names_a_path(n) for n in in_scope)
++    if (scope_names_paths((scope or {}).get("inScope"))
+             and not any(path_matches_scope_entry(n, rel_posix) for n in in_scope)):
+         return "not listed in scope.inScope"
+     return ""
+@@ -524,7 +536,6 @@
+     # selector's rule and the finding filter's rule were written twice and
+     # disagreed, and only the selector had the "not listed in inScope" case.
+     # (#3723)
+-    in_scope: list[str] = scope_path_needles(scope.get("inScope"))
+     out_scope: list[str] = scope_path_needles(scope.get("outOfScope"))
+     sel = SolSelection()
+     for p in sorted(repo.rglob("*.sol")):
+@@ -558,7 +569,7 @@
+                 and not scope_excepts_path(scope.get("outOfScope"), rel_posix)):
+             sel.excluded[rel] = "listed in scope.outOfScope"
+             continue
+-        if any(names_a_path(entry) for entry in in_scope) and not explicit:
++        if scope_names_paths(scope.get("inScope")) and not explicit:
+             sel.excluded[rel] = "not listed in scope.inScope"
+             continue
+         sel.files.append(rel)
+@@ -569,6 +580,24 @@
+ def in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
+     """Just the kept files — the drop-in shape the p5 scanners used. (#2318)"""
+     return select_sol_sources(repo, scope).files
++
++
++def review_scope_reason(entry: dict, scope: dict | None) -> str:
++    """Apply the source predicate to paths carried by any review-queue intake.
++
++    Semantic-only labels have no file to judge; do not invent an exclusion.
++    Producers must retain source paths when they have them.
++    """
++    if not scope or not (scope.get("inScope") or scope.get("outOfScope")):
++        return ""
++    for key in ("file", "path", "sourcePath", "entryPoint", "target"):
++        value = str(entry.get(key) or "")
++        match = re.search(r"([\w@./-]+\.sol)(?=$|[:#\s])", value)
++        if match:
++            reason = out_of_scope_finding(match.group(1), scope)
++            if reason:
++                return reason
++    return ""
+ 
+ 
+ def rebase_scope_to_repo(scope: dict | None, repo: Path) -> dict:
+--- /dev/null
++++ b/src/audit_core/solidity_references.py
+@@ -0,0 +1,73 @@
++"""Pure resolution of explicit Solidity storage-pointer bindings.
++
++Consumers supply one callable body, never a whole repository. Only initialized
++``storage`` references are aliases; memory copies and unresolved calls are not.
++"""
++
++from __future__ import annotations
++
++import re
++
++from audit_core.phases.p3_automated_triage._solparse import strip_noncode
++
++_BINDING = re.compile(r"\bstorage\s+(\w+)\s*=\s*([^;]+);")
++_PATH = re.compile(r"[A-Za-z_]\w*(?:\s*\[[^;{}]*?\]|\s*\.\s*\w+)*")
++
++
++def storage_references(body: str, position: int | None = None) -> dict[str, str]:
++    """Return visible storage aliases and their backing paths at *position*.
++
++    With no position, return only bindings unambiguous throughout the body,
++    suitable for conservative whole-function effect summaries. Aliases of
++    aliases resolve in declaration order. Rebinding makes a summary ambiguous.
++    """
++    text = strip_noncode(body)
++    end = len(text) if position is None else position
++    text = text[:end]
++    active: list[int] = []
++    scopes: dict[int, tuple[int, ...]] = {}
++    bindings = list(_BINDING.finditer(text))
++    offsets = {m.start() for m in bindings}
++    for i, char in enumerate(text):
++        if i in offsets:
++            scopes[i] = tuple(active)
++        if char == "{":
++            active.append(i)
++        elif char == "}" and active:
++            active.pop()
++    visible = tuple(active)
++    aliases: dict[str, str] = {}
++    ambiguous: set[str] = set()
++    for match in bindings:
++        scope = scopes.get(match.start(), ())
++        if position is not None and visible[:len(scope)] != scope:
++            continue
++        alias, path = match.groups()
++        path = path.strip()
++        if not _PATH.fullmatch(path):
++            ambiguous.add(alias)
++            continue
++        path = re.sub(r"\s+", "", path)
++        base = re.match(r"\w+", path)
++        assert base is not None
++        name = base.group()
++        if name in ambiguous:
++            ambiguous.add(alias)
++            continue
++        path = aliases.get(name, name) + path[len(name):]
++        if alias in aliases and aliases[alias] != path:
++            ambiguous.add(alias)
++        aliases[alias] = path
++        if re.search(rf"\b{re.escape(alias)}\s*=(?!=)", text[match.end():]):
++            ambiguous.add(alias)
++    return {name: path for name, path in aliases.items() if name not in ambiguous}
++
++
++def storage_alias_bases(body: str, state: set[str]) -> dict[str, str]:
++    """Unambiguous alias-to-state names, preserving Solidity's case sensitivity."""
++    out = {}
++    for alias, path in storage_references(body).items():
++        base = re.match(r"\w+", path)
++        if base and base.group() in state:
++            out[alias] = base.group()
++    return out
+--- a/src/audit_core/tool_defects.py
++++ b/src/audit_core/tool_defects.py
+@@ -97,9 +97,11 @@
+     #: The root cause in audit-core's own source, named concretely.
+     diagnosis: str = ""
+     verdict: str = "framework-defect"
++    #: Diagnosis and repair are separate: a confirmed bug may be deferred.
++    #: Empty preserves legacy inference from filesChanged.
++    repairStatus: str = ""
+     #: Source files changed by the fix. Empty for every verdict but
+-    #: `framework-defect` — and an empty list on THAT verdict is a
+-    #: contradiction `validate` reports.
++    #: `framework-defect`. An empty list denotes a reported/deferred repair.
+     filesChanged: list[str] = field(default_factory=list)
+     #: The test that now pins the corrected behaviour. A fix with no regression
+     #: test is a fix that will be undone by the next refactor.
+@@ -138,6 +140,7 @@
+             "symptom": self.symptom,
+             "diagnosis": self.diagnosis,
+             "verdict": self.verdict,
++            "repairStatus": self.repairStatus or ("fixed" if self.filesChanged else "reported"),
+             "filesChanged": list(self.filesChanged),
+             "regressionTest": self.regressionTest,
+             "rerun": self.rerun,
+@@ -290,7 +293,7 @@
+ #: that could rewrite it would let a run edit its own history. The re-run
+ #: outcome is the one thing that is genuinely not known yet at the moment the
+ #: row is written. (#3689)
+-_UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence")
++_UPDATABLE = ("rerun", "rerunVia", "rerunAt", "rerunEvidence", "repairStatus")
+ 
+ #: Fields an update may FILL when they are empty, and may never overwrite. They
+ #: are evidence like the rest, so rewriting one is still forbidden -- but a row
+@@ -333,6 +336,7 @@
+     evidence: str = "",
+     files_changed: Sequence[str] = (),
+     regression_test: str = "",
++    repair_status: str = "",
+ ) -> dict:
+     """Close out row *index*'s re-run in place. Returns the updated row.
+ 
+@@ -380,6 +384,8 @@
+     if rerun not in RERUN_STATES:
+         raise ValueError(
+             f"unknown rerun state {rerun!r}. Accepted: {', '.join(sorted(RERUN_STATES))}")
++    if repair_status and repair_status not in {"reported", "deferred", "fixed"}:
++        raise ValueError(f"unknown repair status {repair_status!r}")
+ 
+     path = defects_path(output_dir)
+     with artifact_lock(path):
+@@ -393,6 +399,14 @@
+         row = dict(rows[index])
+         _fill(row, index, "filesChanged", [str(f) for f in files_changed or ()])
+         _fill(row, index, "regressionTest", regression_test)
++        if repair_status:
++            if row.get("filesChanged") and repair_status != "fixed":
++                raise ValueError("a recorded source repair cannot be reset to reported/deferred")
++            if repair_status == "fixed" and not row.get("filesChanged"):
++                raise ValueError("a fixed repair must identify its changed source files")
++            row["repairStatus"] = repair_status
++        if row.get("filesChanged"):
++            row["repairStatus"] = "fixed"
+         row["rerun"] = rerun
+         if rerun_via:
+             row["rerunVia"] = rerun_via
+@@ -424,7 +438,20 @@
+     changed, a non-defect verdict that changed files anyway, and any verdict
+     or rerun state outside the vocabulary.
+     """
+-    out: list[tuple[str, str]] = []
++    from datetime import datetime
++
++    from audit_core.artifact_provenance import (
++        dependency_graph,
++        invalidation_closure,
++        stale_receipts,
++    )
++
++    root = Path(output_dir).resolve()
++    out: list[tuple[str, str]] = [
++        ("error", f"{rel}: stale artifact: {reason}")
++        for rel, reason in stale_receipts(root).items()
++    ]
++    graph = dependency_graph()
+     for i, row in enumerate(load_defects(output_dir).get("defects") or []):
+         if not isinstance(row, dict):
+             continue
+@@ -441,7 +468,10 @@
+                                  f"Accepted: {', '.join(sorted(RERUN_STATES))}"))
+ 
+         if verdict == "framework-defect":
+-            if not changed:
++            repair = str(row.get("repairStatus") or ("fixed" if changed else "reported"))
++            if repair not in {"reported", "deferred", "fixed"}:
++                out.append(("error", f"{where}: unknown repair status {repair!r}"))
++            if not changed and (repair == "fixed" or rerun == "clean"):
+                 out.append((
+                     "error",
+                     f"{where}: recorded as a framework defect but changed no "
+@@ -449,13 +479,16 @@
+                     f"is wrong and this is a target-property / unreproducible "
+                     f"report",
+                 ))
+-            if not str(row.get("regressionTest") or "").strip():
++            if repair in {"reported", "deferred"}:
++                out.append(("warning", f"{where}: confirmed framework defect; repair "
++                            f"is {repair}. Affected coverage remains unresolved"))
++            if changed and not str(row.get("regressionTest") or "").strip():
+                 out.append((
+                     "warning",
+                     f"{where}: fixed with no regression test named. The next "
+                     f"refactor will undo it and nothing will notice",
+                 ))
+-            if rerun == "not-rerun":
++            if rerun == "not-rerun" and (repair == "fixed" or changed):
+                 out.append((
+                     "error",
+                     f"{where}: the tool was fixed and never re-run, so its "
+@@ -488,15 +521,29 @@
+                     f"Restart it before the next MCP call, or later phases run "
+                     f"on code this repo no longer contains",
+                 ))
+-            for art in (row.get("artifactsInvalidated") or []):
+-                p = Path(output_dir) / str(art)
+-                if p.exists():
++            seeds = [str(a) for a in row.get("artifactsInvalidated") or []]
++            # Downstream files that already exist also consumed the bad data.
++            # Do not require optional products that were never generated.
++            affected = invalidation_closure(seeds, graph)
++            for art in sorted(affected):
++                p = root / art
++                if not p.is_file():
++                    if art in seeds:
++                        out.append(("warning", f"{where}: {art} was invalidated "
++                                    "and is not on disk. Regenerate it"))
+                     continue
+-                out.append((
+-                    "warning",
+-                    f"{where}: {art} was invalidated by the fix and is not on "
+-                    f"disk. Regenerate it, or say why the run does not need it",
+-                ))
++                stamp = str(row.get("at") or "")
++                try:
++                    timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
++                    threshold = timestamp.timestamp()
++                except (ValueError, OverflowError):
++                    out.append(("warning", f"{where}: freshness of {art} is "
++                                "unverified: no valid invalidation timestamp"))
++                    continue
++                if p.stat().st_mtime < threshold:
++                    out.append(("error", f"{where}: {art} is stale: it predates "
++                                "the defect/invalidation record; regenerate it "
++                                "and its downstream artifacts"))
+         elif changed:
+             out.append((
+                 "error",
+@@ -517,9 +564,16 @@
+     """
+     rows = [r for r in (load_defects(output_dir).get("defects") or [])
+             if isinstance(r, dict)]
+-    fixed = [r for r in rows if r.get("verdict") == "framework-defect"]
++    defects = [r for r in rows if r.get("verdict") == "framework-defect"]
++    fixed = [r for r in defects if r.get("filesChanged")]
++    pending = [r for r in defects if not r.get("filesChanged")]
++    pending_note = (
++        f"{len(pending)} confirmed framework defect(s) remain reported or deferred "
++        f"({', '.join(sorted({str(r.get('tool') or '?') for r in pending}))}); "
++        "their affected coverage is unresolved. "
++    ) if pending else ""
+     if not fixed:
+-        return ""
++        return pending_note + "See tool-defects.json" if pending else ""
+     tools = sorted({str(r.get("tool") or "?") for r in fixed})
+     revs = sorted({str(r.get("revBefore") or "") for r in fixed} |
+                   {str(r.get("revAfter") or "") for r in fixed} - {""})
+@@ -536,4 +590,4 @@
+             f". {len(stale)} of them was not re-run clean, so that tool's "
+             f"output is still the one the defect produced"
+         )
+-    return note + ". See tool-defects.json"
++    return pending_note + note + ". See tool-defects.json"
+--- a/src/audit_core/logic/typed_ir.py
++++ b/src/audit_core/logic/typed_ir.py
+@@ -97,7 +97,8 @@
+         return delta
+ 
+ 
+-_EXTCALL_RE = re.compile(r"\.call\s*[({]|\.delegatecall|\.staticcall")
++_EXTCALL_RE = re.compile(
++    r"\.call\s*[({]|\.delegatecall|\.function(?:Delegate)?Call(?:WithValue)?\s*\(")
+ _TRANSFER_RE = re.compile(r"\.transfer\s*\(|\.send\s*\(|safeTransfer(?:From)?\s*\(")
+ _REVERT_RE = re.compile(r"\brequire\s*\(|\brevert\b|\bassert\s*\(")
+ # A resource op rides on a *state write* only: `_MINT_RE` / `_BURN_RE` are read
+@@ -198,5 +199,5 @@
+         if not line or line in ("{", "}"):
+             continue
+         effect, resource = _classify(line, state_vars)
+-        instrs.append(Instr(effect, line[:120], base_line + i, resource))
++        instrs.append(Instr(effect, line, base_line + i, resource))
+     return TypedFunction(fn.name, tuple(instrs))
+--- a/src/audit_core/phases/p2_threat_modeling/review_planning.py
++++ b/src/audit_core/phases/p2_threat_modeling/review_planning.py
+@@ -10,10 +10,12 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import asdict
+ from pathlib import Path
+ 
+ from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
+ from audit_core.runner import log, run, save_raw, which
++from audit_core.sol_scope import review_scope_reason
+ 
+ PHASE = "2.2"
+ 
+@@ -140,6 +142,7 @@
+         if target:
+             entries.append({
+                 "entryPoint": target,
++                "file": item.get("file") or item.get("path") or "",
+                 "rationale": item.get("rationale", ""),
+                 "accessControl": item.get("priority", ""),
+             })
+@@ -162,6 +165,7 @@
+             if entry_point:
+                 entries.append({
+                     "entryPoint": entry_point,
++                    "file": sf.get("file") or sf.get("sourcePath") or sf.get("path") or "",
+                     "rationale": "structural fingerprint",
+                     "accessControl": "",
+                     # A boundary known only by its 4-byte selector carries no
+@@ -187,6 +191,7 @@
+             if name and mutability not in ("view", "pure"):
+                 entries.append({
+                     "entryPoint": name,
++                    "file": af.get("file") or af.get("sourcePath") or af.get("path") or "",
+                     "rationale": f"ABI entry ({mutability})",
+                     "accessControl": "",
+                 })
+@@ -227,13 +232,7 @@
+     out_scope = [s for s in (scope.get("outOfScope") or []) if isinstance(s, str) and s]
+     if not in_scope and not out_scope:
+         return list(paths), ""
+-    kept: list[str] = []
+-    for p in paths:
+-        if any(o in p for o in out_scope):
+-            continue
+-        if in_scope and not any(s in p for s in in_scope):
+-            continue
+-        kept.append(p)
++    kept = [p for p in paths if not review_scope_reason({"path": p}, scope)]
+     dropped = len(paths) - len(kept)
+     note = (
+         f"scope.json applied: {len(kept)} of {len(paths)} untested path(s) in "
+@@ -270,6 +269,7 @@
+             priority=priority,
+             entryPoint=name,
+             accessControl=ep.get("accessControl", ""),
++            file=str(ep.get("file") or ""),
+         ))
+ 
+     # Untested paths get elevated priority and an "untested" label. If the path
+@@ -599,7 +599,8 @@
+     """
+     _log("starting review planning and prioritization")
+ 
+-    entry_points = _extract_entry_points(attack_surface, fingerprint)
++    entry_points = [ep for ep in _extract_entry_points(attack_surface, fingerprint)
++                    if not review_scope_reason(ep, scope)]
+     untested, scope_note = _scope_filter_paths(
+         _extract_untested_paths(attack_surface), scope,
+     )
+@@ -622,6 +623,15 @@
+                 review_queue.append(de)
+                 existing_eps.add(de.entryPoint)
+         review_queue.sort(key=lambda e: e.priority)
++
++    # Filter every intake before complexity work, trace creation and budgeting.
++    before_scope = len(review_queue)
++    review_queue = [entry for entry in review_queue
++                    if not review_scope_reason(asdict(entry), scope)]
++    if len(review_queue) != before_scope:
++        scope_note = (scope_note + "; " if scope_note else "") + (
++            f"excluded {before_scope - len(review_queue)} out-of-scope queue entries")
++
+ 
+     trace_specs = _generate_trace_specs(entry_points, actors)
+ 
+--- a/src/audit_core/phases/p2_threat_modeling/review_allocation.py
++++ b/src/audit_core/phases/p2_threat_modeling/review_allocation.py
+@@ -346,6 +346,7 @@
+     threat_model: dict | None,
+     *,
+     budget_hours: int = DEFAULT_BUDGET_HOURS,
++    scope: dict | None = None,
+     triage: dict | None = None,
+     expected_policies: dict | None = None,
+     fingerprint: dict | None = None,
+@@ -360,7 +361,10 @@
+     account-abstraction lanes reachable; both optional, and their absence narrows
+     the routing rather than failing it. (#3413)
+     """
+-    queue = _rows(threat_model, "reviewQueue")
++    from audit_core.sol_scope import review_scope_reason
++
++    queue = [entry for entry in _rows(threat_model, "reviewQueue")
++             if not review_scope_reason(entry, scope)]
+     if not queue:
+         reason = (
+             "threat-model.json is absent. Run review-planning first; its review "
+@@ -575,6 +579,7 @@
+     threat_model: dict | None = None,
+     *,
+     budget_hours: int = DEFAULT_BUDGET_HOURS,
++    scope: dict | None = None,
+     triage: dict | None = None,
+     expected_policies: dict | None = None,
+     fingerprint: dict | None = None,
+@@ -583,7 +588,7 @@
+     """Allocate the review budget and write ``review-allocation.json``. The shell."""
+     _log(f"allocating {budget_hours} reviewer-hour(s) across the review queue")
+     result = build_allocation(
+-        threat_model, budget_hours=budget_hours, triage=triage,
++        threat_model, budget_hours=budget_hours, triage=triage, scope=scope,
+         expected_policies=expected_policies, fingerprint=fingerprint,
+     )
+     if result.status == "skipped":
+--- a/src/audit_core/phases/p3_automated_triage/dos_scan.py
++++ b/src/audit_core/phases/p3_automated_triage/dos_scan.py
+@@ -11,6 +11,8 @@
+ 
+ import re
+ from dataclasses import dataclass
++
++from audit_core.solidity_references import storage_references
+ 
+ from ._solparse import line_of as _line_of
+ from ._solparse import strip_noncode
+@@ -133,18 +135,31 @@
+ 
+         for _kw, header, bs, _be, line in loops:
+             snippet, arr = "", ""
++            span = _enclosing(fspans, bs)
++            prefix = text[span[0]:bs] if span else ""
++            aliases = storage_references(prefix, len(prefix))
++            # The explicit dynamic-array storage type proves this is a state
++            # reference even when the backing array is a struct member.
++            array_aliases = set(re.findall(
++                r"\[\s*\]\s+storage\s+(\w+)\s*=", prefix)) & aliases.keys()
++            array_names = state_arrays | array_aliases
+             for name in _LENGTH_REF_RE.findall(header):
+-                if name in state_arrays:
+-                    snippet, arr = f"{name}.length", name
++                if name in array_names:
++                    snippet, arr = f"{name}.length", aliases.get(name, name)
+                     break
+             if not arr:
+                 # The loop is bounded by a local that cached a state array's
+                 # length earlier in the same function. (#1065)
+                 span = _enclosing(fspans, bs)
+                 words = {w.group(0) for w in _WORD_RE.finditer(header)}
+-                for pos, local, array in len_caches:
++                scoped_caches = len_caches + [
++                    (span[0] + m.start(), m.group(1), m.group(2))
++                    for m in _LEN_CACHE_RE.finditer(prefix)
++                    if span and m.group(2) in array_aliases
++                ]
++                for pos, local, array in scoped_caches:
+                     if local in words and span and span[0] <= pos < bs:
+-                        snippet, arr = f"{local} (cached {array}.length)", array
++                        snippet, arr = f"{local} (cached {array}.length)", aliases.get(array, array)
+                         break
+             if arr:
+                 issues.append(DosIssue(
+--- a/src/audit_core/phases/p3_automated_triage/effect_scan.py
++++ b/src/audit_core/phases/p3_automated_triage/effect_scan.py
+@@ -44,7 +44,7 @@
+ #: A member call on a state variable: `token.approve(...)`. External iff the
+ #: receiver's declared type is not elementary — a struct has no methods, and a
+ #: `using X for uint256` library call has an elementary receiver.
+-_MEMBER_CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s*\(")
++_MEMBER_CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(")
+ 
+ _ELEMENTARY_RE = re.compile(
+     r"^(?:u?int\d*|bool|address(?:\s+payable)?|bytes\d*|string|mapping\b)")
+@@ -155,6 +155,8 @@
+     name: str, lowered: dict[str, TypedFunction], receivers: frozenset[str],
+     viewy: frozenset[str], seen: frozenset[str], depth: int = 0,
+     static: bool = False, hooks: dict[str, tuple[str, ...]] | None = None,
++    readonly: dict[str, frozenset[tuple[str, str]]] | None = None,
++    local_receivers: dict[str, frozenset[str]] | None = None,
+ ) -> tuple[Instr, ...]:
+     """*name*'s instructions with its callees' instructions spliced in.
+ 
+@@ -183,8 +185,11 @@
+         # is evaluated before the enclosing statement's assignment completes.
+         # `price = oracle.latestRoundData();` is a call followed by a write,
+         # and `_classify` collapsed the whole statement to one SWRITE.
++        active_receivers = receivers | (local_receivers or {}).get(name, frozenset())
++        safe_calls = (readonly or {}).get(name, frozenset())
+         if not static and any(
+-                recv in receivers for recv in _MEMBER_CALL_RE.findall(instr.text)):
++                recv in active_receivers and (recv, method) not in safe_calls
++                for recv, method in _MEMBER_CALL_RE.findall(instr.text)):
+             out.append(Instr(Effect.EXTCALL, instr.text, instr.line))
+         if static and instr.effect in (Effect.EXTCALL, Effect.TRANSFER):
+             out.append(Instr(Effect.SREAD, instr.text, instr.line))
+@@ -201,7 +206,8 @@
+                 if target in lowered and target not in seen:
+                     out.extend(_inline(
+                         target, lowered, receivers, viewy, seen | {target},
+-                        depth + 1, static or target in viewy, hooks))
++                        depth + 1, static or target in viewy, hooks,
++                        readonly, local_receivers))
+     return tuple(out)
+ 
+ 
+@@ -228,10 +234,42 @@
+ def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolation]:
+     """Flag functions whose effect signature has an unguarded extcall-before-write."""
+     out: list[EffectViolation] = []
+-    for unit in parse_sources(sources):
++    units = list(parse_sources(sources))
++    declarations: dict[str, list[ContractNode]] = {}
++    for unit in units:
++        for contract in unit.contracts:
++            declarations.setdefault(contract.name, []).append(contract)
++    # Only suppress an interaction when all known overloads are read-only.
++    readonly_methods: dict[str, set[str]] = {}
++    for typename, contracts in declarations.items():
++        methods: dict[str, list[FunctionNode]] = {}
++        for contract in contracts:
++            for fn in contract.functions:
++                methods.setdefault(fn.name, []).append(fn)
++        readonly_methods[typename] = {
++            name for name, overloads in methods.items()
++            if all(fn.mutability in ("view", "pure") for fn in overloads)
++        }
++    for unit in units:
+         for contract in unit.contracts:
+             state_vars = {v.name for v in contract.state_vars}
+             receivers = _external_receivers(contract)
++            readonly: dict[str, frozenset[tuple[str, str]]] = {}
++            local_receivers: dict[str, frozenset[str]] = {}
++            for fn in contract.functions:
++                types = {v.name: v.type.strip() for v in contract.state_vars}
++                types.update({p.name: p.type.strip() for p in fn.params})
++                # Explicit local interface bindings; unknown casts stay unresolved.
++                types.update({name: typename for typename, name in re.findall(
++                    r"\b(\w+)\s+(\w+)\s*(?:=|;)", fn.body)
++                    if typename in declarations})
++                readonly[fn.name] = frozenset(
++                    (name, method) for name, typename in types.items()
++                    for method in readonly_methods.get(typename, set()))
++                local_receivers[fn.name] = frozenset(
++                    name for name, typename in types.items()
++                    if typename in declarations
++                    and all(c.kind != "library" for c in declarations[typename]))
+             lowered = {
+                 fn.name: lower_function(fn, state_vars)
+                 for fn in contract.functions if fn.name and fn.body.strip()
+@@ -253,7 +291,7 @@
+                     continue
+                 instrs = _inline(
+                     fn.name, lowered, receivers, viewy, frozenset({fn.name}),
+-                    hooks=hooks)
++                    hooks=hooks, readonly=readonly, local_receivers=local_receivers)
+                 tf = TypedFunction(fn.name, instrs)
+                 if Effect.EXTCALL not in tf.effects() and Effect.TRANSFER not in tf.effects():
+                     continue
+--- a/src/audit_core/phases/p3_automated_triage/negative_space_family.py
++++ b/src/audit_core/phases/p3_automated_triage/negative_space_family.py
+@@ -138,10 +138,10 @@
+     as never written -- a rule whose entire value is asserting absence, asserting
+     it wrongly. (#3704)
+     """
+-    return {
+-        m.group(1) for m in _STORAGE_ALIAS_RE.finditer(body)
+-        if re.match(_path(name) + r"$", m.group(2).strip())
+-    }
++    from audit_core.solidity_references import storage_alias_bases
++
++    return set(storage_alias_bases(body, {name}))
++
+ 
+ 
+ def _assigns(body: str, name: str) -> bool:
+--- a/src/audit_core/phases/p3_automated_triage/proxy_scan.py
++++ b/src/audit_core/phases/p3_automated_triage/proxy_scan.py
+@@ -16,7 +16,7 @@
+ 
+ _UPGRADEABLE_RE = re.compile(r"\bInitializable\b|\binitializer\b|\breinitializer\b")
+ _DISABLE_RE = re.compile(r"_disableInitializers\s*\(")
+-_GAP_RE = re.compile(r"\b__gap\b")
++_GAP_RE = re.compile(r"\b\w*__gap\w*\b")
+ _IMMUTABLE_ADDR_RE = re.compile(
+     r"\baddress\b[^;=]*\b(?:immutable|constant)\b[^;=]*\b(\w+)")
+ # delegatecall as a member call, including an `address(impl)` cast receiver.
+@@ -173,7 +173,7 @@
+         # Only contract-scope declarations occupy proxy storage, so the state-var
+         # probe runs over the body-stripped text — a local or a struct member is
+         # not a slot a later version can collide with. (#2645)
+-        if (upgradeable and not _GAP_RE.search(text) and "contract" in text
++        if (upgradeable and not _GAP_RE.search(_strip_member_bodies(text)) and "contract" in text
+                 and not _ERC7201_RE.search(raw)
+                 and _STATE_VAR_RE.search(_strip_member_bodies(text))):
+             issues.append(ProxyIssue(
+--- a/src/audit_core/phases/p4_manual_review/lane_convergence.py
++++ b/src/audit_core/phases/p4_manual_review/lane_convergence.py
+@@ -320,6 +320,31 @@
+     )
+ 
+ 
++def independent_discoveries(findings: list[dict]) -> int:
++    """Count evidenced discovery groups, joining shared briefs and lane origins.
++
++    A lane label identifies a role, not an independent investigation. Missing
++    discovery provenance contributes no corroboration. A shared brief or
++    discovery id connects records even when their lane labels differ.
++    """
++    groups: list[set[str]] = []
++    for row in findings:
++        discovery = str(row.get("discoveryId") or "").strip()
++        lane = str(row.get("lane") or "").strip()
++        if not discovery or not lane:
++            continue
++        keys = {"discovery:" + discovery, "lane:" + lane}
++        brief = str(row.get("briefId") or "").strip()
++        if brief:
++            keys.add("brief:" + brief)
++        joined = [group for group in groups if keys & group]
++        for group in joined:
++            keys.update(group)
++            groups.remove(group)
++        groups.append(keys)
++    return len(groups)
++
++
+ def cluster_findings(
+     findings: list[dict],
+     *,
+@@ -363,7 +388,10 @@
+     ):
+         lanes = sorted({r.lane for r in c.rows if r.lane})
+         top = min(c.rows, key=lambda r: (_sev_key(r.severity), r.line))
+-        singleton_high = len(lanes) <= 1 and _sev_key(top.severity) <= 1
++        members = [f for f in findings if isinstance(f, dict)
++                   and str(f.get("id") or "") in {r.id for r in c.rows}]
++        independent = independent_discoveries(members)
++        singleton_high = independent <= 1 and _sev_key(top.severity) <= 1
+         span = max(r.line for r in c.rows) - min(r.line for r in c.rows)
+         # A cluster wide enough, or mixed enough, to be a clustering failure
+         # rather than a locus. Twelve mechanisms in one bucket is itself proof
+@@ -384,6 +412,8 @@
+             # Distinct lanes, not rows — one lane recording a bug five times is
+             # one perspective, not five.
+             "convergence": len(lanes),
++            "independentConvergence": independent,
++            "independenceVerified": independent >= 2,
+             "representative": top.id,
+             "title": top.title,
+             "topSeverity": top.severity,
+@@ -403,10 +433,11 @@
+             },
+             "degenerate": degenerate,
+             "reason": (
+-                "single lane rated this Critical/High while every other lane "
+-                "walked past the same code. Refute before spending PoC effort"
++                "fewer than two independent discoveries are evidenced. "
++                "Refute before spending PoC effort"
+                 if singleton_high
+-                else f"{len(lanes)} independent lane(s) reached this locus"
++                else f"{len(lanes)} lane(s) reached this locus; "
++                     f"{independent} independent discovery group(s) evidenced"
+             ),
+         })
+     return out
+@@ -485,7 +516,10 @@
+             )
+         if row.lane:
+             lanes.add(row.lane)
+-        if len(lanes) > 1:
++        corroborating = [f for f in findings if isinstance(f, dict)
++                         and f.get("id") in cluster.get("findingIds", [])
++                         and f.get("lane") in lanes]
++        if independent_discoveries(corroborating) > 1:
+             continue
+         out.append({
+             "findingId": fid,
+@@ -497,7 +531,8 @@
+             "title": row.title,
+             "mechanisms": sorted(row.mechanisms),
+             "reason": (
+-                f"only {sorted(lanes) or ['no lane']} reached this "
++                f"fewer than two independent discoveries are evidenced among "
++                f"{sorted(lanes) or ['no lane']} for this "
+                 f"{'mechanism' if row.mechanisms else 'locus'}, and it is rated "
+                 f"{finding.get('severity')}. Refute before spending PoC effort "
+                 f"or putting it in front of a client"
+@@ -531,12 +566,13 @@
+             "rank": i,
+             "clusterId": c["clusterId"],
+             "findingIds": c["findingIds"],
+-            "convergence": c["convergence"],
++            "convergence": c["independentConvergence"],
++            "laneAgreement": c["convergence"],
+             "severity": c["topSeverity"],
+             "title": c["title"],
+             "action": (
+                 "refute" if c["refutationRecommended"]
+-                else "promote" if c["convergence"] >= 2
++                else "promote" if c["independentConvergence"] >= 2
+                 else "review"
+             ),
+         }
+@@ -553,7 +589,7 @@
+     # findings recorded with no lane attribution, cannot agree with anything, and
+     # saying "convergence 1" without that caveat reads as a verdict rather than
+     # as an absent measurement.
+-    independent = len(lanes_seen) >= 2
++    independent = independent_discoveries(findings) >= 2
+     unattributed = sum(
+         1 for f in findings
+         if isinstance(f, dict) and not str(f.get("lane") or "").strip()
+@@ -569,8 +605,9 @@
+         )
+     if not independent:
+         notes.append(
+-            f"only {len(lanes_seen)} lane(s) attributed, so convergence is not a "
+-            "signal here. It measures agreement between independent lanes"
++            f"{len(lanes_seen)} lane(s) attributed, but fewer than two independent "
++            "discoveries evidenced. Supply discoveryId and any shared briefId; "
++            "convergence is not a signal without independent corroboration"
+         )
+     if unattributed:
+         notes.append(
+@@ -588,7 +625,7 @@
+             "lanes": lanes_seen,
+             "lanesDispatched": denominator,
+             "maxConvergence": max((c["convergence"] for c in clusters), default=0),
+-            "converged": sum(1 for c in clusters if c["convergence"] >= 3),
++            "converged": sum(1 for c in clusters if c["independentConvergence"] >= 3),
+             "singletonHighSeverity": len(refutation_queue),
+             "degenerateClusters": len(degenerate),
+             "unattributedFindings": unattributed,
+@@ -741,7 +778,8 @@
+         for fid in c["findingIds"]:
+             by_id[fid] = {
+                 "clusterId": c["clusterId"],
+-                "convergence": c["convergence"],
++                "convergence": c.get("independentConvergence", 0),
++                "laneAgreement": c["convergence"],
+                 "foundByLanes": c["foundByLanes"],
+                 "refutationRecommended": c["refutationRecommended"],
+                 # The producer's own caveat, on the row every downstream reader
+--- a/src/audit_core/phases/p4_manual_review/manual_findings.py
++++ b/src/audit_core/phases/p4_manual_review/manual_findings.py
+@@ -465,6 +465,8 @@
+     output_dir: Path,
+     *,
+     lane: str | None = None,
++    discoveryId: str | None = None,
++    briefId: str | None = None,
+     status: str | None = None,
+     severity: str | None = None,
+     title: str | None = None,
+@@ -525,6 +527,8 @@
+         # outright -- so four findings graded at the lowest VALID tier were
+         # handled like the non-payable `qa`/`invalid` labels. (#3450)
+         "severity": _validated_severity(severity),
++        "discoveryId": discoveryId,
++        "briefId": briefId,
+         "title": title,
+         "file": file,
+         "line": line,
+--- a/src/audit_core/phases/p5_dynamic_analysis/halmos_harness.py
++++ b/src/audit_core/phases/p5_dynamic_analysis/halmos_harness.py
+@@ -605,6 +605,7 @@
+     skip_tools: bool = False,
+     timeout: int = 1800,
+     respect_primary: bool = True,
++    generate_only: bool = False,
+ ) -> dict:
+     """Generate the symbolic harness and run ``halmos`` over it.
+ 
+@@ -612,8 +613,8 @@
+     supplied invariants (seeded with protocol-type library invariants when
+     *seed_library* is set), then runs Halmos and folds counterexamples into
+     ``violations`` and proved functions into ``provenProperties``. The harness is
+-    always written; the run degrades gracefully (``available: false``) when the
+-    binary is absent or *skip_tools* is set.
++    written only when generation is requested. ``skip_tools`` returns before
++    source reads or writes; ``generate_only`` explicitly prepares without running.
+ 
+     Halmos is the *fallback* prover: it duplicates much of Certora's coverage at
+     a far higher wall-clock cost, so ``run_formal_verify`` holds it back until
+@@ -628,7 +629,14 @@
+     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+ 
+     repo = Path(repo)
+-    if respect_primary and not skip_tools:
++    if skip_tools:
++        return {
++            "tool": "halmos", "available": False, "ran": False, "ok": False,
++            "skippedReason": "skipped (--skip-tools)", "contract": "",
++            "generatedFiles": [], "violations": [], "provenProperties": [],
++            "inconclusiveProperties": [], "testRuns": [],
++        }
++    if respect_primary and not generate_only:
+         from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+             PRIMARY,
+             primary_verdict_reason,
+@@ -675,8 +683,8 @@
+     result["contract"] = contract
+     result["generatedFiles"] = manifest["generatedFiles"]
+ 
+-    if skip_tools:
+-        result["skippedReason"] = "skipped (--skip-tools)"
++    if generate_only:
++        result["skippedReason"] = "prepared only; execution not requested"
+         return result
+     if manifest["status"] != "generated":
+         # The harness could not be placed where forge would compile it, so
+--- a/src/audit_core/phases/p5_dynamic_analysis/invariant_kill_rate.py
++++ b/src/audit_core/phases/p5_dynamic_analysis/invariant_kill_rate.py
+@@ -550,6 +550,11 @@
+     exists and the score is unmeasured" and "the invariants killed nothing" are
+     opposite conclusions that the same empty artefact would otherwise carry.
+     """
++    # This pass patches the same sources through the same context manager, so
++    # it inherits the same crash exposure and the same repair: a mutant an
++    # earlier SIGKILLed campaign left applied is undone before anything here
++    # reads the tree. (#3790)
++    from audit_core.build_roots import foundry_root_for_paths
+     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+         TEST_TIMEOUT_VAR,
+         applied_mutant,
+@@ -560,16 +565,21 @@
+         run_timeout,
+     )
+ 
+-    # This pass patches the same sources through the same context manager, so
+-    # it inherits the same crash exposure and the same repair: a mutant an
+-    # earlier SIGKILLed campaign left applied is undone before anything here
+-    # reads the tree. (#3790)
++    repo = Path(repo).resolve()
++    build_root, build_reason = foundry_root_for_paths(repo, [
++        str((suite or {}).get("testDir") or ""),
++        *[str(f.get("path") or "") for f in (suite or {}).get("files", [])
++          if isinstance(f, Mapping)],
++    ])
++    # Keep the complete workspace in the sandbox for sibling dependencies;
++    # only the compiler working directory moves to the owning build root.
++    build_relative = build_root.relative_to(repo) if build_root else Path(".")
+     recovery_note = restore_pending_mutant(repo)
+ 
+     methods = method_labels(consolidated, derivation)
+     props = harness_properties(suite, methods)
+     mutants = _mutants_from(mutation)
+-    match_path, unbound_reason = _harness_match_path(repo, suite)
++    match_path, unbound_reason = _harness_match_path(build_root or repo, suite)
+ 
+     plan = [
+         MutantKill(mutantId=m.id, file=m.file, line=m.line, operator=m.operator,
+@@ -612,10 +622,8 @@
+         return _unmeasured("planned", "tool execution was disabled (skip_tools)")
+     if not runner.which("forge"):
+         return _unmeasured("planned", "forge is not installed")
+-    if not (repo / "foundry.toml").is_file():
+-        return _unmeasured(
+-            "planned", "the target is not a Foundry project, so the generated "
+-                       "harness cannot be executed here")
++    if build_root is None:
++        return _unmeasured("planned", build_reason)
+     if not match_path:
+         return _unmeasured("planned", unbound_reason)
+ 
+@@ -635,8 +643,9 @@
+ 
+         # What the harness runs AT, read before anything is scored so a run
+         # that never scores still says what it was attempted at. (#3880)
+-        intensity = campaign_intensity(tree, {})
+-        baseline, error, baseline_secs = _run_harness(tree, match_path)
++        execution_root = tree / build_relative
++        intensity = campaign_intensity(execution_root, {})
++        baseline, error, baseline_secs = _run_harness(execution_root, match_path)
+         if error or not baseline:
+             # The empty-baseline case IS the #3530 gate: a `--match-path` that
+             # selects nothing leaves every mutant "passing", which would score as
+@@ -692,7 +701,7 @@
+                     row.status = "unapplied"
+                     continue
+                 status, _err, _secs = _run_harness(
+-                    tree, match_path, mutant_timeout)
++                    execution_root, match_path, mutant_timeout)
+             killed_by = killers(scored_props, status)
+             executed += 1
+             for pid in killed_by:
+--- a/src/audit_core/phases/p5_dynamic_analysis/smtchecker.py
++++ b/src/audit_core/phases/p5_dynamic_analysis/smtchecker.py
+@@ -1013,14 +1013,21 @@
+     deliberately **not** passed: it re-roots resolution and reintroduces the
+     not-found errors on both 0.8.7 and 0.8.30. (#3313)
+     """
+-    return subprocess.run(
+-        [solc, "--standard-json", "--allow-paths", str(cwd)],
+-        cwd=cwd,
+-        input=stdin,
+-        capture_output=True,
+-        text=True,
+-        timeout=timeout,
++    from audit_core.build_roots import compiler_allowed_paths
++    from audit_core.runner import run
++
++    try:
++        remappings = json.loads(stdin).get("settings", {}).get("remappings", [])
++    except (ValueError, AttributeError):
++        remappings = []
++    allowed = compiler_allowed_paths(cwd, remappings)
++    proc = run(
++        [solc, "--standard-json", "--allow-paths", ",".join(map(str, allowed))],
++        cwd=cwd, timeout=timeout, input_text=stdin, memory_mb=2048,
+     )
++    if proc.returncode == 124:
++        raise subprocess.TimeoutExpired(proc.args, timeout, proc.stdout, proc.stderr)
++    return proc
+ 
+ 
+ def _to_violations(findings: list[dict]) -> list[dict]:
+--- a/src/audit_core/phases/p6_exploit_development/chain_substrate.py
++++ b/src/audit_core/phases/p6_exploit_development/chain_substrate.py
+@@ -97,15 +97,17 @@
+     than one state variable in the same body is DROPPED rather than credited
+     with both: two bindings under one name mean the write cannot be attributed
+     to either with confidence, and over-claiming a write is the one error that
+-    manufactures an edge. An alias of an alias is not resolved, which
+-    under-approximates in the same safe direction.
+-    """
+-    bound: dict[str, set[str]] = {}
+-    for m in _STORAGE_ALIAS_RE.finditer(scan):
+-        base = m.group(2).lower()
+-        if base in state:
+-            bound.setdefault(m.group(1).lower(), set()).add(base)
+-    return {a: next(iter(b)) for a, b in bound.items() if len(b) == 1}
++    manufactures an edge. Explicit alias chains resolve through the shared
++    storage-reference resolver.
++    """
++    from audit_core.solidity_references import storage_alias_bases
++
++    # This vocabulary intentionally uses lowercase names; normalize only at
++    # its boundary, after the shared resolver has followed source identifiers.
++    names = {m.group() for m in re.finditer(r"\b\w+\b", scan)
++             if m.group().lower() in state}
++    return {alias.lower(): base.lower()
++            for alias, base in storage_alias_bases(scan, names).items()}
+ 
+ 
+ def _collapse_by_name(
+--- a/src/audit_core/phases/p6_exploit_development/economic_modeling.py
++++ b/src/audit_core/phases/p6_exploit_development/economic_modeling.py
+@@ -417,32 +417,44 @@
+     return privilege not in {"trusted", "untrusted"}
+ 
+ 
++# These classes explicitly model no attacker extraction. An unfamiliar label
++# is not evidence of zero profit; do not invent a TVL ratio for it either.
++_NON_VALUE_CLASSES = frozenset({
++    "dos", "permanent-freeze", "temporary-freeze", "misconfiguration",
++})
++
++
+ def _classification_undetermined(classification: str) -> bool:
+-    """True when the taxonomy never DECIDED what class this candidate is.
+-
+-    ``suggestedClassification`` is empty for exactly two reasons, and neither is
+-    a finding about the candidate: 6A's keyword table matched nothing in the
+-    title/attack path, or 6B's ``validate_classifications`` cleared a term the
+-    taxonomy does not carry. Nobody looked and concluded "no value is
+-    extractable here" — the question was not answered.
+-
+-    A DECIDED non-value class ("dos", "permanent-freeze", "temporary-freeze",
+-    "misconfiguration") is the opposite: an attacker really does extract nothing
+-    from a freeze, and "negligible" is the useful and correct answer there. Both
+-    reach ``value_class == ""`` because neither is in the value-class sets, so
+-    ``bool(value_class)`` cannot tell the abstention from the decision. That is
+-    the same collapse ``_privilege_undetermined`` exists to undo on the
+-    privilege leg, arriving through the classification leg instead: on the run
+-    that motivated this, 45 of 142 rows carried no class at all and every one
+-    reported ``economicSeverity: negligible`` / ``profitabilityRatio: -1.0x``
+-    beside an ``extractableValueUsd`` that correctly said "unknown". Those two
+-    are answers, the third is an abstention, and they cannot all be right about
+-    one row. (#3435, #3702, #3811)
+-
+-    A non-empty class the value sets do not recognise ("spec-drift") stays a
+-    DECIDED zero — something classified it, and #3702 locked that deliberately.
+-    """
+-    return not classification.strip()
++    """Whether the profit model has no interpretation for this classification."""
++    return classification.strip().lower() not in (
++        _HIGH_VALUE_CLASSES | _MEDIUM_VALUE_CLASSES | _NON_VALUE_CLASSES
++    )
++
++
++def _native_price(scope: dict | None, candidate: dict, prices: dict) -> tuple[float | None, str]:
++    """A USD price belongs to a denomination, not to an arbitrary EVM chain."""
++    chains = [c for c in _scope_chains(scope or {}) if isinstance(c, dict)]
++    chain_key = str(candidate.get("chainId") or candidate.get("chain") or "")
++    if len(chains) > 1 and not chain_key:
++        return None, "ambiguous chain; supply candidate chainId"
++    selected = [c for c in chains if chain_key in {
++        str(c.get("chainId") or ""), str(c.get("name") or "")
++    }] if chain_key else chains[:1]
++    chain = selected[0] if selected else {}
++    currency = chain.get("nativeCurrency") or chain.get("nativeToken") or ""
++    symbol = str(currency.get("symbol") or "") if isinstance(currency, dict) else str(currency)
++    economics = (scope or {}).get("economics") or {}
++    declared = chain.get("nativeTokenPriceUsd", economics.get("nativeTokenPriceUsd"))
++    if declared is not None:
++        value = _parse_usd(declared)
++        return (value, symbol or "native token") if value > 0 else (None, symbol or "native token")
++    # The legacy ETH quote can price only a declared ETH denomination or
++    # Ethereum itself. An unspecified legacy scope retains its stated ETH model.
++    ethereum = str(chain.get("chainId") or "") == "1" or str(chain.get("name") or "").lower() in {"ethereum", "eth", "mainnet"}
++    if symbol.upper() == "ETH" or ethereum or (not chains and not chain_key):
++        value = _parse_usd(prices.get("eth_price_usd", 3000.0))
++        return (value if value > 0 else None), "ETH"
++    return None, symbol or "unknown native token"
+ 
+ 
+ def _mev_cost_rate(value_flow: dict) -> float:
+@@ -578,7 +590,7 @@
+             continue
+         cid = cand.get("id", "")
+         title = cand.get("title", "")
+-        cls = cand.get("suggestedClassification", "").lower()
++        cls = str(cand.get("suggestedClassification") or "").strip().lower()
+         priv = cand.get("privilegeFlag", "unknown").lower()
+ 
+         # Estimate extractable value from TVL and class. The class ratio is an
+@@ -608,7 +620,20 @@
+ 
+         # Cost estimate: gas (median Foundry exploit ~500k gas × gas price).
+         # ``gas_price_gwei`` / ``eth_price_usd`` are resolved once above. (#3866)
+-        gas_cost_usd = (500_000 * gas_price_gwei * 1e-9) * eth_price_usd
++        native_price, denomination = _native_price(scope, cand, lp)
++        measured_gas = cand.get("gasUsed")
++        if measured_gas is None and isinstance(cand.get("poc"), dict):
++            measured_gas = cand["poc"].get("gasUsed")
++        try:
++            if measured_gas is None or isinstance(measured_gas, bool):
++                raise ValueError("gas measurement is absent")
++            gas_units = int(measured_gas)
++            if gas_units <= 0:
++                raise ValueError("gas must be positive")
++            gas_units_source = "candidate measurement"
++        except (TypeError, ValueError, OverflowError):
++            gas_units, gas_units_source = 500_000, "assumed"
++        gas_cost_usd = gas_units * gas_price_gwei * 1e-9 * (native_price or 0.0)
+ 
+         # Flash-loan availability is pre-screened by 6A from attack-surface.json
+         # and stored per candidate; re-deriving it from scope.dependencies (the
+@@ -717,6 +742,7 @@
+         # true and useful thing this tool says about that family. (#3811)
+         undetermined = priv != "trusted" and (
+             _classification_undetermined(cls)
++            or (bool(value_class) and native_price is None)
+             or (bool(value_class) and (not tvl or _privilege_undetermined(priv)))
+         )
+         if undetermined:
+@@ -733,18 +759,18 @@
+                 classification=cls,
+                 extractableValueUsd=_fmt_usd(extractable) if extractable else "unknown",
+                 costs=AttackCostBreakdown(
+-                    gasCostUsd=_fmt_usd(gas_cost_usd),
++                    gasCostUsd=_fmt_usd(gas_cost_usd) if native_price is not None else "unknown",
+                     flashLoanFeeUsd=_fmt_usd(flash_fee_usd),
+                     capitalCostUsd=_fmt_usd(capital_cost_usd),
+                     mevCostUsd=_fmt_usd(mev_cost_usd),
+-                    totalCostUsd=_fmt_usd(total_cost),
++                    totalCostUsd=_fmt_usd(total_cost) if native_price is not None else "unknown",
+                 ),
+-                netProfitUsd=_fmt_usd(net_profit) if extractable else "unknown",
++                netProfitUsd=_fmt_usd(net_profit) if extractable and native_price is not None else "unknown",
+                 profitabilityRatio=(
+                     "undetermined" if undetermined
+                     else f"{ratio:.1f}x" if total_cost > 0 else "unknown"),
+                 minimumTvlRequiredUsd=(
+-                    "undetermined" if undetermined and min_tvl <= 0
++                    "undetermined" if undetermined
+                     else _fmt_usd(min_tvl)),
+                 flashLoanFeasible=flash_loan_available
+                 and cls in _HIGH_VALUE_CLASSES | _MEDIUM_VALUE_CLASSES,
+@@ -752,7 +778,10 @@
+                 economicSeverity=sev,
+                 notes=(
+                     "Estimates derived from TVL context and classification; "
+-                    "replace with on-chain data for final report."
++                    "replace with on-chain data for final report. "
++                    f"Gas units: {gas_units} ({gas_units_source}); denomination: {denomination}. "
++                    + ("Native-token USD price is unknown; supply nativeCurrency and "
++                       "nativeTokenPriceUsd in the chain scope." if native_price is None else "")
+                 ),
+             )
+         )
+@@ -807,9 +836,9 @@
+     # rows missing a class and 37 missing only the money. (#3811)
+     if any_undetermined and undetermined_classification_count:
+         cls_clause = (
+-            f"the 6A classifier assigned no classification to "
++            f"the profit model has no classification recognized for "
+             f"{undetermined_classification_count} of {len(results)} candidates. "
+-            "Without one, no value-extraction path is evidenced either way, so "
++            "Without an interpretation, no value-extraction path is evidenced either way, so "
+             "their profitability is undetermined rather than negligible. Give "
+             "those candidates a suggestedClassification the 6.5 taxonomy carries"
+         )
+@@ -826,7 +855,8 @@
+         coverageLimitation=limitation,
+         notes=(
+             f"Price source: {price_source}. "
+-            f"ETH=${eth_price_usd:.0f}, gas={_fmt_gwei(gas_price_gwei)} "
++            f"Reference ETH quote=${eth_price_usd:.0f}; per-row denomination applies. "
++            f"gas={_fmt_gwei(gas_price_gwei)} "
+             f"(gas source: {gas_source}). "
+             "Extractable value assumes attacker captures stated percentage of TVL."
+         ),
+--- a/src/audit_core/phases/p8_reporting/report_proposals.py
++++ b/src/audit_core/phases/p8_reporting/report_proposals.py
+@@ -239,6 +239,19 @@
+         findings = []
+     by_id = {str(f.get("id", "")): f for f in findings if isinstance(f, dict)}
+     props = _normalise(proposals)
++    # Prepared display IDs may have been renumbered by a severity rerun.
++    # The task's stable source identity must still describe the receiving row.
++    task_sources: dict[str, str] = {}
++    if output_dir is not None:
++        try:
++            prepared = json.loads((output_dir / "report-writeup-tasks.json").read_text())
++            task_sources = {
++                str(t.get("id") or ""): str((t.get("context") or {}).get("sourceId") or "")
++                for t in (prepared.get("tasks", []) if isinstance(prepared, dict) else [])
++                if isinstance(t, dict) and isinstance(t.get("context") or {}, dict)
++            }
++        except (OSError, ValueError):
++            pass
+ 
+     applied: list[dict] = []
+     skipped: list[dict] = []
+@@ -278,6 +291,11 @@
+         f = by_id.get(rid)
+         if f is None:
+             skipped.append({"id": rid, "reason": "unknown report finding id"})
++            continue
++        expected_source = str(fields.get("sourceId") or task_sources.get(rid) or "")
++        if expected_source and expected_source != str(f.get("sourceId") or ""):
++            skipped.append({"id": rid, "reason": "source identity changed since "
++                            "proposal preparation; regenerate the writeup tasks"})
+             continue
+         # A field 8A copied verbatim from an upstream artefact is not the
+         # auditor's Phase-8 prose, and the blank-only rule made it permanently
+--- a/src/audit_core/json/p2_threat_modeling/threat-model.json
++++ b/src/audit_core/json/p2_threat_modeling/threat-model.json
+@@ -35,6 +35,7 @@
+   ],
+   "reviewQueue": [
+     {
++      "file": "",
+       "priority": 1,
+       "entryPoint": "",
+       "callChain": [],
+--- /dev/null
++++ b/tests/test_audit_root_cause_regressions.py
+@@ -0,0 +1,341 @@
++"""Cross-phase regressions from the audit-targets defect ledgers."""
++
++import asyncio
++import json
++import os
++
++import pytest
++
++from audit_core import artifact_provenance as provenance
++from audit_core.artifact_io import atomic_write_text
++from audit_core.build_roots import compiler_allowed_paths, foundry_root_for_paths
++from audit_core.phases.p3_automated_triage.dos_scan import find_dos_issues
++from audit_core.phases.p3_automated_triage.effect_scan import find_effect_violations
++from audit_core.phases.p3_automated_triage.proxy_scan import find_proxy_issues
++from audit_core.phases.p4_manual_review.lane_convergence import build_convergence
++from audit_core.phases.p5_dynamic_analysis.halmos_harness import run_halmos
++from audit_core.phases.p6_exploit_development.economic_modeling import (
++    calculate_attack_profitability,
++)
++from audit_core.phases.p8_reporting.report_proposals import apply_report_writeups
++from audit_core.sol_scope import review_scope_reason
++from audit_core.solidity_references import storage_references
++
++
++@pytest.mark.parametrize("gap", ["__gap", "______gap", "__gap_Base"])
++def test_proxy_gap_names_are_storage_reservations(gap):
++    src = f"contract C is Initializable {{\n uint256 x;\n uint256[49] private {gap};\n }}"
++    assert "missing-storage-gap" not in {i.shape for i in find_proxy_issues([("C.sol", src)])}
++
++
++def test_local_gap_does_not_reserve_storage():
++    src = "contract C is Initializable {\n uint256 x;\n function f() public { uint256 __gap; }\n }"
++    assert "missing-storage-gap" in {i.shape for i in find_proxy_issues([("C.sol", src)])}
++
++
++@pytest.mark.parametrize("bound", ["refs.length", "count"])
++def test_storage_alias_loop_tracks_backing_array(bound):
++    src = f"""contract C {{
++        address[] holders;
++        uint total;
++        function f() external {{
++            address[] storage refs = holders;
++            uint count = refs.length;
++            for (uint i; i < {bound}; i++) {{ total += 1; }}
++        }}
++    }}"""
++    assert "unbounded-loop" in {i.shape for i in find_dos_issues([("C.sol", src)])}
++
++
++def test_storage_resolution_preserves_scope_location_and_alias_chains():
++    body = "T storage a = positions[id]; T storage b = a; T memory copy = a;"
++    assert storage_references(body) == {"a": "positions[id]", "b": "positions[id]"}
++    body = "{ T storage a = positions[id]; } loop(); T storage later = positions[0];"
++    assert storage_references(body, body.index("loop")) == {}
++    assert storage_references("T storage a = positions[id]; a = other;") == {}
++    assert storage_references("T storage a = lookup();") == {}
++
++
++@pytest.mark.parametrize("mutability,expected", [("view", False), ("pure", False), ("", True)])
++def test_effects_use_interface_callee_mutability(mutability, expected):
++    source = f"""interface IOracle {{ function peek() external {mutability} returns(uint); }}
++    contract C {{
++        IOracle oracle;
++        uint value;
++        function f() external {{
++            value = oracle.peek();
++        }}
++    }}"""
++    assert bool(find_effect_violations([("C.sol", source)])) is expected
++
++
++def test_local_address_function_call_has_interaction_effect():
++    source = """contract C { uint done;
++        function f(address proxyAddress, bytes memory data) external {
++            proxyAddress.functionCall(data);
++            done = 1;
++        }
++    }"""
++    assert find_effect_violations([("C.sol", source)])
++
++
++@pytest.mark.parametrize("key", ["file", "path", "sourcePath", "entryPoint", "target"])
++def test_every_queue_path_field_obeys_scope(key):
++    scope = {"inScope": ["src/"], "outOfScope": ["src/excluded/"]}
++    assert review_scope_reason({key: "src/excluded/C.sol:42::f()"}, scope)
++    assert not review_scope_reason({key: "src/C.sol:42::f()"}, scope)
++    assert not review_scope_reason({key: "semantic entry point"}, scope)
++
++
++def test_planning_filters_entry_points_and_late_dos_intake(tmp_path, monkeypatch):
++    from audit_core.models import ReviewQueueEntry
++    from audit_core.phases.p2_threat_modeling import review_planning as planning
++
++    monkeypatch.setattr(planning, "_detect_dos_vectors", lambda *args: [
++        ReviewQueueEntry(entryPoint="vendor/D.sol::batch", priority=1)])
++    surface = {"attackSurface": [
++        {"target": "withdraw", "file": "vendor/V.sol"},
++        {"target": "deposit", "file": "src/C.sol"}]}
++    result = planning.run_review_planning(
++        tmp_path, {}, {}, surface, {}, scope={"inScope": ["src/"]}, skip_tools=True)
++    assert [entry.entryPoint for entry in result.reviewQueue] == ["deposit"]
++    assert "excluded" in result.notes
++
++
++def test_allocator_filters_scope_before_spending_the_budget():
++    from audit_core.phases.p2_threat_modeling.review_allocation import build_allocation
++
++    model = {"reviewQueue": [
++        {"entryPoint": "vendor/V.sol::withdraw", "priority": 1},
++        {"entryPoint": "src/C.sol::deposit", "priority": 2}]}
++    result = build_allocation(model, budget_hours=40, scope={"inScope": ["src/"]})
++    assert [entry.entryPoint for entry in result.allocations] == ["src/C.sol::deposit"]
++
++
++def test_cli_receipt_records_scope_consumed_by_allocation(tmp_path, monkeypatch):
++    import sys
++
++    from audit_core.cli import main
++
++    repo = tmp_path / "repo"
++    repo.mkdir()
++    output = tmp_path / "output"
++    scope = output / "p0_scoping/scope.json"
++    scope.parent.mkdir(parents=True)
++    scope.write_text(json.dumps({"inScope": ["src/"]}))
++    model = output / "p2_threat_modeling/threat-model.json"
++    model.parent.mkdir()
++    model.write_text(json.dumps({"reviewQueue": [
++        {"entryPoint": "src/C.sol::deposit", "priority": 1}]}))
++    monkeypatch.setattr(sys, "argv", ["audit-core", "review-allocation", str(repo),
++                                     "--output-dir", str(output)])
++    main()
++    receipt = provenance.load_receipts(output)["p2_threat_modeling/review-allocation.json"]
++    assert {str(scope), str(model)} <= receipt["inputs"].keys()
++    assert provenance.stale_receipts(output) == {}
++
++
++@pytest.mark.parametrize("origin", ["missing", "shared-discovery", "shared-brief", "separate"])
++def test_lane_labels_do_not_manufacture_corroboration(origin):
++    rows = [{"id": f"F-{i}", "lane": f"lane-{i}", "file": "C.sol", "line": 10,
++             "title": "Wrong asset payout", "severity": "High"} for i in range(3)]
++    for i, row in enumerate(rows):
++        if origin != "missing":
++            row["discoveryId"] = "same" if origin == "shared-discovery" else f"run-{i}"
++        if origin == "shared-brief":
++            row["briefId"] = "same preliminary finding"
++    result = build_convergence(rows)
++    assert result["summary"]["independentLanes"] is (origin == "separate")
++    assert result["queue"][0]["action"] == ("promote" if origin == "separate" else "refute")
++
++
++def test_non_eth_chain_requires_its_own_price_and_uses_measured_gas():
++    prep = {"candidates": [{"id": "C-1", "suggestedClassification": "theft",
++                             "privilegeFlag": "untrusted", "gasUsed": 100000}]}
++    scope = {"chains": [{"chainId": 43114, "nativeCurrency": {"symbol": "AVAX"}}],
++             "economics": {"custodiedValueUsd": 10000000}}
++    row = calculate_attack_profitability(prep, {}, scope).results[0]
++    assert row.costs.gasCostUsd == "unknown"
++    assert row.economicSeverity == "undetermined"
++    scope["chains"][0]["nativeTokenPriceUsd"] = 20
++    row = calculate_attack_profitability(prep, {}, scope).results[0]
++    assert row.costs.gasCostUsd == "$0.05"
++    assert row.economicSeverity != "undetermined"
++    assert "100000 (candidate measurement)" in row.notes
++
++
++def test_multi_chain_cost_requires_candidate_chain_attribution():
++    from audit_core.phases.p6_exploit_development.economic_modeling import _native_price
++
++    scope = {"chains": [{"chainId": 1}, {"chainId": 43114, "nativeToken": "AVAX",
++                                        "nativeTokenPriceUsd": 20}]}
++    assert _native_price(scope, {}, {})[0] is None
++    assert _native_price(scope, {"chainId": 43114}, {}) == (20, "AVAX")
++
++
++def test_stale_report_task_cannot_follow_a_renumbered_finding(tmp_path):
++    (tmp_path / "report-writeup-tasks.json").write_text(json.dumps({"tasks": [
++        {"id": "H-01", "context": {"sourceId": "F-old"}}]}))
++    report = {"findings": [{"id": "H-01", "sourceId": "F-new", "description": ""}]}
++    result = apply_report_writeups(report, [{"id": "H-01", "description": "old prose"}],
++                                   output_dir=tmp_path)
++    assert result["report"]["findings"][0]["description"] == ""
++    assert "source identity changed" in result["apply"]["skipped"][0]["reason"]
++
++
++def test_nested_foundry_root_is_resolved_from_harness_paths(tmp_path):
++    for name in ("accounts", "lending"):
++        (tmp_path / name).mkdir()
++        (tmp_path / name / "foundry.toml").touch()
++    root, why = foundry_root_for_paths(tmp_path, ["lending/test/Invariant.t.sol"])
++    assert root == tmp_path / "lending" and not why
++    root, why = foundry_root_for_paths(tmp_path, [])
++    assert root is None and "one Foundry build root" in why
++
++
++def test_compiler_allows_real_symlink_destination(tmp_path):
++    root = tmp_path / "project"
++    root.mkdir()
++    package = tmp_path / "store" / "pkg"
++    package.mkdir(parents=True)
++    (root / "dependency").symlink_to(package, target_is_directory=True)
++    assert package in compiler_allowed_paths(root, ["context:@pkg/=dependency/"])
++
++
++def test_skipped_halmos_never_writes_harness(tmp_path):
++    (tmp_path / "foundry.toml").touch()
++    before = set(tmp_path.rglob("*"))
++    result = run_halmos(tmp_path, skip_tools=True)
++    assert result["skippedReason"]
++    assert set(tmp_path.rglob("*")) == before
++
++
++def _produce(root, output, inputs):
++    provenance.begin_run("test-producer")
++    try:
++        for path in inputs:
++            provenance.observe_read(path, path.read_text())
++        atomic_write_text(root / output, "{}")
++    finally:
++        provenance.end_run()
++
++
++def test_receipts_detect_content_changes_even_with_preserved_mtime(tmp_path):
++    source = tmp_path / "p0_scoping/scope.json"
++    source.parent.mkdir()
++    source.write_text("{\"version\": 1}")
++    first = "p1_fingerprinting/first.json"
++    second = "p2_threat_modeling/second.json"
++    _produce(tmp_path, first, [source])
++    _produce(tmp_path, second, [tmp_path / first])
++    assert provenance.stale_receipts(tmp_path) == {}
++    stat = source.stat()
++    source.write_text("{\"version\": 2}")
++    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
++    assert {first, second} <= provenance.stale_receipts(tmp_path).keys()
++    _produce(tmp_path, first, [source])
++    _produce(tmp_path, second, [tmp_path / first])
++    assert provenance.stale_receipts(tmp_path) == {}
++
++
++def test_invalidation_closure_is_transitive_and_cycle_safe():
++    assert provenance.invalidation_closure(["a"], {"a": {"b"}, "b": {"a", "c"}}) == {"a", "b", "c"}
++
++
++def test_concurrent_producers_keep_separate_input_receipts(tmp_path):
++    async def producer(i):
++        source = tmp_path / f"input-{i}.json"
++        source.write_text("{}")
++        provenance.begin_run(str(i))
++        try:
++            provenance.observe_read(source, source.read_text())
++            await asyncio.sleep(0)
++            atomic_write_text(tmp_path / f"p1_fingerprinting/output-{i}.json", "{}")
++        finally:
++            provenance.end_run()
++
++    async def main():
++        await asyncio.gather(producer(1), producer(2))
++
++    asyncio.run(main())
++    receipts = provenance.load_receipts(tmp_path)
++    for i in (1, 2):
++        assert set(receipts[f"p1_fingerprinting/output-{i}.json"]["inputs"]) == {
++            str(tmp_path / f"input-{i}.json")}
++
++
++def test_corrupt_provenance_cannot_be_read_as_fresh(tmp_path):
++    (tmp_path / provenance.MANIFEST).write_text("{corrupt")
++    assert "cannot verify" in provenance.stale_receipts(tmp_path)[provenance.MANIFEST]
++
++
++def test_errored_tool_is_attempted_but_does_not_close_phase():
++    from audit_core.phase_closure import _phase_closure
++
++    result = _phase_closure({"runs": {"scope_recon": {"status": "errored"}}}, "p0")
++    row = result.to_dict()
++    assert row["attempted"] == 1
++    assert row["errored"] == ["scope_recon"]
++    assert "scope_recon" not in row["neverRun"]
++    assert "scope_recon" in result.open_tools
++    assert result.started
++
++
++def test_deferred_framework_defect_remains_visible_without_a_fake_fix(tmp_path):
++    from audit_core.tool_defects import ToolDefect, record_defect, update_rerun, validation_issues
++
++    record_defect(tmp_path, ToolDefect(tool="smtcheck", symptom="wrong output",
++                                     diagnosis="reproduced", repairStatus="deferred"))
++    issues = validation_issues(tmp_path)
++    assert not any(severity == "error" for severity, _ in issues)
++    assert any("deferred" in message for _, message in issues)
++    updated = update_rerun(tmp_path, 0, rerun="clean", rerun_via="cli",
++                           files_changed=["smtchecker.py"], regression_test="test_smt")
++    assert updated["repairStatus"] == "fixed"
++    assert validation_issues(tmp_path) == []
++
++
++def test_invalidated_artifact_existence_does_not_prove_regeneration(tmp_path):
++    from audit_core.tool_defects import ToolDefect, record_defect, validation_issues
++
++    output = tmp_path / "p1_fingerprinting/first.json"
++    output.parent.mkdir()
++    output.write_text("{}")
++    os.utime(output, (1, 1))
++    record_defect(tmp_path, ToolDefect(
++        tool="surface_scan", filesChanged=["scan.py"], regressionTest="test_scan",
++        rerun="clean", rerunVia="cli", at="2026-01-01T00:00:00Z",
++        artifactsInvalidated=[str(output.relative_to(tmp_path))]))
++    assert any(severity == "error" and "is stale" in message
++               for severity, message in validation_issues(tmp_path))
++
++
++def test_solc_uses_bounded_runner_and_real_import_paths(tmp_path, monkeypatch):
++    import subprocess
++
++    from audit_core.phases.p5_dynamic_analysis.smtchecker import _run_solc
++
++    calls = []
++
++    def run(cmd, **kwargs):
++        calls.append((cmd, kwargs))
++        return subprocess.CompletedProcess(cmd, 0, "{}", "")
++
++    monkeypatch.setattr("audit_core.runner.run", run)
++    payload = json.dumps({"settings": {"remappings": ["pkg/=../store/"]}})
++    _run_solc("solc", payload, tmp_path, 10)
++    cmd, options = calls[0]
++    assert str((tmp_path / "../store").resolve()) in cmd[-1]
++    assert options["input_text"] == payload
++    assert options["memory_mb"] == 2048 and options["timeout"] == 10
++
++
++def test_onchain_list_context_cannot_cross_arbitrary_prose_to_unmask_a_key():
++    from audit_core.redact import redact
++
++    public_hash, secret = "0x" + "12ab" * 16, "0x" + "98cd" * 16
++    text = f"transactions `{public_hash}` (operator secret) and `{secret}`"
++    redacted = str(redact(text))
++    assert public_hash in redacted
++    assert secret not in redacted
++    assert "[REDACTED]" in redacted
+--- a/tests/test_economic_modeling.py
++++ b/tests/test_economic_modeling.py
+@@ -1426,16 +1426,15 @@
+         assert r.extractableValueUsd != "unknown"
+         assert r.economicSeverity == "critical"
+ 
+-    def test_an_unrecognised_value_class_stays_a_decided_zero(self):
+-        # No recognised value class → no evidenced extraction path (#1783),
+-        # which is a decision about the classification, not an absence.
++    def test_an_unrecognised_value_class_stays_undetermined(self):
++        # An unsupported taxonomy label is missing model coverage.
+         prep = {"candidates": [{
+             "id": "CAND-003", "title": "spec drift",
+             "suggestedClassification": "spec-drift",
+             "privilegeFlag": "unknown"}]}
+         r = calculate_attack_profitability(
+             prep, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
+-        assert r.economicSeverity == "negligible"
++        assert r.economicSeverity == "undetermined"
+ 
+ 
+ class TestUndeterminedClassificationIsNotEvidenceOfSafety:
+@@ -1619,6 +1618,7 @@
+     "candidates": [
+         {
+             "id": "CAND-001",
++            "chainId": 1,  # This measurement prices the Ethereum candidate.
+             "title": "Unauthorised withdrawal",
+             "suggestedClassification": "theft",
+             "privilegeFlag": "untrusted",
+--- a/tests/test_lane_convergence.py
++++ b/tests/test_lane_convergence.py
+@@ -93,6 +93,11 @@
+         "description": "Price feed can be manipulated within a block.",
+     },
+ ]
++
++
++# These fixtures represent separately recorded discovery runs.
++for _finding_row in CANCEL_BUG + FULFILL_BUGS + SINGLETON:
++    _finding_row["discoveryId"] = "run-" + _finding_row["lane"]
+ 
+ 
+ class TestMechanismSignature:
+@@ -286,11 +291,11 @@
+         src.parent.mkdir(parents=True)
+         src.write_text("contract TM {\n  function cancel() external {\n" + "    x();\n" * 4 + "  }\n}\n")
+         findings = [
+-            {"id": "F-001", "lane": "business-logic", "severity": "High", "line": 3,
++            {"id": "F-001", "discoveryId": "run-business", "lane": "business-logic", "severity": "High", "line": 3,
+              "file": "contracts/" + TM,
+              "title": "Clawback burns from the wrong balance",
+              "description": "unbounded accounting: the bonus stays minted."},
+-            {"id": "F-002", "lane": "spec-conformance", "severity": "High", "line": 3,
++            {"id": "F-002", "discoveryId": "run-spec", "lane": "spec-conformance", "severity": "High", "line": 3,
+              "file": TM,
+              "title": "Clawback contradicts the cooling-off guarantee",
+              "description": "The whitepaper says the entitlement returns to the protocol."},
+@@ -354,7 +359,7 @@
+ 
+ 
+ def _finding(fid, lane, line, title, severity="high", description=""):
+-    return {"id": fid, "lane": lane, "file": "Auction.sol", "line": line,
++    return {"id": fid, "lane": lane, "discoveryId": "run-" + lane, "file": "Auction.sol", "line": line,
+             "title": title, "severity": severity, "description": description}
+ 
+ 
+--- a/tests/test_halmos_harness.py
++++ b/tests/test_halmos_harness.py
+@@ -343,11 +343,11 @@
+ 
+ 
+ class TestRun:
+-    def test_skip_tools_writes_harness_but_does_not_run(self, tmp_path):
++    def test_generate_only_writes_harness_but_does_not_run(self, tmp_path):
+         repo = _repo(tmp_path)
+-        res = hh.run_halmos(repo, skip_tools=True)
++        res = hh.run_halmos(repo, generate_only=True)
+         assert res["available"] is False and res["ran"] is False
+-        assert res["skippedReason"] == "skipped (--skip-tools)"
++        assert res["skippedReason"] == "prepared only; execution not requested"
+         assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
+ 
+     def test_graceful_without_halmos(self, tmp_path, monkeypatch):
+@@ -455,14 +455,14 @@
+         live = repo / "test" / "audit-core" / "HalmosChecks.t.sol"
+         live.parent.mkdir(parents=True, exist_ok=True)
+         live.write_text("// stale\n")
+-        hh.run_halmos(repo, skip_tools=True)
++        hh.run_halmos(repo, generate_only=True)
+         assert not live.exists()
+ 
+     def test_remapping_alone_counts_as_resolvable(self, tmp_path):
+         repo = _repo(tmp_path, cheatcodes=False)
+         (repo / "remappings.txt").write_text(
+             "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
+-        hh.run_halmos(repo, skip_tools=True)
++        hh.run_halmos(repo, generate_only=True)
+         assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
+ 
+     def test_sibling_interface_methods_are_not_driven(self, tmp_path):
+@@ -477,7 +477,7 @@
+             "pragma solidity ^0.8.13;\n"
+             "interface IOracle { function pokeOracle(uint256 p) external; }\n"
+             "contract Vault { function deposit(uint256 a) external {} }\n")
+-        hh.run_halmos(repo, skip_tools=True)
++        hh.run_halmos(repo, generate_only=True)
+         harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
+         assert "target.deposit(" in harness
+         assert "pokeOracle" not in harness
+@@ -520,7 +520,7 @@
+             "    constructor(address admin) {}\n"
+             "    function deposit(uint256 assets) external returns (uint256) {}\n"
+             "}\n")
+-        hh.run_halmos(repo, skip_tools=True)
++        hh.run_halmos(repo, generate_only=True)
+         harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
+         assert "target = new Vault(address(this));" in harness
+         assert "new Vault()" not in harness
+@@ -552,7 +552,7 @@
+     assert any(p["property"] == "check_supply" for p in tr["provenProperties"])
+ 
+ 
+-def test_cli_skip_tools_writes_harness(tmp_path, monkeypatch):
++def test_cli_skip_tools_does_not_write_harness(tmp_path, monkeypatch):
+     repo = _repo(tmp_path)
+     out = tmp_path / "out"
+     _with_invariants(out)
+@@ -562,7 +562,7 @@
+          "--output-dir", str(out), "--skip-tools"],
+     )
+     main()
+-    assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
++    assert not (repo / "test" / "audit-core" / "HalmosChecks.t.sol").exists()
+ 
+ 
+ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
+--- a/tests/test_tool_defects.py
++++ b/tests/test_tool_defects.py
+@@ -127,6 +127,7 @@
+         (tmp_path / "p3_automated_triage").mkdir()
+         (tmp_path / "p3_automated_triage" / "triage.json").write_text("{}")
+         record_defect(tmp_path, _fixed(
++            at="2020-01-01T00:00:00Z",
+             artifactsInvalidated=["p3_automated_triage/triage.json"]))
+         assert validation_issues(tmp_path) == []
+ 
+@@ -402,9 +403,9 @@
+             filesChanged=[], regressionTest="", rerun="not-rerun", rerunVia=""))
+         return tmp_path
+ 
+-    def test_a_report_first_row_starts_on_an_unclearable_error(self, tmp_path):
+-        self._reported(tmp_path)
+-        assert any(sev == "error" and "changed no source file" in msg
++    def test_a_report_first_row_preserves_unresolved_coverage(self, tmp_path):
++        self._reported(tmp_path)
++        assert any(sev == "warning" and "repair is reported" in msg
+                    for sev, msg in validation_issues(tmp_path))
+ 
+     def test_the_fix_can_be_filled_in_afterwards(self, tmp_path):
+--- a/docs/artifacts.md
++++ b/docs/artifacts.md
+@@ -19,6 +19,15 @@
+   each artifact against its golden template shape and verifies cross-phase id-joins resolve
+   (see [tool surface](tool-surface.md)).
+ - Class-to-file mapping below is authoritative (from the server's artifact map).
++- CLI/MCP phase writes through the atomic writer record input/output hashes,
++  producer and run identity in `.artifact-provenance.json` at the output root.
++  `validate` checks these receipts and downstream dependencies for staleness.
++  Legacy artifacts have no retrospective receipt; a defect invalidation with
++  no usable timestamp is explicitly unverified.
++- `tool-defects.json` separates the diagnosis (`verdict`) from `repairStatus`
++  (`reported`, `deferred`, `fixed`) and rerun verification. A deferred confirmed
++  defect remains a coverage limitation. Phase closure separately exposes
++  attempted, errored and never-run tools; an error still leaves work open.
+ - **Most** artifacts also get a rendered `.md` sibling, but not all: 21 have no
+   renderer registered (`scope-conflicts`, `scope-signoff`, `erc-compliance`,
+   `storage-layout-diff`, `value-flow-completeness`, `zk-provenance`, `monitoring`,
+@@ -561,6 +570,13 @@
+ ### `findings.json`: `ManualFindings`
+ The finding ledger produced across the manual review lanes.
+ 
++Each finding can carry `discoveryId` and `briefId`. Record the discovery run's
++identity and any shared preliminary brief using `add-finding --discovery-id`
++and `--brief-id` (MCP: `discoveryId`, `briefId`). Lane convergence counts
++independent origins only when discovery provenance is supplied; shared briefs,
++shared discovery IDs and repeated lane origins count together. Lane labels
++alone retain descriptive agreement but cannot justify promotion.
++
+ | Field | Type | Notes |
+ |---|---|---|
+ | `findings` | `list[Finding]` | Recorded findings (evidence, `file:line`) |
+--- a/src/audit_core/redact.py
++++ b/src/audit_core/redact.py
+@@ -339,7 +339,9 @@
+ _ONCHAIN_REF_LABEL_RE = re.compile(
+     r"\b(?:tx|txn|txid|transaction|block)(?:e?s)?(?:[ _-]?hash(?:e?s)?)?\b"
+     r"\s*[:=#]?\s*"
+-    r"(?:[`'\"(\[<]*(?:0[xX])?[0-9a-fA-F]{64}[`'\")\]>]*\s*(?:,|and|&|/|\+)\s*)*"
++    r"(?:[`'\"(\[<]*(?:0[xX])?[0-9a-fA-F]{64}[`'\")\]>]*"
++    r"(?:\s*\(block\s+\d+(?:,\s*block\s+timestamp\s+\d+)?\))?"
++    r"\s*(?:,|and|&|/|\+)\s*)*"
+     r"[`'\"(\[<]*$",
+     re.IGNORECASE,
+ )
+@@ -718,10 +720,18 @@
+     for pattern, replacement in _RULES:
+         if skip_heuristic and _is_heuristic(replacement):
+             continue
++        # Keep the full narrative for context-sensitive rules. Only assignment
++        # heuristics are suppressed inside code; splitting into substrings
++        # discarded the transaction/digest label beside an inline code span.
++        code_spans = [(m.start(), m.end()) for m in _CODE_SPAN_RE.finditer(result)] \
++            if _is_heuristic(replacement) else []
+         # Every rule logs, not just the hex64 one. A partial log is worse than
+         # none: "nothing was masked" is exactly the claim that let four
+         # typehashes reach a client deliverable as `[REDACTED]`. (#3537)
+-        def _logged(m: re.Match[str], _repl=replacement, _pat=pattern) -> str:
++        def _logged(m: re.Match[str], _repl=replacement, _pat=pattern,
++                    _spans=code_spans) -> str:
++            if any(m.start() < end and m.end() > start for start, end in _spans):
++                return m.group(0)
+             out = _repl(m) if callable(_repl) else _repl
+             if out != m.group(0):
+                 _note_mask(_rule_name(_pat, _repl), m)
+@@ -764,14 +774,7 @@
+     if not text or not isinstance(text, str):
+         return Redacted(text)
+ 
+-    out: list[str] = []
+-    last = 0
+-    for m in _CODE_SPAN_RE.finditer(text):
+-        out.append(_apply(text[last:m.start()], skip_heuristic=False))
+-        out.append(_apply(m.group(0), skip_heuristic=True))
+-        last = m.end()
+-    out.append(_apply(text[last:], skip_heuristic=False))
+-    return Redacted("".join(out))
++    return Redacted(_apply(text, skip_heuristic=False))
+ 
+ 
+ def redact_obj(obj: object) -> object:
+--- a/tests/test_p2_optimizers.py
++++ b/tests/test_p2_optimizers.py
+@@ -676,7 +676,7 @@
+         # seven of the ten p4 lanes.
+         assert set(PHASE_INPUTS["review_allocation"].filenames()) == {
+             "threat-model.json", "triage.json", "expected-policies.json",
+-            "fingerprint.json"}
++            "fingerprint.json", "scope.json"}
+ 
+     def test_each_optimizer_has_a_declared_consumer(self) -> None:
+         # The whole point of #3367: an artifact nothing declares as an input is
+--- a/tests/test_p3_mochi_triage.py
++++ b/tests/test_p3_mochi_triage.py
+@@ -70,14 +70,12 @@
+ 
+ 
+ def test_the_review_queue_key_is_entry_point():
+-    """`_locators` read `file`/`locator`; `ReviewQueueEntry` has neither and
+-    never has, so #3518's ranking was dead code on every EVM target and the
+-    alphabetical fallback is what ran."""
++    """Entry-point identity remains available alongside optional source paths."""
+     from audit_core.models import ReviewQueueEntry
+ 
+     fields = ReviewQueueEntry.__dataclass_fields__
+     assert "entryPoint" in fields
+-    assert "file" not in fields and "locator" not in fields
++    assert "file" in fields and "locator" not in fields
+ 
+ 
+ def test_prioritise_targets_reads_the_review_queue(tmp_path):

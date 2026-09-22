@@ -250,10 +250,14 @@ enforced transfer); an ERC-4907 `userOf` that ignores `expires`, and a `setUser`
 with no owner/approved gate. Does not touch `nft_scan` or the ERC-20 passes.
 
 **`xerc20_scan`**: tag `xerc20-crosschain`. ERC-7281 (xERC20) / ERC-7802.
-`xerc20-mint-no-rate-limit` (H/M), `erc7802-crosschain-unauthorized` (H/H).
+`xerc20-mint-no-rate-limit` (H/M), `erc7802-crosschain-unauthorized` (H/H),
+`erc7802-crosschain-auth-undecided` (L/L).
 Flags an xERC20 `mint`/`burn` a bridge can reach without consuming its per-bridge
 rate limit (unbacked supply from one compromised bridge) and a
-`crosschainMint`/`crosschainBurn` with no caller authorization.
+`crosschainMint`/`crosschainBurn` with no caller authorization. The caller check
+resolves the modifiers applied on the signature to their same-file bodies, so a
+project-named gate (`onlyAuthorizedSender`) counts; a modifier defined in another
+file is reported as *undecided* rather than as unguarded.
 
 **`erc3009_scan`**: tag `erc3009`. `transferWithAuthorization` (USDC/Circle family).
 `erc3009-transferwithauth-frontrunnable` (M/M), `erc3009-auth-not-consumed` (H/M),

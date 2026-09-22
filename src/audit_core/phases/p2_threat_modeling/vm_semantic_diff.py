@@ -452,6 +452,10 @@ def _render_markdown(report: VmSemanticDiffReport) -> str:
     lines.append("# VM Semantic Diff Report")
     lines.append("")
 
+    if report.skippedReason:
+        lines.append(f"**Skipped:** {report.skippedReason}")
+        lines.append("")
+
     # Environment summary table
     lines.append("## Environment Summary")
     lines.append("")
@@ -604,6 +608,51 @@ def build_vm_semantic_diff(
 #  Convenience: build from chain names (uses framework registry)
 # ---------------------------------------------------------------------------
 
+def _profile_or_placeholder(name: str) -> ChainSemanticProfile:
+    """The registered profile, or a name-only placeholder. (#3855)
+
+    The placeholder carries the requested name and nothing else, so the artefact
+    records what was asked without asserting semantics audit-core does not have.
+    Inventing plausible field values here would be worse than the crash it
+    replaces: the diff would then report confident mismatches against a
+    fabricated VM. The side that IS registered keeps its real profile, so the
+    artefact shows exactly which half of the comparison was available.
+    """
+    profile = get_framework_profile(name)
+    if profile is not None:
+        return profile
+    return ChainSemanticProfile(
+        chain=name,
+        notes="no registered semantic profile for this chain",
+    )
+
+
+def _unprofiled_chain_skip(
+    source_chain: str,
+    dest_chain: str,
+    unknown: list[str],
+    *,
+    output_dir: Path | None,
+    notes: str,
+) -> VmSemanticDiffReport:
+    """The graceful-degradation report for an unregistered chain name. (#3855)"""
+    named = ", ".join(f"'{n}'" for n in unknown)
+    reason = (
+        f"No VM semantic profile is registered for {named}. "
+        f"Registered chains: {', '.join(list_framework_profiles())}. "
+        f"The source and the destination were not compared."
+    )
+    _log(f"skipped: {reason}")
+    report = VmSemanticDiffReport(
+        source=_profile_or_placeholder(source_chain),
+        dest=_profile_or_placeholder(dest_chain),
+        skippedReason=reason,
+        notes=notes,
+    )
+    save_raw(output_dir, "vm-semantic-diff", _render_markdown(report))
+    return report
+
+
 def build_vm_semantic_diff_from_names(
     source_chain: str,
     dest_chain: str,
@@ -611,18 +660,29 @@ def build_vm_semantic_diff_from_names(
     output_dir: Path | None = None,
     notes: str = "",
 ) -> VmSemanticDiffReport:
-    """Look up *source_chain* and *dest_chain* in the framework registry and diff."""
+    """Look up *source_chain* and *dest_chain* in the framework registry and diff.
+
+    A name with no registered profile is a **skip**, not a failure. This used to
+    raise ``ValueError``, and because neither entrypoint caught it the exception
+    left ``main()`` as a traceback: exit 1, no artefact on disk, and no phase
+    ledger row. Nothing downstream could then tell "this tool does not apply to
+    this target" from "this tool crashed" from "this tool was never run", which
+    is the one distinction the ledger exists to make. An unregistered chain is
+    the same class of condition as an absent binary (:data:`phase_closure.SKIPPED`
+    covers "a binary **or a capability** is absent"), so it degrades the same
+    way: a written artefact carrying ``skippedReason``, exit 0, ledger row
+    ``skipped``. Two *known* chains behave exactly as before. (#3855)
+    """
     src = get_framework_profile(source_chain)
     dst = get_framework_profile(dest_chain)
-    if src is None:
-        raise ValueError(
-            f"Unknown source chain {source_chain!r}. "
-            f"Registered: {list_framework_profiles()}"
-        )
-    if dst is None:
-        raise ValueError(
-            f"Unknown dest chain {dest_chain!r}. "
-            f"Registered: {list_framework_profiles()}"
+    if src is None or dst is None:
+        unknown = [
+            name for name, profile in ((source_chain, src), (dest_chain, dst))
+            if profile is None
+        ]
+        return _unprofiled_chain_skip(
+            source_chain, dest_chain, unknown,
+            output_dir=output_dir, notes=notes,
         )
     inp = VmSemanticDiffInput(source=src, dest=dst, notes=notes)
     return build_vm_semantic_diff(

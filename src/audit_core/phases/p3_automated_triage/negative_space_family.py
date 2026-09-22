@@ -111,10 +111,56 @@ def _index(name: str) -> str:
     return rf"\b{re.escape(name)}\s*(?:\[[^\]]*\])*\s*"
 
 
-def _writes(body: str, name: str) -> bool:
+def _path(name: str) -> str:
+    """*name* plus any chain of index and member selections: ``m[k][j].field``.
+
+    An lvalue rooted at a state variable is not always the bare name: a struct
+    in a mapping is assigned field by field, and ``_index`` stopped at the last
+    ``]``. (#3704)
+    """
+    return rf"\b{re.escape(name)}\s*(?:\[[^\]]*\]|\.\s*\w+)*\s*"
+
+
+#: A local binding that aliases storage: ``T storage x = <expr>;``. The captured
+#: name is the alias; whether it aliases the variable we are asking about is
+#: decided by what follows the ``=``.
+_STORAGE_ALIAS_RE = re.compile(r"\bstorage\s+(\w+)\s*=\s*([^;]*);")
+
+
+def _storage_aliases(body: str, name: str) -> set[str]:
+    """Local ``storage`` pointers bound to *name* in *body*.
+
+    ``DailyVolumeTracker storage t = dailyVolumes[token][relayer];`` makes every
+    later ``t.field = ...`` a write to ``dailyVolumes``, and this is the idiomatic
+    way to update a struct held in a mapping. A write vocabulary that only looks
+    for the state variable's own name sees no write at all and the
+    ``read_never_written`` rule then reports a mapping updated three lines below
+    as never written -- a rule whose entire value is asserting absence, asserting
+    it wrongly. (#3704)
+    """
+    from audit_core.solidity_references import storage_alias_bases
+
+    return set(storage_alias_bases(body, {name}))
+
+
+
+def _assigns(body: str, name: str) -> bool:
+    """Whether an lvalue rooted at *name* is assigned, incremented or deleted.
+
+    Covers the postfix and the **prefix** increment: ``++mapCounter;`` is the
+    only write to the counter in a typical registry, and a vocabulary that reads
+    only ``name++`` misses it. (#3704)
+    """
     return bool(
-        re.search(_index(name) + r"(?:=(?!=)|[-+*/|&^]=|\+\+|--)", body)
-        or re.search(rf"\bdelete\s+{re.escape(name)}\b", body)
+        re.search(_path(name) + r"(?:=(?!=)|[-+*/|&^]=|\+\+|--)", body)
+        or re.search(r"(?:\+\+|--)\s*" + _path(name), body)
+        or re.search(rf"\bdelete\s+{_path(name)}", body)
+    )
+
+
+def _writes(body: str, name: str) -> bool:
+    return _assigns(body, name) or any(
+        _assigns(body, alias) for alias in _storage_aliases(body, name)
     )
 
 

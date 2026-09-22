@@ -276,6 +276,9 @@ def test_all_tools_registered() -> None:
         # phase-order gate (audit_core.phase_closure) — core, so a blocked
         # phase can always be diagnosed and closed out from inside it.
         "phase_status", "phase_waive",
+        # property ledger (#3733) — core for the same reason: the phase it
+        # gates has to be able to record decisions and close from inside itself.
+        "record_property", "seed_properties",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"

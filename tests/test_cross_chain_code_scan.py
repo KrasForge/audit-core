@@ -343,6 +343,33 @@ contract OApp {
         assert "_credit" in recv
         assert "handleReceiveMessage" in recv
 
+    def test_detects_oft_debit_as_a_send(self, tmp_path: Path) -> None:
+        # #3762: `_debit` is the OFT send-side hook and `_credit` the
+        # receive-side one -- a matched pair. Only `_credit` was in the
+        # vocabulary, so a LayerZero V2 OFT (whose `_lzSend` is inherited from
+        # OFTCore under lib/ and so never appears in first-party source) showed
+        # receiveSites>0 and sendSites=0, and the message catalogue built from
+        # these hits reported "no cross-chain message patterns found".
+        repo = _write_sol(tmp_path, "DestinationOFT.sol", """
+contract DestinationOFT is OFT {
+    function _debit(
+        address _from,
+        uint256 _amountLD,
+        uint256 _minAmountLD,
+        uint32 _dstEid
+    ) internal virtual override returns (uint256 a, uint256 b) {
+        (a, b) = super._debit(_from, _amountLD, _minAmountLD, _dstEid);
+    }
+
+    function _credit(address to, uint256 amt, uint32 eid) internal returns (uint256) {
+        return super._credit(to, amt, eid);
+    }
+}
+""")
+        hits = scan_message_patterns(repo)
+        assert "_debit" in {h.function for h in hits if h.pattern == "send"}
+        assert "_credit" in {h.function for h in hits if h.pattern == "receive"}
+
     def test_detects_nonce_and_guid(self, lz_repo: Path) -> None:
         hits = scan_message_patterns(lz_repo)
         patterns = {h.pattern for h in hits}

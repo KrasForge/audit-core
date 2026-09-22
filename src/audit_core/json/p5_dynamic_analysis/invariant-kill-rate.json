@@ -10,6 +10,17 @@
   "mutantsKilled": 0,
   "baselineTestsExecuted": 0,
   "invariantKillRate": null,
+  "campaignIntensity": {
+    "source": "",
+    "profile": "",
+    "fuzzRuns": 0,
+    "invariantRuns": 0,
+    "invariantDepth": 0,
+    "envOverrides": [
+      ""
+    ],
+    "reason": ""
+  },
   "perMutant": [],
   "perInvariant": [],
   "perMethod": [],

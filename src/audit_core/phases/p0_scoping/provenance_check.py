@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import posixpath
 import re
 import subprocess
 from dataclasses import dataclass
@@ -120,6 +121,7 @@ def verify_commit(
     *,
     dirty: list[str] | None = None,
     degraded: list[str] | None = None,
+    audited_paths: list[str] | None = None,
 ) -> tuple[bool, str]:
     """Verify that the repo HEAD matches the expected commit hash.
 
@@ -145,11 +147,19 @@ def verify_commit(
     actual = result.stdout.strip()
     matched = _head_matches(expected_commit, actual)
 
-    # ``-uno`` skips untracked files on purpose: the default ``audit-output/``
-    # directory is untracked and would otherwise mark every run dirty. Tracked
-    # modifications are what breaks the "the audited bytes are the pinned
-    # commit" claim. (#2573)
-    status = _run(["git", "status", "--porcelain", "-uno"], cwd=repo, timeout=15)
+    # Include untracked files, then keep only the ones that can affect the audit
+    # surface.  ``-uno`` made an untracked in-scope Solidity file invisible, so
+    # a checkout could report commitVerified=True while auditing bytes that do
+    # not exist in the pinned commit.  Conversely, treating every untracked file
+    # as dirty would make the framework's own audit-output/ invalidate every
+    # run.  The caller supplies the authoritative in-scope paths when available;
+    # standalone callers conservatively treat Solidity/Rust/build config files
+    # as audit-relevant.
+    status = _run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=repo,
+        timeout=15,
+    )
     if status.returncode != 0:
         if degraded is not None:
             degraded.append(
@@ -157,8 +167,33 @@ def verify_commit(
                 "work tree is clean at the reviewed commit",
             )
         return False, actual  # cleanliness unknown → never report verified
-    # porcelain v1 lines are "XY <path>"; keep the path for the caller's note.
-    modified = [ln[3:].strip() for ln in status.stdout.splitlines() if ln.strip()]
+    def _untracked_is_relevant(path: str) -> bool:
+        clean = path.strip().strip('"').replace("\\", "/")
+        if audited_paths is not None:
+            for item in audited_paths:
+                if not isinstance(item, str):
+                    continue
+                wanted = item.strip().strip("/").replace("\\", "/")
+                if clean == wanted or (wanted and clean.startswith(wanted + "/")):
+                    return True
+            return False
+        name = Path(clean).name.lower()
+        return (
+            clean.lower().endswith((".sol", ".rs"))
+            or name in {"foundry.toml", "package.json", "cargo.toml", "cargo.lock"}
+            or name.startswith("hardhat.config.")
+        )
+
+    # porcelain v1 lines are "XY <path>". Tracked modifications always count;
+    # untracked files count only when they are part of (or can define) the audit.
+    modified: list[str] = []
+    for ln in status.stdout.splitlines():
+        if not ln.strip():
+            continue
+        path = ln[3:].strip()
+        if ln.startswith("??") and not _untracked_is_relevant(path):
+            continue
+        modified.append(path)
     if modified and dirty is not None:
         dirty.extend(modified)
     if not expected_commit.strip():
@@ -178,6 +213,50 @@ def _commit_status(expected_commit: str, actual: str, verified: bool) -> str:
     if not actual:
         return "unverified"  # expected a commit but git could not resolve HEAD
     return "verified" if verified else "unverified"
+
+
+# ── where the dependencies live ─────────────────────────────────────────────
+
+
+def _dependency_roots(repo: Path) -> list[Path]:
+    """Every directory whose ``lib/`` and ``.gitmodules`` this check must read.
+
+    The repo root plus every build root under it. Both halves of the git
+    provenance triad used to probe ``<repo>/lib`` and ``<repo>/.gitmodules``
+    alone, which is right only when the Solidity project *is* the repo root. A
+    workspace of sibling Foundry projects (three roots, thirteen dependency
+    trees, a ``.gitmodules`` one level down) therefore reported
+    ``submodules: 0, vendoredDeps: 0`` with ``completeness: 1.0`` — "checked,
+    there are none" for directories the scan never opened, and the unpinnable
+    trees are exactly the supply-chain finding this check exists to surface.
+    (#3742, the provenance half of #3549/#3741)
+
+    The root is included even when it carries no build config of its own, so a
+    single-project layout returns exactly what it always did.
+
+    The rule itself now lives in :func:`audit_core.build_roots.build_roots`,
+    shared with the eight Phase-1/Phase-3 producers that had the same root-only
+    blind spot (#3744). This wrapper stays because the name says what THIS check
+    wants the roots for.
+    """
+    from audit_core.build_roots import build_roots
+
+    return build_roots(repo)
+
+
+def _root_rel(repo: Path, root: Path) -> str:
+    """*root* relative to *repo* in posix form; ``""`` for the repo itself."""
+    try:
+        rel = root.relative_to(repo).as_posix()
+    except ValueError:
+        return ""
+    return "" if rel in (".", "") else rel
+
+
+def _repo_rel_path(prefix: str, path: str) -> str:
+    """Join a build root's *prefix* to a path reported relative to that root."""
+    joined = f"{prefix}/{path}" if prefix else path
+    return posixpath.normpath(joined)
 
 
 # ── submodule verification ──────────────────────────────────────────────────
@@ -203,40 +282,109 @@ def verify_submodules(
     timeout on a large tree → rc 124, other git error) — so the caller can tell
     "checked, no submodules" (rc 0, empty output) apart from "could not check",
     which otherwise both produce an empty list. (#1750)
-    """
-    result = _run(
-        ["git", "submodule", "status", "--recursive"], cwd=repo, timeout=30,
-    )
-    if result.returncode != 0:
-        if degraded is not None:
-            degraded.append(
-                f"`git submodule status` exited {result.returncode}: "
-                "submodule pin verification could not complete",
-            )
-        return []
-    if not result.stdout:
-        return []  # rc 0 with no output → genuinely no submodules (clean)
 
+    Every build root is asked, not the repo root alone, and each root's own
+    ``.gitmodules`` is read: a declaration git has no pin for (the submodule is
+    not registered in *this* work tree, e.g. a contest snapshot copied out of a
+    parent repo) is recorded with an empty ``pinnedTo`` and ``verified=False``
+    rather than dropped, because "declared but unpinnable" is a supply-chain
+    finding and collapsing it to zero entries reads as "there are none".
+    (#3742)
+    """
     entries: list[SubmoduleEntry] = []
-    for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if not line:
+    by_path: dict[str, SubmoduleEntry] = {}
+
+    for root in _dependency_roots(repo):
+        prefix = _root_rel(repo, root)
+        result = _run(
+            ["git", "submodule", "status", "--recursive"], cwd=root, timeout=30,
+        )
+        if result.returncode != 0:
+            if degraded is not None:
+                where = prefix or "the repo root"
+                degraded.append(
+                    f"`git submodule status` exited {result.returncode} in "
+                    f"{where}: submodule pin verification could not complete",
+                )
             continue
-        # git submodule status prefixes the SHA with the working state: a clean
-        # entry (checked out at the pinned SHA) starts with the hex SHA itself
-        # (the leading space was stripped above), while '+' (checked out at a
-        # different SHA), '-' (not initialized) and 'U' (merge conflict) all mean
-        # the checkout does not match the pin. Only the clean state is verified —
-        # the old ``startswith("+")`` test marked '-'/'U' entries verified=True.
-        unverified = line[:1] in "+-U"
-        match = _SUBMODULE_STATUS_RE.match(line.lstrip("+-U "))
-        if match and match.group("path").strip():
-            entries.append(SubmoduleEntry(
-                path=match.group("path").strip(),
+        for line in (result.stdout or "").strip().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # git submodule status prefixes the SHA with the working state: a
+            # clean entry (checked out at the pinned SHA) starts with the hex
+            # SHA itself (the leading space was stripped above), while '+'
+            # (checked out at a different SHA), '-' (not initialized) and 'U'
+            # (merge conflict) all mean the checkout does not match the pin.
+            # Only the clean state is verified — the old ``startswith("+")``
+            # test marked '-'/'U' entries verified=True.
+            unverified = line[:1] in "+-U"
+            match = _SUBMODULE_STATUS_RE.match(line.lstrip("+-U "))
+            if not (match and match.group("path").strip()):
+                continue
+            # Paths print relative to the CWD, so they are relative to the build
+            # root we asked, not to the repo. Re-anchor before deduping, or the
+            # same submodule seen from two roots lands under two paths. (#3742)
+            path = _repo_rel_path(prefix, match.group("path").strip())
+            if path in by_path:
+                continue
+            entry = SubmoduleEntry(
+                path=path,
                 pinnedTo=match.group("sha"),
                 verified=not unverified,
-            ))
+            )
+            by_path[path] = entry
+            entries.append(entry)
+
+    entries += _unpinned_declared_submodules(repo, by_path, degraded=degraded)
     return entries
+
+
+def _declared_submodule_paths(gitmodules: Path) -> list[str]:
+    """The ``path =`` values declared in a ``.gitmodules`` file. (#3742)"""
+    from audit_core.phases.p0_scoping.sbom_ingestion import parse_gitmodules
+
+    try:
+        text = gitmodules.read_text(errors="replace")
+    except OSError:
+        return []
+    return parse_gitmodules(text)[0]
+
+
+def _unpinned_declared_submodules(
+    repo: Path,
+    by_path: dict[str, SubmoduleEntry],
+    *,
+    degraded: list[str] | None = None,
+) -> list[SubmoduleEntry]:
+    """Submodules a ``.gitmodules`` declares that git reported no pin for.
+
+    These are the ones with no verifiable provenance at all, so they must be
+    distinguishable from "no dependencies": recorded with ``pinnedTo=""`` and
+    ``verified=False``, and degrading the check so an absent finding is never
+    read as a clean one. (#3742)
+    """
+    extra: list[SubmoduleEntry] = []
+    for root in _dependency_roots(repo):
+        gitmodules = root / ".gitmodules"
+        if not gitmodules.is_file():
+            continue
+        prefix = _root_rel(repo, root)
+        for declared in _declared_submodule_paths(gitmodules):
+            path = _repo_rel_path(prefix, declared)
+            if path in by_path:
+                continue
+            entry = SubmoduleEntry(path=path, pinnedTo="", verified=False)
+            by_path[path] = entry
+            extra.append(entry)
+            if degraded is not None:
+                where = f"{prefix}/.gitmodules" if prefix else ".gitmodules"
+                degraded.append(
+                    f"{path} is declared in {where} but git reports no pin for "
+                    f"it: the dependency's upstream commit is UNVERIFIABLE, "
+                    f"not clean",
+                )
+    return extra
 
 
 # ── vendored dependency diff ────────────────────────────────────────────────
@@ -253,15 +401,43 @@ def check_vendored_deps(
     ``locallyModified=False``, indistinguishable from "checked, clean". (#1750)
     A dep that is not its own git work tree has no reference to compare against
     at all, so it is likewise recorded as unverifiable rather than clean. (#3016)
+
+    Every build root's ``lib/`` is walked, not ``<repo>/lib`` alone, so a
+    workspace of sibling projects reports its dependency trees instead of the
+    empty list that a repo root without a ``lib/`` used to produce. (#3742)
+
+    A dependency can also be vendored **by copying its source files in**, with
+    no ``lib/`` and no package manager anywhere — the TronBox / flattened /
+    Remix-export convention. That layout was structurally invisible: the whole
+    walk was scoped to ``lib/``, so a bridge whose build root holds ~50
+    hand-copied OpenZeppelin files beside its own contracts reported
+    ``vendoredDeps: 0, degraded: false, completeness: 1.0``, and a reader could
+    not tell "this repo vendors nothing" from "this repo vendors 50 files in a
+    layout I do not inspect". :func:`_source_vendored_deps` reads the upstream
+    release header those copies carry, which is the same UNVERIFIABLE-not-clean
+    state as a plain ``lib/`` directory. (#3852)
     """
     deps: list[VendoredDep] = []
-    lib_dir = repo / "lib"
+    for root in _dependency_roots(repo):
+        deps += _vendored_deps_under(repo, root, degraded=degraded)
+    deps += _source_vendored_deps(repo, degraded=degraded)
+    return deps
+
+
+def _vendored_deps_under(
+    repo: Path, root: Path, *, degraded: list[str] | None = None,
+) -> list[VendoredDep]:
+    """:func:`check_vendored_deps` for one build root. (#3742)"""
+    deps: list[VendoredDep] = []
+    lib_dir = root / "lib"
     if not lib_dir.is_dir():
         return deps
+    prefix = _root_rel(repo, root)
 
     for child in sorted(lib_dir.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
             continue
+        label = _repo_rel_path(prefix, f"lib/{child.name}")
         # A vendored dep under lib/ is usually a git submodule (its own work
         # tree). Running `git diff` from the parent on a gitlink only surfaces
         # the pinned-commit pointer, not edits to files *inside* the submodule —
@@ -274,7 +450,11 @@ def check_vendored_deps(
                 cwd=child,
                 timeout=15,
             )
-            unverifiable = False
+            # A `.git` that is a dangling `gitdir:` pointer — what a workspace
+            # staged out of a parent repo leaves behind — makes this exit 128.
+            # The tree looks like a submodule and has no readable pin, so it is
+            # the same UNVERIFIABLE state as a plain directory, not clean. (#3742)
+            unverifiable = result.returncode != 0
         else:
             # A plain vendored directory has no in-repo reference to diff
             # against: an audit target is a fresh clone, so working tree ==
@@ -291,27 +471,133 @@ def check_vendored_deps(
             unverifiable = result.returncode == 0 and not (result.stdout or "").strip()
         if result.returncode != 0 and degraded is not None:
             degraded.append(
-                f"`git` exited {result.returncode} for lib/{child.name}: "
+                f"`git` exited {result.returncode} for {label}: "
                 "local-modification check could not complete",
             )
         modified = bool(result.stdout and result.stdout.strip())
         diff_summary = result.stdout.strip() if modified else None
         if unverifiable:
-            if degraded is not None:
+            # The failed-git case already appended its own (accurate) note
+            # above; adding "is not a git work tree" on top of it would be both
+            # duplicated and wrong about why.
+            if degraded is not None and result.returncode == 0:
                 degraded.append(
-                    f"lib/{child.name} is not a git work tree: local "
+                    f"{label} is not a git work tree: local "
                     "modifications relative to the upstream release could not "
                     "be established",
                 )
             diff_summary = (
-                "not a git work tree, so there is no upstream reference to diff "
-                "against. Local modification is UNVERIFIABLE, not clean"
+                "no usable upstream reference to diff against (not a git work "
+                "tree, or its gitdir does not resolve). Local modification is "
+                "UNVERIFIABLE, not clean"
             )
         deps.append(VendoredDep(
-            path=f"lib/{child.name}",
+            path=label,
             locallyModified=modified,
             diffSummary=diff_summary,
         ))
+    return deps
+
+
+#: A source file copied out of a released package carries a header comment
+#: naming that package, the release it came from, and the file's path *inside*
+#: the package — ``// OpenZeppelin Contracts (last updated v4.9.0)
+#: (access/AccessControl.sol)``, and the older ``// OpenZeppelin Contracts
+#: v4.4.1 (token/ERC20/ERC20.sol)``. The shape, not a list of package names, is
+#: what is matched: a comment stating BOTH a version and an upstream path is a
+#: file declaring itself a copy of someone else's release. First-party code
+#: does not describe itself that way. (#3852)
+_UPSTREAM_HEADER_RE = re.compile(
+    r"^\s*//+\s*(?P<pkg>[A-Za-z][\w.\- ]{1,39}?)"
+    r"\s+(?:\(last updated\s+v(?P<uver>\d[\w.\-]*)\)|v(?P<ver>\d[\w.\-]*))"
+    r"\s+\((?P<path>[\w./\-]+\.sol)\)\s*$",
+    re.MULTILINE,
+)
+
+#: Directories the source-vendoring sweep never descends. ``lib`` is excluded
+#: because :func:`_vendored_deps_under` already reports it and a second entry
+#: for the same tree would double-count; the rest are package-manager and build
+#: output, which are not vendored *source*.
+_SOURCE_VENDOR_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "lib", "out", "artifacts", "cache", "coverage",
+    "build", "typechain", "typechain-types", ".venv", "venv",
+})
+
+#: Bytes of each ``.sol`` file read looking for the header. The header is the
+#: first or second line by convention; a whole-file read across a large repo
+#: would be the expensive way to learn the same thing.
+_HEADER_PROBE_BYTES = 2048
+
+
+def _source_vendored_deps(
+    repo: Path, *, degraded: list[str] | None = None,
+) -> list[VendoredDep]:
+    """Dependencies vendored by copying source files into the tree. (#3852)
+
+    One entry per directory holding such copies, mirroring the one-entry-per-
+    dependency-tree shape ``lib/`` produces. ``locallyModified`` is **never**
+    guessed: the copies are tracked in the target's own history, so a fresh
+    clone is clean by construction and there is no upstream release on disk to
+    diff against. That is UNVERIFIABLE — the same answer the plain-directory
+    case reaches (#3016) — so each entry also degrades the check rather than
+    letting ``locallyModified=False`` read as "compared, unmodified".
+    """
+    by_dir: dict[str, dict[str, set[str]]] = {}
+    counts: dict[str, int] = {}
+    unreadable = 0
+    for path in sorted(repo.rglob("*.sol")):
+        try:
+            rel = path.relative_to(repo)
+        except ValueError:  # pragma: no cover - rglob yields children only
+            continue
+        if any(part in _SOURCE_VENDOR_SKIP_DIRS for part in rel.parts[:-1]):
+            continue
+        try:
+            with path.open("r", errors="replace") as fh:
+                head = fh.read(_HEADER_PROBE_BYTES)
+        except OSError:
+            unreadable += 1
+            continue
+        match = _UPSTREAM_HEADER_RE.search(head)
+        if match is None:
+            continue
+        parent = rel.parent.as_posix()
+        parent = "" if parent == "." else parent
+        pkg = " ".join(match.group("pkg").split())
+        version = match.group("uver") or match.group("ver") or ""
+        by_dir.setdefault(parent, {}).setdefault(pkg, set()).add(version)
+        counts[parent] = counts.get(parent, 0) + 1
+
+    deps: list[VendoredDep] = []
+    for parent, packages in sorted(by_dir.items()):
+        label = parent or "."
+        described = "; ".join(
+            f"{pkg} {', '.join(sorted(v for v in versions if v))}".strip()
+            for pkg, versions in sorted(packages.items())
+        )
+        count = counts.get(parent, 0)
+        deps.append(VendoredDep(
+            path=label,
+            locallyModified=False,
+            diffSummary=(
+                f"{count} source file(s) here declare an upstream release "
+                f"header ({described}): the dependency is vendored by copy, "
+                "not by lib/ or a package manager. No upstream release is "
+                "available locally to diff against, so local modification is "
+                "UNVERIFIABLE, not clean"
+            ),
+        ))
+        if degraded is not None:
+            degraded.append(
+                f"{label} holds {count} file(s) copied from {described} with no "
+                f"upstream release to diff against: whether those vendored "
+                f"sources were modified is UNVERIFIABLE, not clean",
+            )
+    if unreadable and degraded is not None:
+        degraded.append(
+            f"{unreadable} Solidity file(s) could not be read: whether they are "
+            "vendored copies of an upstream release was not established",
+        )
     return deps
 
 
@@ -319,38 +605,29 @@ def check_vendored_deps(
 
 
 def detect_generated_files(repo: Path) -> list[str]:
-    """Detect files that appear to be auto-generated."""
+    """Detect generated files across the same source set Phase 0 audits."""
     generated: list[str] = []
     gen_markers = [
         re.compile(r"DO NOT EDIT", re.IGNORECASE),
         re.compile(r"AUTO.?GENERATED", re.IGNORECASE),
         re.compile(r"GENERATED BY", re.IGNORECASE),
     ]
-    source_dirs = ["src", "contracts", "solidity", "protocol"]
-    # Scan every existing source dir — a mixed Hardhat+Foundry repo keeps
-    # contracts under both src/ and contracts/, so stopping after the first
-    # would miss generated-file markers in the other. (#894)
-    for d in source_dirs:
-        src = repo / d
-        if not src.is_dir():
+    from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+    # Reuse the scope enumerator rather than a second root-only src/contracts
+    # walk.  That covers nested build roots and custom source directories while
+    # still excluding vendored/build-output trees.
+    for rel in select_solidity_files(repo)[0]:
+        sol = repo / rel
+        try:
+            # Read only the first 5 lines — generated-file markers live in the
+            # file header. ``islice`` stops the iterator early. (#1750)
+            with sol.open("r", errors="replace") as fh:
+                header = "".join(itertools.islice(fh, 5))
+        except OSError:
             continue
-        for sol in src.rglob("*.sol"):
-            try:
-                # Read only the first 5 lines — generated-file markers live in
-                # the file header. ``islice`` stops the file iterator early so a
-                # large generated file is not slurped whole (the old
-                # ``read_text().splitlines()[:5]`` loaded the entire file). (#1750)
-                with sol.open("r", errors="replace") as fh:
-                    header = "".join(itertools.islice(fh, 5))
-            except OSError:
-                continue
-            for marker in gen_markers:
-                if marker.search(header):
-                    try:
-                        generated.append(str(sol.relative_to(repo)))
-                    except ValueError:
-                        generated.append(sol.name)
-                    break
+        if any(marker.search(header) for marker in gen_markers):
+            generated.append(rel)
     return generated
 
 
@@ -640,6 +917,39 @@ def normalise_runtime(runtime_hex: str, immutable_refs: object = None) -> str:
     return mask_immutables(strip_metadata(runtime_hex), immutable_refs)
 
 
+def _match_detail(fetched: str, compiled: str) -> str:
+    """Why two objects that MATCH after normalisation were not byte-identical. Pure.
+
+    A match is reported after the metadata trailer is stripped and immutables
+    are masked, so "matched" can mean the raw objects were equal or that they
+    differed in exactly the bytes normalisation removes. Those are different
+    facts about the deployment and the reason string used to state neither.
+
+    The distinction is the one a provenance reader needs: a metadata-only
+    difference (the deployer used a different solc patch release, or compiled
+    from a different source path) is expected and harmless, while a difference
+    in the code section is the supply-chain finding this check exists for. The
+    live case that prompted this: a contract deployed by solc 0.5.17 against a
+    checked-in artefact recorded as 0.5.16 — identical code section, different
+    trailer. Reporting that as a bare "matched" hides why, and reporting it as
+    a mismatch would be a false alarm on exactly the check that exists to
+    prevent false confidence. (#3743)
+    """
+    if fetched == compiled:
+        return ""
+    if strip_metadata(fetched) == strip_metadata(compiled):
+        return (
+            ". The two objects differ ONLY in solc's metadata trailer (a "
+            "different compiler patch release, or a different source path); "
+            "the code section is byte-identical, so this is a metadata-only "
+            "difference and not a code change"
+        )
+    return (
+        ". The two objects differ only in masked immutable slots, which are "
+        "written at construction time and are zero in any compiled artifact"
+    )
+
+
 def compare_runtime_bytecode(
     on_chain: str, local: str, immutable_refs: object = None,
 ) -> BytecodeComparison:
@@ -673,6 +983,7 @@ def compare_runtime_bytecode(
             reason=(
                 "deployed runtime bytecode matches the locally compiled "
                 "artifact (metadata trailer stripped, immutables masked)"
+                + _match_detail(fetched, compiled)
             ),
             method="byte-level",
             comparedBytes=len(a) // 2,
@@ -680,8 +991,10 @@ def compare_runtime_bytecode(
     return BytecodeComparison(
         reason=(
             "MISMATCH: deployed runtime bytecode differs from the locally "
-            "compiled artifact after normalisation. The audited source is not "
-            "what is deployed"
+            "compiled artifact IN THE CODE SECTION (compared after the "
+            "metadata trailer was stripped and immutables masked, so this is "
+            "not a metadata-only difference). The audited source is not what "
+            "is deployed"
         ),
         method="byte-level",
         comparedBytes=max(len(a), len(b)) // 2,
@@ -767,29 +1080,89 @@ def _artifact_runtime(data: dict) -> tuple[str, object]:
     return "", None
 
 
-def find_local_runtime(repo: Path, contract: str) -> tuple[str, object, str]:
-    """Locate the compiled runtime object for *contract*. The I/O shell.
+@dataclass(frozen=True, slots=True)
+class LocalArtifact:
+    """Every compiled runtime object in the workspace that carries *contract*'s name.
 
-    Returns ``(runtime hex, immutableReferences, artifact path)``, all empty
-    when no artefact was found — which is a non-comparison, not a mismatch.
+    ``candidates`` is a list rather than one artefact because a workspace
+    resolves one contract name in several places — ``ProxyAdmin.json`` exists in
+    each root's OpenZeppelin tree — and picking the first would report a
+    MISMATCH against a same-named contract that was never deployed. That is the
+    loudest false positive this check can emit, so the deployed object is
+    compared against each candidate and a match by any of them is a match.
+    """
+
+    #: The first candidate, kept so a caller that wants one artefact has one.
+    runtime: str = ""
+    immutableRefs: object = None
+    path: str = ""
+    #: ``(runtime, immutableReferences, repo-relative path)``, search order.
+    candidates: tuple[tuple[str, object, str], ...] = ()
+    #: Why nothing was found, accurate to which of the three causes it was.
+    #: Empty when a candidate WAS found.
+    reason: str = ""
+
+
+#: Enough candidates to cover a name duplicated across a workspace's roots and
+#: their dependency trees, bounded so a pathological tree cannot turn one label
+#: into thousands of comparisons.
+_MAX_ARTIFACT_CANDIDATES = 24
+
+
+def find_local_runtime(repo: Path, contract: str) -> LocalArtifact:
+    """Locate the compiled runtime objects for *contract*. The I/O shell.
+
+    Searches ``out/`` and ``artifacts/`` under **every** build root, not just
+    the repo root. A workspace of sibling Foundry projects keeps no Solidity
+    project at the root, so the old ``repo/out`` + ``repo/artifacts`` probe
+    opened two directories that do not exist and reported "no locally compiled
+    runtime artifact" for four contracts whose artefacts were checked in one
+    level down. It then advised running the build — blaming the user's input
+    for a directory the code never looked in. (#3743, the bytecode half of
+    #3549/#3741/#3742)
+
     ``contract`` is the ``scope.chains[].addresses`` label, which is
-    conventionally the contract name; a label that names no artefact simply
-    finds nothing rather than matching some other contract by accident.
+    conventionally the contract name; a label that names no artefact finds
+    nothing rather than matching some other contract by accident.
+
+    ``reason`` separates the three ways this returns nothing, which the caller
+    used to collapse into one unconditional "run the build first": no build
+    output anywhere, a build whose output holds no artefact of that name, and
+    an artefact of that name that carries no runtime object.
     """
     name = str(contract or "").strip()
     if not name or not repo.is_dir():
-        return "", None, ""
+        return LocalArtifact(reason="no contract label to look up")
     # Accept a fully-qualified forge name ("src/Vault.sol:Vault") and a bare
-    # one; the artefact file is always "<Contract>.json".
+    # one; the artefact file is "<Contract>.json", or "<Contract>.<profile>.json"
+    # under a multi-compiler build.
     if ":" in name:
         name = name.rsplit(":", 1)[-1]
     name = name.rsplit("/", 1)[-1].removesuffix(".sol")
-    for root in (repo / "out", repo / "artifacts"):
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob(f"{name}.json")):
+
+    roots = _dependency_roots(repo)
+    build_dirs = [
+        d for root in roots for d in (root / "out", root / "artifacts") if d.is_dir()
+    ]
+    found: list[tuple[str, object, str]] = []
+    name_hits = 0
+    for build_dir in build_dirs:
+        # "<Contract>.json" is the common case, and "<Contract>.<solc>.json" /
+        # "<Contract>.<solc>.via-ir.json" is what forge writes when a project
+        # builds the same contract under more than one compiler profile. Only
+        # the bare name was globbed, so a target whose foundry.toml declares two
+        # solc versions had EVERY artefact under a suffixed name and none under
+        # the plain one — "no artifact named 'BitcoinLightClient.json'" beside a
+        # directory holding three of them. Every profile becomes a candidate;
+        # the deployed object decides which profile was the deployed one.
+        # (#3743)
+        paths = sorted(
+            {*build_dir.rglob(f"{name}.json"), *build_dir.rglob(f"{name}.*.json")},
+        )
+        for path in paths:
             if ".dbg." in path.name:
                 continue
+            name_hits += 1
             try:
                 data = json.loads(path.read_text(errors="replace"))
             except (OSError, ValueError):
@@ -802,8 +1175,90 @@ def find_local_runtime(repo: Path, contract: str) -> tuple[str, object, str]:
                     rel = str(path.relative_to(repo))
                 except ValueError:
                     rel = path.name
-                return runtime, refs, rel
-    return "", None, ""
+                found.append((runtime, refs, rel))
+                if len(found) >= _MAX_ARTIFACT_CANDIDATES:
+                    break
+        if len(found) >= _MAX_ARTIFACT_CANDIDATES:
+            break
+
+    if found:
+        first = found[0]
+        return LocalArtifact(
+            runtime=first[0],
+            immutableRefs=first[1],
+            path=first[2],
+            candidates=tuple(found),
+        )
+    return LocalArtifact(
+        reason=_missing_artifact_reason(name, len(roots), len(build_dirs), name_hits),
+    )
+
+
+def _missing_artifact_reason(
+    name: str, roots: int, build_dirs: int, name_hits: int,
+) -> str:
+    """Which of the three causes left *name* without a runtime object. Pure.
+
+    The old message asserted the third one unconditionally ("Run the build
+    first"), which is the wrong advice — and reads as the user's fault — in the
+    two cases where the build HAS run. (#3743)
+    """
+    where = f"{build_dirs} build-output director{'y' if build_dirs == 1 else 'ies'}"
+    roots_txt = f"{roots} build root{'' if roots == 1 else 's'}"
+    if not build_dirs:
+        return (
+            f"no build output (out/ or artifacts/) under any of the {roots_txt}, "
+            f"so no build has been run yet: run the build first "
+            f"(forge build / hardhat compile)"
+        )
+    if not name_hits:
+        return (
+            f"the build has run ({where} searched across {roots_txt}) but holds "
+            f"no artifact named '{name}.json' (nor '{name}.<profile>.json'). "
+            f"scope.chains[].addresses must key each address by its CONTRACT "
+            f"name, so check the label rather than the build"
+        )
+    return (
+        f"an artifact named '{name}.json' exists ({name_hits} found in {where}) "
+        f"but none carries a deployedBytecode object, which is what an "
+        f"interface, an abstract contract or a build without bytecode output "
+        f"produces"
+    )
+
+
+def compare_against_candidates(
+    on_chain: str, found: LocalArtifact,
+) -> tuple[BytecodeComparison, str]:
+    """Best comparison of *on_chain* against every candidate. ``(outcome, path)``.
+
+    A match by ANY same-named artefact is a match: several roots of a workspace
+    each compile their own ``ProxyAdmin``, and only one of them is the deployed
+    one. A MISMATCH therefore stands only when every candidate was compared and
+    every one differed, which keeps the loud verdict loud and stops it firing at
+    a namesake. (#3743)
+    """
+    if not found.candidates:
+        return compare_runtime_bytecode(on_chain, "", None), ""
+    first: tuple[BytecodeComparison, str] | None = None
+    for runtime, refs, path in found.candidates:
+        outcome = compare_runtime_bytecode(on_chain, runtime, refs)
+        if outcome.matched:
+            return outcome, path
+        if first is None:
+            first = (outcome, path)
+    assert first is not None
+    outcome, path = first
+    if outcome.method == "byte-level" and len(found.candidates) > 1:
+        outcome = BytecodeComparison(
+            matched=False,
+            reason=(
+                f"{outcome.reason} (all {len(found.candidates)} artifacts named "
+                f"after this label were compared; none matched)"
+            ),
+            method=outcome.method,
+            comparedBytes=outcome.comparedBytes,
+        )
+    return outcome, path
 
 
 def _run_diffyscan_p0(
@@ -1000,14 +1455,17 @@ def verify_deployed_bytecode(
 
             # The local reference the #1670 docstring said did not exist: the
             # phase's own `check_build_reproducible` compiled it moments ago.
-            local, refs, artifact = find_local_runtime(repo, label)
-            outcome = compare_runtime_bytecode(on_chain, local, refs)
+            found = find_local_runtime(repo, label)
+            outcome, artifact = compare_against_candidates(on_chain, found)
             if outcome.method != "byte-level":
+                # The reason names WHICH of the non-comparable cases this was.
+                # It used to end in "Run the build first ... and make sure
+                # scope.chains[].addresses names the contract" unconditionally,
+                # which is advice about the user's input for what was usually a
+                # directory the lookup never opened. (#3743)
                 notes.append(
                     f"{label} ({addr}) on '{name}': bytecode retrieved but NOT "
-                    f"compared. {outcome.reason}. Run the build first "
-                    f"(forge build / hardhat compile) and make sure "
-                    f"scope.chains[].addresses names the contract",
+                    f"compared. {found.reason or outcome.reason}",
                 )
                 failures += 1
                 continue
@@ -1108,8 +1566,12 @@ def run_provenance_check(
     if has_git:
         dirty_paths: list[str] = []
         commit_failed: list[str] = []
+        audited_paths = [
+            p for p in _as_list(scope.get("inScope")) if isinstance(p, str)
+        ]
         verified, actual = verify_commit(
             repo, expected_commit, dirty=dirty_paths, degraded=commit_failed,
+            audited_paths=audited_paths,
         )
         prov.commit = actual
         prov.commitVerified = verified

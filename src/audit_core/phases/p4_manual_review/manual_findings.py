@@ -465,6 +465,8 @@ def _add_finding_locked(
     output_dir: Path,
     *,
     lane: str | None = None,
+    discoveryId: str | None = None,
+    briefId: str | None = None,
     status: str | None = None,
     severity: str | None = None,
     title: str | None = None,
@@ -525,6 +527,8 @@ def _add_finding_locked(
         # outright -- so four findings graded at the lowest VALID tier were
         # handled like the non-payable `qa`/`invalid` labels. (#3450)
         "severity": _validated_severity(severity),
+        "discoveryId": discoveryId,
+        "briefId": briefId,
         "title": title,
         "file": file,
         "line": line,

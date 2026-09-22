@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **266 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **272 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 73 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 266-tool surface |
+| `set_phase("all")` | Restore the full 272-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as resources at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core`: always on (18)
+### `core`: always on (24)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -116,6 +116,8 @@ Cross-phase utilities that survive every `set_phase`.
 | `phase_status` | What each phase still has open for the phase-order gate: expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
 | `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close. `tool="*"` waives everything still open in the phase |
 | `record_specialist` | Record how one of a phase's specialist lanes was covered: `dispatched`, `lead` (the lead did that lane's work itself), or `not_applicable` with a note. `phase_status` reports what is still unaccounted; recording never blocks the phase |
+| `record_property` | Record how one derived invariant was DECIDED: `holds`, `violated` (with `evidence`, the counterexample), or `undecidable` (with `blocker`, naming what stopped it). Unlike `record_specialist` this GATES — phase 5 cannot close while a registered invariant is undecided, and `validate` reports one as an error. An origin id is resolved to the consolidated id it was merged into |
+| `seed_properties` | Register the invariant set this run must decide, so "every invariant was decided" has a denominator. `consolidate_invariants` calls this for you; idempotent, and re-seeding unions rather than replaces |
 | `record_tool_defect` | Record an audit-core defect found and fixed mid-run: the tool, both framework revisions, the regression test, and every artefact the fix invalidated. Returns the CLI argv to re-run the corrected tool in a fresh interpreter, because this server is still holding the pre-fix modules |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
 | `run_pipeline` | Run the automated pipeline (phases 0 to 3) end to end and return a summary |
@@ -447,7 +449,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`266 MCP tools` / `265 CLI subcommands` headline numbers. See the
+`272 MCP tools` / `272 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
@@ -456,3 +458,14 @@ Combined with phase gating and terse returns, the parity means the whole
 pipeline is one deterministic tool surface an agent can sequence at a fraction of
 the naive token cost: narrow to the phase you are in, read the digest, and open
 the `audit://` resource only when a finding needs the full artifact.
+
+## Evidence and replay utilities
+
+| Tool | Purpose |
+|---|---|
+| `explain_finding` | Trace finding evidence, identities and freshness |
+| `bundle_poc` | Export committed Foundry source, dependencies and PoC controls |
+| `replay` | Reproduce a captured exploit in a temporary workspace |
+| `verify_fix` | Compare vulnerable and fixed revisions under identical tests |
+
+See [evidence and replay](evidence-and-replay.md) for parameters and examples.

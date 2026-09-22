@@ -740,6 +740,93 @@ class TestALabelledDigestIsNotAKey:
         assert self.PIN not in str(redact(text))
 
 
+class TestALabelledOnChainReferenceIsNotAKey:
+    """#3697 — mainnet tx hashes cited as a Critical's evidence came out
+    `[REDACTED]` in `triaged-findings.md`, with the literal text `(tx `
+    immediately before each one.
+
+    Fourth instance of the #3537 / #3452 / #3676 class. The finding was graded
+    against a bounty row whose basis clause is "financial loss IN LIVE
+    SYSTEMS", and the pair of hashes showing a settlement paid twice was the
+    only thing that satisfied it, so masking them downgraded a demonstrated
+    loss to a theoretical one.
+    """
+
+    # Real hashes from the run that reported this, kept verbatim: they are the
+    # exact strings the guard deleted.
+    TX_A = "0x1db18c30106ebe6e0a3bcbe034131211aa989de8aea3d1bd765585b8cfb13760"
+    TX_B = "0x51c63b11eee2bc29829667d67e5e4caeeadc402e0bc10f6b4522bac27cafa2a2"
+    KEY = "ab" * 32
+
+    def test_the_reported_prose_survives_verbatim(self):
+        text = (f"paid 0.10023456 WBT twice, byte-identical in amount and "
+                f"recipient, 74 seconds apart (tx {self.TX_A} and {self.TX_B}).")
+        assert str(redact(text)) == text
+
+    def test_both_halves_of_a_pair_survive(self):
+        # The conjunction case specifically: without the list continuation the
+        # second hash has no label before it and exactly half the evidence
+        # unmasks.
+        for joiner in (" and ", ", ", " & ", "/"):
+            text = f"tx {self.TX_A}{joiner}{self.TX_B}"
+            assert str(redact(text)) == text, joiner
+
+    def test_the_other_reference_labels_too(self):
+        for label in ("tx: ", "txn ", "txid=", "txHash: ", "tx_hash ",
+                      "transaction ", "transaction hash: ", "block hash ",
+                      "blockhash "):
+            text = f"observed at {label}{self.TX_A}"
+            assert str(redact(text)) == text, label
+
+    def test_a_hash_inside_a_markdown_code_span_survives(self):
+        # The p8 phrasing. Report prose wraps a hash in a code span, so the
+        # character adjacent to the value is a backtick and the label is one
+        # token further out. The p7 phrasing `(tx 0x...` was fixed first and
+        # this one stayed masked in report.json / report.md / the per-finding
+        # Immunefi write-up -- the same defect in the artefact a client reads.
+        text = (f"The two settlements are transactions `{self.TX_A}` (block "
+                f"41922959, block timestamp 1774902736) and `{self.TX_B}` "
+                f"(block 41922996, block timestamp 1774902810).")
+        assert str(redact(text)) == text
+
+    def test_a_delimiter_is_not_a_label(self):
+        # The delimiters admit punctuation only, so they cannot carry an
+        # escape on their own: a quoted key with no label still masks.
+        for text in (f"`0x{self.KEY}`", f'"0x{self.KEY}"',
+                     f"the operator key `0x{self.KEY}` was rotated"):
+            assert self.KEY not in str(redact(text)), text
+
+    def test_a_bare_64_hex_value_still_masks(self):
+        # The important half: the fix must not widen the private-key rule. A
+        # tx hash and a private key are the same shape, so nothing UNLABELLED
+        # may unmask.
+        assert str(redact("0x" + self.KEY)) == "[REDACTED]"
+        assert str(redact(f"the key is {self.KEY}")) == "the key is [REDACTED]"
+        assert str(redact(f"0x{self.KEY}\n0x{self.KEY}")) == "[REDACTED]\n[REDACTED]"
+
+    def test_the_label_has_to_be_adjacent(self):
+        # A key that merely follows prose about transactions is a key.
+        text = (f"We index every transaction by hash. The operator key is "
+                f"0x{self.KEY}.")
+        assert self.KEY not in str(redact(text))
+
+    def test_a_key_under_a_tx_shaped_label_still_masks(self):
+        # `tx` has to be the whole token immediately before the value, so a
+        # credential whose name merely starts with it is untouched by the
+        # escape.
+        for text in (f"deployer tx key: 0x{self.KEY}",
+                     f"TX_SIGNER_KEY=0x{self.KEY}",
+                     f"txkey 0x{self.KEY}",
+                     f"the tx failed and the key 0x{self.KEY} leaked"):
+            assert self.KEY not in str(redact(text)), text
+
+    def test_a_key_after_a_conjunction_in_prose_still_masks(self):
+        # The list continuation is anchored: only 64-hex values and separators
+        # may sit between the label and the value. Ordinary words break it.
+        text = f"the tx reverted and the operator key 0x{self.KEY} rotated"
+        assert self.KEY not in str(redact(text))
+
+
 class TestBareTokenBeforeANumericValueIsAMeasurement:
     """The credential-value rule masked ``payment token: <wei amount>``.
 
@@ -892,3 +979,85 @@ class TestQualifiedTokenStemsAreCredentials:
             "payment token: 4800000000000000",
         ):
             assert str(redact(text)) == text, text
+
+
+class TestA64DigitDecimalIsNotAPrivateKey:
+    """A `uint256` fuzz argument that prints at exactly 64 decimal digits was
+    masked as a private key, because [0-9] is a subset of [0-9a-fA-F] and an
+    unprefixed run carries no radix marker — so the rule separated a base-10
+    integer from a 256-bit hex key on length alone.
+
+    medusa/echidna shrink a failing call and inline its arguments verbatim into
+    `p5_dynamic_analysis/test-results.json` (`raw_args`), p6 quotes the
+    counterexample into a candidate's `attackPath`, and `report_proposals`
+    redacts finding prose on the way into `report.json` — so the value that
+    reproduces the bug reached the deliverable as `[REDACTED]`. Same class as
+    #3274/#3348: masking evidence is not a safe default. `contains_secret` also
+    failed the publish gate on a p5 artefact holding no secret.
+    """
+
+    # Verbatim from the reported artefact: the second `raw_args` argument.
+    FUZZ_ARG = "1786432055168651308017607097035416011886801541471009904422530807"
+    HEX_KEY = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
+
+    def test_the_decimal_fuzz_argument_survives(self):
+        assert len(self.FUZZ_ARG) == 64 and self.FUZZ_ARG.isdigit()
+        text = (
+            '"raw_args": "20100171493604396824267457921396499325212, '
+            f'{self.FUZZ_ARG}"'
+        )
+        assert str(redact(text)) == text
+        assert contains_secret(text) is False
+
+    def test_a_real_hex_key_is_still_masked(self):
+        # The important half: the fix must not widen — an unprefixed key with
+        # a-f characters is still a key, wherever it appears.
+        assert str(redact(self.HEX_KEY)) == "[REDACTED]"
+        assert str(redact(f"deploy with {self.HEX_KEY}")) == "deploy with [REDACTED]"
+        assert contains_secret(self.HEX_KEY) is True
+
+    def test_an_0x_prefixed_all_decimal_value_is_still_masked(self):
+        # The prefix IS the radix marker: the writer said hex, so the decimal
+        # reading is not available and the exemption must not apply.
+        assert str(redact("0x" + self.FUZZ_ARG)) == "[REDACTED]"
+        assert str(redact("0X" + self.FUZZ_ARG)) == "[REDACTED]"
+        assert contains_secret("0x" + self.FUZZ_ARG) is True
+
+    def test_a_labelled_all_decimal_key_is_still_masked(self):
+        # The residual miss is bounded by the assignment rule, which masks a
+        # LABELLED credential whatever alphabet its value uses — so every
+        # machine-written form an all-decimal key could arrive in (a .env line,
+        # a JSON config, a hardhat network block) is still caught.
+        for text in (f"PRIVATE_KEY={self.FUZZ_ARG}",
+                     f"private_key: {self.FUZZ_ARG}",
+                     f"private-key={self.FUZZ_ARG}",
+                     f'"privateKey": "{self.FUZZ_ARG}"',
+                     f"passphrase: {self.FUZZ_ARG}"):
+            out = str(redact(text))
+            assert "[REDACTED]" in out, text
+            assert self.FUZZ_ARG not in out, text
+
+    def test_the_residual_miss_is_a_space_separated_prose_label(self):
+        # Stated rather than hidden: the credential stem is `private[_-]?key`,
+        # so a hand-written `deployer private key: <64 decimal digits>` matches
+        # no rule once the hex64 exemption applies. That needs a human to write
+        # a key in prose AND the key to contain none of a-f across 64 hex
+        # digits ((10/16)**64), which is not the trade the fix is making — the
+        # same prose with a real key still masks.
+        prose = f"deployer private key: {self.FUZZ_ARG}"
+        assert str(redact(prose)) == prose
+        assert "[REDACTED]" in str(redact(f"deployer private key: {self.HEX_KEY}"))
+
+    def test_the_p5_artefact_round_trips_clean(self):
+        # The whole shape as p5 writes it, through the object walker the
+        # artefact writers use.
+        from audit_core.redact import redact_obj
+
+        artefact = {
+            "testRuns": [{
+                "name": "fuzz_solvency",
+                "raw_args": f"20100171493604396824267457921396499325212, {self.FUZZ_ARG}",
+                "counterexample": f"deposit({self.FUZZ_ARG})",
+            }],
+        }
+        assert redact_obj(artefact) == artefact

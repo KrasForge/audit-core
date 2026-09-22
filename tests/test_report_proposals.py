@@ -274,3 +274,33 @@ class TestTemplatedSummaryIsReplaceable:
         res = apply_report_writeups(mixed, self.DRAFT)
         assert res["report"]["executiveSummary"].startswith("Audit of X")
         assert res["report"]["systemOverview"] == "the agent's considered overview"
+
+
+def test_apply_rerenders_report_md_with_the_authored_prose(tmp_path):
+    """`report.md` is re-rendered from the merged report. (#3700)
+
+    `report.md` is written by `report_write` — the step BEFORE this one — and
+    this pass wrote only `report.json`, so the deliverable a human reads kept
+    the machine-seeded 8A prose while `report.json` carried the authored
+    write-ups. On a real engagement all 120 write-ups landed in `report.json`
+    and none of them reached `report.md`. `--markdown` did not cover it: on
+    this subcommand that flag renders the apply RECEIPT.
+    """
+    from audit_core.render import render
+
+    report = {
+        "findings": [{
+            "id": "H-01", "title": "Unguarded debt update", "severity": "High",
+            "rootCause": "SEEDED root cause", "seededFields": ["rootCause"],
+        }],
+    }
+    (tmp_path / "report.md").write_text(render("report.json", report) + "\n")
+    assert "SEEDED root cause" in (tmp_path / "report.md").read_text()
+
+    apply_report_writeups(
+        report, [{"id": "H-01", "rootCause": "AUTHORED root cause"}],
+        output_dir=tmp_path)
+
+    md = (tmp_path / "report.md").read_text()
+    assert "AUTHORED root cause" in md
+    assert "SEEDED root cause" not in md

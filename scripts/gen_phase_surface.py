@@ -53,7 +53,33 @@ _NAME_MAP: dict[str, str] = {
     "apply_finding_proposals": "finding-proposals-apply",
     "prepare_report_writeups": "report-writeups-prepare",
     "apply_report_writeups": "report-writeups-apply",
+    # The four that were missing. Every other prepare/apply pair is here, and
+    # these two pairs put the noun first in the CLI spelling too — but nothing
+    # NOTICED they were absent, because an unmapped tool falls back to `""`
+    # rather than failing. See `_CLI_LESS`. (#3856)
+    "prepare_invariant_expressions": "invariant-expressions-prepare",
+    "apply_invariant_expressions": "invariant-expressions-apply",
+    "prepare_untested_invariant_expressions":
+        "untested-invariant-expressions-prepare",
+    "apply_untested_invariant_expressions":
+        "untested-invariant-expressions-apply",
 }
+
+#: Phase tools that genuinely have no CLI subcommand, and may carry ``""``.
+#:
+#: The generator checked ONE direction — a `_NAME_MAP` entry naming a
+#: subcommand that does not exist fails loudly — and let the other direction
+#: degrade in silence: a tool whose guessed subcommand is not in the parser just
+#: became `("tool", "", phase)`. That row makes `canonical_tool()` return None
+#: for the real subcommand, `_record_phase_run` returns early, and the tool runs
+#: to completion, writes its artifact and is NEVER RECORDED. `phase_status`
+#: then reports it `open` forever, so the phase can only be closed by a waiver —
+#: which asserts the tool did not apply, a false statement about a tool that
+#: produced the phase's main deliverable. Four of the five ``""`` rows were this
+#: bug. Anything not named here is now an error. (#3856)
+_CLI_LESS: frozenset[str] = frozenset({
+    "check_external_server_env",
+})
 
 #: Producers that invoke another phase tool INTERNALLY, rather than the operator
 #: invoking it.
@@ -164,6 +190,16 @@ def _build() -> str:
         raise SystemExit(
             "error: _NAME_MAP entries name a CLI subcommand that does not "
             f"exist: {', '.join(sorted(stale))}"
+        )
+    # The other direction (#3856): a tool that fell back to `""` is unrecordable
+    # from the CLI forever, so it must be a deliberate, named decision.
+    unpaired = sorted(t for t, c, _p in rows if not c and t not in _CLI_LESS)
+    if unpaired:
+        raise SystemExit(
+            "error: these phase tools resolved to no CLI subcommand, so a CLI "
+            "run of them could never reach the phase ledger. Add the real "
+            "subcommand to _NAME_MAP, or add the tool to _CLI_LESS if it truly "
+            f"has none: {', '.join(unpaired)}"
         )
     # A `_PASSES` entry whose ledger key is not a phase-tagged tool would drop
     # out of `SATISFIED_BY` silently and leave a detector `scan_all` really does

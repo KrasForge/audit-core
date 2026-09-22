@@ -59,3 +59,41 @@ def test_cli_markdown_flag_writes_sibling(tmp_path, monkeypatch):
     md_path = out / "p1_fingerprinting" / "fork-delta.md"
     assert md_path.is_file()
     assert "Prioritised Review Queue" in md_path.read_text()
+
+
+def test_empty_result_renders_the_coverage_limitation():
+    """The .md must not read cleaner than the JSON it renders.
+
+    "0 forks" is a miss against a four-entry curated registry, and the JSON says
+    so in `coverageLimitation` (#3311). The renderer dropped that field in both
+    branches, so the artefact a reader skims said only "_No forks of known
+    upstreams identified._" — the verified-clean reading the JSON text exists to
+    prevent — and never showed the upstreams the tree names itself, which on a
+    target whose lineage is outside the registry is the only lead there is.
+    """
+    art = {
+        "forks": [],
+        "reviewOrder": [],
+        "coverageLimitation": (
+            "no match against the 4 curated upstream(s) in the registry. "
+            "UNKNOWN, not clean"
+        ),
+        "selfDeclaredUpstreams": [
+            {"repo": "bitcoin/bitcoin", "declaredIn": ["src/BTCUtils.sol"]},
+        ],
+    }
+    md = render("fork-delta.json", art)
+    assert "UNKNOWN, not clean" in md
+    assert "bitcoin/bitcoin" in md
+    assert "src/BTCUtils.sol" in md
+
+
+def test_identified_forks_also_carry_the_coverage_limitation():
+    """An identified-but-undiffed fork is the other half of the same defect."""
+    art = {
+        "forks": [{"contract": "C", "forkBase": "b", "version": "1",
+                   "baseContract": "B", "confidence": 1.0}],
+        "reviewOrder": [],
+        "coverageLimitation": "1 of 1 identified fork(s) have no upstream snapshot",
+    }
+    assert "no upstream snapshot" in render("fork-delta.json", art)

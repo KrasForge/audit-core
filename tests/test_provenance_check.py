@@ -234,6 +234,93 @@ def test_check_vendored_deps_submodule_inspected_from_within(tmp_path: Path) -> 
     assert m.call_args.kwargs["cwd"] == tmp_path / "lib" / "oz"
 
 
+def _write_oz_copy(path: Path, upstream: str, version: str = "4.9.6") -> None:
+    """A hand-copied OpenZeppelin source file, header and all."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "// SPDX-License-Identifier: MIT\n"
+        f"// OpenZeppelin Contracts (last updated v{version}) ({upstream})\n\n"
+        "pragma solidity ^0.8.20;\n\n"
+        f"abstract contract {path.stem} {{}}\n",
+    )
+
+
+def test_source_vendored_deps_reported_without_a_lib_dir(tmp_path: Path) -> None:
+    """#3852: a dependency vendored by COPYING its sources into `contracts/`
+    was structurally invisible — the whole walk was scoped to `lib/`, so a
+    build root holding ~50 hand-copied OpenZeppelin files beside its own
+    contracts reported `vendoredDeps: 0` with `degraded: false`, and a reader
+    could not tell that apart from a repo that vendors nothing.
+    """
+    mods = tmp_path / "tron" / "contracts" / "main" / "modules" / "bridge"
+    _write_oz_copy(mods / "AccessControlUpgradeable.sol", "access/AccessControl.sol")
+    _write_oz_copy(mods / "UUPSUpgradeable.sol", "proxy/utils/UUPSUpgradeable.sol")
+    (mods / "Bridge.sol").write_text(
+        "// SPDX-License-Identifier: MIT\npragma solidity =0.8.24;\ncontract Bridge {}\n",
+    )
+
+    failed: list[str] = []
+    deps = check_vendored_deps(tmp_path, degraded=failed)
+
+    assert [d.path for d in deps] == ["tron/contracts/main/modules/bridge"]
+    assert "2 source file(s)" in (deps[0].diffSummary or "")
+    assert "OpenZeppelin Contracts 4.9.6" in (deps[0].diffSummary or "")
+    # No upstream release is on disk, so modification is unverifiable — never
+    # guessed, and never allowed to read as "compared, unmodified".
+    assert deps[0].locallyModified is False
+    assert "UNVERIFIABLE" in (deps[0].diffSummary or "")
+    assert failed, "an unverifiable vendored tree must degrade the check"
+
+
+def test_source_vendored_deps_ignores_first_party_only_tree(tmp_path: Path) -> None:
+    """#3852: the header, not the directory, is the evidence — a repo whose
+    sources declare no upstream release still reports nothing, so the new
+    signal cannot manufacture a vendored dep out of ordinary first-party code.
+    """
+    src = tmp_path / "contracts"
+    src.mkdir()
+    (src / "Bridge.sol").write_text("pragma solidity =0.8.24;\ncontract Bridge {}\n")
+    failed: list[str] = []
+    assert check_vendored_deps(tmp_path, degraded=failed) == []
+    assert failed == []
+
+
+def test_source_vendored_deps_skips_lib_and_node_modules(tmp_path: Path) -> None:
+    """#3852: `lib/` is already reported by the submodule/plain-dir walk and
+    `node_modules/` is package-manager output — a second entry for either would
+    double-count the same tree.
+    """
+    _write_oz_copy(
+        tmp_path / "lib" / "openzeppelin-contracts" / "contracts" / "access" / "A.sol",
+        "access/AccessControl.sol",
+    )
+    _write_oz_copy(
+        tmp_path / "node_modules" / "@openzeppelin" / "contracts" / "B.sol",
+        "token/ERC20/ERC20.sol",
+    )
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        deps = check_vendored_deps(tmp_path)
+    assert [d.path for d in deps] == ["lib/openzeppelin-contracts"]
+
+
+def test_source_vendored_deps_matches_the_older_header_form(tmp_path: Path) -> None:
+    """#3852: OpenZeppelin v4.4-era files say `Contracts v4.4.1 (path)` rather
+    than `Contracts (last updated v…) (path)`; both declare a copy.
+    """
+    src = tmp_path / "contracts"
+    src.mkdir()
+    (src / "ERC20.sol").write_text(
+        "// SPDX-License-Identifier: MIT\n"
+        "// OpenZeppelin Contracts v4.4.1 (token/ERC20/ERC20.sol)\n"
+        "pragma solidity ^0.8.0;\ncontract ERC20 {}\n",
+    )
+    deps = check_vendored_deps(tmp_path)
+    assert [d.path for d in deps] == ["contracts"]
+    assert "OpenZeppelin Contracts 4.4.1" in (deps[0].diffSummary or "")
+
+
 def test_check_vendored_deps_ignores_hidden(tmp_path: Path) -> None:
     (tmp_path / "lib" / ".git").mkdir(parents=True)
     (tmp_path / "lib" / "real").mkdir(parents=True)
@@ -313,6 +400,14 @@ def test_is_git_worktree_accepts_dir_and_file(tmp_path: Path) -> None:
 def test_detect_generated_no_source(tmp_path: Path) -> None:
     files = detect_generated_files(tmp_path)
     assert files == []
+
+
+def test_detect_generated_scans_nested_build_roots(tmp_path: Path) -> None:
+    _write(tmp_path / "packages" / "vault" / "foundry.toml",
+           '[profile.default]\nsrc = "src"\n')
+    _write(tmp_path / "packages" / "vault" / "src" / "Gen.sol",
+           "// AUTO-GENERATED\ncontract Gen {}\n")
+    assert detect_generated_files(tmp_path) == ["packages/vault/src/Gen.sol"]
 
 
 # ── build reproducibility (mocked) ────────────────────────────────────────
@@ -1025,10 +1120,50 @@ def test_verify_commit_rejects_dirty_worktree(tmp_path: Path) -> None:
     assert verified is False
     assert actual == head
     assert dirty == ["src/Vault.sol"]
-    # `-uno`: the default audit-output/ directory is untracked and must not
-    # make every run look dirty.
+    # Untracked files are now visible so an untracked audited source cannot hide
+    # behind `-uno`; irrelevant framework output is filtered after status read.
     status_cmd = [c.args[0] for c in m.call_args_list if "status" in c.args[0]][0]
-    assert "-uno" in status_cmd
+    assert "--untracked-files=all" in status_cmd
+
+
+def test_verify_commit_rejects_untracked_audited_source(tmp_path: Path) -> None:
+    import subprocess
+    head = "abc123def456"
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess(
+                [], 0, stdout="?? src/NewVault.sol\n?? audit-output/scope.json\n",
+                stderr="")
+        return subprocess.CompletedProcess([], 0, stdout=head + "\n", stderr="")
+
+    dirty: list[str] = []
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ):
+        verified, _ = verify_commit(
+            tmp_path, head, dirty=dirty, audited_paths=["src/NewVault.sol"])
+
+    assert verified is False
+    assert dirty == ["src/NewVault.sol"]
+
+
+def test_verify_commit_ignores_untracked_framework_output(tmp_path: Path) -> None:
+    import subprocess
+    head = "abc123def456"
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess(
+                [], 0, stdout="?? audit-output/p0_scoping/scope.json\n", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout=head + "\n", stderr="")
+
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ):
+        verified, _ = verify_commit(
+            tmp_path, head, audited_paths=["src/Vault.sol"])
+    assert verified is True
 
 
 def test_verify_commit_unreadable_status_is_not_verified(tmp_path: Path) -> None:
@@ -1429,3 +1564,305 @@ def test_caller_framework_survives_when_detection_finds_nothing(
             check_build_reproducible(tmp_path, "hardhat")
 
     assert calls == [["npx", "hardhat", "compile"]]
+
+
+# ── multi-root dependency discovery (#3742) ────────────────────────────────
+
+
+def _multi_root_workspace(tmp_path: Path) -> Path:
+    """A workspace of sibling Foundry projects, with no project at the root.
+
+    `rootA` declares a submodule in its own `.gitmodules`; `rootB` carries a
+    plain vendored tree that nothing pins at all.
+    """
+    _write(tmp_path / "rootA" / "foundry.toml", '[profile.default]\nsrc="src"\n')
+    _write(tmp_path / "rootB" / "foundry.toml", '[profile.default]\nsrc="src"\n')
+    _write(tmp_path / "rootA" / "src" / "A.sol", "contract A {}")
+    _write(tmp_path / "rootB" / "src" / "B.sol", "contract B {}")
+    _write(
+        tmp_path / "rootA" / ".gitmodules",
+        '[submodule "lib/pinned-dep"]\n'
+        "\tpath = lib/pinned-dep\n"
+        "\turl = https://example.com/pinned-dep\n",
+    )
+    (tmp_path / "rootA" / "lib" / "pinned-dep").mkdir(parents=True)
+    (tmp_path / "rootB" / "lib" / "vendored-dep").mkdir(parents=True)
+    return tmp_path
+
+
+def test_vendored_deps_found_in_every_build_root(tmp_path: Path) -> None:
+    """#3742: the walk probed `<repo>/lib` alone, so a workspace whose Solidity
+    projects are one level down reported `vendoredDeps: []` — "there are none"
+    for directories it never opened.
+    """
+    import subprocess
+
+    repo = _multi_root_workspace(tmp_path)
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        failed: list[str] = []
+        deps = check_vendored_deps(repo, degraded=failed)
+
+    assert [d.path for d in deps] == [
+        "rootA/lib/pinned-dep",
+        "rootB/lib/vendored-dep",
+    ]
+    # Neither tree has a verifiable reference, which is the supply-chain
+    # finding — it must never collapse to an empty list or to "clean".
+    assert all("UNVERIFIABLE" in (d.diffSummary or "") for d in deps)
+    assert len(failed) == 2
+
+
+def test_submodule_declared_in_nested_gitmodules_is_reported_unpinned(
+    tmp_path: Path,
+) -> None:
+    """#3742: a `.gitmodules` below the repo root was never read, and a
+    declaration git holds no pin for must be distinguishable from "no
+    submodules" — it is a dependency with no verifiable provenance at all.
+    """
+    import subprocess
+
+    repo = _multi_root_workspace(tmp_path)
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        failed: list[str] = []
+        entries = verify_submodules(repo, degraded=failed)
+
+    assert len(entries) == 1
+    assert entries[0].path == "rootA/lib/pinned-dep"
+    assert entries[0].pinnedTo == ""
+    assert entries[0].verified is False
+    assert failed  # never a clean, complete result
+
+
+def test_submodule_reported_by_git_is_not_duplicated_as_unpinned(
+    tmp_path: Path,
+) -> None:
+    """A pinned submodule is re-anchored to the repo, not double-counted.
+
+    `git submodule status` prints paths relative to the CWD, so asking each
+    build root needs the root's prefix put back on before deduping. (#3742)
+    """
+    import subprocess
+
+    repo = _multi_root_workspace(tmp_path)
+
+    def fake_run(cmd: list[str], cwd: Path, timeout: int):
+        if "submodule" in cmd and cwd == repo / "rootA":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=" abc123 lib/pinned-dep (v1.0)\n", stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.run", fake_run):
+        failed: list[str] = []
+        entries = verify_submodules(repo, degraded=failed)
+
+    assert [e.path for e in entries] == ["rootA/lib/pinned-dep"]
+    assert entries[0].pinnedTo == "abc123"
+    assert entries[0].verified is True
+    assert failed == []
+
+
+def test_single_root_repo_paths_are_unchanged(tmp_path: Path) -> None:
+    """The root-only layout must return exactly what it always did. (#3742)"""
+    import subprocess
+
+    (tmp_path / "lib" / "oz").mkdir(parents=True)
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        deps = check_vendored_deps(tmp_path)
+
+    assert [d.path for d in deps] == ["lib/oz"]
+
+
+# ── #3743: build artefacts live in EVERY build root, not just the repo root ──
+
+
+_RUNTIME = "0x60806040523480156100"
+# solc 0.5.x trailer: 9 marker bytes + a 32-byte hash = 0x29 bytes,
+# then the 2-byte big-endian length. Only a self-consistent trailer is
+# stripped, so the fixture has to be one.
+_TRAILER_A = "a165627a7a72305820" + "aa" * 32 + "0029"
+_TRAILER_B = "a165627a7a72305820" + "bb" * 32 + "0029"
+
+
+def _artifact_workspace(tmp_path: Path) -> Path:
+    """A three-root workspace whose compiled artefacts are one level down.
+
+    Mirrors the layout that produced the defect: no Solidity project at the
+    repo root, `out/` under each sibling project, and the deployed contracts
+    compiled into the first of them.
+    """
+    for root in ("system-contracts", "token-bridge", "onchain-contracts"):
+        _write(tmp_path / root / "foundry.toml", '[profile.default]\nsrc="src"\n')
+        _write(tmp_path / root / "src" / "X.sol", "contract X {}")
+    _write(
+        tmp_path / "system-contracts" / "out" / "Bridge.sol" / "Bridge.json",
+        '{"deployedBytecode": {"object": "' + _RUNTIME + _TRAILER_A + '"}}',
+    )
+    return tmp_path
+
+
+def test_find_local_runtime_searches_every_build_root(tmp_path: Path) -> None:
+    """#3743: the lookup probed `<repo>/out` and `<repo>/artifacts` alone, so a
+    workspace of sibling Foundry projects found no artefact for any label and
+    reported "no locally compiled runtime artifact ... run the build first" —
+    advice about the user's input for a directory it never opened.
+    """
+    from audit_core.phases.p0_scoping.provenance_check import find_local_runtime
+
+    found = find_local_runtime(_artifact_workspace(tmp_path), "Bridge")
+
+    assert found.path == str(Path("system-contracts/out/Bridge.sol/Bridge.json"))
+    assert found.runtime.endswith(_TRAILER_A)
+    assert found.reason == ""
+
+
+def test_find_local_runtime_sees_multi_compiler_artifact_names(tmp_path: Path) -> None:
+    """#3743: a project building one contract under two solc profiles writes
+    `<Name>.<solc>.json` / `<Name>.<solc>.via-ir.json` and NO `<Name>.json`, so
+    globbing the bare name alone reported "no artifact named 'X.json'" beside a
+    directory holding three of them. Every profile is a candidate, and the
+    deployed object decides which profile was deployed.
+    """
+    from audit_core.phases.p0_scoping.provenance_check import (
+        compare_against_candidates,
+        find_local_runtime,
+    )
+
+    repo = _artifact_workspace(tmp_path)
+    art = repo / "system-contracts" / "out" / "BitcoinLightClient.sol"
+    deployed = "0x60016001556002"
+    _write(
+        art / "BitcoinLightClient.0.8.30.json",
+        '{"deployedBytecode": {"object": "0x6003600355"}}',
+    )
+    _write(
+        art / "BitcoinLightClient.0.8.30.via-ir.json",
+        '{"deployedBytecode": {"object": "0x6004600455"}}',
+    )
+    _write(
+        art / "BitcoinLightClient.0.8.35.json",
+        '{"deployedBytecode": {"object": "' + deployed + '"}}',
+    )
+
+    found = find_local_runtime(repo, "BitcoinLightClient")
+    assert found.reason == ""
+    assert len(found.candidates) == 3
+
+    outcome, path = compare_against_candidates(deployed, found)
+    assert outcome.matched is True
+    assert path.endswith("BitcoinLightClient.0.8.35.json")
+
+
+def test_missing_artifact_reason_names_which_cause(tmp_path: Path) -> None:
+    """#3743: "not compared" had one reason for three different causes."""
+    from audit_core.phases.p0_scoping.provenance_check import find_local_runtime
+
+    repo = _artifact_workspace(tmp_path)
+
+    # (a) the build HAS run, but no artefact carries that label.
+    label_miss = find_local_runtime(repo, "NoSuchContract").reason
+    assert "no artifact named 'NoSuchContract.json'" in label_miss
+    assert "forge build" not in label_miss
+
+    # (b) an artefact of that name exists with no runtime object in it.
+    _write(
+        repo / "token-bridge" / "out" / "IThing.sol" / "IThing.json",
+        '{"abi": []}',
+    )
+    assert "deployedBytecode object" in find_local_runtime(repo, "IThing").reason
+
+    # (c) nothing has been built anywhere — the only case that earns the advice.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert "forge build" in find_local_runtime(bare, "Bridge").reason
+
+
+def test_metadata_only_difference_is_reported_as_such(tmp_path: Path) -> None:
+    """#3743: a contract deployed by solc 0.5.17 against a 0.5.16 artefact has an
+    identical code section and a different trailer. That must read as a
+    metadata-only difference, never as a code difference (a false supply-chain
+    alarm) and never as an unqualified byte-identical match.
+    """
+    from audit_core.phases.p0_scoping.provenance_check import compare_runtime_bytecode
+
+    same = compare_runtime_bytecode(_RUNTIME + _TRAILER_A, _RUNTIME + _TRAILER_A)
+    assert same.matched is True
+    assert "metadata-only" not in same.reason
+
+    meta = compare_runtime_bytecode(_RUNTIME + _TRAILER_A, _RUNTIME + _TRAILER_B)
+    assert meta.matched is True
+    assert "metadata-only difference" in meta.reason
+    assert "MISMATCH" not in meta.reason
+
+    code = compare_runtime_bytecode(_RUNTIME + "ff" + _TRAILER_A, _RUNTIME + _TRAILER_A)
+    assert code.matched is False
+    assert "IN THE CODE SECTION" in code.reason
+
+
+def test_mismatch_needs_every_same_named_artifact_to_differ(tmp_path: Path) -> None:
+    """#3743: several roots each compile their own `ProxyAdmin`; comparing only
+    the first would report MISMATCH against a namesake that was never deployed.
+    """
+    from audit_core.phases.p0_scoping.provenance_check import (
+        compare_against_candidates,
+        find_local_runtime,
+    )
+
+    repo = _artifact_workspace(tmp_path)
+    _write(
+        repo / "onchain-contracts" / "out" / "ProxyAdmin.sol" / "ProxyAdmin.json",
+        '{"deployedBytecode": {"object": "0x6001600155"}}',
+    )
+    deployed = "0x60ff60ff55"
+    _write(
+        repo / "token-bridge" / "out" / "ProxyAdmin.sol" / "ProxyAdmin.json",
+        '{"deployedBytecode": {"object": "' + deployed + '"}}',
+    )
+
+    found = find_local_runtime(repo, "ProxyAdmin")
+    assert len(found.candidates) == 2
+
+    outcome, path = compare_against_candidates(deployed, found)
+    assert outcome.matched is True
+    assert path.endswith(str(Path("token-bridge/out/ProxyAdmin.sol/ProxyAdmin.json")))
+
+    other, _ = compare_against_candidates("0x60aa60aa55", found)
+    assert other.matched is False
+    assert "MISMATCH" in other.reason
+    assert "all 2 artifacts" in other.reason
+
+
+def test_verify_deployed_bytecode_matches_from_a_nested_root(tmp_path: Path) -> None:
+    """End to end: the same workspace, a live `cast code`, and a real match."""
+    import subprocess
+
+    repo = _artifact_workspace(tmp_path)
+    scope = {
+        "chains": [{
+            "name": "citrea",
+            "addresses": {"Bridge": "0x3200000000000000000000000000000000000002"},
+            "rpcUrl": "https://rpc.example.com",
+        }],
+    }
+
+    def fake_run(cmd: list[str], cwd: Path, timeout: int):
+        if cmd[:2] == ["cast", "code"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=_RUNTIME + _TRAILER_B + "\n", stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.which",
+        lambda name: name == "cast",
+    ):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run", fake_run):
+            matched, notes = verify_deployed_bytecode(repo, scope, "foundry")
+
+    assert matched is True
+    assert "NOT compared" not in notes
+    assert "system-contracts/out/Bridge.sol/Bridge.json" in notes
+    assert "metadata-only difference" in notes

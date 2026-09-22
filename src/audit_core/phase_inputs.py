@@ -19,6 +19,7 @@ parity test then forces the same wiring into both entrypoints.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -870,6 +871,7 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_review_allocation",
         mcp_tool="review_allocation",
         artifacts=(
+            Artifact("scope", "p0_scoping", "scope.json", produced_by="scope-recon"),
             Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
                      required=True, produced_by="review-planning"),
             Artifact("triage", "p3_automated_triage", "triage.json",
@@ -1578,7 +1580,12 @@ def check_preconditions(
             return "missing"
         if reader is not None:
             try:
-                if artifact_incompleteness(reader(path)):
+                # Optional-input readers may swallow JSON errors. Validate the
+                # required artifact independently before trusting their result.
+                raw = json.loads(path.read_text())
+                if not isinstance(raw, dict):
+                    return "missing"
+                if artifact_incompleteness(raw) or artifact_incompleteness(reader(path)):
                     return "incomplete"
             except Exception:  # noqa: BLE001 — an unreadable input is a missing one
                 return "missing"

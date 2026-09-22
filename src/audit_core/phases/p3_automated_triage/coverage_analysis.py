@@ -903,35 +903,183 @@ def _no_tests_executed(records: list[dict]) -> bool:
     return True
 
 
-def _try_forge_coverage(
-    repo: Path, output_dir: Path | None,
-) -> tuple[list[dict], str]:
-    """Try forge coverage (LCOV then summary fallback). Returns (records, tool)."""
-    records: list[dict] = []
+# ── where the coverage already is ───────────────────────────────────────────
+#
+# Two lookups that come before running anything: the project roots the build
+# actually lives in, and the measurement a sibling phase made in this same run.
 
-    if not _is_a_foundry_project(repo):
+def _coverage_roots(repo: Path, toolchain: str) -> list[Path]:
+    """Directories to run *toolchain*'s coverage from, shallowest first. (#3705)
+
+    This pass spawned its runners with ``cwd=repo`` and read
+    ``repo/coverage/coverage-final.json``, so on a layout that puts the build
+    project *below* the repo root it invoked the tool where no config exists.
+    On a two-root bridge repo (`ether/` Hardhat, `tron/` TronBox, nothing at the
+    root) hardhat answered ``HHE3: No Hardhat config file found`` and this phase
+    wrote ``measured: false`` — while p1's own coverage run, corrected for the
+    same layout in #3854, had the full 100% table on disk in the same output dir.
+
+    The root resolution is `environment_setup._build_roots`, the same function
+    p1's `hardhat_coverage_roots` calls, so the third instance of this class
+    closes against one implementation rather than a third patch.
+    """
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _MAX_BUILD_ROOTS,
+        _build_roots,
+    )
+
+    root = Path(repo)
+    roots = _build_roots(root, toolchain)[:_MAX_BUILD_ROOTS]
+    return roots or [root]
+
+
+#: Raw LCOV captures a sibling phase leaves in the artefact tree. p1's
+#: `hardhat_coverage` / `forge_coverage` write one per project root.
+_SIBLING_LCOV_GLOBS = {
+    "hardhat-coverage-lcov*.txt": "hardhat",
+    "forge-coverage-lcov*.txt": "forge",
+}
+
+
+def _repo_relative(path: str, repo: Path, roots: list[Path]) -> str:
+    """*path* as a repo-relative path, whichever project root produced it.
+
+    A coverage report is written relative to its own project root (or as an
+    absolute path), and every consumer of these records — ``zeroCoverage``,
+    ``reviewTargets``, the p4 queue — holds repo-relative ones. Re-anchoring
+    here is what stops a nested root's ``contracts/Bridge.sol`` from being read
+    as a file at the repo root that does not exist. (#3705)
+
+    The rule itself is `build_roots.anchor_source_path`, which is where the
+    per-root fan-outs (the slither sweep, the build-artefact collection) already
+    keep it; a fourth private copy is how a root-discovery rule improves in one
+    producer and not the others.
+    """
+    from audit_core.build_roots import anchor_source_path
+
+    text = (path or "").strip()
+    if not text:
+        return text
+    if text.startswith("/"):
+        # LCOV records absolute `SF:` paths. `anchor_source_path` resolves those
+        # against the repo, but only for a root BELOW it, so the single-root
+        # layout is handled here instead of coming back absolute.
+        try:
+            return Path(text).resolve().relative_to(Path(repo).resolve()).as_posix()
+        except (ValueError, OSError):
+            return text
+    # Existence decides WHICH root, not merely whether to re-anchor. A record
+    # naming `src/DebtToken.sol` is ambiguous across a workspace where three
+    # roots each have a `src/`, and `anchor_source_path` cannot break that tie:
+    # asked about a root that does not hold the file, its "exists nowhere under
+    # the repo either" fallback still returns that root's prefix. Taking the
+    # first root whose answer merely CHANGED the path therefore attributed
+    # lending-v2's 29 lcov records to accounts-v2/src/*, which are paths that do
+    # not exist -- so the files were mis-blamed and the roots that were never
+    # measured looked measured. Prefer a root that actually holds the file, and
+    # keep the old first-change answer only for a file no root holds. (#3861)
+    for root in roots:
+        anchored = anchor_source_path(text, repo, root)
+        if anchored != text and (Path(repo) / anchored).exists():
+            return anchored
+    for root in roots:
+        anchored = anchor_source_path(text, repo, root)
+        if anchored != text:
+            return anchored
+    return anchor_source_path(text, repo, Path(repo))
+
+
+def _reanchor(records: list[dict], repo: Path, root: Path) -> list[dict]:
+    """Re-anchor every record's ``file`` to *repo*, in place. (#3705)"""
+    for record in records:
+        record["file"] = _repo_relative(str(record.get("file") or ""), repo, [root])
+    return records
+
+
+def _sibling_coverage(
+    repo: Path, output_dir: Path | None, roots: list[Path],
+) -> tuple[list[dict], str]:
+    """Coverage a sibling phase already measured in this run. (#3705)
+
+    p1 runs the same coverage tools over the same repo and saves the raw LCOV
+    per project root. Re-deriving that here costs a second instrumented compile
+    and a second full test run, and — the part that made this a defect rather
+    than waste — when the re-derivation misses, this phase reports UNKNOWN over
+    a measurement that is sitting in the same output directory.
+
+    LCOV is preferred over the terminal table because it carries the ``LF`` /
+    ``BRF`` found-counts, which is how `_has_lines` / `_has_branches` tell an
+    interface with nothing to cover from a file at 0%.
+    """
+    if output_dir is None:
+        return [], ""
+    # `output_dir` is the phase dir (``<out>/p3_automated_triage``); accept the
+    # audit-output root too, as `_resolve_framework` does.
+    for base in (output_dir.parent, output_dir):
+        raw = base / "p1_fingerprinting" / "raw"
+        if not raw.is_dir():
+            continue
+        records: list[dict] = []
+        seen: set[str] = set()
+        tools: list[str] = []
+        for pattern, tool in _SIBLING_LCOV_GLOBS.items():
+            for capture in sorted(raw.glob(pattern)):
+                try:
+                    content = capture.read_text(errors="replace")
+                except OSError:
+                    continue
+                for record in parse_lcov_to_records(content):
+                    record["file"] = _repo_relative(record["file"], repo, roots)
+                    if record["file"] in seen:
+                        continue
+                    seen.add(record["file"])
+                    records.append(record)
+                    if tool not in tools:
+                        tools.append(tool)
+        if records:
+            _log(
+                f"reusing {len(records)} coverage record(s) phase 1 already "
+                f"measured in this run ({raw})"
+            )
+            return records, f"{'+'.join(tools)} (phase 1 lcov)"
+    return [], ""
+
+
+def _try_forge_coverage(
+    repo: Path, output_dir: Path | None, root: Path | None = None,
+) -> tuple[list[dict], str]:
+    """Try forge coverage (LCOV then summary fallback). Returns (records, tool).
+
+    *root* is the project root to run in, which is not always *repo* (#3705);
+    the reported paths are re-anchored to *repo* so every consumer keeps
+    repo-relative files.
+    """
+    records: list[dict] = []
+    root = Path(root or repo)
+
+    if not _is_a_foundry_project(root):
         _log("no foundry.toml, forge coverage does not apply here")
         return [], ""
 
     _log("running forge coverage --report lcov")
     lcov_result = run(
         ["forge", "coverage", "--report", "lcov"],
-        cwd=repo,
+        cwd=root,
         timeout=600,
     )
-    lcov_path = repo / "lcov.info"
+    lcov_path = root / "lcov.info"
     if lcov_result.returncode == 0 and lcov_path.exists():
         lcov_content = lcov_path.read_text(errors="replace")
         save_raw(output_dir, "forge-coverage-lcov", lcov_content)
         records = parse_lcov_to_records(lcov_content)
         if records:
             _log(f"parsed {len(records)} coverage records from lcov")
-            return records, "forge"
+            return _reanchor(records, repo, root), "forge"
 
     _log("running forge coverage --report summary (fallback)")
     result = run(
         ["forge", "coverage", "--report", "summary"],
-        cwd=repo,
+        cwd=root,
         timeout=600,
     )
     save_raw(output_dir, "forge-coverage-summary", result.stdout)
@@ -941,7 +1089,7 @@ def _try_forge_coverage(
         records = parse_forge_coverage(result.stdout)
         if records:
             _log(f"parsed {len(records)} records from summary (fallback)")
-            return records, "forge"
+            return _reanchor(records, repo, root), "forge"
     else:
         _log(f"forge coverage failed (exit {result.returncode})")
 
@@ -949,15 +1097,21 @@ def _try_forge_coverage(
 
 
 def _try_hardhat_coverage(
-    repo: Path, output_dir: Path | None,
+    repo: Path, output_dir: Path | None, root: Path | None = None,
 ) -> tuple[list[dict], str]:
-    """Try hardhat coverage (JSON then terminal fallback). Returns (records, tool)."""
+    """Try hardhat coverage (JSON then terminal fallback). Returns (records, tool).
+
+    *root* is the project root to run in, which is not always *repo* (#3705);
+    the reported paths are re-anchored to *repo* so every consumer keeps
+    repo-relative files.
+    """
     records: list[dict] = []
+    root = Path(root or repo)
 
     _log("running npx hardhat coverage")
     result = run(
         ["npx", "hardhat", "coverage"],
-        cwd=repo,
+        cwd=root,
         timeout=900,
     )
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -968,14 +1122,14 @@ def _try_hardhat_coverage(
     # every slither-backed tool in p4/p5 would have hit `InvalidCompilation`
     # and reported 0. `slither_compile_flags` also detects the state centrally;
     # this keeps the artifacts correct for anything that does not go through it.
-    dropped = invalidate_build_info(repo)
+    dropped = invalidate_build_info(root)
     if dropped:
         _log(
             f"dropped {', '.join(dropped)}: solidity-coverage instrumented the "
             f"sources this build describes"
         )
 
-    json_path = repo / "coverage" / "coverage-final.json"
+    json_path = root / "coverage" / "coverage-final.json"
     if result.returncode == 0 and json_path.exists():
         try:
             cov_data = json.loads(json_path.read_text(errors="replace"))
@@ -1003,7 +1157,7 @@ def _try_hardhat_coverage(
                 })
             if records:
                 _log(f"parsed {len(records)} coverage records from JSON")
-                return records, "hardhat"
+                return _reanchor(records, repo, root), "hardhat"
         except (json.JSONDecodeError, OSError):
             pass
 
@@ -1011,12 +1165,195 @@ def _try_hardhat_coverage(
         records = parse_hardhat_coverage(result.stdout)
         if records:
             _log(f"parsed {len(records)} coverage records from terminal (fallback)")
-            return records, "hardhat"
+            return _reanchor(records, repo, root), "hardhat"
 
     if result.returncode != 0:
         _log(f"hardhat coverage failed (exit {result.returncode})")
 
     return [], ""
+
+
+# ── did the measurement cover the SCOPE? ────────────────────────────────────
+#
+# `measured` answers "did a runner produce numbers at all". It does not answer
+# "numbers for WHAT", and on a multi-root repo those are different questions.
+# The runner loop stops at the first root that yields records, and
+# `_sibling_coverage` reuses whichever lcov p1 happened to save, so a workspace
+# of three Foundry roots is reported on the strength of one root's file. The
+# other two roots' contracts are not at 0% -- they are ABSENT from `records`,
+# which drops them out of every denominator, and `_build_notes` then reads "no
+# measured contract has a coverage problem" as "All contracts have adequate
+# coverage". The reported run measured 29 of 155 in-scope contracts and said
+# exactly that, with an empty `coverageLimitation`: a scoped claim a report
+# reader cannot tell from a global one. (#3861)
+
+#: Fraction of the in-scope contract set that may be missing from the records
+#: before that counts as a scope gap. LCOV omits a file with no executable
+#: lines at all -- an interface, a pure-constant library -- so a handful of
+#: absences on a fully-measured project is the runner's normal behaviour rather
+#: than unmeasured scope. A build root missing ENTIRELY is reported whatever
+#: this fraction says: that is a runner that never ran there, which no amount
+#: of empty interfaces explains.
+_SCOPE_GAP_TOLERANCE = 0.10
+
+
+def _in_scope_sources(repo: Path, output_dir: Path | None) -> list[str]:
+    """Every in-scope Solidity source, repo-relative. (#3861)
+
+    p0's `inScope` is preferred: it is the engagement's own answer, and the
+    bounty's scope table can be narrower than the tree. `select_solidity_files`
+    -- the function p0 built that list with -- is the fallback for a run where
+    p0 has not written yet, so this does not silently measure nothing against
+    nothing when scope.json is absent.
+    """
+    if output_dir is not None:
+        # ``output_dir`` is the phase dir; accept the audit-output root too, as
+        # `_resolve_framework` and `_sibling_coverage` both do.
+        for base in (output_dir.parent, output_dir):
+            scope = _read_artefact(base / "p0_scoping" / "scope.json")
+            declared = [
+                f for f in (scope.get("inScope") or [])
+                if isinstance(f, str) and f.endswith(".sol")
+            ]
+            if declared:
+                return sorted(dict.fromkeys(Path(f).as_posix() for f in declared))
+    from audit_core.phases.p0_scoping.scope_recon import select_solidity_files
+
+    try:
+        files, _ = select_solidity_files(Path(repo))
+    except OSError:
+        return []
+    return sorted({Path(f).as_posix() for f in files})
+
+
+def _root_prefix(repo: Path, root: Path) -> str:
+    """*root* as a repo-relative prefix -- ``""`` for the repo root itself."""
+    try:
+        rel = Path(root).resolve().relative_to(Path(repo).resolve()).as_posix()
+    except (ValueError, OSError):
+        return ""
+    return "" if rel == "." else rel
+
+
+def _scope_coverage(
+    repo: Path,
+    output_dir: Path | None,
+    roots: list[Path],
+    records: list[dict],
+) -> dict:
+    """How much of the in-scope contract set *records* actually covers. (#3861)
+
+    ``partial`` is the honest-reporting flag: True when a build root holding
+    in-scope contracts produced no records at all, or when more than
+    `_SCOPE_GAP_TOLERANCE` of the scope is absent from them.
+    """
+    from collections import defaultdict
+
+    scope = [f for f in _in_scope_sources(repo, output_dir) if _is_production_path(f)]
+    block: dict = {
+        "inScopeContracts": len(scope),
+        "measuredContracts": 0,
+        "unmeasuredContracts": 0,
+        "unmeasuredRoots": [],
+        "unmeasuredContractFiles": [],
+        #: Records naming a file that is not in the in-scope set at all -- the
+        #: project's own tests, mocks and vendored code, which forge's lcov
+        #: reports alongside `src/`. Counted so a reader cannot read
+        #: `contractsScanned: 29` against `measuredContracts: 8` as a
+        #: contradiction: they are answers to different questions.
+        "recordsOutsideScope": 0,
+        "partial": False,
+    }
+    if not scope or not records:
+        return block
+
+    scope_set = set(scope)
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for f in scope:
+        by_name[f.rsplit("/", 1)[-1]].append(f)
+
+    covered: set[str] = set()
+    for record in records:
+        path = Path(str(record.get("file") or "")).as_posix()
+        if not path:
+            continue
+        if path in scope_set:
+            covered.add(path)
+            continue
+        # A record this pass could not anchor still names a file. Accept it
+        # only when the basename is unambiguous across the whole scope, so a
+        # workspace's three `Factory.sol` never launder one measurement into
+        # three.
+        candidates = by_name.get(path.rsplit("/", 1)[-1], [])
+        if len(candidates) == 1:
+            covered.add(candidates[0])
+
+    unmeasured = [f for f in scope if f not in covered]
+    prefixes = sorted(
+        {_root_prefix(repo, r) for r in roots}, key=len, reverse=True,
+    )
+
+    def _owner(rel: str) -> str:
+        for prefix in prefixes:
+            if prefix and (rel == prefix or rel.startswith(prefix + "/")):
+                return prefix
+        return ""
+
+    per_root: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"contracts": 0, "measured": 0})
+    for f in scope:
+        entry = per_root[_owner(f)]
+        entry["contracts"] += 1
+        if f in covered:
+            entry["measured"] += 1
+    dark_roots = [
+        {"root": prefix or ".", "contracts": entry["contracts"]}
+        for prefix, entry in sorted(per_root.items())
+        if entry["measured"] == 0 and entry["contracts"] > 0
+    ]
+
+    block["recordsOutsideScope"] = max(len(records) - len(covered), 0)
+    block["measuredContracts"] = len(covered)
+    block["unmeasuredContracts"] = len(unmeasured)
+    block["unmeasuredRoots"] = dark_roots
+    block["unmeasuredContractFiles"] = unmeasured
+    block["partial"] = bool(dark_roots) or (
+        len(unmeasured) / len(scope) > _SCOPE_GAP_TOLERANCE
+    )
+    return block
+
+
+def _scope_limitation(scope: dict, tool_used: str) -> str:
+    """The ``coverageLimitation`` sentence for a partial-scope run. (#3861)"""
+    total = int(scope.get("inScopeContracts") or 0)
+    done = int(scope.get("measuredContracts") or 0)
+    missing = int(scope.get("unmeasuredContracts") or 0)
+    pct = (done / total * 100) if total else 0.0
+    parts = [
+        f"partial scope: {tool_used or 'the runner'} measured {done} of "
+        f"{total} in-scope contracts ({pct:.0f}%); {missing} were not measured"
+    ]
+    stray = int(scope.get("recordsOutsideScope") or 0)
+    if stray:
+        parts.append(
+            f"a further {stray} coverage record(s) name files outside the "
+            f"in-scope contract set, which is why `contractsScanned` is the "
+            f"larger number"
+        )
+    dark = scope.get("unmeasuredRoots") or []
+    if dark:
+        listed = ", ".join(
+            f"{d.get('root', '?')} ({d.get('contracts', 0)} contracts)"
+            for d in dark
+        )
+        parts.append(
+            f"no coverage output was produced at all for build root(s): {listed}"
+        )
+    parts.append(
+        "every figure in this artefact describes the measured subset only, so "
+        "an absent contract is UNKNOWN coverage rather than adequate coverage"
+    )
+    return ". ".join(parts)
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -1092,7 +1429,20 @@ def run_coverage_analysis(
     tool_used = ""
     lcov_raw = ""  # may be populated by tarpaulin for function-level analysis
 
-    if not skip_tools:
+    # ── what this run already measured ──────────────────────────────────
+    #
+    # Before spending an instrumented compile and a full test run, look for the
+    # measurement p1 made over the same repo with the same tools. It is in the
+    # same output directory, and re-deriving it was how this phase came to
+    # report UNKNOWN over a 100% coverage table on disk. (#3705)
+    solidity_roots = (
+        _coverage_roots(repo, "hardhat" if is_hardhat else "foundry")
+        if not is_soroban else [Path(repo)]
+    )
+    if not is_soroban:
+        records, tool_used = _sibling_coverage(repo, output_dir, solidity_roots)
+
+    if not records and not skip_tools:
         if is_soroban:
             # ── Soroban / Rust coverage via cargo-tarpaulin ─────────────
             if which("cargo"):
@@ -1109,23 +1459,32 @@ def run_coverage_analysis(
         else:
             # ── Solidity coverage (forge / hardhat) ─────────────────────
             # When framework is explicitly hardhat, try hardhat first
-            if is_hardhat:
-                if which("npx"):
-                    _log("framework=hardhat, trying hardhat coverage first")
-                    records, tool_used = _try_hardhat_coverage(repo, output_dir)
-                if not records and which("forge"):
-                    _log("hardhat coverage failed, falling back to forge")
-                    records, tool_used = _try_forge_coverage(repo, output_dir)
-            else:
-                # Try forge first, then hardhat
-                if which("forge"):
-                    records, tool_used = _try_forge_coverage(repo, output_dir)
-                if not records and which("npx"):
-                    records, tool_used = _try_hardhat_coverage(repo, output_dir)
+            # Each candidate project root in turn: on a repo whose build lives
+            # below the root, running at the root reaches no config at all. (#3705)
+            for root in solidity_roots:
+                if is_hardhat:
+                    if which("npx"):
+                        _log("framework=hardhat, trying hardhat coverage first")
+                        records, tool_used = _try_hardhat_coverage(
+                            repo, output_dir, root)
+                    if not records and which("forge"):
+                        _log("hardhat coverage failed, falling back to forge")
+                        records, tool_used = _try_forge_coverage(
+                            repo, output_dir, root)
+                else:
+                    # Try forge first, then hardhat
+                    if which("forge"):
+                        records, tool_used = _try_forge_coverage(
+                            repo, output_dir, root)
+                    if not records and which("npx"):
+                        records, tool_used = _try_hardhat_coverage(
+                            repo, output_dir, root)
+                if records:
+                    break
 
             if not records:
                 _log("no coverage data obtained from any tool")
-    else:
+    elif skip_tools and not records:
         _log("skipping tools (--skip-tools)")
 
     # ── measured, or merely attempted? ──────────────────────────────────
@@ -1140,7 +1499,9 @@ def run_coverage_analysis(
     # competes for p4 hours against loci ranked on real evidence. (#3417)
     measured = bool(records)
     coverage_limitation = ""
-    if skip_tools:
+    if skip_tools and not records:
+        # `--skip-tools` says do not RUN a coverage tool. Reusing the numbers a
+        # sibling phase already produced runs nothing, so it stays measured. (#3705)
         coverage_limitation = "coverage not measured: --skip-tools"
         measured = False
     elif not records:
@@ -1157,6 +1518,20 @@ def run_coverage_analysis(
             f"UNKNOWN, not zero coverage. Check the runner matches the "
             f"project's framework ({framework or 'undetected'})"
         )
+    # A run that measured SOMETHING still has to say what. `measured` is left
+    # alone -- the 29 contracts really were measured -- but the top-level
+    # limitation and notes must not read as a claim about the other 126. (#3861)
+    scope_coverage: dict = {
+        "inScopeContracts": 0, "measuredContracts": 0, "unmeasuredContracts": 0,
+        "unmeasuredRoots": [], "unmeasuredContractFiles": [], "partial": False,
+    }
+    if measured and not is_soroban:
+        scope_coverage = _scope_coverage(
+            repo, output_dir, solidity_roots, records)
+        if scope_coverage["partial"]:
+            coverage_limitation = _scope_limitation(scope_coverage, tool_used)
+            _log(coverage_limitation)
+
     if not measured and records:
         _log(coverage_limitation)
         # An unmeasured run contributes no classifications. Populating them with
@@ -1192,7 +1567,13 @@ def run_coverage_analysis(
         zero_cov_functions = classify_zero_coverage_functions(lcov_records)
         _log(f"lcov: {len(zero_cov_functions)} zero-coverage functions")
     else:
-        lcov_path = repo / "lcov.info"
+        # `lcov.info` is written in the project root forge ran in, which is not
+        # always the repo root. (#3705)
+        lcov_path = next(
+            (r / "lcov.info" for r in [*solidity_roots, Path(repo)]
+             if (r / "lcov.info").exists()),
+            Path(repo) / "lcov.info",
+        )
         if lcov_path.exists():
             _log("parsing lcov.info for function-level coverage")
             lcov_content = lcov_path.read_text(errors="replace")
@@ -1254,7 +1635,11 @@ def run_coverage_analysis(
             "mutationScore": mutation_score.get("overallScore", None),
             "gasOutlierCount": len(gas_snapshot.get("outliers", [])),
         },
-        "notes": _build_notes(records, zero_cov, low_branch, happy_path),
+        #: What the measurement covered, against the in-scope contract set.
+        #: A run can be `measured: true` over a fraction of scope. (#3861)
+        "scopeCoverage": scope_coverage,
+        "notes": _build_notes(
+            records, zero_cov, low_branch, happy_path, scope_coverage),
     }
 
     # Save summary
@@ -1263,6 +1648,10 @@ def run_coverage_analysis(
         "",
         f"Tool: {tool_used or '(none)'}",
         f"Contracts scanned: {len(records)}",
+        *([f"Scope: measured {scope_coverage['measuredContracts']} of "
+           f"{scope_coverage['inScopeContracts']} in-scope contracts"]
+          if scope_coverage.get("inScopeContracts") else []),
+        *([f"LIMITATION: {coverage_limitation}"] if coverage_limitation else []),
         f"Zero coverage: {len(zero_cov)}",
         f"Low branch coverage (<50%): {len(low_branch)}",
         f"Happy-path-only: {len(happy_path)}",
@@ -1294,8 +1683,16 @@ def _build_notes(
     zero_cov: list[str],
     low_branch: list[dict],
     happy_path: list[dict],
+    scope: dict | None = None,
 ) -> str:
-    """Build a human-readable notes string."""
+    """Build a human-readable notes string.
+
+    Every count here is over the contracts that were MEASURED, which on a
+    multi-root repo is not the same set as the contracts in scope. The old
+    "All contracts have adequate coverage" said otherwise for a run that saw
+    29 of 155 of them, so the sentence now names its own denominator and
+    *scope* appends the gap when there is one. (#3861)
+    """
     if not records:
         return "No coverage data available"
     parts: list[str] = []
@@ -1305,9 +1702,21 @@ def _build_notes(
         parts.append(f"{len(low_branch)} contracts with low branch coverage")
     if happy_path:
         parts.append(f"{len(happy_path)} contracts with happy-path-only testing")
-    if not parts:
-        return "All contracts have adequate coverage"
-    return "; ".join(parts)
+    scope = scope or {}
+    if parts:
+        note = "; ".join(parts)
+    elif len(records) == 1:
+        note = "The single measured contract has adequate coverage"
+    else:
+        note = f"All {len(records)} measured contracts have adequate coverage"
+    if scope.get("partial"):
+        note += (
+            f" -- measured {scope.get('measuredContracts', 0)} of "
+            f"{scope.get('inScopeContracts', 0)} in-scope contracts, "
+            f"{scope.get('unmeasuredContracts', 0)} not measured (see "
+            f"coverageLimitation)"
+        )
+    return note
 
 
 def _same_file(a: str, b: str) -> bool:

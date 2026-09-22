@@ -188,6 +188,17 @@ class TestComputeRoeGateUnchanged:
         assert gate == "fail"
         assert any("safe harbor" in g for g in gaps)
 
+    def test_placeholder_disclosure_policy_does_not_pass(self):
+        from audit_core.models import EngagementTerms
+        terms = EngagementTerms()
+        terms.signedBeforeTechnicalWork = True
+        terms.nda.signed = True
+        terms.disclosure.policy = "TBD"
+        terms.disclosure.securityContact = "sec@acme"
+        gate, gaps = compute_roe_gate(terms)
+        assert gate == "fail"
+        assert any("coordinated, immediate, or embargoed" in g for g in gaps)
+
 
 # ── #3697: the NDA blocker was unsatisfiable for a public program ───────────
 

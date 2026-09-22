@@ -14,6 +14,7 @@ import dataclasses
 
 import pytest
 
+from audit_core.deploy_audit import DeployAuditRequest
 from audit_core.filelock import StoreLocking
 from audit_core.logic.absint.houdini import Effect
 from audit_core.logic.absint.ice import Example, IceResult, IceRun
@@ -42,6 +43,11 @@ from audit_core.logic.assume_guarantee import (
 from audit_core.modelcheck.ctl import EscapeVerdict, Fsm, ReachabilityReport
 from audit_core.outcome import Failed, Produced, Skipped
 from audit_core.phases.p2_threat_modeling.design_model_check import ModelSources
+from audit_core.phases.p2_threat_modeling.joint_lifecycle import (
+    LifecycleFunction,
+    LifecycleSlot,
+    LifecycleVariable,
+)
 from audit_core.phases.p3_automated_triage.backward_slice import (
     BackwardSlice,
     ConeVariable,
@@ -94,6 +100,9 @@ from audit_core.toolchain_arch import InstallOutcome
 # The registry of migrated value objects. Grow this list as more dataclasses are
 # audited and frozen (per #2046); do not remove an entry.
 VALUE_OBJECTS = [
+    LifecycleFunction,
+    LifecycleSlot,
+    LifecycleVariable,
     Produced,
     Skipped,
     Failed,
@@ -191,6 +200,10 @@ VALUE_OBJECTS = [
     # let a reason string drift from the thing that established it.
     StoreLocking,
     InstallOutcome,
+    # One validated deployment request crosses from argparse into the Claude
+    # process launcher and must not be rewritten after its URLs pass the
+    # credential-leak guard.
+    DeployAuditRequest,
     # The p4 shard records (#3330). A shard is the unit two writers must never
     # share; mutating one in place after it is read is the aliasing shape the
     # whole design exists to remove.

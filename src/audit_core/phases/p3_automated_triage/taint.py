@@ -78,7 +78,12 @@ _EXTERNAL_CALL_RE = re.compile(
     # interface-cast external call: IManager(x).settle( — the ")" before the
     # dot hides it from the low-level forms, yet it is the flagship taint sink
     # (Uniswap V4 hook settle/take, pool.swap). (#1015)
-    r"\b[A-Za-z_]\w*\s*\([^()]*\)\s*\.\s*\w+\s*(?:\{[^}]*\})?\s*\(|"
+    # The cast argument admits one level of nesting: it is very often itself a
+    # call, and a flat ``[^()]*`` cannot cross the parens of ``asset()`` /
+    # ``factory.getPool(a,b)``, so ``IERC20(asset()).balanceOf(x)`` and
+    # ``IPool(factory.getPool(a,b)).swap(...)`` matched neither this alt nor
+    # the plain-receiver one and the call was invisible. (#3701)
+    r"\b[A-Za-z_]\w*\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*\w+\s*(?:\{[^}]*\})?\s*\(|"
     # high-level member call on a variable receiver: manager.settle( / pool.swap(
     r"\b(?!(?:msg|abi|block|tx|this|super|type|address|payable|bytes|string)\b)"
     r"[a-z_]\w*\s*\.\s*[a-z_]\w*\s*(?:\{[^}]*\})?\s*\(")

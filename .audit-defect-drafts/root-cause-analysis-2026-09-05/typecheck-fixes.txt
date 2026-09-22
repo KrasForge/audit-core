@@ -1,0 +1,4 @@
+src/audit_core/phases/p3_automated_triage/cross_referencing.py:148: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+src/audit_core/phases/p3_automated_triage/cross_referencing.py:259: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+src/audit_core/phases/p3_automated_triage/cross_referencing.py:260: note: By default the bodies of untyped functions are not checked, consider using --check-untyped-defs  [annotation-unchecked]
+Success: no issues found in 915 source files

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec > >(tee -a /var/log/audit-worker-init.log) 2>&1
+
+readonly device="/dev/disk/by-id/google-audit-data"
+readonly mount_point="/srv/audit-worker"
+
+for _ in $(seq 1 60); do
+  [[ -b "$device" ]] && break
+  sleep 1
+done
+
+if [[ ! -b "$device" ]]; then
+  echo "Persistent audit disk did not appear: $device" >&2
+  exit 1
+fi
+
+if ! blkid "$device" >/dev/null 2>&1; then
+  mkfs.ext4 -F -m 0 -L audit-data "$device"
+fi
+
+mkdir -p "$mount_point"
+readonly disk_uuid="$(blkid -s UUID -o value "$device")"
+readonly fstab_entry="UUID=$disk_uuid $mount_point ext4 defaults,nofail 0 2"
+
+if ! grep -Fq "UUID=$disk_uuid " /etc/fstab; then
+  echo "$fstab_entry" >> /etc/fstab
+fi
+
+if ! mountpoint -q "$mount_point"; then
+  mount "$mount_point"
+fi
+
+install -d -m 0700 \
+  "$mount_point/targets" \
+  "$mount_point/outputs" \
+  "$mount_point/cache" \
+  "$mount_point/logs"
+
+echo "${worker_name}" > "$mount_point/WORKER"
+chmod 0600 "$mount_point/WORKER"
+touch "$mount_point/READY"
+chmod 0600 "$mount_point/READY"

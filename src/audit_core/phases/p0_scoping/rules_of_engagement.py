@@ -149,7 +149,21 @@ _PUBLIC_ENGAGEMENT_TYPES = frozenset({
 _PUBLIC_PLATFORMS = frozenset({
     "code4rena", "cantina", "codehawks", "sherlock", "immunefi",
     "hackenproof", "hats", "secure3",
+    # Remedy (r.xyz) programs are public bug bounties, same as the rest of this
+    # set — added with the slug so recognising the platform cannot make the NDA
+    # blocker fire on a program that has no NDA. (#3742)
+    "remedy",
 })
+
+_DISCLOSURE_POLICIES = frozenset({"coordinated", "immediate", "embargoed"})
+
+
+def _valid_disclosure_policy(value: object) -> bool:
+    """Whether the captured policy names one of the supported policy classes."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip().lower()
+    return any(text == p or text.startswith(p + " ") for p in _DISCLOSURE_POLICIES)
 
 
 def _norm_engagement_word(value: object) -> str:
@@ -198,9 +212,9 @@ def compute_roe_gate(terms: EngagementTerms) -> tuple[str, list[str]]:
     # `EngagementTerms.ndaRequired` and `_public_program`. (#3697)
     if terms.ndaRequired and not terms.nda.signed:
         gaps.append("NDA not signed")
-    if not terms.disclosure.policy:
-        gaps.append("disclosure policy not captured "
-                    "(coordinated/immediate/embargoed)")
+    if not _valid_disclosure_policy(terms.disclosure.policy):
+        gaps.append(
+            "disclosure policy must be coordinated, immediate, or embargoed")
     if not terms.disclosure.securityContact:
         gaps.append("no named security contact for escalation")
     # Safe harbor is only a blocker when mainnet writes are permitted — a

@@ -984,3 +984,73 @@ def test_non_path_source_id_is_not_used_as_a_location():
     triaged = [{"id": "CAND-001", "sourceId": "F-001", "title": "T", "severity": "high"}]
     pre = prefill_finding_templates(triaged, assign_finding_ids(triaged))
     assert pre[0].affectedCode == ""
+
+
+def test_poc_verified_rejoins_from_p6_when_the_p7_copy_dropped_the_flag():
+    """``pocVerified`` came out false on every record of a run with 80 PoCs.
+
+    p7's ``TriagedPoCInfo`` is ``{file, command, expectedOutput}`` — there is
+    no ``verified`` key on it — and 8A read the flag straight off the triaged
+    finding, so the answer was false by construction however many PoCs had
+    actually been run. ``_poc_proves_permissionless`` and the per-finding
+    reporter both key off it, so 119 findings were about to be reported as
+    having no runnable PoC. (#3789)
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        _poc_verified_flags,
+        prefill_finding_templates,
+    )
+
+    validated = {"findings": [{
+        "id": "CAND-007",
+        "sourceId": "F-007",
+        "poc": {
+            "file": "audit-tests/mechanisms/PrimeDebt.t.sol",
+            "command": "forge test --match-test test_AC01",
+            "verified": True,
+            "scaffold": False,
+        },
+    }]}
+    triaged = [{
+        "id": "CAND-007", "sourceId": "F-007", "title": "T", "severity": "high",
+        "poc": {
+            "file": "audit-tests/mechanisms/PrimeDebt.t.sol",
+            "command": "forge test --match-test test_AC01",
+            "expectedOutput": "the snapshot moves",
+        },
+    }]
+    pre = prefill_finding_templates(
+        triaged, assign_finding_ids(triaged), {}, {}, {}, {}, {},
+        _poc_verified_flags(validated),
+    )
+    assert pre[0].pocVerified is True
+
+
+def test_poc_verified_rejoin_still_refuses_a_scaffold():
+    """A scaffold is not a proof, whichever side of the copy it comes from.
+
+    The rejoin must not become a way around ``is_scaffold_poc``: an
+    unimplemented stub reverts by construction, and a report that calls it a
+    verified exploit is worse than one that admits no PoC exists.
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        _poc_verified_flags,
+        prefill_finding_templates,
+    )
+
+    validated = {"findings": [{
+        "id": "CAND-008", "sourceId": "F-008",
+        "poc": {
+            "file": "poc-scaffolds/Exploit_CAND_008.t.sol.scaffold",
+            "verified": True,
+            "scaffold": True,
+        },
+    }]}
+    assert _poc_verified_flags(validated) == {}
+
+    triaged = [{"id": "CAND-008", "sourceId": "F-008", "title": "T", "severity": "high"}]
+    pre = prefill_finding_templates(
+        triaged, assign_finding_ids(triaged), {}, {}, {}, {}, {},
+        _poc_verified_flags(validated),
+    )
+    assert pre[0].pocVerified is False

@@ -201,6 +201,79 @@ class TestUnreachableDrain:
         assert constant_oob_writes(src) == []
 
 
+# ── #3789 — the length belongs to the array in SCOPE, not to the name ───
+
+
+class TestUnreachableDrainIsScopeAware:
+    """Two declarations of one name are ordinary Solidity. Folding lengths into
+    a flat name-keyed map merged them into an array that exists nowhere, and on
+    DeltaPrime that reported two `severity: high, confidence: high` findings
+    against correct code, with a rationale asserting the result was "decidable
+    without analysis"."""
+
+    def test_a_later_functions_shorter_array_does_not_shrink_this_one(self):
+        """`GmxV2PlusFacet` allocates `new bytes[](4)` and writes `data[3]`. A
+        DIFFERENT function 120 lines below allocates `new bytes[](3)` under the
+        same name, and last-declaration-wins charged its length to the first
+        function's in-bounds write."""
+        src = ("contract P {\n"
+               "  function first() external {\n"
+               "    bytes[] memory data = new bytes[](4);\n"
+               "    data[0] = x; data[1] = x; data[2] = x; data[3] = x; }\n"
+               "  function second() external {\n"
+               "    bytes[] memory data = new bytes[](3);\n"
+               "    data[0] = x; data[1] = x; data[2] = x; } }")
+        assert constant_oob_writes(src) == []
+
+    def test_sibling_branches_declaring_one_name_are_separate_arrays(self):
+        """`SmartLoanViewFacet.getGmTokenBalanceAfterFees` declares `symbols`
+        in both arms of an if/else, length 3 and length 2, each written in
+        bounds. The flat map took the length from the `else` arm and the max
+        index from the `if` arm."""
+        src = ("contract P { function f(bool flag) external {\n"
+               "  if (flag) {\n"
+               "    bytes32[] memory symbols = new bytes32[](3);\n"
+               "    symbols[0] = a; symbols[1] = b; symbols[2] = c;\n"
+               "  } else {\n"
+               "    bytes32[] memory symbols = new bytes32[](2);\n"
+               "    symbols[0] = a; symbols[1] = b;\n"
+               "  } } }")
+        assert constant_oob_writes(src) == []
+
+    def test_a_genuine_out_of_bounds_write_still_fires(self):
+        """Scope awareness is not silence. The Mochi shape sits next to both
+        false-positive shapes here and must still be the only thing reported."""
+        src = ("contract P {\n"
+               "  function ok() external {\n"
+               "    bytes[] memory data = new bytes[](4);\n"
+               "    data[0] = x; data[3] = x; }\n"
+               "  function drain() external {\n"
+               "    address[] memory path = new address[](2);\n"
+               "    path[0] = a; path[1] = b; path[2] = c; } }")
+        assert [(n, ln, i) for n, ln, i, _ in
+                constant_oob_writes(src)] == [("path", 2, 2)]
+
+    def test_an_inner_block_shadow_does_not_shrink_the_outer_array(self):
+        """The shadowed outer array is written AFTER the inner declaration, so
+        declaration order alone does not save the flat map here."""
+        src = ("contract P { function f(bool flag) external {\n"
+               "  uint256[] memory xs = new uint256[](5);\n"
+               "  if (flag) { uint256[] memory xs = new uint256[](2);\n"
+               "              xs[1] = 1; }\n"
+               "  xs[4] = 1; } }")
+        assert constant_oob_writes(src) == []
+
+    def test_an_unfoldable_binding_shadows_rather_than_borrows_a_length(self):
+        """A parameter has no literal length. It must silence the write, not
+        inherit the length of a same-named array declared elsewhere."""
+        src = ("contract P {\n"
+               "  function alloc() external {\n"
+               "    uint256[] memory xs = new uint256[](2); xs[0] = 1; }\n"
+               "  function use(uint256[] memory xs) external {\n"
+               "    xs[7] = 1; } }")
+        assert constant_oob_writes(src) == []
+
+
 # ── #3561 — an authority-granting function is not a "setter" ────────────
 
 

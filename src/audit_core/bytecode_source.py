@@ -38,6 +38,77 @@ def is_address(value: object) -> bool:
     return isinstance(value, str) and bool(ADDRESS_RE.match(value))
 
 
+def numeric_chain_id(value: object) -> int | None:
+    """*value* as an EVM chain id, or ``None`` when it is not one.
+
+    ``scope.chains[].chainId`` is not always a number, and legitimately so. A
+    dual-VM engagement — an EVM<->Tron bridge, say — has to name its non-EVM
+    side in the same list, and that side has no EVM chain id to give: p0
+    records what the chain actually uses (``"network_id 1 (TVM)"``). The same
+    goes for a Solana / Cosmos / TON entry a multi-VM scope carries.
+
+    This used to be a bare ``int()`` over every entry, so one such chain raised
+    ``ValueError`` out of the shared address selector and took the whole
+    bytecode pass with it: exit 1, no artifact, no ``skippedReason``, before a
+    single EVM bytecode was collected. A chain id this module cannot read is a
+    chain to SKIP, with a reason, not a reason to sink the phase. (#3801)
+
+    ``None`` and 0 stay distinct on purpose. 0 is "no chain id given", which
+    the fetch path treats as "use the default RPC"; ``None`` is "this is not an
+    EVM chain", where reaching for the default RPC would query the wrong chain
+    entirely and report the resulting empty ``eth_getCode`` as "this address
+    holds no code".
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            # base 0 so an `eth_chainId`-style "0x753" reads as 1875 rather
+            # than as a non-EVM chain.
+            return int(text, 0) if text.lower().startswith(("0x", "-0x")) else int(text)
+        except ValueError:
+            return None
+    if value is None:
+        return 0
+    return None
+
+
+def unresolved_chains(scope: object) -> list[dict]:
+    """Scope chains this module cannot address, as ``{name, chainId, reason}``.
+
+    The companion to :func:`scope_addresses`, which drops these entries. The
+    drop has to be *sayable*: a bridge audit whose Tron side is silently absent
+    from a bytecode pass reads exactly like a bridge with no Tron side.
+    """
+    if not isinstance(scope, dict):
+        return []
+    out: list[dict] = []
+    for chain in scope.get("chains") or []:
+        if not isinstance(chain, dict):
+            continue
+        raw = chain.get("chainId") if chain.get("chainId") is not None else chain.get("id")
+        if numeric_chain_id(raw) is not None:
+            continue
+        name = str(chain.get("name") or "(unnamed)")
+        out.append({
+            "name": name,
+            "chainId": str(raw),
+            "reason": (
+                f'Skipped chain "{name}". Its chainId "{raw}" is not an EVM '
+                f"chain id, so this pass cannot fetch bytecode for it. The EVM "
+                f"chains in scope still ran."
+            ),
+        })
+    return out
+
+
 def scope_addresses(scope: object) -> list[dict]:
     """Every deployed address named in *scope*, as ``{name, address, chainId}``.
 
@@ -56,6 +127,9 @@ def scope_addresses(scope: object) -> list[dict]:
     that has nothing to do with the chain. An entry that DOES carry inline
     bytecode is kept whatever its address looks like, because the address is
     only needed in order to fetch and there is nothing left to fetch.
+
+    A chain whose id is not an EVM chain id is skipped rather than raised on;
+    :func:`unresolved_chains` names each one and why. (#3801)
     """
     if not isinstance(scope, dict):
         return []
@@ -73,22 +147,31 @@ def scope_addresses(scope: object) -> list[dict]:
                 out.append({"name": name or addr, "address": addr,
                             "chainId": chain_id, "bytecode": ""})
             elif isinstance(addr, dict):
+                # A per-address chainId overrides the chain's, but only when it
+                # is an EVM one: an unreadable id here falls back to the chain
+                # rather than raising.
+                own = numeric_chain_id(addr.get("chainId"))
                 out.append({
                     "name": str(addr.get("name") or name
                                 or addr.get("address") or ""),
                     "address": str(addr.get("address") or ""),
-                    "chainId": int(addr.get("chainId") or chain_id or 0),
+                    "chainId": own or chain_id or 0,
                     "bytecode": str(addr.get("bytecode") or ""),
                 })
 
     for chain in scope.get("chains") or []:
         if not isinstance(chain, dict):
             continue
-        _collect(chain.get("addresses"),
-                 int(chain.get("chainId") or chain.get("id") or 0))
+        raw = chain.get("chainId") if chain.get("chainId") is not None else chain.get("id")
+        cid = numeric_chain_id(raw)
+        if cid is None:
+            # Not an EVM chain. `unresolved_chains` carries the reason to the
+            # caller's notes; dropping it here keeps the pass alive. (#3801)
+            continue
+        _collect(chain.get("addresses"), cid)
     target = scope.get("target")
     if isinstance(target, dict):
-        _collect(target.get("addresses"), int(target.get("chainId") or 0))
+        _collect(target.get("addresses"), numeric_chain_id(target.get("chainId")) or 0)
     return [row for row in out
             if is_address(row["address"]) or row["bytecode"]]
 

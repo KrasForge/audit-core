@@ -1068,3 +1068,53 @@ class TestAnUnavailableFlashLoanIsNotPriced:
     def test_a_configured_fee_bps_still_applies_when_borrowing_is_possible(self):
         _, row = self._row(flashLoanFeeBps=50)
         assert row["inputs"]["flashLoanFeeUsd"] == 1_000_000.0 * 50 / 1e4
+
+
+class TestGasPriceIsRoutedByTheTargetsChain:
+    """`config` is scope.json, so the target's chain was always right here —
+    and the ledger never looked. It fell back to `_DEFAULT_GAS_PRICE_GWEI`,
+    an ETHEREUM base fee, on every chain. On a Base target (registry ~0.001
+    gwei) that priced the direct-custody drain at 30 gwei, ~30000x over, and an
+    overstated attack COST is the direction that hides findings: it shrinks
+    `margin = profit - cost` until the row fails the safety factor and goes
+    unflagged. Second copy of the same chain-blindness the sibling economics
+    lane had already fixed for itself (economic_modeling, #3866).
+    """
+
+    _VALUE_FLOW = {
+        "valueCustody": {"direct": [{"asset": "WETH", "site": "Vault.sol"}]}
+    }
+
+    def _row(self, scope: dict) -> dict:
+        res = run_profitability_ledger(
+            self._VALUE_FLOW, {}, scope, skip_tools=True,
+        )
+        return json.loads(json.dumps(res, default=lambda o: o.__dict__))["entries"][0]
+
+    def test_an_l2_target_is_priced_at_l2_gas(self):
+        row = self._row({"chains": [{"name": "base", "chainId": 8453}]})
+        assert row["inputs"]["gasPriceGwei"] == 0.001
+        assert row["inputs"]["gasPriceSource"] == "chain-registry"
+        # 300_000 gas × 0.001 gwei × $3000 = $0.0009, not $27.
+        assert row["inputs"]["gasCostUsd"] == 0.0
+
+    def test_mainnet_is_unchanged(self):
+        row = self._row({"chains": [{"name": "ethereum", "chainId": 1}]})
+        assert row["inputs"]["gasPriceGwei"] == 30.0
+        assert row["inputs"]["gasCostUsd"] == 27.0
+
+    def test_an_undeclared_chain_keeps_the_documented_default(self):
+        # No chain to route by is not a licence to invent one: the documented
+        # mainnet placeholder still applies, and says so in its own name.
+        row = self._row({})
+        assert row["inputs"]["gasPriceGwei"] == 30.0
+        assert row["inputs"]["gasPriceSource"] == "default"
+
+    def test_a_configured_gas_price_still_outranks_the_registry(self):
+        scope = {
+            "chains": [{"name": "base", "chainId": 8453}],
+            "economics": {"gasPriceGwei": 12.5},
+        }
+        row = self._row(scope)
+        assert row["inputs"]["gasPriceGwei"] == 12.5
+        assert row["inputs"]["gasPriceSource"] == "config"

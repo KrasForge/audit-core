@@ -864,6 +864,75 @@ class TestTriagedFindings:
         assert "Reentrancy in withdraw" in md
         assert "Missing deadline" in md
 
+    # -- #3802: the headline tally counted every record in the artefact --------
+    #
+    # p7 marks a collapsed cluster member with `duplicateOf` rather than
+    # deleting it (#3534) and carries p5 property outcomes / closed records in
+    # the same list under `recordKind` (#3348), so the naive tally counted one
+    # bug once per instance. A 66-record run rendered "critical: 6" against 2
+    # real Criticals. The p8 severity table and HTML pills were fixed in #3801;
+    # `triaged-findings.md` is what a human reads BEFORE p8 exists.
+
+    #: One Critical, cluster-collapsed into two more instances; one property
+    #: outcome and one closed record, both of which are not gradeable at all.
+    _MIXED = {
+        "findings": [
+            {"id": "CAND-003", "title": "Replayable payout",
+             "severity": "critical"},
+            {"id": "F-012", "title": "Replay, second instance",
+             "severity": "critical", "duplicateOf": "CAND-003"},
+            {"id": "F-039", "title": "Replay, third instance",
+             "severity": "critical", "duplicateOf": "CAND-003"},
+            {"id": "DYN-001", "title": "invariant_INV_099()",
+             "severity": "undetermined", "recordKind": "property-violation"},
+            {"id": "CAND-009", "title": "Refuted by review",
+             "severity": "", "recordKind": "not-a-finding"},
+        ],
+    }
+
+    def test_duplicate_instances_do_not_inflate_the_tier_count(self):
+        md = _non_empty_md("triaged-findings.json", self._MIXED)
+        assert "**critical:** 1" in md, (
+            "3 records, 1 canonical Critical: counting the two `duplicateOf` "
+            "cluster members published 3x the real Critical count"
+        )
+
+    def test_non_finding_record_kinds_are_not_a_severity_tier(self):
+        md = _non_empty_md("triaged-findings.json", self._MIXED)
+        assert "undetermined:** 1" not in md, (
+            "a p5 property outcome is not a graded finding (#3348)"
+        )
+        assert "**:** 1" not in md, (
+            "a closed record's severity is deliberately blank; it rendered as "
+            "a nameless severity bucket"
+        )
+
+    def test_the_record_inventory_accounts_for_every_record(self):
+        md = _non_empty_md("triaged-findings.json", self._MIXED)
+        assert "1 canonical (counted above)" in md
+        assert "2 duplicate instances" in md
+        assert "1 property-violation" in md
+        assert "1 not-a-finding" in md
+        assert "(all 5 listed below)" in md
+
+    def test_nothing_is_dropped_from_the_body(self):
+        """Link, never delete: a duplicate carries its own evidence and lane
+        attribution, and on a public contest it is what gets compared against
+        another researcher's submission. (#3534)"""
+        md = _non_empty_md("triaged-findings.json", self._MIXED)
+        for record_id in ("CAND-003", "F-012", "F-039", "DYN-001", "CAND-009"):
+            assert record_id in md, f"{record_id} vanished from the body"
+        assert md.count("## [") == 5
+
+    def test_uncounted_records_are_tagged_at_the_heading(self):
+        md = _non_empty_md("triaged-findings.json", self._MIXED)
+        assert "duplicate of `CAND-003`, not counted)" in md, (
+            "a reader scanning the body must be able to tell which sections "
+            "the tier counts refer to"
+        )
+        assert "property-violation, not counted)" in md
+        assert "not-a-finding, not counted)" in md
+
 
 # ---------------------------------------------------------------------------
 # Phase 8
@@ -1097,6 +1166,74 @@ class TestReportRenderGaps:
         assert "L-01" in md
         assert "Corroborated by:" not in md
         assert "Disclosure:" not in md
+
+
+class TestSeverityTableCountsCanonicalOnly:
+    """The Severity Summary and Findings heading must count CANONICAL findings,
+    not every record. A record carrying a non-empty `duplicateOf` is a linked
+    instance (p7 clustering), never a distinct finding. The Markdown severity
+    table and both `Findings (N)` headings used to iterate all records, so a run
+    with 79 records / 56 canonical rendered "High 6 / Total 79" while the
+    authored exec summary said "3 High / 56 canonical": two contradictory
+    headline counts in one document. (#3801)"""
+
+    # 3 canonical High, 2 canonical Medium, and 2 High duplicate instances that
+    # must not inflate the High tier or the total.
+    _REPORT = {
+        "meta": {"scope": "Vault"},
+        "executiveSummary": "3 High, 2 Medium across 5 canonical findings.",
+        "findings": [
+            {"id": "H-01", "title": "a", "severity": "High"},
+            {"id": "H-02", "title": "b", "severity": "High"},
+            {"id": "H-03", "title": "c", "severity": "High"},
+            {"id": "M-01", "title": "d", "severity": "Medium"},
+            {"id": "M-02", "title": "e", "severity": "Medium"},
+            {"id": "H-04", "title": "dup", "severity": "High",
+             "duplicateOf": "H-01"},
+            {"id": "H-05", "title": "dup2", "severity": "High",
+             "duplicateOf": "H-02"},
+        ],
+    }
+
+    def test_markdown_severity_rows_and_total_are_canonical(self):
+        md = render("report.json", self._REPORT)
+        # Canonical High is 3, not 5 (the two duplicates are excluded).
+        assert "| High | 3 |" in md
+        assert "| High | 5 |" not in md
+        assert "| Medium | 2 |" in md
+        # Total counts canonical findings only.
+        assert "| **Total (canonical)** | **5** |" in md
+        assert "**7**" not in md
+        # Duplicates are surfaced, not silently dropped.
+        assert "| Duplicate instances | 2 |" in md
+
+    def test_markdown_findings_heading_is_canonical(self):
+        md = render("report.json", self._REPORT)
+        assert "Findings (5, +2 duplicate instances listed inline)" in md
+        assert "Findings (7)" not in md
+        # The duplicate records are still rendered inline (link, never delete).
+        assert "Duplicate of:" in md
+        assert "dup" in md
+
+    def test_html_pills_and_heading_are_canonical(self):
+        from audit_core.render import render_html
+        html = render_html("report.json", self._REPORT)
+        assert "3 High" in html
+        assert "5 High" not in html
+        assert "2 duplicate instances" in html
+        assert "Findings (5, +2 duplicate instances listed inline)" in html
+        assert "Findings (7)" not in html
+
+    def test_all_duplicate_report_still_renders_a_table(self):
+        # A degenerate all-duplicate report must still render a summary rather
+        # than an empty section.
+        md = render("report.json", {"findings": [
+            {"id": "H-02", "title": "dup", "severity": "High",
+             "duplicateOf": "H-01"},
+        ]})
+        assert "Severity Summary" in md
+        assert "| Duplicate instances | 1 |" in md
+        assert "Findings (0, +1 duplicate instances listed inline)" in md
 
 
 # ── #2200 — report-prep / report-validation render their whole artefact ──

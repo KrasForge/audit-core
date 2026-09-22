@@ -27,6 +27,8 @@
   "vacuityGuards": [],
   "pendingBinding": false,
   "boundContract": "",
+  "bindingPath": "",
+  "bindingOverwriteRisk": "",
   "decided": true,
   "undecidedReason": ""
 }

@@ -419,3 +419,74 @@ class TestBothSentinelPolarities:
     function deposit(uint256 amount) external { require(amount == 0, "no"); }
 }"""
         assert self._shapes(src) == []
+
+
+class TestMappedStructWrittenThroughAStorageAlias:
+    """A mapped-struct lifecycle mutated through a `T storage` alias and
+    retired with `delete`. (#3697)
+
+    Arcadia's Dutch liquidation auction — the protocol's most important
+    lifecycle — was reported as no machine at all. The mapping declaration was
+    matched; every WRITE was missed. `auctionInformation_.inAuction = true`
+    assigns to a local pointer, and `delete auctionInformation[account]` carries
+    no `=` for an assignment scan to find, so the mapping looked read-only and
+    the shape's "written on at least two paths" gate discarded it.
+    """
+
+    AUCTION = """contract Liquidator {
+    mapping(address => AuctionInformation) public auctionInformation;
+
+    struct AuctionInformation {
+        uint32 startTime;
+        bool inAuction;
+    }
+
+    function liquidateAccount(address account) external {
+        AuctionInformation storage auctionInformation_ = auctionInformation[account];
+        if (auctionInformation_.inAuction) revert AuctionOngoing();
+        auctionInformation_.inAuction = true;
+        auctionInformation_.startTime = uint32(block.timestamp);
+    }
+
+    function bid(address account) external {
+        AuctionInformation storage auctionInformation_ = auctionInformation[account];
+        if (!auctionInformation_.inAuction) revert NotForSale();
+        _endAuction(account);
+    }
+
+    function _endAuction(address account) internal {
+        delete auctionInformation[account];
+    }
+}"""
+
+    def _commitments(self, src):
+        return [s for s in find_lifecycle_shapes(src, "x.sol")
+                if s.shape == "mapping-commitment"]
+
+    def test_the_auction_lifecycle_is_detected(self) -> None:
+        [shape] = self._commitments(self.AUCTION)
+        assert shape.stateVariable == "auctionInformation"
+
+    def test_the_entry_and_the_delete_are_both_completing_writes(self) -> None:
+        """The two write forms that name the variable without assigning to it:
+        an alias member write, and a `delete`."""
+        [shape] = self._commitments(self.AUCTION)
+        assert "liquidateAccount" in shape.completingWrites
+        assert "_endAuction" in shape.completingWrites
+
+    def test_binding_an_alias_is_not_itself_a_write(self) -> None:
+        """A mapping only ever READ through storage pointers stays read-only:
+        binding a pointer changes no state, so this must not become a machine."""
+        src = """contract T {
+    mapping(address => S) public entries;
+    struct S { uint256 amount; }
+    function viewOne(address a) external returns (uint256) {
+        S storage s = entries[a];
+        return s.amount;
+    }
+    function viewTwo(address a) external returns (uint256) {
+        S storage s = entries[a];
+        return s.amount + 1;
+    }
+}"""
+        assert self._commitments(src) == []

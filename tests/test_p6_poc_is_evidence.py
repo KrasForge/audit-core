@@ -145,6 +145,54 @@ class TestLiveCandidateRecords:
         assert live_candidates(_prep(), None) == _prep()["candidates"]
         assert live_candidates(_prep(), {}) == _prep()["candidates"]
 
+    def test_a_candidate_promoted_after_6a_carries_a_usable_identity(self):
+        """#3706 — being judged is not enough; it must be judgeABLE.
+
+        A p4 record keys on `findingId` and carries no `id`, so appending it
+        unchanged produced a candidate whose id was "" — and 6B stamps
+        `pocRun.candidateId` from `id` while 6C's `poc_run_status`,
+        `source_severities` and `source_preconditions` all look up by `id` /
+        `sourceId`. Every one of those missed in silence.
+        """
+        live = {"candidates": [
+            {"findingId": "F-030", "title": "meter omits the pending fee",
+             "lane": "dynamic-analysis", "readyForPoc": True,
+             "pocPath": "audit-tests/p6/pricing/O13_MeterVsSolvency.t.sol"},
+        ]}
+        added = [c for c in live_candidates(_prep(), live)
+                 if c.get("title") == "meter omits the pending fee"]
+        assert len(added) == 1
+        assert added[0]["id"] == "F-030"
+        assert added[0]["sourceId"] == "F-030"
+        assert added[0]["sourcePhase"] == "4C"
+        assert added[0]["pocPath"].endswith("O13_MeterVsSolvency.t.sol")
+
+    def test_a_green_poc_on_a_post_6a_promotion_reaches_the_gate(self):
+        """The end-to-end shape of #3706: executed, passing, still unverified.
+
+        The candidate had no red-team verdict (6B ran before it existed), so
+        only the passing-PoC rescue could promote it — and that rescue is keyed
+        by candidate id too, which is what the blank id defeated.
+        """
+        live = {"candidates": [
+            {"findingId": "F-030", "title": "meter omits the pending fee",
+             "readyForPoc": True, "pocPath": "audit-tests/O13.t.sol"},
+        ]}
+        validation = _validation(verdict="discard", poc_status="passing")
+        validation["pocRuns"].append({
+            "candidateId": "F-030", "path": "audit-tests/O13.t.sol",
+            "command": "forge test --match-path audit-tests/O13.t.sol -vv",
+            "status": "passing", "testsExecuted": 10, "measuredDeltas": [],
+        })
+        findings, _ = promote_candidates(
+            _prep(), validation, review_candidates=live)
+        promoted = [f for f in findings if f.sourceId == "F-030"]
+        assert len(promoted) == 1, (
+            "a green, executed PoC on a post-6A promotion must reach the gate"
+        )
+        assert promoted[0].id == "F-030"
+        assert promoted[0].poc.verified is True
+
 
 def test_every_discard_is_logged_by_id_and_reason(capsys):
     """#3531 point 3 — a count ("67 of 70") reads as healthy filtering, which is

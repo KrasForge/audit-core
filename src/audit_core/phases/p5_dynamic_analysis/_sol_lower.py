@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["unwrap_assertions", "strip_self_casts", "balanced_group"]
+__all__ = [
+    "unwrap_assertions", "strip_self_casts", "balanced_group",
+    "is_assertion_call", "lower_assertion_call",
+]
 
 #: `assert(<expr>);` — the shape p2/p4 author their expressions in, because the
 #: same string has to drop into a Foundry harness.
@@ -113,3 +116,110 @@ def strip_self_casts(expr: str, members: set[str]) -> str:
         prev = out
         out = _CAST_MEMBER_RE.sub(_sub, out)
     return out
+
+
+#: A forge-std assertion, which is what p2/p4 actually author -- `assert(...)`
+#: is the *minority* spelling. Anchored: this asks "is the WHOLE string one
+#: assertion call", not "does one appear somewhere".
+_ASSERT_CALL_RE = re.compile(r"^(assert[A-Za-z]*)\s*\(")
+
+#: How each forge-std assertion reads as a plain boolean predicate. `None` means
+#: "recognised, but not expressible as one" -- `assertApproxEqAbs` needs the
+#: delta arithmetic and lowering it by hand would change what is asserted.
+_ASSERT_LOWERING: dict[str, tuple[int, str | None]] = {
+    "assert": (1, ""),
+    "assertTrue": (1, ""),
+    "assertFalse": (1, "!"),
+    "assertEq": (2, "=="),
+    "assertNotEq": (2, "!="),
+    "assertGt": (2, ">"),
+    "assertGe": (2, ">="),
+    "assertLt": (2, "<"),
+    "assertLe": (2, "<="),
+    "assertApproxEqAbs": (3, None),
+    "assertApproxEqRel": (3, None),
+}
+
+
+def _split_args(text: str) -> list[str]:
+    """*text* split on the commas outside any bracket or string literal."""
+    out: list[str] = []
+    depth = start = 0
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    out.append(text[start:].strip())
+    return [a for a in out if a]
+
+
+def is_assertion_call(expr: str) -> bool:
+    """Whether *expr* is, in its entirety, one assertion call. Pure."""
+    text = (expr or "").strip().rstrip(";").strip()
+    m = _ASSERT_CALL_RE.match(text)
+    if m is None or m.group(1) not in _ASSERT_LOWERING:
+        return False
+    inner, end = balanced_group(text, m.end() - 1)
+    return inner is not None and text[end:].strip() == ""
+
+
+def lower_assertion_call(expr: str) -> str:
+    """``assertEq(a, b)`` → ``(a) == (b)``, or ``""`` when it does not lower.
+
+    An authored expression very often ALREADY carries its own assertion
+    wrapper, because the same string has to drop into a Foundry test where that
+    is how you write it. Every emitter then wrapped it a second time, producing
+    ``assertTrue(assertTrue(x), "INV-074")`` in the Foundry file,
+    ``return assertTrue(x);`` from a ``bool`` function in the Echidna file and
+    ``assert(assertTrue(x))`` in the Halmos file. ``assertTrue`` returns void,
+    so all three are type errors and the whole suite is rolled back.
+
+    :func:`unwrap_assertions` handled exactly one spelling of this, ``assert(``,
+    and that is the spelling auditors use least. Recovering the PREDICATE (as
+    opposed to emitting the assertion as a statement) is what keeps the property
+    fuzzer-driven and checkable by Echidna and Halmos, which take predicates
+    only.
+
+    Returns ``""`` for anything it cannot lower without changing what is
+    asserted -- ``assertApproxEqAbs`` most of all. The caller emits those as
+    statements instead. (#3763)
+    """
+    text = (expr or "").strip().rstrip(";").strip()
+    m = _ASSERT_CALL_RE.match(text)
+    if m is None:
+        return ""
+    name = m.group(1)
+    spec = _ASSERT_LOWERING.get(name)
+    if spec is None:
+        return ""
+    inner, end = balanced_group(text, m.end() - 1)
+    if inner is None or text[end:].strip() != "":
+        return ""
+    arity, op = spec
+    if op is None:
+        return ""
+    args = _split_args(inner)
+    # forge-std's optional trailing failure message, which carries no predicate.
+    if len(args) == arity + 1 and args[-1][:1] in ('"', "'"):
+        args = args[:-1]
+    if len(args) != arity:
+        return ""
+    if arity == 1:
+        return f"{op}({args[0]})" if op else args[0]
+    return f"({args[0]}) {op} ({args[1]})"

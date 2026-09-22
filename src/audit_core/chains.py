@@ -242,6 +242,22 @@ CHAINS: dict[str, ChainProfile] = {
         explorer="https://explorer.inkonchain.com",
         aliases=("ink-chain", "inkchain"),
     ),
+    # BOB (Build On Bitcoin): OP-Stack L2 with a centralized sequencer. Absent
+    # from the registry, an engagement ON this chain resolved to no profile, so
+    # `is_l2`/`needs_sequencer_uptime` answered False for a rollup — a wrong
+    # answer, not a missing one, feeding p3 FP classification. chain_id and the
+    # OP-Stack L1Block predeploy were read from https://rpc.gobob.xyz. (#3707)
+    "bob": ChainProfile(
+        name="bob",
+        chain_id=60808,
+        l2=True,
+        stack="op-stack",
+        gas_default="~0.001 gwei",
+        sequencer_uptime=True,
+        eips=frozenset({"push0", "eip1559"}),
+        explorer="https://explorer.gobob.xyz",
+        aliases=("bob-network", "gobob", "build-on-bitcoin"),
+    ),
 }
 
 

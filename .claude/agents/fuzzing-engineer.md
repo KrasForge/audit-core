@@ -1,6 +1,6 @@
 ---
 name: fuzzing-engineer
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 5 fuzzing specialist. Use to drive the Foundry invariant-fuzz baseline (plus Echidna/Medusa when present), tune the campaign, and triage counterexamples into confirmed findings.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__test_workspace, mcp__audit-core__test_results, mcp__audit-core__record_tool_defect

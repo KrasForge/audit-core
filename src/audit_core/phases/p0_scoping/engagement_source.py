@@ -65,6 +65,11 @@ _PLATFORM_HOSTS: tuple[tuple[str, str], ...] = tuple(
             ("hackenproof.com", "hackenproof"),
             ("hats.finance", "hats"),
             ("secure3.io", "secure3"),
+            # Remedy, the bug-bounty platform operated by Hexens. Its program
+            # pages are `r.xyz/bug-bounty/programs/<name>`. A two-character host
+            # is still a host: the boundary-anchored match below means it cannot
+            # collide with anything longer. (#3742)
+            ("r.xyz", "remedy"),
         ),
         key=lambda entry: len(entry[0]),
         reverse=True,
@@ -122,7 +127,9 @@ def detect_platform(url: str) -> str:
 
 # ── GitHub URL normalisation ────────────────────────────────────────────────
 _GITHUB_RE = re.compile(
-    r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$",
+    r"^(?:(?:https?|ssh)://(?:[^/@]+@)?github\.com[/:]|"
+    r"git@github\.com:|github\.com/)"
+    r"([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$",
     re.IGNORECASE,
 )
 
@@ -139,7 +146,11 @@ def normalize_repo_url(url: str) -> str:
     if not url:
         return ""
     url = redact(url)  # scrub any https://token@… credentials first
-    m = _GITHUB_RE.search(url)
+    # Anchor the match at the actual URL authority/scp-style prefix. Searching
+    # the whole string let `https://example.test/a/github.com/owner/repo` be
+    # rewritten into a trusted-looking GitHub URL even though its host was not
+    # GitHub at all.
+    m = _GITHUB_RE.match(url)
     if m:
         owner, repo = m.group(1), m.group(2)
         return f"https://github.com/{owner}/{repo}"
@@ -158,14 +169,50 @@ PLATFORM_ALIASES: dict[str, str] = {
     "hackenproof": "hackenproof",
     "hats": "hats",
     "secure3": "secure3",
+    # Remedy (r.xyz), operated by Hexens. `hexens` is accepted because that is
+    # the name the operator is known by. (#3742)
+    "remedy": "remedy", "rxyz": "remedy", "hexens": "remedy",
     "private": "private",
 }
 
+#: Characters kept when an unrecognised platform name is carried through. A
+#: caller-supplied string reaches scope.json, the rendered scope.md and the p7
+#: limitation text, so it is reduced to a slug-shaped token first.
+_PLATFORM_TOKEN_RE = re.compile(r"[^a-z0-9._-]+")
+
 
 def normalise_platform(raw: str) -> str:
-    """A caller-supplied platform name as a rubric slug, or ``""``. (#3441)"""
+    """A caller-supplied platform name as a rubric slug, or ``""``. (#3441)
+
+    An unrecognised name stays ``""`` on purpose: this answers "which rubric",
+    and inventing a slug would name a rubric that does not exist. What the
+    caller actually said is preserved by :func:`platform_override`.
+    """
     key = _as_str(raw).lower().replace(" ", "").replace("-", "")
     return PLATFORM_ALIASES.get(key, "")
+
+
+def platform_override(raw: str) -> tuple[str, bool]:
+    """``(platform to record, recognised?)`` for an explicit ``--platform``.
+
+    A known name resolves to its rubric slug. An unrecognised one is recorded
+    as the token the caller passed rather than discarded: the override exists
+    precisely for the case where host detection missed, so dropping it silently
+    is the parameter failing at its only job. On the run that reported this, a
+    real platform absent from `_PLATFORM_HOSTS` was named explicitly and
+    `scope.source.platform` still came out ``""`` — indistinguishable from
+    never having been told, and p7 then reports "scope.engagement.platform is
+    empty" rather than "scope says 'remedy', which matches no rubric". The
+    second message names the missing rubric; the first blames the operator for
+    something they did. The bool is what lets a caller warn. (#3742)
+    """
+    raw = _as_str(raw)
+    if not raw:
+        return "", False
+    slug = normalise_platform(raw)
+    if slug:
+        return slug, True
+    return _PLATFORM_TOKEN_RE.sub("", raw.lower())[:40], False
 
 
 def build_engagement_source(
@@ -179,12 +226,26 @@ def build_engagement_source(
     way to set the slug at all short of hand-editing scope.json, and nothing in
     the run said to -- p7 logged `platform ''` at INFO and graded every finding
     against no rubric anyway. (#3441)
+
+    Host detection still wins over an *unrecognised* override, so a typo cannot
+    unset a slug the link already resolved correctly; the override is only
+    carried through when detection has nothing to offer. (#3742)
     """
     comp = redact(_as_str(competition_url))
-    override = normalise_platform(platform)
+    override, recognised = platform_override(platform)
+    detected = detect_platform(comp)
+    if recognised:
+        resolved = override
+    else:
+        resolved = detected or override
+        if override and not detected:
+            _log(f"platform '{override}' matches no known rubric slug "
+                 f"({', '.join(sorted(set(PLATFORM_ALIASES.values())))}); "
+                 f"recording it as given so the gap is visible in p7 rather "
+                 f"than reading as an unset platform")
     return EngagementSource(
         competitionUrl=comp,
-        platform=override or detect_platform(comp),
+        platform=resolved,
         repositoryUrl=normalize_repo_url(repo_url),
     )
 

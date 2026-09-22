@@ -2128,6 +2128,12 @@ def _render_adversary_hypotheses(d: dict) -> str:
 def _render_vm_semantic_diff(d: dict) -> str:
     parts: list[str] = [_h1("VM Semantic Diff")]
 
+    # An unregistered chain writes an artefact with no mismatches, which renders
+    # identically to a clean measured diff unless the skip is stated. (#3855)
+    skipped = (d.get("skippedReason") or "").strip()
+    if skipped:
+        parts.append(f"**Skipped:** {skipped}")
+
     src = d.get("source", {})
     dst = d.get("dest", {})
     if src.get("chain") or dst.get("chain"):
@@ -2424,6 +2430,25 @@ def _render_state_machine_analysis(d: dict) -> str:
     parts.append(f"**Enums Found:** {d.get('totalEnumsFound', 0)}")
     parts.append(f"**Transitions Extracted:** {d.get('totalTransitionsExtracted', 0)}")
 
+    joint = _as_dict(d.get("jointLifecycle"))
+    if joint and joint.get("status") != "not-requested":
+        parts.append(_h2("Joint Lifecycle Analysis"))
+        parts.append(f"Status: {joint.get('status', 'incomplete')}")
+        parts.append(f"States explored: {joint.get('statesExplored', 0)}")
+        parts.append("Model counterexamples require EVM replay before they confirm a vulnerability.")
+        parts.append(_code(str(joint.get("bounds", {}))))
+        for witness in _as_list(joint.get("counterexamples")):
+            witness = _as_dict(witness)
+            parts.append(_h3(f"{witness.get('invariantId', '')} (entity {witness.get('entity')})"))
+            for step in _as_list(witness.get("trace")):
+                step = _as_dict(step)
+                parts.append(f"- {_code(str(step.get('instance')) + '.' + str(step.get('function')))}"
+                             f" arguments {_code(str(step.get('arguments', [])))}"
+                             f" at {_code(str(step.get('file')))}:{step.get('line', 0)}")
+            parts.append(_code(str(witness.get("violatedState", {}))))
+        for reason in [*_as_list(joint.get("coverageLimitations")), *_as_list(joint.get("assumptions"))]:
+            parts.append(f"- {reason}")
+
     machines = d.get("machines", [])
     if machines:
         parts.append(_h2(f"State Machines ({len(machines)})"))
@@ -2650,6 +2675,18 @@ def _render_coverage_analysis(d: dict) -> str:
     summary = d.get("summary", {})
     parts.append(f"**Tool:** {d.get('tool', '')}")
     parts.append(f"**Contracts Scanned:** {d.get('contractsScanned', 0)}")
+
+    # The artefact has carried `coverageLimitation` since #3417 and this
+    # renderer never showed it, so "coverage not measured" and "29 of 155
+    # measured" both reached the reader as a table of clean numbers. (#3861)
+    scope = d.get("scopeCoverage") or {}
+    if scope.get("inScopeContracts"):
+        parts.append(
+            f"**In-scope contracts:** {scope.get('measuredContracts', 0)} "
+            f"measured of {scope.get('inScopeContracts', 0)}"
+        )
+    if d.get("coverageLimitation"):
+        parts.append(f"> {d['coverageLimitation']}")
 
     if summary:
         parts.append(_h2("Summary"))
@@ -3065,6 +3102,17 @@ def _render_test_prep(d: dict) -> str:
                      f"Passed: {esr.get('passed', 0)} | "
                      f"Failed: {esr.get('failed', 0)} | "
                      f"Skipped: {esr.get('skipped', 0)}")
+        # Which build root the tally came from, and which roots it did not.
+        # A monorepo tally that names no root cannot be checked. (#3801)
+        cands = esr.get("candidateRoots") or []
+        if cands:
+            driven = esr.get("projectRoot", "") or "."
+            parts.append(f"- **Suite root:** `{driven}`")
+            others = [c for c in cands if c != driven]
+            if others:
+                parts.append(
+                    "- **Roots not run:** "
+                    + ", ".join(f"`{c}`" for c in others))
 
     invs = d.get("discoveredInvariants", [])
     if invs:
@@ -3202,6 +3250,7 @@ def _render_invariant_kill_rate(d: dict) -> str:
         )
         if d.get("skippedReason"):
             parts.append(f"> Skipped: {d['skippedReason']}")
+    parts.append(_render_campaign_intensity(d.get("campaignIntensity")))
 
     methods = _as_list(d.get("perMethod"))
     if methods:
@@ -3268,6 +3317,41 @@ def _render_invariant_kill_rate(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_campaign_intensity(intensity: dict | None) -> str:
+    """The settings the campaign ran at, next to the score. (#3880)
+
+    A mutation score without them is not comparable with the next run's: the
+    same tree and the same plan scored 62.5% at the project's configured fuzz
+    intensity and 37.5% with `FOUNDRY_FUZZ_RUNS=1` in the environment, and the
+    rendered report was identical apart from the numbers.
+    """
+    if not isinstance(intensity, dict):
+        return ""
+    if not intensity.get("source"):
+        reason = intensity.get("reason") or "no reason recorded"
+        return (
+            f"**Intensity:** could not be read ({reason}), so this score is "
+            f"not comparable with another run's."
+        )
+    line = (
+        f"**Intensity:** profile `{intensity.get('profile') or 'default'}` | "
+        f"fuzz runs {intensity.get('fuzzRuns')} | "
+        f"invariant runs {intensity.get('invariantRuns')} | "
+        f"invariant depth {intensity.get('invariantDepth')}"
+    )
+    overrides = intensity.get("envOverrides") or []
+    if overrides:
+        line += (
+            f"\n\n**These settings came from the ENVIRONMENT, not the project:** "
+            f"{', '.join(str(o) for o in overrides)}. The score is therefore not "
+            f"the one the project's own configuration produces. Every surviving "
+            f"mutant is a lower bound, because it may be killed at the "
+            f"configured intensity, and every kill was earned against a weaker "
+            f"suite than the project ships."
+        )
+    return line
+
+
 def _render_mutation_results(d: dict) -> str:
     parts: list[str] = [_h1("Mutation Testing")]
 
@@ -3282,6 +3366,7 @@ def _render_mutation_results(d: dict) -> str:
         f"**Killed:** {d.get('killed', 0)} | **Survived:** {d.get('survived', 0)} | "
         f"**Score:** {score_str}"
     )
+    parts.append(_render_campaign_intensity(d.get("campaignIntensity")))
 
     survivors = d.get("survivors", [])
     if survivors:
@@ -3679,24 +3764,79 @@ def _render_severity_calibration(d: dict) -> str:
     return "\n".join(parts)
 
 
+#: The one ``TriagedFinding.recordKind`` that may be counted (#3348). A second
+#: copy of the p8 ``_REPORTABLE_RECORD_KIND``: `render` is imported BY `runner`,
+#: which `automated_report_prep` imports, so sharing the constant from there
+#: would be circular. Keep the two in step — grep both on any change. (#3802)
+_COUNTABLE_RECORD_KIND = "finding"
+
+
 def _render_triaged_findings(d: dict) -> str:
     parts: list[str] = [_h1("Triaged Findings")]
 
     findings = _as_list(d.get("findings"))  # null findings is legal (#2466)
 
-    # Summary by severity
-    sev_counts: dict[str, int] = {}
+    # Summary by severity — CANONICAL findings only. This used to tally every
+    # record in the artefact, which is not the countable set: `TriagedFinding`
+    # documents "only `finding` may be counted, graded or reported" (#3348),
+    # `TriagedFindings.realFindings` enforces it, and p7 MARKS a collapsed
+    # cluster member with `duplicateOf` rather than deleting it (#3534) — so the
+    # naive tally counts one bug once per instance. On a 66-record run the
+    # header read "critical: 6" against 2 real Criticals (the other 4 were
+    # cluster members of those same 2), plus a bare "**:** 2" bucket for closed
+    # records whose severity is deliberately blank and "undetermined: 13" for p5
+    # property outcomes. The p8 severity table and HTML pills were fixed for
+    # this in #3801, but `triaged-findings.md` is the artefact a human reads
+    # BEFORE p8 exists, so a p7 hand-off shipped the ~3x count. The other
+    # records stay in the body — link, never delete: a duplicate carries its own
+    # evidence and lane attribution, and on a public contest it is what gets
+    # compared against another researcher's submission — and are reported on
+    # their own labelled line instead of inside a tier. (#3802)
+    canonical: list[dict] = []
+    duplicates = 0
+    closed: dict[str, int] = {}
     for f in findings:
+        kind = str(f.get("recordKind") or _COUNTABLE_RECORD_KIND).strip()
+        if str(f.get("duplicateOf") or "").strip() or kind == "duplicate":
+            duplicates += 1
+        elif kind and kind != _COUNTABLE_RECORD_KIND:
+            closed[kind] = closed.get(kind, 0) + 1
+        else:
+            canonical.append(f)
+
+    sev_counts: dict[str, int] = {}
+    for f in canonical:
         s = f.get("severity", "unknown")
         sev_counts[s] = sev_counts.get(s, 0) + 1
     if sev_counts:
         parts.append(" | ".join(f"**{s}:** {c}" for s, c in
                                 sorted(sev_counts.items(),
                                        key=lambda x: _sev_order(x[0]))))
+    if findings:
+        # The record inventory, stated separately so the tier counts above are
+        # never read as covering it. Every record here is listed in the body.
+        inventory = [f"{len(canonical)} canonical (counted above)"]
+        if duplicates:
+            inventory.append(f"{duplicates} duplicate instances")
+        for kind, n in sorted(closed.items()):
+            inventory.append(f"{n} {kind}")
+        parts.append(f"**Records:** {' | '.join(inventory)} "
+                     f"(all {len(findings)} listed below)")
 
     for f in findings:
         sev = f.get("severity", "?")
-        parts.append(f"\n## [{sev}] {f.get('title', 'Untitled')} (`{f.get('id', '')}`)")
+        # Tag the non-countable records at the heading, so a reader scanning the
+        # body can tell which sections the tier counts refer to. (#3802)
+        suffix = ""
+        dup_of = str(f.get("duplicateOf") or "").strip()
+        kind = str(f.get("recordKind") or _COUNTABLE_RECORD_KIND).strip()
+        if dup_of:
+            suffix = f" (duplicate of `{dup_of}`, not counted)"
+        elif kind and kind != _COUNTABLE_RECORD_KIND:
+            suffix = f" ({kind}, not counted)"
+        parts.append(
+            f"\n## [{sev}] {f.get('title', 'Untitled')} "
+            f"(`{f.get('id', '')}`){suffix}")
         parts.append(f"- **Confidence:** {f.get('confidence', '')}")
         parts.append(f"- **Impact Category:** {f.get('impactCategory', '')}")
         parts.append(f"- **Access:** {f.get('access', '')}")
@@ -4091,15 +4231,33 @@ def _severity_table(findings: list) -> list[str]:
     ``report-writer`` brief all promise "a calibrated severity table (counts by
     tier)"; the Markdown path emitted none (only the HTML pills conveyed it) and
     the only tier counts anywhere were inside the exec-summary sentence.
+
+    Counts CANONICAL findings only. A record carrying a non-empty ``duplicateOf``
+    is a linked instance of another finding (p7 clusters, #3672/#3534), not a
+    distinct finding — reports go per canonical / per root cause. This table
+    used to iterate every record, so a run with 79 records / 56 canonical showed
+    "High 6 / Total 79" while the authored exec summary said "3 High / 56
+    canonical" from `compose_executive_summary`: two contradictory headline
+    counts in one document. The severity rows and the total now count canonicals
+    (matching the exec-summary histogram); duplicate instances are still listed
+    inline in the body (link, never delete) and reported on their own row so the
+    reader sees the record total without it inflating any tier. (#3801)
     """
-    counts: dict[str, int] = {}
+    canonical: list[dict] = []
+    duplicates = 0
     for f in findings or []:
-        if isinstance(f, dict):
-            sev = str(f.get("severity") or "?").strip() or "?"
-            counts[sev.capitalize() if sev.islower() else sev] = counts.get(
-                sev.capitalize() if sev.islower() else sev, 0,
-            ) + 1
-    if not counts:
+        if not isinstance(f, dict):
+            continue
+        if str(f.get("duplicateOf") or "").strip():
+            duplicates += 1
+            continue
+        canonical.append(f)
+    counts: dict[str, int] = {}
+    for f in canonical:
+        sev = str(f.get("severity") or "?").strip() or "?"
+        key = sev.capitalize() if sev.islower() else sev
+        counts[key] = counts.get(key, 0) + 1
+    if not counts and not duplicates:
         return []
     # One canonical ladder (`severity_rubrics.SEVERITY_LADDER`). This list was
     # a second hand-maintained copy: it had `Invalid` and no `Gas`, so a `Gas`
@@ -4108,7 +4266,9 @@ def _severity_table(findings: list) -> list[str]:
     # `Informational`. (#3674)
     ranked = sorted(counts.items(), key=lambda kv: (ladder_rank(kv[0]), kv[0]))
     rows = [[tier, str(n)] for tier, n in ranked]
-    rows.append(["**Total**", f"**{sum(counts.values())}**"])
+    rows.append(["**Total (canonical)**", f"**{sum(counts.values())}**"])
+    if duplicates:
+        rows.append(["Duplicate instances", str(duplicates)])
     return [_h2("Severity Summary"), _table(["Severity", "Count"], rows)]
 
 
@@ -4241,7 +4401,19 @@ def _render_report(d: dict) -> str:
     parts.extend(_severity_table(findings))
 
     if findings:
-        parts.append(_h2(f"Findings ({len(findings)})"))
+        # Heading counts canonical findings, matching the Severity Summary and
+        # the authored exec summary; duplicate instances are still rendered
+        # inline below (each tagged "Duplicate of: …"), just not counted as
+        # distinct findings in the headline. (#3801)
+        _dict_findings = [f for f in findings if isinstance(f, dict)]
+        _canonical_n = sum(
+            1 for f in _dict_findings if not str(f.get("duplicateOf") or "").strip())
+        _dup_n = len(_dict_findings) - _canonical_n
+        _heading = f"Findings ({_canonical_n}"
+        if _dup_n:
+            _heading += f", +{_dup_n} duplicate instances listed inline"
+        _heading += ")"
+        parts.append(_h2(_heading))
         for f in findings:
             sev = f.get("severity", "?")
             parts.append(f"\n### [{sev}] {f.get('title', '')} ({f.get('id', '')})")
@@ -5499,7 +5671,13 @@ def _render_read_only_reentrancy(d: dict) -> str:
         ))
     else:
         parts.append("\n_No read-only reentrancy surfaces found._")
-        parts.append(_coverage_note(summary))
+    # The coverage sentence used to print under the EMPTY branch only, the same
+    # half-applied shape #3727 left in the producer. A findings table is just as
+    # much a claim about the target: a reader who sees three rows takes the other
+    # state-writing functions for functions the scan cleared, when the scan looks
+    # for the call in each function's own body and follows nothing one frame
+    # down. This markdown is the copy a review lane actually reads. (#3739)
+    parts.append(_coverage_note(summary))
     return "\n".join(parts)
 
 
@@ -6085,14 +6263,47 @@ def _render_rootcause_verdicts(d: dict) -> str:
 # Renderer registry
 # ---------------------------------------------------------------------------
 
+def _fork_delta_caveats(d: dict) -> list[str]:
+    """What the fork-delta artefact says about its own limits, for the .md.
+
+    The coverage limitation and the upstreams the tree names itself: on a target
+    whose real lineage is outside the registry, the self-declared list is the
+    only lead the tool has, and the limitation's instruction ("diff them by
+    hand") is unactionable without it.
+    """
+    out: list[str] = []
+    if d.get("coverageLimitation"):
+        out.append(f"\n> Coverage limitation: {d['coverageLimitation']}")
+    declared = _as_list(d.get("selfDeclaredUpstreams"))
+    if declared:
+        out.append(_h2("Upstreams the tree declares itself"))
+        out.append(_table(
+            ["Upstream", "Declared in"],
+            [[
+                str(u.get("repo", "")),
+                ", ".join(str(p) for p in _as_list(u.get("declaredIn"))[:5]),
+            ] for u in declared if isinstance(u, dict)],
+        ))
+    return out
+
+
 def _render_fork_delta(d: dict) -> str:
     parts: list[str] = [_h1("Fork-Delta Review Queue")]
     forks = d.get("forks", []) or []
     if not forks:
+        # Rendering the empty case as one flat sentence undid the whole point of
+        # `coverageLimitation`. Matching runs against a four-entry CURATED
+        # registry, so "no forks" is a corpus miss (#3311) — and the JSON says
+        # so, at length, in the field this renderer dropped. The .md is the half
+        # a reader skims, and "_No forks of known upstreams identified._" alone
+        # is precisely the verified-clean reading that #3311/#3503/#3833 each
+        # went to trouble to prevent on the JSON side.
         parts.append("\n_No forks of known upstreams identified._")
+        parts.extend(_fork_delta_caveats(d))
         return "\n".join(parts)
 
     parts.append(f"**Forks identified:** {len(forks)}")
+    parts.extend(_fork_delta_caveats(d))
 
     frows: list[list[str]] = []
     for f in forks:
@@ -7272,13 +7483,20 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
     if meta_bits:
         parts.append(f"<div class='meta'>{''.join(meta_bits)}</div>")
 
-    # Severity distribution pills.
+    # Severity distribution pills. Canonical findings only: a record with a
+    # non-empty `duplicateOf` is a linked instance, not a distinct finding, and
+    # counting it inflated the headline pill above the authored exec summary —
+    # the same double-count the Markdown severity table carried. (#3801)
     counts: dict[str, int] = {}
+    dup_instances = 0
     for f in findings:
+        if str(f.get("duplicateOf") or "").strip():
+            dup_instances += 1
+            continue
         counts[_severity_key(f.get("severity", ""))] = (
             counts.get(_severity_key(f.get("severity", "")), 0) + 1
         )
-    if counts:
+    if counts or dup_instances:
         pills = []
         for sev in _SEVERITY_ORDER:
             if counts.get(sev):
@@ -7287,6 +7505,11 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                     f"<span class='pill' style='background:{color}'>"
                     f"{counts[sev]} {sev}</span>"
                 )
+        if dup_instances:
+            pills.append(
+                f"<span class='pill' style='background:#9aa0a6'>"
+                f"{dup_instances} duplicate instances</span>"
+            )
         parts.append(f"<div class='summary'>{''.join(pills)}</div>")
 
     # Prose front-matter — omitted from the platform-submission body.
@@ -7315,7 +7538,16 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
         findings = _ordered_findings(findings, d.get("submissionOrder", []) or [])
 
     if findings:
-        parts.append(f"<h2>Findings ({len(findings)})</h2>")
+        # Canonical count in the heading; duplicate instances stay in the body
+        # (each tagged "Duplicate of: …") but do not inflate the headline. (#3801)
+        _canonical_n = sum(
+            1 for f in findings if not str(f.get("duplicateOf") or "").strip())
+        _dup_n = len(findings) - _canonical_n
+        _fh = f"Findings ({_canonical_n}"
+        if _dup_n:
+            _fh += f", +{_dup_n} duplicate instances listed inline"
+        _fh += ")"
+        parts.append(f"<h2>{_fh}</h2>")
         for f in findings:
             sev = _severity_key(f.get("severity", ""))
             color = _SEVERITY_COLORS[sev]

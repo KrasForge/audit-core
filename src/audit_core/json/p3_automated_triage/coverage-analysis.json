@@ -20,5 +20,14 @@
     "mutationScore": null,
     "gasOutlierCount": 0
   },
+  "scopeCoverage": {
+    "inScopeContracts": 0,
+    "measuredContracts": 0,
+    "unmeasuredContracts": 0,
+    "unmeasuredRoots": [],
+    "unmeasuredContractFiles": [],
+    "recordsOutsideScope": 0,
+    "partial": false
+  },
   "notes": ""
 }

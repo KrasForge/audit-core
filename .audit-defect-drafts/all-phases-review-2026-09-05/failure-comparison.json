@@ -1,0 +1,15 @@
+{
+  "baselineFailuresStillPresent": [
+    "tests/test_certora_spec.py::TestGenerateConf::test_conf_binds_contract_to_spec",
+    "tests/test_certora_spec.py::TestRun::test_solc_from_fingerprint_reaches_conf",
+    "tests/test_cli_mcp_parity.py::test_every_cli_subcommand_has_an_mcp_tool",
+    "tests/test_lane_routing.py::TestAccountAbstractionLane::test_the_agent_file_exists_and_is_least_privilege",
+    "tests/test_output_glyph_guard.py::TestEmittedStringsAreClean::test_no_ai_tell_glyph_in_any_emitted_string",
+    "tests/test_p3_docs_review.py::test_p3_detector_count_is_one_number_everywhere",
+    "tests/test_p3_docs_review.py::test_p3_phase_page_orchestration_table_covers_the_whole_gate",
+    "tests/test_source_level_arch_viz.py::TestPerFileToolDiagnosticsAndSkipNotes::test_skip_note_is_replaced_not_stacked_on_rerun"
+  ],
+  "correctedFixturePassedInFollowup": "tests/test_p9_review_gates.py::test_genuine_mitigation_is_still_accepted",
+  "followupEvidence": "fix-p9-gates.txt: 56 passed",
+  "unexpectedUnresolvedFailures": []
+}

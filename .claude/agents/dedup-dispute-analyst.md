@@ -1,6 +1,6 @@
 ---
 name: dedup-dispute-analyst
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 7 dedup & dispute specialist. Use to deduplicate findings, score duplicate-likelihood against known issues, and prepare dispute material for trusted-admin / out-of-scope claims.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__record_tool_defect

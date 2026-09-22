@@ -32,10 +32,15 @@ from ._solparse import strip_noncode
 # An external call that can hand control to an attacker before state settles.
 # Includes the interface-cast form `IVault(v).withdraw()` so the offline (no
 # call-graph) path matches the graph-backed one. (#1026)
+# The cast argument admits one level of nesting: it is very often itself a
+# call, and a flat ``[^()]*`` cannot cross the parens of ``asset()`` /
+# ``factory.getPool(a,b)``, so ``IERC20(asset()).balanceOf(x)`` and
+# ``IPool(factory.getPool(a,b)).swap(...)`` matched neither this alt nor
+# the plain-receiver one and the call was invisible. (#3701)
 _EXTERNAL_CALL_RE = re.compile(
     r"\.call\s*[({]|\.delegatecall|\.staticcall|\.transfer\s*\(|\.send\s*\(|"
     r"safeTransfer(?:From)?\s*\(|"
-    r"\b[A-Z]\w*\s*\([^()]*\)\s*\.\s*\w+\s*\(")
+    r"\b[A-Z]\w*\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*\w+\s*\(")
 # Mutability keyword as a whole word — `mods` includes the returns(...) clause, so
 # a substring test misreads a mutating `returns (uint256 preview)` as view. (#1062)
 _VIEW_PURE_RE = re.compile(r"\bview\b|\bpure\b")

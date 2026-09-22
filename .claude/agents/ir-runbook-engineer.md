@@ -1,6 +1,6 @@
 ---
 name: ir-runbook-engineer
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 10 incident-response specialist. Use to build the IR runbook — pause drill, escalation tree, war-room procedure, and pre-simulated on-chain responses.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__monitor_scaffold, mcp__audit-core__record_tool_defect

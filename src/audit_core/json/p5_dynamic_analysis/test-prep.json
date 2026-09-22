@@ -10,7 +10,9 @@
     "gasReport": {},
     "status": "",
     "skippedReason": "",
-    "credentialsExposed": []
+    "credentialsExposed": [],
+    "projectRoot": "",
+    "candidateRoots": []
   },
   "discoveredInvariants": [
     {

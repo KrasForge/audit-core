@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.solidity_references import storage_references
+
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -133,18 +135,31 @@ def find_dos_issues(sources: list[tuple[str, str]]) -> list[DosIssue]:
 
         for _kw, header, bs, _be, line in loops:
             snippet, arr = "", ""
+            span = _enclosing(fspans, bs)
+            prefix = text[span[0]:bs] if span else ""
+            aliases = storage_references(prefix, len(prefix))
+            # The explicit dynamic-array storage type proves this is a state
+            # reference even when the backing array is a struct member.
+            array_aliases = set(re.findall(
+                r"\[\s*\]\s+storage\s+(\w+)\s*=", prefix)) & aliases.keys()
+            array_names = state_arrays | array_aliases
             for name in _LENGTH_REF_RE.findall(header):
-                if name in state_arrays:
-                    snippet, arr = f"{name}.length", name
+                if name in array_names:
+                    snippet, arr = f"{name}.length", aliases.get(name, name)
                     break
             if not arr:
                 # The loop is bounded by a local that cached a state array's
                 # length earlier in the same function. (#1065)
                 span = _enclosing(fspans, bs)
                 words = {w.group(0) for w in _WORD_RE.finditer(header)}
-                for pos, local, array in len_caches:
+                scoped_caches = len_caches + [
+                    (span[0] + m.start(), m.group(1), m.group(2))
+                    for m in _LEN_CACHE_RE.finditer(prefix)
+                    if span and m.group(2) in array_aliases
+                ]
+                for pos, local, array in scoped_caches:
                     if local in words and span and span[0] <= pos < bs:
-                        snippet, arr = f"{local} (cached {array}.length)", array
+                        snippet, arr = f"{local} (cached {array}.length)", aliases.get(array, array)
                         break
             if arr:
                 issues.append(DosIssue(

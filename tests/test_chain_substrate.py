@@ -774,3 +774,85 @@ def test_neither_lane_grades_a_chain_nothing_executed(tmp_path):
         for chain in result.chains:   # requires clingo; empty without it
             assert chain.severityBasis == BASIS_CLUSTERING
             assert chain.escalated is False
+
+
+#: The storage-pointer alias shapes, both directions. `_checkAndUpdateDailyLimit`
+#: on the reported bridge target is `budget` here: three writes through the
+#: alias, attributed to nothing. The rest are the false-write controls.
+_STORAGE_ALIAS_SHAPES = """
+pragma solidity ^0.8.20;
+contract Ledger {
+    struct Tracker { uint256 dayVolume; uint256 dayStart; }
+    mapping(bytes32 => mapping(address => uint256)) public dailyLimits;
+    mapping(bytes32 => mapping(address => Tracker)) public dailyVolumes;
+    mapping(uint256 => Tracker) public other;
+    uint256 public plain;
+
+    function budget(bytes32 tok, address rly, uint256 amt) internal {
+        uint256 lim = dailyLimits[tok][rly];
+        Tracker storage tracker = dailyVolumes[tok][rly];
+        if (block.timestamp >= tracker.dayStart + 1 days) {
+            tracker.dayVolume = 0;
+            tracker.dayStart = block.timestamp;
+        }
+        uint256 next = tracker.dayVolume + amt;
+        require(next <= lim, "Ledger: daily limit exceeded");
+        tracker.dayVolume = next;
+    }
+    function readOnlyAlias(uint256 k) external returns (uint256) {
+        Tracker storage t = other[k];
+        plain = 1;
+        return t.dayVolume;
+    }
+    function memoryCopy(uint256 k) external returns (uint256) {
+        Tracker memory t = other[k];
+        t.dayVolume = 99;
+        return t.dayVolume;
+    }
+    function ambiguousAlias(uint256 k, bool f) external {
+        if (f) { Tracker storage t = other[k]; t.dayVolume = 1; }
+        else { Tracker storage t = dailyVolumes[bytes32(k)][msg.sender]; t.dayVolume = 2; }
+    }
+}
+"""
+
+
+def test_a_write_through_a_storage_alias_is_attributed(tmp_path):
+    """DEFECT #3699. The write scan captures the BASE identifier of an
+    assignment, so `tracker.dayVolume = v` claimed a write to the LOCAL
+    `tracker` and the intersection with the contract's state set dropped it.
+    A whole syntactic class of state writes -- `T storage p = stateVar[k];`
+    then `p.field = v` -- was attributed to nothing, so the function that
+    owns the target's daily-limit accounting modelled as writing no state at
+    all and the incidental gas accumulator carried every reported edge.
+
+    The negative controls are the load-bearing half: `storage` is the
+    compiler's guarantee that the alias IS the slot, and nothing weaker than
+    that keyword may be credited with a write."""
+    repo = tmp_path / "alias"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Ledger.sol").write_text(_STORAGE_ALIAS_SHAPES)
+    vocab = parse_target_vocabulary(repo)
+    assert "dailyvolumes" in vocab.stateVars
+
+    # The defect: three writes through the alias, now attributed to the base.
+    r, w = vocab.effects("budget")
+    assert "dailyvolumes" in w, "writes through a storage pointer are writes"
+    assert "dailyvolumes" in r and "dailylimits" in r
+    assert "dailylimits" not in w, "a read-only mapping must not become a write"
+    assert "tracker" not in vocab.stateVars, "the alias is a local, not state"
+
+    # 1. The binding `T storage t = other[k];` is ITSELF an assignment to `t`.
+    #    Crediting it would give every read-only alias a write to what it reads.
+    _r, w = vocab.effects("readOnlyAlias")
+    assert "other" not in w, "binding a read-only alias is not a write"
+    assert w == {"plain"}, "the real write in the same body must survive"
+
+    # 2. `memory` binds a COPY, not the slot. Mutating it writes no state.
+    _r, w = vocab.effects("memoryCopy")
+    assert w == frozenset()
+
+    # 3. One alias name bound to two different state vars cannot be attributed
+    #    to either, so it is dropped rather than credited with both.
+    _r, w = vocab.effects("ambiguousAlias")
+    assert w == frozenset()

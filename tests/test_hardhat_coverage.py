@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -177,12 +178,17 @@ class TestParseHardhatJSON:
         assert records[0]["function"] == 100.0
 
     def test_empty_maps(self, tmp_path):
+        """Empty maps mean nothing to cover, which is the -1 N/A sentinel and not
+        0% covered. This asserted 0.0 until #3706: an `interface` parses to
+        exactly this shape, and reading it as 0% is what put three pure-interface
+        files on the zero-coverage list of a 100%-covered target."""
         cov_data = {"contracts/Empty.sol": {"s": {}, "b": {}, "f": {}}}
         cov_path = tmp_path / "coverage-final.json"
         cov_path.write_text(json.dumps(cov_data))
 
         records = parse_hardhat_coverage_json(cov_path)
-        assert records[0]["statement"] == 0.0
+        assert records[0]["statement"] == -1.0
+        assert records[0]["hasLines"] is False
 
     def test_missing_file(self, tmp_path):
         records = parse_hardhat_coverage_json(tmp_path / "nonexistent.json")
@@ -406,9 +412,12 @@ class TestParseHardhatJSONMalformed:
         records = parse_hardhat_coverage_json(self._write(tmp_path, cov))
         assert len(records) == 1
         r = records[0]
-        assert r["statement"] == 0.0
+        # Every map coerced away leaves no denominator on any metric, so all
+        # four are N/A. Statements and functions asserted 0.0 until #3706, which
+        # made them agree with the branch metric they always contradicted.
+        assert r["statement"] == -1.0
         assert r["branch"] == -1.0  # no branches → N/A sentinel
-        assert r["function"] == 0.0
+        assert r["function"] == -1.0
 
     def test_nonnumeric_and_nonlist_values(self, tmp_path):
         # A statement counter that is a string, a branch value that is an int
@@ -999,3 +1008,261 @@ class TestFailedRunDoesNotConsumeStaleReport:
         text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
         assert "--skip-tools" in text
         assert "UNKNOWN here, not clean" in text
+
+
+# ── #3835 — "hardhat ran, parsed nothing" is UNKNOWN, not clean ──────────────
+
+
+class TestNothingParsedIsDegraded:
+    """The mirror of the forge sibling's hole: every `degraded` assignment in
+    this producer keys on a non-zero exit or on npx being unavailable, so an
+    exit-0 run whose report no parser could read left `degraded: ""` beside four
+    empty lists — a producer claiming a measurement it never made."""
+
+    def test_exit_zero_with_no_report_is_marked_degraded(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(
+            hc.subprocess, "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a[0] if a else [], returncode=0, stdout="Nothing to compile",
+                stderr=""),
+        )
+        result = run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert "UNKNOWN" in result.degraded
+        assert result.zeroCoverage == []
+
+
+# ── #3854 — the Hardhat project below the repo root ──────────────────────────
+
+
+class TestNestedProjectRoot:
+    """`npx hardhat coverage` ran with ``cwd=repo`` unconditionally.
+
+    On a multi-root repo whose Hardhat project lives in `ether/` (and whose
+    other root, `tron/`, is a TronBox project), the repo root has no
+    `hardhat.config.*`: hardhat answered ``Error HHE3: No Hardhat config file
+    found``, the exit 1 became ``degraded: "hardhat coverage failed (exit 1)
+    and wrote no coverage report this run"``, and `attack-surface.json`
+    testCoverage carried that for contracts at 100% statement/branch/function/
+    line coverage. Phase 1.5.0 had already built and tested the same project
+    successfully, because `_build_roots` (#3708) landed there and not here.
+    """
+
+    @staticmethod
+    def _nested_repo(tmp_path):
+        root = tmp_path / "repo"
+        ether = root / "ether"
+        (ether / "contracts").mkdir(parents=True)
+        (ether / "test").mkdir()
+        (ether / "hardhat.config.ts").write_text("export default {};\n")
+        (ether / "contracts" / "Bridge.sol").write_text("contract Bridge {}\n")
+        (ether / "test" / "bridge.ts").write_text("describe('Bridge', () => {});\n")
+        # A second, non-Hardhat root must not be mistaken for one.
+        (root / "tron" / "contracts").mkdir(parents=True)
+        (root / "tron" / "tronbox.js").write_text("module.exports = {};\n")
+        return root, ether
+
+    @staticmethod
+    def _fake_run(ether):
+        """`npx hardhat coverage`: works in *ether*, HHE3 anywhere else."""
+        def fake(cmd, **kwargs):
+            cwd = Path(kwargs.get("cwd", "."))
+            if cwd != ether:
+                return subprocess.CompletedProcess(
+                    cmd, returncode=1, stdout="",
+                    stderr="Error HHE3: No Hardhat config file found.",
+                )
+            cov = cwd / "coverage"
+            cov.mkdir(exist_ok=True)
+            (cov / "coverage-final.json").write_text(json.dumps({
+                str(cwd / "contracts" / "Bridge.sol"): {
+                    "s": {"1": 3}, "b": {"1": [2, 2]}, "f": {"1": 5},
+                },
+            }))
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout="  122 passing (24s)\n", stderr="",
+            )
+        return fake
+
+    def test_nested_hardhat_root_is_measured(self, tmp_path, monkeypatch):
+        root, ether = self._nested_repo(tmp_path)
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", self._fake_run(ether))
+
+        out = tmp_path / "output"
+        result = run_hardhat_coverage(
+            root, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+
+        # The success is the answer, not the root that has no config to run.
+        assert result.degraded == ""
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "wrote no coverage report this run" not in text
+        # Paths stay repo-relative, so the p1 cross-reference can still match.
+        assert "ether/contracts/Bridge.sol" in text
+        assert result.zeroCoverage == []
+
+    def test_repo_root_is_never_run_when_the_project_is_nested(
+        self, tmp_path, monkeypatch,
+    ):
+        root, ether = self._nested_repo(tmp_path)
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        seen: list[Path] = []
+
+        inner = self._fake_run(ether)
+
+        def fake(cmd, **kwargs):
+            seen.append(Path(kwargs.get("cwd", ".")))
+            return inner(cmd, **kwargs)
+
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+        run_hardhat_coverage(
+            root, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert seen == [ether]
+
+    def test_a_failing_root_cannot_erase_a_measured_one(self, tmp_path, monkeypatch):
+        """Two Hardhat roots, one broken: the good measurement survives and the
+        broken root is still named."""
+        root, ether = self._nested_repo(tmp_path)
+        broken = root / "broken"
+        (broken / "contracts").mkdir(parents=True)
+        (broken / "hardhat.config.js").write_text("module.exports = {};\n")
+        (broken / "contracts" / "B.sol").write_text("contract B {}\n")
+
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", self._fake_run(ether))
+
+        result = run_hardhat_coverage(
+            root, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert "coverage measured under ether" in result.degraded
+        assert "broken:" in result.degraded
+
+    def test_single_root_repo_is_unchanged(self, tmp_path, monkeypatch):
+        """A repo carrying its own hardhat.config still runs exactly at *repo*."""
+        (tmp_path / "hardhat.config.ts").write_text("export default {};\n")
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        seen: list[Path] = []
+        monkeypatch.setattr(
+            hc.subprocess, "run",
+            lambda cmd, **kw: (
+                seen.append(Path(kw.get("cwd", "."))),
+                subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr=""),
+            )[1],
+        )
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert seen == [tmp_path]
+
+    def test_no_hardhat_config_anywhere_still_reports_the_tool_failure(
+        self, tmp_path, monkeypatch,
+    ):
+        """With no config to find, the runner falls back to *repo* rather than
+        measuring nothing in silence."""
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(
+            hc.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, returncode=1, stdout="",
+                stderr="Error HHE3: No Hardhat config file found.",
+            ),
+        )
+        result = run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert "failed (exit 1)" in result.degraded
+
+
+# ── #3706: a file with nothing to cover is not a test gap ──────────────────
+
+class TestNothingToCoverIsNotZeroCoverage:
+    """A pure `interface` has no executable statement and no function body, so
+    Istanbul reports it as `"s": {}, "f": {}`. Only the BRANCH metric carried the
+    -1 N/A sentinel (#925), so the record came back `line 0.0, function 0.0` —
+    byte-for-byte what a contract nobody tested produces — and three interface
+    files were reported as zeroCoverage and cross-referenced into seven
+    untestedCriticalPaths entries on a target measured at 100%."""
+
+    COVERAGE = {
+        # covered production contract
+        "contracts/Bridge.sol": {"s": {"0": 3}, "b": {"0": [2, 1]}, "f": {"0": 4}},
+        # nothing to cover: no statements, no functions, no branches
+        "contracts/interfaces/IBridge.sol": {"s": {}, "b": {}, "f": {}},
+        # the control: real executable lines, none of them hit
+        "contracts/Untested.sol": {"s": {"0": 0, "1": 0}, "b": {}, "f": {"0": 0}},
+    }
+
+    def _records(self, tmp_path):
+        path = tmp_path / "coverage-final.json"
+        path.write_text(json.dumps(self.COVERAGE))
+        return parse_hardhat_coverage_json(path)
+
+    def test_the_uncoverable_file_carries_the_na_sentinel(self, tmp_path):
+        by_file = {r["file"]: r for r in self._records(tmp_path)}
+        iface = by_file["contracts/interfaces/IBridge.sol"]
+        assert iface["line"] == -1.0
+        assert iface["statement"] == -1.0
+        assert iface["function"] == -1.0
+        assert iface["hasLines"] is False
+        # The genuinely untested file keeps a real 0%, and says it has lines.
+        untested = by_file["contracts/Untested.sol"]
+        assert untested["line"] == 0.0
+        assert untested["hasLines"] is True
+
+    def test_it_is_neither_zero_coverage_nor_a_critical_path(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.forge_coverage import (
+            classify_low_branch,
+            classify_zero_coverage,
+            find_untested_critical_paths,
+        )
+
+        records = self._records(tmp_path)
+        zero = classify_zero_coverage(records)
+        assert "contracts/interfaces/IBridge.sol" not in zero
+        # Fixing the SOURCE list is what empties the derivation: the lifecycle
+        # cross-reference reads zeroCoverage and is not special-cased.
+        surface = {"lifecycle": [
+            {"state": "Initialized", "files": ["contracts/interfaces/IBridge.sol"]},
+        ]}
+        assert find_untested_critical_paths(
+            zero, classify_low_branch(records), surface) == []
+
+    def test_a_real_gap_is_still_reported(self, tmp_path):
+        """The fix stops counting the uncoverable, not counting."""
+        from audit_core.phases.p1_fingerprinting.forge_coverage import (
+            classify_low_branch,
+            classify_zero_coverage,
+            find_untested_critical_paths,
+        )
+
+        records = self._records(tmp_path)
+        zero = classify_zero_coverage(records)
+        assert zero == ["contracts/Untested.sol"]
+        surface = {"lifecycle": [
+            {"state": "Live", "files": ["contracts/Untested.sol"]},
+        ]}
+        assert find_untested_critical_paths(
+            zero, classify_low_branch(records), surface) == [
+            "Live lifecycle (contracts/Untested.sol, zero coverage)"]
+
+    def test_a_repo_of_interfaces_and_untested_code_still_trips_the_no_test_check(
+        self, tmp_path,
+    ):
+        """`all_zero` (#3468: the runner executed no test) quantifies over the
+        records. Once an uncoverable file stops counting as zero it has to stop
+        counting in that quantifier too, or the check silently stops firing."""
+        from audit_core.phases.p1_fingerprinting.forge_coverage import (
+            _is_zero_coverage,
+            measurable_records,
+        )
+
+        records = [r for r in self._records(tmp_path)
+                   if r["file"] != "contracts/Bridge.sol"]
+        measurable = measurable_records(records)
+        assert [r["file"] for r in measurable] == ["contracts/Untested.sol"]
+        assert all(_is_zero_coverage(r) for r in measurable)

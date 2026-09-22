@@ -1,0 +1,20 @@
+project_id = "replace-with-your-gcp-project-id"
+
+region = "us-central1"
+worker_zones = [
+  "us-central1-a",
+  "us-central1-b",
+  "us-central1-c",
+]
+
+worker_count  = 5
+machine_type  = "c3d-highcpu-4"
+
+# Off by default: workers have outbound access but no permitted inbound traffic.
+# Turn this on only if operators need gcloud SSH through Identity-Aware Proxy.
+enable_iap_ssh = false
+
+labels = {
+  environment = "audit"
+  cost-center = "security"
+}

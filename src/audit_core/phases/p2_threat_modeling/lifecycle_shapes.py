@@ -121,6 +121,27 @@ _MODIFIER_DECL = re.compile(r"\bmodifier\s+(\w+)\s*(?:\(([^)]*)\))?[^{;]*\{")
 #: The same field being cleared — the completion write.
 _SENTINEL_CLEAR = re.compile(r"\b(\w+)\s*(?:\[[^\]]*\]\s*)*=\s*0\s*;")
 
+#: `delete name[k];` — a clear that is not an assignment. The write scan looks
+#: for `=`, and `delete` carries no `=`, so the single most idiomatic way to
+#: retire a mapping entry was invisible to the shape whose whole subject is
+#: "written on entry, cleared on completion". (#3697)
+_DELETE_STMT = re.compile(r"\bdelete\s+(\w+)\s*(?:\[[^\]]*\]\s*)*(?:\.\s*\w+\s*)?;")
+#: `AuctionInformation storage auctionInformation_ = auctionInformation[account];`
+#: — a STORAGE ALIAS. A mapped struct is mutated through one of these in
+#: practice rather than by repeating the subscript, and `auctionInformation_.f =
+#: v` records a write of the LOCAL, never of the mapping it points into. (#3697)
+_STORAGE_ALIAS_DECL = re.compile(
+    r"\b\w+\s+storage\s+(\w+)\s*=\s*(?:\w+\s*\.\s*)*(\w+)\s*"
+    r"(?:\[[^\]]*\]\s*)*;",
+)
+#: A write THROUGH such an alias: a member or element assignment, a compound
+#: assignment, or a delete. The aliasing declaration itself is deliberately not
+#: one — binding a pointer changes no state.
+_ALIAS_WRITE_TMPL = (
+    r"\b{a}\s*(?:\.\s*\w+|\[[^\]]*\])\s*(?:=(?!=)|[-+*/|&^]=)"
+    r"|\bdelete\s+{a}\b"
+)
+
 #: Names that read like a lifecycle flag. Used only to *rank*, never to select —
 #: selection is structural (guarded on entry, written on completion).
 _LIFECYCLE_WORDS = (
@@ -302,6 +323,13 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
     guards: dict[str, list[str]] = {}
     clears: dict[str, list[str]] = {}
     writes: dict[str, list[str]] = {}
+    #: Writes that carry no `=` on the state variable's own name: a `delete
+    #: name[k]`, or an assignment through a `T storage` alias bound to it. Kept
+    #: apart from `writes` so only the mapping-commitment shape reads them —
+    #: `delete` zeroes a field, and feeding it to the sentinel shape's
+    #: "set to a NON-zero value" test would say the opposite of what it means.
+    #: (#3697)
+    indirect_writes: dict[str, list[str]] = {}
     qualified: set[str] = set()
     #: Names whose gate is `== 0`, i.e. zero is the LIVE state. (#3639)
     zero_is_initial: dict[str, list[str]] = {}
@@ -331,6 +359,18 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
             clears.setdefault(c.group(1), []).append(fname)
         for w in re.finditer(r"\b(\w+)\s*(?:\[[^\]]*\]\s*)*=(?!=)", body):
             writes.setdefault(w.group(1), []).append(fname)
+        # The two write forms that name the variable without assigning to it.
+        # Arcadia's Dutch auction is written entirely through them — every
+        # `auctionInformation_.inAuction = true` is an assignment to a LOCAL and
+        # the retirement is a `delete auctionInformation[account]` — so the
+        # mapping had zero recorded writes and its lifecycle, the protocol's
+        # most important one, was dropped for being read-only. (#3697)
+        for d in _DELETE_STMT.finditer(body):
+            indirect_writes.setdefault(d.group(1), []).append(fname)
+        for a in _STORAGE_ALIAS_DECL.finditer(body):
+            alias, backing = a.group(1), a.group(2)
+            if re.search(_ALIAS_WRITE_TMPL.format(a=re.escape(alias)), body):
+                indirect_writes.setdefault(backing, []).append(fname)
 
     mappings = {m.group(2): m.group(1) for m in _MAPPING_DECL.finditer(src)}
     # Declarations are read from outside function bodies: a local `bool ok = …`
@@ -436,7 +476,7 @@ def find_lifecycle_shapes(text: str, rel_path: str) -> list[LifecycleShape]:
         if name in seen or leaf in ("uint256", "uint", "int256"):
             continue
         guarded_in = guards.get(name, [])
-        written_in = writes.get(name, [])
+        written_in = [*writes.get(name, []), *indirect_writes.get(name, [])]
         readers = [f for f, body in funcs if re.search(rf"\b{re.escape(name)}\s*\[", body)]
         if len(written_in) < 2 or not readers:
             continue

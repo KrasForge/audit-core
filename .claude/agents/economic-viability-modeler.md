@@ -1,6 +1,6 @@
 ---
 name: economic-viability-modeler
-model: opus
+model: gpt-5.6-sol
 effort: xhigh
 description: Phase 6 economic-viability specialist. Use to model whether an exploit is actually profitable — attacker capital, flash-loan availability, gas/MEV cost, and net profit.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__economic_modeling, mcp__audit-core__profitability_ledger, mcp__audit-core__record_tool_defect

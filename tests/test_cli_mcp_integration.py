@@ -153,11 +153,14 @@ class TestVmSemanticDiff:
         assert isinstance(d, dict)
 
     def test_unknown_chain(self):
+        """An unprofiled chain degrades to a skip; it used to raise. (#3855)"""
         from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
             build_vm_semantic_diff_from_names,
         )
-        with pytest.raises(ValueError, match="Unknown source chain"):
-            build_vm_semantic_diff_from_names("unknown1", "unknown2")
+        result = build_vm_semantic_diff_from_names("unknown1", "unknown2")
+        d = result.to_dict()
+        assert d["skippedReason"]
+        assert d["mismatches"] == []
 
     def test_output_artifact_creation(self, tmp_path):
         """The CLI handler writes the JSON; test via _cmd_vm_semantic_diff."""

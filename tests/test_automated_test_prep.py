@@ -1426,3 +1426,112 @@ class TestErc4626TargetsFromAttackSurface2281:
         fingerprint = {"topRiskContracts": [
             {"name": "OldVault", "ercsDetected": ["ERC4626"]}]}
         assert _extract_erc4626_targets(fingerprint) == ["OldVault"]
+
+
+# ── nested build roots ───────────────────────────────────────────────────
+
+class TestNestedSuiteRoot:
+    """#3801 — 5A.1 detected the framework with the nested-aware
+    `find_project_root` (#3406) and then invoked the suite tool with
+    ``cwd=repo`` regardless. On a per-chain monorepo (`repo/ether/` Hardhat,
+    `repo/tron/`, nothing at the top) that is `npx hardhat test` run where no
+    Hardhat config exists: HHE3, exit 1, zero tests parsed, and #1123's guard
+    stamps the result "compile-failed". A 122-test suite that passes in 10s was
+    recorded as a codebase that does not compile, and 5B's mutation lane was
+    about to take that as its baseline."""
+
+    _HHE3 = "Error HHE3: No Hardhat config file found.\n"
+    #: What a healthy run of the target's own suite looks like: hardhat's
+    #: compile preamble, then the mocha JSON body (#2282).
+    _JSON = (
+        "Compiled 21 Solidity files successfully (evm target: paris).\n"
+        '{"stats": {"tests": 123, "passes": 122, "failures": 0, '
+        '"pending": 1}, "failures": []}'
+    )
+
+    @staticmethod
+    def _nested_hardhat(repo):
+        ether = repo / "ether"
+        (ether / "contracts").mkdir(parents=True)
+        (ether / "hardhat.config.ts").write_text("export default {};\n")
+        (ether / "contracts" / "A.sol").write_text("contract A {}\n")
+        return ether
+
+    def test_the_suite_runs_in_the_nested_root(self, tmp_path, monkeypatch):
+        ether = self._nested_hardhat(tmp_path)
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        cwds: list[str] = []
+
+        def fake(cmd, cwd, **kwargs):
+            cwds.append(str(cwd))
+            # Only a run rooted where the config is produces tests.
+            if str(cwd) != str(ether):
+                return _completed(stdout="", stderr=self._HHE3, rc=1)
+            return _completed(stdout=self._JSON, rc=0)
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            r = run_existing_test_suite(tmp_path, {})
+
+        assert cwds and set(cwds) == {str(ether)}
+        assert r.status != "compile-failed"
+        assert (r.passed, r.skipped) == (122, 1)
+        # The root driven is recorded, not left to be inferred.
+        assert r.projectRoot == "ether"
+        assert r.candidateRoots == ["ether"]
+
+    def test_a_root_level_project_still_runs_at_the_repo_root(self, tmp_path,
+                                                              monkeypatch):
+        # The #3708 rule this reuses: a config at the repo root wins outright,
+        # so no layout that resolved before resolves differently now.
+        (tmp_path / "foundry.toml").touch()
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        cwds: list[str] = []
+
+        def fake(cmd, cwd, **kwargs):
+            cwds.append(str(cwd))
+            return _completed(stdout="{}")
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            r = run_existing_test_suite(tmp_path, {})
+
+        assert set(cwds) == {str(tmp_path)}
+        assert r.projectRoot == ""
+        assert r.candidateRoots == ["."]
+
+    def test_every_candidate_root_is_recorded_not_just_the_one_driven(
+            self, tmp_path, monkeypatch):
+        # Picking one silently is how the other half of a monorepo goes
+        # unaudited; the reader has to be able to see what was left.
+        self._nested_hardhat(tmp_path)
+        second = tmp_path / "zksync"
+        (second / "contracts").mkdir(parents=True)
+        (second / "hardhat.config.ts").write_text("export default {};\n")
+        (second / "contracts" / "B.sol").write_text("contract B {}\n")
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", return_value=_completed(stdout=self._JSON)):
+            r = run_existing_test_suite(tmp_path, {})
+
+        assert r.projectRoot == "ether"
+        assert sorted(r.candidateRoots) == ["ether", "zksync"]
+
+    def test_coverage_is_collected_from_the_same_root(self, tmp_path, monkeypatch):
+        # A coverage run rooted at the repo fails the same way the suite run
+        # did, and an empty coverage dict feeds 5B's gap aggregation.
+        ether = self._nested_hardhat(tmp_path)
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        cov_cwds: list[str] = []
+
+        def fake(cmd, cwd, **kwargs):
+            if "coverage" in cmd:
+                cov_cwds.append(str(cwd))
+            return _completed(stdout=self._JSON)
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            run_existing_test_suite(tmp_path, {})
+
+        assert cov_cwds == [str(ether)]

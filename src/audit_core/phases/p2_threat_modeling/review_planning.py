@@ -10,10 +10,12 @@ by audit value rather than file order.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
 from audit_core.runner import log, run, save_raw, which
+from audit_core.sol_scope import review_scope_reason
 
 PHASE = "2.2"
 
@@ -140,6 +142,7 @@ def _extract_entry_points(
         if target:
             entries.append({
                 "entryPoint": target,
+                "file": item.get("file") or item.get("path") or "",
                 "rationale": item.get("rationale", ""),
                 "accessControl": item.get("priority", ""),
             })
@@ -162,6 +165,7 @@ def _extract_entry_points(
             if entry_point:
                 entries.append({
                     "entryPoint": entry_point,
+                    "file": sf.get("file") or sf.get("sourcePath") or sf.get("path") or "",
                     "rationale": "structural fingerprint",
                     "accessControl": "",
                     # A boundary known only by its 4-byte selector carries no
@@ -187,6 +191,7 @@ def _extract_entry_points(
             if name and mutability not in ("view", "pure"):
                 entries.append({
                     "entryPoint": name,
+                    "file": af.get("file") or af.get("sourcePath") or af.get("path") or "",
                     "rationale": f"ABI entry ({mutability})",
                     "accessControl": "",
                 })
@@ -227,13 +232,7 @@ def _scope_filter_paths(
     out_scope = [s for s in (scope.get("outOfScope") or []) if isinstance(s, str) and s]
     if not in_scope and not out_scope:
         return list(paths), ""
-    kept: list[str] = []
-    for p in paths:
-        if any(o in p for o in out_scope):
-            continue
-        if in_scope and not any(s in p for s in in_scope):
-            continue
-        kept.append(p)
+    kept = [p for p in paths if not review_scope_reason({"path": p}, scope)]
     dropped = len(paths) - len(kept)
     note = (
         f"scope.json applied: {len(kept)} of {len(paths)} untested path(s) in "
@@ -270,6 +269,7 @@ def _build_review_queue(
             priority=priority,
             entryPoint=name,
             accessControl=ep.get("accessControl", ""),
+            file=str(ep.get("file") or ""),
         ))
 
     # Untested paths get elevated priority and an "untested" label. If the path
@@ -599,7 +599,8 @@ def run_review_planning(
     """
     _log("starting review planning and prioritization")
 
-    entry_points = _extract_entry_points(attack_surface, fingerprint)
+    entry_points = [ep for ep in _extract_entry_points(attack_surface, fingerprint)
+                    if not review_scope_reason(ep, scope)]
     untested, scope_note = _scope_filter_paths(
         _extract_untested_paths(attack_surface), scope,
     )
@@ -622,6 +623,15 @@ def run_review_planning(
                 review_queue.append(de)
                 existing_eps.add(de.entryPoint)
         review_queue.sort(key=lambda e: e.priority)
+
+    # Filter every intake before complexity work, trace creation and budgeting.
+    before_scope = len(review_queue)
+    review_queue = [entry for entry in review_queue
+                    if not review_scope_reason(asdict(entry), scope)]
+    if len(review_queue) != before_scope:
+        scope_note = (scope_note + "; " if scope_note else "") + (
+            f"excluded {before_scope - len(review_queue)} out-of-scope queue entries")
+
 
     trace_specs = _generate_trace_specs(entry_points, actors)
 

@@ -1,6 +1,6 @@
 # Subagents & slash commands (the specialist team)
 
-The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 18 slash
+The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 19 slash
 commands in `.claude/commands/`. This is the companion reference to the
 per-phase overview in [Claude Code](claude-code.md#subagents-40-a-specialist-team-per-phase).
 Read that first for the shape, then use this file for the full roster, the roles
@@ -177,10 +177,10 @@ specialist. The exception is `/pack-audit`, which reuses the p7 to p10 leads
 
 ---
 
-## Slash commands (18)
+## Slash commands (19)
 
 Twelve per-phase commands (one per phase, plus the `/audit` orchestrator)
-and six cross-cutting commands. Each per-phase command opens with
+and seven cross-cutting commands. Each per-phase command opens with
 `set_phase("pN")` to narrow the tool surface, then delegates to that phase's lead
 subagent. `/audit` orchestrates the whole p0-to-p10 sequence, delegating to each lead
 in turn and making adaptive decisions between phases. See [phases](phases.md) for
@@ -203,10 +203,11 @@ the per-phase playbooks.
 | `/remediate <repo> [fix-branch]` | 9 | `remediation-verifier` |
 | `/monitor <repo>` | 10 | `monitoring-engineer` |
 
-### Cross-cutting (6)
+### Cross-cutting (7)
 
 | Command | Phase | What it delegates to |
 |---|---|---|
+| `/deploy-audit <repo> [competition-url] [--ref ref] [--worker worker-01]` | infrastructure | Reserves an existing GCP Spot worker, stages immutable audit-core/target revisions on persistent storage, and starts the full `/audit` pipeline in headless Claude Code |
 | `/pack-audit <ecosystem> <repo>` | non-EVM | Pack `<pack>-*` CLI, then `pack_bridge`, then reused p7 to p10 (`severity-analyst`, `report-writer`); see [ecosystem-packs.md](ecosystem-packs.md) |
 | `/doctor` | none | `tools_report` (installed-tool ✓/✗ table by phase) |
 | `/fork-delta <repo>` | p1 | `fork_delta` (fork-base detection + modified-code ranking) |

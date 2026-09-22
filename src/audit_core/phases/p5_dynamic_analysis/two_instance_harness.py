@@ -480,7 +480,7 @@ def run_two_instance_harness(
     # Every wiring input is on disk: the constructor signature for the deploy,
     # the message catalog for the codec and delivery semantics, the (now
     # state-bound) cross-instance invariants for the assertions. (#3321)
-    target_rel, ctor_types = _target_source(repo, target)
+    target_rel, ctor_types, target_abstract = _target_source(repo, target)
     pragma = target_pragma(Path(repo))
     harness_rel = audit_core_test_rel(Path(repo), _HARNESS_NAME)
     asserted = asserted_invariant_ids(
@@ -508,7 +508,8 @@ def run_two_instance_harness(
             "skipped (--skip-tools): the two-instance scaffold was not written"
         )
     else:
-        skipped_reason = _emission_blocker(Path(repo), pragma)
+        skipped_reason = _emission_blocker(
+            Path(repo), pragma, target=target, target_abstract=target_abstract)
     if not skipped_reason:
         harness_dir = audit_core_test_dir(Path(repo))
         harness_dir.mkdir(parents=True, exist_ok=True)
@@ -612,9 +613,14 @@ def run_two_instance_harness(
         # full input list. (#3712)
         scaffoldedInvariants=[] if skipped_reason else scaffolded_ids,
         assertedInvariants=[] if skipped_reason else asserted,
+        # Same reason, and the abstract blocker is what made it visible: the
+        # todos are all phrased about a file ("check the generated `new X()`
+        # deploy"), so on a blocked emission they describe wiring gaps in a
+        # scaffold that was never written. `skippedReason` carries the whole
+        # story on that path. (#3729)
+        wiringTodos=[] if skipped_reason else todos,
         scaffoldPath=scaffold_path,
         generatedFiles=generated,
-        wiringTodos=todos,
         witnessScenarios=witnesses,
         notes=note,
     ).to_dict()
@@ -679,12 +685,23 @@ def harness_violations(
     return out
 
 
-def _target_source(repo: Path, target: str) -> tuple[str, tuple[str, ...]]:
-    """The target's source path (repo-relative) and constructor types. (#3321)
+def _target_source(repo: Path, target: str) -> tuple[str, tuple[str, ...], bool]:
+    """The target's source path (repo-relative), constructor types, abstractness.
 
     The path is as load-bearing as the types: the scaffold ``new``s the target,
     which needs it imported into the compilation unit, and #3321 added the
     ``new`` without the import. (#3712)
+
+    So is the third value. ``\\bcontract\\s+X\\b`` matches the ``contract``
+    keyword *inside* ``abstract contract X``, so a locating regex written that
+    way cannot tell the two declarations apart — and this module then emitted
+    ``new X()`` for a declaration solc refuses to instantiate at all (error 4614,
+    "Cannot instantiate an abstract contract"). Because ``forge build`` compiles
+    the test tree as one unit, that one generated file failed the build of every
+    other test in the project, and it presented as "the target does not
+    compile". The locating search is deliberately left as permissive as it was —
+    narrowing it would lose targets this used to find — and abstractness is
+    decided by a *second*, separate search. (#3729)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -694,8 +711,10 @@ def _target_source(repo: Path, target: str) -> tuple[str, tuple[str, ...]]:
     safe = _safe_ident(target)
     for rel, text in gather_sources(Path(repo)):
         if re.search(rf"\bcontract\s+{re.escape(safe)}\b", text):
-            return str(rel), tuple(_constructor_params(text, safe))
-    return "", ()
+            is_abstract = bool(
+                re.search(rf"\babstract\s+contract\s+{re.escape(safe)}\b", text))
+            return str(rel), tuple(_constructor_params(text, safe)), is_abstract
+    return "", (), False
 
 
 def _target_import_line(repo: Path, target_rel: str, target: str) -> str:
@@ -718,7 +737,13 @@ def _target_import_line(repo: Path, target_rel: str, target: str) -> str:
     return f'import {{{target}}} from "{rel}";'
 
 
-def _emission_blocker(repo: Path, pragma: str) -> str:
+def _emission_blocker(
+    repo: Path,
+    pragma: str,
+    *,
+    target: str = "",
+    target_abstract: bool = False,
+) -> str:
     """Why the scaffold must not be written into *repo*, or ``""``. (#3712)
 
     The file lands in the target's own test tree and ``forge build`` is
@@ -729,7 +754,26 @@ def _emission_blocker(repo: Path, pragma: str) -> str:
     compile and reported ``status: scaffolded`` over it. Both halves of the
     environment question are already answered by ``foundry_env`` /
     ``harness_shim``, which the sibling generators have used since #3278.
+
+    An ``abstract`` primary contract is the same class of failure reached by a
+    different route (#3729). The scaffold's whole reason to exist is the *two
+    deployed instances*, so a target that cannot be instantiated leaves nothing
+    to scaffold: emitting the file anyway costs the project its entire test
+    build, and emitting it with the deploy downgraded to a TODO would leave both
+    instances at ``address(0)`` — where the conservation body's call reverts and
+    surfaces through :func:`harness_violations` as a manufactured High. Not
+    writing it is the only option that is both compilable and honest.
     """
+    if target_abstract:
+        return (
+            f"the primary contract `{target}` is declared `abstract`, so the two "
+            f"instances this scaffold exists to deploy cannot be constructed: "
+            f"solc rejects `new {target}()` with 'Cannot instantiate an abstract "
+            f"contract' (error 4614). `forge build` compiles the test tree as "
+            f"one unit, so writing it would fail the build of every other test "
+            f"in the project. Point the harness at a concrete contract that "
+            f"inherits {target}"
+        )
     if needs_shim(pragma):
         # Below 0.8 the shim stands in for forge-std and is written beside the
         # harness. Below 0.6 nothing can: the scaffold declares `struct XMsg` at

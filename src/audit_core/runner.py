@@ -450,6 +450,7 @@ def run(
     memory_mb: int | None = None,
     max_procs: int | None = None,
     max_file_mb: int | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a subprocess, capture output, never raise on non-zero exit or timeout.
 
@@ -519,6 +520,9 @@ def run(
         spawn["start_new_session"] = True
         if mem or procs or fsize:
             spawn["preexec_fn"] = _resource_guard(mem, procs, fsize)
+
+    if input_text is not None:
+        spawn["input"] = input_text
 
     try:
         proc = subprocess.run(

@@ -235,6 +235,18 @@ def test_detect_sol_files_excludes_lib_and_tests(tmp_path: Path) -> None:
     assert "src/test/A.t.sol" not in files
 
 
+def test_detect_sol_files_keeps_first_party_src_lib(tmp_path: Path) -> None:
+    """A nested `src/lib/` is ordinary first-party source, not root `lib/`."""
+    _write(tmp_path / "foundry.toml", '[profile.default]\nsrc = "src"\n')
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "src" / "lib" / "Math.sol", "library Math {}")
+    _write(tmp_path / "lib" / "oz" / "ERC20.sol", "contract ERC20 {}")
+
+    files = detect_solidity_files(tmp_path)
+    assert "src/lib/Math.sol" in files
+    assert "lib/oz/ERC20.sol" not in files
+
+
 def test_detect_sol_files_excludes_npm_scope_dirs(tmp_path: Path) -> None:
     """#3697: an `@scope/` tree is vendored, exactly as `lib/` is.
 
@@ -835,7 +847,7 @@ soroban-sdk = "21.0.0"
 def test_detect_upgrade_excludes_vendored_and_mock(tmp_path: Path) -> None:
     # #1748: a proxy pattern in a vendored lib/ or a mock dir must not yield a
     # false upgradeModel.
-    _write(tmp_path / "src" / "lib" / "oz" / "UUPS.sol",
+    _write(tmp_path / "lib" / "oz" / "UUPS.sol",
            "contract X is UUPSUpgradeable {}")
     _write(tmp_path / "src" / "mocks" / "MockProxy.sol",
            "contract M is UUPSUpgradeable {}")

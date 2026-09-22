@@ -345,3 +345,83 @@ def test_a_contract_that_moves_value_with_no_recovered_effect_says_so(tmp_path):
     note = coverage_limitation_for(tmp_path)
     assert "Blind" in note
     assert "UNKNOWN rather than clean" in note
+
+
+# ---------------------------------------------------------------------------
+# #3745 — the inherited mover → own-override hook edge
+# ---------------------------------------------------------------------------
+
+#: A vote-tracking ERC-20 that appends an external call to its `_update`
+#: override. `_burn` is declared in the OZ base, so it is absent from the
+#: contract's own function table and the inline walk stopped there — while
+#: virtual dispatch sends it straight into `_update`. The sibling `directExit`
+#: is the control: same violation, call written in its own body, always caught.
+_HOOK_TOKEN = """\
+pragma solidity ^0.8.20;
+
+interface IVotes {
+    function transferVotingUnits(address from, address to, uint256 v) external;
+}
+
+contract HookToken {
+    IVotes public gaugeVotes;
+    uint256 public totalPendingExitAssets;
+
+    function startExit(uint256 shares) external {
+        _burn(msg.sender, shares);
+        totalPendingExitAssets += shares;
+    }
+
+    function directExit(uint256 shares) external {
+        gaugeVotes.transferVotingUnits(msg.sender, address(0), shares);
+        totalPendingExitAssets += shares;
+    }
+
+    function _update(address from, address to, uint256 value) internal {
+        gaugeVotes.transferVotingUnits(from, to, value);
+    }
+}
+"""
+
+
+def test_burn_reaches_an_external_call_through_the_update_override():
+    """A CEI violation behind `_burn` is caught, like its in-body sibling. (#3745)
+
+    Reported from a Phase 4 reentrancy lane on a 4626 vault: this detector
+    flagged the two CEI violations whose external call was written in the
+    function body and missed the two reached through an overridden `_update`.
+    Same detector, same run — the only discriminator was whether the call was
+    syntactically local.
+    """
+    hits = {
+        f.description.split(".")[1].split(":")[0]
+        for f in scan_findings([("HookToken.sol", _HOOK_TOKEN)])
+    }
+    assert hits == {"startExit", "directExit"}
+
+
+def test_the_hook_edge_is_inert_without_an_external_call_in_the_hook():
+    """No widening: the edge splices a real body, so a quiet hook stays quiet.
+
+    The failure mode this guards against is treating every `_mint`/`_burn` in a
+    hook-overriding contract as an external-call site regardless of what the
+    override does. (#3745)
+    """
+    quiet = _HOOK_TOKEN.replace(
+        "        gaugeVotes.transferVotingUnits(from, to, value);\n",
+        "        totalPendingExitAssets = value;\n",
+    ).replace(
+        "        gaugeVotes.transferVotingUnits(msg.sender, address(0), shares);\n",
+        "        totalPendingExitAssets = shares;\n",
+    )
+    assert scan_findings([("Quiet.sol", quiet)]) == []
+
+
+def test_no_hook_edge_without_a_hook_override():
+    """A contract that calls `_burn` but overrides no hook gains nothing. (#3745)"""
+    no_override = _HOOK_TOKEN.replace("_update", "_settle")
+    hits = {
+        f.description.split(".")[1].split(":")[0]
+        for f in scan_findings([("NoOverride.sol", no_override)])
+    }
+    assert hits == {"directExit"}

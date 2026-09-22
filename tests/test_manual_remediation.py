@@ -23,7 +23,8 @@ from audit_core.phases.p9_remediation.semi_automated_remediation import (
 
 def test_derive_statuses_fixed() -> None:
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     from audit_core.models import RemediationReview
     statuses = derive_statuses(remediation, RemediationReview())
@@ -35,7 +36,8 @@ def test_rootcause_verdict_hint_appends_note_without_changing_status() -> None:
     # A "symptom-only" agent verdict surfaces as a note hint but must NOT change
     # the derived status/verdict — the accountable decision stays with the auditor.
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     from audit_core.models import RemediationReview
     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "symptom-only",
@@ -50,7 +52,8 @@ def test_rootcause_verdict_hint_appends_note_without_changing_status() -> None:
 
 def test_rootcause_verdict_fixed_adds_no_note() -> None:
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     from audit_core.models import RemediationReview
     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "fixed-root-cause"}]}
@@ -112,9 +115,10 @@ def test_derive_statuses_honours_documented_verified_status() -> None:
     # reconciliation this hit the else branch and was silently demoted to
     # "acknowledged" — a verified fix downgraded. It must now be honoured and map
     # to "fixed", even without the separate rootCauseAddressed flag, since
-    # "verified" already asserts a complete, root-caused fix.
+    # "verified" asserts root-cause coverage; execution evidence is still required.
     from audit_core.models import RemediationReview
-    remediation = {"fixes": [{"findingId": "H-01", "status": "verified"}]}
+    remediation = {"fixes": [{"findingId": "H-01", "status": "verified",
+                               "pocResult": "now-reverts", "regressionResult": "pass"}]}
     statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"
     assert statuses[0].verdict == "accept"
@@ -133,6 +137,7 @@ def test_derive_statuses_documented_vocabulary_mapped_not_demoted() -> None:
     for doc_status, expected in cases.items():
         remediation = {"fixes": [{
             "findingId": "H-01", "status": doc_status,
+            "pocResult": "now-reverts", "regressionResult": "pass",
             "rootCauseAddressed": True,
         }]}
         statuses = derive_statuses(remediation, RemediationReview())
@@ -199,7 +204,8 @@ def test_fix_review_letter() -> None:
 
 def test_run_finalise_signed(tmp_path: Path) -> None:
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     rv = run_semi_automated_remediation(tmp_path, remediation)
     result = run_manual_remediation(
@@ -287,7 +293,8 @@ def test_derive_statuses_non_dict_override_ignored() -> None:
     # terminal phase with an AttributeError from `.get` on a str/list.
     from audit_core.models import RemediationReview
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     # H-01 has a real fix, so its malformed override is ignored and it falls
     # through to normal derivation ("fixed"). X-99 is known only via a malformed
@@ -308,7 +315,8 @@ def test_derive_statuses_works_without_findings_arg() -> None:
     # status from the remediation/review alone and needs no findings argument.
     from audit_core.models import RemediationReview
     remediation = {"fixes": [
-        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True,
+         "pocResult": "exploit-neutralised", "regressionResult": "pass"},
     ]}
     statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"

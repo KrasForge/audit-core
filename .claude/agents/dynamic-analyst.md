@@ -1,6 +1,6 @@
 ---
 name: dynamic-analyst
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 5 dynamic-analysis specialist. Use to turn the discovered invariants into runnable fuzz/formal harnesses, drive the fuzzers/provers, and triage the counterexamples into real findings.
 tools: Read, Grep, Glob, Bash, Edit, Write, Agent, SendMessage, mcp__audit-core

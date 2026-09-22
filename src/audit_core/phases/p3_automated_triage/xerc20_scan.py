@@ -24,7 +24,7 @@ from audit_core.phases.p3_automated_triage.p3_facts import (
     func_bodies as _func_bodies,
 )
 
-from ._solparse import strip_noncode
+from ._solparse import brace_end, strip_noncode
 
 # xERC20 / ERC-7802 scope markers.
 _XERC20_RE = re.compile(
@@ -45,11 +45,34 @@ _LIMIT_USE_RE = re.compile(
     r"|mintingMaxLimitOf|_changeMinterLimit", re.IGNORECASE)
 
 # A caller-authorisation gate.
+#
+# The named alternatives are a closed allowlist of the *canonical* bridge-auth
+# modifiers, so a project-specific one (`onlyAuthorizedSender`) matches nothing
+# here — and the `require(msg.sender == …)` that would match the first
+# alternative lives in that modifier's BODY, not in the guarded function's. Do
+# not widen this with a generic `only\w+`: that suppresses a genuinely
+# unguarded `crosschainMint` carrying an unrelated modifier (`onlyWhenActive`),
+# which is the finding the detector exists for. The applied modifiers are
+# RESOLVED to their bodies instead, and searched with this same regex — see
+# `_applied_modifiers` / `_modifier_bodies` (#3711).
 _AUTH_RE = re.compile(
     r"require\s*\([^;{]*msg\.sender|onlyBridge|onlyTokenBridge|_onlyBridge"
     r"|SUPERCHAIN_TOKEN_BRIDGE|_checkTokenBridge|_checkCaller|Predeploys"
     r"|messenger|hasRole|_checkRole|onlyRole|revert\s+Unauthorized"
     r"|msg\.sender\s*!=")
+
+# A `modifier <name>` definition header.
+_MOD_DEF_RE = re.compile(r"\bmodifier\s+(\w+)")
+
+# Keywords that may sit in a function signature *after* the parameter list.
+# Every other bare identifier there, at paren depth 0, is an applied modifier.
+_SIG_KEYWORDS = frozenset({
+    "public", "external", "internal", "private", "view", "pure", "payable",
+    "virtual", "override", "returns", "constant", "immutable", "anonymous",
+})
+
+# Signature tokens: parentheses (for depth tracking) and bare words.
+_SIG_TOK_RE = re.compile(r"[()]|\b\w+\b")
 
 # An intra-file call to a bare (non-method) identifier, e.g. an internal helper
 # `_mintWithCaller(...)`. The lookbehind drops method calls (`limits.use()`) so
@@ -88,11 +111,67 @@ def _call_closure(inner: str, name: str, bodies: dict[str, list[str]]) -> str:
     return "\n".join(parts)
 
 
+def _modifier_bodies(text: str) -> dict[str, str]:
+    """``name -> body`` for every ``modifier`` DEFINED in this file.
+
+    The companion to :func:`_call_closure` for the authorisation check: a caller
+    gate is normally written once, in a modifier, and applied by name on the
+    function signature. Searching only the function's own text therefore reads a
+    correctly gated function as unguarded (#3711). Redefinitions concatenate so
+    no body is lost, and a bodiless declaration (a ``;`` before any ``{``) is
+    skipped — it carries no guard to credit.
+    """
+    out: dict[str, str] = {}
+    for m in _MOD_DEF_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        end = brace_end(text, brace)
+        out[m.group(1)] = out.get(m.group(1), "") + "\n" + text[brace + 1:end]
+    return out
+
+
+def _applied_modifiers(sig: str) -> list[str]:
+    """Modifier names applied on a function signature, in source order.
+
+    *sig* is the ``function name(...) …`` header up to the opening brace.
+    Everything through the parameter list is skipped, then bare identifiers are
+    read at **paren depth 0 only**. That drops the return types in
+    ``returns (uint256)``, the base list in ``override(A, B)`` and a modifier's
+    own arguments in ``onlyRole(ADMIN_ROLE)``, while keeping ``onlyRole``.
+    """
+    open_paren = sig.find("(")
+    if open_paren == -1:
+        return []
+    depth, i = 0, open_paren
+    while i < len(sig):
+        if sig[i] == "(":
+            depth += 1
+        elif sig[i] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    out: list[str] = []
+    depth = 0
+    for m in _SIG_TOK_RE.finditer(sig[i + 1:]):
+        tok = m.group(0)
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and tok not in _SIG_KEYWORDS and not tok.isdigit():
+            out.append(tok)
+    return out
+
+
 @dataclass(frozen=True)
 class XErc20Issue:
     """An xERC20 / ERC-7802 crosschain-token exposure."""
 
     shape: str  # xerc20-mint-no-rate-limit | erc7802-crosschain-unauthorized
+                # | erc7802-crosschain-auth-undecided
     file: str
     line: int
     snippet: str
@@ -130,6 +209,9 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
         bodies: dict[str, list[str]] = {}
         for fname, fbody, _fline in funcs:
             bodies.setdefault(fname, []).append(fbody[fbody.find("{"):])
+        # name -> body for every modifier defined in this file, so a caller gate
+        # applied by name on the signature can be read where it is written.
+        mod_bodies = _modifier_bodies(text)
 
         for name, body, line in funcs:
             # 1. mint/burn on an xERC20 with no per-bridge rate-limit consumption.
@@ -149,14 +231,45 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
                     "it"))
 
             # 2. crosschainMint / crosschainBurn with no caller authorisation.
-            if name in _CROSSCHAIN_FN and not _AUTH_RE.search(body):
-                issues.append(XErc20Issue(
-                    "erc7802-crosschain-unauthorized", path, line,
-                    f"function {name}",
-                    f"{name} (ERC-7802) is not gated to the authorised token bridge "
-                    "/ crosschain messenger; anyone can mint or burn the token. "
-                    "Require msg.sender == the SuperchainTokenBridge / configured "
-                    "messenger"))
+            #    Searched over the function text PLUS the bodies of the
+            #    modifiers it applies, resolved same-file, and then the call
+            #    closure of both — the gate is normally a project-named modifier
+            #    (`onlyAuthorizedSender`) whose `require(msg.sender == …)` is
+            #    nowhere in the function's own text. Checking only `body` read a
+            #    correctly gated pair as "anyone can mint or burn the token",
+            #    twice, at HIGH/HIGH (#3711).
+            if name in _CROSSCHAIN_FN:
+                sig = body[:body.find("{")]
+                applied = _applied_modifiers(sig)
+                resolved = [mod_bodies[m] for m in applied if m in mod_bodies]
+                unresolved = [m for m in applied if m not in mod_bodies]
+                guard = _call_closure(
+                    "\n".join([body, *resolved]), name, bodies)
+                if _AUTH_RE.search(guard):
+                    pass  # gated — by an inline check or a resolved modifier.
+                elif unresolved:
+                    # A modifier defined in a base contract in ANOTHER file. Its
+                    # body is where the gate would be, and this pass cannot read
+                    # it, so the function is undecided rather than unguarded:
+                    # reporting it HIGH is the false positive above, and
+                    # dropping it silently hides a real one. Say so instead.
+                    issues.append(XErc20Issue(
+                        "erc7802-crosschain-auth-undecided", path, line,
+                        f"function {name}",
+                        f"{name} (ERC-7802) applies "
+                        f"{', '.join(unresolved)}, which is not defined in this "
+                        "file, so whether the caller is gated to the authorised "
+                        "token bridge / crosschain messenger could not be "
+                        "decided here. Read that modifier and confirm it "
+                        "requires msg.sender == the configured bridge"))
+                else:
+                    issues.append(XErc20Issue(
+                        "erc7802-crosschain-unauthorized", path, line,
+                        f"function {name}",
+                        f"{name} (ERC-7802) is not gated to the authorised token "
+                        "bridge / crosschain messenger; anyone can mint or burn "
+                        "the token. Require msg.sender == the "
+                        "SuperchainTokenBridge / configured messenger"))
     return issues
 
 
@@ -175,6 +288,10 @@ _TAG = "xerc20-crosschain"
 _META = {
     "xerc20-mint-no-rate-limit": ("high", "medium"),
     "erc7802-crosschain-unauthorized": ("high", "high"),
+    # Not a claim that the function is unguarded — a claim that this pass
+    # could not read the modifier that would guard it. Low/low so it lands
+    # in triage as something to look at, never as a reportable HIGH.
+    "erc7802-crosschain-auth-undecided": ("low", "low"),
 }
 
 

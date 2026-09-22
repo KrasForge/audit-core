@@ -304,6 +304,100 @@ class TestAnnotatedScopeEntries3723:
         assert [h["path"] for h in hits] == ["contracts/flux.sol"]
 
 
+class TestExceptClauseOnAnExclusion3839:
+    """#3723 made an annotated exclusion enforceable by reducing the entry to
+    its leading path token -- and threw away the half of the annotation that
+    NARROWS the exclusion.
+
+    The engagement wrote ``"system-contracts/lib/bitcoin-spv/ (except
+    ValidateSPV.sol and BTCUtils.sol, which are linked into the deployed
+    Bridge)"`` and listed those same two files individually in ``inScope``.
+    Both are the Bitcoin SPV proof parsers linked into the deployed Bridge.
+    The needle ``system-contracts/lib/bitcoin-spv`` matched them anyway, so
+    they were invisible to `select_sol_sources` (no scanner read them), any
+    finding about them was dropped by `out_of_scope_finding`, and
+    `scope_guard` reported the engagement's own inScope entries as scope
+    VIOLATIONS. (#3839)
+    """
+
+    SCOPE = {
+        "inScope": [
+            "system-contracts/src/Bridge.sol",
+            "system-contracts/lib/bitcoin-spv/solidity/contracts/BTCUtils.sol",
+            "system-contracts/lib/bitcoin-spv/solidity/contracts/ValidateSPV.sol",
+        ],
+        "outOfScope": [
+            "system-contracts/lib/bitcoin-spv/ (except ValidateSPV.sol and "
+            "BTCUtils.sol, which are linked into the deployed Bridge)",
+        ],
+    }
+    EXCEPTED = (
+        "system-contracts/lib/bitcoin-spv/solidity/contracts/BTCUtils.sol")
+    STILL_EXCLUDED = (
+        "system-contracts/lib/bitcoin-spv/solidity/contracts/CheckBitcoinSigs.sol")
+
+    def test_the_excepted_file_is_not_out_of_scope(self):
+        assert out_of_scope_finding(self.EXCEPTED, self.SCOPE) == ""
+
+    def test_the_rest_of_the_excluded_tree_stays_excluded(self):
+        assert "outOfScope" in out_of_scope_finding(
+            self.STILL_EXCLUDED, self.SCOPE)
+
+    def test_the_selector_reads_the_excepted_file(self, tmp_path: Path):
+        d = tmp_path / "system-contracts/lib/bitcoin-spv/solidity/contracts"
+        d.mkdir(parents=True)
+        for name in ("BTCUtils", "ValidateSPV", "CheckBitcoinSigs"):
+            (d / f"{name}.sol").write_text("pragma solidity 0.8.0;\ncontract C {}\n")
+        src = tmp_path / "system-contracts/src"
+        src.mkdir(parents=True)
+        (src / "Bridge.sol").write_text("pragma solidity 0.8.0;\ncontract B {}\n")
+        assert set(select_sol_sources(tmp_path, self.SCOPE).files) == {
+            "system-contracts/src/Bridge.sol",
+            "system-contracts/lib/bitcoin-spv/solidity/contracts/BTCUtils.sol",
+            "system-contracts/lib/bitcoin-spv/solidity/contracts/ValidateSPV.sol",
+        }
+
+    def test_the_write_time_guard_does_not_flag_the_excepted_file(self):
+        from audit_core.scope_guard import out_of_scope_references
+
+        hits = out_of_scope_references(
+            {"scope": {"contracts": [self.EXCEPTED, self.STILL_EXCLUDED]}},
+            self.SCOPE)
+        assert [h["path"] for h in hits] == [self.STILL_EXCLUDED]
+
+    def test_a_locator_form_is_excepted_too(self):
+        from audit_core.scope_guard import out_of_scope_references
+
+        assert out_of_scope_references(
+            {"loci": [f"{self.EXCEPTED}:120-140"]}, self.SCOPE) == []
+
+    def test_prose_in_the_clause_re_includes_nothing(self):
+        from audit_core.sol_scope import scope_excepts_path
+
+        # "which are linked into the deployed Bridge" names no file, so no word
+        # of it may become a matcher.
+        assert scope_excepts_path(
+            self.SCOPE["outOfScope"],
+            "system-contracts/lib/bitcoin-spv/solidity/Bridge.sol") is False
+
+    def test_only_a_literal_except_parenthetical_is_read(self):
+        # #3723's own case: "(DatamineTimRewards)" is annotation, not scope, and
+        # must keep being ignored rather than re-including anything.
+        scope = {"outOfScope": [
+            "contracts/market.sol (DatamineTimRewards) -- pragma ^0.8.0"]}
+        assert "outOfScope" in out_of_scope_finding("contracts/market.sol", scope)
+
+    def test_an_exception_belongs_to_its_own_entry(self):
+        # `(except Token.sol)` on one vendored tree must not resurrect a
+        # same-named file under a different exclusion.
+        scope = {"outOfScope": [
+            "vendor/a/ (except Token.sol, which is deployed)",
+            "vendor/b/",
+        ]}
+        assert out_of_scope_finding("vendor/a/Token.sol", scope) == ""
+        assert "outOfScope" in out_of_scope_finding("vendor/b/Token.sol", scope)
+
+
 class TestScanAllHonoursTheScope3723:
     """`scan_all.scan_repo` never loaded the scope, so all 64 native detectors
     scanned the whole `contracts/` tree. The docstrings in `sol_scope` and

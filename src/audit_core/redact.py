@@ -316,6 +316,36 @@ _DIGEST_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: An explicit on-chain-reference label immediately before the value. Same
+#: anchoring discipline as ``_DIGEST_LABEL_RE`` and for the same reason: the
+#: label has to be ADJACENT, so a key in a paragraph that merely discusses
+#: transactions is still a key. (#3697)
+#:
+#: The trailing repetition carries the label across a LIST: evidence cites tx
+#: hashes in pairs (``(tx 0xA and 0xB)``, ``txs 0xA, 0xB``) and the second one
+#: is preceded by a conjunction, not by the label. Without it exactly half of
+#: the pair unmasks, which is the same unverifiable finding with extra
+#: confusion. It is still anchored — everything between the label and the
+#: value has to be 64-hex values and separators, so a key after a bare ``and``
+#: in ordinary prose has no label chain to reach and still masks.
+#:
+#: The delimiter classes are Markdown, not decoration: report prose writes a
+#: hash inside a code span (``transactions `0x…` and `0x…` ``), so the
+#: character adjacent to the value is a BACKTICK and the label is one token
+#: further out. Without them the escape covers the p7 phrasing (``(tx 0x…``)
+#: and leaves the p8 one masked — the same defect, in the artefact the client
+#: actually reads. They admit only quote/bracket punctuation, so the label
+#: still has to be the nearest word.
+_ONCHAIN_REF_LABEL_RE = re.compile(
+    r"\b(?:tx|txn|txid|transaction|block)(?:e?s)?(?:[ _-]?hash(?:e?s)?)?\b"
+    r"\s*[:=#]?\s*"
+    r"(?:[`'\"(\[<]*(?:0[xX])?[0-9a-fA-F]{64}[`'\")\]>]*"
+    r"(?:\s*\(block\s+\d+(?:,\s*block\s+timestamp\s+\d+)?\))?"
+    r"\s*(?:,|and|&|/|\+)\s*)*"
+    r"[`'\"(\[<]*$",
+    re.IGNORECASE,
+)
+
 
 def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
     """Mask a bare 64-hex value, except as a ``bytes32 constant``'s. (#3500)
@@ -342,7 +372,35 @@ def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
     and catching it is a five-second comparison the skeleton had made
     impossible.
     """
-    # Provenance first: a value already present in in-scope source is public
+    # Radix first, because it needs no context at all: an UNPREFIXED run of 64
+    # DECIMAL digits is a base-10 integer, not a 256-bit hex key. The rule's
+    # character class cannot see the difference — [0-9] is a subset of
+    # [0-9a-fA-F] — and with no `0x` there is no radix marker either, so a
+    # `uint256` that happens to print at exactly 64 digits matched the
+    # private-key shape on nothing but length.
+    #
+    # That is the routine output of a fuzzer: medusa/echidna shrink a failing
+    # call and inline the arguments verbatim into `test-results.json` as
+    # `raw_args`, p6 quotes the counterexample into a candidate's `attackPath`,
+    # and `report_proposals` redacts finding prose on the way into
+    # `report.json`. So the argument that reproduces the bug reached the
+    # deliverable as `[REDACTED]` — masking evidence, again, in the name of
+    # caution (#3274, #3348), and `contains_secret` then failed the publish
+    # gate on a p5 artefact holding no secret at all.
+    #
+    # A real hex key with zero a-f characters across 64 digits is (10/16)**64
+    # likely, and every machine-written labelled form (`PRIVATE_KEY=…`,
+    # `private_key:`, `"privateKey":`) is masked by the assignment rule
+    # whatever alphabet its value uses. So the miss this admits is exactly:
+    # an all-decimal key, written with no `0x`, under a label the credential
+    # stem cannot see (`deployer private key: …`, spaced) or inside a fenced
+    # block where the assignment rule is suppressed. A `0x` prefix still masks
+    # unconditionally — the writer wrote a radix, so the value is hex and the
+    # decimal reading is not available.
+    raw = match.group(0)
+    if not raw.startswith(("0x", "0X")) and raw.isdigit():
+        return raw
+    # Provenance next: a value already present in in-scope source is public
     # wherever it is later quoted, including a fenced block in `report.md` with
     # no declaration anywhere near it. That is the case the declaration-site
     # rule below structurally cannot see. (#3537)
@@ -370,6 +428,30 @@ def _mask_unless_bytes32_constant(match: re.Match[str]) -> str:
     # claim was destroyed. A private key is never labelled as a digest.
     # (#3676, third instance of the class after #3537 and #3452)
     if _DIGEST_LABEL_RE.search(before):
+        return match.group(0)
+    # Same argument, other public 32-byte reference: a labelled TRANSACTION or
+    # BLOCK hash. It is public by construction — it exists because the thing it
+    # names was mined onto a public chain — so there is no confidentiality left
+    # to protect, and like a content pin its entire function is to be RESOLVED
+    # by someone else. A private key's value is its entropy; a tx hash's value
+    # is its reference.
+    #
+    # A 32-byte tx hash and a 32-byte private key are the same shape and there
+    # is no intrinsic discriminator, so this does NOT loosen the hex64 pattern —
+    # a bare 64-hex value, prefixed or not, in a config dump or in prose, still
+    # masks unconditionally. The only miss admitted is a private key written
+    # immediately after the literal word `tx` / `transaction` / `block`, i.e. a
+    # secret labelled as something it is not, which is exactly the residual the
+    # digest escape above already accepts for `sha256:`.
+    #
+    # The cost of not having it: a finding graded against a bounty row whose
+    # basis clause is "financial loss IN LIVE SYSTEMS" is carried by mainnet tx
+    # hashes and nothing else. Masked, a triager cannot resolve them, cannot
+    # verify the loss happened, and a Critical collapses to a theoretical one —
+    # while `[REDACTED]` reads as "a secret was found and handled", so nothing
+    # says the evidence base was deleted. Fourth instance of the class after
+    # #3537, #3452 and #3676. (#3697)
+    if _ONCHAIN_REF_LABEL_RE.search(before):
         return match.group(0)
     return _MASK
 
@@ -638,10 +720,18 @@ def _apply(text: str, *, skip_heuristic: bool) -> str:
     for pattern, replacement in _RULES:
         if skip_heuristic and _is_heuristic(replacement):
             continue
+        # Keep the full narrative for context-sensitive rules. Only assignment
+        # heuristics are suppressed inside code; splitting into substrings
+        # discarded the transaction/digest label beside an inline code span.
+        code_spans = [(m.start(), m.end()) for m in _CODE_SPAN_RE.finditer(result)] \
+            if _is_heuristic(replacement) else []
         # Every rule logs, not just the hex64 one. A partial log is worse than
         # none: "nothing was masked" is exactly the claim that let four
         # typehashes reach a client deliverable as `[REDACTED]`. (#3537)
-        def _logged(m: re.Match[str], _repl=replacement, _pat=pattern) -> str:
+        def _logged(m: re.Match[str], _repl=replacement, _pat=pattern,
+                    _spans=code_spans) -> str:
+            if any(m.start() < end and m.end() > start for start, end in _spans):
+                return m.group(0)
             out = _repl(m) if callable(_repl) else _repl
             if out != m.group(0):
                 _note_mask(_rule_name(_pat, _repl), m)
@@ -684,14 +774,7 @@ def redact(text: str) -> Redacted:
     if not text or not isinstance(text, str):
         return Redacted(text)
 
-    out: list[str] = []
-    last = 0
-    for m in _CODE_SPAN_RE.finditer(text):
-        out.append(_apply(text[last:m.start()], skip_heuristic=False))
-        out.append(_apply(m.group(0), skip_heuristic=True))
-        last = m.end()
-    out.append(_apply(text[last:], skip_heuristic=False))
-    return Redacted("".join(out))
+    return Redacted(_apply(text, skip_heuristic=False))
 
 
 def redact_obj(obj: object) -> object:

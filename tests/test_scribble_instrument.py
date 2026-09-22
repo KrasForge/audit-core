@@ -922,6 +922,81 @@ class TestContextScopedRemappings:
         assert pairs["@oz/"] == "lib/oz"
 
 
+class TestNestedDependencyRemappingsReachTheStagedWorkspace:
+    """A remapping declared by a DEPENDENCY never reached the staged workspace.
+
+    ``_remap_pairs`` asked ``_dependency_remappings``, which reads only what the
+    project itself declares. Arcadia's ``accounts-v2`` resolves
+    ``@uniswap/v4-core/`` through ``lib/v4-periphery``'s own ``remappings.txt``,
+    composed against the parent path by ``forge remappings`` and by nothing
+    else, so the closure staged no file for that prefix and ``scribble --arm``
+    stopped at ``Couldn't find @uniswap/v4-core/src/types/PoolKey.sol`` — 0
+    properties armed however many were derived. (#3849)
+    """
+
+    @staticmethod
+    def _repo_with_nested_dep(tmp_path: Path) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        core = repo / "lib" / "v4-periphery" / "lib" / "v4-core" / "src" / "types"
+        core.mkdir(parents=True)
+        (repo / "foundry.toml").write_text(
+            "[profile.default]\nsrc = 'src'\nlibs = ['lib']\n")
+        # The mapping lives in the DEPENDENCY's file, not in the project's.
+        (repo / "lib" / "v4-periphery" / "remappings.txt").write_text(
+            "@uniswap/v4-core/=lib/v4-core/\n")
+        (core / "PoolKey.sol").write_text("struct PoolKey { uint256 x; }\n")
+        (repo / "src" / "A.sol").write_text(
+            'import { PoolKey } from "@uniswap/v4-core/src/types/PoolKey.sol";\n'
+            "contract A { PoolKey k; }\n")
+        return repo
+
+    @staticmethod
+    def _mock_forge(monkeypatch) -> None:
+        import subprocess
+
+        from audit_core.phases.p3_automated_triage import (
+            standard_static_analyzers as sa,
+        )
+
+        def fake_run(cmd, cwd, timeout=600, **kwargs):
+            assert cmd == ["forge", "remappings"]
+            return subprocess.CompletedProcess(
+                cmd, 0, "@uniswap/v4-core/=lib/v4-periphery/lib/v4-core/\n", "")
+
+        monkeypatch.setattr(
+            sa, "which", lambda name: "/usr/bin/forge" if name == "forge" else None)
+        monkeypatch.setattr(sa, "run", fake_run)
+
+    def test_the_mapping_forge_composes_stages_the_dependency(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo_with_nested_dep(tmp_path)
+        self._mock_forge(monkeypatch)
+
+        # What matters is what scribble is handed: the staged file, and the
+        # workspace remappings.txt that resolves the prefix for it.
+        staged, unresolved = si.stage_import_closure(repo, "src/A.sol")
+        assert unresolved == []
+        assert (
+            "scribble/lib/v4-periphery/lib/v4-core/src/types/PoolKey.sol" in staged
+        ), staged
+        remaps = (repo / "scribble" / "remappings.txt").read_text()
+        assert "@uniswap/v4-core/=lib/v4-periphery/lib/v4-core/\n" in remaps
+
+    def test_the_mapping_reaches_the_arm_path_remapping(
+        self, tmp_path, monkeypatch,
+    ):
+        repo = self._repo_with_nested_dep(tmp_path)
+        self._mock_forge(monkeypatch)
+
+        argv = si._arm_argv(repo, "scribble/src/A.sol")
+        remap = argv[argv.index("--path-remapping") + 1]
+        assert (
+            "@uniswap/v4-core/=scribble/lib/v4-periphery/lib/v4-core/" in remap
+        ), remap
+
+
 class TestArmInvocation:
     """The argv, and the two files scribble refuses to run without. (#3774)"""
 
@@ -1078,3 +1153,138 @@ class TestArmedCountComesFromTheMetadata:
 
     def test_absent_metadata_falls_back_to_the_stdout_count(self, tmp_path):
         assert si.armed_property_count(tmp_path) is None
+
+
+# ── the failure diagnostic names scribble's words, not the target's ──────
+
+#: Captured verbatim from ``scribble --arm`` 0.7.10 on a source pinning
+#: ``pragma solidity ^0.8.34`` (scribble's bundled solc-typed-ast tops out at
+#: 0.8.29). scribble retries every compiler it bundles and, at 0.4.26, the
+#: parser stops on the target's own file-level custom error and ECHOES the
+#: declaration — which is what the wrapper reported as the cause. (#3883)
+PARSER_ERROR_DUMP = """\
+Compile errors encountered:
+SolcJS 0.8.29:
+ParserError: Source file requires different compiler version (current compiler \
+is 0.8.29+commit.ab55807c.Linux.g++) - note that nightly builds are considered \
+to be strictly less than the released version
+ --> src/LendingPool.sol:2:1:
+  |
+2 | pragma solidity ^0.8.34;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+
+SolcJS 0.4.26:
+src/libraries/Errors.sol:5:27: ParserError: Expected ';' but got '('
+    error AccountInAuction();
+                          ^
+src/libraries/Errors.sol:6:25: ParserError: Expected ';' but got '('
+    error AuctionOngoing();
+                        ^
+"""
+
+
+class TestArmFailureNamesScribbleNotTheTarget:
+    """A failed arm reported the TARGET's own error declarations. (#3883)
+
+    ``_ERROR_RE`` matched lines beginning with "error", and a Solidity
+    file-level custom error is declared at column 0 as ``error Foo();`` — so on
+    a target whose pragma scribble cannot parse, the harvested "errors" were
+    two innocent lines of the audited contract, and they outranked the
+    ``ParserError`` that was the actual cause. The recorded ``skippedReason``
+    read as a finding about the target and gave the operator nothing to act on.
+    """
+
+    def test_solidity_error_declarations_are_not_read_as_scribble_errors(self):
+        parsed = si.parse_scribble_output(PARSER_ERROR_DUMP)
+        assert not [e for e in parsed["errors"] if "AccountInAuction" in e]
+        assert not [e for e in parsed["errors"] if "AuctionOngoing" in e]
+
+    def test_scribbles_own_error_line_still_matches(self):
+        # The exclusion is only for a `error <Identifier>(` DECLARATION;
+        # scribble's own `error: ...` prose must keep being captured. (#3758)
+        assert si.parse_scribble_output(ERR_OUTPUT)["errors"]
+
+    def test_the_diagnostic_quotes_the_parser_error(self):
+        parsed = si.parse_scribble_output(PARSER_ERROR_DUMP)
+        diag = si.arm_failure_diagnostic(PARSER_ERROR_DUMP, 1, parsed)
+        # The compiler ceiling is the actionable half: an operator reading
+        # "current compiler is 0.8.29" against a ^0.8.34 target knows why.
+        assert "ParserError: Source file requires different compiler" in diag
+        assert "0.8.29" in diag
+        # Never the target's declarations, whichever branch produced the string.
+        assert "AccountInAuction" not in diag and "AuctionOngoing" not in diag
+
+    def test_a_compiler_diagnostic_outranks_a_loose_error_line(self):
+        # Both present: the compile error is the cause, the loose line is not.
+        text = "error: could not parse annotation on line 5\n" + PARSER_ERROR_DUMP
+        parsed = si.parse_scribble_output(text)
+        assert parsed["errors"], "the loose line is still captured"
+        assert "ParserError" in si.arm_failure_diagnostic(text, 1, parsed)
+
+    def test_repeated_compiler_diagnostics_are_deduplicated(self):
+        lines = si.compile_error_lines(PARSER_ERROR_DUMP)
+        assert len(lines) == len(set(lines))
+
+    def test_output_with_no_recognised_error_still_falls_back_to_the_tail(self):
+        # The #3758 behaviour: a scribble that dies before parsing says so in a
+        # sentence no regex here matches, and the tail is the only record.
+        text = "Unable to detect project root to place instrumentation metadata."
+        assert "project root" in si.arm_failure_diagnostic(
+            text, 1, si.parse_scribble_output(text))
+
+
+class TestArmOutputIsPersisted:
+    """``raw/scribble.txt`` is the only check on the recorded reason. (#3883)
+
+    ``run_scribble`` declared an ``output_dir`` parameter, used it nowhere, and
+    neither the CLI nor the MCP call site passed one — so the arm's console
+    output never reached disk and a wrong ``skippedReason`` could not be
+    contradicted by anything in the artefacts.
+    """
+
+    def _armed(self, repo: Path, monkeypatch, stderr: str, rc: int = 1):
+        class _Proc:
+            returncode = rc
+            stdout = ""
+
+        _Proc.stderr = stderr
+        monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
+        monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
+
+    def test_run_scribble_writes_the_raw_output(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        out = tmp_path / "out" / "p5_dynamic_analysis"
+        self._armed(repo, monkeypatch, PARSER_ERROR_DUMP)
+        res = si.run_scribble(
+            repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")],
+            output_dir=out)
+        raw = (out / "raw" / "scribble.txt").read_text()
+        assert "ParserError" in raw
+        # And the recorded reason is a paraphrase the raw file supports.
+        assert "ParserError" in res["skippedReason"]
+        assert "AccountInAuction" not in res["skippedReason"]
+
+    def test_cli_passes_the_phase_directory(self, tmp_path, monkeypatch):
+        repo = _repo(tmp_path)
+        out = tmp_path / "out"
+        _with_invariants(out)
+        self._armed(repo, monkeypatch, PARSER_ERROR_DUMP)
+        monkeypatch.setattr(
+            sys, "argv",
+            ["audit-core", "scribble-arm", str(repo), "--output-dir", str(out)],
+        )
+        main()
+        assert "ParserError" in (
+            out / "p5_dynamic_analysis" / "raw" / "scribble.txt").read_text()
+
+    def test_mcp_tool_passes_the_phase_directory(self, tmp_path, monkeypatch):
+        from audit_core.mcp_server import scribble_arm
+
+        repo = _repo(tmp_path)
+        out = tmp_path / "out"
+        _with_invariants(out)
+        self._armed(repo, monkeypatch, PARSER_ERROR_DUMP)
+        asyncio.run(scribble_arm(str(repo), str(out)))
+        assert "ParserError" in (
+            out / "p5_dynamic_analysis" / "raw" / "scribble.txt").read_text()

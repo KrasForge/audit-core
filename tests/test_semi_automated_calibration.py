@@ -1274,6 +1274,67 @@ class TestCalibrationReadsTheUpstreamGrade:
             "upstreamSeverity": "High", "typicalSeverity": "Low"}])
         assert r.severitySuggestion == "Low"
 
+    def test_a_verified_poc_outranks_a_refut_stem_in_prose(self):
+        # #3907 — the same defect class as #3906, in 7B's copy of the pattern.
+        # `_is_refuted` decided on a prose match against the TITLE and never
+        # consulted whether the finding had been demonstrated, so a title that
+        # scopes a refuted SUB-argument read as a refuted FINDING. It cost the
+        # reported run its only High: a poc-verified finding held at its
+        # upstream grade under a warning ("a finding the audit argued against")
+        # that is the opposite of that record's own contents.
+        prep = {
+            "findingId": "CAND-001",
+            "title": "Sequencer grace window gates valuation reads but not the "
+                     "collateral-exit write (mechanism reproduced; drain "
+                     "refuted on the economics)",
+            "upstreamSeverity": "High",
+            "platformRubric": {"suggestedSeverity": "Critical"},
+        }
+        demonstrated = {
+            "id": "CAND-001", "severity": "high", "status": "investigation",
+            "poc": {"verified": True, "scaffold": False,
+                    "file": "test/fork/PocSeqGraceWindow.t.sol"},
+            "title": prep["title"],
+        }
+        [r] = suggest_severity([prep], [demonstrated])
+        assert r.severitySuggestion == "Critical"
+        assert not any("marked refuted" in w for w in r.calibrationWarnings)
+
+        # …and the fallback still fires on a genuinely refuted lead, recorded
+        # as a negative so a later phase does not re-derive it. `poc.verified`
+        # is what separates the two; on the reported run it separated them
+        # exactly. This is the #3443 case and it must stay caught.
+        lead_prep = {
+            "findingId": "CAND-044",
+            "title": "LEAD-1 REFUTED (recorded as a negative so Phase 5/6 do "
+                     "not re-derive it). startLiquidation carries the guard.",
+            "upstreamSeverity": "Informational",
+            "platformRubric": {"suggestedSeverity": "Critical"},
+        }
+        lead = {
+            "id": "CAND-044", "severity": "", "status": "investigation",
+            "poc": {"verified": False, "scaffold": False},
+            "title": lead_prep["title"],
+        }
+        [r2] = suggest_severity([lead_prep], [lead])
+        assert r2.severitySuggestion == "Informational"
+        assert any("marked refuted" in w for w in r2.calibrationWarnings)
+        # A missing / blank poc block is not a demonstration either, and
+        # neither is an unmatched id.
+        for validated in ([{**lead, "poc": {}}],
+                          [{k: v for k, v in lead.items() if k != "poc"}],
+                          [], None):
+            [r3] = suggest_severity([lead_prep], validated)
+            assert r3.severitySuggestion == "Informational"
+
+        # An explicit refuting STATUS is the phase's own verdict and outranks
+        # the PoC: a record the audit withdrew is not escalated because an
+        # exploit once ran.
+        [r4] = suggest_severity(
+            [{**prep, "status": "withdrawn"}], [demonstrated],
+        )
+        assert r4.severitySuggestion == "High"
+
 
 # ── #3666: the chain graph degenerated to all-pairs ─────────────────────────
 

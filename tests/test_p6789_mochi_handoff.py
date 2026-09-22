@@ -14,7 +14,7 @@ import json
 import pytest
 
 from audit_core.exploit_chaining import OFF_LADDER_LABELS
-from audit_core.models import ExploitCandidate
+from audit_core.models import ExploitCandidate, effective_severity
 from audit_core.phases.p4_manual_review.lane_convergence import (
     MECHANISM_SCORE_CHARS,
     mechanism_signature,
@@ -39,6 +39,9 @@ from audit_core.phases.p7_severity_triage.severity_proposals import (
     VERDICT_LABELS,
     apply_severity_decisions,
     schema_hint,
+)
+from audit_core.phases.p8_reporting.automated_report_prep import (
+    partition_reportable,
 )
 from audit_core.severity_rubrics import tiers_for
 from audit_core.validate import validate_audit_output
@@ -288,6 +291,82 @@ class TestTheApplyToolValidatesWhatItWrites:
 
     def test_the_label_sets_are_disjoint(self):
         assert not (GRADEABLE_LABELS & set(VERDICT_LABELS))
+
+
+# ── #3728: the verdict left behind in the field it arrived in ──────────────
+
+
+class TestAVerdictLeavesNoSeverityFieldBehind:
+    """#3610 routed the verdict to `recordKind` and blanked `severity`, but it
+    left the literal `"not-a-finding"` in `finalSeverity` -- the field
+    `effective_severity` resolves to and every downstream consumer reads.
+    Following the tool's own schema hint therefore produced an artefact
+    audit-core's own `validate` rejected, 18 times on the DeltaPrime run. The
+    class above asserted `severity == ""` and never looked one field over,
+    which is why the leak survived it."""
+
+    def _triaged(self, tmp_path, rows) -> object:
+        p7 = tmp_path / "p7_severity_triage"
+        p7.mkdir(parents=True, exist_ok=True)
+        (p7 / "triaged-findings.json").write_text(json.dumps({"findings": rows}))
+        return p7, {"findings": rows}
+
+    @pytest.mark.parametrize("label", ["not-a-finding", "Not-A-Finding",
+                                       "duplicate", "invalid-finding"])
+    def test_final_severity_is_cleared_too(self, tmp_path, label):
+        p7, tf = self._triaged(tmp_path, [{"id": "F-1", "severity": "medium"}])
+        apply_severity_decisions(
+            tf, [{"findingId": "F-1", "finalSeverity": label}], output_dir=p7)
+        row = json.loads((p7 / "triaged-findings.json").read_text())["findings"][0]
+        assert row["severity"] == ""
+        assert row["finalSeverity"] == "", \
+            "the verdict must not survive in the field it arrived in"
+        assert row["recordKind"] in {"not-a-finding", "duplicate"}
+
+    def test_what_apply_writes_its_own_validator_accepts(self, tmp_path):
+        """The end-to-end shape of the defect: apply, then validate."""
+        p7, tf = self._triaged(tmp_path, [
+            {"id": "F-1", "severity": "medium"},
+            {"id": "F-2", "severity": "low"},
+        ])
+        apply_severity_decisions(tf, [
+            {"findingId": "F-1", "finalSeverity": "not-a-finding"},
+            {"findingId": "F-2", "finalSeverity": "High"},
+        ], output_dir=p7)
+        issues = validate_audit_output(tmp_path)["issues"]
+        assert not [i for i in issues if "invalid finalSeverity" in i["message"]]
+
+    def test_the_record_reads_as_closed_not_as_ungraded(self, tmp_path):
+        """Blanking `finalSeverity` must not resurrect the record as an
+        ungraded finding: the closure lives in `recordKind`, which is what p8
+        partitions on FIRST."""
+        p7, tf = self._triaged(tmp_path, [
+            {"id": "F-1", "title": "setUp()", "severity": "medium"},
+            {"id": "F-2", "title": "real bug", "severity": "low"},
+        ])
+        apply_severity_decisions(tf, [
+            {"findingId": "F-1", "finalSeverity": "not-a-finding"},
+            {"findingId": "F-2", "finalSeverity": "High"},
+        ], output_dir=p7)
+        rows = json.loads((p7 / "triaged-findings.json").read_text())["findings"]
+        assert effective_severity(rows[0]) == "", \
+            "a verdict must never be the record's authoritative severity"
+        keep, excluded = partition_reportable(rows)
+        assert [f["id"] for f in keep] == ["F-2"]
+        assert [(e.findingId, e.reason, e.label) for e in excluded] == [
+            ("F-1", "recordKind", "not-a-finding")]
+
+    def test_the_receipt_still_says_what_it_did(self, tmp_path):
+        """A closed record's row carries a blank `finalSeverity` now, so the
+        receipt reports the `recordKind` it set instead of reading as a wiped
+        grade."""
+        p7, tf = self._triaged(tmp_path, [{"id": "F-1", "severity": "medium"}])
+        res = apply_severity_decisions(
+            tf, [{"findingId": "F-1", "finalSeverity": "not-a-finding"}],
+            output_dir=p7)
+        row = res["apply"]["applied"][0]
+        assert row["recordKind"] == "not-a-finding"
+        assert "recordKind" in row["setKeys"]
 
 
 class TestTheSchemaHintMatchesThePlatform:

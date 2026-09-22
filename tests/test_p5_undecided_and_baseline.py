@@ -344,7 +344,8 @@ def test_invariant_kill_rate_refuses_an_empty_baseline(tmp_path, monkeypatch):
     (tests / "Bind.t.sol").write_text(
         "contract Bind is ConsolidatedInvariants {}\n")
     monkeypatch.setattr(ikr.runner, "which", lambda n: "/usr/bin/forge")
-    monkeypatch.setattr(ikr, "_run_harness", lambda repo, path: ({}, ""))
+    monkeypatch.setattr(
+        ikr, "_run_harness", lambda repo, path, timeout=None: ({}, "", 0.0))
 
     suite = {
         "testDir": str(tmp_path / "audit-core-tests"),

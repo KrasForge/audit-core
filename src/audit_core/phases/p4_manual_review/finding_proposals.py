@@ -130,10 +130,25 @@ def prepare_finding_proposal_tasks(
     for i, lead in enumerate(leads or []):
         if not isinstance(lead, dict):
             continue
+        target = str(lead.get("entryPoint", ""))
+        # The same `_is_excluded` test as the checklist loop below. It was
+        # applied to ONE of this step's two inputs: the checklist cells were
+        # filtered and the synthesis leads were not, so on Citrea the note
+        # truthfully reported "63 checklist cell(s) were NOT turned into tasks"
+        # while 9 of the 40 tasks it emitted (22.5%) targeted vendored
+        # `token-bridge/lib/**/forge-std/src/safeconsole.sol`, `StdCheats.sol`
+        # and `erc4626-tests/ERC4626.test.sol` — every one under a path
+        # `scope.outOfScope` names. A lead outranks a checklist cell in the
+        # sort, so the excluded ones took the TOP of the queue a reviewer works
+        # down. Filtering one input and not the other is worse than filtering
+        # neither, because the note reads as proof the filter ran. (#3703)
+        if _is_excluded(target, scope):
+            excluded_targets.append(target)
+            continue
         tasks.append(FindingProposalTask(
             taskId=f"lead-{i}",
             kind="lead",
-            target=str(lead.get("entryPoint", "")),
+            target=target,
             objective="review the highest-risk entry point end to end",
             # Tolerant: a non-numeric finalPriority (e.g. "high" from a
             # reconstructed review-prep.json) must not abort the whole prepare. (#1924)
@@ -182,8 +197,9 @@ def prepare_finding_proposal_tasks(
     if excluded_targets:
         dropped = sorted(set(excluded_targets))
         note += (
-            f". {len(excluded_targets)} checklist cell(s) were NOT turned into "
-            f"tasks because their target is listed in scope.outOfScope: "
+            f". {len(excluded_targets)} lead(s) / checklist cell(s) were NOT "
+            f"turned into tasks because their target is listed in "
+            f"scope.outOfScope: "
             + ", ".join(dropped[:5]) + (", …" if len(dropped) > 5 else "")
             + ". That is an upstream wiring bug, not an empty checklist: "
             "re-run review_workspace against the in-scope tree"

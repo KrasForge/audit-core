@@ -1,6 +1,6 @@
 ---
 name: attack-tree-builder
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 2 attack-tree specialist. Use to decompose each high-value attacker objective into sub-goals and leaf preconditions, ranked by plausibility × impact.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__record_tool_defect

@@ -70,14 +70,12 @@ class TestPathFilterAnchoring:
 
 
 def test_the_review_queue_key_is_entry_point():
-    """`_locators` read `file`/`locator`; `ReviewQueueEntry` has neither and
-    never has, so #3518's ranking was dead code on every EVM target and the
-    alphabetical fallback is what ran."""
+    """Entry-point identity remains available alongside optional source paths."""
     from audit_core.models import ReviewQueueEntry
 
     fields = ReviewQueueEntry.__dataclass_fields__
     assert "entryPoint" in fields
-    assert "file" not in fields and "locator" not in fields
+    assert "file" in fields and "locator" not in fields
 
 
 def test_prioritise_targets_reads_the_review_queue(tmp_path):
@@ -246,6 +244,29 @@ class TestConstantOutOfBounds:
     def test_a_reassignment_makes_the_length_unsound(self):
         body = ("{ address[] memory p = new address[](2);"
                 " p = other; p[5] = c; }")
+        assert constant_index_out_of_bounds(body) == []
+
+    def test_sibling_branches_declaring_one_name_are_separate_arrays(self):
+        """#3789 — this pass shares its resolution with the p1
+        `unreachable-drain` template, which reported two `high`/`high` findings
+        against correct DeltaPrime code by folding every declaration of a name
+        into one length. Only p1 saw a whole file, so only p1 fired, but the
+        flat map was in both copies."""
+        body = ("{ if (flag) { bytes32[] memory s = new bytes32[](3);"
+                "   s[0]=a; s[1]=b; s[2]=c; }"
+                " else { bytes32[] memory s = new bytes32[](2);"
+                "   s[0]=a; s[1]=b; } }")
+        assert constant_index_out_of_bounds(body) == []
+
+    def test_an_inner_block_shadow_does_not_shrink_the_outer_array(self):
+        body = ("{ uint256[] memory xs = new uint256[](5);"
+                " if (flag) { uint256[] memory xs = new uint256[](2);"
+                "   xs[1] = 1; }"
+                " xs[4] = 1; }")
+        assert constant_index_out_of_bounds(body) == []
+
+    def test_a_comparison_is_not_a_write(self):
+        body = "{ address[] memory p = new address[](2); if (p[2] == a) {} }"
         assert constant_index_out_of_bounds(body) == []
 
 

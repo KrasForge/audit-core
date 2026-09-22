@@ -164,3 +164,28 @@ def test_scan_findings_shape_stable():
     sev = {f.detector: (f.severity, f.confidence) for f in findings}
     assert sev["fixed-gas-stipend"] == ("medium", "medium")
     assert sev["unbounded-returndata-copy"] == ("low", "low")
+
+
+# -- #3703: a named-argument ERC20 transfer is not a 2300-gas ETH send --------
+
+NAMED_ARG_ERC20_TRANSFER = """
+contract C {
+    function pay(bytes32 token, address to, uint256 amount) external {
+        IERC20(address(uint160(uint256(token)))).transfer({ to: to, amount: amount });
+    }
+    function sweep(address payable t) external {
+        t.transfer(1 ether);
+    }
+}
+"""
+
+
+def test_named_argument_erc20_transfer_is_not_a_stipend_send():
+    """Solidity's named-argument call form puts the whole list in one brace
+    group, and the private arg counter read that group as a single positional
+    argument -- so a two-argument ERC20 token transfer, which moves no ether at
+    all, was reported as a fixed-2300-gas ETH send. (#3703)"""
+    issues = find_gas_issues([("C.sol", NAMED_ARG_ERC20_TRANSFER)])
+    stipends = [i for i in issues if i.shape == "fixed-gas-stipend"]
+    # The real `payable(x).transfer(v)` still fires; only the token call is gone.
+    assert [i.line for i in stipends] == [7]

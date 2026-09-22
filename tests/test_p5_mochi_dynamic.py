@@ -394,6 +394,38 @@ class TestScribbleWorkspaceIsSelfContained:
     def test_a_missing_entry_file_does_not_raise(self, tmp_path):
         assert stage_import_closure(tmp_path, "does/not/exist.sol") == ([], [])
 
+    def test_a_multi_line_brace_import_is_staged_too(self, tmp_path):
+        """The import-spec pattern excluded newlines, so a brace list broken
+        over several lines -- the OpenZeppelin v5 / LayerZero house style -- was
+        invisible to the closure walker. The dependency was never staged, and
+        because scribble parses the workspace as a UNIT the missing file failed
+        the whole arm: "Couldn't find .../ERC20VotesUpgradeable.sol", and none
+        of the derived annotations were checked. (#3800)"""
+        _write_tree(tmp_path, {
+            "src/vault/MochiVault.sol": (
+                "pragma solidity 0.8.6;\n"
+                'import {IMochiVault} from "../interfaces/IMochiVault.sol";\n'
+                "import {\n"
+                "    Initializable,\n"
+                "    IERC20\n"
+                '} from "@oz/utils/Initializable.sol";\n'
+                "contract MochiVault { }\n"
+            ),
+            "src/interfaces/IMochiVault.sol":
+                "pragma solidity 0.8.6;\ninterface IMochiVault { }\n",
+            "node_modules/@oz/utils/Initializable.sol":
+                "pragma solidity 0.8.6;\ncontract Initializable { }\n",
+        })
+        (tmp_path / "remappings.txt").write_text("@oz/=node_modules/@oz/\n")
+        staged, unresolved = stage_import_closure(
+            tmp_path, "src/vault/MochiVault.sol")
+        assert unresolved == []
+        assert (tmp_path
+                / "scribble/node_modules/@oz/utils/Initializable.sol").is_file()
+        assert "scribble/node_modules/@oz/utils/Initializable.sol" in staged
+        # The single-line sibling kept working.
+        assert "scribble/src/interfaces/IMochiVault.sol" in staged
+
 
 # ── #3595: a target-argument miss reported as a codebase-wide N/A ───────────
 

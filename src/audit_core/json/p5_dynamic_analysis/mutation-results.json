@@ -15,6 +15,17 @@
   "uncovered": 0,
   "mutationScore": 0,
   "baselineTestsExecuted": 0,
+  "campaignIntensity": {
+    "source": "",
+    "profile": "",
+    "fuzzRuns": 0,
+    "invariantRuns": 0,
+    "invariantDepth": 0,
+    "envOverrides": [
+      ""
+    ],
+    "reason": ""
+  },
   "mutants": [
     {
       "id": "",

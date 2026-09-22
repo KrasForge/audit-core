@@ -404,3 +404,53 @@ def test_normalise_accepts_lone_suspicious_site_dict():
             "reason": "fee-on-transfer not handled"}
     assert _normalise_proposals(site) == [site]
     assert _normalise_proposals({"kind": "suspicious-site", "lane": "4.3"}) == []
+
+
+# ── the scope filter applies to BOTH inputs (#3703) ──────────────────────
+
+class TestOutOfScopeLeadsAreNotTasks3703:
+    """`_is_excluded` was applied to the checklist cells and not to the leads.
+
+    On Citrea the note truthfully reported "63 checklist cell(s) were NOT
+    turned into tasks because their target is listed in scope.outOfScope"
+    while 9 of the 40 tasks it emitted targeted vendored forge-std sources
+    under `token-bridge/lib`, which `scope.outOfScope` names. Leads sort above
+    checklist cells, so the excluded ones took the top of the queue.
+    """
+
+    _SCOPE = {"outOfScope": ["token-bridge/lib"]}
+    _PREP_MIXED = {"synthesisLeads": [
+        {"entryPoint": "token-bridge/lib/forge-std/src/safeconsole.sol",
+         "finalPriority": 99},
+        {"entryPoint": "token-bridge/lib/forge-std/src/StdCheats.sol",
+         "finalPriority": 98},
+        {"entryPoint": "token-bridge/src/Bridge.sol", "finalPriority": 50},
+    ]}
+
+    def test_an_excluded_lead_never_becomes_a_task(self):
+        res = prepare_finding_proposal_tasks(
+            self._PREP_MIXED, {}, scope=self._SCOPE)
+        targets = [t["target"] for t in res["tasks"]]
+        assert targets == ["token-bridge/src/Bridge.sol"]
+
+    def test_the_top_of_the_queue_is_in_scope(self):
+        res = prepare_finding_proposal_tasks(
+            self._PREP_MIXED,
+            {"attackChecklist": [
+                {"contract": "token-bridge/src/Bridge.sol", "objective": 1,
+                 "objectiveLabel": "access control", "relevant": True},
+            ]},
+            scope=self._SCOPE,
+        )
+        assert res["tasks"]
+        assert "token-bridge/lib" not in res["tasks"][0]["target"]
+
+    def test_the_note_counts_the_dropped_leads(self):
+        res = prepare_finding_proposal_tasks(
+            self._PREP_MIXED, {}, scope=self._SCOPE)
+        assert "2 lead(s) / checklist cell(s) were NOT" in res["notes"]
+        assert "safeconsole.sol" in res["notes"]
+
+    def test_without_a_scope_nothing_is_dropped(self):
+        res = prepare_finding_proposal_tasks(self._PREP_MIXED, {})
+        assert res["taskCount"] == 3

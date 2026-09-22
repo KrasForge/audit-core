@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from audit_core.phases.p2_threat_modeling.invariant_expressions import (
     apply_invariant_expressions,
     prepare_invariant_expression_tasks,
@@ -598,6 +600,80 @@ class TestMalformedExpressionsAreRejectedNotStored:
         assert expression_defect(self.LEGIT_LOOP) == ""
         assert expression_defect("target.a() > target.b()") == ""
         assert expression_defect("target.totalSupply() == 1") == ""
+
+    #: The shape the false positive ate: a bounded loop over a mapping table
+    #: (`<=` in the bound) plus a threshold comparison (`>` in the assert).
+    LOOP_AND_THRESHOLD = (
+        "for (uint256 i = 1; i <= Mapper(mapper).mapCounter(); i++) "
+        "{ bytes32 key = bytes32(i); "
+        "assertTrue(target.dailyLimits(key, relayer) > 0); }"
+    )
+
+    @pytest.mark.parametrize("expr", [
+        LOOP_AND_THRESHOLD,
+        "for (uint256 i = 0; i < n; ++i) assertTrue(t.f(i) > 0);",
+        "assertTrue(a < b || c > d);",
+        "assertTrue(a < b && c > d);",
+        "assertLt(t.min(), t.max()); assertGt(t.cap(), 0);",
+    ])
+    def test_a_comparison_pair_is_not_read_as_a_placeholder(self, expr):
+        """`<` before a later `>` is Solidity, not an authoring note. (#3857)
+
+        "Angle brackets containing a space" matched every expression holding a
+        `<` and a later `>`, because the span between two comparison operators
+        is full of spaces. A bounded loop plus a threshold comparison is the
+        single most common shape a real invariant takes, and the rejection was
+        quiet: the expression came back EMPTY, which is indistinguishable in
+        `invariants.json` from an invariant nobody wrote. The author was also
+        told their expression held a placeholder, which was false.
+        """
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            expression_defect,
+        )
+
+        assert expression_defect(expr) == ""
+
+    @pytest.mark.parametrize("expr", [
+        "uint256 b = t.x(); <mutate the pool>; assertGe(t.x(), b, 'fell');",
+        "assertGe(target.<amount | shares>(), 0);",
+        "assertGe(target.stake(), <the caller's stake>);",
+        "assertTrue(<some invariant about fees>);",
+    ])
+    def test_a_real_placeholder_is_still_rejected(self, expr):
+        """The narrowing must not cost the detection it exists for. (#3857)"""
+        from audit_core.phases.p2_threat_modeling.invariant_expressions import (
+            expression_defect,
+        )
+
+        assert "placeholder" in expression_defect(expr)
+
+    def test_a_new_id_with_a_loop_expression_lands_populated(self):
+        """One proposal must not appear in both `applied` and `skipped`. (#3857)
+
+        Reported as a separate self-collision — the record created, then the
+        expression write skipped by the non-`replace` guard against the record
+        just created. It is the same defect: the loop expression was falsely
+        rejected as a placeholder, so the insert path recorded the invariant
+        with `expression: ""` AND logged the rejection, putting one id in both
+        lists. The insert path always carried the expression through; there was
+        nothing to carry.
+        """
+        art = {"accounting": [
+            {"id": "inv-existing", "statement": "s", "expression": ""},
+        ]}
+        out = apply_invariant_expressions(art, {"proposals": [{
+            "invariantId": "inv-new-id",
+            "statement": "a brand new invariant nobody extracted",
+            "category": "accounting",
+            "expression": self.LOOP_AND_THRESHOLD,
+        }]})
+
+        applied = {a["invariantId"] for a in out["applied"]}
+        skipped = {s["invariantId"] for s in out["skipped"]}
+        assert applied == {"inv-new-id"}
+        assert not applied & skipped, "one proposal landed in both lists"
+        row = next(r for r in art["accounting"] if r["id"] == "inv-new-id")
+        assert row["expression"] == self.LOOP_AND_THRESHOLD
 
     def test_unbalanced_delimiters_are_rejected(self):
         from audit_core.phases.p2_threat_modeling.invariant_expressions import (

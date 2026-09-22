@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
-from ._solparse import strip_noncode
+from ._solparse import match_forward, strip_noncode, top_level_args
 
 _STIPEND_RE = re.compile(r"\.\s*(transfer|send)\s*\(")
 # A low-level call whose returndata is captured into a bytes memory variable.
@@ -41,31 +41,8 @@ class GasIssue:
 
 
 def _match_paren(text: str, open_pos: int) -> int:
-    depth, j = 0, open_pos
-    while j < len(text):
-        if text[j] == "(":
-            depth += 1
-        elif text[j] == ")":
-            depth -= 1
-            if depth == 0:
-                return j
-        j += 1
-    return len(text) - 1
-
-
-def _arg_count(args: str) -> int:
-    """Number of top-level arguments in a call argument string."""
-    if not args.strip():
-        return 0
-    depth, n = 0, 1
-    for c in args:
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == "," and depth == 0:
-            n += 1
-    return n
+    end = match_forward(text, open_pos)
+    return end if end >= 0 else len(text) - 1
 
 
 def find_gas_issues(sources: list[tuple[str, str]]) -> list[GasIssue]:
@@ -77,7 +54,14 @@ def find_gas_issues(sources: list[tuple[str, str]]) -> list[GasIssue]:
         for m in _STIPEND_RE.finditer(text):
             paren = text.find("(", m.end() - 1)
             close = _match_paren(text, paren)
-            if _arg_count(text[paren + 1:close]) != 1:
+            # Arity is the whole discriminator: an ETH stipend send takes one
+            # argument, an ERC20 transfer takes two. `top_level_args` counts
+            # the *named* form (`transfer({to: to, amount: amount})`) by its
+            # entries; the local counter used to see one brace group, read a
+            # two-argument ERC20 token transfer as a one-argument ETH send,
+            # and report a 2300-gas griefing story about a call that moves no
+            # ether at all. (#3703)
+            if top_level_args(text[paren + 1:close]) != 1:
                 continue  # two-arg ERC20 transfer, not an ETH stipend send
             issues.append(GasIssue(
                 "fixed-gas-stipend", path, _line_of(text, m.start()),

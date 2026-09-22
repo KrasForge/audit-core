@@ -343,11 +343,11 @@ Counterexample:
 
 
 class TestRun:
-    def test_skip_tools_writes_harness_but_does_not_run(self, tmp_path):
+    def test_generate_only_writes_harness_but_does_not_run(self, tmp_path):
         repo = _repo(tmp_path)
-        res = hh.run_halmos(repo, skip_tools=True)
+        res = hh.run_halmos(repo, generate_only=True)
         assert res["available"] is False and res["ran"] is False
-        assert res["skippedReason"] == "skipped (--skip-tools)"
+        assert res["skippedReason"] == "prepared only; execution not requested"
         assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
 
     def test_graceful_without_halmos(self, tmp_path, monkeypatch):
@@ -455,14 +455,14 @@ class TestRun:
         live = repo / "test" / "audit-core" / "HalmosChecks.t.sol"
         live.parent.mkdir(parents=True, exist_ok=True)
         live.write_text("// stale\n")
-        hh.run_halmos(repo, skip_tools=True)
+        hh.run_halmos(repo, generate_only=True)
         assert not live.exists()
 
     def test_remapping_alone_counts_as_resolvable(self, tmp_path):
         repo = _repo(tmp_path, cheatcodes=False)
         (repo / "remappings.txt").write_text(
             "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
-        hh.run_halmos(repo, skip_tools=True)
+        hh.run_halmos(repo, generate_only=True)
         assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
 
     def test_sibling_interface_methods_are_not_driven(self, tmp_path):
@@ -477,7 +477,7 @@ class TestRun:
             "pragma solidity ^0.8.13;\n"
             "interface IOracle { function pokeOracle(uint256 p) external; }\n"
             "contract Vault { function deposit(uint256 a) external {} }\n")
-        hh.run_halmos(repo, skip_tools=True)
+        hh.run_halmos(repo, generate_only=True)
         harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
         assert "target.deposit(" in harness
         assert "pokeOracle" not in harness
@@ -520,7 +520,7 @@ class TestRun:
             "    constructor(address admin) {}\n"
             "    function deposit(uint256 assets) external returns (uint256) {}\n"
             "}\n")
-        hh.run_halmos(repo, skip_tools=True)
+        hh.run_halmos(repo, generate_only=True)
         harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
         assert "target = new Vault(address(this));" in harness
         assert "new Vault()" not in harness
@@ -552,7 +552,7 @@ def test_cli_folds_violation_into_test_results(tmp_path, monkeypatch):
     assert any(p["property"] == "check_supply" for p in tr["provenProperties"])
 
 
-def test_cli_skip_tools_writes_harness(tmp_path, monkeypatch):
+def test_cli_skip_tools_does_not_write_harness(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     out = tmp_path / "out"
     _with_invariants(out)
@@ -562,7 +562,7 @@ def test_cli_skip_tools_writes_harness(tmp_path, monkeypatch):
          "--output-dir", str(out), "--skip-tools"],
     )
     main()
-    assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
+    assert not (repo / "test" / "audit-core" / "HalmosChecks.t.sol").exists()
 
 
 def test_mcp_tool_folds_results(tmp_path, monkeypatch):

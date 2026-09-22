@@ -1,0 +1,167 @@
+........................................................................ [ 24%]
+...................................................s.............F...... [ 48%]
+........................................................................ [ 72%]
+.....................................FF...F.....F.F..................... [ 97%]
+........                                                                 [100%]
+=================================== FAILURES ===================================
+______ test_profitability_summary_reports_gas_source_distinct_from_price _______
+
+    def test_profitability_summary_reports_gas_source_distinct_from_price():
+        # #1783: the summary must report the gas figure's OWN source, not the price
+        # source. With price_source != gas_source, both are surfaced distinctly and
+        # the legacy `source` alias still carries the price provenance (back-compat).
+        scope = {"target": {"tvl": "$10M"}}  # no scope gasPrice → gas from live_prices
+        live_prices = {
+            "eth_price_usd": 2500.0,
+            "gas_price_gwei": 42.0,
+            "source": "coingecko",       # price source (legacy alias)
+            "price_source": "coingecko",
+            "gas_source": "etherscan",   # gas figure's own source — different
+        }
+        report = calculate_attack_profitability(
+            EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, scope, live_prices=live_prices)
+        assert "Price source: coingecko" in report.notes
+>       assert "gas source: etherscan" in report.notes  # gas provenance, not price
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: assert 'gas source: etherscan' in 'Price source: coingecko. Reference ETH quote=$2500; per-row denomination applies. gas=unknown (gas source: unknown chain gas price). Extractable value assumes attacker captures stated percentage of TVL.'
+E        +  where 'Price source: coingecko. Reference ETH quote=$2500; per-row denomination applies. gas=unknown (gas source: unknown chain gas price). Extractable value assumes attacker captures stated percentage of TVL.' = AttackProfitabilityReport(results=[AttackProfitabilityResult(candidateId='CAND-001', title='Steal funds via flash loan...=unknown (gas source: unknown chain gas price). Extractable value assumes attacker captures stated percentage of TVL.').notes
+
+tests/test_economic_modeling.py:1128: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[6D] 6D.1 attack profitability calculator
+[6D] profitability assessed for 3 candidates
+____________________ test_reexecute_poc_exploit_still_works ____________________
+
+    def test_reexecute_poc_exploit_still_works() -> None:
+        poc = {"command": "forge test --match-test testExploit"}
+        with patch(
+            "audit_core.phases.p9_remediation.automated_remediation.which",
+            return_value=True,
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.run",
+            return_value=_result(0),
+        ):
+>           assert reexecute_poc(Path("/tmp"), poc) == "exploit-still-works"
+E           AssertionError: assert 'not-runnable' == 'exploit-still-works'
+E             
+E             - exploit-still-works
+E             + not-runnable
+
+tests/test_remediation_expansion.py:42: AssertionError
+____________________ test_reexecute_poc_exploit_neutralised ____________________
+
+    def test_reexecute_poc_exploit_neutralised() -> None:
+        poc = {"command": "forge test --match-test testExploit"}
+        with patch(
+            "audit_core.phases.p9_remediation.automated_remediation.which",
+            return_value=True,
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.run",
+            return_value=_result(1),
+        ):
+>           assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+E           AssertionError: assert 'not-runnable' == 'exploit-neutralised'
+E             
+E             - exploit-neutralised
+E             + not-runnable
+
+tests/test_remediation_expansion.py:54: AssertionError
+_____________ test_reexecute_poc_genuine_revert_still_neutralised ______________
+
+    def test_reexecute_poc_genuine_revert_still_neutralised() -> None:
+        # A real assertion/revert (test ran, failed) is still neutralised.
+        poc = {"command": "forge test --match-test testExploit"}
+        with patch(
+            "audit_core.phases.p9_remediation.automated_remediation.which",
+            return_value=True,
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.run",
+            return_value=_result(1, stdout="[FAIL: revert: reentrancy guard] testExploit"),
+        ):
+>           assert reexecute_poc(Path("/tmp"), poc) == "exploit-neutralised"
+E           AssertionError: assert 'not-runnable' == 'exploit-neutralised'
+E             
+E             - exploit-neutralised
+E             + not-runnable
+
+tests/test_remediation_expansion.py:108: AssertionError
+____________________ test_verify_fixes_populates_poc_result ____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-ik/pytest-459/test_verify_fixes_populates_po0')
+
+    def test_verify_fixes_populates_poc_result(tmp_path: Path) -> None:
+        findings = {"findings": [{"id": "H-01", "title": "bug", "file": "src/V.sol"}]}
+        validated = {
+            "findings": [
+                {"id": "H-01", "poc": {"command": "forge test --match-test testExploit"}},
+            ],
+        }
+        with patch(
+            "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+            return_value=[{"hash": "abc", "message": "fix H-01"}],
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.which",
+            return_value=True,
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.run",
+            return_value=_result(1),
+        ):
+            fixes = verify_fixes(
+                tmp_path, findings, validated_findings=validated, skip_tools=False,
+            )
+>       assert fixes[0].pocResult == "exploit-neutralised"
+E       AssertionError: assert 'not-runnable' == 'exploit-neutralised'
+E         
+E         - exploit-neutralised
+E         + not-runnable
+
+tests/test_remediation_expansion.py:179: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[9A] verified 0/1 fixes
+________________ test_run_remediation_wires_validated_findings _________________
+
+tmp_path = PosixPath('/tmp/pytest-of-ik/pytest-459/test_run_remediation_wires_val0')
+
+    def test_run_remediation_wires_validated_findings(tmp_path: Path) -> None:
+        findings = {"findings": [{"id": "H-01", "title": "bug"}]}
+        validated = {
+            "findings": [{"id": "H-01", "poc": {"command": "forge test"}}],
+        }
+        with patch(
+            "audit_core.phases.p9_remediation.automated_remediation._collect_fix_commits",
+            return_value=[{"hash": "abc", "message": "fix H-01"}],
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.which",
+            return_value=True,
+        ), patch(
+            "audit_core.phases.p9_remediation.automated_remediation.run",
+            return_value=_result(0),
+        ):
+            result = run_automated_remediation(
+                tmp_path, findings, validated_findings=validated, skip_tools=False,
+            )
+>       assert result.fixes[0].pocResult == "exploit-still-works"
+E       AssertionError: assert 'not-runnable' == 'exploit-still-works'
+E         
+E         - exploit-still-works
+E         + not-runnable
+
+tests/test_remediation_expansion.py:213: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[9A] starting automated remediation verification
+[9A] verified 0/1 fixes
+[9A] deployment verification SKIPPED: no deployment was described (no addresses, no commit, no RPC), so nothing about the deployed bytecode, proxy wiring, initializer or parameters was checked. This is 'nothing to check', not 'the checks failed'. Supply a deployment-info file to check a live deployment
+[9A] operational readiness assessed over the in-scope sources (0 hit, 0 vendored/generated file(s) excluded)
+[9A] recorded 1 bug pattern(s) from finding titles, 0 invariant templates
+[9A] scanner health: validated-findings.json records 1 confirmation(s) and no rejections at all, so a false-positive rate cannot be derived from it. Run triage-output for the p3 detector precision rather than reading 0% here
+[9A] 9A.6 built a 1-entry fix order from the finding set
+[9A] 9A.7 storage-layout diff: skipped -- no storage-layout baseline was captured at the audited commit, so there is nothing to diff against. An absent diff here is 'not checked', not 'layout unchanged'
+[9A] done
+=========================== short test summary info ============================
+FAILED tests/test_economic_modeling.py::test_profitability_summary_reports_gas_source_distinct_from_price
+FAILED tests/test_remediation_expansion.py::test_reexecute_poc_exploit_still_works
+FAILED tests/test_remediation_expansion.py::test_reexecute_poc_exploit_neutralised
+FAILED tests/test_remediation_expansion.py::test_reexecute_poc_genuine_revert_still_neutralised
+FAILED tests/test_remediation_expansion.py::test_verify_fixes_populates_poc_result
+FAILED tests/test_remediation_expansion.py::test_run_remediation_wires_validated_findings
+6 failed, 289 passed, 1 skipped in 14.97s

@@ -1218,6 +1218,38 @@ _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
+#: ``solc = "0.8.30"`` / ``solc_version = "0.8.30"`` in a foundry.toml.
+_SOLC_PIN_RE = r'(?m)^\s*solc(?:_version)?\s*=\s*["\']([^"\']+)["\']'
+
+#: ``version: "0.8.30"`` in a hardhat.config compilers entry.
+_HH_SOLC_VERSION_RE = r"""version\s*:\s*["\'](\d+\.\d+\.\d+)["\']"""
+
+
+def _evm_version_across_roots(repo: Path) -> str:
+    """The EVM version the target compiles for, over EVERY build root. (#3744)
+
+    ``_chain_checks`` asked ``<repo>/foundry.toml`` and
+    ``<repo>/artifacts/build-info`` and nothing else. On a workspace of sibling
+    projects neither path exists, so ``chainChecks.evmVersion`` was the empty
+    string for a target where all three members pin one explicitly — and an
+    unset field routes every transient-storage / PUSH0 check to N/A, which is
+    the opposite of what an explicit ``cancun`` pin means.
+
+    Reduced with :func:`_newest_evm_version`, the same rule this module already
+    applies across a multi-compiler Hardhat project's build-info files. Newest
+    wins because the field gates *capability* questions: a workspace where one
+    member targets cancun does have TSTORE in play.
+    """
+    from audit_core.build_roots import build_roots
+
+    found: list[str] = []
+    for root in build_roots(repo):
+        ver = _foundry_evm_version(root) or _hardhat_evm_version(root)
+        if ver:
+            found.append(ver)
+    return _newest_evm_version(found)
+
+
 def _declared_compiler_versions(repo: Path, scope: dict) -> list[str]:
     """Compiler versions declared by config/pragmas — without building anything.
 
@@ -1234,26 +1266,37 @@ def _declared_compiler_versions(repo: Path, scope: dict) -> list[str]:
         if m and m.group(0) not in versions:
             versions.append(m.group(0))
 
-    toml = repo / "foundry.toml"
-    if toml.is_file():
+    # Every build root's config, not `<repo>/foundry.toml` alone. A workspace
+    # whose members each pin a solc version reported NO declared compiler at
+    # all, so `push0Risk` had no version to reason about and could not fire.
+    # (#3744)
+    from audit_core.build_roots import build_roots
+
+    roots = build_roots(repo)
+
+    for root in roots:
+        toml = root / "foundry.toml"
+        if not toml.is_file():
+            continue
         try:
             text = toml.read_text(errors="replace")
         except OSError:
-            text = ""
-        for m in re.finditer(r'(?m)^\s*solc(?:_version)?\s*=\s*["\']([^"\']+)["\']',
-                             text):
+            continue
+        for m in re.finditer(_SOLC_PIN_RE, text):
             _add(m.group(1))
 
-    for ext in ("js", "ts", "cjs", "mjs"):
-        cfg = repo / f"hardhat.config.{ext}"
-        if not cfg.is_file():
-            continue
-        try:
-            text = cfg.read_text(errors="replace")
-        except OSError:
-            continue
-        for m in re.finditer(r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text):
-            _add(m.group(1))
+    for root in roots:
+        for ext in ("js", "ts", "cjs", "mjs"):
+            cfg = root / f"hardhat.config.{ext}"
+            if not cfg.is_file():
+                continue
+            try:
+                text = cfg.read_text(errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(_HH_SOLC_VERSION_RE, text):
+                _add(m.group(1))
+
 
     # Fall back to the in-scope sources' own pragmas — the common case, since a
     # repo that does not pin `evm_version` or `solc_version` still declares a
@@ -1340,12 +1383,20 @@ def _evm_source_files(repo: Path, scope: dict) -> list[Path]:
             if _within(cand, repo) and cand.is_file():
                 out.append(cand)
         return out
+    # Every build root's source directories, not `<repo>/src` alone: on a
+    # workspace of sibling projects this returned no files, so the pragma
+    # fallback in `_declared_compiler_versions` had nothing to read and the
+    # hardcoded-address / gas scan below ran over an empty list and reported
+    # clean. (#3744)
+    from audit_core.build_roots import build_roots
+
     files: list[Path] = []
-    for d in ("src", "contracts", "solidity", "protocol"):
-        sub = repo / d
-        if sub.is_dir():
-            files.extend(sorted(sub.rglob("*.sol")))
-    return files
+    for root in build_roots(repo):
+        for d in ("src", "contracts", "solidity", "protocol"):
+            sub = root / d
+            if sub.is_dir():
+                files.extend(sub.rglob("*.sol"))
+    return sorted(set(files))
 
 
 def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
@@ -1364,7 +1415,7 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
     # foundry.toml first (an explicit pin on the framework that owns the build),
     # then the Hardhat project's own configured/built evmVersion — which used to
     # have no reader at all, leaving the field empty on every Hardhat target.
-    cc.evmVersion = _foundry_evm_version(repo) or _hardhat_evm_version(repo)
+    cc.evmVersion = _evm_version_across_roots(repo)
 
     # Declared (not built) compiler versions, so the PUSH0 verdict below works
     # on a default run where the untrusted-build block never executes. (#2764)

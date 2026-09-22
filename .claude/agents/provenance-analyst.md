@@ -1,6 +1,6 @@
 ---
 name: provenance-analyst
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 0 provenance & supply-chain specialist. Use to verify commit integrity, dependency pinning, build reproducibility, and deployed-bytecode match — establishing how far the audited source can be trusted.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__record_tool_defect

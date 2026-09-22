@@ -14,6 +14,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
+from audit_core.build_roots import foundry_out_dirs
 from audit_core.models import (
     CandidateInterface,
     DetectedSelector,
@@ -525,12 +526,15 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
     built with ``forge build --build-info`` (standard for verification/CI) the
     phase read a ~200 MB blob into a dict and could be OOM-killed on a
     memory-capped runner. (#3082)
+
+    Every build root's ``out/`` is searched, not ``<repo>/out`` alone. A
+    workspace of sibling Foundry projects has no ``out/`` at the repo root, so
+    the old probe returned ``[]`` and the phase reported zero selectors for a
+    target with 40 in-scope contracts — which reads downstream as a contract
+    with no external surface, not as a search that opened nothing. (#3744)
     """
-    out_dir = repo / "out"
-    if not out_dir.is_dir():
-        return []
     artifacts = []
-    for p in out_dir.rglob("*.json"):
+    for p in _foundry_artifact_paths(repo):
         if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
             continue
         if "build-info" in p.parts:
@@ -542,7 +546,12 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
         except OSError:
             continue
         artifacts.append(p)
-    return sorted(artifacts)
+    return sorted(set(artifacts))
+
+
+def _foundry_artifact_paths(repo: Path) -> list[Path]:
+    """Every ``*.json`` under every build root's ``out/``. (#3744)"""
+    return [p for base in foundry_out_dirs(repo) for p in base.rglob("*.json")]
 
 
 def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:

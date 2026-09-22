@@ -149,3 +149,120 @@ class TestScanFindings:
         }
         """
         assert scan_findings([("C.sol", src)]) == []
+
+
+class TestCastReceiverAndNamedArguments:
+    """#3702 -- two ordinary Solidity surface forms this pass could not see, each
+    of which suppressed the finding on its own.
+
+    The receiver was matched as an identifier chain, which cannot span the paren
+    group of a cast (``IERC20(address(uint160(uint256(t))))``), and a named
+    argument list (``transfer({to: to, amount: amount})``) counted as one
+    positional argument and so failed the ERC20 arity check. A contract using
+    both -- the idiomatic way to call a token held as ``bytes32`` -- reported a
+    clean unchecked-transfer result while discarding two return bools on its main
+    value paths.
+    """
+
+    def test_cast_receiver_positional_args(self):
+        assert _shapes("f() { IERC20(address(t)).transfer(to, amount); }") == {
+            "unchecked-erc20-transfer"}
+
+    def test_identifier_receiver_named_args(self):
+        assert _shapes("f() { token.transfer({ to: to, amount: amount }); }") == {
+            "unchecked-erc20-transfer"}
+
+    def test_cast_receiver_named_args(self):
+        src = ("f() { IERC20Upgradeable(address(uint160(uint256(tokenAddress))))"
+               ".transfer({ to: to, amount: amount }); }")
+        assert _shapes(src) == {"unchecked-erc20-transfer"}
+
+    def test_cast_receiver_named_args_transfer_from(self):
+        src = ("f() { IERC20Upgradeable(address(uint160(uint256(t))))"
+               ".transferFrom({ from: a, to: b, amount: c }); }")
+        assert _shapes(src) == {"unchecked-erc20-transfer"}
+
+    def test_call_expression_receiver(self):
+        assert _shapes("f() { getToken(id).transfer(to, amount); }") == {
+            "unchecked-erc20-transfer"}
+
+    def test_cast_receiver_approve(self):
+        assert _shapes("f() { IERC20(t).approve(spender, amount); }") == {
+            "unchecked-erc20-approve"}
+
+
+class TestCastReceiverStillDiscriminates:
+    """The did-you-loosen-it guard for #3702. Admitting cast receivers and named
+    arguments must not turn this into a substring match: the safe wrappers, the
+    ETH send, the consumed-boolean forms and ERC721 must all still be excluded.
+    """
+
+    def test_safe_wrapper_never_reported(self):
+        assert _shapes(
+            "f() { IERC20Upgradeable(address(uint160(uint256(t))))"
+            ".safeTransfer({ to: to, value: amount }); }") == set()
+        assert _shapes("f() { IERC20(t).safeTransferFrom(a, b, c); }") == set()
+
+    def test_raw_and_wrapped_in_one_body_reports_only_the_raw_arm(self):
+        # The shape the target ships: a ``useTransfer`` bool picking between a raw
+        # call and a SafeERC20 call in the two arms of one if/else. Only the raw
+        # arm is a finding, and the wrapper in the sibling arm must not suppress
+        # it nor be reported alongside it.
+        src = (
+            "function _exec(bool useTransfer, bytes32 t, address to, uint256 amount) private {\n"
+            "    if (useTransfer) {\n"
+            "        IERC20Upgradeable(address(uint160(uint256(t)))).transfer("
+            "{ to: to, amount: amount });\n"   # line 3 -- the finding
+            "    } else {\n"
+            "        IERC20Upgradeable(address(uint160(uint256(t)))).safeTransfer("
+            "{ to: to, value: amount });\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = find_erc20_issues([("C.sol", src)])
+        assert [(i.shape, i.line) for i in issues] == [
+            ("unchecked-erc20-transfer", 3)]
+
+    def test_eth_send_with_cast_receiver_not_reported(self):
+        # The arity check is what excludes ETH sends now that the receiver may
+        # hold a paren group; ``payable(x).transfer(v)`` takes one argument.
+        assert _shapes("f() { payable(msg.sender).transfer(amount); }") == set()
+        assert _shapes("f() { recipient.transfer(amount); }") == set()
+
+    def test_consumed_boolean_not_reported(self):
+        assert _shapes("f() { require(IERC20(t).transfer(to, amount)); }") == set()
+        assert _shapes(
+            'f() { require(IERC20(t).transfer({to: a, amount: b}), "x"); }') == set()
+        assert _shapes("f() { bool ok = IERC20(t).transfer(to, amount); }") == set()
+        assert _shapes("f() { if (!IERC20(t).transfer(to, amount)) revert(); }") == set()
+        assert _shapes("f() { return IERC20(t).transfer(to, amount); }") == set()
+
+    def test_multiline_require_wrapper_not_reported(self):
+        # The old whole-statement regex started at a line boundary and ran its
+        # lazy argument match past the require's message argument to the closing
+        # ``;``, reporting a require-guarded transfer as unchecked. The snippet it
+        # produced ended ``, );``, which is not a statement.
+        src = (
+            "function deposit(uint256 _amount) external {\n"
+            "  require(\n"
+            "    underlying.transferFrom(msg.sender, address(this), _amount),\n"
+            '    "Must receive tokens"\n'
+            "  );\n"
+            "}\n"
+        )
+        assert find_erc20_issues([("C.sol", src)]) == []
+
+    def test_erc721_named_arguments_not_reported_as_erc20(self):
+        # ERC721 transferFrom returns void, so it carries no unchecked-return
+        # concern. The token-id discriminator has to recognise the named form
+        # (``{..., tokenId: id}``) as well as the positional tail (``, tokenId)``).
+        assert _shapes(
+            "f() { nft.transferFrom({from: a, to: b, tokenId: id}); }") == set()
+        assert _shapes("f() { IERC721(nft).transferFrom(a, b, tokenId); }") == set()
+        assert _shapes("f() { nft.transferFrom(a, b, tokenId); }") == set()
+
+    def test_named_group_is_not_confused_with_a_struct_literal(self):
+        # ``S({a: 1, b: 2})`` is one positional argument, not two named ones:
+        # Solidity's brace literal always carries its type, so only an argument
+        # list that IS a brace group is the named-argument form.
+        assert _shapes("f() { pool.transfer(S({a: 1, b: 2})); }") == set()

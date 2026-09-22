@@ -7,6 +7,7 @@ from audit_core.autofix import (
     RewriteRule,
     apply_rule,
     apply_rules,
+    declined_rewrites,
 )
 
 
@@ -60,3 +61,51 @@ class TestCustomRule:
         rule = RewriteRule("assert-to-require", "assert(:[c]);", "require(:[c]);")
         out, _ = apply_rule(rule, "assert(x > 0);")
         assert out == "require(x > 0);"
+
+
+class TestNamedArgumentCallSites:
+    """A hole must bind a whole argument, not a fragment of one. (#3907)
+
+    On the Whitechain bridge the applier emitted
+    `IERC20Upgradeable(...).safeTransfer({ to: to, amount: amount });` from a
+    `transfer({ to: to, amount: amount });` call site. Solidity requires a named
+    argument to match the callee's declaration, and OpenZeppelin's
+    `safeTransfer` declares that parameter `value`, so the emitted diff could
+    not compile. The comma inside the `{...}` was consumed as the rule's own
+    argument separator, so the holes bound `{ to: to` and `amount: amount }`.
+    """
+
+    def test_named_argument_transfer_is_not_rewritten(self):
+        rule = _rule("unsafe-to-safe-transfer")
+        src = "t.transfer({ to: to, amount: amount });"
+        out, rewrites = apply_rule(rule, src)
+        assert out == src
+        assert rewrites == []
+
+    def test_named_argument_transfer_from_is_not_rewritten(self):
+        # The sibling rule shares the mechanism; it was latent, not absent.
+        rule = _rule("unsafe-to-safe-transfer-from")
+        src = "t.transferFrom({ from: f, to: to, amount: amount });"
+        out, rewrites = apply_rule(rule, src)
+        assert out == src
+        assert rewrites == []
+
+    def test_the_refusal_is_reported_not_dropped(self):
+        rule = _rule("unsafe-to-safe-transfer")
+        declined = declined_rewrites(rule, "t.transfer({ to: to, amount: amount });")
+        assert [d.line for d in declined] == [1]
+        assert declined[0].rule_id == "unsafe-to-safe-transfer"
+
+    def test_a_positional_call_with_a_nested_call_still_fires(self):
+        # The guard must not cost the ordinary case: `address(this)` contains no
+        # comma, and `IERC20(t)` closes its own bracket.
+        rule = _rule("unsafe-to-safe-transfer-from")
+        out, rewrites = apply_rule(rule, "IERC20(t).transferFrom(address(this), to, amt);")
+        assert out == "IERC20(t).safeTransferFrom(address(this), to, amt);"
+        assert len(rewrites) == 1
+
+    def test_a_positional_call_still_fires(self):
+        rule = _rule("unsafe-to-safe-transfer")
+        out, rewrites = apply_rule(rule, "token.transfer(recipient, 100);")
+        assert out == "token.safeTransfer(recipient, 100);"
+        assert len(rewrites) == 1

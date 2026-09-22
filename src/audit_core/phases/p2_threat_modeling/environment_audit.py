@@ -886,7 +886,14 @@ _EXT_CALL_RE = re.compile(r"(\b\w+)\.(\w+)\s*\(")
 # Interface-cast external read: IOracle(feed).latestRoundData() /
 # IERC20(token).balanceOf(x) — the `)` before the dot means _EXT_CALL_RE can't
 # see it, yet this is the most common oracle/token read form. (#981)
-_EXT_CALL_CAST_RE = re.compile(r"\b(\w+)\s*\(\s*[^()]*\)\s*\.\s*(\w+)\s*\(")
+# The cast argument admits one level of nesting, because it is very often
+# itself a call: `IERC20(asset()).balanceOf(address(this))` is the canonical
+# ERC-4626 `totalAssets()` body. A flat `[^()]*` cannot cross the parens of
+# `asset()`, so the whole read was invisible and every 4626 vault's
+# donation-manipulable balance read went unreported while the same vault's
+# plain-identifier reads were found. (#3700)
+_EXT_CALL_CAST_RE = re.compile(
+    r"\b(\w+)\s*\(\s*(?:[^()]|\([^()]*\))*\)\s*\.\s*(\w+)\s*\(")
 
 _DEPENDENCY_METHODS: dict[str, str] = {
     # price-feed
@@ -976,11 +983,46 @@ _MULTIBLOCK_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 
+_FUNC_HEADER_RE = re.compile(r"\s*function\s+(\w+)")
+
+
+def _function_window(lines: list[str], line_idx: int, radius: int) -> str:
+    """The +/-*radius* line window around *line_idx*, clamped to its own function.
+
+    The radius alone reads across function boundaries, and a guard belonging to
+    a *neighbouring* function is not a guard on this call. On xCitreaToken the
+    unvalidated ``IERC20(asset()).balanceOf(address(this))`` in ``totalAssets``
+    sat 12 lines below the ``require(block.timestamp < ...)`` that closes the
+    unrelated ``previewCancelExit``, so the raw window found a validation
+    pattern and graded the donation-manipulable balance read ``low`` /
+    ``temporalWindow: validated`` — steering a review lane away from it. (#3702)
+
+    The clamp can only ever *shrink* the window, so it can only move a row from
+    ``low`` toward ``high``/``critical``: it cannot silence a finding, only stop
+    one being silenced. The start bound is the ``function`` header line
+    *inclusive*, because a recognised token can sit on the signature itself
+    (a staleness bound handed to a modifier, ``freshOracle(maxAge)``). The end
+    bound is the next
+    header, which is the same notion of "which function is this in" that
+    :func:`_extract_function_name` walks back to — the two must agree, or a row
+    is named for one function and graded on another's guards.
+    """
+    start = max(0, line_idx - radius)
+    end = min(len(lines), line_idx + radius + 1)
+    for i in range(line_idx, start - 1, -1):
+        if _FUNC_HEADER_RE.match(lines[i]):
+            start = i
+            break
+    for i in range(line_idx + 1, end):
+        if _FUNC_HEADER_RE.match(lines[i]):
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
 def _has_multiblock_protection(lines: list[str], line_idx: int) -> bool:
     """Whether a multi-block / staleness guard appears near the call site."""
-    start = max(0, line_idx - 15)
-    end = min(len(lines), line_idx + 16)
-    window = "\n".join(lines[start:end])
+    window = _function_window(lines, line_idx, 15)
     return any(p.search(window) for p in _MULTIBLOCK_PATTERNS)
 
 
@@ -1014,10 +1056,12 @@ def _extract_function_name(lines: list[str], line_idx: int) -> str:
 
 
 def _has_validation(lines: list[str], line_idx: int) -> bool:
-    """Check whether any validation pattern appears near the call site (±15 lines)."""
-    start = max(0, line_idx - 15)
-    end = min(len(lines), line_idx + 16)
-    window = "\n".join(lines[start:end])
+    """Check whether any validation pattern appears near the call site.
+
+    Window is +/-15 lines clamped to the enclosing function; see
+    :func:`_function_window` for why the clamp is load-bearing (#3702).
+    """
+    window = _function_window(lines, line_idx, 15)
     return any(p.search(window) for p in _VALIDATION_PATTERNS)
 
 

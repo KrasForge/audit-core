@@ -1,6 +1,6 @@
 ---
 name: add-pack
-description: Use when adding a new non-EVM ecosystem / language pack (Rust/Move/Cairo/Sway/Aiken/FunC/…) to audit-core — the `src/audit_core/<pack>/` module layout, the single `register(subparsers)` that adds `<pack>-*` subcommands, the graceful-degradation tool wrappers, and the `pack_bridge` that folds `<pack>-detect` findings into the shared p7–p10 severity → report → remediate → monitor pipeline.
+description: Use when adding a new non-EVM ecosystem / language pack (Rust/Move/Cairo/Sway/Aiken/FunC/…) to audit-core — the pack module layout under `src/audit_core`, the single `register(subparsers)` that adds pack-prefixed subcommands, the graceful-degradation tool wrappers, and the `pack_bridge` that folds pack detector findings into the shared p7–p10 severity → report → remediate → monitor pipeline.
 ---
 
 # Add an ecosystem pack

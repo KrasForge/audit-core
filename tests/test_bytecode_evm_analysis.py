@@ -17,9 +17,12 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _build_notes,
     _clean_hex,
     _code_hex,
+    _codecopy_source_offset,
     _collect_bytecodes,
+    _data_section_offset,
     _disassemble_opcodes,
     _extract_dispatcher_selectors,
+    _instruction_stream,
     _looks_like_cbor_metadata,
     _opcode_name,
     _parse_ethersolve_output,
@@ -34,6 +37,7 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     find_dead_code_in_custody,
     run_bytecode_evm_analysis,
     run_bytecode_upgrade_diff,
+    run_create2_metamorphic_scan,
     run_dispatcher_topology_analysis,
     run_ethersolve,
     run_function_gas_analysis,
@@ -87,6 +91,124 @@ class TestCodeHex:
 
     def test_strips_0x_prefix(self):
         assert _code_hex("0x6001") == "6001"
+
+
+# ── trailing data section (#3702) ─────────────────────────────────────────
+
+#: A 32-byte "keccak constant" data word. Every byte is outside the PUSH range
+#: (0x60..0x7f), so a linear walk decodes each one as a standalone opcode — which
+#: is exactly why an unstripped data section fabricates opcodes. The first six
+#: are TLOAD, TSTORE, CREATE2, SELFDESTRUCT, CALLCODE and CREATE.
+_DATA_WORD = bytes([0x5c, 0x5d, 0xf5, 0xff, 0xf2, 0xf0] + [0x01] * 26)
+
+#: A CBOR metadata footer `_looks_like_cbor_metadata` accepts: an 0xa1 map header
+#: plus filler, then the 2-byte big-endian length of that region.
+_CBOR_FOOTER = bytes([0xa1] + [0x42] * 10) + b"\x00\x0b"
+
+
+def _runtime_with_data_section() -> str:
+    """Runtime bytecode shaped like solc 0.8.17 output: code, data, CBOR footer.
+
+    The code copies the data word with ``CODECOPY``, which is the only way a data
+    section is ever reached, and ends with ``INVALID`` — solc's separator before
+    the data.
+    """
+    code = bytes([
+        0x60, 0x20,        # PUSH1 32     (length)
+        0x61, 0x00, 0x0e,  # PUSH2 14     (offset — the data section)
+        0x60, 0x00,        # PUSH1 0      (destOffset)
+        0x39,              # CODECOPY
+        0x60, 0x00,        # PUSH1 0
+        0x60, 0x20,        # PUSH1 32
+        0xf3,              # RETURN
+        0xfe,              # INVALID
+    ])
+    assert len(code) == 14
+    return (code + _DATA_WORD + _CBOR_FOOTER).hex()
+
+
+class TestDataSectionOffset:
+    """solc's ``.data`` sub-objects are not code and must not be disassembled."""
+
+    def test_offset_found_after_terminator(self):
+        # `_data_section_offset` runs on footer-stripped bytecode, as `_code_hex`
+        # feeds it, so build that input directly.
+        code_and_data = bytes.fromhex(
+            _strip_metadata(_runtime_with_data_section()))
+        assert _data_section_offset(code_and_data) == 14
+
+    def test_codecopy_offset_operand_not_length(self):
+        # `PUSH2 <length> DUP1 PUSH2 <offset> DUP4 CODECOPY` is how solc copies an
+        # embedded creation-code object. The length is the larger number and is
+        # pushed first; picking it instead of the offset truncates the contract.
+        code = bytes([
+            0x5b,              # JUMPDEST
+            0x61, 0x48, 0xbe,  # PUSH2 18622  (length)
+            0x80,              # DUP1
+            0x61, 0x00, 0xc0,  # PUSH2 192    (offset)
+            0x83,              # DUP4
+            0x39,              # CODECOPY
+        ])
+        stream = _instruction_stream(code)
+        idx = next(i for i, (_o, op, _v) in enumerate(stream) if op == 0x39)
+        assert _codecopy_source_offset(stream, idx) == 192
+
+    def test_computed_offset_is_not_guessed(self):
+        # ADD produces the offset, so no literal is recoverable → decline.
+        code = bytes([0x60, 0x01, 0x60, 0x02, 0x01, 0x60, 0x00, 0x39])
+        stream = _instruction_stream(code)
+        idx = next(i for i, (_o, op, _v) in enumerate(stream) if op == 0x39)
+        assert _codecopy_source_offset(stream, idx) is None
+
+    def test_no_codecopy_means_no_data_section(self):
+        # Plain code with no CODECOPY: nothing is stripped.
+        assert _data_section_offset(bytes([0x60, 0x01, 0x60, 0x01, 0x55, 0x00])) is None
+
+    def test_code_hex_cuts_data_and_footer(self):
+        code_hex = _code_hex(_runtime_with_data_section())
+        assert len(bytes.fromhex(code_hex)) == 14
+        assert code_hex.endswith("fe")
+
+
+class TestDataSectionOpcodeFabrication:
+    """A data section must not fabricate opcodes the contract cannot execute.
+
+    Regression for #3702. ``create2-metamorphic`` reported CREATE2+SELFDESTRUCT
+    and ``transient-storage`` reported ``TLOAD`` on DeltaPrime's solc 0.8.17
+    artifacts, whose source contains none of those and whose compiler cannot even
+    emit ``TLOAD`` — EIP-1153 support landed in solc 0.8.24. Every one of those
+    "opcodes" was a byte of a trailing keccak-constant data object.
+    """
+
+    def test_no_phantom_opcodes_in_disassembly(self):
+        opcodes = _disassemble_opcodes(_code_hex(_runtime_with_data_section()))
+        for op in (0x5c, 0x5d, 0xf5, 0xff, 0xf2, 0xf0):
+            assert op not in opcodes
+
+    def test_transient_storage_reports_nothing(self, tmp_path: Path):
+        targets = [{"label": "T", "bytecode": _runtime_with_data_section()}]
+        result = run_transient_storage_analysis(targets, tmp_path, output_dir=tmp_path)
+        assert result.findings == []
+
+    def test_create2_metamorphic_reports_nothing(self, tmp_path: Path):
+        targets = [{"label": "T", "bytecode": _runtime_with_data_section()}]
+        result = run_create2_metamorphic_scan(targets, tmp_path, output_dir=tmp_path)
+        assert result.findings == []
+
+    def test_real_opcodes_in_code_still_reported(self, tmp_path: Path):
+        # The cut must not silence a contract that genuinely selfdestructs: same
+        # data section, but SELFDESTRUCT now sits in the code half.
+        code = bytes([
+            0x60, 0x20, 0x61, 0x00, 0x0e, 0x60, 0x00, 0x39,
+            0x60, 0x00, 0x60, 0x20, 0xff,  # SELFDESTRUCT instead of RETURN
+            0xfe,
+        ])
+        targets = [{
+            "label": "T",
+            "bytecode": (code + _DATA_WORD + _CBOR_FOOTER).hex(),
+        }]
+        result = run_create2_metamorphic_scan(targets, tmp_path, output_dir=tmp_path)
+        assert [f.detector for f in result.findings] == ["selfdestruct-present"]
 
 
 # ── _collect_bytecodes ────────────────────────────────────────────────────
@@ -178,6 +300,83 @@ class TestCollectBytecodes:
         _write(tmp_path / "out" / "V.json", json.dumps(artifact))
         result = _collect_bytecodes(tmp_path, scope, {})
         assert len(result) == 2
+
+
+# ── per-root artefact paths are repo-anchored (#3778) ──────────────────────
+
+
+def _foundry_root(root: Path, contract: str, *, rel: str, code: str) -> None:
+    """One Foundry project root: a source, and the artefact built from it.
+
+    The artefact names its source the way ``forge`` does — against the ROOT
+    (``src/Bridge.sol``), which is what makes two roots' findings collide.
+    """
+    (root / "foundry.toml").parent.mkdir(parents=True, exist_ok=True)
+    (root / "foundry.toml").write_text("[profile.default]\n")
+    _write(root / rel, f"pragma solidity ^0.8.0;\ncontract {contract} {{}}\n")
+    _write(
+        root / "out" / f"{contract}.sol" / f"{contract}.json",
+        json.dumps({
+            "deployedBytecode": {"object": code},
+            "metadata": {
+                "settings": {"compilationTarget": {rel: contract}},
+            },
+        }),
+    )
+
+
+class TestArtefactPathsAreRepoAnchored:
+    """A build root one level down reports its sources against ITSELF. (#3778)
+
+    ``system-contracts/out/Bridge.sol/Bridge.json`` carries
+    ``compilationTarget: {"src/Bridge.sol": …}``, and a workspace with three
+    roots has three different ``src/``. Left unanchored, the path resolves to no
+    file, the ``token-bridge/lib/`` entry in ``scope.outOfScope`` cannot match
+    it, and the same file enters p4's queue under two names.
+    """
+
+    def test_each_root_keeps_its_own_source_path(self, tmp_path: Path):
+        _foundry_root(
+            tmp_path / "system-contracts", "Bridge",
+            rel="src/Bridge.sol", code="0x608060405234801561001057600080fd",
+        )
+        _foundry_root(
+            tmp_path / "token-bridge", "Vault",
+            rel="src/Vault.sol", code="0x608060405234801561001057600080fe",
+        )
+        paths = sorted(
+            t["path"] for t in _collect_bytecodes(tmp_path, {}, {},
+                                                  skip_tools=True)
+        )
+        assert paths == [
+            "system-contracts/src/Bridge.sol",
+            "token-bridge/src/Vault.sol",
+        ]
+
+    def test_two_roots_holding_the_same_relative_path_stay_distinct(
+        self, tmp_path: Path,
+    ):
+        # The collision that makes an unanchored path unresolvable rather than
+        # merely ugly: `src/Token.sol` names a DIFFERENT file in each root.
+        for root in ("a", "b"):
+            _foundry_root(
+                tmp_path / root, "Token",
+                rel="src/Token.sol",
+                code="0x60806040523480156100105760" + ("00" if root == "a" else "01"),
+            )
+        paths = {
+            t["path"] for t in _collect_bytecodes(tmp_path, {}, {},
+                                                  skip_tools=True)
+        }
+        assert paths == {"a/src/Token.sol", "b/src/Token.sol"}
+
+    def test_a_single_root_repo_is_unchanged(self, tmp_path: Path):
+        _foundry_root(
+            tmp_path, "Bridge",
+            rel="src/Bridge.sol", code="0x608060405234801561001057600080fd",
+        )
+        targets = _collect_bytecodes(tmp_path, {}, {}, skip_tools=True)
+        assert [t["path"] for t in targets] == ["src/Bridge.sol"]
 
 
 # ── heimdall parser ────────────────────────────────────────────────────────

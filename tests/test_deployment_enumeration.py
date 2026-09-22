@@ -130,7 +130,7 @@ def test_factory_children_extracted_from_logs(tmp_path, monkeypatch):
     factory_addr = "0x6666666666666666666666666666666666666666"
     factories = [FactoryEntry(
         address=factory_addr, chain="ethereum",
-        childEvent="InstanceDeployed(address)")]
+        childEvent="InstanceDeployed(address)", createsVia="clone")]
 
     logs = (
         "- address: " + factory_addr + "\n"
@@ -152,6 +152,10 @@ def test_factory_children_extracted_from_logs(tmp_path, monkeypatch):
             return _Proc(stdout="1")            # rpc reachable
         if cmd[1] == "logs":
             return _Proc(stdout=logs)
+        # Every candidate child is now code-verified before it is reported, so
+        # the fake has to answer `cast code` for the two real children. (#3702)
+        if cmd[1] == "code" and cmd[2] in (_A_CHILD1, _A_CHILD2):
+            return _Proc(stdout="0x6080604052")
         return _Proc(stdout="", returncode=1)   # no proxy/beacon/diamond
 
     monkeypatch.setattr(mod, "which", lambda name: True)
@@ -564,6 +568,10 @@ def test_factory_children_enumerated_through_run_deployment_set(
             return _Proc(stdout="1")
         if cmd[1] == "logs":
             return _Proc(stdout=logs)
+        # A candidate is only reported as a child once it is shown to hold
+        # code, so the fake answers `cast code` for the two clones. (#3702)
+        if cmd[1] == "code" and cmd[2] in (_A_CHILD1, _A_CHILD2):
+            return _Proc(stdout="0x363d3d37363d3d3d363d73")
         return _Proc(stdout="", returncode=1)
 
     monkeypatch.setattr(mod, "which", lambda name: True)
@@ -599,6 +607,144 @@ def test_unjoined_factory_records_that_step4_did_not_run(tmp_path, monkeypatch):
         tmp_path, {"chains": []}, rpc="https://eth.example")
     assert dset.factories[0].childCount == -1
     assert any("child enumeration" in u for u in dset.unresolved)
+
+
+#: A registry that DEPLOYS NOTHING but whose `createOrder` matches the factory
+#: hint, and which declares no child-creation event — the BOB Gateway offramp
+#: shape. Its "children" are struct records in a mapping. (#3831)
+_NON_FACTORY_SRC = (
+    "contract Registry {\n"
+    "  struct Order { address owner; uint256 amount; }\n"
+    "  mapping(uint256 => Order) public orders;\n"
+    "  uint256 public nextOrderId;\n"
+    "  function createOrder(address orderOwner, uint256 amount) external {\n"
+    "    orders[nextOrderId++] = Order(orderOwner, amount);\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def test_unkeyed_log_dump_is_not_enumerated_as_children(tmp_path, monkeypatch):
+    # With no child-creation event to key on, the log query used to run
+    # UNFILTERED — so every left-padded address word in every log the address
+    # ever emitted (a sender, an order owner, a token) was reported as a
+    # `kind="clone"` child. On the BOB gateway registry that fabricated 473
+    # instances, the first of which was the registry's own `owner()`. Withhold
+    # instead: childCount stays -1 (unknown) and the gap is a note. (#3831)
+    registry_addr = "0x6666666666666666666666666666666666666666"
+    _write(tmp_path / "src" / "Registry.sol", _NON_FACTORY_SRC)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [
+            {"contractAddress": registry_addr, "contractName": "Registry"},
+        ],
+    })
+    # One OrderCreated log: uint256 id, address sender, address orderOwner,
+    # address token, uint256 amount — three address-shaped words, no child.
+    data = ("0x"
+            + "2a".rjust(64, "0")
+            + "0" * 24 + _A_CHILD1[2:]
+            + "0" * 24 + _A_CHILD2[2:]
+            + "0" * 24 + _A_BEACON[2:]
+            + "64".rjust(64, "0"))
+    logs = ("- address: " + registry_addr + "\n  data: " + data + "\n")
+    calls = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        calls.append(cmd)
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "logs":
+            return _Proc(stdout=logs)
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    dset = mod.run_deployment_set(
+        tmp_path, {"chains": []}, rpc="https://eth.example")
+
+    assert not any(c[1] == "logs" for c in calls)   # the unkeyed query is never sent
+    assert [c for c in dset.enumeratedChildren
+            if c.source == "onchain-factory"] == []
+    # And it is not named a factory in the first place: `function createOrder`
+    # is the vocabulary of an order book, not evidence of CREATE. Withholding
+    # the child set alone still left the registry listed under `factories[]`,
+    # which the Phase-1 hand-off reads as a deployment surface to map. (#3702)
+    assert dset.factories == []
+
+
+#: A REAL deployer — `new Surrogate(...)` is a CREATE site — that declares no
+#: creation event in its own file (BobStaking's shape: the events live in an
+#: interface). It is a factory, so #3702's narrowing does not filter it, and
+#: the unkeyed log dump was reachable through it. (#3831)
+_EVENTLESS_FACTORY_SRC = (
+    "contract Spawner {\n"
+    "  mapping(address => address) public surrogates;\n"
+    "  function spawn(address who) external returns (address s) {\n"
+    "    s = new Surrogate(who);\n"
+    "    surrogates[who] = s;\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def test_eventless_factory_withholds_instead_of_dumping_all_logs(
+        tmp_path, monkeypatch):
+    # The complement to the `cast code` verification (#3702): a counterparty
+    # that HOLDS code — a token, a router, the protocol's own Safe — passes
+    # that check and was still reported as an instance of this factory, because
+    # an unkeyed `cast logs --address <factory>` returns every log the address
+    # ever emitted and every address word in them was read as a created
+    # contract. Of the 473 BOB phantoms, 3 held code for exactly this reason.
+    # No creation event to key on means the step did not run. (#3831)
+    factory_addr = "0x6666666666666666666666666666666666666666"
+    _write(tmp_path / "src" / "Spawner.sol", _EVENTLESS_FACTORY_SRC)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [
+            {"contractAddress": factory_addr, "contractName": "Spawner"},
+        ],
+    })
+    logs = ("- address: " + factory_addr + "\n  data: 0x"
+            + "0" * 24 + _A_CHILD1[2:] + "\n")
+    calls = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        calls.append(cmd)
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "logs":
+            return _Proc(stdout=logs)
+        if cmd[1] == "code":
+            return _Proc(stdout="0x6001600101")   # the counterparty HAS code
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    dset = mod.run_deployment_set(
+        tmp_path, {"chains": []}, rpc="https://eth.example")
+
+    assert dset.factories and dset.factories[0].address == factory_addr
+    assert not any(c[1] == "logs" for c in calls)
+    assert [c for c in dset.enumeratedChildren
+            if c.source == "onchain-factory"] == []
+    assert dset.factories[0].childCount == -1        # unknown, not zero
+    # dset.notes is the joined note string, not a list.
+    assert "no child-creation event" in dset.notes
+
+
+def test_enumerate_factory_children_returns_none_without_event(
+        tmp_path, monkeypatch):
+    # Unit-level companion: the withholding lives in the enumerator, so a
+    # future caller cannot reintroduce the unfiltered query. (#3831)
+    monkeypatch.setattr(mod, "run", lambda *a, **k: _Proc(stdout="", returncode=1))
+    assert mod._enumerate_factory_children(
+        "0x6666666666666666666666666666666666666666", "", "rpc", tmp_path) is None
+    assert mod._enumerate_factory_children(
+        "0x6666666666666666666666666666666666666666", "InstanceDeployed",
+        "rpc", tmp_path) is None
 
 
 def test_broadcast_same_address_two_chains_kept(tmp_path):
@@ -701,6 +847,58 @@ def test_absent_cast_with_rpc_is_not_reported_as_probed(tmp_path, monkeypatch):
     assert dset.onchainProbed is False
     assert "cast not installed" in dset.notes
     assert any("classify" in u for u in dset.unresolved)
+
+
+def test_probe_uses_each_instances_chain_rpc(tmp_path, monkeypatch):
+    insts = [
+        ContractInstance(address=_A_SEED, chain="ethereum"),
+        ContractInstance(address=_A_IMPL, chain="base"),
+    ]
+    seen: dict[str, str] = {}
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "implementation":
+            seen[cmd[2]] = cmd[cmd.index("--rpc-url") + 1]
+            return _Proc(stdout="", returncode=1)
+        if cmd[1] == "storage":
+            return _Proc(stdout=_ZERO_WORD)
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    mod.probe_onchain(
+        insts, tmp_path, rpc="https://eth.example",
+        declared_chains={"ethereum", "base"},
+        chain_rpcs={
+            "ethereum": "https://eth.example",
+            "base": "https://base.example",
+        },
+    )
+
+    assert seen[_A_SEED] == "https://eth.example"
+    assert seen[_A_IMPL] == "https://base.example"
+
+
+def test_rpc_option_cannot_erase_static_proxy_evidence(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "F.sol").write_text(
+        "contract F {\n"
+        "  address public vaultBeacon;\n"
+        "  address public vaultImplementation;\n"
+        "}\n")
+    scope = {"inScope": ["src/F.sol"], "chains": []}
+    monkeypatch.setattr(mod, "which", lambda name: False)
+
+    offline = mod.run_deployment_set(tmp_path, scope)
+    with_rpc = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+
+    assert len(offline.proxyImplementationPairs) == 1
+    assert [(p.proxy, p.implementation) for p in with_rpc.proxyImplementationPairs] == [
+        ("vaultBeacon", "vaultImplementation")]
 
 
 def test_free_text_chain_label_with_chain_id_is_declared(tmp_path, monkeypatch):
@@ -968,7 +1166,7 @@ def test_factory_join_withholds_an_ambiguous_contract_name(tmp_path):
     # factory children would fabricate a child set. (#2579)
     _write(tmp_path / "src" / "Pair.sol",
            "contract VaultFactory { function createVault() external "
-           "{ emit VaultDeployed(address(0)); } }\n"
+           "{ emit VaultDeployed(address(new Vault())); } }\n"
            "contract Vault { }\n")
     _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
         "chain": 1,
@@ -1077,3 +1275,143 @@ def test_create2_provenance_ignores_dry_run_artifacts(tmp_path):
     (d / "run-latest.json").write_text(json.dumps({"chain": 1, "transactions": [
         {"contractAddress": _A_SEED, "transactionType": "CREATE2"}]}))
     assert mod._create2_provenance(tmp_path) == {}
+
+
+def test_declared_chain_id_survives_an_unregistered_chain(tmp_path):
+    # A chain audit-core's registry does not carry was reported with
+    # `chainId: 0` even though scope.chains[].chainId stated the real id — a
+    # positive assertion of a WRONG chain id, which downstream consumers of
+    # deployment-set.json read as fact. The advice attached to it told the
+    # operator to "add a chainId", the one field they had already populated.
+    # Uses an id no registry entry claims, so ADDING the chain later cannot
+    # mask the mechanism this pins. (#3706)
+    scope = {"chains": [
+        {"name": "Our Staging Rollup", "chainId": 424242,
+         "addresses": {"vault": _A_SEED}},
+        {"name": "ethereum", "chainId": 1, "addresses": {"w": _A_IMPL}},
+    ]}
+    dset = mod.run_deployment_set(tmp_path, scope)            # offline
+    ids = {c.name: c.chainId for c in dset.chains}
+    assert ids["our staging rollup"] == 424242
+    assert ids["ethereum"] == 1
+    # The note names the real gap (audit-core's registry) and the consequence,
+    # and never asks for the chainId that is already there.
+    assert ("not in audit-core's chain registry: our staging rollup "
+            "(chainId 424242)") in dset.notes
+    assert "Add a chainId" not in dset.notes
+
+
+def test_numeric_chain_label_from_broadcast_keeps_its_id(tmp_path):
+    # Same mechanism, other id source: `_chain_name` falls back to the bare
+    # numeric id for a chain the registry does not know, so the row was named
+    # "424242" and still carried `chainId: 0` with its id sitting in the name.
+    # (#3706)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "424242", {
+        "chain": 424242,
+        "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
+    })
+    dset = mod.run_deployment_set(tmp_path, {})               # offline
+    ids = {c.name: c.chainId for c in dset.chains}
+    assert ids["424242"] == 424242
+
+
+def test_unregistered_chain_without_an_id_still_asks_for_one(tmp_path):
+    # The remediation that IS actionable must survive: no chainId anywhere is
+    # the operator's to fix. (#3706)
+    scope = {"chains": [{"name": "Our Staging Rollup",
+                         "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope)            # offline
+    assert "Add a chainId to scope.chains[]" in dset.notes
+    assert {c.chainId for c in dset.chains} == {0}
+
+
+# ── #3702: a factory is a CREATE site, and a child holds code ───────────────
+
+def test_naming_heuristics_alone_do_not_make_a_factory():
+    # `function create…(` and `emit …Created` used to be sufficient evidence.
+    # They are the vocabulary of every order book, auction and proposal in
+    # DeFi, and on the BOB Gateway offramp registry — orders are struct records
+    # in `mapping(uint256 => OfframpOrderDetails) orders`, the contract holds no
+    # contract-creation expression at all — they named it a factory whose whole
+    # event log was then enumerated as 473 `kind="clone"` children, 470 of them
+    # EOAs and the first one the protocol's own owner. (#3702)
+    registry = (
+        "contract GatewayOfframpRegistryV1 {\n"
+        "  struct Order { address owner; uint256 amount; }\n"
+        "  mapping(uint256 => Order) public orders;\n"
+        "  event OrderCreated(uint256 id, address sender, address owner);\n"
+        "  function createOrder(address owner, uint256 amount) external {\n"
+        "    orders[nextOrderId++] = Order(owner, amount);\n"
+        "    emit OrderCreated(nextOrderId, msg.sender, owner);\n"
+        "  }\n"
+        "}\n"
+    )
+    assert not mod._FACTORY_HINT.search(registry)
+    # Every real deploy path still is one, including the plain `new X(...)`
+    # form the old hint could not see at all (it required `new X{`).
+    for src in (
+        "contract F { function make() external { v = new Vault(msg.sender); } }",
+        "contract F { function make() external { v = new Vault{salt: s}(); } }",
+        "contract F { function make() external { v = Clones.clone(impl); } }",
+        "contract F { function make() external { v = Create2.deploy(0, s, c); } }",
+        "contract F { function make() external { c = type(Vault).creationCode; } }",
+        "contract F { function make() external { assembly { a := create2(0, p, n, s) } } }",
+    ):
+        assert mod._FACTORY_HINT.search(src), src
+    # …and a memory allocation is not a deployment.
+    assert not mod._FACTORY_HINT.search(
+        "contract C { function f() external { bytes memory b = new bytes(32); } }")
+
+
+def test_interface_only_file_is_not_deployable_through_natspec():
+    # `_CONTRACT_DECL` is a bare word match, so the NatSpec line
+    # `/// @notice The relay contract` followed by `function relay()` read as a
+    # `contract` declaration named `function` — which is how
+    # IGatewayOfframpRegistryV1.sol passed the guard whose entire job is to
+    # reject an interface-only file, and shipped as `factories[1]`. (#3702)
+    src = (
+        "interface IGatewayOfframpRegistryV1 {\n"
+        "    /// @notice The relay contract\n"
+        "    function relay() external view returns (address);\n"
+        "}\n"
+    )
+    assert mod.is_deployable_source(src) is False
+
+
+def test_a_child_without_code_is_not_reported_as_an_instance(
+        tmp_path, monkeypatch):
+    # A creation-event-keyed query still returns the event's OTHER address
+    # parameters — `VaultDeployed(address vault, address owner)` yields the
+    # owner too — and an address with no code is not a contract, so it cannot
+    # be an instance of anything. There was no code check at all: `kind` and
+    # `storageIndependent` were stamped on whatever the log dump contained,
+    # and p2/p4 reason over both. (#3702)
+    factory_addr = "0x6666666666666666666666666666666666666666"
+    factories = [FactoryEntry(
+        address=factory_addr, chain="ethereum",
+        childEvent="VaultDeployed(address,address)", createsVia="create")]
+    logs = ("- address: " + factory_addr + "\n  data: 0x"
+            + "0" * 24 + _A_CHILD1[2:]      # the vault  — has code
+            + "0" * 24 + _A_CHILD2[2:]      # the owner  — an EOA
+            + "\n")
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "logs":
+            return _Proc(stdout=logs)
+        if cmd[1] == "code":
+            return _Proc(stdout="0x6080604052" if cmd[2] == _A_CHILD1 else "0x")
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+    result = mod.probe_onchain(
+        [], tmp_path, "https://eth.example", factories=factories)
+
+    kids = [c for c in result.children if c.source == "onchain-factory"]
+    assert [c.address for c in kids] == [_A_CHILD1]
+    assert factories[0].childCount == 1
+    # …and without clone evidence in source it is an instance, not a `clone`.
+    assert kids[0].kind == "instance"
+    assert any("hold code" in n for n in result.notes)

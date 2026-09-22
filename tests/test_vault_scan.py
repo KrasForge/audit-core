@@ -301,3 +301,66 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(vault_scan(str(repo), str(out)))
     assert any(r["tool"] == "vault-scan" for r in payload["runs"])
+
+
+# ---------------------------------------------------------------------------
+# Regression fixtures for issue #3700: the OZ *Upgradeable* 4626 family.
+#
+# The scoping gate was `\bI?ERC4626\b`. `ERC4626Upgradeable` is `ERC4626`
+# followed by `U` -- a word char -- so the trailing `\b` failed, the file was
+# skipped before any detector ran, and every proxy-deployed vault inheriting
+# `@openzeppelin/contracts-upgradeable` got a clean vault-scan row it had not
+# earned. The leading `\b` rejected `__ERC4626_init` and `xERC4626` the same
+# way. These fixtures are byte-identical to their non-upgradeable twins apart
+# from the base-class spelling, so a divergence in findings is the bug.
+
+UPGRADEABLE_BAD = """
+contract Vault is ERC4626Upgradeable {
+    function initialize(address a) external initializer { __ERC4626_init(a); }
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply() / totalAssets();
+    }
+}
+"""
+
+# Only the initializer names the standard -- an upgradeable vault whose base
+# list is spelled through an alias still has to be in scope.
+INIT_ONLY_BAD = """
+contract Vault is VaultBase {
+    function initialize(address a) external initializer { __ERC4626_init(a); }
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply() / totalAssets();
+    }
+}
+"""
+
+# solmate's rewards-streaming vault: `ERC4626` with an identifier char *before*
+# it, which the leading `\b` rejected.
+XERC4626_BAD = """
+contract Streaming is xERC4626 {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * totalSupply() / totalAssets();
+    }
+}
+"""
+
+
+def test_upgradeable_vault_gate_matches_non_upgradeable():
+    """#3700: `ERC4626Upgradeable` must scope in exactly like `IERC4626`."""
+    assert _shapes(UPGRADEABLE_BAD) == _shapes(BAD) == {"inflation-attack"}
+
+
+def test_erc4626_initializer_scopes_file_in():
+    """#3700: `__ERC4626_init` is the upgradeable family's own tell."""
+    assert "inflation-attack" in _shapes(INIT_ONLY_BAD)
+
+
+def test_prefixed_erc4626_scopes_file_in():
+    """#3700: the leading `\\b` also rejected solmate's `xERC4626`."""
+    assert "inflation-attack" in _shapes(XERC4626_BAD)
+
+
+def test_upgradeable_mitigation_still_suppresses():
+    """The widened gate scopes files in; it must not weaken the detectors."""
+    safe = UPGRADEABLE_BAD.replace("totalAssets()", "(totalAssets() + virtualShares)")
+    assert _shapes(safe) == set()

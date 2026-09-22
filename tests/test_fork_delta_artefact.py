@@ -104,3 +104,24 @@ class TestValidate:
             json.dumps({"forks": [], "reviewOrder": [{"bad": 1}]}))
         result = validate_audit_output(out)
         assert any(i["path"] == "reviewOrder[0]" for i in result["issues"])
+
+
+def test_missing_snapshot_names_the_path_the_loader_reads():
+    """The remediation in `skippedReason` has to be actionable.
+
+    It used to interpolate `_base_path` — the contract's path *inside the
+    upstream repo*, empty for every descriptor written without one — into
+    "Vendor the base source under {}", so the reader was told to vendor the file
+    under nothing at all, and to "allow the fetch to run" for a base that
+    registers no repo and can never be fetched.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import sources_root
+    from tests.test_fork_delta_baseid import PAIR_FORK
+
+    art = run_fork_delta([("src/CustomPair.sol", PAIR_FORK)])
+    reason = art["forks"][0]["skippedReason"]
+    expected = sources_root() / "uniswap-v2-core@1.0.0" / "UniswapV2Pair.sol"
+    assert str(expected) in reason
+    assert "under  " not in reason
+    # uniswap-v2-core registers no `repo` block, so no fetch can supply it.
+    assert "snapshot-only" in reason

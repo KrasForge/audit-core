@@ -320,6 +320,31 @@ def _row_of(entry: dict) -> _Row:
     )
 
 
+def independent_discoveries(findings: list[dict]) -> int:
+    """Count evidenced discovery groups, joining shared briefs and lane origins.
+
+    A lane label identifies a role, not an independent investigation. Missing
+    discovery provenance contributes no corroboration. A shared brief or
+    discovery id connects records even when their lane labels differ.
+    """
+    groups: list[set[str]] = []
+    for row in findings:
+        discovery = str(row.get("discoveryId") or "").strip()
+        lane = str(row.get("lane") or "").strip()
+        if not discovery or not lane:
+            continue
+        keys = {"discovery:" + discovery, "lane:" + lane}
+        brief = str(row.get("briefId") or "").strip()
+        if brief:
+            keys.add("brief:" + brief)
+        joined = [group for group in groups if keys & group]
+        for group in joined:
+            keys.update(group)
+            groups.remove(group)
+        groups.append(keys)
+    return len(groups)
+
+
 def cluster_findings(
     findings: list[dict],
     *,
@@ -363,7 +388,10 @@ def cluster_findings(
     ):
         lanes = sorted({r.lane for r in c.rows if r.lane})
         top = min(c.rows, key=lambda r: (_sev_key(r.severity), r.line))
-        singleton_high = len(lanes) <= 1 and _sev_key(top.severity) <= 1
+        members = [f for f in findings if isinstance(f, dict)
+                   and str(f.get("id") or "") in {r.id for r in c.rows}]
+        independent = independent_discoveries(members)
+        singleton_high = independent <= 1 and _sev_key(top.severity) <= 1
         span = max(r.line for r in c.rows) - min(r.line for r in c.rows)
         # A cluster wide enough, or mixed enough, to be a clustering failure
         # rather than a locus. Twelve mechanisms in one bucket is itself proof
@@ -384,6 +412,8 @@ def cluster_findings(
             # Distinct lanes, not rows — one lane recording a bug five times is
             # one perspective, not five.
             "convergence": len(lanes),
+            "independentConvergence": independent,
+            "independenceVerified": independent >= 2,
             "representative": top.id,
             "title": top.title,
             "topSeverity": top.severity,
@@ -403,10 +433,11 @@ def cluster_findings(
             },
             "degenerate": degenerate,
             "reason": (
-                "single lane rated this Critical/High while every other lane "
-                "walked past the same code. Refute before spending PoC effort"
+                "fewer than two independent discoveries are evidenced. "
+                "Refute before spending PoC effort"
                 if singleton_high
-                else f"{len(lanes)} independent lane(s) reached this locus"
+                else f"{len(lanes)} lane(s) reached this locus; "
+                     f"{independent} independent discovery group(s) evidenced"
             ),
         })
     return out
@@ -485,7 +516,10 @@ def _single_lane_high_findings(
             )
         if row.lane:
             lanes.add(row.lane)
-        if len(lanes) > 1:
+        corroborating = [f for f in findings if isinstance(f, dict)
+                         and f.get("id") in cluster.get("findingIds", [])
+                         and f.get("lane") in lanes]
+        if independent_discoveries(corroborating) > 1:
             continue
         out.append({
             "findingId": fid,
@@ -497,7 +531,8 @@ def _single_lane_high_findings(
             "title": row.title,
             "mechanisms": sorted(row.mechanisms),
             "reason": (
-                f"only {sorted(lanes) or ['no lane']} reached this "
+                f"fewer than two independent discoveries are evidenced among "
+                f"{sorted(lanes) or ['no lane']} for this "
                 f"{'mechanism' if row.mechanisms else 'locus'}, and it is rated "
                 f"{finding.get('severity')}. Refute before spending PoC effort "
                 f"or putting it in front of a client"
@@ -531,12 +566,13 @@ def build_convergence(
             "rank": i,
             "clusterId": c["clusterId"],
             "findingIds": c["findingIds"],
-            "convergence": c["convergence"],
+            "convergence": c["independentConvergence"],
+            "laneAgreement": c["convergence"],
             "severity": c["topSeverity"],
             "title": c["title"],
             "action": (
                 "refute" if c["refutationRecommended"]
-                else "promote" if c["convergence"] >= 2
+                else "promote" if c["independentConvergence"] >= 2
                 else "review"
             ),
         }
@@ -553,7 +589,7 @@ def build_convergence(
     # findings recorded with no lane attribution, cannot agree with anything, and
     # saying "convergence 1" without that caveat reads as a verdict rather than
     # as an absent measurement.
-    independent = len(lanes_seen) >= 2
+    independent = independent_discoveries(findings) >= 2
     unattributed = sum(
         1 for f in findings
         if isinstance(f, dict) and not str(f.get("lane") or "").strip()
@@ -569,8 +605,9 @@ def build_convergence(
         )
     if not independent:
         notes.append(
-            f"only {len(lanes_seen)} lane(s) attributed, so convergence is not a "
-            "signal here. It measures agreement between independent lanes"
+            f"{len(lanes_seen)} lane(s) attributed, but fewer than two independent "
+            "discoveries evidenced. Supply discoveryId and any shared briefId; "
+            "convergence is not a signal without independent corroboration"
         )
     if unattributed:
         notes.append(
@@ -588,7 +625,7 @@ def build_convergence(
             "lanes": lanes_seen,
             "lanesDispatched": denominator,
             "maxConvergence": max((c["convergence"] for c in clusters), default=0),
-            "converged": sum(1 for c in clusters if c["convergence"] >= 3),
+            "converged": sum(1 for c in clusters if c["independentConvergence"] >= 3),
             "singletonHighSeverity": len(refutation_queue),
             "degenerateClusters": len(degenerate),
             "unattributedFindings": unattributed,
@@ -741,7 +778,8 @@ def _annotate_findings(findings_path: Path, result: dict) -> None:
         for fid in c["findingIds"]:
             by_id[fid] = {
                 "clusterId": c["clusterId"],
-                "convergence": c["convergence"],
+                "convergence": c.get("independentConvergence", 0),
+                "laneAgreement": c["convergence"],
                 "foundByLanes": c["foundByLanes"],
                 "refutationRecommended": c["refutationRecommended"],
                 # The producer's own caveat, on the row every downstream reader

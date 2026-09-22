@@ -306,3 +306,130 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(xerc20_scan(str(repo), str(out)))
     assert any(r["tool"] == "xerc20-scan" for r in payload["runs"])
+
+
+# --- regression: closed modifier allowlist read a gated fn as unguarded (#3711)
+
+# The reproduction: the caller gate is a PROJECT-NAMED modifier, so no
+# alternative in `_AUTH_RE` matches, and the `require(msg.sender == …)` that
+# would match the first one lives in the modifier's body — not in the function's.
+PROJECT_NAMED_MODIFIER = """
+contract TetherTokenOFTExtension is TetherTokenV2, IERC7802 {
+    address public oftContract;
+
+    modifier onlyAuthorizedSender() {
+        require(msg.sender == oftContract, "Only OFT can call");
+        _;
+    }
+
+    function crosschainMint(address _destination, uint256 _amount)
+        public override onlyAuthorizedSender
+    {
+        _mint(_destination, _amount);
+    }
+
+    function crosschainBurn(address _from, uint256 _amount)
+        public override onlyAuthorizedSender
+    {
+        _burn(_from, _amount);
+    }
+}
+"""
+
+# The gate is delegated one further hop: the modifier calls an internal helper.
+MODIFIER_CALLS_HELPER = """
+contract HopXERC20 is IERC7802 {
+    address public bridgeAddr;
+
+    modifier authorized() {
+        _assertBridge();
+        _;
+    }
+
+    function _assertBridge() internal view {
+        require(msg.sender == bridgeAddr, "not bridge");
+    }
+
+    function crosschainMint(address to, uint256 amount)
+        external authorized
+    {
+        _mint(to, amount);
+    }
+}
+"""
+
+# An UNRELATED modifier is not a caller gate. Widening `_AUTH_RE` with a generic
+# `only\\w+` would silence this — the finding the detector exists for.
+UNRELATED_MODIFIER = """
+contract PausableXERC20 is IERC7802 {
+    bool public active;
+
+    modifier onlyWhenActive() {
+        require(active, "paused");
+        _;
+    }
+
+    function crosschainMint(address to, uint256 amount)
+        external onlyWhenActive
+    {
+        _mint(to, amount);
+    }
+}
+"""
+
+# The applied modifier is defined in a base contract in ANOTHER file, so its body
+# — where the gate would be — is unreadable here.
+INHERITED_MODIFIER = """
+contract DerivedXERC20 is IERC7802, BridgeAuth {
+    function crosschainMint(address to, uint256 amount)
+        external onlyMinter
+    {
+        _mint(to, amount);
+    }
+}
+"""
+
+
+def test_project_named_modifier_not_flagged():
+    # `onlyAuthorizedSender` is in none of `_AUTH_RE`'s alternatives, and the
+    # `require(msg.sender == oftContract)` is in the MODIFIER's body, so
+    # searching only the function text reported both functions HIGH/HIGH as
+    # "anyone can mint or burn the token" — on a pair that is gated exactly as
+    # the detector's own recommendation prescribes. (#3711)
+    assert _shapes(PROJECT_NAMED_MODIFIER) == set()
+
+
+def test_gate_behind_modifier_helper_not_flagged():
+    # The resolved modifier body is walked through the call closure too, so a
+    # gate one hop further out (`authorized` -> `_assertBridge`) still clears.
+    assert _shapes(MODIFIER_CALLS_HELPER) == set()
+
+
+def test_unrelated_modifier_still_flagged():
+    # Resolving modifier bodies must not degrade into "the function carries some
+    # modifier": `onlyWhenActive` gates on protocol state, not on the caller, so
+    # anyone can still mint. A generic `only\\w+` alternative — the tempting
+    # one-line "fix" — would suppress this. (#3711)
+    assert "erc7802-crosschain-unauthorized" in _shapes(UNRELATED_MODIFIER)
+
+
+def test_unresolvable_modifier_is_undecided_not_reported():
+    # A modifier defined in a base contract in another file carries a guard this
+    # pass cannot read. Calling that unguarded is the false positive above;
+    # dropping it silently hides a real one. It is recorded as undecided, at
+    # low/low, naming the modifier to read. (#3711)
+    shapes = _shapes(INHERITED_MODIFIER)
+    assert shapes == {"erc7802-crosschain-auth-undecided"}
+    issue = next(
+        i for i in find_xerc20_issues([("T.sol", INHERITED_MODIFIER)])
+        if i.shape == "erc7802-crosschain-auth-undecided")
+    assert "onlyMinter" in issue.rationale
+
+
+def test_undecided_severity_is_low():
+    from audit_core.phases.p3_automated_triage.xerc20_scan import scan_findings
+
+    found = scan_findings([("T.sol", INHERITED_MODIFIER)])
+    row = next(
+        f for f in found if f.detector == "erc7802-crosschain-auth-undecided")
+    assert (row.severity, row.confidence) == ("low", "low")

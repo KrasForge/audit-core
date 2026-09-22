@@ -1,6 +1,6 @@
 ---
 name: invariant-deriver
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 2 invariant specialist. Use to derive the concrete, checkable properties the protocol must always hold — and flag which are untested.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__record_tool_defect

@@ -1,0 +1,162 @@
+{
+  "scope_enumeration": {
+    "scope": {
+      "inScope": [
+        "src/Included.sol"
+      ],
+      "outOfScope": [
+        "src/Excluded.sol"
+      ]
+    },
+    "actual": [
+      "src/Included.sol"
+    ],
+    "expected": [
+      "src/Included.sol"
+    ]
+  },
+  "merged_provenance": {
+    "retained_tools": [
+      "a",
+      "b"
+    ],
+    "remaining_input_names": [
+      "input-b.json"
+    ],
+    "actual_stale": {
+      "p3_automated_triage/static-analysis.json": "input changed or disappeared: /tmp/all-phase-review-76lqaowf/input-a.json"
+    },
+    "expected_stale": "static-analysis.json: retained producer-a row has changed input",
+    "control_new_input_detected": true
+  },
+  "malformed_gate": {
+    "key": "report_write",
+    "bad_input": "report-prep.json",
+    "actual_mcp_gate_ok": false,
+    "control_strict_reader_ok": false
+  },
+  "chain_gas": {
+    "forward": {
+      "results": [
+        {
+          "candidateId": "CAND-1",
+          "title": "",
+          "classification": "theft",
+          "extractableValueUsd": "unknown",
+          "costs": {
+            "gasCostUsd": "$0.02",
+            "flashLoanFeeUsd": "$0.00",
+            "capitalCostUsd": "$0.00",
+            "mevCostUsd": "$0.00",
+            "totalCostUsd": "$0.02",
+            "notes": ""
+          },
+          "netProfitUsd": "unknown",
+          "profitabilityRatio": "undetermined",
+          "minimumTvlRequiredUsd": "undetermined",
+          "flashLoanFeasible": false,
+          "repeatableBlocks": "yes",
+          "economicSeverity": "undetermined",
+          "notes": "Estimates derived from TVL context and classification; replace with on-chain data for final report. Gas units: 1000000 (candidate measurement); denomination: AVAX. Gas price: 1.0 gwei (gas source: scope). "
+        }
+      ],
+      "tvlContext": "",
+      "chainGasPrice": "1.0 gwei",
+      "coverageLimitation": "no value at risk is known for this target, so the extractable value, profitability ratio and economic severity of 1 of 1 candidates below are undetermined rather than measured. Supply it as scope.economics.custodiedValueUsd (or tvlUsd). The remaining rows carry a decided non-value classification (dos / freeze / misconfiguration), for which 'negligible' is a measurement, not a gap",
+      "notes": "Price source: default. Reference ETH quote=$3000; per-row denomination applies. gas=1.0 gwei (gas source: scope). Extractable value assumes attacker captures stated percentage of TVL."
+    },
+    "reversed": {
+      "results": [
+        {
+          "candidateId": "CAND-1",
+          "title": "",
+          "classification": "theft",
+          "extractableValueUsd": "unknown",
+          "costs": {
+            "gasCostUsd": "$0.02",
+            "flashLoanFeeUsd": "$0.00",
+            "capitalCostUsd": "$0.00",
+            "mevCostUsd": "$0.00",
+            "totalCostUsd": "$0.02",
+            "notes": ""
+          },
+          "netProfitUsd": "unknown",
+          "profitabilityRatio": "undetermined",
+          "minimumTvlRequiredUsd": "undetermined",
+          "flashLoanFeasible": false,
+          "repeatableBlocks": "yes",
+          "economicSeverity": "undetermined",
+          "notes": "Estimates derived from TVL context and classification; replace with on-chain data for final report. Gas units: 1000000 (candidate measurement); denomination: AVAX. Gas price: 1.0 gwei (gas source: scope). "
+        }
+      ],
+      "tvlContext": "",
+      "chainGasPrice": "1.0 gwei",
+      "coverageLimitation": "no value at risk is known for this target, so the extractable value, profitability ratio and economic severity of 1 of 1 candidates below are undetermined rather than measured. Supply it as scope.economics.custodiedValueUsd (or tvlUsd). The remaining rows carry a decided non-value classification (dos / freeze / misconfiguration), for which 'negligible' is a measurement, not a gap",
+      "notes": "Price source: default. Reference ETH quote=$3000; per-row denomination applies. gas=1.0 gwei (gas source: scope). Extractable value assumes attacker captures stated percentage of TVL."
+    },
+    "expected_avax_gas_usd": 0.02
+  },
+  "poc_exit": [
+    {
+      "returncode": 137,
+      "stdout": "",
+      "stderr": "Killed",
+      "actual": "not-runnable",
+      "expected": "not-runnable"
+    },
+    {
+      "returncode": -11,
+      "stdout": "",
+      "stderr": "",
+      "actual": "not-runnable",
+      "expected": "not-runnable"
+    },
+    {
+      "returncode": 1,
+      "stdout": "",
+      "stderr": "",
+      "actual": "not-runnable",
+      "expected": "not-runnable"
+    },
+    {
+      "returncode": 1,
+      "stdout": "",
+      "stderr": "compilation failed",
+      "actual": "not-runnable",
+      "expected": "not-runnable"
+    },
+    {
+      "returncode": 124,
+      "stdout": "",
+      "stderr": "timeout",
+      "actual": "not-runnable",
+      "expected": "not-runnable"
+    }
+  ],
+  "compiler_range": {
+    "pragma": "0.8.20 || 0.8.21",
+    "actual_version_and_pinned": [
+      "0.8.20 || 0.8.21",
+      false
+    ],
+    "expected_pinned": false
+  },
+  "unverified_fix_accepted": {
+    "input": {
+      "findingId": "F-1",
+      "status": "fix-identified",
+      "rootCauseAddressed": true,
+      "pocResult": "not-runnable",
+      "regressionResult": "not-run"
+    },
+    "actual": [
+      {
+        "findingId": "F-1",
+        "status": "unverified",
+        "verdict": "",
+        "note": "fix verification incomplete: require a neutralised PoC and passing regression suite"
+      }
+    ],
+    "expected": "unverified; no automatic accept"
+  }
+}

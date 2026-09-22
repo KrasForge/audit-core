@@ -292,3 +292,75 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(eip7702_scan(str(repo), str(out)))
     assert any(r["tool"] == "eip7702-scan" for r in payload["runs"])
+
+
+# -- polarity: existence checks are not broken EOA checks (#3712) -------------
+# `broken-eoa-check` matched `isContract(` / `extcodesize(` as bare tokens, with
+# no test of what the enclosing expression concludes. Every affirmative
+# code-*existence* check therefore drew a medium finding whose rationale claimed
+# the check proves the address is a plain EOA and that the address is the
+# caller — both false of it. On DeltaPrime v1.1.0 that was all five findings:
+# OZ ERC1967 `_setImplementation`, the EIP-2535 `enforceHasContractCode`, and
+# three `require(Address.isContract(<config address>))`. 7702 breaks only the
+# *no-code* direction.
+EXISTENCE_CHECKS = """
+contract Existence {
+    function a(address x) external { require(Address.isContract(x), "must be contract"); }
+    function b(address x) external { require(x.code.length > 0, "must be contract"); }
+    function c(address x) external {
+        uint256 s;
+        assembly { s := extcodesize(x) }
+        require(s > 0, "must be contract");
+    }
+    function d(address x) external { if (!Address.isContract(x)) revert NotAContract(x); }
+}
+"""
+
+# The genuine no-code gates, in the same spellings. These must keep firing.
+EOA_GATES = """
+contract Gates {
+    function a(address x) external { require(!Address.isContract(x), "EOA only"); }
+    function b(address x) external { require(x.code.length == 0, "EOA only"); }
+    function c(address x) external {
+        uint256 s;
+        assembly { s := extcodesize(x) }
+        require(s == 0, "EOA only");
+    }
+}
+"""
+
+# An affirmative check *above* a genuine gate in one file. `rx.search` took only
+# the first match per idiom, so the existence check both fabricated a finding and
+# hid the real gate below it — the shape of DeltaPrime's Pool.sol.
+AFFIRMATIVE_THEN_GATE = """
+contract Mixed {
+    function setup(address impl) external { require(Address.isContract(impl), "must be contract"); }
+    function claim(address who) external { require(!Address.isContract(who), "EOA only"); }
+}
+"""
+
+
+def test_code_existence_checks_are_not_broken_eoa_checks():
+    """`require(isContract(x))` / `size > 0` / `if (!isContract) revert`. (#3712)"""
+    assert "broken-eoa-check" not in _shapes(EXISTENCE_CHECKS)
+
+
+def test_no_code_gates_still_flagged_in_every_spelling():
+    """The qualified, member-length and capture-then-compare forms. (#3712)"""
+    issues = [i for i in find_eip7702_issues([("G.sol", EOA_GATES)])
+              if i.shape == "broken-eoa-check"]
+    assert {i.line for i in issues} == {3, 4, 7}
+
+
+def test_affirmative_match_no_longer_masks_a_later_gate():
+    """First match *of the right polarity* wins, not first match. (#3712)"""
+    issues = [i for i in find_eip7702_issues([("M.sol", AFFIRMATIVE_THEN_GATE)])
+              if i.shape == "broken-eoa-check"]
+    assert [i.line for i in issues] == [4]
+
+
+def test_broken_eoa_rationale_does_not_claim_the_operand_is_the_caller():
+    """The old text asserted "the caller" for a plain address operand. (#3712)"""
+    issue = next(i for i in find_eip7702_issues([("G.sol", EOA_GATES)])
+                 if i.shape == "broken-eoa-check")
+    assert "the caller is a plain EOA" not in issue.rationale

@@ -1321,6 +1321,57 @@ class TestZeroTestsIsUnknownNotZero:
         assert "UNMEASURED" in r.degraded
 
 
+# ── #3835 — "forge ran, parsed nothing" is UNKNOWN, not clean ─────────────
+
+
+class TestNothingParsedIsDegraded:
+    """A container repo holding several Foundry sub-projects has no root
+    `foundry.toml`, so `forge coverage` at the top exits 0 with "Nothing to
+    compile". The raw analysis text said "coverage is UNKNOWN here, not clean"
+    and the artifact said `degraded: ""` beside four empty lists, which reads as
+    a real measurement finding nothing untested."""
+
+    def _run(self, tmp_path, monkeypatch, *, returncode=0, stdout=""):
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        repo = tmp_path / "container"
+        (repo / "sub" / "src").mkdir(parents=True)
+        monkeypatch.setattr(fc, "which", lambda _: "/usr/bin/forge")
+        monkeypatch.setattr(fc, "run", lambda *a, **kw: SimpleNamespace(
+            returncode=returncode, stdout=stdout, stderr=""))
+        monkeypatch.setattr(fc, "untrusted_build_gate", lambda: SimpleNamespace(
+            allowed=True, isolated=False, reason=""))
+        return fc.run_forge_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={})
+
+    def test_no_parseable_record_is_marked_degraded(self, tmp_path, monkeypatch):
+        r = self._run(tmp_path, monkeypatch, stdout="Nothing to compile")
+        assert "UNKNOWN" in r.degraded
+        assert r.zeroCoverage == []
+
+    def test_the_empty_block_cannot_outrank_a_real_measurement(
+            self, tmp_path, monkeypatch):
+        # merge_coverage_blocks refuses a degraded result but INTERSECTS two
+        # real ones, so while this block claimed to be a measurement it emptied
+        # hardhat's zeroCoverage list.
+        r = self._run(tmp_path, monkeypatch, stdout="Nothing to compile")
+        prior = {"source": "hardhat", "degraded": "",
+                 "zeroCoverage": ["contracts/Vault.sol"],
+                 "lowBranchCoverage": [], "untestedCriticalPaths": [],
+                 "untestedPrivilegedFunctions": [],
+                 "adversarialTestsExist": False}
+        out = merge_test_coverage(prior, r, "forge")
+        assert out["zeroCoverage"] == ["contracts/Vault.sol"]
+
+    def test_a_real_measurement_is_still_not_degraded(self, tmp_path, monkeypatch):
+        table = (
+            "| File            | % Lines | % Statements | % Branches | % Funcs |\n"
+            "| src/A.sol       | 90.00% (9/10) | 90.00% (9/10) | 50.00% (1/2) | 100.00% (2/2) |\n"
+        )
+        r = self._run(tmp_path, monkeypatch, stdout=table)
+        assert r.degraded == ""
+
+
 # ── #3469 — two producers, one artifact block ─────────────────────────────
 
 

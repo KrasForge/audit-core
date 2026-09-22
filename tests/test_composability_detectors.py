@@ -1484,3 +1484,181 @@ class TestEmptyResultReportsItsCoverage:
         })
         assert "No read-only reentrancy surfaces found" in md
         assert "nothing was examined" in md
+
+
+# ---------------------------------------------------------------------------
+# #3739 — a non-empty result that over-claimed its own coverage
+# ---------------------------------------------------------------------------
+
+#: A 4626-style vault whose exit path reaches its external call one frame down,
+#: through an overridden `_update` hook, plus one exit path that DOES carry a
+#: vocabulary call in its own body. Both shapes in one contract is the point:
+#: `completeExit` gives the scan a window, so the summary takes the `decided`
+#: branch, while `startExit` writes state around a call the scan cannot see.
+HOOKED_VAULT_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+interface IVoter { function updateVotingPower(address a, address b) external; }
+interface IERC20 { function transfer(address to, uint256 v) external; }
+
+contract HookedVault {
+    uint256 public totalPending;
+    mapping(address => uint256) public pending;
+    IVoter public gaugeVoter;
+    IERC20 public assetToken;
+
+    function totalAssets() public view returns (uint256) {
+        return totalPending;
+    }
+
+    function previewPending(address who) public view returns (uint256) {
+        return pending[who];
+    }
+
+    function startExit(uint256 shares) external {
+        _burn(msg.sender, shares);
+        pending[msg.sender] += shares;
+        totalPending += shares;
+    }
+
+    function completeExit(uint256 amount) external {
+        totalPending -= amount;
+        pending[msg.sender] = 0;
+        assetToken.transfer(msg.sender, amount);
+    }
+
+    function _burn(address from, uint256 value) internal {
+        _update(from, address(0), value);
+    }
+
+    function _update(address from, address to, uint256) internal {
+        gaugeVoter.updateVotingPower(from, to);
+    }
+}
+"""
+
+
+@pytest.fixture()
+def hooked_vault_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "hooked"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "HookedVault.sol").write_text(HOOKED_VAULT_SOL)
+    return repo
+
+
+class TestNonEmptyResultStatesItsWindowLimit:
+    """A decided result must still say what a window is to this scan.
+
+    Reported from a Phase 4 reentrancy lane: the scan reported three surfaces,
+    all against the one exit path whose call is written in its own body, and
+    nothing against the two exit paths that reach their call through an
+    overridden `_update`. The reachability gap itself is the scan's documented
+    single-frame design and is NOT fixed here. What was wrong is that #3727 put
+    the "this is what a window is" sentence in the zero branch only, so the
+    non-zero coverage read as a complete cross-reference and the lane took an
+    absent function for a cleared one. (#3739)
+    """
+
+    def test_decided_coverage_carries_the_recognition_limit(
+        self, hooked_vault_repo: Path,
+    ) -> None:
+        summary = run_read_only_reentrancy_scan(hooked_vault_repo, {})["summary"]
+
+        # The scan decides on the shape it can see, and must keep doing so.
+        assert summary["decided"] is True
+        assert summary["total"] > 0
+        assert summary["inventoryExamined"]["externalCallWindows"] == 1
+
+        cov = summary["coverage"]
+        # The counts it already reported stay.
+        assert "cross-referenced against" in cov
+        # ...and it now names the two things it cannot see.
+        assert "_update" in cov
+        assert "follows no call into another function" in cov
+        assert "is a floor" in cov
+
+    def test_hook_reached_window_is_still_not_a_finding(
+        self, hooked_vault_repo: Path,
+    ) -> None:
+        """No widening: `startExit` must stay absent. (#3739)
+
+        The fix is to the coverage claim, not to the detector. If this ever
+        starts passing with `startExit` present, the detector grew interprocedural
+        reachability and this test should be rewritten, not deleted.
+        """
+        result = run_read_only_reentrancy_scan(hooked_vault_repo, {})
+        muts = {
+            f["dirtyDuring"]["mutatingFunction"]
+            for f in result["readOnlyReentrancy"]
+        }
+        assert muts == {"HookedVault.completeExit"}
+
+    def test_zero_and_decided_branches_share_one_limit_sentence(
+        self, registry_repo: Path, hooked_vault_repo: Path,
+    ) -> None:
+        """One sentence, two branches, so they cannot drift apart. (#3739)"""
+        from audit_core.phases.p1_fingerprinting.composability_detectors import (
+            _WINDOW_RECOGNITION,
+        )
+
+        zero = run_read_only_reentrancy_scan(registry_repo, {})["summary"]
+        decided = run_read_only_reentrancy_scan(hooked_vault_repo, {})["summary"]
+        assert zero["decided"] is False
+        assert decided["decided"] is True
+        assert _WINDOW_RECOGNITION in zero["coverage"]
+        assert _WINDOW_RECOGNITION in decided["coverage"]
+
+    def test_renderer_prints_coverage_beside_a_findings_table(self) -> None:
+        """The markdown a lane reads must carry the limit too. (#3739)
+
+        The second copy of the same shape: `_render_read_only_reentrancy` printed
+        `_coverage_note` under the empty branch only, so the artifact that showed
+        three rows showed no statement of what a window is to this scan.
+        """
+        from audit_core.render import render
+
+        md = render("read-only-reentrancy.json", {
+            "readOnlyReentrancy": [{
+                "viewFunction": "V.totalAssets",
+                "readsSlots": ["t"],
+                "dirtyDuring": {
+                    "mutatingFunction": "V.completeExit",
+                    "externalCallInWindow": "a.transfer(x, y);",
+                    "slotsModifiedBeforeCall": ["t"],
+                    "slotsModifiedAfterCall": [],
+                },
+                "risk": "critical",
+                "note": "n",
+            }],
+            "summary": {
+                "total": 1,
+                "coverage": "1 contract(s) examined. 1 is a floor, not a total.",
+            },
+        })
+        assert "V.totalAssets" in md
+        assert "**Coverage:**" in md
+        assert "is a floor, not a total" in md
+
+
+def test_container_rooted_scope_survives_a_per_root_run(tmp_path):
+    """#3742 -- same defect as ``integration_version_packs``: the shared
+    ``_collect_scoped_sources`` prefix filter dropped every file when scope.json
+    was rooted at the multi-root container and the run was per root, so
+    ``analysed 0 value-moving functions`` on a repo full of them.
+    """
+    from audit_core.phases.p1_fingerprinting.composability_detectors import (
+        _collect_scoped_sources,
+    )
+
+    root = tmp_path / "accounts-v2"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "Vault.sol").write_text(
+        "pragma solidity ^0.8.0;\ncontract Vault { function f() external {} }\n",
+    )
+
+    scope = {"inScope": ["accounts-v2/src/Vault.sol"], "outOfScope": []}
+    assert [rel for rel, _ in _collect_scoped_sources(root, scope)] == [
+        "src/Vault.sol",
+    ]
+    assert _collect_scoped_sources(root, {"inScope": ["lending-v2/src/Vault.sol"]}) == []

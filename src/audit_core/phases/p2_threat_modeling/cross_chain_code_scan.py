@@ -143,7 +143,18 @@ _MSG_SEND_SOL = re.compile(
     # Arbitrum Nitro: the L2 token burns on the way OUT, and the
     # gateway/precompile entrypoints that carry the message. (#3753)
     r"bridgeBurn|outboundTransfer|finalizeOutboundTransfer|"
-    r"sendTxToL1|createRetryableTicket|unsafeCreateRetryableTicket)\b)",
+    r"sendTxToL1|createRetryableTicket|unsafeCreateRetryableTicket|"
+    # LayerZero V2 OFT: `_debit` is the send-side hook exactly as `_credit`
+    # (in _MSG_RECV_SOL) is the receive-side one -- OFTCore calls `_debit`
+    # on the way out and `_credit` on delivery, and an integration overrides
+    # the pair. Only `_credit` was listed, so on an OFT (whose `_lzSend` is
+    # inherited from OFTCore under lib/ and never appears in first-party
+    # source) every override was seen as a receive and none as a send: the
+    # catalogue reported receiveSites>0, sendSites=0, `edges: []` and "no
+    # cross-chain message patterns found" for three live OFT lanes, which
+    # then starved cross_instance_invariants and the p5 two-instance
+    # harness of every edge. (#3762)
+    r"_debit)\b)",
     re.IGNORECASE,
 )
 

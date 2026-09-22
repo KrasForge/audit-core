@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import types
 import typing
 from pathlib import Path
 
@@ -326,12 +327,26 @@ def _model_top_keys(cls: type) -> set[str]:
 
 
 def _inner_type(tp: type) -> type | None:
-    """For list[X] or X, return X if it's a dataclass, else None."""
+    """For list[X], X | None or X, return X if it's a dataclass, else None.
+
+    `X | None` used to fall through, so an OPTIONAL nested dataclass declared no
+    nested key paths and its template's nested keys read as undeclared extras —
+    the parity check then forced the field to be documented in one of the two
+    escape hatches instead of being checked. (#3880)
+    """
     origin = typing.get_origin(tp)
     if origin is list:
         args = typing.get_args(tp)
         if args and dataclasses.is_dataclass(args[0]):
             return args[0]
+    if origin in (typing.Union, types.UnionType):
+        for arg in typing.get_args(tp):
+            if arg is type(None):
+                continue
+            found = _inner_type(arg)
+            if found is not None:
+                return found
+        return None
     if dataclasses.is_dataclass(tp):
         return tp
     return None

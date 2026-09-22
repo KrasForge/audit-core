@@ -605,6 +605,7 @@ def run_halmos(
     skip_tools: bool = False,
     timeout: int = 1800,
     respect_primary: bool = True,
+    generate_only: bool = False,
 ) -> dict:
     """Generate the symbolic harness and run ``halmos`` over it.
 
@@ -612,8 +613,8 @@ def run_halmos(
     supplied invariants (seeded with protocol-type library invariants when
     *seed_library* is set), then runs Halmos and folds counterexamples into
     ``violations`` and proved functions into ``provenProperties``. The harness is
-    always written; the run degrades gracefully (``available: false``) when the
-    binary is absent or *skip_tools* is set.
+    written only when generation is requested. ``skip_tools`` returns before
+    source reads or writes; ``generate_only`` explicitly prepares without running.
 
     Halmos is the *fallback* prover: it duplicates much of Certora's coverage at
     a far higher wall-clock cost, so ``run_formal_verify`` holds it back until
@@ -628,7 +629,14 @@ def run_halmos(
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     repo = Path(repo)
-    if respect_primary and not skip_tools:
+    if skip_tools:
+        return {
+            "tool": "halmos", "available": False, "ran": False, "ok": False,
+            "skippedReason": "skipped (--skip-tools)", "contract": "",
+            "generatedFiles": [], "violations": [], "provenProperties": [],
+            "inconclusiveProperties": [], "testRuns": [],
+        }
+    if respect_primary and not generate_only:
         from audit_core.phases.p5_dynamic_analysis.formal_verify import (
             PRIMARY,
             primary_verdict_reason,
@@ -675,8 +683,8 @@ def run_halmos(
     result["contract"] = contract
     result["generatedFiles"] = manifest["generatedFiles"]
 
-    if skip_tools:
-        result["skippedReason"] = "skipped (--skip-tools)"
+    if generate_only:
+        result["skippedReason"] = "prepared only; execution not requested"
         return result
     if manifest["status"] != "generated":
         # The harness could not be placed where forge would compile it, so

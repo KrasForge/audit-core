@@ -9,6 +9,8 @@ broken". (#2888)
 
 from __future__ import annotations
 
+import time
+
 from audit_core.phases.p1_fingerprinting import graph_analysis as ga
 
 # ── parsing ──────────────────────────────────────────────────────────────
@@ -31,6 +33,91 @@ def test_custom_modifier_function_is_parsed():
     )
     names = [m.group(1) for m in ga._RE_FUNC_DECL.finditer(src)]
     assert names == ["withdraw", "pull"]
+
+
+def test_bodiless_declaration_fails_fast():
+    # The qualifier run was a `+` over an alternation whose last branch (a bare
+    # identifier, #2625) overlapped every other branch, and it only commits on
+    # the required trailing `{`. A bodiless declaration has no `{`, so the
+    # engine enumerated exponentially many splittings of the run before
+    # failing: three qualifiers took 6.4 s, and one 13 KB abstract contract
+    # hung `exploit_chains` past a 900 s timeout with no artefact written.
+    # Timed, because the defect was a hang and not a wrong answer. (#3905)
+    src = (
+        "abstract contract D {\n"
+        "    function _getUnderlyingAssets(bytes32 assetKey)\n"
+        "        internal view virtual override payable public\n"
+        "        returns (bytes32[] memory underlyingAssetKeys);\n"
+        "}\n"
+    )
+    start = time.monotonic()
+    names = [m.group(1) for m in ga._RE_FUNC_DECL.finditer(src)]
+    elapsed = time.monotonic() - start
+    # No body, so no match: both consumers slice a brace block off `m.end()`.
+    assert names == []
+    assert elapsed < 1.0, f"bodiless declaration took {elapsed:.3f}s to reject"
+
+
+def test_bodiless_neighbour_does_not_hide_real_functions():
+    # The mixed shape an abstract contract actually has: the bodiless
+    # declaration must be skipped without swallowing the modifier-carrying
+    # function that follows it. (#3905)
+    src = (
+        "abstract contract D {\n"
+        "    function _rate(bytes32 k) internal view virtual returns (uint256);\n"
+        "    function poke(uint256 a) external nonReentrant onlyRole(ADMIN) {\n"
+        "        x = 1;\n"
+        "    }\n"
+        "}\n"
+    )
+    start = time.monotonic()
+    names = [m.group(1) for m in ga._RE_FUNC_DECL.finditer(src)]
+    assert time.monotonic() - start < 1.0
+    assert names == ["poke"]
+
+
+def test_function_type_return_is_still_parsed():
+    # The shape that rules out the cheap fix for #3905. Under the old pattern
+    # `returns (function(bytes memory) pure fnOut)` matched only by
+    # backtracking out of the `returns\s*\([^)]*\)` branch — which stops at the
+    # first `)` — into the nesting-aware one, so making the run possessive
+    # stopped matching it. forge-std's `console.sol` and `StdUtils.sol` both
+    # declare exactly this. (#3905)
+    src = (
+        "library console {\n"
+        "    function _castToPure(function(bytes memory) internal view fnIn)\n"
+        "        internal\n"
+        "        pure\n"
+        "        returns (function(bytes memory) pure fnOut)\n"
+        "    {\n"
+        "        assembly { fnOut := fnIn }\n"
+        "    }\n"
+        "}\n"
+    )
+    names = [m.group(1) for m in ga._RE_FUNC_DECL.finditer(src)]
+    assert names == ["_castToPure"]
+
+
+def test_yul_function_is_not_a_solidity_function():
+    # The other direction of the same fix: the qualifier run may not be
+    # widened to "anything that is not a brace", because Yul declares
+    # functions too and `-> c` would then read as a qualifier list. Measured on
+    # solady, that mistake added ~90 phantom functions (`min`, `hash`, `swap`)
+    # to the parse. (#3905)
+    src = (
+        "contract V {\n"
+        "    function total() public view returns (uint256 r) {\n"
+        "        assembly {\n"
+        "            function min(a, b) -> c {\n"
+        "                c := a\n"
+        "            }\n"
+        "            r := min(1, 2)\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    names = [m.group(1) for m in ga._RE_FUNC_DECL.finditer(src)]
+    assert names == ["total"]
 
 
 def test_indexed_and_member_writes_are_state_writes():

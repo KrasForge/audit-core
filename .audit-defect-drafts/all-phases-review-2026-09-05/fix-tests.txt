@@ -1,0 +1,233 @@
+........................................................................ [ 21%]
+...................................................s.................... [ 42%]
+................................F..F.................................... [ 63%]
+........................................................................ [ 85%]
+.....................FFF....FF.....F.....FF.......                       [100%]
+=================================== FAILURES ===================================
+_________ test_registry_gas_default_does_not_override_a_live_gas_price _________
+
+    def test_registry_gas_default_does_not_override_a_live_gas_price():
+        # #3866: `profile.gas_default` was assigned into the same `gas_price_str`
+        # that holds an auditor's scope-declared gas price, so the hardcoded
+        # "~30 gwei" constant outranked a gas price resolve_live_prices had just
+        # fetched. Every row was then priced at 30 gwei instead of the measured
+        # 0.1356 — a ~221x overstatement of attacker gas cost, in the direction that
+        # makes a thin-margin attack read unprofitable and go unflagged.
+        report = calculate_attack_profitability(
+            _GAS_PRECEDENCE_CANDIDATES, {}, _SCOPE_REGISTRY_CHAIN_NO_GAS,
+            live_prices=_LIVE_SUBGWEI)
+        # 500_000 gas × 0.135568739 gwei × $2493.25 ≈ $0.17, not $37.40.
+>       assert report.results[0].costs.gasCostUsd == "$0.17"
+E       AssertionError: assert '$37.40' == '$0.17'
+E         
+E         - $0.17
+E         + $37.40
+
+tests/test_economic_modeling.py:1659: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[6D] 6D.1 attack profitability calculator
+[6D] profitability assessed for 1 candidates
+_______ test_reported_gas_price_and_its_source_describe_the_same_figure ________
+
+    def test_reported_gas_price_and_its_source_describe_the_same_figure():
+        # #3866: `notes` re-read `gas_source` from live_prices while the value had
+        # been overwritten from the scope/registry string, so one sentence carried
+        # the registry's number under the live feed's label — "gas=30.0 gwei (gas
+        # source: etherscan)" on a run whose etherscan figure was 0.1356.
+        report = calculate_attack_profitability(
+            _GAS_PRECEDENCE_CANDIDATES, {}, _SCOPE_REGISTRY_CHAIN_NO_GAS,
+            live_prices=_LIVE_SUBGWEI)
+>       assert "gas=0.136 gwei (gas source: etherscan)" in report.notes
+E       AssertionError: assert 'gas=0.136 gwei (gas source: etherscan)' in 'Price source: coingecko. Reference ETH quote=$2493; per-row denomination applies. gas=30.0 gwei (gas source: chain-registry). Extractable value assumes attacker captures stated percentage of TVL.'
+E        +  where 'Price source: coingecko. Reference ETH quote=$2493; per-row denomination applies. gas=30.0 gwei (gas source: chain-registry). Extractable value assumes attacker captures stated percentage of TVL.' = AttackProfitabilityReport(results=[AttackProfitabilityResult(candidateId='CAND-001', title='Unauthorised withdrawal', ...es. gas=30.0 gwei (gas source: chain-registry). Extractable value assumes attacker captures stated percentage of TVL.').notes
+
+tests/test_economic_modeling.py:1697: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[6D] 6D.1 attack profitability calculator
+[6D] profitability assessed for 1 candidates
+__________________________ test_derive_statuses_fixed __________________________
+
+    def test_derive_statuses_fixed() -> None:
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        from audit_core.models import RemediationReview
+        statuses = derive_statuses(remediation, RemediationReview())
+>       assert statuses[0].status == "fixed"
+E       AssertionError: assert 'unverified' == 'fixed'
+E         
+E         - fixed
+E         + unverified
+
+tests/test_manual_remediation.py:30: AssertionError
+_______ test_rootcause_verdict_hint_appends_note_without_changing_status _______
+
+    def test_rootcause_verdict_hint_appends_note_without_changing_status() -> None:
+        # A "symptom-only" agent verdict surfaces as a note hint but must NOT change
+        # the derived status/verdict — the accountable decision stays with the auditor.
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        from audit_core.models import RemediationReview
+        overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "symptom-only",
+                                 "rootCauseRationale": "guards entry, not invariant"}]}
+        statuses = derive_statuses(remediation, RemediationReview(),
+                                   rootcause_verdicts=overlay)
+>       assert statuses[0].status == "fixed"       # unchanged
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: assert 'unverified' == 'fixed'
+E         
+E         - fixed
+E         + unverified
+
+tests/test_manual_remediation.py:45: AssertionError
+__________________ test_rootcause_verdict_fixed_adds_no_note ___________________
+
+    def test_rootcause_verdict_fixed_adds_no_note() -> None:
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        from audit_core.models import RemediationReview
+        overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "fixed-root-cause"}]}
+        statuses = derive_statuses(remediation, RemediationReview(),
+                                   rootcause_verdicts=overlay)
+>       assert statuses[0].note == ""  # a clean verdict adds no hint
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: assert 'fix verifica...ression suite' == ''
+E         
+E         + fix verification incomplete: require a neutralised PoC and passing regression suite
+
+tests/test_manual_remediation.py:59: AssertionError
+___________ test_derive_statuses_honours_documented_verified_status ____________
+
+    def test_derive_statuses_honours_documented_verified_status() -> None:
+        # #1230: an auditor hand-editing remediation.json per doc 9.5's *documented*
+        # schema writes status="verified" (the historical doc vocabulary). Before the
+        # reconciliation this hit the else branch and was silently demoted to
+        # "acknowledged" — a verified fix downgraded. It must now be honoured and map
+        # to "fixed", even without the separate rootCauseAddressed flag, since
+        # "verified" already asserts a complete, root-caused fix.
+        from audit_core.models import RemediationReview
+        remediation = {"fixes": [{"findingId": "H-01", "status": "verified"}]}
+        statuses = derive_statuses(remediation, RemediationReview())
+>       assert statuses[0].status == "fixed"
+E       AssertionError: assert 'unverified' == 'fixed'
+E         
+E         - fixed
+E         + unverified
+
+tests/test_manual_remediation.py:119: AssertionError
+________ test_derive_statuses_documented_vocabulary_mapped_not_demoted _________
+
+    def test_derive_statuses_documented_vocabulary_mapped_not_demoted() -> None:
+        # #1230: the full documented fixes[].status vocabulary maps to the final
+        # enum instead of falling through to "acknowledged".
+        from audit_core.models import RemediationReview
+        cases = {
+            "verified": "fixed",
+            "incomplete": "partial",
+            "new-issue-introduced": "partial",
+            "not-fixed": "acknowledged",
+        }
+        for doc_status, expected in cases.items():
+            remediation = {"fixes": [{
+                "findingId": "H-01", "status": doc_status,
+                "rootCauseAddressed": True,
+            }]}
+            statuses = derive_statuses(remediation, RemediationReview())
+>           assert statuses[0].status == expected, (doc_status, statuses[0].status)
+E           AssertionError: ('verified', 'unverified')
+E           assert 'unverified' == 'fixed'
+E             
+E             - fixed
+E             + unverified
+
+tests/test_manual_remediation.py:139: AssertionError
+___________________________ test_run_finalise_signed ___________________________
+
+tmp_path = PosixPath('/tmp/pytest-of-ik/pytest-458/test_run_finalise_signed0')
+
+    def test_run_finalise_signed(tmp_path: Path) -> None:
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        rv = run_semi_automated_remediation(tmp_path, remediation)
+        result = run_manual_remediation(
+            tmp_path, remediation, rv.to_dict(),
+            findings={"findings": [{"id": "H-01", "title": "bug", "severity": "High"}]},
+            auditor="alice", date="2026-07-08", verified_commit_range="a..b",
+        )
+        assert isinstance(result, Remediation)
+        assert isinstance(result.signoff, RemediationSignoff)
+>       assert result.signoff.signed is True
+E       assert False is True
+E        +  where False = RemediationSignoff(auditor='alice', date='2026-07-08', verifiedCommitRange='a..b', fixReviewLetter='Fix review covered.../high residual risk, or one whose severity did not resolve', "no fix reached status 'fixed', so nothing was verified"]).signed
+E        +    where RemediationSignoff(auditor='alice', date='2026-07-08', verifiedCommitRange='a..b', fixReviewLetter='Fix review covered.../high residual risk, or one whose severity did not resolve', "no fix reached status 'fixed', so nothing was verified"]) = Remediation(fixes=[FixVerification(findingId='H-01', commitHash='', status='fix-identified', rootCauseAddressed=True, ...high residual risk, or one whose severity did not resolve', "no fix reached status 'fixed', so nothing was verified"])).signoff
+
+tests/test_manual_remediation.py:212: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[9B] starting semi-automated remediation review
+[9B] 1 fix(es) were listed and NONE was assessed: no diff was available for any of them, so every classification is 'unknown'. This is an unreviewed set, not a clean review
+[9B] reviewed 1 fixes (0 actually assessed), 0 incomplete, 1 regression notes
+[9C] finalising remediation
+[9C] finalised: 1 statuses, 1 residual risks, signed=False
+________________ test_derive_statuses_non_dict_override_ignored ________________
+
+    def test_derive_statuses_non_dict_override_ignored() -> None:
+        # #1767: a malformed status override — a non-dict value, e.g. {"F-1": "fixed"}
+        # instead of {"F-1": {"status": "fixed"}} — must not crash derive_statuses.
+        # ``status-overrides.json`` is auditor-authored, so a shape slip has to honour
+        # the graceful-degradation contract (ignore + carry on), not abort the
+        # terminal phase with an AttributeError from `.get` on a str/list.
+        from audit_core.models import RemediationReview
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        # H-01 has a real fix, so its malformed override is ignored and it falls
+        # through to normal derivation ("fixed"). X-99 is known only via a malformed
+        # override, so it is dropped rather than emitted from a value we can't read.
+        statuses = derive_statuses(
+            remediation, RemediationReview(),
+            overrides={"H-01": "fixed", "X-99": ["reject"]},
+        )
+        by_id = {s.findingId: s for s in statuses}
+>       assert by_id["H-01"].status == "fixed"
+E       AssertionError: assert 'unverified' == 'fixed'
+E         
+E         - fixed
+E         + unverified
+
+tests/test_manual_remediation.py:300: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[9C] ignoring non-dict status override for 'H-01' (str)
+[9C] ignoring non-dict status override for 'X-99' (list)
+_______________ test_derive_statuses_works_without_findings_arg ________________
+
+    def test_derive_statuses_works_without_findings_arg() -> None:
+        # #1767: the dead `findings` parameter was removed (finding title/severity is
+        # consumed only in derive_residual_risks). derive_statuses derives per-finding
+        # status from the remediation/review alone and needs no findings argument.
+        from audit_core.models import RemediationReview
+        remediation = {"fixes": [
+            {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+        ]}
+        statuses = derive_statuses(remediation, RemediationReview())
+>       assert statuses[0].status == "fixed"
+E       AssertionError: assert 'unverified' == 'fixed'
+E         
+E         - fixed
+E         + unverified
+
+tests/test_manual_remediation.py:314: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_economic_modeling.py::test_registry_gas_default_does_not_override_a_live_gas_price
+FAILED tests/test_economic_modeling.py::test_reported_gas_price_and_its_source_describe_the_same_figure
+FAILED tests/test_manual_remediation.py::test_derive_statuses_fixed - Asserti...
+FAILED tests/test_manual_remediation.py::test_rootcause_verdict_hint_appends_note_without_changing_status
+FAILED tests/test_manual_remediation.py::test_rootcause_verdict_fixed_adds_no_note
+FAILED tests/test_manual_remediation.py::test_derive_statuses_honours_documented_verified_status
+FAILED tests/test_manual_remediation.py::test_derive_statuses_documented_vocabulary_mapped_not_demoted
+FAILED tests/test_manual_remediation.py::test_run_finalise_signed - assert Fa...
+FAILED tests/test_manual_remediation.py::test_derive_statuses_non_dict_override_ignored
+FAILED tests/test_manual_remediation.py::test_derive_statuses_works_without_findings_arg
+10 failed, 327 passed, 1 skipped in 15.85s

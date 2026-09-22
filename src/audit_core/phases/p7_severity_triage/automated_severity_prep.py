@@ -689,6 +689,25 @@ _PLATFORM_ALIASES: dict[str, str] = {
     "codehawks": "codehawks",
     "sherlock": "sherlock",
     "immunefi": "immunefi",
+    # HackenProof. Its Smart-Contract / Blockchain-DLT ladder is the same
+    # impact-first, funds-scaled, PoC-gated shape as Immunefi/Remedy, so it
+    # reuses `_rubric_immunefi` rather than getting a grid invented for it
+    # (#3742). Phase 0 `engagement_source` writes this slug from the bounty
+    # URL specifically so p7 grades on the platform ladder (#3441); it had no
+    # rubric block, so the slug that exists to select the ladder fell through
+    # to the generic one -- the exact "blank slug -> generic ladder" failure
+    # #3441 guards, arriving through a present-but-unbacked slug.
+    "hackenproof": "hackenproof",
+    # Remedy (r.xyz, operated by Hexens). Its programs publish the standard
+    # impact ladder — Critical for direct theft / permanent freezing /
+    # insolvency / governance takeover, High for unclaimed yield and temporary
+    # freezing, Medium for griefing and gas, Low, Informational ineligible —
+    # which is the same shape `_rubric_immunefi` already grades. The slug is
+    # kept distinct so the rubric note names the platform the auditor is
+    # actually submitting to. (#3742)
+    "remedy": "remedy",
+    "rxyz": "remedy",
+    "hexens": "remedy",
     "private": "private",
 }
 
@@ -706,6 +725,8 @@ _RUBRIC_NOTES: dict[str, str] = {
     "codehawks": "CodeHawks: assets-at-risk rubric. Direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
     "sherlock": "Sherlock: strict Medium definition. Findings requiring external conditions capped at Medium; sub-Medium is invalid (no Low bucket)",
     "immunefi": "Immunefi: impact-first, scaled by funds-at-risk; runnable PoC required for Critical/High",
+    "hackenproof": "HackenProof: impact-first Smart-Contract / Blockchain-DLT ladder, scaled by funds-at-risk; Critical = direct theft/loss, insolvency, unauthorized mint, permanent freeze or network shutdown, High = temporary freeze, unclaimed-yield theft, reorg-handling halt/unsafe-rollback, or permanent freeze fixable by upgrade; runnable PoC expected for Critical/High. Reward math lives in scope.rewardModel (10%-of-affected, $25k floor, $250k cap)",
+    "remedy": "Remedy (r.xyz): impact-first ladder. Critical = direct theft, permanent freezing, insolvency or governance manipulation; High = theft of unclaimed yield, temporary freezing of a day or more, theft under 10% of funds; Medium = griefing, theft of gas, unbounded gas consumption; Low below that; Informational is ineligible. Runnable PoC required for Critical/High",
     "private": "Private: map to client rubric; include remediation priority; informational notes expected",
 }
 
@@ -951,6 +972,14 @@ PLATFORM_RULES: dict[str, Callable[[str, dict], tuple[str, list[str]]]] = {
     "codehawks": _rubric_codehawks,
     "sherlock": _rubric_sherlock,
     "immunefi": _rubric_immunefi,
+    # HackenProof reuses the Immunefi rule: same impact-first ladder and the
+    # same PoC-gate on Critical/High. The reward figures differ but live in
+    # scope.rewardModel, not in the tier rule. (#3742-style mapping)
+    "hackenproof": _rubric_immunefi,
+    # Remedy reuses the Immunefi rule rather than getting one invented for it:
+    # the two ladders are the same impact-first shape, and a rubric written from
+    # guesswork grades worse than a mapped one. (#3742)
+    "remedy": _rubric_immunefi,
     "private": _rubric_private,
 }
 

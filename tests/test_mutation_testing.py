@@ -713,8 +713,10 @@ class TestFoundryCampaign:
         assert baseline_tests == 91, "the baseline must not be zeroed"
         assert verdicts == {"M0001": "killed"}
         assert "not usable" not in note
-        assert "NO test suite of its own" in note, (
-            "the score is real but it is not the project's, and must say so"
+        assert "NO Foundry test of the target's own" in note, (
+            "the score is real but it is not the project's, and must say so "
+            "-- scoped to what was actually looked for, since a Hardhat suite "
+            "is invisible to `forge test` rather than absent (#3882)"
         )
 
     def test_mutants_outside_the_foundry_build_are_not_scored_as_survivors(
@@ -1007,6 +1009,24 @@ class _Proc:
         self.stderr = ""
 
 
+#: What `forge config --json` answers in a test. `run_mutation_testing` reads
+#: the campaign's intensity from it (#3880), so a mock that returns the next
+#: queued `forge test` output for ANY command hands the baseline's output to the
+#: config read and then runs out. Dispatch on the command instead.
+_FORGE_CONFIG_JSON = (
+    '{"fuzz": {"runs": 256}, "invariant": {"runs": 256, "depth": 500}}'
+)
+
+
+def _queued_runner(outputs):
+    """A `runner.run` stand-in: `forge config` is answered, the rest is queued."""
+    def _run(cmd, *a, **k):
+        if list(cmd)[:2] == ["forge", "config"]:
+            return _Proc(0, _FORGE_CONFIG_JSON)
+        return outputs.pop(0)
+    return _run
+
+
 class TestRedButDiffableBaseline3769:
     """A suite with known-red tests still distinguishes a mutant. (#3769)
 
@@ -1096,7 +1116,7 @@ class TestRedButDiffableBaseline3769:
         self._repo_with_two_lines(tmp_path)
         outputs = [_Proc(1, _RED_BASELINE), _Proc(1, _RED_PLUS_NEW),
                    _Proc(1, _RED_BASELINE)]
-        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: outputs.pop(0))
+        monkeypatch.setattr(mt.runner, "run", _queued_runner(outputs))
         monkeypatch.setattr(mt.runner, "which", lambda n: "/usr/bin/forge")
         # No engine on PATH: an installed vertigo would run first and eat the
         # queued baseline output.
@@ -1191,3 +1211,272 @@ class TestRedButDiffableBaseline3769:
         verdicts, note, _ = mt._run_foundry_campaign(tmp_path, muts, 10)
         assert verdicts == {"M0001": "survived", "M0002": "survived"}
         assert "1 mutant(s) a baseline failure stopped failing" in note
+
+
+class TestBaselineCeilingAndIntensity3880:
+    """A fixed 180s ceiling silently changed what was measured. (#3880)
+
+    Two halves of one defect, both observed on a 198-test Phase-5 baseline:
+
+    * the ceiling was ALSO the hang detector, so a suite that is merely large
+      timed out and the whole pass reported `status: planned` /
+      `mutationScore: null` for a healthy suite;
+    * the workaround an operator reaches for — drive the campaign at a reduced
+      intensity through the environment — scores a different suite than the
+      project ships, and NOTHING in the artefact said so. Reproduced on a
+      scratch Foundry target: the same tree and the same 8-mutant plan scored
+      62.5% at the configured 64 fuzz runs and 37.5% under
+      `FOUNDRY_FUZZ_RUNS=1`, and the two artefacts differed only in the results.
+    """
+
+    def _mut(self, **kw):
+        from audit_core.models import Mutant
+        base = {"id": "M0001", "file": "src/V.sol", "line": 1,
+                "operator": "AOR", "original": "+", "mutated": "-",
+                "snippet": "uint256 x = a + b;"}
+        base.update(kw)
+        return Mutant(**base)
+
+    def _repo(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("uint256 x = a + b;\n")
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        return [self._mut()]
+
+    # ── the ceiling ──────────────────────────────────────────────────────
+
+    def test_the_baseline_is_not_capped_at_the_hang_detector(self):
+        """The baseline runs UNMUTATED, so no mutation can hang it: capping it
+        at the per-mutant hang threshold turned "this suite is large" into "the
+        baseline is not usable"."""
+        assert mt.run_timeout() > mt._FORGE_TEST_TIMEOUT
+        assert mt.run_timeout() >= 1800, (
+            "a 198-test suite at the project's configured invariant intensity "
+            "needs more than the 180s that refused to score it"
+        )
+
+    def test_a_mutant_ceiling_is_derived_from_the_measured_baseline(self):
+        """"Hung" is a claim about THIS tree: a mutant is hung relative to how
+        long the same tests take unmutated, not relative to a constant."""
+        assert mt.run_timeout(400.0) == 1200            # 3x the baseline
+        assert mt.run_timeout(0.5) == mt._FORGE_TEST_TIMEOUT   # never below the floor
+        assert mt.run_timeout(10_000.0) == 1800, (
+            "one run may not consume more than its share of the campaign's "
+            "own wall-clock budget"
+        )
+
+    def test_the_operator_can_override_the_ceiling(self, monkeypatch):
+        monkeypatch.setenv(mt.TEST_TIMEOUT_VAR, "900")
+        assert mt.run_timeout() == 900 and mt.run_timeout(1.0) == 900
+        # Never "no ceiling": 0 and junk mean "derive it".
+        monkeypatch.setenv(mt.TEST_TIMEOUT_VAR, "0")
+        assert mt.run_timeout(400.0) == 1200
+        monkeypatch.setenv(mt.TEST_TIMEOUT_VAR, "soon")
+        assert mt.run_timeout(400.0) == 1200
+
+    def test_the_baseline_run_is_given_the_derived_ceiling(
+            self, tmp_path, monkeypatch):
+        muts = self._repo(tmp_path)
+        seen: list[int] = []
+
+        def _run(cmd, **kw):
+            seen.append(kw.get("timeout"))
+            return _Proc(0, _GREEN_BASELINE)
+
+        monkeypatch.setattr(mt.runner, "run", _run)
+        mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert seen and seen[0] == mt.run_timeout(), (
+            "the baseline was still being run under the hang detector's cap"
+        )
+
+    def test_a_timed_out_baseline_names_the_ceiling_not_the_intensity(
+            self, tmp_path, monkeypatch):
+        """The operator's own workaround is the second half of the defect, so
+        the refusal must not send them towards it."""
+        muts = self._repo(tmp_path)
+        proc = _Proc(124, "")
+        proc.skipped_reason = "timed out after 1800s"
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: proc)
+
+        _verdicts, note, _tests = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert "runs UNMUTATED" in note
+        assert mt.TEST_TIMEOUT_VAR in note
+        assert "rather than reducing the fuzz" in note
+
+    # ── the intensity ────────────────────────────────────────────────────
+
+    def test_the_intensity_the_campaign_ran_at_reaches_the_artefact(
+            self, tmp_path, monkeypatch):
+        """Without it a score cannot be compared with the next run's."""
+        self._repo(tmp_path)
+        outputs = [_Proc(0, _GREEN_BASELINE), _Proc(0, _GREEN_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", _queued_runner(outputs))
+        monkeypatch.setattr(mt.runner, "which", lambda n: "/usr/bin/forge")
+        monkeypatch.setattr(mt, "_detect_engine",
+                            lambda: ("vertigo-rs", "vertigo", False))
+
+        res = run_mutation_testing(tmp_path, output_dir=tmp_path / "out",
+                                   run_campaign=True, max_mutants=1)
+        intensity = res["campaignIntensity"]
+        assert intensity["fuzzRuns"] == 256
+        assert (intensity["invariantRuns"], intensity["invariantDepth"]) == (256, 500)
+        assert intensity["source"] == "forge config --json"
+        assert "measured at fuzz 256 run(s), invariant 256x500" in res["notes"]
+
+    def test_an_environment_imposed_intensity_is_flagged_as_not_the_projects(
+            self, tmp_path, monkeypatch):
+        """The load-bearing half. A campaign driven at 16x25 to fit a ceiling
+        makes every survivor a lower bound and every kill one earned against a
+        weaker suite than the project ships."""
+        self._repo(tmp_path)
+        outputs = [_Proc(0, _GREEN_BASELINE), _Proc(0, _GREEN_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", _queued_runner(outputs))
+        monkeypatch.setattr(mt.runner, "which", lambda n: "/usr/bin/forge")
+        monkeypatch.setattr(mt, "_detect_engine",
+                            lambda: ("vertigo-rs", "vertigo", False))
+        # Exactly how an operator gets these to forge: the intensity variables
+        # are NOT on the child-environment allowlist by themselves.
+        monkeypatch.setenv("FOUNDRY_INVARIANT_RUNS", "16")
+        monkeypatch.setenv("FOUNDRY_INVARIANT_DEPTH", "25")
+        monkeypatch.setenv("AUDIT_CORE_ENV_PASSTHROUGH",
+                           "FOUNDRY_INVARIANT_RUNS,FOUNDRY_INVARIANT_DEPTH")
+
+        res = run_mutation_testing(tmp_path, output_dir=tmp_path / "out",
+                                   run_campaign=True, max_mutants=1)
+        assert res["campaignIntensity"]["envOverrides"] == [
+            "FOUNDRY_INVARIANT_DEPTH", "FOUNDRY_INVARIANT_RUNS",
+        ]
+        assert "imposed from the ENVIRONMENT" in res["notes"]
+        assert "making every SURVIVOR a lower bound" in res["notes"]
+        md = render("mutation-results.json", res)
+        assert "came from the ENVIRONMENT" in md
+
+    def test_an_intensity_variable_that_never_reaches_forge_is_not_an_override(
+            self, tmp_path, monkeypatch):
+        """A variable set in the operator's shell but stopped by the allowlist
+        changed nothing, and reporting it would cry wolf on a clean run."""
+        self._repo(tmp_path)
+        outputs = [_Proc(0, _GREEN_BASELINE), _Proc(0, _GREEN_BASELINE)]
+        monkeypatch.setattr(mt.runner, "run", _queued_runner(outputs))
+        monkeypatch.setattr(mt.runner, "which", lambda n: "/usr/bin/forge")
+        monkeypatch.setattr(mt, "_detect_engine",
+                            lambda: ("vertigo-rs", "vertigo", False))
+        monkeypatch.delenv("AUDIT_CORE_ENV_PASSTHROUGH", raising=False)
+        monkeypatch.delenv("AUDIT_CORE_ENV_INHERIT", raising=False)
+        monkeypatch.setenv("FOUNDRY_INVARIANT_RUNS", "16")
+
+        res = run_mutation_testing(tmp_path, output_dir=tmp_path / "out",
+                                   run_campaign=True, max_mutants=1)
+        assert res["campaignIntensity"]["envOverrides"] == []
+
+    def test_audit_cores_own_campaign_settings_are_not_operator_overrides(self):
+        """The fixed fuzz seed and the failure-persist dir make one run
+        comparable with the next; they do not change the suite's power."""
+        env = mt._campaign_env(Path("/tmp/persist"))
+        assert set(env) <= mt._AUDIT_CORE_SET_ENV
+        with_seed = mt.runner.child_env(env)
+        assert "FOUNDRY_FUZZ_SEED" in with_seed
+        assert [n for n in mt._INTENSITY_ENV
+                if n in with_seed and n not in mt._AUDIT_CORE_SET_ENV
+                and n != "FOUNDRY_PROFILE"] == []
+
+    def test_an_unreadable_intensity_is_a_caveat_not_a_claimed_default(
+            self, tmp_path, monkeypatch):
+        """Recording "256x500" for a `forge config` that never answered would
+        put a number nobody measured next to the score."""
+        self._repo(tmp_path)
+        broken = _Proc(1, "")
+        broken.skipped_reason = "could not be executed"
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: broken)
+        got = mt.campaign_intensity(tmp_path, {})
+        assert got.source == "" and got.fuzzRuns is None
+        assert "could not be executed" in got.reason
+        assert "could NOT be read" in mt.intensity_note(got)
+
+
+class TestNoSuiteClaimIsScopedToFoundry3882:
+    """"The target carries NO test suite of its own" was a false claim. (#3882)
+
+    The campaign can only drive `forge test`, so the predicate behind that
+    sentence — `target_has_own_foundry_tests` — looks for `.sol` under the
+    Foundry test root and nothing else. It answered correctly on a real
+    engagement (Hardhat-only target, no `.t.sol` of its own) and the note then
+    turned that Foundry-scoped observation into a universal verdict about a
+    project shipping a 122-test Hardhat suite at 100% statement, branch,
+    function and line coverage.
+
+    Phase 8 reads this artefact, so the sentence was one hop from a client
+    report: not a missing measurement but a confident false assertion about the
+    client's engineering, and one that quietly reframed "audit-core's generated
+    properties caught 21%" into an implied claim about the project's own tests.
+    """
+
+    def _hardhat_shaped(self, tmp_path):
+        """A target that tests in Hardhat: a real suite, no Foundry test."""
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "V.sol").write_text("uint256 x = a + b;\n")
+        gen = tmp_path / "test" / "audit-core"
+        gen.mkdir(parents=True)
+        (gen / "Gen.t.sol").write_text(
+            "// Generated by audit-core\ncontract G { function test_a() public {} }\n")
+        app = tmp_path / "app" / "test"
+        app.mkdir(parents=True)
+        (tmp_path / "app" / "hardhat.config.ts").write_text("export default {};\n")
+        (app / "V.ts").write_text('describe("V", () => { it("works", () => {}); });\n')
+        return [self._mut()]
+
+    def _mut(self, **kw):
+        from audit_core.models import Mutant
+        base = {"id": "M0001", "file": "src/V.sol", "line": 1,
+                "operator": "AOR", "original": "+", "mutated": "-",
+                "snippet": "uint256 x = a + b;"}
+        base.update(kw)
+        return Mutant(**base)
+
+    def test_the_note_does_not_claim_the_target_has_no_tests(
+            self, tmp_path, monkeypatch):
+        muts = self._hardhat_shaped(tmp_path)
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Proc(0, _GREEN_BASELINE))
+
+        _verdicts, note, _tests = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert "carries NO test suite of its own" not in note, (
+            "a Foundry-scoped look cannot support a universal claim about the "
+            "project's testing, and this one lands in a client report"
+        )
+
+    def test_the_note_states_the_observation_and_where_it_looked(
+            self, tmp_path, monkeypatch):
+        muts = self._hardhat_shaped(tmp_path)
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Proc(0, _GREEN_BASELINE))
+
+        _verdicts, note, _tests = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert "NO Foundry test of the target's own was found under test/" in note
+        assert "neither measured nor denied" in note, (
+            "the honest position is that a Hardhat/Truffle suite is invisible "
+            "to `forge test`, not that it does not exist"
+        )
+
+    def test_a_real_foundry_suite_still_gets_no_such_clause(
+            self, tmp_path, monkeypatch):
+        """The clause must stay scoped: a target WITH its own Foundry tests is
+        scored against them and the caveat does not apply."""
+        muts = self._hardhat_shaped(tmp_path)
+        own = tmp_path / "test" / "V.t.sol"
+        own.write_text("contract VTest { function test_a() public {} }\n")
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Proc(0, _GREEN_BASELINE))
+
+        _verdicts, note, _tests = mt._run_foundry_campaign(tmp_path, muts, 10)
+        assert "NO Foundry test of the target's own" not in note
+
+    def test_the_kill_rate_pass_makes_no_such_claim(self):
+        """`invariant_kill_rate` scores audit-core's OWN invariants by
+        construction, so it never had a second copy of this sentence to fix."""
+        from pathlib import Path
+
+        text = Path(
+            "src/audit_core/phases/p5_dynamic_analysis/invariant_kill_rate.py"
+        ).read_text()
+        assert "test suite of its own" not in text

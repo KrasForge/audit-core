@@ -99,6 +99,15 @@ class ScopeDependency:
 
 
 @dataclass
+class ScopeProject:
+    """One independently buildable project inside the engagement repository."""
+
+    root: str = ""  # repo-relative; "." for the repository root
+    framework: str = ""
+    dependencies: list[ScopeDependency] = field(default_factory=list)
+
+
+@dataclass
 class PreviousAuditEntry:
     auditor: str = ""
     date: str = ""
@@ -144,6 +153,9 @@ class ScopeArtefact(_Artefact):
     chains: list[ChainEntry] = field(default_factory=list)
     actors: list[ScopeActor] = field(default_factory=list)
     dependencies: list[ScopeDependency] = field(default_factory=list)
+    # Non-lossy build topology for monorepos. ``target`` remains the legacy
+    # primary-project view for backwards compatibility.
+    projects: list[ScopeProject] = field(default_factory=list)
     upgradeModel: str = ""
     #: What the pattern scan can honestly claim: ``detected`` (``upgradeModel``
     #: names the families found), ``none-found`` (files were scanned and no
@@ -466,6 +478,12 @@ class FactoryEntry:
     chain: str = ""
     childEvent: str = ""  # e.g. InstanceDeployed(address)
     childCount: int = -1  # -1 = not enumerated (offline / no RPC)
+    # The contract-creation mechanism actually seen in this factory's source:
+    # "clone" (minimal proxy) or "create" (new X / CREATE2 / creationCode).
+    # An entry is only built when one of them is present, so this doubles as the
+    # evidence that the entry is a factory at all rather than a contract that
+    # merely names a function `create…`. (#3702)
+    createsVia: str = ""
     source: str = ""
 
 
@@ -2337,6 +2355,7 @@ class BugClass:
 class ReviewQueueEntry:
     priority: int = 0
     entryPoint: str = ""
+    file: str = ""
     callChain: list[str] = field(default_factory=list)
     stateVarsReadWritten: list[str] = field(default_factory=list)
     externalCalls: list[str] = field(default_factory=list)
@@ -3155,6 +3174,18 @@ class InvariantSuite(_Artefact):
     #: reported ``buildVerified: true``. (#3705)
     pendingBinding: bool = False
     boundContract: str = ""
+    #: The file that binds the suite runnably, relative to the repo, or "" when
+    #: nothing does. The binding used to be detected by FILENAME — every file
+    #: except ``ConsolidatedInvariantsBound.t.sol`` was searched — so an auditor
+    #: who implemented ``_deployTarget()`` where the stub's own header tells
+    #: them to was invisible: the fixture was overwritten with the reverting
+    #: stub on the next run, and the artefact reported ``pendingBinding: true``
+    #: over properties that compiled and ran. (#3874)
+    bindingPath: str = ""
+    #: Non-empty when ``bindingPath`` is a filename the generator owns and will
+    #: reclaim. Honouring a binding wherever it lives is right; saying nothing
+    #: about where it is DURABLE is how the fixture gets rewritten later. (#3874)
+    bindingOverwriteRisk: str = ""
     #: Whether this lane decided anything, read by the closure ledger. A suite
     #: that encoded nothing, lost everything to a compile failure, or is still
     #: unbound has produced no verdict about the target, and an absence of
@@ -3314,6 +3345,24 @@ class StaticAnalysisRun:
     coverageLimitation: str = ""
     analysedTargets: int | None = None
     totalTargets: int | None = None
+    # Which pass produced this row, and when (ISO-8601 UTC). `merge_runs`
+    # deliberately leaves a row the incoming producer does not mention
+    # UNTOUCHED — that is what stops `scan_all` and `standard_static_analyzers`
+    # erasing each other (#3290) — but a survivor was byte-identical to a row
+    # the current pass had just produced, so nothing in the artefact could tell
+    # "this run produced this" from "this survived from an earlier run". A
+    # `standard_static_analyzers` pass launched with a PATH missing
+    # ~/.local/bin ran 2 of 10 analyzers, exited 0, and the merged artefact
+    # still showed full slither / wake / aderyn rows 70-90 minutes stale under
+    # `degraded: false`. Two humans and three agents read it as a complete run.
+    # (#3742)
+    producedBy: str = ""
+    producedAt: str = ""
+    # True when the most recent merge did NOT refresh this row: it survived
+    # from an earlier pass. `coverageLimitation` states the same fact in prose,
+    # naming the producing pass and, when the merge knows it, why this pass did
+    # not re-run the tool. (#3742)
+    carriedForward: bool = False
 
     def __post_init__(self) -> None:
         """A skipped run always states why, without every call site repeating it.
@@ -3444,6 +3493,14 @@ class StaticAnalysis(_Artefact):
     #: ``{excluded segment: count}`` behind that tally, so a future analyzer
     #: that reintroduces a leak shows up as a number rather than as silence.
     outOfScopeDropReasons: dict = field(default_factory=dict)
+    #: How many analyzers the *pass* was expected to run, and how many actually
+    #: produced a result. ``len(runs)`` cannot answer this after a merge — it
+    #: counts rows carried forward from every earlier pass too — and that is
+    #: precisely how a 2-of-10 pass read as a complete one. Zero on a producer
+    #: that is not the analyzer sweep, so ``merge_into``'s truthy-wins rule
+    #: leaves the sweep's numbers alone. (#3742)
+    analyzersExpected: int = 0
+    analyzersRun: int = 0
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
@@ -3929,6 +3986,18 @@ class ExistingSuiteResults:
     #: suite can read it — so it is recorded rather than left to be inferred from
     #: the code. (#3333)
     credentialsExposed: list[str] = field(default_factory=list)
+    #: The build root the suite tool was actually invoked in, relative to the
+    #: repo — "" for the repo root itself. The runner used to be hard-wired to
+    #: the repo root while the framework string came from the nested-aware
+    #: probe, so a per-chain monorepo produced "compile-failed" from a tool that
+    #: never reached a config file. Recorded, not inferred, so the choice is
+    #: auditable from the artefact. (#3801)
+    projectRoot: str = ""
+    #: EVERY root carrying a config for ``framework``, shallowest first, of
+    #: which ``projectRoot`` is the one driven. A monorepo with one project per
+    #: chain has more than one, and picking one silently is how the other half
+    #: goes unaudited — the reader has to be able to see what was left. (#3801)
+    candidateRoots: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -4403,6 +4472,47 @@ class TruncatedFile:
 
 
 @dataclass
+class CampaignIntensity:
+    """The fuzz/invariant settings the campaign's `forge test` actually ran at.
+
+    A mutation score is a statement about a *suite*, and a suite's power depends
+    on how hard it was run: 16 invariant runs x 25 depth catch less than the
+    256 x 100 the project configured, so the same tree scores differently under
+    each and the artefact used to look identical either way. Measured on a
+    scratch target, one 8-mutant plan scored 62.5% at the tree's configured 64
+    fuzz runs and 37.5% with ``FOUNDRY_FUZZ_RUNS=1`` in the environment, and
+    NOTHING in either artefact distinguished them.
+
+    The intensity is not fixed by the repo, either: ``FOUNDRY_PROFILE`` is on
+    the child-environment allowlist unconditionally, and an operator can widen
+    that allowlist (``AUDIT_CORE_ENV_PASSTHROUGH`` / ``AUDIT_CORE_ENV_INHERIT``)
+    to hand ``forge`` any setting at all — which is exactly what an operator
+    does to get a large suite under a wall-clock ceiling. So it is read back
+    from ``forge config --json`` under the campaign's own environment, i.e. what
+    ``forge test`` will really use, rather than parsed out of ``foundry.toml``.
+
+    ``envOverrides`` is the load-bearing half: with it non-empty the score was
+    measured under conditions the project does not ship, every survivor is a
+    lower bound, and every kill was earned against a weaker suite. (#3880)
+    """
+
+    #: Where the numbers came from. Empty means they could not be read, which
+    #: is a caveat on the score, not a claim that the defaults applied.
+    source: str = ""
+    profile: str = ""                     # FOUNDRY_PROFILE in effect
+    fuzzRuns: int | None = None
+    invariantRuns: int | None = None
+    invariantDepth: int | None = None
+    #: Intensity variables that reached the child from the ENVIRONMENT and
+    #: override the project's own configuration. audit-core's own campaign
+    #: settings (the fixed fuzz seed, the failure-persist dir) are excluded:
+    #: they make runs comparable, they do not change the suite's power.
+    envOverrides: list[str] = field(default_factory=list)
+    #: Why the intensity could not be read, when it could not.
+    reason: str = ""
+
+
+@dataclass
 class MutationResults(_Artefact):
     engine: str = ""
     engineAvailable: bool = False
@@ -4429,6 +4539,10 @@ class MutationResults(_Artefact):
     #: read from forge's output, which is a caveat on the score, not a zero.
     #: (#3530)
     baselineTestsExecuted: int | None = None
+    #: What the campaign was run AT. Without it a score cannot be compared with
+    #: the next run's, or with the project's own CI. ``None`` when no campaign
+    #: executed. (#3880)
+    campaignIntensity: CampaignIntensity | None = None
     mutants: list[Mutant] = field(default_factory=list)
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
@@ -4525,6 +4639,11 @@ class InvariantKillRate(_Artefact):
     #: killed / scored. ``None`` when nothing was executed — the difference
     #: between "our invariants kill 0%" and "we never measured".
     invariantKillRate: float | None = None
+    #: The fuzz/invariant settings the harness runs actually used. Same reason
+    #: as ``MutationResults.campaignIntensity``: this pass scores audit-core's
+    #: own generated invariants, and a derivation method's kill-rate measured at
+    #: a reduced intensity is not the kill-rate it ships with. (#3880)
+    campaignIntensity: CampaignIntensity | None = None
     perMutant: list[MutantKill] = field(default_factory=list)
     perInvariant: list[InvariantKillScore] = field(default_factory=list)
     perMethod: list[MethodKillScore] = field(default_factory=list)
@@ -6177,7 +6296,9 @@ class RefutationTask(_Artefact):
     """One conclusion to try to falsify: what was concluded safe/benign and why."""
 
     conclusionId: str = ""
-    kind: str = ""          # discarded | downgraded | benign-argument | vacuous-green
+    # discarded | poc-not-applicable | downgraded | benign-argument |
+    # vacuous-green | unknown-not-green | single-lane-high
+    kind: str = ""
     claim: str = ""         # the safe/benign statement being challenged
     locus: str = ""         # file:line / function the claim is about
     targetFields: list[str] = field(default_factory=list)
@@ -7291,6 +7412,8 @@ class SurfaceSweep(_Artefact):
 class Finding:
     id: str = ""
     lane: str = ""
+    discoveryId: str = ""
+    briefId: str = ""
     status: str = ""
     severity: str = ""
     title: str = ""
@@ -7640,7 +7763,7 @@ class RemediationReview(_Artefact):
 @dataclass
 class RemediationStatus:
     findingId: str = ""
-    # fixed | partial | mitigated | acknowledged | disputed
+    # fixed | partial | mitigated | acknowledged | disputed | unverified
     status: str = ""
     verdict: str = ""  # accept | reject
     note: str = ""
@@ -7784,6 +7907,14 @@ class VmSemanticDiffReport(_Artefact):
     suggestedInvariants: list[SuggestedInvariant] = field(default_factory=list)
     suggestedHarnesses: list[SuggestedHarness] = field(default_factory=list)
     riskSummary: str = ""
+    #: Why no comparison was made. Set when a requested chain has no registered
+    #: semantic profile: the producer used to raise `ValueError` out through
+    #: `main()` instead, which exited non-zero, wrote no artefact and recorded
+    #: no ledger row, so "does not apply to this target", "crashed" and "never
+    #: run" were all indistinguishable `open`. An absent profile is the same
+    #: class of condition as an absent binary, and gets the same graceful
+    #: degradation. (#3855)
+    skippedReason: str = ""
     notes: str = ""
 
 
@@ -8532,6 +8663,8 @@ class StateMachine:
 @dataclass
 class StateMachineReport(_Artefact):
     """Output of state machine analysis."""
+
+    jointLifecycle: dict = field(default_factory=dict)
 
     machines: list[StateMachine] = field(default_factory=list)
     risks: list[StateMachineRisk] = field(default_factory=list)

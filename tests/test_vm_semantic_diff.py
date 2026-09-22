@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 
@@ -322,13 +323,131 @@ class TestMissingFields:
         report = build_vm_semantic_diff(inp)
         assert all(m.category != "storage" for m in report.mismatches)
 
-    def test_unknown_chain_name_raises(self):
-        with pytest.raises(ValueError, match="Unknown source chain"):
-            build_vm_semantic_diff_from_names("nonexistent", "evm")
 
-    def test_unknown_dest_chain_raises(self):
-        with pytest.raises(ValueError, match="Unknown dest chain"):
-            build_vm_semantic_diff_from_names("evm", "nonexistent")
+# ── Unregistered chain degrades, never crashes (#3855) ─────────────────
+
+
+class TestUnregisteredChainSkips:
+    """An unprofiled chain name is a recorded skip, not a traceback. (#3855)
+
+    Reported from a Phase 2 run on a bridge whose two build roots are EVM and
+    TVM: `vm-diff --source-chain evm --dest-chain tron` raised `ValueError` out
+    through `main()`, so the run exited 1 with no artifact and no ledger row,
+    and `phase_status` could not tell "did not apply" from "crashed" from
+    "never run". These pin the degradation, NOT a TVM profile: `tron` stays
+    unregistered on purpose, because a fabricated VM profile would make the
+    diff report confident mismatches against semantics nobody researched.
+    """
+
+    def test_unknown_dest_chain_returns_skipped_report(self):
+        report = build_vm_semantic_diff_from_names("evm", "tron")
+        assert report.skippedReason
+        assert "'tron'" in report.skippedReason
+        assert report.mismatches == []
+
+    def test_unknown_source_chain_returns_skipped_report(self):
+        report = build_vm_semantic_diff_from_names("tron", "evm")
+        assert report.skippedReason
+        assert "'tron'" in report.skippedReason
+        assert report.mismatches == []
+
+    def test_skip_reason_enumerates_the_registered_set(self):
+        report = build_vm_semantic_diff_from_names("evm", "tron")
+        for name in list_framework_profiles():
+            assert name in report.skippedReason
+
+    def test_both_chains_unknown_names_both(self):
+        report = build_vm_semantic_diff_from_names("tron", "ton")
+        assert "'tron'" in report.skippedReason
+        assert "'ton'" in report.skippedReason
+
+    def test_requested_names_are_recorded_without_inventing_semantics(self):
+        report = build_vm_semantic_diff_from_names("evm", "tron")
+        assert report.dest.chain == "tron"
+        # Every semantic field stays empty: the placeholder records the request,
+        # it does not model the VM.
+        assert report.dest.addressFormat == ""
+        assert report.dest.integerModel == ""
+        assert report.source.chain == "EVM"
+
+    def test_skip_is_written_to_the_artifact_and_the_markdown(self, tmp_path):
+        report = build_vm_semantic_diff_from_names(
+            "evm", "tron", output_dir=tmp_path,
+        )
+        raw = (tmp_path / "raw" / "vm-semantic-diff.txt").read_text()
+        assert "Skipped:" in raw
+        assert "skippedReason" in report.to_dict()
+        assert report.to_dict()["skippedReason"] == report.skippedReason
+
+    def test_deliverable_markdown_states_the_skip(self):
+        from audit_core.render import render
+
+        report = build_vm_semantic_diff_from_names("evm", "tron")
+        md = render("vm-semantic-diff.json", report.to_dict())
+        assert "Skipped:" in md
+
+    def test_cli_writes_an_artifact_and_does_not_raise(self, tmp_path):
+        from audit_core.cli import _cmd_vm_semantic_diff
+
+        args = argparse.Namespace(
+            input_file=None,
+            output_format="both",
+            framework=None,
+            strict=False,
+            skip_markdown=False,
+            repo=tmp_path,
+            source_chain="evm",
+            dest_chain="tron",
+            output_dir=tmp_path / "out",
+        )
+        _cmd_vm_semantic_diff(args)
+        written = (tmp_path / "out" / "p2_threat_modeling"
+                   / "vm-semantic-diff.json")
+        body = json.loads(written.read_text())
+        assert body["skippedReason"]
+        assert body["mismatches"] == []
+
+    def test_skipped_artifact_reads_as_a_ledger_skip(self, tmp_path):
+        """The recorder maps `skippedReason` to ledger `skipped`. (#3855)"""
+        from audit_core.phase_closure import (
+            note_artifact_decision,
+            reset_decisions,
+            undecided_reason,
+        )
+
+        report = build_vm_semantic_diff_from_names("evm", "tron")
+        reset_decisions()
+        note_artifact_decision("vm-semantic-diff.json", report.to_dict())
+        assert undecided_reason()
+        reset_decisions()
+
+    def test_two_known_chains_are_unchanged(self):
+        report = build_vm_semantic_diff_from_names("evm", "solana")
+        assert report.skippedReason == ""
+        assert report.mismatches
+
+    def test_help_text_names_the_registered_set(self):
+        """`--help` must not drift from the registry. (#3855)
+
+        The old help said "e.g. evm, soroban, cosmwasm, solana", which reads as
+        an open-ended example when it is in fact the entire registry, so an
+        operator had no way to learn the set except by crashing the tool.
+        """
+        import contextlib
+        import io
+
+        from audit_core.cli import build_parser
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), pytest.raises(SystemExit):
+            build_parser().parse_args(["vm-diff", "--help"])
+        text = buf.getvalue()
+        # The four built-ins, spelled out rather than read from the live
+        # registry: other tests in this module call
+        # `register_framework_profile` and leave their fixtures behind.
+        for name in ("cosmwasm", "evm", "solana", "soroban"):
+            assert name in list_framework_profiles()
+            assert name in text, f"{name} is registered but --help omits it"
 
 
 # ── Normalisation avoids false positives ─────────────────────────────

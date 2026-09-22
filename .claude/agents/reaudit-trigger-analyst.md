@@ -1,6 +1,6 @@
 ---
 name: reaudit-trigger-analyst
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 10 re-audit-trigger specialist. Use to wire continuous diff-detection against the audited baseline and classify each on-chain change into a re-scope decision.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__reaudit_delta, mcp__audit-core__record_tool_defect

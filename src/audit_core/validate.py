@@ -928,6 +928,56 @@ def _check_phase_fanout(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_undecided_properties(output_dir: Path) -> list[ValidationIssue]:
+    """Invariants the run derived and then never decided. (#3733)
+
+    An **error**, unlike the fan-out check, because this is not a question of
+    how the work was staffed — it is a coverage claim that is false. A phase 5
+    that closes with registered invariants still undecided has reported a
+    campaign that checked nothing, and "0 violations" from such a run reads as
+    "clean" to every downstream consumer: p6 picks PoC targets from it, p8
+    renders it as assurance.
+
+    Measured across ten engagements before this existed: 983 invariants carried
+    2 expressions, ``invariant_suite`` encoded 0 of 2705 properties, and every
+    phase still closed green on its TOOL tally.
+
+    The honest escape is ``undecidable`` with a named blocker — a signed oracle
+    payload, an unbuildable fixture. That is a recorded decision and closes the
+    property, exactly as an N/A waiver closes a tool.
+    """
+    from audit_core.phase_closure import PROPERTY_PHASE, closure
+
+    issues: list[ValidationIssue] = []
+    try:
+        reports = closure(output_dir)
+    except OSError:
+        return issues
+    for rep in reports:
+        if rep.phase != PROPERTY_PHASE:
+            continue
+        props = rep.properties or {}
+        undecided = list(props.get("undecided", ()))
+        if not rep.started or not undecided:
+            continue
+        shown = ", ".join(undecided[:8])
+        more = f" (+{len(undecided) - 8} more)" if len(undecided) > 8 else ""
+        issues.append(ValidationIssue(
+            severity="error",
+            artefact="phase-ledger.json",
+            path=f"properties.{rep.phase}",
+            message=(
+                f"{rep.phase} ran with {len(undecided)} of "
+                f"{props.get('expected', 0)} derived invariant(s) never "
+                f"decided: {shown}{more}. An undecided invariant is UNTESTED, "
+                "not passing, and a tool tally cannot see the difference. "
+                "Record each with record_property as holds, violated, or "
+                "undecidable with a named blocker"
+            ),
+        ))
+    return issues
+
+
 def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
     """A traceability row must not name an unimplemented scaffold as its PoC.
 
@@ -1108,6 +1158,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_incompleteness_stamps(output_dir)
         + _check_scaffold_poc_paths(output_dir)
         + _check_phase_fanout(output_dir)
+        + _check_undecided_properties(output_dir)
         + _check_tool_defects(output_dir)
         + _check_claim_contradictions(output_dir)
     )

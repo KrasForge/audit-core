@@ -583,6 +583,37 @@ def _poc_is_verified(poc: object) -> bool:
     )
 
 
+def _poc_verified_flags(validated_findings: dict | None) -> dict[str, bool]:
+    """Map each finding id → "p6 ran this PoC and it passed". (#3789)
+
+    Same rejoin shape and same channel as ``_poc_texts`` /
+    ``_observed_results``, and for the same reason: p6 is where a PoC is RUN,
+    so it is the only artefact that knows the run went green. #3671 said the
+    flag was "routed the same way" and only ever added the READER in
+    ``immunefi_reports``; the producer kept reading ``verified`` off the p7
+    record, and ``TriagedPoCInfo`` carries ``{file, command, expectedOutput}``
+    and nothing else. So on a run with 80 passing PoCs, all 119 prefilled
+    records came out ``pocVerified: false`` by construction, and every
+    per-finding report was emitted as having no runnable PoC.
+
+    Only a true entry is stored: absence means "p6 does not say this passed",
+    which keeps a record's own flag able to answer instead of being overruled
+    by a lookup that knows nothing. ``_poc_is_verified`` still gates each p6
+    record, so a scaffold — flagged or named by the reserved suffix — is not
+    verified here either.
+    """
+    out: dict[str, bool] = {}
+    for vf in (validated_findings or {}).get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+        if not _poc_is_verified(vf.get("poc")):
+            continue
+        for key in (vf.get("id"), vf.get("sourceId")):
+            if _is_identity(key):
+                out.setdefault(str(key), True)
+    return out
+
+
 def _merge_poc_text(upstream: str, own: object) -> str:
     """p6 owns the file and the command; the record owns the caveat. (#3677)
 
@@ -657,6 +688,7 @@ def prefill_finding_templates(
     poc_texts: dict[str, str] | None = None,
     root_causes: dict[str, str] | None = None,
     observed_results: dict[str, str] | None = None,
+    poc_verified: dict[str, bool] | None = None,
 ) -> list[PreFilledFinding]:
     """8A.3 — Pre-populate report template fields from triaged findings.
 
@@ -670,13 +702,16 @@ def prefill_finding_templates(
     forward, so every write-up was pre-filled with an empty root cause (#3274).
     ``observed_results`` maps a finding id → the terminal output of the passing
     PoC, the evidence the report's "Observed Result" section renders and which
-    had no producer at all until #3781.
+    had no producer at all until #3781. ``poc_verified`` maps a finding id →
+    p6's verdict that the PoC ran green, rejoined the same way because the
+    p6 -> p7 copy drops the flag entirely (#3789).
     """
     source_locations = source_locations or {}
     attack_scenarios = attack_scenarios or {}
     poc_texts = poc_texts or {}
     root_causes = root_causes or {}
     observed_results = observed_results or {}
+    poc_verified = poc_verified or {}
     # Build id → assigned mapping
     id_to_assigned: dict[str, FindingIdMapping] = {}
     for m in id_mappings:
@@ -850,7 +885,19 @@ def prefill_finding_templates(
                 or f.get("actorTrustLevel") or ""),
             # `_poc_to_text` flattens the p6 dict to prose, and `verified` is
             # the one part of it a downstream predicate needs as a FLAG.
-            pocVerified=_poc_is_verified(f.get("poc")),
+            #
+            # Rejoined from p6 on the same three back-refs as the PoC text and
+            # the observed result, because the p7 record CANNOT carry the
+            # answer: `TriagedPoCInfo` is `{file, command, expectedOutput}`, so
+            # reading the flag off `f` alone made every record false however
+            # many PoCs had actually run. The record's own flag still wins when
+            # it has one — same precedence as `observedResult` — and p6's
+            # verdict only fills the gap that copy leaves. (#3789)
+            pocVerified=_poc_is_verified(f.get("poc")) or bool(
+                (poc_verified.get(src_ref) if _is_identity(src_ref) else False)
+                or poc_verified.get(fid)
+                or any(m in poc_verified for m in (f.get("mergedFrom") or []))
+            ),
             # The PoC's terminal output, kept OUT of the flattened `poc` text
             # on purpose: `poc` is the reproduce instruction a reader runs, and
             # folding a hundred lines of `forge test` output into it would bury
@@ -1101,9 +1148,12 @@ def run_automated_report_prep(
     # The captured `forge test` output of each passing PoC, so the report's
     # "Observed Result" section has something to render. (#3781)
     observed_results = _observed_results(validated_findings)
+    # p6's "this PoC ran green" verdict, which the p7 copy of the PoC record
+    # does not carry, so nothing downstream could see it. (#3789)
+    poc_verified = _poc_verified_flags(validated_findings)
     pre_filled = prefill_finding_templates(
         findings, id_mappings, source_locations, attack_scenarios, poc_texts,
-        root_causes, observed_results,
+        root_causes, observed_results, poc_verified,
     )
 
     # 8A.4

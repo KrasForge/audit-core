@@ -1,0 +1,15 @@
+[
+  "src/audit_core/artifact_provenance.py",
+  "src/audit_core/phase_inputs.py",
+  "src/audit_core/phases/p0_scoping/sbom_ingestion.py",
+  "src/audit_core/phases/p1_fingerprinting/fork_delta.py",
+  "src/audit_core/phases/p6_exploit_development/economic_modeling.py",
+  "src/audit_core/phases/p9_remediation/automated_remediation.py",
+  "src/audit_core/phases/p9_remediation/manual_remediation.py",
+  "src/audit_core/models.py",
+  "tests/test_gather_sources_nested_roots.py",
+  "tests/test_manual_remediation.py",
+  "tests/test_p9_review_gates.py",
+  "tests/test_remediation_expansion.py",
+  "tests/test_all_phase_review_fixes.py"
+]

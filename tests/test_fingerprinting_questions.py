@@ -3013,3 +3013,90 @@ class TestOnlyStoredEnumsAreLifecycles:
         scans = [_scan_file(p, str(p.relative_to(repo))) for p in
                  sorted((repo / "contracts").glob("*.sol"))]
         assert "Phase.Settled" in [s.state for s in build_lifecycle(scans)]
+
+
+class TestMonorepoVendoredTreesAreNotLifecycle3702:
+    """A dependency root one level down is still a dependency root. (#3702)
+
+    `_collect_source_files` excluded `lib`/`node_modules` only when they sat at
+    the REPO ROOT, tested with `is_relative_to`. Citrea is a monorepo, so its
+    dependency roots are `token-bridge/lib/` and `system-contracts/lib/`, and
+    every vendored .sol was scanned as first-party source. Q13 published 17
+    lifecycle states belonging to forge-std's cheatcode ABI, OpenZeppelin's
+    RefundEscrow example and LayerZero's PriceFeed; p2 turned each terminal one
+    into an invariant, so 20 of 129 entries in the set p5 must DECIDE were not
+    properties of the client's protocol at all.
+    """
+
+    def _fixture(self, tmp_path):
+        src = tmp_path / "token-bridge" / "src"
+        src.mkdir(parents=True)
+        (src / "Bridge.sol").write_text(
+            "contract Bridge {\n"
+            "    enum Phase { Pending, Settled }\n"
+            "    Phase public phase;\n"
+            "    function settle() external { phase = Phase.Settled; }\n"
+            "}\n"
+        )
+        vm = tmp_path / "token-bridge" / "lib" / "forge-std" / "src"
+        vm.mkdir(parents=True)
+        (vm / "Vm.sol").write_text(
+            "interface VmSafe {\n"
+            "    enum AccountAccessKind { Call, DelegateCall, Resume }\n"
+            "    enum BroadcastTxType { Call, Create, Create2 }\n"
+            "    struct AccountAccess { AccountAccessKind kind; "
+            "BroadcastTxType txType; }\n"
+            "}\n"
+        )
+        oz = tmp_path / "token-bridge" / "lib" / "oz" / "contracts" / "utils"
+        oz.mkdir(parents=True)
+        (oz / "RefundEscrow.sol").write_text(
+            "contract RefundEscrow {\n"
+            "    enum State { Active, Refunding, Closed }\n"
+            "    State private _state;\n"
+            "    function state() public view returns (State) { return _state; }\n"
+            "}\n"
+        )
+        return tmp_path
+
+    def test_nested_dependency_root_is_not_scanned(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _collect_source_files,
+        )
+        repo = self._fixture(tmp_path)
+        rels = {str(f.relative_to(repo)) for f in _collect_source_files(repo)}
+        assert rels == {"token-bridge/src/Bridge.sol"}
+
+    def test_vendored_enums_do_not_become_lifecycle_states(self, tmp_path):
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _collect_source_files,
+            _scan_file,
+            build_lifecycle,
+        )
+        repo = self._fixture(tmp_path)
+        scans = [_scan_file(f, str(f.relative_to(repo)))
+                 for f in _collect_source_files(repo)]
+        states = {s.state for s in build_lifecycle(scans)}
+        assert "Phase.Pending" in states
+        assert "Phase.Settled" in states
+        assert not any(
+            s.startswith(("AccountAccessKind.", "BroadcastTxType.", "State."))
+            for s in states
+        ), states
+
+    def test_an_inscope_entry_still_outranks_the_directory_name(self, tmp_path):
+        # #3514: a segment the engagement actually audits is not an exclusion on
+        # this target. Guards the scope argument the fix threads through.
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _collect_source_files,
+        )
+        repo = self._fixture(tmp_path)
+        mocks = repo / "token-bridge" / "src" / "mocks"
+        mocks.mkdir()
+        (mocks / "Shim.sol").write_text("contract Shim {}\n")
+        assert not any(
+            "mocks" in str(f) for f in _collect_source_files(repo))
+        scope = {"inScope": ["token-bridge/src/mocks/Shim.sol"]}
+        rels = {str(f.relative_to(repo))
+                for f in _collect_source_files(repo, scope)}
+        assert "token-bridge/src/mocks/Shim.sol" in rels

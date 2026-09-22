@@ -14,7 +14,7 @@ The repo ships a complete Claude Code configuration.
   the dependency is installed.
 - **`CLAUDE.md`** is the working guide for an agent driving an audit here.
 
-## Slash commands (18)
+## Slash commands (19)
 
 **Per-phase (12).** Each opens with `set_phase("pN")` and delegates to that phase's lead
 subagent:
@@ -34,10 +34,11 @@ subagent:
 | `/remediate` | 9 |
 | `/monitor` | 10 |
 
-**Cross-cutting (6):**
+**Cross-cutting (7):**
 
 | Command | What it does |
 |---|---|
+| `/deploy-audit <repo> [competition-url] [--ref ref] [--worker worker-01]` | Reserve an existing GCP Spot worker, stage immutable audit-core/target revisions on its persistent disk, and launch the full `/audit` pipeline through headless Claude Code |
 | `/pack-audit <ecosystem> <repo>` | Full audit for a non-EVM target (see [ecosystem-packs.md](ecosystem-packs.md)) |
 | `/doctor` | ✓/✗ table of installed external tools, grouped by phase |
 | `/fork-delta` | Detect the fork base and rank the modified code |

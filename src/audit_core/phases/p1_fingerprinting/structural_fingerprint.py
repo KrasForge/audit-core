@@ -20,6 +20,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.build_roots import foundry_out_dirs
 from audit_core.keccak import function_selector
 from audit_core.models import (
     CfgSummary,
@@ -817,12 +818,16 @@ def _artifact_is_in_scope(rel: Path, scope: dict) -> bool:
 
 
 def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
-    """Find Foundry build artifacts in out/, restricted to in-scope source."""
-    out_dir = repo / "out"
-    if not out_dir.is_dir():
-        return []
+    """Find Foundry build artifacts in out/, restricted to in-scope source.
+
+    Every build root's ``out/``, not ``<repo>/out`` alone. On a workspace of
+    sibling Foundry projects the old probe opened a directory that does not
+    exist, so the phase emitted no CFG, no delegatecall detection and no entry
+    points at all — and p2's review planning, which reads those entry points,
+    had nothing to plan against. (#3744)
+    """
     artifacts = []
-    for p in out_dir.rglob("*.json"):
+    for out_dir, p in _artifact_paths(repo):
         # Hardhat's debug artifacts are ``<Contract>.dbg.json``; the old
         # companion clause ``"debug" in p.name.lower()`` was a substring test, so
         # a legitimately-named contract (DebugToken, Debugger, DebugRegistry)
@@ -856,7 +861,19 @@ def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]
             _log(f"skipping oversized artifact {rel} ({size} bytes)")
             continue
         artifacts.append(p)
-    return sorted(artifacts)
+    return sorted(set(artifacts))
+
+
+def _artifact_paths(repo: Path) -> list[tuple[Path, Path]]:
+    """``(out_dir, artefact)`` for every ``*.json`` under every build root. (#3744)
+
+    The owning ``out/`` travels with the path because both the skip-dir test and
+    the scope test are made on the artefact's path RELATIVE to it — on a
+    multi-root workspace each root must be measured against its own.
+    """
+    return [
+        (base, p) for base in foundry_out_dirs(repo) for p in base.rglob("*.json")
+    ]
 
 
 def _bytecode_from_artifact_data(data: dict) -> str:

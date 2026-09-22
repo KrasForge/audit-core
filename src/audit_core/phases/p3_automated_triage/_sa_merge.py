@@ -21,18 +21,45 @@ rows, double-counting their findings in every downstream tally.
 :func:`merge_runs` fixes both: rows are keyed by ``tool`` and replaced in place
 (preserving original ordering, so a re-run does not reshuffle the artefact), and
 any row the incoming producer does not own is left untouched.
+
+**A survivor used to be indistinguishable from a fresh row.** That preservation
+rule is right and is unchanged, but it had no notion of a row going stale: a
+tool that ran at 21:59 and was absent from the 23:12 pass kept its 21:59 row, in
+place, ``status: "ok"``, old findings, and nothing anywhere saying the current
+pass did not produce it. Measured: a ``standard_static_analyzers`` pass launched
+under a PATH missing ``~/.local/bin`` / ``~/.cargo/bin`` / ``~/go/bin`` found 8
+of its 10 analyzers absent, ran 2, exited 0 — and the merged artefact carried
+``degraded: false`` with full slither (194), aderyn (197) and wake (50) rows,
+70-90 minutes stale. It was caught only because someone noticed two of the
+totals were numerically identical to a previous artefact.
+
+So the merge now stamps what it did *not* refresh. :func:`merge_runs` gained
+``producer`` (provenance onto the incoming rows) and ``mark_carried_forward``
+(``carriedForward`` plus a ``coverageLimitation`` onto the survivors);
+:func:`merge_into`, the pass-level entry point, turns both on. An incoming
+``skipped`` row does not overwrite an existing ``ok`` one either — a pass that
+could not find the binary must not delete findings an earlier pass really
+produced — it marks that row carried-forward and records the skip reason on it.
+(#3742)
 """
 
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "merge_runs", "merge_into", "annotate_source_coverage",
     "annotate_changed_runs", "scope_beside", "EMPTY_CORPUS_NOTE",
+    "CARRIED_FORWARD_PREFIX",
 ]
+
+#: Marks a ``coverageLimitation`` this module wrote onto a survivor. Used as a
+#: sentinel as well as a label: re-merging must not stack a second copy of the
+#: note, so the previous one is stripped by this prefix and rebuilt.
+CARRIED_FORWARD_PREFIX = "CARRIED FORWARD:"
 
 #: Recorded on every row of a pass that analysed nothing. Phrased as a verdict
 #: because that is the distinction the reader keeps losing: a detector that saw
@@ -88,8 +115,51 @@ def _tool_of(run: Any) -> str:
     return str(getattr(run, "tool", "") or "")
 
 
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _carried_forward_note(row: dict, producer: str, reason: str) -> str:
+    """One line saying this row is a survivor, who made it, and when.
+
+    Deterministic in *row*, so re-stamping an already-stamped row rebuilds the
+    identical string and the merge stays idempotent.
+    """
+    by = str(row.get("producedBy") or "").strip() or "an earlier pass"
+    at = str(row.get("producedAt") or "").strip() or "an unrecorded time"
+    who = f" ({producer})" if producer else ""
+    tail = " " + " ".join(reason.split()) if reason.strip() else ""
+    return (
+        f"{CARRIED_FORWARD_PREFIX} row produced by {by} at {at}. The pass that "
+        f"most recently wrote this artefact{who} did not re-run "
+        f"{str(row.get('tool') or 'this tool')}, so these findings are NOT a "
+        f"result of that pass and may be stale.{tail}"
+    )
+
+
+def _mark_carried_forward(row: dict, producer: str, reason: str = "") -> dict:
+    """*row*, stamped as a survivor of the merge rather than a fresh result."""
+    out = dict(row)
+    out["carriedForward"] = True
+    note = _carried_forward_note(out, producer, reason)
+    # Keep whatever the producing pass said about its own coverage ("8 of 16
+    # roots compiled"): that is still true of the run this row records. Only a
+    # previous copy of *our* note is dropped, so repeated merges do not stack.
+    kept = "\n".join(
+        line for line in str(out.get("coverageLimitation") or "").splitlines()
+        if not line.startswith(CARRIED_FORWARD_PREFIX)
+    ).strip()
+    out["coverageLimitation"] = note + (f"\n{kept}" if kept else "")
+    return out
+
+
 def merge_runs(
-    existing: list[dict] | None, incoming: list[dict] | None,
+    existing: list[dict] | None,
+    incoming: list[dict] | None,
+    *,
+    producer: str = "",
+    now: str = "",
+    mark_carried_forward: bool = False,
 ) -> list[dict]:
     """Return *existing* with *incoming* folded in, replacing rows by ``tool``.
 
@@ -100,6 +170,14 @@ def merge_runs(
 
     An incoming row with a blank ``tool`` cannot be keyed, so it is appended
     rather than dropped: losing a finding is worse than an unkeyed duplicate.
+
+    *producer* names the pass supplying *incoming*; when given, its rows are
+    stamped with ``producedBy`` / ``producedAt`` so a later reader can date
+    them. *mark_carried_forward* stamps the survivors — the rows this merge did
+    not refresh — with ``carriedForward`` and a ``coverageLimitation`` saying
+    so, which is what makes a survivor distinguishable from a fresh result
+    (#3742). Both default off, so a per-detector fold that only wants
+    replace-by-tool keeps the pre-#3742 behaviour byte for byte.
     """
     # Collapse duplicates already present in *existing* as well. An artefact
     # written before this helper existed can carry several rows for one tool (the
@@ -119,15 +197,52 @@ def merge_runs(
             index[tool] = len(merged)
         merged.append(row)
 
+    stamped_at = now or (_now_iso() if producer else "")
+    refreshed: set[int] = set()
     for run in incoming or []:
         row = dict(run)
         tool = _tool_of(row)
+        if producer:
+            # Never overwrite provenance a producer set itself — a row folded
+            # in from another repo root, or replayed from a raw capture, knows
+            # its own origin better than the merge does.
+            if not str(row.get("producedBy") or ""):
+                row["producedBy"] = producer
+            if not str(row.get("producedAt") or ""):
+                row["producedAt"] = stamped_at
+        if mark_carried_forward:
+            row["carriedForward"] = False
         if tool and tool in index:
-            merged[index[tool]] = row
+            position = index[tool]
+            # A pass that could not find the binary must not delete what an
+            # earlier pass really produced: `skipped` means "did not run", so
+            # overwriting an `ok` row with it destroys real coverage exactly
+            # the way #3290 was raised about. Keep the old row, carry the skip
+            # reason onto it, and let the carried-forward mark say the current
+            # pass did not re-derive it. (#3742)
+            prior = merged[position]
+            if (
+                mark_carried_forward
+                and str(row.get("status") or "") == "skipped"
+                and str(prior.get("status") or "ok") == "ok"
+            ):
+                merged[position] = _mark_carried_forward(
+                    prior, producer,
+                    str(row.get("skippedReason") or row.get("error") or ""))
+                continue
+            merged[position] = row
+            refreshed.add(position)
         else:
             if tool:
                 index[tool] = len(merged)
+            refreshed.add(len(merged))
             merged.append(row)
+
+    if mark_carried_forward:
+        for position, row in enumerate(merged):
+            if position in refreshed or row.get("carriedForward"):
+                continue
+            merged[position] = _mark_carried_forward(row, producer)
     return merged
 
 
@@ -156,6 +271,7 @@ def scope_beside(artifact: Path | str) -> dict:
 
 def merge_into(
     existing: dict | None, incoming: dict, scope: dict | None = None,
+    *, producer: str = "", now: str = "",
 ) -> dict:
     """Fold an *incoming* static-analysis doc into *existing*, preserving coverage.
 
@@ -167,12 +283,25 @@ def merge_into(
     ``degraded`` is the exception and is OR-ed: the artefact is degraded if *any*
     contributing producer degraded, because a later clean producer does not
     restore the coverage an earlier failed one lost.
+
+    This is the *pass*-level merge — *incoming* is a whole doc from one
+    producer, not a single detector's row — so it is where "the rows this pass
+    did not refresh are survivors" is a meaningful statement, and it turns
+    :func:`merge_runs`'s carried-forward marking on. *producer* names the pass
+    so those rows can be dated. (#3742)
     """
     if not existing:
-        return recompute_degraded_tools(
-            drop_out_of_scope_findings(dict(incoming), scope))
+        return recompute_degraded_tools(drop_out_of_scope_findings(
+            dict(incoming) if not producer else {
+                **incoming,
+                "runs": merge_runs(
+                    [], incoming.get("runs"), producer=producer, now=now),
+            },
+            scope))
     out = dict(existing)
-    out["runs"] = merge_runs(existing.get("runs"), incoming.get("runs"))
+    out["runs"] = merge_runs(
+        existing.get("runs"), incoming.get("runs"),
+        producer=producer, now=now, mark_carried_forward=True)
     for key, value in incoming.items():
         if key in ("runs", "degraded", "degradedTools"):
             continue

@@ -96,10 +96,25 @@ def _collect_bytecodes(
     if note:
         _log(note)
 
-    # From local build artifacts (Foundry out/ or Hardhat artifacts/)
-    for artifacts_dir in (repo / "out", repo / "artifacts"):
-        if not artifacts_dir.is_dir():
-            continue
+    # From local build artifacts (Foundry out/ or Hardhat artifacts/), under
+    # EVERY build root. `<repo>/out` + `<repo>/artifacts` is right only when the
+    # Solidity project IS the repo root; a workspace of sibling projects has
+    # neither, so this loop opened nothing and every bytecode-tier p3 tool
+    # no-opped on a source-available target with three populated `out/` trees
+    # one level down. (#3744)
+    from audit_core.build_roots import (
+        anchor_source_path,
+        artifact_contract_name,
+        build_output_dirs,
+    )
+
+    for artifacts_dir in build_output_dirs(repo):
+        # The build root this artefact tree belongs to (`<root>/out`,
+        # `<root>/artifacts`). Its artefacts name their sources against IT, not
+        # against the repo, and this is the last point where that is still
+        # known — `_anchor_findings_at_source` sees only a label→path map and
+        # `_sa_merge` does not reliably hold the repo root at all. (#3778)
+        build_root = artifacts_dir.parent
         for jf in artifacts_dir.rglob("*.json"):
             # `build-info/*.json` is the compiler's full standard-JSON dump —
             # every source file plus every AST, routinely hundreds of MB on a
@@ -133,10 +148,16 @@ def _collect_bytecodes(
                     elif isinstance(bco, str):
                         bc = bco
             if bc and len(bc) > 4:
-                label = jf.stem
+                # The artefact stem is the contract name only under a single
+                # compiler profile; a multi-profile build stems as
+                # `Bridge.0.8.30.via-ir`, and the label is what every downstream
+                # p3 finding is attributed to. (#3744)
+                label = artifact_contract_name(jf)
                 targets.append({
                     "label": label, "bytecode": bc, "source": "artifact",
-                    "path": _artifact_source_path(jf, data),
+                    "path": anchor_source_path(
+                        _artifact_source_path(jf, data), repo, build_root,
+                    ),
                 })
 
     return targets
@@ -1234,8 +1255,141 @@ def _strip_metadata(hex_bc: str) -> str:
     return bc
 
 
+#: Opcodes that end a code path, so nothing falls through past them. solc puts
+#: its data section immediately after one of these (in practice ``INVALID``).
+_CODE_TERMINATORS = frozenset({
+    0x00,  # STOP
+    0x56,  # JUMP
+    0xf3,  # RETURN
+    0xfd,  # REVERT
+    0xfe,  # INVALID
+    0xff,  # SELFDESTRUCT
+})
+
+#: How many instructions back from a CODECOPY to walk while resolving its
+#: code-offset operand. solc emits the offset two or three instructions earlier;
+#: anything further is a computed value we decline to guess at.
+_DATA_SECTION_LOOKBACK = 8
+
+
+def _codecopy_source_offset(
+    stream: list[tuple[int, int, int | None]], idx: int,
+) -> int | None:
+    """The literal ``offset`` operand of the CODECOPY at *stream[idx]*, if literal.
+
+    ``CODECOPY`` pops ``destOffset, offset, length``, so the code offset is the
+    second stack item down. Taking "any PUSH in the preceding few instructions"
+    instead is not good enough: ``length`` is pushed right next to ``offset``,
+    and a length that happens to sit just after a terminating byte reads as a
+    perfectly plausible data-section start. On a factory whose runtime carries a
+    ``new Pool()`` creation-code object, the length is a five-digit number, and
+    picking it truncates the contract. (#3702)
+
+    So the operand is resolved exactly, by walking backwards and tracking which
+    stack slot we still need across the PUSH/DUP/SWAP/POP shuffles solc emits.
+    Any other opcode means the value was computed rather than pushed, and we
+    return ``None`` rather than guess.
+    """
+    need = 1  # second from the top of the stack
+    for pos in range(idx - 1, max(-1, idx - 1 - _DATA_SECTION_LOOKBACK), -1):
+        op = stream[pos][1]
+        if 0x60 <= op <= 0x7f:  # PUSH1..PUSH32
+            if need == 0:
+                return stream[pos][2]
+            need -= 1
+        elif 0x80 <= op <= 0x8f:  # DUP1..DUP16
+            depth = op - 0x7f
+            need = depth - 1 if need == 0 else need - 1
+        elif 0x90 <= op <= 0x9f:  # SWAP1..SWAP16
+            depth = op - 0x8f
+            if need == 0:
+                need = depth
+            elif need == depth:
+                need = 0
+        elif op == 0x50:  # POP
+            need += 1
+        elif op == 0x5b:  # JUMPDEST — no stack effect
+            continue
+        else:
+            return None
+    return None
+
+
+def _data_section_offset(bc: bytes) -> int | None:
+    """Offset of solc's trailing *data section*, or ``None`` if there is none.
+
+    Runtime bytecode is not code all the way to the end. solc appends the
+    assembly's ``.data`` sub-objects — 32-byte ``keccak`` constants, long string
+    literals, and the whole creation code of any contract the target ``new``s —
+    after the last instruction and before the CBOR footer. Those bytes are only
+    ever reached by ``CODECOPY``, never executed.
+
+    Walking them as code is what made ``create2-metamorphic`` report
+    CREATE2+SELFDESTRUCT and ``transient-storage`` report ``TLOAD`` on a solc
+    0.8.17 target that cannot even emit ``TLOAD``: a keccak constant is
+    uniformly random bytes, so a 128-byte data section produces a handful of
+    phantom ``0xf5``/``0xff``/``0x5c`` "opcodes" every time. The PUSH-aware walk
+    in ``_disassemble_opcodes`` does not help, because there is no instruction
+    stream there to stay in sync with. (#3702)
+
+    The boundary is recovered from the code itself rather than guessed: the
+    code-offset operand of a ``CODECOPY`` *is* the data section's address, and
+    solc pushes it as a literal. A candidate is accepted only when
+
+    - it resolves as that CODECOPY's ``offset`` operand (`_codecopy_source_offset`);
+    - it lies *after* the CODECOPY that names it, since the data section always
+      follows the code that reads it. This is also what keeps a nested object
+      out of the answer: an embedded creation-code blob has CODECOPYs of its
+      own, and their offsets are relative to the blob, so they are small numbers
+      that would otherwise win the ``min`` and truncate the contract to nothing;
+    - the byte before it is a terminating opcode at a real instruction offset,
+      because a data section never begins mid-block; and
+    - it is not itself a JUMPDEST, which every entry point into real code is.
+
+    Failing all of those returns ``None`` and the bytecode is walked whole. That
+    direction is the safe one: an unstripped data section costs a few phantom
+    opcodes, while truncating real code silently deletes findings.
+
+    Note there is deliberately no "nothing jumps into the tail" check. It looks
+    like the strongest signal available and is not: a data section is high
+    entropy, so some byte in it lands on ``0x5b`` and some unrelated literal —
+    a *length* operand, in the case that prompted this — equals that offset, and
+    the check vetoes a correct answer. Data bytes cannot be used as evidence
+    about data bytes.
+    """
+    stream = _instruction_stream(bc)
+    offsets = {off for off, _op, _imm in stream}
+    jumpdests = {off for off, op, _imm in stream if op == 0x5b}
+
+    candidates: set[int] = set()
+    for idx, (off, op, _imm) in enumerate(stream):
+        if op != 0x39:  # CODECOPY
+            continue
+        value = _codecopy_source_offset(stream, idx)
+        if value is None or not off < value < len(bc):
+            continue
+        if value in jumpdests:
+            continue
+        if value - 1 in offsets and bc[value - 1] in _CODE_TERMINATORS:
+            candidates.add(value)
+
+    return min(candidates) if candidates else None
+
+
+def _strip_trailing_data(hex_bc: str) -> str:
+    """Drop solc's trailing data section from *hex_bc*. See `_data_section_offset`."""
+    try:
+        bc = bytes.fromhex(hex_bc)
+    except ValueError:
+        return hex_bc
+    offset = _data_section_offset(bc)
+    if offset is None:
+        return hex_bc
+    return hex_bc[:offset * 2]
+
+
 def _code_hex(raw: str) -> str:
-    """Clean hex and strip the trailing CBOR metadata for the code walkers.
+    """Clean hex and cut it down to the executable code for the code walkers.
 
     The opcode-frequency, dispatcher, jumpdest-reachability, transient-storage,
     CREATE2 and gas walkers (plus upgrade-diff) all disassemble this hex and
@@ -1245,8 +1399,14 @@ def _code_hex(raw: str) -> str:
     keeps every derived view (the opcode list and the raw ``bytes``) consistent.
     Bytecode-similarity hashing deliberately keeps the raw form and does not use
     this. (#1039)
+
+    The CBOR footer is not the only non-code tail: solc's ``.data`` sub-objects
+    sit between the last instruction and that footer, and they disassembled as
+    code for exactly the same reason. Both are cut here, in that order — the
+    data-section walk needs the footer already gone or the footer's own bytes
+    join the instruction stream it reasons over. (#3702)
     """
-    return _strip_metadata(raw)
+    return _strip_trailing_data(_strip_metadata(raw))
 
 
 def run_bytecode_similarity(
@@ -4204,6 +4364,17 @@ def run_bytecode_evm_analysis(
     _log(f"bytecode targets: {len(bytecodes)}")
 
     notes = _build_notes(fingerprint, attack_surface)
+
+    # A non-EVM chain in scope (a dual-VM bridge's Tron side) is dropped by the
+    # address selector. Say so in the artifact: silently absent reads as absent
+    # from the engagement. It used to raise ValueError out of `int()` and end
+    # the pass with no artifact at all. (#3801)
+    from audit_core import bytecode_source
+
+    for skipped in bytecode_source.unresolved_chains(scope):
+        _log(skipped["reason"])
+        notes = f"{notes}; {skipped['reason']}" if notes else skipped["reason"]
+
     runs: list[StaticAnalysisRun] = []
 
     if skip_tools:

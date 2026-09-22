@@ -1,6 +1,6 @@
 ---
 name: scope-analyst
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 0 scoping specialist. Use to establish the engagement's ground truth — the effective in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where the audit effort should concentrate — before any analysis begins.
 tools: Read, Grep, Glob, Bash, Agent, SendMessage, mcp__audit-core, mcp__firecrawl__firecrawl_scrape, mcp__firecrawl__firecrawl_search, mcp__firecrawl__firecrawl_map

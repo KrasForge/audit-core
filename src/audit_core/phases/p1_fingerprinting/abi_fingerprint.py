@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.build_roots import foundry_out_dirs, hardhat_artifact_dirs
 from audit_core.keccak import function_selector, keccak256
 from audit_core.models import AbiEntry, AbiFingerprint
 from audit_core.runner import log, run, save_raw, which
@@ -676,36 +677,43 @@ def _is_artifact_candidate(path: Path) -> bool:
     return not any(part in _NON_ARTIFACT_DIRS for part in path.parts)
 
 
-def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
-    """Find Foundry build artifacts in out/, restricted to in-scope source. (#2646)"""
-    out_dir = repo / "out"
-    if not out_dir.is_dir():
-        return []
+def _collect_artifacts(dirs: list[Path], scope: dict | None) -> list[Path]:
+    """In-scope build artefacts under each of *dirs*. (#2646, #3744)
+
+    Scope is tested against the path relative to the artefact directory it was
+    found in, so a multi-root workspace filters each root against its own
+    ``out/`` rather than against the first one.
+    """
     artifacts = []
-    for p in out_dir.rglob("*.json"):
-        if not _is_artifact_candidate(p):
-            continue
-        if not _artifact_is_in_scope(p, out_dir, scope or {}):
-            continue
-        artifacts.append(p)
-    return sorted(artifacts)
+    for base in dirs:
+        for p in base.rglob("*.json"):
+            if not _is_artifact_candidate(p):
+                continue
+            if not _artifact_is_in_scope(p, base, scope or {}):
+                continue
+            artifacts.append(p)
+    return sorted(set(artifacts))
+
+
+def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Find Foundry build artifacts in out/, restricted to in-scope source. (#2646)
+
+    Every build root's ``out/``, not ``<repo>/out`` alone. A workspace of
+    sibling Foundry projects keeps no project at the repo root, so the old probe
+    opened a directory that does not exist and returned ``[]`` — and an empty
+    ABI fingerprint is not an error here, it is a target that reads as having no
+    external surface at all. (#3744)
+    """
+    return _collect_artifacts(foundry_out_dirs(repo), scope)
 
 
 def _find_hardhat_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
-    """Find Hardhat build artifacts in artifacts/, restricted to in-scope. (#2646)"""
-    arts_dir = repo / "artifacts" / "contracts"
-    if not arts_dir.is_dir():
-        arts_dir = repo / "artifacts"
-    if not arts_dir.is_dir():
-        return []
-    artifacts = []
-    for p in arts_dir.rglob("*.json"):
-        if not _is_artifact_candidate(p):
-            continue
-        if not _artifact_is_in_scope(p, arts_dir, scope or {}):
-            continue
-        artifacts.append(p)
-    return sorted(artifacts)
+    """Find Hardhat build artifacts in artifacts/, restricted to in-scope. (#2646)
+
+    Every build root's artefact directory, for the reason in
+    :func:`_find_foundry_artifacts`. (#3744)
+    """
+    return _collect_artifacts(hardhat_artifact_dirs(repo), scope)
 
 
 def _extract_addresses(scope: dict) -> list[dict]:

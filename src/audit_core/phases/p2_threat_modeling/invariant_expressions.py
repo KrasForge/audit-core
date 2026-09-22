@@ -96,7 +96,46 @@ _INSTRUCTIONS = (
 #: signal: `for (uint128 i = 0; i < n; ++i)` and `a > b` are ordinary Solidity
 #: and appear in perfectly valid expressions. What distinguishes a placeholder
 #: is prose inside the brackets: a space or a `|`. (#3643)
-_PLACEHOLDER_RE = re.compile(r"<[^<>\n]*[ |][^<>\n]*>")
+#:
+#: "Prose" is now a WHITELIST of what may appear between the brackets, because
+#: "anything containing a space" is not a discriminator at all — every Solidity
+#: expression holding a `<` and a later `>` matched, and the span between two
+#: comparison operators is full of spaces. Three real shapes were rejected:
+#:
+#:     for (uint256 i = 1; i <= Mapper(mapper).mapCounter(); i++) { ... > 0 ... }
+#:     for (uint256 i = 0; i < n; ++i) assertTrue(t.f(i) > 0);
+#:     assertTrue(a < b || c > d);
+#:
+#: A bounded loop plus a threshold comparison is the single most common shape a
+#: real invariant takes, and the rejection is not loud: the expression comes
+#: back EMPTY, which in `invariants.json` is indistinguishable from an invariant
+#: nobody wrote — the exact outcome this prepare/apply cycle exists to prevent.
+#: The author is also told their expression contains a placeholder, which is
+#: simply false, so the diagnostic sends them looking for something that is not
+#: there. The whitelist is letters, digits, spaces, `'` and `|`: every Solidity
+#: binary operator and every piece of call/statement punctuation (`;` `(` `)`
+#: `.` `,` `+` `-` `*` `&` `?` `:` `=`) falls outside it, so a span between two
+#: comparisons can no longer match. `||` is the one whitelisted-character
+#: sequence that is an operator rather than prose, and is excluded by name.
+#:
+#: The residual risk is a MISSED placeholder that happens to contain code
+#: punctuation (`<the pool's fee (bps)>`). That direction is the safe one: p5
+#: compiles every expression and drops what does not build, so a miss costs a
+#: compile error, while a false positive silently destroys a finished property.
+#: (#3857)
+_PLACEHOLDER_RE = re.compile(r"<[A-Za-z0-9 '|]*[ |][A-Za-z0-9 '|]*>")
+
+#: Whitelisted characters that spell a Solidity operator rather than prose.
+_PLACEHOLDER_DECOYS = ("||",)
+
+
+def _placeholder_match(expr: str) -> re.Match[str] | None:
+    """The first genuine placeholder in *expr*, or ``None``. (#3857)"""
+    for m in _PLACEHOLDER_RE.finditer(expr):
+        if any(decoy in m.group(0) for decoy in _PLACEHOLDER_DECOYS):
+            continue
+        return m
+    return None
 
 #: An expression asserts something, or it cannot fail. `assertGe(...)`,
 #: `assertTrue(...)`, a bare `assert(...)`, `require(...)` — or the Foundry
@@ -142,7 +181,7 @@ def expression_defect(expression: str) -> str:
     loop in the same turn.
     """
     expr = str(expression or "")
-    m = _PLACEHOLDER_RE.search(expr)
+    m = _placeholder_match(expr)
     if m:
         return (
             f"unresolved authoring placeholder {m.group(0)!r}: this is a note "

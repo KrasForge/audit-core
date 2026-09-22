@@ -20,6 +20,7 @@ caller can surface them.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -233,20 +234,90 @@ def scope_path_needles(entries: object) -> list[str]:
     if not isinstance(entries, (list, tuple)):
         return out
     for entry in entries:
-        text = str(entry or "").strip().replace("\\", "/")
-        if not text:
-            continue
-        # " -- " is the annotation separator the scope questionnaire emits; the
-        # first whitespace-delimited token covers the other forms
-        # ("contracts/market.sol (DatamineTimRewards) -- pragma ^0.8.0 ...").
-        head = text.split(" -- ", 1)[0].split()
-        token = head[0] if head else ""
-        while token.startswith("./"):
-            token = token[2:]
-        token = token.strip("/")
+        token = _leading_path_token(entry)
         if token and token not in out:
             out.append(token)
     return out
+
+
+def _leading_path_token(entry: object) -> str:
+    """The single path token an entry opens with, or ``""``.
+
+    Split out of :func:`scope_path_needles` so :func:`scope_excepts_path` can
+    ask which entry a path was excluded BY without a second copy of the
+    extraction rule. (#3839)
+    """
+    text = str(entry or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    # " -- " is the annotation separator the scope questionnaire emits; the
+    # first whitespace-delimited token covers the other forms
+    # ("contracts/market.sol (DatamineTimRewards) -- pragma ^0.8.0 ...").
+    head = text.split(" -- ", 1)[0].split()
+    token = head[0] if head else ""
+    while token.startswith("./"):
+        token = token[2:]
+    return token.strip("/")
+
+
+#: The one annotation on an exclusion entry that changes WHAT IT EXCLUDES,
+#: rather than explaining it: ``"vendor/spv/ (except ValidateSPV.sol and
+#: BTCUtils.sol, which are linked into the deployed Bridge)"``. Anchored on the
+#: literal word ``except`` so every other parenthetical an engagement writes
+#: ("contracts/market.sol (DatamineTimRewards)") keeps being pure annotation.
+_EXCEPT_CLAUSE = re.compile(r"\(\s*except\b([^)]*)\)", re.IGNORECASE)
+
+
+def _entry_exceptions(entry: str) -> list[str]:
+    """The files an ``(except A and B, …)`` clause names, or ``[]``.
+
+    Only tokens that carry a *source* suffix count. The clause is prose around
+    the filenames ("…, which are linked into the deployed Bridge"), and a bare
+    word from it must never re-include anything -- the same discipline
+    :func:`names_a_path` applies to the needle. (#3839)
+    """
+    out: list[str] = []
+    for m in _EXCEPT_CLAUSE.finditer(entry):
+        for raw in re.split(r"[\s,;]+", m.group(1)):
+            tok = raw.strip("\"'`.,;:()[]").replace("\\", "/").strip("/")
+            dot = tok.rfind(".")
+            if dot != -1 and tok[dot:].lower() in _SOURCE_SUFFIXES:
+                out.append(tok)
+    return out
+
+
+def scope_excepts_path(entries: object, path: str) -> bool:
+    """Whether an ``outOfScope`` entry excepts *path* back INTO scope. (#3839)
+
+    #3723 made an annotated exclusion enforceable by reducing the entry to its
+    leading path token, and in doing so threw away the half of the annotation
+    that is not commentary. An engagement that scopes out a vendored tree but
+    keeps two of its files -- ``"system-contracts/lib/bitcoin-spv/ (except
+    ValidateSPV.sol and BTCUtils.sol, which are linked into the deployed
+    Bridge)"`` -- had the whole tree excluded, including the two files it says
+    are in scope and that ``inScope`` lists individually. Those two are the
+    Bitcoin SPV proof parsers linked into the deployed Bridge: they were
+    invisible to :func:`select_sol_sources` (so no scanner read them), any
+    finding about them was dropped by :func:`out_of_scope_finding`, and
+    ``scope_guard`` reported the engagement's own ``inScope`` entries as scope
+    VIOLATIONS.
+
+    The exception is paired with its own entry -- a file is re-included only by
+    the exclusion that would otherwise drop it -- so ``(except Token.sol)`` on
+    one vendored tree does not resurrect a same-named file under another.
+    """
+    if not isinstance(entries, (list, tuple)):
+        return False
+    for entry in entries:
+        text = str(entry or "").strip().replace("\\", "/")
+        if "except" not in text.lower():
+            continue
+        needle = _leading_path_token(text)
+        if needle and not path_matches_scope_entry(needle, path):
+            continue
+        if any(path_matches_scope_entry(t, path) for t in _entry_exceptions(text)):
+            return True
+    return False
 
 
 def names_a_path(needle: str) -> bool:
@@ -266,6 +337,18 @@ def names_a_path(needle: str) -> bool:
     dot = text.rfind(".")
     return dot != -1 and text[dot:].lower() in _SOURCE_SUFFIXES
 
+
+
+def scope_names_paths(entries: object) -> bool:
+    """Retain a directory's trailing slash as evidence it names a path.
+
+    Matching normalizes ``src/`` to ``src``. Classification must happen before
+    that normalization or an explicit directory allowlist becomes prose.
+    """
+    if not isinstance(entries, (list, tuple)):
+        return False
+    return any(names_a_path(str(entry).strip().replace("\\", "/").split()[0])
+               for entry in entries if str(entry or "").strip())
 
 def path_matches_scope_entry(needle: str, path: str) -> bool:
     """Whether *path* IS *needle*, or lies under it -- on segment boundaries.
@@ -340,8 +423,10 @@ def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     # the directory-name guess. The engagement is the authority in both
     # directions. (#3514)
     rel_posix = rel.as_posix()
-    for needle in scope_path_needles((scope or {}).get("outOfScope")):
-        if path_matches_scope_entry(needle, rel_posix):
+    out_entries = (scope or {}).get("outOfScope")
+    for needle in scope_path_needles(out_entries):
+        if (path_matches_scope_entry(needle, rel_posix)
+                and not scope_excepts_path(out_entries, rel_posix)):
             return f"listed in scope.outOfScope ('{needle}')"
     generated = generated_segment(rel)
     if generated:
@@ -365,7 +450,7 @@ def out_of_scope_finding(path: str, scope: dict | None = None) -> str:
     # scope whose `inScope` is prose ("all contracts in the repo") yields no
     # needles, and dropping everything would be worse than the leak. (#3723)
     in_scope = scope_path_needles((scope or {}).get("inScope"))
-    if (any(names_a_path(n) for n in in_scope)
+    if (scope_names_paths((scope or {}).get("inScope"))
             and not any(path_matches_scope_entry(n, rel_posix) for n in in_scope)):
         return "not listed in scope.inScope"
     return ""
@@ -451,7 +536,6 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
     # selector's rule and the finding filter's rule were written twice and
     # disagreed, and only the selector had the "not listed in inScope" case.
     # (#3723)
-    in_scope: list[str] = scope_path_needles(scope.get("inScope"))
     out_scope: list[str] = scope_path_needles(scope.get("outOfScope"))
     sel = SolSelection()
     for p in sorted(repo.rglob("*.sol")):
@@ -477,11 +561,15 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         if seg:
             sel.excluded[rel] = f"directory segment '{seg}'"
             continue
-        if out_scope and any(
-                path_matches_scope_entry(o, rel_posix) for o in out_scope):
+        # …unless the exclusion excepts this file back in ("lib/bitcoin-spv/
+        # (except BTCUtils.sol …)"), which is a statement about scope and not
+        # annotation. (#3839)
+        if (out_scope
+                and any(path_matches_scope_entry(o, rel_posix) for o in out_scope)
+                and not scope_excepts_path(scope.get("outOfScope"), rel_posix)):
             sel.excluded[rel] = "listed in scope.outOfScope"
             continue
-        if any(names_a_path(entry) for entry in in_scope) and not explicit:
+        if scope_names_paths(scope.get("inScope")) and not explicit:
             sel.excluded[rel] = "not listed in scope.inScope"
             continue
         sel.files.append(rel)
@@ -492,3 +580,82 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
 def in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
     """Just the kept files — the drop-in shape the p5 scanners used. (#2318)"""
     return select_sol_sources(repo, scope).files
+
+
+def review_scope_reason(entry: dict, scope: dict | None) -> str:
+    """Apply the source predicate to paths carried by any review-queue intake.
+
+    Semantic-only labels have no file to judge; do not invent an exclusion.
+    Producers must retain source paths when they have them.
+    """
+    if not scope or not (scope.get("inScope") or scope.get("outOfScope")):
+        return ""
+    for key in ("file", "path", "sourcePath", "entryPoint", "target"):
+        value = str(entry.get(key) or "")
+        match = re.search(r"([\w@./-]+\.sol)(?=$|[:#\s])", value)
+        if match:
+            reason = out_of_scope_finding(match.group(1), scope)
+            if reason:
+                return reason
+    return ""
+
+
+def rebase_scope_to_repo(scope: dict | None, repo: Path) -> dict:
+    """Re-root a scope authored for a CONTAINER repo onto the sub-repo *repo*.
+
+    A multi-root engagement (three independent Foundry roots under one clone)
+    has ONE ``scope.json``, whose paths are rooted at the container:
+    ``accounts-v2/src/Factory.sol``. The build-dependent tools must then be run
+    per root, so the same scope reaches a producer whose ``repo`` IS
+    ``accounts-v2/`` and whose paths therefore read ``src/Factory.sol``. Every
+    prefix test in the phase (``rel.startswith(entry)``) is false for every
+    entry and every file, so the producer scanned zero sources and reported
+    zero findings -- ``integration-packs-scan`` claimed 0 integrations on a
+    target that composes with Uniswap V3/V4, Aerodrome, Slipstream, Stargate,
+    Chainlink and CoW, and the empty artifact is indistinguishable from a
+    genuinely clean one. (#3742)
+
+    Only the container segment is stripped, and only when it cannot mean
+    anything else:
+
+    - the entry's FIRST segment must equal ``repo.name`` -- a suffix match
+      against the whole list would let ``lending-v2/src/Foo.sol`` admit
+      ``accounts-v2``'s unrelated ``src/Foo.sol``, which is a false inclusion
+      across sibling roots and is exactly what this must not do;
+    - ``repo`` must not itself contain a directory of that name, or
+      ``contracts/`` inside ``.../contracts`` would be re-rooted away from the
+      files it names.
+
+    Entries belonging to the OTHER roots are kept verbatim: they match nothing
+    under this repo, which is the correct answer for them. Idempotent, so a
+    runner may rebase and still hand the rebased scope to a sub-scan that
+    rebases again.
+    """
+    if not isinstance(scope, dict):
+        return {}
+    name = repo.name
+    if not name or (repo / name).is_dir():
+        return scope
+
+    prefix = name + "/"
+    rebased: dict[str, list] = {}
+    changed = False
+    for key in ("inScope", "outOfScope"):
+        raw = scope.get(key)
+        if not isinstance(raw, list):
+            continue
+        entries: list = []
+        for s in raw:
+            posix = s.replace("\\", "/") if isinstance(s, str) else s
+            if isinstance(posix, str) and posix.startswith(prefix):
+                entries.append(posix[len(prefix):])
+                changed = True
+            else:
+                entries.append(s)
+        rebased[key] = entries
+
+    if not changed:
+        return scope
+    out = dict(scope)
+    out.update(rebased)
+    return out

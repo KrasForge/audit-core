@@ -18,25 +18,101 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import match_forward as _match_forward
 from ._solparse import strip_noncode
+from ._solparse import top_level_args as _top_level_args
 from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
-# A bare statement whose first token is the call itself: preceded by a statement
-# boundary (start of line, ``;``, ``{`` or ``}``), so a ``require(...)`` wrapper,
-# an assignment (``bool ok = ``), a ``return`` or an ``if (!...)`` guard - all of
-# which consume the boolean - do not match. The receiver is an identifier chain
-# with optional member accesses and index expressions; a ``payable(x)`` cast has
-# a paren group the chain cannot span, so ETH sends never match here.
-_BARE_CALL_RE = re.compile(
-    r"(?:^|[;{}])\s*"
-    r"(?P<recv>[A-Za-z_]\w*(?:\.\w+|\[[^\]\n]*\])*)"
-    r"\.(?P<method>transferFrom|transfer|approve)\s*\((?P<args>[^;]*?)\)\s*;",
-    re.MULTILINE,
-)
+# The bracket walk and the named-argument-aware arity counter live in
+# `_solparse` because gas_scan needs the same arity rule to tell an ETH
+# stipend send from an ERC20 transfer, and its private copy of the counter
+# did not get the named-argument fix (#3702) -- so the one call form this
+# pass had learned to see, that one reported as a 2300-gas ETH send (#3703).
+
+# The call itself. Anchored on the member access rather than on the whole
+# statement: the receiver is recovered by walking *backwards* from the dot
+# (``_receiver_start``), because a receiver can be a cast or call expression --
+# ``IERC20(address(uint160(uint256(t))))`` -- whose nesting no regex can span.
+# ``safeTransfer`` / ``safeTransferFrom`` do not match: the name straight after
+# the dot is not one of these three. (#3702)
+_CALL_RE = re.compile(r"\.\s*(?P<method>transferFrom|transfer|approve)\s*\(")
 
 # How many top-level arguments identify each call as ERC20 (transfer(to, amount)
-# is two; a one-argument transfer is an ETH send).
+# is two; a one-argument transfer is an ETH send). With the receiver no longer
+# restricted to an identifier chain, this arity check is the *only* thing that
+# keeps ``payable(x).transfer(v)`` out -- it was always the primary guard, the
+# un-spannable paren group was belt-and-braces.
 _ERC20_ARITY = {"transfer": 2, "transferFrom": 3, "approve": 2}
+
+_OPENERS = {")": "(", "]": "[", "}": "{"}
+
+
+def _match_back(text: str, close_pos: int) -> int:
+    """Index of the bracket opening the one at *close_pos*, or -1 if unbalanced."""
+    depth = 0
+    for i in range(close_pos, -1, -1):
+        ch = text[i]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            depth -= 1
+            if depth == 0:
+                return i if text[i] == _OPENERS[text[close_pos]] else -1
+    return -1
+
+
+def _receiver_start(text: str, dot: int) -> int:
+    """Walk back from the member-access dot at *dot* over the receiver expression
+    and return its start index, or -1 if there is no well-formed receiver.
+
+    A receiver is a postfix expression: an identifier chain (``a.b.c``), index
+    expressions (``a[i]``), and call / cast groups (``IERC20(x)``, ``payable(x)``,
+    ``(a + b)``), nested to any depth. The previous identifier-chain regex could
+    not span a paren group, so every cast receiver -- the idiomatic way to call a
+    token held as an ``address`` or ``bytes32`` -- was invisible to this pass.
+    """
+    j = dot
+    while True:
+        while j > 0 and text[j - 1].isspace():
+            j -= 1
+        if j == 0:
+            return -1
+        ch = text[j - 1]
+        if ch in ")]":
+            k = _match_back(text, j - 1)
+            if k < 0:
+                return -1
+            j = k                       # step over the balanced group, keep walking
+            continue
+        if ch.isalnum() or ch == "_":
+            k = j
+            while k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_"):
+                k -= 1
+            j = k
+            if j > 0 and text[j - 1] == ".":
+                j -= 1                  # member access: the chain continues
+                continue
+            return j
+        # Anything else terminates the expression. A group we already stepped
+        # over is itself a valid receiver (``(a + b).transfer(...)``); nothing
+        # consumed at all is not.
+        return j if j < dot else -1
+
+
+def _at_statement_boundary(text: str, start: int) -> bool:
+    """True when *start* begins a statement, so the call's return value is
+    discarded rather than consumed. A ``require(...)`` wrapper, an assignment
+    (``bool ok = ``), a ``return`` or an ``if (!...)`` guard all put a non-boundary
+    character in front of the receiver."""
+    j = start
+    while j > 0 and text[j - 1] in " \t":
+        j -= 1
+    if j == 0 or text[j - 1] == "\n":
+        return True                     # start of file / first token on its line
+    k = start
+    while k > 0 and text[k - 1].isspace():
+        k -= 1
+    return k > 0 and text[k - 1] in ";{}"
 
 
 @dataclass(frozen=True)
@@ -59,23 +135,6 @@ class ERC20Issue:
         }
 
 
-def _top_level_args(args: str) -> int:
-    """Count top-level (non-nested) arguments in a call's argument list."""
-    args = args.strip()
-    if not args:
-        return 0
-    depth = 0
-    count = 1
-    for ch in args:
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            count += 1
-    return count
-
-
 def find_erc20_issues(sources: list[tuple[str, str]]) -> list[ERC20Issue]:
     """Flag bare ERC20 calls whose boolean return value is discarded."""
     issues: list[ERC20Issue] = []
@@ -86,18 +145,29 @@ def find_erc20_issues(sources: list[tuple[str, str]]) -> list[ERC20Issue]:
         # same-length spaces and keeps newlines, so every offset -- and hence every
         # _line_of result -- is unchanged; a drop-in for the raw text.
         text = strip_noncode(text)
-        for m in _BARE_CALL_RE.finditer(text):
+        for m in _CALL_RE.finditer(text):
             method = m.group("method")
-            if _top_level_args(m.group("args")) != _ERC20_ARITY[method]:
+            open_paren = m.end() - 1
+            close_paren = _match_forward(text, open_paren)
+            if close_paren < 0:
+                continue
+            # The call must be a whole statement, so nothing consumes its result.
+            after = close_paren + 1
+            while after < len(text) and text[after].isspace():
+                after += 1
+            if after >= len(text) or text[after] != ";":
+                continue
+            if _top_level_args(text[open_paren + 1:close_paren]) != _ERC20_ARITY[method]:
                 continue  # wrong arity: an ETH send, not this ERC20 call
+            recv_pos = _receiver_start(text, m.start())
+            if recv_pos < 0 or not _at_statement_boundary(text, recv_pos):
+                continue
+            stmt = text[recv_pos:after + 1]
             # ERC721 shares transferFrom(from,to,tokenId) and approve(to,tokenId);
             # both return void, so they carry no unchecked-return concern.
-            if is_erc721_transfer_line(m.group(0)) or is_erc721_approve_line(m.group(0)):
+            if is_erc721_transfer_line(stmt) or is_erc721_approve_line(stmt):
                 continue
-            # The match may begin at the boundary char; anchor the line at the
-            # receiver so the reported line is the statement itself.
-            recv_pos = m.start("recv")
-            snippet = " ".join(m.group(0).split()).lstrip("{;} ").strip()
+            snippet = " ".join(stmt.split())
             if method == "approve":
                 issues.append(ERC20Issue(
                     "unchecked-erc20-approve", path, _line_of(text, recv_pos),

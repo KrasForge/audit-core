@@ -54,6 +54,7 @@ from pathlib import Path
 
 from audit_core import runner
 from audit_core.models import (
+    CampaignIntensity,
     DischargeCrossCheck,
     InvariantKillRate,
     InvariantKillScore,
@@ -68,9 +69,19 @@ PHASE = "invariant-kill-rate"
 #: over the harness, so the whole plan is hours on a real target.  0 = census.
 DEFAULT_MAX_MUTANTS = 60
 
-#: Per-mutant ceiling.  A mutant can turn a bounded loop unbounded, so a hang is
-#: a *not-run* verdict rather than a stuck campaign.
-_TEST_TIMEOUT = 180
+#: Per-run ceiling for a harness `forge test`, seconds — the same constant
+#: ``mutation_testing`` carried, with the same defect, so it derives from the
+#: same helper instead of being a second copy of the number.
+#: ``run_timeout(None)`` is the BASELINE's ceiling: the baseline harness runs
+#: unmutated, so it cannot be hung by a mutation, and capping it at a hang
+#: detector's threshold reported a large suite as one that "executed 0 tests".
+#: Each mutant is then bounded by a multiple of what the baseline actually
+#: took, which is a hang detector calibrated against this tree. (#3880)
+def _test_timeout(baseline_seconds: float | None = None) -> int:
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import run_timeout
+
+    return run_timeout(baseline_seconds)
+
 
 #: The whole campaign's wall-clock ceiling.
 _CAMPAIGN_TIMEOUT = 3600
@@ -424,10 +435,15 @@ def _binder_paths(repo: Path) -> list[Path]:
     :func:`invariant_suite.binds_suite_concretely`, not by a second regex here:
     the abstract harness carries a NatSpec example of its own binding, so a
     reader that does not strip comments finds the file it is trying to avoid.
+    And "is it IMPLEMENTED?" is now :func:`invariant_suite.binds_suite_runnably`
+    for the same reason. This module had the right test — the ``BIND_REVERT``
+    sentinel, which is content — while ``has_concrete_binding`` next door asked
+    it by filename, so the two lanes disagreed about whether the same tree was
+    bound. (#3874)
     """
     from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
-        BIND_REVERT,
         binds_suite_concretely,
+        binds_suite_runnably,
     )
 
     root = runner.foundry_test_dir(repo)
@@ -442,7 +458,7 @@ def _binder_paths(repo: Path) -> list[Path]:
             continue
         if not binds_suite_concretely(text):
             continue
-        (unbound if BIND_REVERT in text else bound).append(path)
+        (bound if binds_suite_runnably(text) else unbound).append(path)
     return bound + unbound
 
 
@@ -492,17 +508,29 @@ def _harness_match_path(repo: Path, suite: Mapping | None) -> tuple[str, str]:
         return str(binders[0]), ""
 
 
-def _run_harness(repo: Path, match_path: str) -> tuple[dict[str, str], str]:
-    """Run the invariant harness once.  Returns (per-test status, error)."""
+def _run_harness(
+    repo: Path, match_path: str, timeout: int | None = None,
+) -> tuple[dict[str, str], str, float]:
+    """Run the invariant harness once.  Returns (per-test status, error, secs).
+
+    The elapsed time is returned because the BASELINE's is what every mutant's
+    ceiling is derived from: a mutant is hung relative to how long the same
+    harness takes unmutated, not relative to a constant. (#3880)
+    """
     cmd = ["forge", "test", "--match-path", match_path, "--json"]
+    started = time.monotonic()
     try:
-        proc = runner.run(cmd, cwd=repo, timeout=_TEST_TIMEOUT)
+        proc = runner.run(
+            cmd, cwd=repo,
+            timeout=_test_timeout() if timeout is None else timeout,
+        )
     except OSError as exc:
-        return {}, f"{type(exc).__name__}: {exc}"
+        return {}, f"{type(exc).__name__}: {exc}", time.monotonic() - started
+    elapsed = time.monotonic() - started
     skip = runner.result_skip_reason(proc)
     if skip:
-        return {}, skip
-    return parse_forge_test_status(getattr(proc, "stdout", "") or ""), ""
+        return {}, skip, elapsed
+    return parse_forge_test_status(getattr(proc, "stdout", "") or ""), "", elapsed
 
 
 def run_invariant_kill_rate(
@@ -522,12 +550,36 @@ def run_invariant_kill_rate(
     exists and the score is unmeasured" and "the invariants killed nothing" are
     opposite conclusions that the same empty artefact would otherwise carry.
     """
-    from audit_core.phases.p5_dynamic_analysis.mutation_testing import applied_mutant
+    # This pass patches the same sources through the same context manager, so
+    # it inherits the same crash exposure and the same repair: a mutant an
+    # earlier SIGKILLed campaign left applied is undone before anything here
+    # reads the tree. (#3790)
+    from audit_core.build_roots import foundry_root_for_paths
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        TEST_TIMEOUT_VAR,
+        applied_mutant,
+        campaign_intensity,
+        intensity_note,
+        mutation_sandbox,
+        restore_pending_mutant,
+        run_timeout,
+    )
+
+    repo = Path(repo).resolve()
+    build_root, build_reason = foundry_root_for_paths(repo, [
+        str((suite or {}).get("testDir") or ""),
+        *[str(f.get("path") or "") for f in (suite or {}).get("files", [])
+          if isinstance(f, Mapping)],
+    ])
+    # Keep the complete workspace in the sandbox for sibling dependencies;
+    # only the compiler working directory moves to the owning build root.
+    build_relative = build_root.relative_to(repo) if build_root else Path(".")
+    recovery_note = restore_pending_mutant(repo)
 
     methods = method_labels(consolidated, derivation)
     props = harness_properties(suite, methods)
     mutants = _mutants_from(mutation)
-    match_path, unbound_reason = _harness_match_path(repo, suite)
+    match_path, unbound_reason = _harness_match_path(build_root or repo, suite)
 
     plan = [
         MutantKill(mutantId=m.id, file=m.file, line=m.line, operator=m.operator,
@@ -535,10 +587,13 @@ def run_invariant_kill_rate(
         for m in mutants
     ]
 
-    def _unmeasured(status: str, reason: str) -> InvariantKillRate:
+    def _unmeasured(
+        status: str, reason: str, intensity: CampaignIntensity | None = None,
+    ) -> InvariantKillRate:
         return InvariantKillRate(
             status=status, skippedReason=reason, degraded=True,
             invariantsPlanned=len(props), mutantsPlanned=len(mutants),
+            campaignIntensity=intensity,
             perMutant=plan,
             perInvariant=[
                 InvariantKillScore(invariantId=p.id, function=p.function,
@@ -547,7 +602,8 @@ def run_invariant_kill_rate(
             ],
             gate=build_gate(score_methods(props, {}, 0)),
             notes=(
-                f"NO invariant kill-rate: {reason}. The plan stands "
+                (f"RECOVERED: {recovery_note}. " if recovery_note else "")
+                + f"NO invariant kill-rate: {reason}. The plan stands "
                 f"({len(mutants)} mutant(s), {len(props)} generated invariant(s) "
                 f"that WOULD run), and the derivation layer's kill-rate is "
                 f"UNMEASURED, not zero."
@@ -566,63 +622,92 @@ def run_invariant_kill_rate(
         return _unmeasured("planned", "tool execution was disabled (skip_tools)")
     if not runner.which("forge"):
         return _unmeasured("planned", "forge is not installed")
-    if not (repo / "foundry.toml").is_file():
-        return _unmeasured(
-            "planned", "the target is not a Foundry project, so the generated "
-                       "harness cannot be executed here")
+    if build_root is None:
+        return _unmeasured("planned", build_reason)
     if not match_path:
         return _unmeasured("planned", unbound_reason)
 
-    baseline, error = _run_harness(repo, match_path)
-    if error or not baseline:
-        # The empty-baseline case IS the #3530 gate: a `--match-path` that
-        # selects nothing leaves every mutant "passing", which would score as
-        # 100% survival. Refusing here is what keeps that from reading as a
-        # measured 0% kill-rate for the derivation layer.
-        return _unmeasured(
-            "planned",
-            "the baseline harness run executed 0 tests, so no mutant could be "
-            "distinguished from the original and every one would read as "
-            "surviving"
-            + (f" ({error})" if error else
-               f" (`--match-path {match_path}` matched no test)"))
-
-    scored_props, excluded = scorable_properties(props, baseline)
-    if not scored_props:
-        result = _unmeasured(
-            "planned",
-            "no generated invariant HOLDS on the unmutated tree, so none can "
-            "distinguish a mutant from the original")
-        result.excludedInvariants = excluded
-        return result
-
-    limit = len(mutants) if max_mutants <= 0 else max_mutants
-    deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
-    kills_by_prop: dict[str, int] = {p.id: 0 for p in scored_props}
+    kills_by_prop: dict[str, int] = {}
     executed = 0
     stopped_early = ""
 
-    # Paired by position, not by mutant id: `plan` was built from `mutants` in
-    # order, and a hand-edited mutation artefact can carry a blank or duplicated
-    # id, which an id-keyed lookup would silently stamp onto the wrong row.
-    for row, mut in zip(plan[:limit], mutants[:limit], strict=True):
-        if time.monotonic() >= deadline:
-            stopped_early = (
-                f"campaign stopped at the {_CAMPAIGN_TIMEOUT}s ceiling after "
-                f"{executed} mutant(s)"
-            )
-            break
-        with applied_mutant(repo, mut) as ok:
-            if not ok:
-                row.status = "unapplied"
-                continue
-            status, _err = _run_harness(repo, match_path)
-        killed_by = killers(scored_props, status)
-        executed += 1
-        for pid in killed_by:
-            kills_by_prop[pid] = kills_by_prop.get(pid, 0) + 1
-        row.status = "killed" if killed_by else "survived"
-        row.killedBy = killed_by
+    # This pass seeds the same mutants as `mutation-test`, so it carries the
+    # same hazard and takes the same cure: the campaign runs in an isolated copy
+    # of the tree, so the sibling p5 lanes running CONCURRENTLY with it never
+    # compile a seeded fault as the target's own source. The baseline runs in
+    # the sandbox too — a baseline measured in one tree and mutants in another
+    # would score every mutant against a build that is not theirs. (#3819)
+    with mutation_sandbox(repo) as (tree, sandbox_note):
+        if tree is None:
+            return _unmeasured("planned", sandbox_note)
+
+        # What the harness runs AT, read before anything is scored so a run
+        # that never scores still says what it was attempted at. (#3880)
+        execution_root = tree / build_relative
+        intensity = campaign_intensity(execution_root, {})
+        baseline, error, baseline_secs = _run_harness(execution_root, match_path)
+        if error or not baseline:
+            # The empty-baseline case IS the #3530 gate: a `--match-path` that
+            # selects nothing leaves every mutant "passing", which would score as
+            # 100% survival. Refusing here is what keeps that from reading as a
+            # measured 0% kill-rate for the derivation layer.
+            if error.startswith("timed out"):
+                # An unmutated baseline cannot be hung by a mutation, so this is
+                # a large harness, not a stuck one, and calling it "executed 0
+                # tests" names the wrong cause. (#3880)
+                return _unmeasured(
+                    "planned",
+                    f"the baseline harness run {error}, so no mutant has a "
+                    f"baseline to be different FROM. It runs UNMUTATED, so this "
+                    f"is a harness that is large rather than one that hangs: "
+                    f"raise the ceiling with {TEST_TIMEOUT_VAR}=<seconds>",
+                    intensity)
+            return _unmeasured(
+                "planned",
+                "the baseline harness run executed 0 tests, so no mutant could be "
+                "distinguished from the original and every one would read as "
+                "surviving"
+                + (f" ({error})" if error else
+                   f" (`--match-path {match_path}` matched no test)"),
+                intensity)
+
+        scored_props, excluded = scorable_properties(props, baseline)
+        if not scored_props:
+            result = _unmeasured(
+                "planned",
+                "no generated invariant HOLDS on the unmutated tree, so none can "
+                "distinguish a mutant from the original",
+                intensity)
+            result.excludedInvariants = excluded
+            return result
+
+        limit = len(mutants) if max_mutants <= 0 else max_mutants
+        mutant_timeout = run_timeout(baseline_secs)
+        deadline = time.monotonic() + _CAMPAIGN_TIMEOUT
+        kills_by_prop = {p.id: 0 for p in scored_props}
+
+        # Paired by position, not by mutant id: `plan` was built from `mutants` in
+        # order, and a hand-edited mutation artefact can carry a blank or duplicated
+        # id, which an id-keyed lookup would silently stamp onto the wrong row.
+        for row, mut in zip(plan[:limit], mutants[:limit], strict=True):
+            if time.monotonic() >= deadline:
+                stopped_early = (
+                    f"campaign stopped at the {_CAMPAIGN_TIMEOUT}s ceiling after "
+                    f"{executed} mutant(s)"
+                )
+                break
+            with applied_mutant(tree, mut) as ok:
+                if not ok:
+                    row.status = "unapplied"
+                    continue
+                status, _err, _secs = _run_harness(
+                    execution_root, match_path, mutant_timeout)
+            killed_by = killers(scored_props, status)
+            executed += 1
+            for pid in killed_by:
+                kills_by_prop[pid] = kills_by_prop.get(pid, 0) + 1
+            row.status = "killed" if killed_by else "survived"
+            row.killedBy = killed_by
 
     killed = sum(1 for r in plan if r.status == "killed")
     rate = round(killed / executed, 4) if executed else None
@@ -640,8 +725,13 @@ def run_invariant_kill_rate(
             f"executed, so the rate is an estimate over that sample "
             f"(max_mutants=0 runs the census)"
         )
+    notes += intensity_note(intensity)
     if stopped_early:
         notes += f". {stopped_early}"
+    if sandbox_note:
+        notes += f". {sandbox_note}"
+    if recovery_note:
+        notes = f"RECOVERED: {recovery_note}. " + notes
     unkilled = [r for r in plan if r.status == "survived"]
     if unkilled:
         notes += (
@@ -660,6 +750,7 @@ def run_invariant_kill_rate(
         mutantsKilled=killed,
         baselineTestsExecuted=len(baseline),
         invariantKillRate=rate,
+        campaignIntensity=intensity,
         perMutant=plan,
         perInvariant=[
             InvariantKillScore(

@@ -1,0 +1,29 @@
+........................................................................ [ 19%]
+........................................................................ [ 39%]
+....................................................................F... [ 59%]
+........................................................................ [ 78%]
+........................................................................ [ 98%]
+.....                                                                    [100%]
+=================================== FAILURES ===================================
+____________ test_inscope_entry_outside_src_or_contracts_is_rescued ____________
+
+tmp_path = PosixPath('/tmp/pytest-of-ik/pytest-460/test_inscope_entry_outside_src0')
+
+    def test_inscope_entry_outside_src_or_contracts_is_rescued(tmp_path: Path) -> None:
+        """#3301's override could only rescue files the src/contracts loop already saw."""
+        _write(tmp_path / "contracts" / "Main.sol")
+        _write(tmp_path / "protocol" / "Odd.sol")
+    
+        scope = {"inScope": ["protocol/Odd.sol"]}
+        names = [p.as_posix() for p in iter_source_paths(tmp_path, scope)]
+    
+        assert "protocol/Odd.sol" in names, (
+            "a path the auditor named in scope must be scanned wherever it lives"
+        )
+>       assert "contracts/Main.sol" in names
+E       AssertionError: assert 'contracts/Main.sol' in ['protocol/Odd.sol']
+
+tests/test_gather_sources_nested_roots.py:117: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_gather_sources_nested_roots.py::test_inscope_entry_outside_src_or_contracts_is_rescued
+1 failed, 364 passed in 2.20s

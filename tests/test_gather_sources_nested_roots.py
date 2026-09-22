@@ -114,7 +114,7 @@ def test_inscope_entry_outside_src_or_contracts_is_rescued(tmp_path: Path) -> No
     assert "protocol/Odd.sol" in names, (
         "a path the auditor named in scope must be scanned wherever it lives"
     )
-    assert "contracts/Main.sol" in names
+    assert "contracts/Main.sol" not in names  # explicit scope is an allowlist
 
 
 def test_no_solidity_anywhere_still_returns_empty(tmp_path: Path) -> None:
@@ -200,3 +200,67 @@ def test_scan_all_fold_marks_a_vacuous_container_run(tmp_path: Path) -> None:
     assert all(r["status"] != "ok" for r in data["runs"])
     # And the artefact must survive a round-trip, since this is what gets written.
     assert json.loads(json.dumps(data))["runs"][0]["status"] != "ok"
+
+
+# --------------------------------------------------------------------------
+# 4. the auto-loaded scope must be found under the OUTPUT DIR ACTUALLY IN USE
+#    (#3301 regressed by #3509)
+# --------------------------------------------------------------------------
+
+
+def _scoped_repo(tmp_path: Path) -> Path:
+    """A repo whose only ``contracts/lib`` file is named in ``scope.inScope``."""
+    repo = tmp_path / "target"
+    _write(repo / "contracts" / "Vault.sol")
+    _write(repo / "contracts" / "lib" / "DiamondStorageLib.sol")
+    return repo
+
+
+_SCOPE = {"inScope": ["contracts/Vault.sol", "contracts/lib/DiamondStorageLib.sol"]}
+
+
+def test_scope_is_autoloaded_from_the_sibling_output_dir(tmp_path: Path) -> None:
+    """The #3509 sibling layout is the DEFAULT, and it killed #3301's override.
+
+    ``_scope_in_scope_entries`` hardcoded ``<repo>/audit-output/p0_scoping``.
+    #3509 moved the default tree to ``<repo>-audit-output``, so the read raised,
+    the override returned ``[]``, and ``_SKIP_DIRS`` ate every in-scope file
+    under a directory called ``lib`` — on one engagement, 42 of them, invisible
+    to every regex detector in p1/p2/p3 while scope.json listed them in scope.
+    """
+    repo = _scoped_repo(tmp_path)
+    sibling = tmp_path / "target-audit-output" / "p0_scoping"
+    sibling.mkdir(parents=True)
+    (sibling / "scope.json").write_text(json.dumps(_SCOPE))
+
+    names = [p.as_posix() for p in iter_source_paths(repo)]
+
+    assert "contracts/lib/DiamondStorageLib.sol" in names, (
+        "an inScope file under lib/ must survive _SKIP_DIRS when the scope "
+        "lives in the sibling output dir that #3509 made the default"
+    )
+    assert "contracts/Vault.sol" in names
+
+
+def test_scope_is_still_autoloaded_from_the_legacy_in_repo_output_dir(
+    tmp_path: Path,
+) -> None:
+    """A pre-#3509 run keeps working: the in-repo tree is still searched."""
+    repo = _scoped_repo(tmp_path)
+    legacy = repo / "audit-output" / "p0_scoping"
+    legacy.mkdir(parents=True)
+    (legacy / "scope.json").write_text(json.dumps(_SCOPE))
+
+    names = [p.as_posix() for p in iter_source_paths(repo)]
+
+    assert "contracts/lib/DiamondStorageLib.sol" in names
+    assert "contracts/Vault.sol" in names
+
+
+def test_no_scope_anywhere_leaves_skip_dirs_in_charge(tmp_path: Path) -> None:
+    """The override widens nothing on its own — without a scope, lib/ is vendored."""
+    repo = _scoped_repo(tmp_path)
+
+    names = [p.as_posix() for p in iter_source_paths(repo)]
+
+    assert names == ["contracts/Vault.sol"]

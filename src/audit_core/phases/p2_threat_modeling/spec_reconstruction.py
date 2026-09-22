@@ -10,6 +10,7 @@ spec drift across documentation layers, and extracts formal invariants.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -45,6 +46,33 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import _looks_check
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.3"
+
+
+def _inv_slug(name: str, budget: int = 20) -> str:
+    """A readable, collision-free id fragment for *name*. (#3702)
+
+    The id used to be a fixed 20-character prefix of the state / boundary name,
+    which is not injective: `AccountAccessKind.Call` and
+    `AccountAccessKind.CallCode` both become `accountaccesskind.ca`, as do
+    `Extcodesize` / `Extcodehash` / `Extcodecopy`, and `Create` / `Create2`
+    become `broadcasttxtype.crea`. One Citrea `invariants.json` carried
+    `lc-terminal-accountaccesskind.ca` twice and
+    `lc-terminal-accountaccesskind.ex` three times. Every consumer that keys the
+    set by id -- p5 registers the invariants a run must DECIDE that way -- keeps
+    one record and silently drops the rest, so the phase's own denominator
+    disagrees with the array it was built from. Nothing about the mechanism is
+    specific to the vendored states that exposed it: two REAL states of a target
+    sharing a 20-character prefix (`settlementQueueFinalized` /
+    `settlementQueueFinalizing`) collide identically.
+
+    Keep the prefix, because the id is read by humans, and append a digest of
+    the FULL name whenever the prefix is not the whole name. Equal names keep
+    equal ids, so genuine duplicates still merge.
+    """
+    slug = name.lower().replace(" ", "-")
+    if len(slug) <= budget:
+        return slug
+    return f"{slug[:budget]}-{hashlib.sha256(name.encode()).hexdigest()[:6]}"
 
 
 def _log(msg: str) -> None:
@@ -732,7 +760,7 @@ def _extract_soroban_invariants(
         name = ab.get("name", "") if isinstance(ab, dict) else str(ab)
         if any(kw in name.lower() for kw in ("queue", "epoch", "settlement", "lifecycle")):
             lifecycle.append(InvariantEntry(
-                id=f"lc-soroban-{name[:20].lower().replace(' ', '-')}",
+                id=f"lc-soroban-{_inv_slug(name)}",
                 description=f"State transitions in '{name}' only move forward",
                 category="lifecycle",
                 related=[name],
@@ -1447,7 +1475,7 @@ def _extract_invariants(
         name = ab.get("name", "") if isinstance(ab, dict) else str(ab)
         if any(kw in name.lower() for kw in ("queue", "epoch", "settlement", "lifecycle")):
             lifecycle.append(InvariantEntry(
-                id=f"lc-{name[:20].lower().replace(' ', '-')}",
+                id=f"lc-{_inv_slug(name)}",
                 description=f"State transitions in '{name}' only move forward",
                 category="lifecycle",
                 related=[name],
@@ -1500,7 +1528,7 @@ def _extract_invariants(
             entries_str = ", ".join(entries[:3]) if entries else "unknown"
             exits_str = ", ".join(exits[:3]) if exits else "none"
             lifecycle.append(InvariantEntry(
-                id=f"lc-sm-{state[:20].lower().replace(' ', '-')}",
+                id=f"lc-sm-{_inv_slug(state)}",
                 description=f"State '{state}' can only be entered via [{entries_str}] and exited via [{exits_str}]",
                 category="lifecycle",
                 related=[state] + entries[:2] + exits[:2],
@@ -1514,7 +1542,7 @@ def _extract_invariants(
             continue
         if st:
             lifecycle.append(InvariantEntry(
-                id=f"lc-terminal-{st[:20].lower().replace(' ', '-')}",
+                id=f"lc-terminal-{_inv_slug(st)}",
                 description=f"Terminal state '{st}' has no exit transitions: verify not reachable by accident",
                 category="lifecycle",
                 related=[st],

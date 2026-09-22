@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 418 subcommands (265 core +
+The complete `audit-core` command surface: 425 subcommands (272 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -396,6 +396,7 @@ run hygiene. These are where a run usually starts and ends.
 |---|---|---|
 | `init` | none | Scaffold a blank `audit-output/` tree of JSON templates (`--force`) |
 | `init-address` | `ia` | Bootstrap a working directory from an on-chain contract address (`--address`, `--chain-id`, `--platform`, `--engagement-type`) |
+| `deploy-audit` | none | Validate a credential-free Git target and launch the checked-in `/deploy-audit` workflow through headless Claude Code (`--competition-url`, `--ref`, `--worker`; `--print-prompt` performs no deployment) |
 | `run` | `all` | Run the automated pipeline (phases 0 to 3) end to end (`--from`/`--to`/`--only`, `--skip-tools`, `--keep-going`). MCP: `run_pipeline` |
 | `doctor` | none | Cross-artefact consistency linter: contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
 | `tools` | none | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
@@ -412,6 +413,8 @@ run hygiene. These are where a run usually starts and ends.
 | `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
 | `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
 | `record-specialist` | none | Record how one of a phase's specialist lanes was covered (`--phase`, `--specialist`, `--status dispatched\|lead\|not_applicable`, `--note`). A lane the lead did itself is a legitimate call; an unrecorded one is an unmeasured narrowing of the phase. MCP: `record_specialist` |
+| `record-property` | none | Record how one derived invariant was decided (`--invariant`, `--state holds\|violated\|undecidable`, `--evidence`, `--blocker`). An undecided invariant is UNTESTED, not passing, and a tool tally cannot tell them apart; phase 5 will not close while one is open. MCP: `record_property` |
+| `seed-properties` | none | Register the invariant set this run must decide (`--invariant`, repeatable; omit to discover from the derived artefacts). Called for you by `consolidate-invariants`. MCP: `seed_properties` |
 | `record-tool-defect` | none | Record an audit-core defect found (and fixed) while an audit ran (`--tool`, `--symptom`, `--diagnosis`, `--verdict`, `--file-changed`, `--rerun`, `--rerun-via`, `--invalidated`). Written by the `tool-debugger` agent; `validate` refuses to call the run clean until every fixed tool has been re-run. MCP: `record_tool_defect` |
 
 ---
@@ -587,3 +590,14 @@ for the source-level detector families, and [ecosystem packs](ecosystem-packs.md
 for the non-EVM packs.
 </content>
 </invoke>
+
+## Evidence and replay utilities
+
+| Command | Purpose |
+|---|---|
+| `explain-finding` | Trace a finding through audit artifacts and receipts |
+| `bundle-poc` | Export a portable Foundry PoC bundle |
+| `replay` | Run a captured PoC without changing the bundle |
+| `verify-fix` | Compare the captured exploit and control against both commits |
+
+See [evidence and replay](evidence-and-replay.md) for syntax and exit statuses.

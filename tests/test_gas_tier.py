@@ -75,7 +75,7 @@ class TestTheGasDeliverable:
         md = render("report.json", report)
         assert "Gas Optimizations (1)" in md
         assert "cache the array length" in md or "hoist the length" in md
-        total = md.split("**Total**")[1].split("|")[1]
+        total = md.split("**Total (canonical)**")[1].split("|")[1]
         assert total.strip() == "**1**", "the gas row is a separate deliverable"
 
     def test_it_renders_in_html_too_but_not_in_a_submission_body(self):

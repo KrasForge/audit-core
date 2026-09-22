@@ -1,6 +1,6 @@
 ---
 name: triage-analyst
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 3 static-analysis triage specialist. Use after the audit-core static analyzers / *-scan producers have run, to separate true positives from noise in static-analysis.json, cross-reference findings against the threat model, and prioritise the manual-review queue.
 tools: Read, Grep, Glob, Bash, Agent, SendMessage, mcp__audit-core

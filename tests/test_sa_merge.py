@@ -476,3 +476,155 @@ class TestARerunOfADetectorReplacesItsRow:
             (out / "p3_automated_triage" / "static-analysis.json").read_text())
         rows = [r for r in sa["runs"] if r["tool"] == "conservation-scan"]
         assert len(rows) == 1, sa["runs"]
+
+
+# ── #3742: a survivor row read as a freshly produced one ─────────────────────
+
+
+class TestAPartialPassIsNotIndistinguishableFromACompleteOne:
+    """The 23:12 pass, reconstructed.
+
+    ``standard_static_analyzers`` was launched under a ``systemd-run --user``
+    PATH that omits ``~/.local/bin``, ``~/.cargo/bin`` and ``~/go/bin``, so 8 of
+    its 10 analyzers were not on PATH and never ran. It exited 0, its own
+    summary said "Tools run: 2", and the merged ``static-analysis.json`` carried
+    ``degraded: false`` with full slither (194), aderyn (197) and wake (50) rows
+    — every one of them a survivor from a pass 70-90 minutes earlier, and every
+    one byte-identical to a row the current pass could have produced. Two humans
+    and three agents read that artefact as a complete run; the stale rows were
+    caught only because two totals were numerically identical to a previous
+    artefact.
+
+    The preservation rule itself is right and is unchanged (#3290): the fix is
+    that a preserved row now says what it is. All three assertions below are the
+    point together — any one alone still lets an incomplete pass read as
+    complete.
+    """
+
+    ROSTER = ("slither", "aderyn", "wake", "solhint", "4naly3er",
+              "c4udit", "pyrometer", "slitherin", "olympix", "semgrep")
+
+    def _complete_artefact(self) -> dict:
+        """What 21:59 left on disk: ten analyzers, all with findings."""
+        return {
+            "runs": [
+                {"tool": tool, "command": tool, "pathFilters": [], "status": "ok",
+                 "error": "", "skippedReason": "", "returnCode": 0,
+                 "producedBy": "standard_static_analyzers",
+                 "producedAt": "2026-08-26T21:59:00+00:00",
+                 "findings": [{"detector": "d", "severity": "Low",
+                               "file": "src/A.sol", "line": 1, "description": "x"}]}
+                for tool in self.ROSTER
+            ],
+            "degraded": False, "notes": "", "customRuleSets": [],
+        }
+
+    def _partial_pass(self) -> dict:
+        """What 23:12 produced: solhint ran, the other nine were off PATH.
+
+        Literal rather than produced by the fixed code, so the merge-half tests
+        below fail on the ASSERTION under the pre-fix merge rather than on an
+        import of a symbol the fix introduces.
+        """
+        return {
+            "runs": [
+                {"tool": "solhint", "command": "solhint", "pathFilters": [],
+                 "status": "ok", "error": "", "skippedReason": "",
+                 "returnCode": 0, "findings": []},
+                {"tool": "aderyn", "command": "", "pathFilters": [],
+                 "status": "skipped", "error": "", "returnCode": None,
+                 "skippedReason": "'aderyn' was not found on PATH, so aderyn "
+                                  "did not run. This is UNKNOWN, not clean.",
+                 "findings": []},
+            ],
+            "degraded": True, "notes": "", "customRuleSets": [],
+        }
+
+    def _pass_verdict(self) -> tuple[str, bool]:
+        """The producer's own verdict on that pass, from the production code."""
+        from audit_core.models import StaticAnalysisRun
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _EXPECTED_SOLIDITY_ANALYZERS,
+            _coverage_verdict,
+        )
+
+        ran = [StaticAnalysisRun(tool="solhint", command="solhint", status="ok")]
+        return _coverage_verdict(ran, "", _EXPECTED_SOLIDITY_ANALYZERS)
+
+    def test_a_surviving_row_is_marked_carried_forward(self):
+        # No `producer=`: the marking is a property of the merge itself, so
+        # this fails on the assertion under the pre-fix rule rather than on an
+        # unexpected keyword.
+        merged = merge_into(self._complete_artefact(), self._partial_pass())
+        rows = {r["tool"]: r for r in merged["runs"]}
+
+        for tool in ("slither", "aderyn", "wake"):
+            assert rows[tool]["carriedForward"] is True, (
+                f"{tool}'s row survived a pass that never ran it and still "
+                f"reads as a fresh result"
+            )
+            assert rows[tool]["producedAt"] == "2026-08-26T21:59:00+00:00", (
+                "a survivor must keep the timestamp of the pass that made it"
+            )
+            assert "CARRIED FORWARD" in rows[tool]["coverageLimitation"]
+        assert rows["solhint"]["carriedForward"] is False, (
+            "the one analyzer that did run must NOT read as carried forward"
+        )
+        # And the survivors keep their findings: marking staleness must not
+        # become the coverage loss #3290 was raised about.
+        assert len(rows["slither"]["findings"]) == 1
+
+    def test_the_pass_does_not_claim_degraded_false_when_it_ran_1_of_10(self):
+        notes, degraded = self._pass_verdict()
+        assert degraded is True, (
+            "a pass that produced a result from 1 of 10 expected analyzers "
+            "reported degraded: false"
+        )
+        assert "PARTIAL ANALYZER COVERAGE" in notes
+        assert "1 of 10 expected analyzers" in notes, notes
+        # And the verdict survives into the merged artefact rather than being
+        # OR-ed away by the next producer.
+        merged = merge_into(
+            self._complete_artefact(),
+            {**self._partial_pass(), "notes": notes, "degraded": degraded},
+            producer="standard_static_analyzers")
+        assert merged["degraded"] is True
+        assert "PARTIAL ANALYZER COVERAGE" in merged["notes"]
+
+    def test_an_analyzer_absent_from_path_is_recorded_skipped_by_binary_name(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _missing_analyzer_runs,
+        )
+
+        rows = _missing_analyzer_runs((("aderyn", "aderyn-not-installed"),), [])
+        assert [r.tool for r in rows] == ["aderyn"], (
+            "an analyzer that is not on PATH left no row at all, which is "
+            "indistinguishable from a clean result"
+        )
+        assert rows[0].status == "skipped"
+        assert "aderyn-not-installed" in rows[0].skippedReason, (
+            "the reason must name the binary that was looked for"
+        )
+
+    def test_the_skip_row_does_not_delete_the_earlier_pass_s_findings(self):
+        """`skipped` means "did not run", so it must not overwrite an `ok` row."""
+        merged = merge_into(self._complete_artefact(), self._partial_pass())
+        rows = {r["tool"]: r for r in merged["runs"]}
+        assert rows["aderyn"]["status"] == "ok"
+        assert len(rows["aderyn"]["findings"]) == 1, (
+            "a pass that could not find the binary erased what an earlier pass "
+            "really produced"
+        )
+        assert "not found on PATH" in rows["aderyn"]["coverageLimitation"], (
+            "…and the reason the current pass did not re-derive it is recorded "
+            "on the row that survived"
+        )
+
+    def test_marking_is_idempotent_across_repeated_merges(self):
+        once = merge_into(self._complete_artefact(), self._partial_pass(),
+                          producer="standard_static_analyzers")
+        twice = merge_into(once, self._partial_pass(),
+                           producer="standard_static_analyzers")
+        assert twice["runs"] == once["runs"], (
+            "re-merging must not stack a second carried-forward note"
+        )

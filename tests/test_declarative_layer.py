@@ -68,6 +68,37 @@ contract Pool {
 
 SOURCES = [("contracts/Pool.sol", SRC)]
 
+# The two write forms the fact producer used to miss (#3704): `dailyVolumes` is
+# only ever written through a local `storage` pointer, and `mapCounter` only ever
+# through a prefix `++`. `ceiling` is the control: read, never written anywhere.
+ALIAS_SRC = """
+pragma solidity ^0.8.0;
+contract Limits {
+    struct Tracker { uint256 volume; uint256 startedAt; }
+    mapping(address => mapping(address => Tracker)) public dailyVolumes;
+    uint256 public mapCounter;
+    uint256 public ceiling;
+    mapping(uint256 => address) public mapInfo;
+
+    function bump(address token, address relayer, uint256 amount) external {
+        Tracker storage tracker = dailyVolumes[token][relayer];
+        if (block.timestamp >= tracker.startedAt + 1 days) {
+            tracker.volume = 0;
+            tracker.startedAt = block.timestamp;
+        }
+        require(tracker.volume + amount <= ceiling, "over");
+        tracker.volume = tracker.volume + amount;
+    }
+
+    function register(address token) external {
+        ++mapCounter;
+        mapInfo[mapCounter] = token;
+    }
+}
+"""
+
+ALIAS_SOURCES = [("contracts/Limits.sol", ALIAS_SRC)]
+
 
 def _write_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "target"
@@ -199,6 +230,42 @@ class TestNegativeSpaceProducer:
         dead = {d.subject for d in nsf.build_report(SOURCES).defects
                 if d.kind == "dead-write"}
         assert "balance" not in dead
+
+    def test_a_write_through_a_storage_pointer_is_a_write(self) -> None:
+        """``T storage t = m[k]; t.field = v;`` is the idiomatic way to update a
+        struct held in a mapping, and a write vocabulary that only looks for the
+        variable's own name saw no write at all -- so ``read_never_written``
+        reported a mapping updated three lines below as never written. (#3704)"""
+        facts, _where = nsf.extract_facts(ALIAS_SOURCES)
+        assert ("Limits.bump", "dailyVolumes") in facts["writes"]
+        unwritten = {d.subject for d in nsf.build_report(ALIAS_SOURCES).defects
+                     if d.kind == "uninitialized-read"}
+        assert "dailyVolumes" not in unwritten
+
+    def test_a_prefix_increment_is_a_write(self) -> None:
+        """``++counter;`` is often the only write to a registry counter, and the
+        write vocabulary read only the postfix form. (#3704)"""
+        facts, _where = nsf.extract_facts(ALIAS_SOURCES)
+        assert ("Limits.register", "mapCounter") in facts["writes"]
+        unwritten = {d.subject for d in nsf.build_report(ALIAS_SOURCES).defects
+                     if d.kind == "uninitialized-read"}
+        assert "mapCounter" not in unwritten
+
+    def test_a_scalar_is_not_described_as_a_mapping(self) -> None:
+        """The subject of the read/write rules is any state variable, so calling
+        a ``uint256`` "this mapping" sends the reader looking for a key that does
+        not exist. (#3704)"""
+        report = nsf.build_report(SOURCES)
+        for defect in report.defects:
+            assert "this mapping" not in defect.message
+
+    def test_a_genuinely_unwritten_variable_is_still_reported(self) -> None:
+        """The fix widens the *write* vocabulary, so the absence rule must still
+        fire where there is really no write: ``ceiling`` is read and never
+        assigned anywhere in ALIAS_SOURCES. (#3704)"""
+        unwritten = {d.subject for d in nsf.build_report(ALIAS_SOURCES).defects
+                     if d.kind == "uninitialized-read"}
+        assert "ceiling" in unwritten
 
     def test_a_guarded_sink_is_not_reported(self) -> None:
         report = nsf.build_report(SOURCES)

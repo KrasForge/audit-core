@@ -219,3 +219,22 @@ def test_gas_defaults_match_legacy_default_gas() -> None:
     }
     for key, expected_gas in legacy_default_gas.items():
         assert chains.gas_default(key) == expected_gas
+
+
+def test_bob_resolves_and_is_l2_sequencer() -> None:
+    # BOB was absent, so an engagement ON BOB resolved to no profile and
+    # `is_l2` / `needs_sequencer_uptime` answered False for an OP-Stack rollup
+    # with a centralized sequencer. chain_id verified against
+    # https://rpc.gobob.xyz (eth_chainId -> 0xed88). (#3707)
+    profile = chains.resolve("bob")
+    assert profile is not None
+    assert profile.name == "bob"
+    assert profile.chain_id == 60808
+    assert chains.resolve("gobob") is profile
+    assert chains.resolve(60808) is profile
+    assert chains.resolve("60808") is profile
+    assert profile.l2 is True
+    assert profile.stack == "op-stack"
+    assert chains.is_l2("bob") is True
+    assert chains.needs_sequencer_uptime("bob") is True
+    assert "bob" in chains.l2_names()

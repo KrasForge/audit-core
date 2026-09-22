@@ -1,6 +1,6 @@
 ---
 name: invariant-harness-engineer
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 5 invariant-harness specialist. Use to turn the derived invariants into a compiling, runnable Foundry invariant suite with realistic handlers and adversarial mocks.
 tools: Read, Grep, Glob, Bash, Edit, Write, Agent, mcp__audit-core__gen_invariants, mcp__audit-core__record_tool_defect

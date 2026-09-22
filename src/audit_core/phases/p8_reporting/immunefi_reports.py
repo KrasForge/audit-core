@@ -393,17 +393,32 @@ def _details_body(details: str, brief: str) -> str:
     100-plus words twice, back to back. On one engagement that hit all nine
     High/Medium findings, and it is most of the redundancy a reader sees. (#3342)
 
-    Only the multi-paragraph case is de-duplicated. When the description is a
-    single paragraph the Brief is one lead *sentence*, and dropping it would
-    start Details mid-thought for a one-sentence saving — the self-containment
-    the section is meant to have is worth more than that. A single-sentence
-    description keeps coinciding with its Brief, as before: there is genuinely
-    nothing shorter to say.
+    The single-paragraph case is de-duplicated too. There the Brief is the lead
+    *sentence*, and Details used to re-render the whole paragraph — so the same
+    opening sentence printed twice, back to back, at the head of every finding
+    written as one paragraph (the common shape). That used to be left alone on a
+    "dropping it starts Details mid-thought" argument, but the principal ruled
+    the repeat a defect: Details now opens on the SECOND sentence. (#3342)
+
+    The genuine one-sentence description is the sole exception. Stripping the
+    Brief there leaves nothing, so Details keeps the whole sentence and coincides
+    with its Brief, as before — there is genuinely nothing shorter to say, and
+    the section must stay self-contained rather than point the reader elsewhere.
     """
     details = (details or "").strip()
+    brief = (brief or "").strip()
     paragraphs = [p.strip() for p in details.split("\n\n") if p.strip()]
-    if len(paragraphs) >= 2 and brief and paragraphs[0] == brief.strip():
-        return "\n\n".join(paragraphs[1:])
+    if len(paragraphs) >= 2:
+        if brief and paragraphs[0] == brief:
+            return "\n\n".join(paragraphs[1:])
+        return details
+    # Single paragraph: the Brief is the lead sentence. Drop it so Details opens
+    # on the next sentence — unless that leaves nothing, i.e. the description IS
+    # just that one sentence, when the section keeps it whole. (#3342)
+    if brief and details.startswith(brief):
+        remainder = details[len(brief):].lstrip()
+        if remainder:
+            return remainder
     return details
 
 

@@ -44,7 +44,7 @@ _CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\(")
 #: A member call on a state variable: `token.approve(...)`. External iff the
 #: receiver's declared type is not elementary — a struct has no methods, and a
 #: `using X for uint256` library call has an elementary receiver.
-_MEMBER_CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s*\(")
+_MEMBER_CALL_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(")
 
 _ELEMENTARY_RE = re.compile(
     r"^(?:u?int\d*|bool|address(?:\s+payable)?|bytes\d*|string|mapping\b)")
@@ -53,6 +53,56 @@ _ELEMENTARY_RE = re.compile(
 #: fan-out of a deep helper chain so one pathological contract cannot make the
 #: pass quadratic.
 _MAX_INLINE_DEPTH = 6
+
+# ── The inherited mover → own-override hook edge (#3745) ───────────────────
+#
+# `_inline` resolves a callee by looking it up in `lowered`, which holds only
+# the functions DECLARED in the contract under analysis. `_burn(...)` is
+# declared in ERC20Upgradeable, so it is absent from `lowered` and the walk
+# stops there — while Solidity's virtual dispatch sends it straight back into
+# the contract's OWN `_update` override, which IS in `lowered` and which this
+# pass can already read. The edge exists in the compiled program and was the
+# one edge the resolution could not name.
+#
+# So a token that appends an external call to its `_update` override — vote
+# tracking, a transfer fee, an allowlist, a receiver hook — makes every
+# `_mint`/`_burn`/`_transfer` in that contract an external-call site, and this
+# pass read all of them as call-free. Measured on a 4626 vault whose `_update`
+# ends in `gaugeVotes.transferVotingUnits(...)`: two exit functions burned
+# shares and then wrote accounting state, neither reached
+# `extcall_before_write()`, while the sibling exit whose `safeTransfer` is
+# written in its own body was flagged high. Same detector, same run — the
+# discriminator was only whether the call was syntactically local.
+#
+# This is a resolution fix, not a widening: the spliced instructions are the
+# hook's real body, and a hook with no external call still yields no EXTCALL
+# and no finding.
+_TRANSFER_HOOKS = ("_update", "_beforeTokenTransfer", "_afterTokenTransfer")
+
+#: The inherited internal movers that reach a transfer hook. All of them are
+#: declared in the OZ base, never in the overriding contract, which is exactly
+#: why a same-contract call graph loses the edge.
+_HOOK_MOVERS = frozenset({
+    "_mint", "_burn", "_transfer", "_transferFrom",
+    "_safeMint", "_safeTransfer", "_safeTransferFrom",
+    "_mintBatch", "_burnBatch",
+})
+
+
+def _hook_edges(declared: frozenset[str]) -> dict[str, tuple[str, ...]]:
+    """Mover name → the transfer hooks *declared* overrides, or ``{}``.
+
+    Keyed on the co-occurrence of a hook override and a mover call rather than
+    on the `override` keyword, which the frontend does not retain. A contract
+    that declares `_update` for some unrelated purpose only gains an edge if it
+    ALSO calls `_mint`/`_burn`/`_transfer`, and even then the edge is inert
+    unless the hook body makes an external call.
+    """
+    hooks = tuple(h for h in _TRANSFER_HOOKS if h in declared)
+    if not hooks:
+        return {}
+    return dict.fromkeys(_HOOK_MOVERS, hooks)
+
 
 #: A modifier whose NAME says mutex. `if fn.modifiers` used to exempt any
 #: modifier at all, with the comment "a declared guard (nonReentrant / onlyX)
@@ -104,7 +154,9 @@ def _external_receivers(contract: ContractNode) -> frozenset[str]:
 def _inline(
     name: str, lowered: dict[str, TypedFunction], receivers: frozenset[str],
     viewy: frozenset[str], seen: frozenset[str], depth: int = 0,
-    static: bool = False,
+    static: bool = False, hooks: dict[str, tuple[str, ...]] | None = None,
+    readonly: dict[str, frozenset[tuple[str, str]]] | None = None,
+    local_receivers: dict[str, frozenset[str]] | None = None,
 ) -> tuple[Instr, ...]:
     """*name*'s instructions with its callees' instructions spliced in.
 
@@ -133,8 +185,11 @@ def _inline(
         # is evaluated before the enclosing statement's assignment completes.
         # `price = oracle.latestRoundData();` is a call followed by a write,
         # and `_classify` collapsed the whole statement to one SWRITE.
+        active_receivers = receivers | (local_receivers or {}).get(name, frozenset())
+        safe_calls = (readonly or {}).get(name, frozenset())
         if not static and any(
-                recv in receivers for recv in _MEMBER_CALL_RE.findall(instr.text)):
+                recv in active_receivers and (recv, method) not in safe_calls
+                for recv, method in _MEMBER_CALL_RE.findall(instr.text)):
             out.append(Instr(Effect.EXTCALL, instr.text, instr.line))
         if static and instr.effect in (Effect.EXTCALL, Effect.TRANSFER):
             out.append(Instr(Effect.SREAD, instr.text, instr.line))
@@ -143,10 +198,16 @@ def _inline(
         if depth >= _MAX_INLINE_DEPTH:
             continue
         for callee in _CALL_RE.findall(instr.text):
-            if callee in lowered and callee not in seen:
-                out.extend(_inline(
-                    callee, lowered, receivers, viewy, seen | {callee},
-                    depth + 1, static or callee in viewy))
+            # `callee` first, then whatever virtual dispatch sends it to. An
+            # inherited mover resolves ONLY through the hook edge — it is not
+            # in `lowered` at all — so the two are alternatives, not a
+            # duplicate walk. (#3745)
+            for target in (callee, *(hooks or {}).get(callee, ())):
+                if target in lowered and target not in seen:
+                    out.extend(_inline(
+                        target, lowered, receivers, viewy, seen | {target},
+                        depth + 1, static or target in viewy, hooks,
+                        readonly, local_receivers))
     return tuple(out)
 
 
@@ -173,10 +234,42 @@ class EffectViolation:
 def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolation]:
     """Flag functions whose effect signature has an unguarded extcall-before-write."""
     out: list[EffectViolation] = []
-    for unit in parse_sources(sources):
+    units = list(parse_sources(sources))
+    declarations: dict[str, list[ContractNode]] = {}
+    for unit in units:
+        for contract in unit.contracts:
+            declarations.setdefault(contract.name, []).append(contract)
+    # Only suppress an interaction when all known overloads are read-only.
+    readonly_methods: dict[str, set[str]] = {}
+    for typename, contracts in declarations.items():
+        methods: dict[str, list[FunctionNode]] = {}
+        for contract in contracts:
+            for fn in contract.functions:
+                methods.setdefault(fn.name, []).append(fn)
+        readonly_methods[typename] = {
+            name for name, overloads in methods.items()
+            if all(fn.mutability in ("view", "pure") for fn in overloads)
+        }
+    for unit in units:
         for contract in unit.contracts:
             state_vars = {v.name for v in contract.state_vars}
             receivers = _external_receivers(contract)
+            readonly: dict[str, frozenset[tuple[str, str]]] = {}
+            local_receivers: dict[str, frozenset[str]] = {}
+            for fn in contract.functions:
+                types = {v.name: v.type.strip() for v in contract.state_vars}
+                types.update({p.name: p.type.strip() for p in fn.params})
+                # Explicit local interface bindings; unknown casts stay unresolved.
+                types.update({name: typename for typename, name in re.findall(
+                    r"\b(\w+)\s+(\w+)\s*(?:=|;)", fn.body)
+                    if typename in declarations})
+                readonly[fn.name] = frozenset(
+                    (name, method) for name, typename in types.items()
+                    for method in readonly_methods.get(typename, set()))
+                local_receivers[fn.name] = frozenset(
+                    name for name, typename in types.items()
+                    if typename in declarations
+                    and all(c.kind != "library" for c in declarations[typename]))
             lowered = {
                 fn.name: lower_function(fn, state_vars)
                 for fn in contract.functions if fn.name and fn.body.strip()
@@ -189,6 +282,7 @@ def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolati
                 fn.name for fn in contract.functions
                 if fn.mutability in ("view", "pure")
             )
+            hooks = _hook_edges(frozenset(lowered))
             for fn in contract.functions:
                 if fn.kind == "modifier" or not fn.name or fn.name in viewy:
                     continue
@@ -196,7 +290,8 @@ def find_effect_violations(sources: list[tuple[str, str]]) -> list[EffectViolati
                 if guard:
                     continue
                 instrs = _inline(
-                    fn.name, lowered, receivers, viewy, frozenset({fn.name}))
+                    fn.name, lowered, receivers, viewy, frozenset({fn.name}),
+                    hooks=hooks, readonly=readonly, local_receivers=local_receivers)
                 tf = TypedFunction(fn.name, instrs)
                 if Effect.EXTCALL not in tf.effects() and Effect.TRANSFER not in tf.effects():
                     continue

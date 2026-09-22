@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 
+from audit_core import bytecode_source
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting._viz_merge import merge_visualizations
 from audit_core.runner import log, run, save_raw, which
@@ -71,8 +72,19 @@ def _extract_addresses(scope: dict) -> list[dict]:
                 })
 
     # scope.chains[].addresses pattern
+    #
+    # A non-EVM chain entry — a dual-VM bridge names its Tron/Solana side in
+    # the same list, with a chainId like "network_id 1 (TVM)" — is skipped, not
+    # coerced. Passing it through raw made the `int()` below raise and killed
+    # the whole pass. `numeric_chain_id` is the shared reader. (#3801)
     for chain in scope.get("chains") or []:
-        _collect(chain.get("addresses", {}), chain.get("chainId", chain.get("id", 0)))
+        if not isinstance(chain, dict):
+            continue
+        raw = chain.get("chainId") if chain.get("chainId") is not None else chain.get("id", 0)
+        cid = bytecode_source.numeric_chain_id(raw)
+        if cid is None:
+            continue
+        _collect(chain.get("addresses", {}), cid)
 
     # The fallbacks are gated on what SURVIVES the final filter, not on the raw
     # list: a placeholder chain entry (`addresses: {"vault": ""}` — the p0
@@ -593,7 +605,10 @@ def run_bytecode_arch_viz(
                 _log(f"skipping malformed address: {addr!r}")
                 continue
 
-            chain_id = int(addr_info.get("chainId") or 0)
+            # Already normalised by the reader above; the guard keeps a
+            # hand-written scope entry from raising here. (#3801)
+            chain_id = bytecode_source.numeric_chain_id(
+                addr_info.get("chainId")) or 0
             # Per-(address, chain) artifact key: keying on the address alone made
             # the same contract on two chains — an ordinary CREATE2 deploy —
             # overwrite its own outputs while still emitting two entries, so a

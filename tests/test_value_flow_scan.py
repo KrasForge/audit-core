@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import patch
+
 from audit_core.models import (
     ApprovalExposureEntry,
     ReturnValueAssumption,
@@ -66,6 +69,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _FileScanResult,
     _latest_round_data_vars,
     _RsValueFlowResult,
+    _run_slither_call_graph,
     _scan_approval_exposure,
     _scan_file,
     _scan_permit2_usage,
@@ -3948,3 +3952,126 @@ abstract contract StakeManager is IStakeManager {
             repo, scope={}, fingerprint={}, environment={}, skip_tools=True,
         )
         assert "deposits" in {x["name"] for x in wide.valueCustody.ledgers}
+
+
+class TestCallGraphDotsLeaveTheTargetTree:
+    """#3812 — ``value_flow_scan``'s call-graph printer littered the target.
+
+    ``slither --print call-graph`` writes ``.dot`` files into the directory it
+    ran from, which the multi-root sweep makes a project root INSIDE the
+    audited repo. This call site kept only ``sweep.text()``, so every run left
+    one ``all_contracts.call-graph.dot`` plus one per contract behind in the
+    target's working tree: 194 untracked files across a three-repo engagement,
+    which makes ``git status`` unusable and pollutes the diff that p9's
+    remediation tools and ``review_diff`` scope themselves by. #3789 fixed the
+    same shape in ``source_level_arch_viz``; the fix could not reach this
+    module, which runs its own sweep.
+    """
+
+    @staticmethod
+    def _two_roots(tmp_path):
+        for name, contract in (("repoA", "Vault"), ("repoB", "Bank")):
+            root = tmp_path / name
+            (root / "src").mkdir(parents=True)
+            (root / "foundry.toml").write_text('[profile.default]\nsrc = "src"\n')
+            (root / "src" / f"{contract}.sol").write_text(
+                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n"
+                f"contract {contract} {{ function f() external {{}} }}\n"
+            )
+        return tmp_path
+
+    @staticmethod
+    def _writes_dots(cmd, cwd, timeout, **kwargs):
+        import subprocess
+
+        # What slither actually does: deterministic names, in the cwd.
+        (Path(cwd) / "all_contracts.call-graph.dot").write_text(
+            f"digraph {{ {Path(cwd).name} }}"
+        )
+        (Path(cwd) / "C.call-graph.dot").write_text("digraph { C }")
+        return subprocess.CompletedProcess(
+            [], 0, stdout="printed\n. analyzed (1 contracts)", stderr="",
+        )
+
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.value_flow_scan.which",
+           return_value=True)
+    def test_dots_are_moved_into_the_deliverable(
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
+    ):
+        repo = self._two_roots(tmp_path / "repo")
+        out_dir = tmp_path / "out"
+        mock_run.side_effect = self._writes_dots
+
+        text = _run_slither_call_graph(repo, out_dir)
+        assert text is not None
+
+        # The audited tree is left as it was found.
+        assert sorted(repo.rglob("*.dot")) == []
+        # And the graphs reach the deliverable, one directory per project root,
+        # because both roots write a file called all_contracts.call-graph.dot.
+        cg = out_dir / "visualizations" / "call-graph" / "repo"
+        assert (cg / "repoA" / "all_contracts.call-graph.dot").exists()
+        assert (cg / "repoB" / "all_contracts.call-graph.dot").exists()
+        assert "repoA" in (cg / "repoA" / "all_contracts.call-graph.dot").read_text()
+        assert "repoB" in (cg / "repoB" / "all_contracts.call-graph.dot").read_text()
+
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.value_flow_scan.which",
+           return_value=True)
+    def test_a_preexisting_dot_is_left_alone(
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
+    ):
+        """A ``.dot`` the printer never wrote is the target's, not ours."""
+        repo = self._two_roots(tmp_path / "repo")
+        (repo / "repoA" / "checked-in.dot").write_text("digraph { THEIRS }")
+        mock_run.side_effect = self._writes_dots
+
+        _run_slither_call_graph(repo, tmp_path / "out")
+
+        assert (repo / "repoA" / "checked-in.dot").read_text() == "digraph { THEIRS }"
+
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.value_flow_scan.which",
+           return_value=True)
+    def test_no_output_dir_still_leaves_the_tree_clean(
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
+    ):
+        """With nowhere to keep them, the dots are removed, never left behind."""
+        repo = self._two_roots(tmp_path / "repo")
+        mock_run.side_effect = self._writes_dots
+
+        _run_slither_call_graph(repo, None)
+
+        assert sorted(repo.rglob("*.dot")) == []
+
+    @patch("audit_core.slither_multiroot.run")
+    @patch("audit_core.slither_multiroot.which", return_value=True)
+    @patch("audit_core.phases.p1_fingerprinting.value_flow_scan.which",
+           return_value=True)
+    def test_one_run_per_build_root_does_not_clobber(
+        self, mock_which, mock_sweep_which, mock_run, tmp_path,
+    ):
+        """A target with no unified foundry.toml is audited root by root.
+
+        Every compilation unit writes a file called
+        ``all_contracts.call-graph.dot``, so three invocations sharing one
+        output directory must not leave the last one looking like the whole
+        engagement.
+        """
+        repo = self._two_roots(tmp_path / "repo")
+        out_dir = tmp_path / "out"
+        mock_run.side_effect = self._writes_dots
+
+        _run_slither_call_graph(repo / "repoA", out_dir)
+        _run_slither_call_graph(repo / "repoB", out_dir)
+
+        cg = out_dir / "visualizations" / "call-graph"
+        a = cg / "repoA" / "all_contracts.call-graph.dot"
+        b = cg / "repoB" / "all_contracts.call-graph.dot"
+        assert a.exists() and b.exists()
+        assert a.read_text() != b.read_text()
+        assert sorted(repo.rglob("*.dot")) == []

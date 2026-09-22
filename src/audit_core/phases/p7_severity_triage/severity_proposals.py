@@ -63,7 +63,7 @@ VERDICT_LABELS: dict[str, str] = {
 #: it is a graded value, and blanking it via an empty proposal would silently
 #: drop a record's grade rather than correct it.
 _CLEARABLE: frozenset[str] = frozenset({
-    "justification", "overrides", "duplicateOf",
+    "justification", "overrides", "duplicateOf", "rootCause",
 })
 
 _SCHEMA_HINT: dict[str, str] = {
@@ -81,6 +81,23 @@ _SCHEMA_HINT: dict[str, str] = {
         "string: (optional) the id of the PRIMARY finding this one duplicates. "
         "Keeps the record reportable and groups it under that primary; use "
         "finalSeverity 'duplicate' instead to CLOSE it"
+    ),
+    # `TriagedFinding.rootCause` is a first-class field of this phase's
+    # artefact: `severity_triage` copies it forward from validated-findings,
+    # p7's own `dedup` unions it across a merge group, p6's refutation pass
+    # reads it, and p8 publishes one write-up per canonical root cause. The
+    # phase's closing contract accordingly asks the auditor to fill it on every
+    # calibrated record and to normalise near-duplicate wording so one
+    # mechanism carries one canonical text -- and this, the phase's ONLY
+    # auditor-facing write path, could not write it. Authoring it upstream at
+    # 6C is not the same thing: 7C copied the value at merge time, so a later
+    # 6C edit never propagates, and a record that reached the graded ledger by
+    # another route (#3444) has no validated-findings row to author against at
+    # all. (#3745)
+    "rootCause": (
+        "string: (optional) the MECHANISM at file:line, not the symptom. "
+        "Normalise near-duplicate wording so one mechanism carries one "
+        "canonical text -- p8 reports one write-up per canonical root cause"
     ),
 }
 
@@ -303,9 +320,10 @@ def apply_severity_decisions(
 ) -> dict:
     """Apply proposed final severities (posture-B *apply* step).
 
-    Writes ``finalSeverity`` / ``justification`` / ``overrides`` onto the
-    matching ``triaged-findings.json`` records (free-form keys the 7C merge
-    preserves), never overwriting a ``finalSeverity`` the auditor already set.
+    Writes ``finalSeverity`` / ``justification`` / ``overrides`` /
+    ``duplicateOf`` / ``rootCause`` onto the matching ``triaged-findings.json``
+    records (free-form keys the 7C merge preserves), never overwriting a
+    ``finalSeverity`` the auditor already set.
     """
     findings = triaged_findings.get("findings") or []
     # Match ``prepare``'s key precedence (``_index`` keys by ``findingId or id``
@@ -356,8 +374,14 @@ def apply_severity_decisions(
             })
             continue
         set_keys: list[str] = []
+        # Keep in step with `_SCHEMA_HINT`. A key the hint offers but this
+        # tuple omits is accepted, echoed back in the receipt's `proposals`
+        # block verbatim, and never written -- and because a proposal carrying
+        # only such a key sets no `setKeys`, it lands in neither `applied` nor
+        # `skipped`, so the receipt does not even account for it. `rootCause`
+        # was exactly that: 134 proposals in, 0 written, 0 reported. (#3745)
         for key in ("finalSeverity", "justification", "overrides",
-                    "duplicateOf"):
+                    "duplicateOf", "rootCause"):
             if not fields.get(key):
                 # An empty value is normally "nothing to say" and is skipped, so
                 # having nothing to say cannot erase a real one. The one
@@ -424,6 +448,19 @@ def apply_severity_decisions(
                 # off-ladder. Route them to the field that means it. (#3610)
                 f["recordKind"] = verdict
                 f["severity"] = ""
+                # And `finalSeverity` too -- the field the verdict ARRIVED in.
+                # #3610 blanked `severity` and left the off-ladder string
+                # sitting one field over, in the field `effective_severity`
+                # resolves to and every downstream consumer reads: a
+                # not-a-finding record's authoritative severity was literally
+                # `"not-a-finding"`, which the SARIF export shipped as a result
+                # and audit-core's own `validate` rejected as an invalid
+                # `finalSeverity` -- 18 errors on a run that followed the
+                # documented schema hint exactly. The closure is not lost: it
+                # lives in `recordKind`, which is the representation
+                # `TriagedFinding` documents as authoritative and which p8's
+                # `partition_reportable` excludes on FIRST. (#3728)
+                f["finalSeverity"] = ""
                 set_keys.extend(["recordKind", "severity"])
             elif graded and graded not in GRADEABLE_LABELS:
                 # `add_finding` raises on an unmatched label and names the
@@ -440,8 +477,13 @@ def apply_severity_decisions(
                 f["severity"] = graded
                 set_keys.append("severity")
         if set_keys:
+            # `recordKind` alongside the grade: a record CLOSED by a verdict
+            # now carries a blank `finalSeverity`, so a receipt row reporting
+            # only that field would read as "the grade was wiped" rather than
+            # "this record was closed as not-a-finding". (#3728)
             applied.append({"findingId": fid, "setKeys": set_keys,
-                            "finalSeverity": f.get("finalSeverity", "")})
+                            "finalSeverity": f.get("finalSeverity", ""),
+                            "recordKind": f.get("recordKind", "")})
 
     # "no change requested" and "changes requested and REFUSED" are different
     # outcomes, and `applied: 0, skipped: 6` read as the first. The pipeline is

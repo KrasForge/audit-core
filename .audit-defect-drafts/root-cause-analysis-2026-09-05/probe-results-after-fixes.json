@@ -1,0 +1,71 @@
+{
+  "proxy___gap": [],
+  "proxy_______gap": [],
+  "dos_direct": [
+    "unbounded-loop"
+  ],
+  "dos_alias": [
+    "unbounded-loop"
+  ],
+  "same_brief_convergence": {
+    "independentLanes": false,
+    "maxConvergence": 2,
+    "queue": [
+      {
+        "rank": 1,
+        "clusterId": "LC-001",
+        "findingIds": [
+          "F-0",
+          "F-1"
+        ],
+        "convergence": 0,
+        "laneAgreement": 2,
+        "severity": "high",
+        "title": "reentrancy before balance update",
+        "action": "refute"
+      }
+    ]
+  },
+  "economic_empty": {
+    "severity": "undetermined",
+    "extractable": "unknown",
+    "ratio": "undetermined"
+  },
+  "economic_dos": {
+    "severity": "negligible",
+    "extractable": "unknown",
+    "ratio": "-1.0x"
+  },
+  "economic_spec-drift": {
+    "severity": "undetermined",
+    "extractable": "unknown",
+    "ratio": "undetermined"
+  },
+  "economic_oracle-manipulation": {
+    "severity": "undetermined",
+    "extractable": "unknown",
+    "ratio": "undetermined"
+  },
+  "economic_reentrancy": {
+    "severity": "undetermined",
+    "extractable": "unknown",
+    "ratio": "undetermined"
+  },
+  "halmos_skip": {
+    "reason": "skipped (--skip-tools)",
+    "generatedFiles": [],
+    "filesCreated": []
+  },
+  "stale_artifact_validation": [
+    [
+      "warning",
+      "defects[0] (example): freshness of producer.json is unverified: no valid invalidation timestamp"
+    ]
+  ],
+  "errored_closure": {
+    "accounted": 0,
+    "open": [
+      "smtcheck"
+    ]
+  }
+}

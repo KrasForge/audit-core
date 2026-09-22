@@ -676,7 +676,7 @@ class TestDeclaredWiring:
         # seven of the ten p4 lanes.
         assert set(PHASE_INPUTS["review_allocation"].filenames()) == {
             "threat-model.json", "triage.json", "expected-policies.json",
-            "fingerprint.json"}
+            "fingerprint.json", "scope.json"}
 
     def test_each_optimizer_has_a_declared_consumer(self) -> None:
         # The whole point of #3367: an artifact nothing declares as an input is

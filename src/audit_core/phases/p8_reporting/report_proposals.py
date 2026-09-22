@@ -239,6 +239,19 @@ def apply_report_writeups(
         findings = []
     by_id = {str(f.get("id", "")): f for f in findings if isinstance(f, dict)}
     props = _normalise(proposals)
+    # Prepared display IDs may have been renumbered by a severity rerun.
+    # The task's stable source identity must still describe the receiving row.
+    task_sources: dict[str, str] = {}
+    if output_dir is not None:
+        try:
+            prepared = json.loads((output_dir / "report-writeup-tasks.json").read_text())
+            task_sources = {
+                str(t.get("id") or ""): str((t.get("context") or {}).get("sourceId") or "")
+                for t in (prepared.get("tasks", []) if isinstance(prepared, dict) else [])
+                if isinstance(t, dict) and isinstance(t.get("context") or {}, dict)
+            }
+        except (OSError, ValueError):
+            pass
 
     applied: list[dict] = []
     skipped: list[dict] = []
@@ -278,6 +291,11 @@ def apply_report_writeups(
         f = by_id.get(rid)
         if f is None:
             skipped.append({"id": rid, "reason": "unknown report finding id"})
+            continue
+        expected_source = str(fields.get("sourceId") or task_sources.get(rid) or "")
+        if expected_source and expected_source != str(f.get("sourceId") or ""):
+            skipped.append({"id": rid, "reason": "source identity changed since "
+                            "proposal preparation; regenerate the writeup tasks"})
             continue
         # A field 8A copied verbatim from an upstream artefact is not the
         # auditor's Phase-8 prose, and the blank-only rule made it permanently
@@ -365,6 +383,21 @@ def apply_report_writeups(
             output_dir / "report.json",
             json.dumps(report, indent=2) + "\n"
         )
+        # Re-render `report.md` from the merged report. `report.md` is written
+        # by `report_write` — the step BEFORE this one — so without this the
+        # deliverable a human reads kept the machine-seeded 8A prose while
+        # report.json carried the authored write-ups, i.e. the two documents
+        # disagreed and the worse one was the one that ships. Unconditional,
+        # not behind `--markdown`: that flag renders this pass's own RECEIPT
+        # (report-writeups-applied.md), and a report.json that disagrees with
+        # its own report.md is never a state anyone wants. Same class as
+        # #3623 — the authored value reached the artefact and not the reader.
+        # (#3700)
+        from audit_core.render import render
+
+        body = render("report.json", report)
+        if body:
+            atomic_write_text(output_dir / "report.md", body + "\n")
         atomic_write_text(
             output_dir / "report-writeups-applied.json",
             json.dumps(result.to_dict(), indent=2) + "\n"

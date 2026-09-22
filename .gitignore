@@ -22,5 +22,13 @@ kernel/target/
 # test run or an audit driven from the repo root leaves it here.
 ethpector-lookup-cache/
 
+# Local Terraform state and plans for the optional GCP worker infrastructure.
+infra/gcp-audit-workers/.terraform/
+infra/gcp-audit-workers/*.tfstate
+infra/gcp-audit-workers/*.tfstate.*
+infra/gcp-audit-workers/terraform.tfvars
+infra/gcp-audit-workers/*.tfplan
+infra/gcp-audit-workers/crash.log
+
 # Workflow agent worktrees — transient, never committed.
 .claude/worktrees/

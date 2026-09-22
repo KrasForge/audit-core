@@ -30,7 +30,11 @@ matching one is wrong wherever it appears.
 
 from __future__ import annotations
 
-from audit_core.sol_scope import _SOURCE_SUFFIXES, scope_path_needles
+from audit_core.sol_scope import (
+    _SOURCE_SUFFIXES,
+    scope_excepts_path,
+    scope_path_needles,
+)
 
 __all__ = ["SCOPE_VIOLATIONS_KEY", "out_of_scope_references", "stamp_scope_violations"]
 
@@ -68,15 +72,22 @@ def out_of_scope_references(data: object, scope: dict | None) -> list[dict]:
     # "contracts/flux.sol -- the L1 counterpart, not an in-scope address", and
     # testing that whole string as a substring of a path matches nothing, so an
     # annotated exclusion was silently unenforceable here. (#3723)
-    excluded = scope_path_needles((scope or {}).get("outOfScope"))
+    entries = (scope or {}).get("outOfScope")
+    excluded = scope_path_needles(entries)
     if not excluded:
         return []
     hits: list[dict] = []
-    _walk(data, "", excluded, hits)
+    _walk(data, "", excluded, entries, hits)
     return hits
 
 
-def _walk(node: object, at: str, excluded: list[str], hits: list[dict]) -> None:
+def _walk(
+    node: object,
+    at: str,
+    excluded: list[str],
+    entries: object,
+    hits: list[dict],
+) -> None:
     if len(hits) >= _MAX_RECORDED:
         return
     if isinstance(node, dict):
@@ -85,11 +96,13 @@ def _walk(node: object, at: str, excluded: list[str], hits: list[dict]) -> None:
             # mirrors it. (#3551)
             if key == SCOPE_VIOLATIONS_KEY or key in _EXCLUSION_LIST_KEYS:
                 continue
-            _walk(value, f"{at}.{key}" if at else str(key), excluded, hits)
+            _walk(
+                value, f"{at}.{key}" if at else str(key),
+                excluded, entries, hits)
         return
     if isinstance(node, (list, tuple)):
         for i, value in enumerate(node):
-            _walk(value, f"{at}[{i}]", excluded, hits)
+            _walk(value, f"{at}[{i}]", excluded, entries, hits)
         return
     if not isinstance(node, str):
         return
@@ -98,6 +111,15 @@ def _walk(node: object, at: str, excluded: list[str], hits: list[dict]) -> None:
         return
     for needle in excluded:
         if needle in text:
+            # …unless the entry excepts this file back INTO scope. #3723 reduced
+            # an annotated exclusion to its leading path token, which made the
+            # exclusion enforceable and threw away the half of the annotation
+            # that NARROWS it: "lib/bitcoin-spv/ (except ValidateSPV.sol and
+            # BTCUtils.sol, which are linked into the deployed Bridge)" then
+            # reported the engagement's own two in-scope files -- listed
+            # individually in `scope.inScope` -- as scope violations. (#3839)
+            if scope_excepts_path(entries, text.split(":", 1)[0]):
+                return
             hits.append({
                 "path": text[:200],
                 "at": at,
@@ -131,6 +153,22 @@ def stamp_scope_violations(data: dict, scope: dict | None) -> dict:
         return data
     hits = out_of_scope_references(data, scope)
     if not hits:
+        # …and a stale block from an EARLIER write is cleared, rather than
+        # riding along. This block is derived state, recomputed from the
+        # payload at every write, but the no-hits branch used to return `data`
+        # untouched -- and `_walk` deliberately never descends into
+        # `scopeViolations`, so nothing could ever re-examine it. A producer
+        # that merges into an existing artefact (`dependency_scan` folds its
+        # keys into the fingerprint.json the five fingerprint tools also write)
+        # therefore carried the old block forward for the life of the run. The
+        # cost is exactly where it hurts: after #3839 was fixed and the tool
+        # re-run through the CLI, fingerprint.json still showed the two false
+        # violations the bug had produced, which is the state `validate` reads
+        # to decide whether a mid-run fix landed. (#3840)
+        if SCOPE_VIOLATIONS_KEY in data:
+            out = dict(data)
+            out.pop(SCOPE_VIOLATIONS_KEY)
+            return out
         return data
     out = dict(data)
     out[SCOPE_VIOLATIONS_KEY] = {

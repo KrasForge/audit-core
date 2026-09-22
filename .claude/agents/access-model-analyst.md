@@ -1,6 +1,6 @@
 ---
 name: access-model-analyst
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 1 access-control-model specialist. Use to map roles, privileges, and the trusted computing base — who can do what, and which privileged paths touch value or upgrades.
 tools: Read, Grep, Glob, Agent, mcp__audit-core__record_tool_defect

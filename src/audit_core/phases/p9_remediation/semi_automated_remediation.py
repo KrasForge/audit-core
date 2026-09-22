@@ -249,6 +249,44 @@ def classify_fix(diff_text: str) -> str:
 # ``(test|tests|t/)`` matched "test"/"tests" as a bare prefix).
 _TEST_PATH_RE = re.compile(r"(^|/)(tests?|t)/|\.t\.sol$", re.IGNORECASE)
 
+# 9B.3's "same pattern still present" cross-ref reads finding LOCATIONS out of
+# the triage buckets and reports the ones the fix did not touch as evidence the
+# vuln is unremediated. On a run with no fix branch nothing is "touched", so it
+# reported every same-category location — including audit-core's own emitted PoC
+# scaffolds (``audit-tests/audit-core-poc/*.scaffold``) and the auditor's PoC
+# harness (``audit-tests/mechanisms/*.t.sol``), which contain the finding's
+# pattern BY CONSTRUCTION (they are the demonstration of it). A pattern hit
+# inside a test/PoC/scaffold, or anywhere under audit-core's own artifact tree,
+# is never evidence the production code is unfixed. `_TEST_PATH_RE` alone does
+# not catch these: ``audit-tests/`` is not a ``tests/`` segment and
+# ``*.t.sol.scaffold`` does not end in ``.t.sol``. Same blind-spot class as the
+# p3 harness-lib / test-path issues (#3498/#3499/#3514). (#3701)
+_NON_SOURCE_LOCATION_RE = re.compile(
+    r"\.scaffold$"                    # audit-core emitted PoC scaffold
+    r"|(^|/)audit-core-poc(/|$)"      # audit-core's own emitted PoC dir
+    r"|(^|/)audit-tests(/|$)"         # auditor PoC harness dir
+    r"|(^|/)audit-output(/|$)"        # audit-core's in-repo artifact tree
+    r"|(^|/)[^/]*-audit-output(/|$)", # sibling <repo>-audit-output tree
+    re.IGNORECASE,
+)
+
+
+def _is_non_source_location(loc: str) -> bool:
+    """Whether *loc* is a test/PoC/scaffold or audit-core artifact path.
+
+    Such a location carrying the finding's pattern is not evidence the target's
+    production source is unremediated — the PoC that demonstrates a bug always
+    contains the bug's pattern. Covers both a test directory
+    (:data:`_TEST_PATH_RE`) and audit-core's own scaffold/output tree
+    (:data:`_NON_SOURCE_LOCATION_RE`). (#3701)
+    """
+    if not loc:
+        return False
+    base = loc.split(":", 1)[0]
+    return bool(
+        _NON_SOURCE_LOCATION_RE.search(base) or _TEST_PATH_RE.search(base)
+    )
+
 
 def _production_diff(diff_text: str) -> str:
     """Return *diff_text* with every test-file hunk removed.
@@ -461,6 +499,11 @@ def detect_incomplete_fix(
             continue
         loc = _entry_location(e)
         if not loc:
+            continue
+        # A hit inside a test/PoC/scaffold or audit-core's own artifact tree is
+        # not evidence the production code is unfixed — those files carry the
+        # finding's pattern by construction. (#3701)
+        if _is_non_source_location(loc):
             continue
         base = loc.split(":")[0]
         if any(_same_path(base, f) for f in files_touched):

@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results, record_undecided
+from audit_core.frontend import IMPORT_SPEC_RE
 from audit_core.phases.p5_dynamic_analysis._sol_lower import (
     balanced_group,
     strip_self_casts,
@@ -44,7 +45,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     p4_verdicts,
     select_target_contract,
 )
-from audit_core.runner import run
+from audit_core.runner import run, save_raw
 
 _WORKSPACE_REL_DIR = "scribble"
 
@@ -773,7 +774,49 @@ _INSTRUMENTED_RE = re.compile(
 #: annotation(s)`` — the same sentence as a run that armed none. (#3776)
 _FOUND_RE = re.compile(
     r"[Ff]ound\s+(?P<count>\d+)\s+annotation", re.IGNORECASE)
-_ERROR_RE = re.compile(r"^\s*(?:error|Error|ERROR)\b.*", re.MULTILINE)
+#: A line scribble itself emits as an error, EXCLUDING a Solidity ``error
+#: Foo();`` declaration. Under each ``ParserError`` scribble echoes the source
+#: region it choked on, and a file-level custom error is declared at column 0 as
+#: ``error AccountInAuction();`` — which this pattern matched. On a target whose
+#: pragma scribble cannot parse, the harvested "errors" were therefore the
+#: TARGET's own declarations, and they outranked the real diagnostic in
+#: :func:`arm_failure_diagnostic`: the recorded ``skippedReason`` named two
+#: innocent lines of the audited contract as the cause of the failed arm, and
+#: gave the operator nothing to act on. (#3883)
+_ERROR_RE = re.compile(
+    r"^\s*(?:error|Error|ERROR)\b(?!\s+[A-Za-z_]\w*\s*\().*", re.MULTILINE)
+
+#: A COMPILER diagnostic, wherever it starts on the line. scribble prints
+#: ``ParserError: …`` under a ``Compile errors encountered:`` header for its
+#: bundled 0.8.x solcjs, and ``<file>:<line>:<col>: ParserError: …`` for each
+#: older compiler it then falls back to. Neither form begins with "error", so
+#: ``_ERROR_RE`` is blind to both — which is why the echoed source outranked
+#: them. The list of names is solc's own and deliberately closed: an unknown
+#: diagnostic falls through to ``_ERROR_RE`` and then to the output tail, the
+#: behaviour that was already there. (#3883)
+_COMPILE_ERROR_RE = re.compile(
+    r"^.*?(?:Compile errors encountered"
+    r"|(?:ParserError|TypeError|DeclarationError|SyntaxError"
+    r"|DocstringParsingError|UnimplementedFeatureError|InternalCompilerError"
+    r"|CompilerError|CompileFailedError|FatalError)\s*:).*$",
+    re.MULTILINE,
+)
+
+
+def compile_error_lines(text: str) -> list[str]:
+    """The compiler diagnostics in *text*, de-duplicated, in order. (#3883)
+
+    scribble retries a source it cannot parse against every compiler it bundles
+    (0.8.29, 0.7.6, 0.6.12, 0.5.17, 0.4.26) and reprints the same
+    ``ParserError`` for each, once per file. De-duplicating keeps the first
+    distinct sentences rather than five restatements of one.
+    """
+    seen: list[str] = []
+    for line in _COMPILE_ERROR_RE.findall(text or ""):
+        stripped = line.strip()
+        if stripped and stripped not in seen:
+            seen.append(stripped)
+    return seen
 
 
 def parse_scribble_output(text: str) -> dict:
@@ -808,7 +851,18 @@ def arm_failure_diagnostic(text: str, returncode: int, parsed: dict) -> str:
     tool that looked and found nothing to arm. Read the errors when the regex
     caught them, else the tail of the tool's output verbatim — this string is
     the only copy of the diagnostic that outlives the process.
+
+    A COMPILER diagnostic outranks anything ``_ERROR_RE`` matched, because the
+    two are not peers: ``ParserError: Source file requires different compiler
+    version`` is the arm's cause, while ``_ERROR_RE`` harvests loose lines and
+    used to harvest the target's own ``error Foo();`` declarations out of the
+    source region scribble echoes beneath that ParserError. The rule this
+    docstring already stated — scribble's own words, not the target's — needs
+    the ordering to hold it. (#3883)
     """
+    compile_errors = compile_error_lines(text)
+    if compile_errors:
+        return "; ".join(compile_errors[:3])[:600]
     if parsed.get("errors"):
         return "; ".join(str(e) for e in parsed["errors"][:3])
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
@@ -838,9 +892,13 @@ def write_annotated_source(
     return rel
 
 
-#: Any Solidity import, whatever its form (`import "x";`, `import {A} from "x";`).
-_IMPORT_SPEC_RE = re.compile(r"""^\s*import\s+[^\n;]*?["']([^"']+)["']""",
-                             re.MULTILINE)
+#: Any Solidity import, whatever its form (`import "x";`, `import {A} from "x";`)
+#: and however many lines it spans. This used to be a byte-identical COPY of the
+#: frontend's pattern, and both copies excluded newlines -- so the staged closure
+#: never asked for a dependency imported with a multi-line brace list, and
+#: `scribble --arm` failed the whole workspace on the missing file. One
+#: definition now, in the structural frontend, so the pair cannot drift. (#3800)
+_IMPORT_SPEC_RE = IMPORT_SPEC_RE
 
 
 def _remap_pairs(repo: Path) -> list[tuple[str, str]]:
@@ -861,9 +919,26 @@ def _remap_pairs(repo: Path) -> list[tuple[str, str]]:
     unscoped, which is an over-application by design: it is the only mapping the
     repository offers for that prefix, and a global one always wins over it.
     (#3773)
+
+    Read through :func:`project_remappings`, the shared selector, NOT through
+    ``_dependency_remappings`` alone. The narrow reader sees only what *this*
+    directory declares — its ``foundry.toml`` key, its ``remappings.txt``, its
+    top-level ``node_modules`` / ``lib``. A mapping a DEPENDENCY declares, which
+    ``forge`` composes against the parent path, is none of those: arcadia's
+    ``accounts-v2`` resolves ``@uniswap/v4-core/`` to
+    ``lib/v4-periphery/lib/v4-core/`` only because
+    ``lib/v4-periphery/remappings.txt`` says ``@uniswap/v4-core/=lib/v4-core/``,
+    and no scan of this project's own ``lib/`` can produce it. Handed the short
+    list, ``stage_import_closure`` resolved nothing for that prefix, staged no
+    dependency, and ``scribble --arm`` stopped at ``Couldn't find @uniswap/
+    v4-core/src/types/PoolKey.sol`` — 0 properties armed however many were
+    derived. ``project_remappings`` is a strict superset (it unions ``forge
+    remappings`` over the same reader), and it is the selector the p3 wrappers
+    and ``smtchecker.gather_remappings`` were consolidated onto for this exact
+    failure. (#3849)
     """
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-        _dependency_remappings,
+        project_remappings,
     )
 
     root = Path(repo).resolve()
@@ -871,7 +946,7 @@ def _remap_pairs(repo: Path) -> list[tuple[str, str]]:
     seen: set[str] = set()
     # Unscoped mappings first, so a context-scoped one is only ever a fallback
     # for a prefix nothing else defines.
-    entries = _dependency_remappings(root)
+    entries = project_remappings(root)
     entries.sort(key=lambda e: ":" in e.partition("=")[0])
     for entry in entries:
         prefix, _, target = entry.partition("=")
@@ -1166,6 +1241,11 @@ def run_scribble(
     The annotated source is always written; the arm degrades gracefully
     (``available: false``) when *skip_tools* is set or the ``scribble`` binary is
     absent.
+
+    *output_dir* is the phase-5 artefact directory, and the arm's console output
+    is written to ``<output_dir>/raw/scribble.txt``. The parameter was declared
+    here from the start, used by nothing and passed by neither call site, so the
+    tool's real words never reached disk. (#3883)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
@@ -1306,6 +1386,13 @@ def run_scribble(
         cwd=repo, timeout=timeout, env=scribble_env(),
     )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    # The console output is the ONLY copy of scribble's own words, and every
+    # field below is a paraphrase of it. Without the raw file the paraphrase
+    # cannot be checked — and when `skippedReason` named the target's own
+    # `error Foo();` declarations as the cause of a failed arm, nothing on disk
+    # contradicted it, so it read as a finding about the target. `run_certora`
+    # has persisted its output for this reason since #2340. (#3883)
+    save_raw(output_dir, "scribble", out)
     parsed = parse_scribble_output(out)
     armed = armed_property_count(repo)
     if armed is not None:

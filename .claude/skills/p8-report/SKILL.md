@@ -1,6 +1,6 @@
 ---
 name: p8-report
-description: Phase 8 reporting for a smart-contract audit — assemble the client-ready report from the pipeline artifacts: executive summary, per-finding write-ups (impact / root cause / PoC / remediation), the calibrated severity table, and the coverage dashboard. Use when assembling the audit report, or when you need the exhaustive Phase-8 tool checklist. Run outward-facing output through the redaction guard first.
+description: "Phase 8 reporting for a smart-contract audit — assemble the client-ready report from the pipeline artifacts: executive summary, per-finding write-ups (impact / root cause / PoC / remediation), the calibrated severity table, and the coverage dashboard. Use when assembling the audit report, or when you need the exhaustive Phase-8 tool checklist. Run outward-facing output through the redaction guard first."
 ---
 
 # Phase 8 — Reporting

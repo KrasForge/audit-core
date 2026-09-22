@@ -314,7 +314,7 @@ class TestCampaign:
         ]
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
-                   "_run_harness", side_effect=[(r, "") for r in runs]):
+                   "_run_harness", side_effect=[(r, "", 0.0) for r in runs]):
             r = run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo))
         assert r.status == "run"
@@ -329,7 +329,7 @@ class TestCampaign:
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
                    "_run_harness",
-                   side_effect=[({"invariant_supplyConserved": "pass"}, "")] * 2):
+                   side_effect=[({"invariant_supplyConserved": "pass"}, "", 0.0)] * 2):
             r = run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo))
         assert r.mutantsKilled == 0
@@ -344,7 +344,7 @@ class TestCampaign:
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
                    "_run_harness",
-                   return_value=({"invariant_supplyConserved": "fail"}, "")):
+                   return_value=({"invariant_supplyConserved": "fail"}, "", 0.0)):
             r = run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo))
         assert r.status == "planned"
@@ -358,7 +358,7 @@ class TestCampaign:
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
                    "_run_harness",
-                   return_value=({"invariant_supplyConserved": "pass"}, "")):
+                   return_value=({"invariant_supplyConserved": "pass"}, "", 0.0)):
             run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo))
         # A mutated contract left behind would corrupt every later phase.
@@ -370,7 +370,7 @@ class TestCampaign:
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
                    "_run_harness",
-                   return_value=({"invariant_supplyConserved": "pass"}, "")):
+                   return_value=({"invariant_supplyConserved": "pass"}, "", 0.0)):
             r = run_invariant_kill_rate(
                 repo, mutation=stale, suite=self._suite(repo))
         assert r.perMutant[0].status == "unapplied"
@@ -380,7 +380,7 @@ class TestCampaign:
         repo = self._repo(tmp_path)
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
-                   "_run_harness", return_value=({}, "timed out")):
+                   "_run_harness", return_value=({}, "timed out", 0.0)):
             r = run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo))
         assert r.status == "planned"
@@ -391,8 +391,8 @@ class TestCampaign:
         with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
              patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
                    "_run_harness",
-                   side_effect=[({"invariant_supplyConserved": "pass"}, ""),
-                                ({"invariant_supplyConserved": "fail"}, "")]):
+                   side_effect=[({"invariant_supplyConserved": "pass"}, "", 0.0),
+                                ({"invariant_supplyConserved": "fail"}, "", 0.0)]):
             r = run_invariant_kill_rate(
                 repo, mutation=_MUTATION, suite=self._suite(repo),
                 discharge={"verdicts": [{"id": "I-1", "verdict": "tautology"}]})
@@ -548,3 +548,190 @@ class TestRendering:
         md = render("invariant-kill-rate.json", r.to_dict())
         assert "UNMEASURED" in md
         assert "0.0%" not in md
+
+
+class TestKillRateRunsOffTheEngagementTree3819:
+    """This pass seeds the same mutants, so it carried the same defect. (#3819)
+
+    `mutation-test` and `invariant-kill-rate` share `applied_mutant`, and both
+    used to hand it the engagement working tree. Fixing one and leaving the
+    other is the failure this class exists to prevent: the observable damage
+    (a concurrent p5 lane compiling a seeded fault as the target's own source)
+    is identical whichever pass applied it.
+
+    The assertion is made from INSIDE the harness run, while the mutant is
+    applied. Checked afterwards, the `finally` restore hides the defect.
+    """
+
+    def _repo(self, tmp_path: Path) -> Path:
+        repo = tmp_path / "target"
+        repo.mkdir()
+        src = repo / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(
+            "contract Vault {\n" + "\n" * 10 + "    require(a >= b);\n}\n")
+        _write_generated_harness(repo, bound_body="        return new V();")
+        return repo
+
+    def test_the_mutant_is_applied_to_a_copy_not_to_the_target(self, tmp_path):
+        repo = self._repo(tmp_path)
+        source = repo / "src" / "Vault.sol"
+        pristine = source.read_text()
+        seen: list[tuple[Path, str, str]] = []
+
+        def _harness(tree: Path, _match_path: str, _timeout: int | None = None):
+            seen.append((tree, source.read_text(),
+                         (tree / "src" / "Vault.sol").read_text()))
+            return {"invariant_supplyConserved": "pass"}, "", 0.0
+
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness", side_effect=_harness):
+            r = run_invariant_kill_rate(
+                repo, mutation=_MUTATION,
+                suite={**_SUITE, "testDir": str(repo / "test" / "audit-core")})
+
+        assert r.mutantsScored == 1, "the campaign must actually have run"
+        assert len(seen) == 2, "one baseline run, one run under the mutant"
+        for _tree, in_target, _in_copy in seen:
+            assert in_target == pristine, (
+                "the engagement tree carried a mutant while the harness ran"
+            )
+        for tree, _in_target, _in_copy in seen:
+            assert tree != repo and repo not in tree.parents
+        assert seen[1][2] != pristine, (
+            "the mutant must really be applied in the tree the harness runs "
+            "in, or this test passes against a campaign that mutates nothing"
+        )
+        assert not seen[0][0].exists(), "the copy must not outlive the campaign"
+
+    def test_the_baseline_is_measured_in_the_same_tree_as_the_mutants(
+            self, tmp_path):
+        """A baseline read from one tree and mutants from another compares a
+        mutant against a build that is not its own."""
+        repo = self._repo(tmp_path)
+        seen: list[Path] = []
+
+        def _harness(tree: Path, _match_path: str, _timeout: int | None = None):
+            seen.append(tree)
+            return {"invariant_supplyConserved": "pass"}, "", 0.0
+
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness", side_effect=_harness):
+            run_invariant_kill_rate(
+                repo, mutation=_MUTATION,
+                suite={**_SUITE, "testDir": str(repo / "test" / "audit-core")})
+        assert len(set(seen)) == 1 and seen[0] != repo
+
+    def test_no_isolated_copy_means_unmeasured_not_in_place(self, tmp_path):
+        repo = self._repo(tmp_path)
+        pristine = (repo / "src" / "Vault.sol").read_text()
+
+        def _forbidden(*_a, **_kw):
+            raise AssertionError("no harness run without an isolated tree")
+
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.phases.p5_dynamic_analysis.mutation_testing."
+                   "_make_sandbox", return_value=(None, "no space left")), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness", side_effect=_forbidden):
+            r = run_invariant_kill_rate(
+                repo, mutation=_MUTATION,
+                suite={**_SUITE, "testDir": str(repo / "test" / "audit-core")})
+        assert r.status == "planned"
+        assert r.invariantKillRate is None       # unmeasured, never zero
+        assert "no space left" in r.skippedReason
+        assert (repo / "src" / "Vault.sol").read_text() == pristine
+
+
+class TestHarnessCeilingAndIntensity3880:
+    """The 180s ceiling and the unrecorded intensity, in the SECOND copy. (#3880)
+
+    `mutation_testing` and this pass each carried their own `= 180` and each ran
+    the baseline under it, so fixing one would have left the other reporting a
+    large harness as one that "executed 0 tests" and scoring the derivation
+    layer at an intensity nothing recorded.
+    """
+
+    def _repo(self, tmp_path: Path) -> Path:
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(
+            "contract Vault {\n" + "\n" * 10 + "    require(a >= b);\n}\n")
+        _write_generated_harness(tmp_path, bound_body="        return new V();")
+        return tmp_path
+
+    def _suite(self, repo: Path) -> dict:
+        return {**_SUITE, "testDir": str(repo / "test" / "audit-core")}
+
+    def test_the_ceiling_is_the_shared_one_and_not_a_second_180(self):
+        from audit_core.phases.p5_dynamic_analysis import (
+            invariant_kill_rate as ikr,
+        )
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        assert ikr._test_timeout() == mt.run_timeout()
+        assert ikr._test_timeout() > mt._FORGE_TEST_TIMEOUT
+        assert not hasattr(ikr, "_TEST_TIMEOUT"), (
+            "a second copy of the constant is how one of them stays broken"
+        )
+
+    def test_each_mutant_is_bounded_by_the_measured_baseline(self, tmp_path):
+        """Not by a constant: the baseline just ran the SAME harness."""
+        repo = self._repo(tmp_path)
+        seen: list[int | None] = []
+
+        def _harness(_tree: Path, _match: str, timeout: int | None = None):
+            seen.append(timeout)
+            # 400s baseline, so every mutant may take up to 1200s.
+            return {"invariant_supplyConserved": "pass"}, "", 400.0
+
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness", side_effect=_harness):
+            run_invariant_kill_rate(
+                repo, mutation=_MUTATION, suite=self._suite(repo))
+        assert seen[0] is None, "the baseline takes the baseline ceiling"
+        assert seen[1:] == [1200] * len(seen[1:])
+
+    def test_a_timed_out_baseline_is_not_reported_as_zero_tests(self, tmp_path):
+        """It runs UNMUTATED, so it cannot be hung by a mutation. Calling it
+        "executed 0 tests" named the wrong cause and sent the operator looking
+        at `--match-path`."""
+        from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt
+
+        repo = self._repo(tmp_path)
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness",
+                   return_value=({}, "timed out after 1800s", 1800.0)):
+            r = run_invariant_kill_rate(
+                repo, mutation=_MUTATION, suite=self._suite(repo))
+        assert r.status == "planned"
+        assert "executed 0 tests" not in r.skippedReason
+        assert "timed out after 1800s" in r.skippedReason
+        assert mt.TEST_TIMEOUT_VAR in r.skippedReason
+
+    def test_the_intensity_reaches_the_kill_rate_artefact(self, tmp_path):
+        repo = self._repo(tmp_path)
+
+        class _Cfg:
+            returncode = 0
+            stdout = '{"fuzz": {"runs": 256}, "invariant": {"runs": 16, "depth": 25}}'
+            stderr = ""
+
+        with patch("audit_core.runner.which", return_value="/usr/bin/forge"), \
+             patch("audit_core.runner.run", return_value=_Cfg()), \
+             patch("audit_core.phases.p5_dynamic_analysis.invariant_kill_rate."
+                   "_run_harness",
+                   side_effect=[({"invariant_supplyConserved": "pass"}, "", 1.0),
+                                ({"invariant_supplyConserved": "fail"}, "", 1.0)]):
+            r = run_invariant_kill_rate(
+                repo, mutation=_MUTATION, suite=self._suite(repo))
+        assert r.invariantKillRate == 1.0
+        assert r.campaignIntensity is not None
+        assert r.campaignIntensity.invariantRuns == 16
+        assert r.campaignIntensity.invariantDepth == 25
+        assert "measured at fuzz 256 run(s), invariant 16x25" in r.notes

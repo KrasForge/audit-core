@@ -447,8 +447,36 @@ def test_gitmodules_branch_before_path_stays_in_its_section(
     pins, unpinned = parse_submodules(tmp_path)
 
     assert [p.resolvedPath for p in pins] == ["lib/forge-std", "lib/solmate"]
-    assert [(u.name, u.declared, u.reason) for u in unpinned] == [
-        ("solmate", "main", "branch-submodule")]
+    assert {(u.name, u.declared, u.reason) for u in unpinned} == {
+        ("forge-std", "lib/forge-std", "unresolved-submodule-pin"),
+        ("solmate", "lib/solmate", "unresolved-submodule-pin"),
+        ("solmate", "main", "branch-submodule"),
+    }
+
+
+def test_unresolved_submodule_pin_is_explicitly_unpinned(tmp_path: Path) -> None:
+    _write(tmp_path / ".gitmodules",
+           '[submodule "lib/dep"]\n\tpath = lib/dep\n\turl = https://x\n')
+    sbom = run_sbom(tmp_path, {})
+    assert [(p.resolvedPath, p.version) for p in sbom.submodules] == [("lib/dep", "")]
+    assert any(u.name == "dep" and u.reason == "unresolved-submodule-pin"
+               for u in sbom.unpinned)
+
+
+def test_push0_uses_each_projects_own_evm_version(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml",
+           '[profile.default]\nsolc = "0.8.22"\nevm_version = "paris"\n')
+    _write(tmp_path / "src" / "Root.sol", "pragma solidity 0.8.22; contract R {}")
+    _write(tmp_path / "member" / "foundry.toml",
+           '[profile.default]\nsolc = "0.8.22"\nevm_version = "cancun"\n')
+    _write(tmp_path / "member" / "src" / "Member.sol",
+           "pragma solidity 0.8.22; contract M {}")
+
+    sbom = run_sbom(tmp_path, {"chains": [{"name": "bsc"}]})
+    matches = _push0(sbom)
+    assert len(matches) == 1
+    assert "project member" in matches[0].note
+    assert "evmVersion=cancun" in matches[0].note
 
 
 # ── regression: an unreadable package.json is not "no dependencies" ──────────
@@ -758,3 +786,25 @@ def test_peer_and_optional_dependencies_are_read(tmp_path: Path) -> None:
     assert {d.name for d in direct} == {"peer", "opt"}
     assert {u.name: u.reason for u in unpinned} == {
         "peer": "caret-range", "opt": "tilde-range"}
+
+
+def test_submodules_read_from_every_project_root(tmp_path: Path) -> None:
+    """#3742, the SBOM half: `parse_submodules` was called on the repo root
+    alone while every other part of the SBOM already read each project root, so
+    a workspace whose `.gitmodules` lives in a member project reported
+    `submodules: []` — the same root-only blind spot as `provenance_check`.
+    """
+    (tmp_path / "member").mkdir()
+    (tmp_path / "member" / "foundry.toml").write_text(
+        '[profile.default]\nsrc="src"\n')
+    (tmp_path / "member" / "src").mkdir()
+    (tmp_path / "member" / "src" / "A.sol").write_text("contract A {}")
+    (tmp_path / "member" / ".gitmodules").write_text(
+        '[submodule "lib/oz"]\n\tpath = lib/oz\n'
+        "\turl = https://example.com/oz\n",
+    )
+
+    sbom = run_sbom(tmp_path, {})
+
+    paths = [p.resolvedPath for p in sbom.submodules]
+    assert paths == ["member/lib/oz"], paths

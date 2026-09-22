@@ -1,6 +1,6 @@
 ---
 name: add-detector
-description: Use when adding a new source-level `*_scan` detector (a new vulnerability / bug-class detection pass) to audit-core — scaffolds the Phase-3 module against the real scan API, wires the CLI (`_SCAN_SPECS`) and MCP (`_SCAN_TOOL_SPECS`) registration and phase sub-group, folds into `static-analysis.json` / `scan_all`, and adds the golden good/bad regression test. Trigger on requests like "add a detector for X", "write a new `*_scan` pass", or "detect <bug class> in the triage phase".
+description: Use when adding a new source-level `*_scan` detector (a new vulnerability / bug-class detection pass) to audit-core — scaffolds the Phase-3 module against the real scan API, wires the CLI (`_SCAN_SPECS`) and MCP (`_SCAN_TOOL_SPECS`) registration and phase sub-group, folds into `static-analysis.json` / `scan_all`, and adds the golden good/bad regression test. Trigger on requests like "add a detector for X", "write a new `*_scan` pass", or "detect a bug class in the triage phase".
 ---
 
 # Add a source-level detector

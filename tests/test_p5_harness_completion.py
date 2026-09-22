@@ -84,6 +84,17 @@ contract Bridge {
   function send() external {}
 }
 """
+#: The same contract declared `abstract`. Solidity's `abstract contract Bridge`
+#: contains the exact token sequence `contract Bridge`, which is what made the
+#: two declarations indistinguishable to the generator's locating regex. (#3729)
+ABSTRACT_BRIDGE = """
+abstract contract Bridge {
+  mapping(address => uint256) public routerBalances;
+  constructor(address endpoint, uint256 cap) {}
+  function send() external virtual;
+}
+"""
+
 INVARIANTS = {"invariants": [
     {"id": "CI-1", "family": "conservation", "expression": "sum <= held",
      "boundTo": ["routerBalances"]},
@@ -726,6 +737,52 @@ class TestTwoInstanceEmissionIsBuildable:
         assert "forge-std does not resolve" in out["skippedReason"]
         assert out["generatedFiles"] == []
         assert not (tmp_path / "test").exists()
+
+    def test_an_abstract_target_is_not_written_at_all(
+        self, tmp_path: Path,
+    ) -> None:
+        """`abstract contract Bridge` was `new`-ed. solc error 4614. (#3729)
+
+        The locating regex was `\\bcontract\\s+Bridge\\b`, which matches the
+        `contract` keyword *inside* `abstract contract Bridge`, so the generator
+        selected a declaration solc refuses to instantiate and emitted
+        `new Bridge(...)` for it. On the DeltaPrime engagement that was
+        `SolvencyFacetProd`, and because `forge build` compiles the test tree as
+        one unit the single generated file failed the build of every other test
+        in the project -- including hand-authored suites -- presenting as "the
+        target does not compile" rather than as a framework bug.
+
+        forge-std resolves here on purpose, so abstractness is the *only* thing
+        that can block the emission.
+        """
+        repo = self._repo(tmp_path, source=ABSTRACT_BRIDGE)
+        (repo / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
+        out = self._run(repo)
+        assert out["status"] == "not-scaffolded"
+        assert "abstract" in out["skippedReason"]
+        # Naming the contract is what makes the reason actionable: the reader
+        # has to know WHICH contract to point the harness away from.
+        assert "Bridge" in out["skippedReason"]
+        assert out["generatedFiles"] == []
+        assert out["scaffoldPath"] == ""
+        assert not (repo / "test").exists()
+        # A todo phrased about a generated file ("check the generated `new
+        # Bridge()` deploy") describes a scaffold that was never written.
+        assert out["wiringTodos"] == []
+
+    def test_a_concrete_target_is_still_deployed(self, tmp_path: Path) -> None:
+        """The abstract check must not cost the ordinary case. (#3729)
+
+        `abstract` is decided by a second, separate search precisely so the
+        permissive locating search keeps finding every target it used to.
+        """
+        repo = self._repo(tmp_path, source=BRIDGE)
+        (repo / "remappings.txt").write_text("forge-std/=lib/forge-std/src/\n")
+        out = self._run(repo)
+        assert out["status"] == "scaffolded"
+        assert out["skippedReason"] == ""
+        suite = (repo / out["scaffoldPath"]).read_text()
+        assert "new Bridge(" in suite
 
     def test_the_harness_follows_the_foundry_test_key(
         self, tmp_path: Path,

@@ -16,7 +16,7 @@ from ._solparse import strip_noncode
 
 _UPGRADEABLE_RE = re.compile(r"\bInitializable\b|\binitializer\b|\breinitializer\b")
 _DISABLE_RE = re.compile(r"_disableInitializers\s*\(")
-_GAP_RE = re.compile(r"\b__gap\b")
+_GAP_RE = re.compile(r"\b\w*__gap\w*\b")
 _IMMUTABLE_ADDR_RE = re.compile(
     r"\baddress\b[^;=]*\b(?:immutable|constant)\b[^;=]*\b(\w+)")
 # delegatecall as a member call, including an `address(impl)` cast receiver.
@@ -173,7 +173,7 @@ def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
         # Only contract-scope declarations occupy proxy storage, so the state-var
         # probe runs over the body-stripped text — a local or a struct member is
         # not a slot a later version can collide with. (#2645)
-        if (upgradeable and not _GAP_RE.search(text) and "contract" in text
+        if (upgradeable and not _GAP_RE.search(_strip_member_bodies(text)) and "contract" in text
                 and not _ERC7201_RE.search(raw)
                 and _STATE_VAR_RE.search(_strip_member_bodies(text))):
             issues.append(ProxyIssue(

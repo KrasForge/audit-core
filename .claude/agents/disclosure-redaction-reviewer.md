@@ -1,6 +1,6 @@
 ---
 name: disclosure-redaction-reviewer
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 8 disclosure & redaction specialist. Use to scrub outward-facing output of secrets and to plan responsible disclosure / embargo before anything leaves the machine.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__disclosure, mcp__audit-core__record_tool_defect

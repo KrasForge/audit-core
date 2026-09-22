@@ -1,0 +1,69 @@
+{
+  "proxy___gap": [],
+  "proxy_______gap": [
+    "missing-storage-gap"
+  ],
+  "dos_direct": [
+    "unbounded-loop"
+  ],
+  "dos_alias": [],
+  "same_brief_convergence": {
+    "independentLanes": true,
+    "maxConvergence": 2,
+    "queue": [
+      {
+        "rank": 1,
+        "clusterId": "LC-001",
+        "findingIds": [
+          "F-0",
+          "F-1"
+        ],
+        "convergence": 2,
+        "severity": "high",
+        "title": "reentrancy before balance update",
+        "action": "promote"
+      }
+    ]
+  },
+  "economic_empty": {
+    "severity": "undetermined",
+    "extractable": "unknown",
+    "ratio": "undetermined"
+  },
+  "economic_dos": {
+    "severity": "negligible",
+    "extractable": "unknown",
+    "ratio": "-1.0x"
+  },
+  "economic_spec-drift": {
+    "severity": "negligible",
+    "extractable": "unknown",
+    "ratio": "-1.0x"
+  },
+  "economic_oracle-manipulation": {
+    "severity": "negligible",
+    "extractable": "unknown",
+    "ratio": "-1.0x"
+  },
+  "economic_reentrancy": {
+    "severity": "negligible",
+    "extractable": "unknown",
+    "ratio": "-1.0x"
+  },
+  "halmos_skip": {
+    "reason": "skipped (--skip-tools)",
+    "generatedFiles": [
+      "test/audit-core/HalmosChecks.t.sol.disabled"
+    ],
+    "filesCreated": [
+      "test/audit-core/HalmosChecks.t.sol.disabled"
+    ]
+  },
+  "stale_artifact_validation": [],
+  "errored_closure": {
+    "accounted": 0,
+    "open": [
+      "smtcheck"
+    ]
+  }
+}

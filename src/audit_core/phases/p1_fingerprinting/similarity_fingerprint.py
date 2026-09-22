@@ -21,6 +21,12 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.build_roots import (
+    artifact_contract_name,
+    foundry_out_dirs,
+    hardhat_artifact_dirs,
+    source_dirs,
+)
 from audit_core.keccak import function_selector
 from audit_core.models import SimilarityFingerprint, SimilarityMatch
 
@@ -276,21 +282,27 @@ def _collect_artefacts(root: Path) -> list[Path]:
 
 
 def _find_foundry_artifacts(repo: Path) -> list[Path]:
-    """Find Foundry build artefacts in out/."""
-    out_dir = repo / "out"
-    if not out_dir.is_dir():
-        return []
-    return _collect_artefacts(out_dir)
+    """Find Foundry build artefacts in out/, under every build root. (#3744)
+
+    ``<repo>/out`` alone is right only when the Solidity project IS the repo
+    root. On a workspace of sibling projects the local registry came back empty,
+    which zeroes the artefact-comparison bucket AND makes the coverage stamp say
+    the producer "had no input".
+    """
+    return _collect_many(foundry_out_dirs(repo))
 
 
 def _find_hardhat_artifacts(repo: Path) -> list[Path]:
-    """Find Hardhat build artefacts in artifacts/."""
-    arts_dir = repo / "artifacts" / "contracts"
-    if not arts_dir.is_dir():
-        arts_dir = repo / "artifacts"
-    if not arts_dir.is_dir():
-        return []
-    return _collect_artefacts(arts_dir)
+    """Find Hardhat build artefacts in artifacts/, under every build root. (#3744)"""
+    return _collect_many(hardhat_artifact_dirs(repo))
+
+
+def _collect_many(dirs: list[Path]) -> list[Path]:
+    """:func:`_collect_artefacts` over several artefact roots, deduped. (#3744)"""
+    found: list[Path] = []
+    for base in dirs:
+        found.extend(_collect_artefacts(base))
+    return sorted(set(found))
 
 
 def _extract_bytecode_from_data(data: dict) -> str:
@@ -365,13 +377,18 @@ def _find_solidity_sources(
     engagement's own ``outOfScope`` is used rather than a ``test/`` path
     heuristic, which would silently zero a target whose real sources live under
     such a segment (#3498). (#3691)
+
+    ``src``/``contracts`` are resolved under EVERY build root, not under the
+    repo root alone. A workspace of sibling projects keeps its Solidity in
+    ``<member>/src``, so the old two-directory probe found nothing — and this
+    list is what the coverage stamp counts when it decides whether to say the
+    producer "had no input", so a zero here made a target with 40 contracts
+    report as having no source to compare. (#3744)
     """
     sources: list[Path] = []
-    for d in ("src", "contracts"):
-        sdir = repo / d
-        if sdir.is_dir():
-            sources.extend(sdir.rglob("*.sol"))
-    sources = sorted(sources)
+    for sdir in source_dirs(repo):
+        sources.extend(sdir.rglob("*.sol"))
+    sources = sorted(set(sources))
     excluded = _out_of_scope_prefixes(scope)
     if not excluded:
         return sources
@@ -635,7 +652,13 @@ def _build_local_registry(
                 # Contract identity, not artefact path: both toolchains name the
                 # artefact after the contract (out/Token.sol/Token.json,
                 # artifacts/contracts/Token.sol/Token.json). (#2883)
-                "contract": art.stem,
+                # `.stem` alone is that name only under a SINGLE compiler
+                # profile. A multi-profile build writes
+                # `BitcoinLightClient.0.8.30.json` and `…0.8.35.json`, whose
+                # stems differ — and identity is what the self-exclusion in
+                # `_find_similar_contracts` keys on, so one contract compiled
+                # twice would be emitted as a clone of itself. (#3744)
+                "contract": artifact_contract_name(art),
                 "bytecodeHash": bytecode_hash(raw),
                 "normHash": normalised_bytecode_hash(raw),
                 "selectors": sels,
@@ -1069,6 +1092,55 @@ def score_confidence(
     return 0.1 if clone_of else 0.0
 
 
+def _note_missing_substrate(
+    sf: SimilarityFingerprint, sels: list[str], registry: list[dict],
+) -> None:
+    """Say on the row when there was nothing to compare it against. (#3834)
+
+    An on-chain row carries `similarTo: []` and `confidenceScore: 0.0` whether
+    the comparison ran and found nothing or never had an input, and a reader
+    takes the first reading — the same mistake #3697 fixed one branch below,
+    for diffyscan.
+
+    Both inputs are supplied by something else. The local registry is built
+    from Foundry/Hardhat build output, so it is empty until the target
+    compiles; `sels` comes from `fingerprint.selectorFingerprints`, written by
+    `selector_fingerprint` (1.3.2), so it is empty whenever that has not run
+    or has not merged yet. On a BOB target both were empty for all 14
+    addresses: the artefact showed 14 rows at confidence 0.0 with
+    `targetSelectors: 0` and no note, which reads as "14 contracts compared,
+    none resembles anything known" when in fact nothing was compared. Note
+    the absent input, and mark the selector half structurally so a consumer
+    does not have to parse prose.
+    """
+    if sels and registry:
+        return
+    if isinstance(sf.selectorOverlap, dict) and not sels:
+        sf.selectorOverlap["selectorDataUnavailable"] = True
+    if not sels and not registry:
+        note = (
+            "nothing was compared: the local artefact registry is empty (no "
+            "Foundry/Hardhat build output was found) and no selectors are "
+            "known for this address (selector_fingerprint wrote no entry for "
+            "it). cloneOf, similarTo and confidenceScore are UNDECIDED here, "
+            "not 'nothing similar'. Build the project and run "
+            "selector_fingerprint first"
+        )
+    elif not sels:
+        note = (
+            "selector overlap was not computed: no selectors are known for "
+            "this address (selector_fingerprint wrote no entry for it), so "
+            "only the bytecode-hash comparison ran"
+        )
+    else:
+        note = (
+            "the local artefact registry is empty (no Foundry/Hardhat build "
+            "output was found), so this address was compared against nothing. "
+            "UNDECIDED, not 'nothing similar'"
+        )
+    sf.notes = f"{sf.notes}; {note}" if sf.notes else note
+
+
 # ── diffyscan (deployed vs source comparison) ──────────────────────────────
 
 
@@ -1311,6 +1383,7 @@ def run_similarity_fingerprint(
             if dropped:
                 # Truncation is recorded, never silent. (#2886)
                 sf.selectorOverlap["matchesTruncated"] = dropped
+            _note_missing_substrate(sf, sels, registry)
 
             # External lookups
             if not skip_tools:
@@ -1387,6 +1460,10 @@ def run_similarity_fingerprint(
                 sf.confidenceScore = score_confidence(clone_of, similar_to)
                 if dropped:
                     sf.selectorOverlap = {"matchesTruncated": dropped}
+            # Same shape as the bytecode branch above, and worse: without
+            # bytecode there is no hash comparison either, so an unnoted row
+            # here is entirely empty.
+            _note_missing_substrate(sf, sels, registry)
 
         if not sf.source:
             sf.source = "local-comparison"

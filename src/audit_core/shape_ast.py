@@ -24,9 +24,15 @@ from audit_core.frontend import ContractNode, FunctionNode, SourceUnit, parse_so
 
 # An external call that can hand control away before state settles (shared with
 # the reentrancy pass's notion): low-level calls, transfers, and interface casts.
+# The cast argument admits one level of nesting: it is very often itself a
+# call, and a flat ``[^()]*`` cannot cross the parens of ``asset()`` /
+# ``factory.getPool(a,b)``, so ``IERC20(asset()).balanceOf(x)`` and
+# ``IPool(factory.getPool(a,b)).swap(...)`` matched neither this alt nor
+# the plain-receiver one and the call was invisible. (#3701)
 _CALL_RE = re.compile(
     r"\.call\s*[({]|\.delegatecall|\.staticcall|\.transfer\s*\(|\.send\s*\(|"
-    r"safeTransfer(?:From)?\s*\(|\b[A-Z]\w*\s*\([^()]*\)\s*\.\s*\w+\s*\("
+    r"safeTransfer(?:From)?\s*\(|"
+    r"\b[A-Z]\w*\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*\w+\s*\("
 )
 _REQUIRE_RE = re.compile(r"\brequire\s*\(|\brevert\b|\bassert\s*\(|\bif\s*\(")
 

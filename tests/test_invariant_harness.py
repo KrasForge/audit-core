@@ -1053,3 +1053,63 @@ contract MyToken is Base {
     def test_a_contract_with_no_state_changing_surface_still_misses(self):
         src = "contract Viewer { function peek() public view returns (uint) {} }"
         assert select_target_contract([("V.sol", src)], "Viewer") is None
+
+
+class TestSelectTargetContractRejectsInterfaces3736:
+    """The selector never hands an interface to a prover or a `new`. (#3736)
+
+    #3736: the #3721 rewrite fell back to `_declared_names` for any file with no
+    plain `contract`, which re-admitted `interface` / `library` / `abstract
+    contract`. The ranking then PREFERRED them: an interface's functions are all
+    `external` and none are `view`, so every one scores as state-changing. On
+    DeltaPrime (a Diamond) a 31-function facet interface outscored every real
+    contract, `certora_prep` wrote a conf verifying `interface IGmxV2Facet`, and
+    the prover answered "Contract IGmxV2Facet has no bytecode. It may be caused
+    because the contract is abstract" -- the whole formal lane decided zero
+    properties.
+    """
+
+    IFACE = """
+pragma solidity 0.8.17;
+interface IGmxV2Facet {
+    function depositEthUsdc(uint256 a, uint256 b) external;
+    function withdrawEthUsdc(uint256 a, uint256 b) external;
+    function depositBtcUsdc(uint256 a, uint256 b) external;
+}
+"""
+    REAL = """
+pragma solidity 0.8.17;
+contract Pool {
+    function deposit(uint256 amount) public {}
+    function balanceOf(address who) public view returns (uint256) {}
+}
+"""
+
+    def _sources(self):
+        return [
+            ("contracts/interfaces/facets/IGmxV2Facet.sol", self.IFACE),
+            ("contracts/Pool.sol", self.REAL),
+        ]
+
+    def test_a_busier_interface_does_not_outrank_a_real_contract(self):
+        sel = select_target_contract(self._sources(), None)
+        assert sel is not None
+        assert sel[2] == "Pool"
+        assert sel[0] == "contracts/Pool.sol"
+
+    def test_an_interface_only_file_contributes_no_candidate(self):
+        assert select_target_contract(
+            [("contracts/interfaces/facets/IGmxV2Facet.sol", self.IFACE)],
+            None) is None
+
+    def test_an_explicitly_requested_interface_is_refused(self):
+        # Naming it does not make it instantiable: the consumers turn `None`
+        # into a `skippedReason`, which is the honest answer.
+        assert select_target_contract(self._sources(), "IGmxV2Facet") is None
+
+    def test_a_library_or_abstract_contract_is_refused_too(self):
+        lib = "library SafeMath { function add(uint a, uint b) external {} }"
+        abs_c = ("abstract contract Base {\n"
+                 "    function poke(uint256 x) public {}\n}")
+        assert select_target_contract([("L.sol", lib)], None) is None
+        assert select_target_contract([("B.sol", abs_c)], None) is None

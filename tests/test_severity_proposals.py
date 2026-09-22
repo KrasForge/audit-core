@@ -371,3 +371,69 @@ def test_a_task_with_signals_keeps_the_normal_instructions():
     )
     task = next(t for t in res["tasks"] if t["findingId"] == "F-002")
     assert "No 7A prep" not in task["instructions"]
+
+
+class TestRootCauseIsWritable:
+    """`rootCause` reached the receipt but never the record. (#3745)
+
+    The write loop iterated a hardcoded key tuple that omitted `rootCause`, so
+    a proposal carrying one was accepted, echoed back verbatim in the receipt's
+    `proposals` block, and discarded. A proposal carrying ONLY that key set no
+    `setKeys`, so it landed in neither `applied` nor `skipped` and the receipt
+    did not account for it at all -- 134 proposals in, 0 written, 0 reported.
+    That made the phase's own closing contract ("fill `rootCause` on every
+    calibrated record, normalise near-duplicate wording") unsatisfiable through
+    the only auditor-facing write path the phase has.
+    """
+
+    def test_a_root_cause_is_persisted_onto_the_record(self):
+        findings = {"findings": [{"id": "F-001", "rootCause": ""}]}
+        res = sp.apply_severity_decisions(findings, {"F-001": {
+            "rootCause": "Vault.sol:187 writes recipient with no zero check"}})
+        assert findings["findings"][0]["rootCause"] == (
+            "Vault.sol:187 writes recipient with no zero check")
+        # And it is ACCOUNTED for: the silent third outcome is what hid this.
+        assert res["apply"]["appliedCount"] == 1
+        assert res["apply"]["applied"][0]["setKeys"] == ["rootCause"]
+
+    def test_a_root_cause_only_proposal_is_never_silently_dropped(self):
+        # Every proposal must resolve to an `applied` or a `skipped` row.
+        findings = {"findings": [{"id": "F-001"}, {"id": "F-002"}]}
+        res = sp.apply_severity_decisions(findings, {
+            "F-001": {"rootCause": "A.sol:10 arms before validate"},
+            "F-002": {"rootCause": "B.sol:20 unbounded loop"},
+        })["apply"]
+        accounted = ({r["findingId"] for r in res["applied"]}
+                     | {r["findingId"] for r in res["skipped"]})
+        assert accounted == {"F-001", "F-002"}
+
+    def test_normalising_an_existing_root_cause_needs_a_correction_reason(self):
+        # Same write-once guard as `justification`: normalising the wording of
+        # an inherited `rootCause` is a correction and is recorded as one.
+        findings = {"findings": [{"id": "F-003", "rootCause": "old wording"}]}
+        sp.apply_severity_decisions(findings, {"F-003": {
+            "rootCause": "canonical wording"}})
+        assert findings["findings"][0]["rootCause"] == "old wording"
+
+        res = sp.apply_severity_decisions(findings, {"F-003": {
+            "correctionReason": "normalise to one text per mechanism",
+            "rootCause": "canonical wording"}})
+        record = findings["findings"][0]
+        assert record["rootCause"] == "canonical wording"
+        assert any(h["field"] == "rootCause"
+                   and h["supersededText"] == "old wording"
+                   for h in record["justificationHistory"])
+        assert res["apply"]["refusedCount"] == 0
+
+    def test_a_correction_can_clear_a_root_cause(self):
+        # `rootCause` is free-form prose, so it is `_CLEARABLE` on the same
+        # terms as `justification` / `duplicateOf`.
+        findings = {"findings": [{"id": "F-004", "rootCause": "stale text"}]}
+        sp.apply_severity_decisions(findings, {"F-004": {
+            "correctionReason": "retracted, mechanism was misread",
+            "rootCause": ""}})
+        assert findings["findings"][0]["rootCause"] == ""
+
+    def test_the_schema_hint_offers_the_field_it_can_write(self):
+        # The hint and the write loop drifting apart IS the defect.
+        assert "rootCause" in sp.schema_hint("code4rena")

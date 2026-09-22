@@ -1,6 +1,6 @@
 ---
 name: report-writer
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Phase 8 report-writing specialist. Use to assemble the final audit report from the pipeline artifacts — executive summary, per-finding write-ups (impact / root cause / PoC / remediation), and the calibrated severity table.
 tools: Read, Grep, Glob, Bash, Agent, SendMessage, mcp__audit-core

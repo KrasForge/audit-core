@@ -335,6 +335,11 @@ contract V {
 }
 """, "rounding-direction"),
 
+    # The transferFrom below discards its bool, so erc20_scan is labeled here next
+    # to token_assumptions' unchecked-transfer. That label was missing because
+    # erc20_scan could not match a cast receiver and so never fired on this case --
+    # the seed corpus was carrying a live example of that false negative all along,
+    # and the absent label read as "correctly silent". (#3702)
     _c("permit_frontrun_dos", """
 contract C {
     function deposit(uint256 amount, uint8 v, bytes32 r, bytes32 s, uint256 deadline) external {
@@ -342,7 +347,7 @@ contract C {
         IERC20(token).transferFrom(msg.sender, address(this), amount);
     }
 }
-""", "permit-frontrun-dos", "unchecked-transfer"),
+""", "permit-frontrun-dos", "unchecked-transfer", "unchecked-erc20-transfer"),
 
     _c("array_length_mismatch", """
 contract C {

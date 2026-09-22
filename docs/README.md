@@ -1,7 +1,7 @@
 # audit-core documentation
 
 `audit-core` is an 11-phase smart-contract security pipeline. It wraps 30+ external
-tools and exposes them through a CLI (265 core subcommands), an MCP server (239 tools),
+tools and exposes them through a CLI (268 core subcommands), an MCP server (239 tools),
 and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
 is the reasoning layer that sequences the tools and interprets the artifacts, and the
 framework itself makes no LLM API calls.
@@ -17,7 +17,7 @@ framework itself makes no LLM API calls.
 | Doc | What it covers |
 |---|---|
 | [The 11 phases](phases.md) | Every phase (p0–p10): purpose, inputs/outputs, key tools, the artifacts it consumes/writes, and its subagent team, with a **deep-dive page per phase** under [`phases/`](phases/p0-scoping.md) |
-| [Tool surface](tool-surface.md) | The CLI (265 core subcommands) and MCP (239 tools) surfaces; phase gating, terse returns, and the source skeleton |
+| [Tool surface](tool-surface.md) | The CLI (268 core subcommands) and MCP (239 tools) surfaces; phase gating, terse returns, and the source skeleton |
 | [CLI reference](cli-reference.md) | Every `audit-core` subcommand (core + pack), grouped by phase, with args and examples |
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
 | [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
@@ -35,7 +35,7 @@ framework itself makes no LLM API calls.
 
 ## Driving it with an agent
 
-- **[Claude Code](claude-code.md)**. The shipped `.mcp.json` + `.claude/` configuration: 18 slash commands and 40 specialist subagents, plus the token/permission setup.
+- **[Claude Code](claude-code.md)**. The shipped `.mcp.json` + `.claude/` configuration: 19 slash commands and 40 specialist subagents, plus the token/permission setup.
 - **[Subagents](subagents.md)**. The full specialist-team catalog: each phase's lead and the domain specialists it fans out to, with roles and least-privilege tool scopes.
 
 ## Contributing & help

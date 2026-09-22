@@ -60,7 +60,7 @@ def test_plain_fix_with_live_poc_still_rejected() -> None:
 def test_genuine_mitigation_is_still_accepted() -> None:
     clean = {"fixes": [{
         "findingId": "F-1", "status": "fix-identified",
-        "pocResult": "exploit-refuted", "regressionResult": "pass",
+        "pocResult": "exploit-neutralised", "regressionResult": "pass",
     }]}
     status = derive_statuses(clean, _review("mitigation"))[0]
     assert (status.status, status.verdict) == ("mitigated", "accept")

@@ -35,6 +35,7 @@ from audit_core.models import (
     TokenCompatibilityEntry,
 )
 from audit_core.runner import log
+from audit_core.sol_scope import rebase_scope_to_repo
 
 PHASE = "1.2.6"
 
@@ -145,6 +146,10 @@ def _collect_scoped_sources(repo: Path, scope: dict) -> list[tuple[str, str]]:
         _collect_source_files,
     )
 
+    # Per-root run of a container-rooted scope: without this every entry
+    # prefix-fails against every repo-relative path and the walk keeps nothing.
+    # (#3742)
+    scope = rebase_scope_to_repo(scope, repo)
     in_scope = _scope_paths(scope, "inScope")
     out_scope = _scope_paths(scope, "outOfScope")
 
@@ -446,6 +451,10 @@ def run_read_only_reentrancy_scan(
 
     _log("starting read-only reentrancy surface scan")
 
+    # ``entry.sourceFile`` is relative to THIS repo, so a container-rooted scope
+    # excludes every finding it should keep. (#3742)
+    scope = rebase_scope_to_repo(scope, repo)
+
     inventory: dict[str, int] = {}
     findings: list[ReadOnlyReentrancyEntry] = _scan_read_only_reentrancy(
         repo, inventory=inventory,
@@ -513,13 +522,32 @@ def run_read_only_reentrancy_scan(
 #: only cross-contract calls are outside that list yields zero windows, and then
 #: ``total: 0`` is a statement about the window vocabulary, not about the
 #: codebase. Say which one it is. (#3727)
-_NO_WINDOW_COVERAGE = (
-    "no external-call window was found. This scan pairs a public view function "
-    "against a state-writing function that makes a value-moving external call. "
-    "It looks for that call by a fixed list of method names: call, "
+#:
+#: The same sentence belongs in the NON-zero coverage, and #3727 put it only in
+#: the zero branch. That left the common case asserting more than the scan does:
+#: "42 public view function(s) cross-referenced against 16 function(s) holding
+#: an external-call window" reads as the codebase's external-call set, so a
+#: reader takes an absent function for a function the scan cleared. On a
+#: 4626 vault whose exits reach their external call through an overridden
+#: ``_update`` hook, two of the three genuinely dirty windows were never windows
+#: to this scan, and the artifact said ``decided: true`` over the gap. The
+#: window count is a FLOOR under both branches, so it is stated under both.
+#: (#3739)
+_WINDOW_RECOGNITION = (
+    "A window is recognised only where the call appears in the state-writing "
+    "function's own body, under a fixed list of method names: call, "
     "delegatecall, transfer, send, safeTransfer, safeTransferFrom, "
     "transferFrom, withdraw, deposit, mint, burn, swap, flashLoan. A "
     "cross-contract call with any other name is not a window to this scan. "
+    "Neither is a call reached one frame down, through an internal function or "
+    "an overridden hook such as _update, _beforeTokenTransfer or "
+    "_afterTokenTransfer, and a state write made inside such a frame is not "
+    "seen either. This scan follows no call into another function."
+)
+_NO_WINDOW_COVERAGE = (
+    "no external-call window was found. This scan pairs a public view function "
+    "against a state-writing function that makes a value-moving external call. "
+    f"{_WINDOW_RECOGNITION} "
     "A total of 0 here means 'no window of that shape', NOT 'no read-only "
     "reentrancy risk'."
 )
@@ -544,7 +572,12 @@ def _read_only_reentrancy_coverage(inventory: dict[str, int]) -> dict:
         coverage = (
             f"{contracts} contract(s) examined across {files} Solidity file(s); "
             f"{views} public view function(s) cross-referenced against "
-            f"{windows} function(s) holding an external-call window"
+            f"{windows} function(s) holding an external-call window. "
+            f"{_WINDOW_RECOGNITION} "
+            f"So {windows} is a floor on this codebase's external-call "
+            "windows, not its total, and a state-writing function absent from "
+            "this result is a function the scan did not pair, NOT a function "
+            "it cleared. (#3739)"
         )
 
     return {
@@ -666,6 +699,13 @@ def run_composability_scan(
     )
 
     _log("running aggregate composability scan")
+
+    # Rebase once, here, so the erc-diff filter below and every sub-scan (which
+    # rebases again, idempotently) all decide scope the same way. (#3742)
+    rebased = rebase_scope_to_repo(scope, repo)
+    if rebased is not scope:
+        _log(f"re-rooted scope paths onto sub-repo {repo.name}/")
+        scope = rebased
 
     # One walk + one read for the three source-level sub-scans that live here,
     # instead of one each. (#3038)

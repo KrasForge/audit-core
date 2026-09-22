@@ -184,9 +184,43 @@ def unbound_identifiers(expr: str, declared: set[str]) -> list[str]:
     return out
 
 
+def env_dependent_calls(expr: str, non_envfree: set[str]) -> list[str]:
+    """Methods *expr* calls that the ``methods`` block did NOT declare ``envfree``.
+
+    A CVL ``invariant`` body is evaluated with no ``env`` in scope, so every
+    method it names has to be callable env-free. ``_methods_block`` already works
+    out which getters are not -- it reads their bodies for ``block.``/``msg.``/
+    ``tx.`` and deliberately withholds ``envfree`` (#3655) -- but that result was
+    computed for the declaration and then never consulted when deciding whether
+    an invariant expression was bindable. So the generator emitted, in one file,
+    ``function totalAssets() external returns (uint256);  // NOT envfree`` and
+    ``invariant INV_041() totalAssets() >= 0;``, and the typechecker rejected the
+    WHOLE spec with "Missing environment parameter to non-envfree function"
+    before any rule reached a solver. Being *declared* is not the same as being
+    *callable here*, and only the first was being checked. (#3697)
+
+    A qualified call (``currentContract.totalAssets()``) is flagged too. The
+    qualifier could in principle name some other contract whose same-named method
+    is env-free, but the cost is asymmetric in exactly the way
+    :func:`env_reading_functions` describes: over-refusing loses one rule, and
+    under-refusing loses the entire file.
+    """
+    if not expr or not non_envfree:
+        return []
+    out: list[str] = []
+    for m in _IDENT_RE.finditer(expr):
+        name, called = m.group(1), bool(m.group(2))
+        if not called or name not in non_envfree:
+            continue
+        if name not in out:
+            out.append(f"{name}()")
+    return out
+
+
 def _spec_block(
     inv: Invariant, seen: set[str], declared: set[str] | None = None,
     verdicts: P4Verdicts | None = None,
+    non_envfree: set[str] | None = None,
 ) -> tuple[list[str], bool]:
     """Render one invariant as a CVL block. Returns ``(lines, encoded)``.
 
@@ -241,6 +275,23 @@ def _spec_block(
     unbound = (
         unbound_identifiers(expr, declared) if declared is not None else []
     )
+    # Declared is not the same as callable from an env-less invariant body: a
+    # getter the methods block withheld `envfree` from needs an `env` argument,
+    # and supplying one is not something this generator can do for an arbitrary
+    # expression. Refuse it the same way an unbindable name is refused. (#3697)
+    env_calls = env_dependent_calls(expr, non_envfree or set())
+    if expr and not unbound and env_calls:
+        return [
+            f"// ENV-DEPENDENT INVARIANT: {desc or _cvl_safe(inv.id)}",
+            f"// {', '.join(env_calls)} reads block/msg/tx, so the methods block",
+            "// above declares it WITHOUT envfree. A CVL invariant body has no",
+            "// env in scope, so the rule below would fail typechecking with",
+            "// 'Missing environment parameter' and take every other rule in",
+            "// this file with it. Rewrite it as a rule that takes an env and",
+            "// passes it to the call, then uncomment.",
+            f"// invariant {ident}()",
+            f"//     {expr};",
+        ], False
     if expr and not unbound:
         lines = []
         if desc:
@@ -434,23 +485,19 @@ _FN_HEAD_RE = re.compile(r"\bfunction\s+([A-Za-z_]\w*)\s*\(")
 _ENV_READ_RE = re.compile(r"\b(?:block|msg|tx)\s*\.")
 
 
-def env_reading_functions(source_text: str) -> frozenset[str]:
-    """Names whose body reads ``block.`` / ``msg.`` / ``tx.``. Pure. (#3655)
+#: A call site. `Math.mulDiv(...)`, `this.f()` and a bare `f()` all yield the
+#: callee's own name, which is the key the body index is built on.
+_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 
-    `certora_prep` declared every `view` getter `envfree` and appended its own
-    warning that this may be wrong, instead of checking the body it already had
-    in hand. Certora's `envfreeFuncsStaticCheck` is a hard gate that runs BEFORE
-    rule verification, so one wrong `envfree` costs the whole spec rather than
-    one rule -- and a `// TODO` that has to be actioned before the tool that
-    wrote it can start is not a note to a human, it is a defect.
 
-    Conservative in the safe direction: a false positive here costs nothing (the
-    rule takes an `env` argument), a false negative aborts the prover.
+def _function_bodies(source_text: str) -> dict[str, list[str]]:
+    """``name -> every DEFINED body of that name`` in *source_text*.
+
+    Overloads and a base/override pair share one key on purpose: the union is
+    the conservative reading, and CVL declares a getter by name too.
     """
-    if not isinstance(source_text, str) or not source_text:
-        return frozenset()
     text = _blank_sol(source_text)
-    out: set[str] = set()
+    out: dict[str, list[str]] = {}
     for m in _FN_HEAD_RE.finditer(text):
         open_brace = text.find("{", m.end())
         if open_brace < 0:
@@ -467,8 +514,58 @@ def env_reading_functions(source_text: str) -> frozenset[str]:
                 if depth == 0:
                     end = i
                     break
-        if _ENV_READ_RE.search(text[open_brace:end]):
-            out.add(m.group(1))
+        out.setdefault(m.group(1), []).append(text[open_brace:end])
+    return out
+
+
+def env_reading_functions(source_text: str) -> frozenset[str]:
+    """Names that reach ``block.`` / ``msg.`` / ``tx.``, transitively. Pure.
+
+    `certora_prep` declared every `view` getter `envfree` and appended its own
+    warning that this may be wrong, instead of checking the body it already had
+    in hand. Certora's `envfreeFuncsStaticCheck` is a hard gate that runs BEFORE
+    rule verification, so one wrong `envfree` costs the whole spec rather than
+    one rule -- and a `// TODO` that has to be actioned before the tool that
+    wrote it can start is not a note to a human, it is a defect. (#3655)
+
+    The check was OWN-BODY-ONLY, which is unsound for exactly the shape a
+    4626-style vault has: `previewStartExit` names no env member, calls
+    `convertToAssets`, which calls `totalAssets()`, whose body subtracts
+    `block.timestamp`. The tool already knew `totalAssets` was env-reading --
+    it withheld `envfree` from that one and wrote the reason in band -- and
+    then declared its CALLER envfree anyway, so `envfreeFuncsStaticCheck`
+    failed on `previewStartExit(uint256)` and NO property was decided for the
+    whole target. The seed set is now propagated backwards over the call graph
+    to a fixpoint. (#3801)
+
+    Resolution is by NAME over the text handed in, so give it the inherited
+    bodies too (see `write_certora_scaffold`) or an inherited callee is
+    invisible. A callee defined nowhere in that text -- a library, or a call
+    out to another contract -- is still assumed env-neutral: assuming otherwise
+    would strip `envfree` from nearly every getter and refuse the rules that
+    call them.
+
+    Conservative in the safe direction: a false positive here costs nothing (the
+    rule takes an `env` argument), a false negative aborts the prover.
+    """
+    if not isinstance(source_text, str) or not source_text:
+        return frozenset()
+    bodies = _function_bodies(source_text)
+    out = {
+        name for name, bs in bodies.items()
+        if any(_ENV_READ_RE.search(b) for b in bs)
+    }
+    callees = {
+        name: {c for b in bs for c in _CALL_RE.findall(b)} & set(bodies)
+        for name, bs in bodies.items()
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, called in callees.items():
+            if name not in out and called & out:
+                out.add(name)
+                changed = True
     return frozenset(out)
 
 
@@ -476,6 +573,7 @@ def _methods_block(
     entry_points: list[EntryPoint],
     enums: frozenset[str] | set[str] = frozenset(),
     source_text: str = "",
+    env_text: str = "",
 ) -> tuple[list[str], set[str]]:
     """``(lines, declared)`` — the CVL ``methods`` block and the names in it.
 
@@ -497,7 +595,7 @@ def _methods_block(
     getters = [ep for ep in entry_points if ep.mutability in ("view", "pure")]
     if not getters:
         return [], set()
-    env_readers = env_reading_functions(source_text)
+    env_readers = env_reading_functions(env_text or source_text)
     lines = ["methods {"]
     declared: set[str] = set()
     dropped = 0
@@ -529,9 +627,10 @@ def _methods_block(
             notes.append("confirm return type")
         if not envfree:
             notes.append(
-                "NOT envfree: the body reads block/msg/tx, and "
-                "envfreeFuncsStaticCheck aborts the prover before any rule "
-                "runs. Rules calling it take an env argument")
+                "NOT envfree: it reads block/msg/tx, in its own body or "
+                "through a callee, and envfreeFuncsStaticCheck aborts the "
+                "prover before any rule runs. Rules calling it take an env "
+                "argument")
         elif ep.mutability == "view" and not source_text:
             # No body to read, so this is the old optimistic guess and it is
             # labelled as one. A `pure` getter needs no caveat: the compiler
@@ -558,6 +657,7 @@ def generate_cvl_spec(
     entry_points: list[EntryPoint] | None = None,
     source_text: str = "",
     verdicts: P4Verdicts | None = None,
+    inherited_text: str = "",
 ) -> str:
     """Emit a ``<Contract>.spec`` CVL scaffold from the discovered invariants.
 
@@ -588,7 +688,14 @@ def generate_cvl_spec(
         "// OUT. Do not 'complete' one with a tautology: the prover discharges it",
         "// and reports a PASS, which counts an unwritten property as proven.",
     ]
-    methods, declared_names = _methods_block(eps, enums, source_text)
+    # `envfree` is decided over the target's body PLUS its inherited bodies:
+    # the call that reaches `block.timestamp` is routinely an inherited one
+    # (`previewStartExit` -> `convertToAssets` -> `totalAssets`), and a
+    # name-keyed call graph cannot follow it if the callee's text is absent.
+    # Only the env analysis sees the wider text; entry points, enums and the
+    # public-state getters stay derived from the verified file alone. (#3801)
+    env_text = f"{source_text}\n{inherited_text}" if inherited_text else source_text
+    methods, declared_names = _methods_block(eps, enums, source_text, env_text)
     if methods:
         lines.append("")
         lines += methods
@@ -596,11 +703,16 @@ def generate_cvl_spec(
     # Every name the spec itself declares. A rule may reference these and the
     # CVL builtins, and nothing else (#3428) — and a getter DROPPED for an
     # un-nameable type is not declared, so it is correctly absent here (#3600).
+    # The methods block withheld `envfree` from these; an invariant body cannot
+    # call them at all. Same source of truth `_methods_block` used, so the two
+    # halves of the file cannot contradict each other. (#3697)
+    non_envfree = declared_names & set(env_reading_functions(env_text))
     seen: set[str] = set()
     encoded = 0
     for inv in invariants:
         lines.append("")
-        block, is_encoded = _spec_block(inv, seen, declared_names, verdicts)
+        block, is_encoded = _spec_block(
+            inv, seen, declared_names, verdicts, non_envfree)
         lines += block
         encoded += int(is_encoded)
     lines.append("")
@@ -617,28 +729,101 @@ def generate_cvl_spec(
 #: mistake written differently.
 _VACUOUS_BODY = re.compile(
     r"\bassert\s+(?:true|!\s*false|1\s*==\s*1|0\s*==\s*0)\s*(?:,[^;]*)?;")
-_RULE_HEAD = re.compile(r"^\s*rule\s+(\w+)\s*\(", re.MULTILINE)
+#: `rule` AND `invariant`. The filter used to match only `rule`, which put every
+#: CVL `invariant` block outside it entirely -- and an invariant is the shape
+#: this generator emits for a discovered property, so the one construct it
+#: produces most was the one construct never checked for vacuity. (#3698)
+_SPEC_HEAD = re.compile(
+    r"^[ \t]*(?P<kind>rule|invariant)\s+(?P<name>\w+)\s*\(", re.MULTILINE)
+#: A comparison that holds for every value of an unsigned operand, so it decides
+#: nothing. `x >= 0` on a `uint256` is the natural (wrong) lowering of every
+#: "must not revert" liveness property: the author means "the CALL completes",
+#: and what reaches the prover is a type-level tautology it discharges as a PASS.
+_UNSIGNED_TAUTOLOGY = re.compile(
+    r"""^(?:
+          .+?\s*>=\s*0
+        | 0\s*<=\s*.+
+        | .+?\s*<=\s*max_uint(?:8|16|32|64|128|256)?
+        | max_uint(?:8|16|32|64|128|256)?\s*>=\s*.+
+        | .+?\s*<\s*2\s*(?:\^|\*\*)\s*256
+    )$""",
+    re.VERBOSE,
+)
+#: Splits a compound property. A conjunct that is vacuous does not make the whole
+#: property vacuous, so anything with one of these is left alone.
+_COMPOUND_RE = re.compile(r"&&|\|\||<=>|=>")
+
+
+def _is_type_tautology(expr: str) -> bool:
+    """True when *expr* is a comparison no unsigned value can fail. (#3698)
+
+    Deliberately narrow. ``mathint`` is excluded because a mathint really can be
+    negative, so ``to_mathint(a) - to_mathint(b) >= 0`` is a genuine no-underflow
+    property rather than a tautology -- and flagging it would discard real work.
+    That does mean ``to_mathint(x) >= 0`` on an unsigned ``x`` is missed; without
+    the operand's type this is the honest cut.
+    """
+    e = " ".join(expr.split()).strip()
+    while e.startswith("(") and e.endswith(")"):
+        e = e[1:-1].strip()
+    if not e or "mathint" in e or _COMPOUND_RE.search(e):
+        return False
+    return bool(_UNSIGNED_TAUTOLOGY.match(e))
+
+
+def _assert_expression(stmt: str) -> str:
+    """The asserted expression in an ``assert <expr>[, "msg"];`` statement."""
+    body = re.sub(r"^\s*assert\b", "", stmt).strip().rstrip(";").strip()
+    # A trailing `, "message"` is the reporting label, not part of the property.
+    return re.sub(r',\s*"(?:[^"\\]|\\.)*"\s*$', "", body).strip()
+
+
+def _invariant_expression(text: str, after: int) -> str:
+    """The body of the ``invariant`` block whose ``(`` closed at *after*.
+
+    ``invariant NAME(args)\\n    <expr>;`` -- the parameter list is skipped by
+    paren depth, then the expression runs to the terminating ``;`` (a
+    ``{ preserved ... }`` clause can only follow that ``;``).
+    """
+    depth, i = 1, after
+    while i < len(text) and depth:
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+        i += 1
+    end = text.find(";", i)
+    return text[i:end if end >= 0 else len(text)].strip()
 
 
 def vacuous_rule_names(spec_path: Path) -> set[str]:
-    """Rules in *spec_path* whose body can only pass.
+    """Rules and invariants in *spec_path* whose body can only pass.
 
     Read back from the spec that was actually verified rather than from the
     invariant list, so a hand-edited or stale spec is caught too. A rule is
-    vacuous when every assertion in its body is a tautology. (#3313)
+    vacuous when every assertion in its body is a tautology (#3313); an
+    ``invariant`` is vacuous when its expression is one (#3698).
     """
     try:
         text = spec_path.read_text(errors="replace")
     except OSError:
         return set()
     names: set[str] = set()
-    heads = list(_RULE_HEAD.finditer(text))
+    heads = list(_SPEC_HEAD.finditer(text))
     for i, m in enumerate(heads):
         end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        if m.group("kind") == "invariant":
+            expr = _invariant_expression(text[:end], m.end())
+            if expr and _is_type_tautology(expr):
+                names.add(m.group("name"))
+            continue
         body = text[m.end():end]
         asserts = re.findall(r"\bassert\b[^;]*;", body)
-        if asserts and all(_VACUOUS_BODY.search(a) for a in asserts):
-            names.add(m.group(1))
+        if asserts and all(
+            _VACUOUS_BODY.search(a) or _is_type_tautology(_assert_expression(a))
+            for a in asserts
+        ):
+            names.add(m.group("name"))
     return names
 
 
@@ -939,10 +1124,27 @@ def _certora_packages(repo: Path) -> list[str]:
     contracts import. A conf listing all of them is unusable and states
     dependencies that are not real. Paths are repo-relative so the conf stays
     portable. (#3313)
+
+    Resolved through :func:`project_remappings`, the shared selector, NOT
+    through ``_dependency_remappings`` alone. The narrow reader sees only what
+    *this* directory declares — its ``foundry.toml`` key, its
+    ``remappings.txt``, its top-level ``node_modules`` / ``lib`` — so a mapping
+    a DEPENDENCY declares and ``forge`` composes against the parent path is
+    invisible to it (``@uniswap/v4-core/=lib/v4-periphery/lib/v4-core/``, which
+    exists only because ``lib/v4-periphery/remappings.txt`` says
+    ``@uniswap/v4-core/=lib/v4-core/``). An imported prefix with no entry here
+    is simply absent from the conf, and certoraRun falls back to its own
+    ``package.json``/``remappings.txt`` discovery — which is the discovery
+    #3313 wrote this function to REPLACE — and aborts in build-config
+    resolution, so no rule reaches a solver and the row reads as "the prover
+    found nothing". ``project_remappings`` is a strict superset (it unions
+    ``forge remappings`` over the same reader), and it is the selector the p3
+    wrappers and ``smtchecker.gather_remappings`` were consolidated onto for
+    this exact failure. (#3849)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-        _dependency_remappings,
+        project_remappings,
     )
 
     root = Path(repo).resolve()
@@ -956,12 +1158,18 @@ def _certora_packages(repo: Path) -> list[str]:
 
     out: list[str] = []
     seen: set[str] = set()
-    for entry in _dependency_remappings(root):
+    for entry in project_remappings(root):
         prefix, _, target = entry.partition("=")
         prefix = prefix.rstrip("/")
         if not prefix or not target or prefix in seen:
             continue
         if prefix not in imported:
+            continue
+        # `project_remappings` reports what the project COMPILES under, and
+        # `forge remappings` will happily name a directory that is not checked
+        # out. The narrow reader filtered those; certoraRun errors on a
+        # `packages` entry whose path is absent, so keep filtering them.
+        if not Path(target.rstrip("/")).exists():
             continue
         seen.add(prefix)
         path = Path(target.rstrip("/"))
@@ -1008,6 +1216,84 @@ _RULE_RE = re.compile(
     rf"(?P<status>{_STATUS_ALT})\b",
     re.IGNORECASE)
 
+#: certoraRun's end-of-run violation report, which is where a run that found
+#: violations names them. The header is followed by one block per violated
+#: property.
+_VIOLATION_REPORT_RE = re.compile(r"Prover found violations", re.IGNORECASE)
+#: A verdict block inside that report: `[rule] NAME:` on a line of its own.
+#: A plain CVL *rule* prints its verdict on one line, but an *invariant* prints
+#: `[rule] NAME:` and then one indented `[func] <signature>` line per violating
+#: method — a MULTI-line shape none of the three single-line matchers above can
+#: see, because each of them needs the status token on the same line and this
+#: shape has no status token at all. So every invariant verdict was dropped, and
+#: a run whose console said "ERROR: Prover found violations: [rule] INV_044:"
+#: was recorded as "emitted no rule verdicts ... UNDECIDED". That is
+#: self-defeating for this tool in particular: `generate_cvl_spec` emits its
+#: properties as `invariant NAME()`, so the generator produces exactly the
+#: output shape the parser could not read and the tool could never report a
+#: verdict on its own specs. (#3860)
+_RULE_BLOCK_RE = re.compile(
+    rf"^\s*\[rule\]\s+(?P<name>[A-Za-z_]\w*)\s*:?\s*"
+    rf"(?P<status>{_STATUS_ALT})?\s*$",
+    re.IGNORECASE)
+#: One violating method under a `[rule]` block, always indented under it.
+_FUNC_LINE_RE = re.compile(r"^\s+\[func\]\s*(?P<sig>\S.*?)\s*$")
+
+
+def _parse_violation_report(text: str) -> list[dict]:
+    """Rules named under certoraRun's "Prover found violations" report. (#3860)
+
+    Returns ``[{"name", "counterexample"}]`` in the order printed. Only the
+    region that starts at the header is read, and the region ends at the first
+    line that is neither a `[rule]` block nor an indented `[func]` line (in
+    practice the `report url:` line) — so the header's own claim, "these are
+    violations", is what licenses the verdict. Scoping it that way is why no
+    PASS can be manufactured here: this parser can only ever ADD violations.
+
+    A block with no `[func]` lines under it stays a violation rather than being
+    reclassified as undecided. The `[func]` lines are the per-method breakdown
+    an invariant gets, not the verdict; a plain rule is violated with no method
+    listed. Dropping such a block would turn a stated violation into silence,
+    which is the failure this whole function exists to undo.
+    """
+    out: list[dict] = []
+    methods: dict[str, list[str]] = {}
+    order: list[str] = []
+    in_report = False
+    current = ""
+    for line in (text or "").splitlines():
+        if not in_report:
+            if _VIOLATION_REPORT_RE.search(line):
+                in_report = True
+            continue
+        if not line.strip():
+            # The header is followed by a blank line, and blank lines separate
+            # nothing else in the report, so they do not end it.
+            continue
+        m = _RULE_BLOCK_RE.match(line)
+        if m:
+            current = m.group("name")
+            if current not in methods:
+                methods[current] = []
+                order.append(current)
+            continue
+        f = _FUNC_LINE_RE.match(line)
+        if f and current:
+            methods[current].append(f.group("sig"))
+            continue
+        # Anything else (the `report url:` line, a trailing summary) is past the
+        # end of the report.
+        in_report = False
+        current = ""
+    for name in order:
+        sigs = methods[name]
+        counterexample = (
+            f"violating methods: {', '.join(sigs)}" if sigs
+            else "reported under \"Prover found violations\" with no "
+                 "violating method listed")
+        out.append({"name": name, "counterexample": counterexample})
+    return out
+
 
 def parse_certora_output(
     text: str, known_rules: set[str] | frozenset[str] | None = None,
@@ -1016,8 +1302,10 @@ def parse_certora_output(
 
     Returns ``{"proven": [...names], "violations": [{"name", "counterexample"}],
     "inconclusive": [{"name", "verdict"}]}``. Several console shapes are
-    tolerated (``name: SUCCESS``, ``[VIOLATED] name``, ``rule name VIOLATED``);
-    the first status seen for a name wins.
+    tolerated (``name: SUCCESS``, ``[VIOLATED] name``, ``rule name VIOLATED``,
+    and the multi-line ``Prover found violations`` report); the first status
+    seen for a name wins, with that report read first because it is the run's
+    final verdict rather than a progress line. (#3860)
 
     *known_rules*, when given, is the set of rule/invariant names the generated
     spec actually declares. ``_KV_RE`` matches ANY ``identifier: STATUS`` line
@@ -1031,6 +1319,17 @@ def parse_certora_output(
     violations: list[dict] = []
     inconclusive: list[dict] = []
     seen: set[str] = set()
+    # The multi-line "Prover found violations" report is read FIRST, and its
+    # names are added to `seen`, so a per-method `SUCCESS` printed earlier in
+    # the progress stream cannot outrank the run's final verdict on that
+    # property. An invariant that passes on 14 methods and fails on 2 IS
+    # violated. (#3860)
+    for block in _parse_violation_report(text):
+        name = block["name"]
+        if name in seen or (known_rules and name not in known_rules):
+            continue
+        seen.add(name)
+        violations.append(block)
     for line in text.splitlines():
         m = _KV_RE.match(line) or _BRACKET_RE.search(line) or _RULE_RE.search(line)
         if not m:
@@ -1249,14 +1548,26 @@ def write_certora_scaffold(
     """
     import json
 
+    from audit_core.phases.p5_dynamic_analysis.scribble_instrument import (
+        inherited_source_text,
+    )
+
     repo = Path(repo)
     spec_rel = f"{_SPEC_REL_DIR}/{contract}.spec"
     conf_rel = f"{_CONF_REL_DIR}/{contract}.conf"
     (repo / _SPEC_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / _CONF_REL_DIR).mkdir(parents=True, exist_ok=True)
+    # The bases' bodies, for the envfree call-graph fixpoint only. An inherited
+    # callee is where the env read usually hides on a 4626-style vault. (#3801)
+    inherited = ""
+    if source_rel:
+        try:
+            inherited = inherited_source_text(repo, source_rel, contract)
+        except OSError:
+            inherited = ""
     (repo / spec_rel).write_text(
         generate_cvl_spec(invariants, contract, entry_points, source_text,
-                          verdicts))
+                          verdicts, inherited_text=inherited))
     # Resolve once here so the conf and `confNotes` below describe the SAME
     # compiler. The note used to be computed from the raw fingerprint version
     # while the conf carried the resolved one, so once the two could differ the
@@ -1504,22 +1815,74 @@ def run_certora(
         # both, printing nothing useful. We already write an explicit `packages`
         # into the conf, but that does not stop it re-reading those files, so
         # name the conflict rather than leaving a silent zero. (#3312)
+        #
+        # That cause was then asserted as FACT without ever reading `out`.
+        # `_conflicting_package_keys` inspects only file contents, so it fires
+        # on nearly every Hardhat+Foundry repo, and it claimed a remappings
+        # collision on a run whose console said, in as many words, "Contract
+        # IGmxV2Facet has no bytecode … the contract is abstract". A wrong
+        # explanation is worse than none: it sent the phase-5 follow-up chasing
+        # remappings and hid the real selector defect behind it. Read the
+        # console the tool itself saved FIRST, and demote the static guess to a
+        # candidate whenever the console named nothing. (#3737)
+        diagnostic = _console_diagnostic(out)
         clash = _conflicting_package_keys(repo)
-        cause = (
-            f"the same package key(s) appear in both package.json and "
-            f"remappings.txt ({', '.join(clash[:5])}), which certoraRun rejects "
-            f"while merging them. Run the prover from a workspace that carries "
-            f"only one of the two"
-            if clash else
-            "certoraRun exited before producing verdicts; the console output is "
-            "the only diagnostic"
-        )
+        if diagnostic:
+            cause = f'certoraRun reported: "{diagnostic}"'
+        elif clash:
+            cause = (
+                f"the console output names no cause; a likely candidate is that "
+                f"the same package key(s) appear in both package.json and "
+                f"remappings.txt ({', '.join(clash[:5])}), which certoraRun "
+                f"rejects while merging them. Run the prover from a workspace "
+                f"that carries only one of the two"
+            )
+        else:
+            cause = (
+                "certoraRun exited before producing verdicts; the console output "
+                "is the only diagnostic"
+            )
         result["skippedReason"] = (
             f"certoraRun exited {proc.returncode} and emitted no rule verdicts, "
             f"so NO property was decided: this is UNDECIDED, not verified. "
             f"{cause}{saved}"
         )
     return result
+
+
+#: Console lines that carry no diagnosis: certora-cli's own upgrade nag (and its
+#: two continuation lines), log-level prefixes, and the per-file compile
+#: progress. What survives the filter is what certoraRun had to say about the
+#: failure. (#3737)
+_CONSOLE_NOISE_RE = re.compile(
+    r"^\s*(?:WARNING|INFO|DEBUG|NOTE)\b"
+    r"|^\s*(?:or|pip3?\s+install)\b"
+    r"|^\s*Compiling\b",
+    re.IGNORECASE,
+)
+#: Cap on the quoted excerpt. A `skippedReason` is read in an artefact summary,
+#: so the whole console log cannot go in it.
+_CONSOLE_DIAGNOSTIC_CHARS = 400
+
+
+def _console_diagnostic(out: str) -> str:
+    """The tail of *out* with progress and warning noise removed. (#3737)
+
+    certoraRun does not prefix its fatal messages with `Error:` — the abstract
+    contract abort is a bare three-line sentence — so this keeps whatever is
+    left after the known-uninformative lines rather than matching a list of
+    error shapes it would have to be taught one failure at a time.
+    """
+    kept = [
+        ln.strip() for ln in (out or "").splitlines()
+        if ln.strip() and not _CONSOLE_NOISE_RE.search(ln)
+    ]
+    if not kept:
+        return ""
+    text = " ".join(kept[-6:])
+    if len(text) > _CONSOLE_DIAGNOSTIC_CHARS:
+        text = text[:_CONSOLE_DIAGNOSTIC_CHARS].rstrip() + "..."
+    return text
 
 
 #: Dependency-manifest keys a Certora run merges. certoraRun reads *both* the

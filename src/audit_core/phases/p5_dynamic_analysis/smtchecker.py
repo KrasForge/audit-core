@@ -738,10 +738,26 @@ def gather_remappings(repo: Path) -> list[str]:
     a compile error rather than as "the remapping search looked in one place".
     :func:`source_roots` already knows where the real projects are (#3341), so
     reuse it and ask each project directory as well. (#3313)
+
+    Each root is asked through :func:`project_remappings`, the shared selector,
+    NOT through ``_dependency_remappings`` alone. The narrow reader sees only
+    what *this* directory declares — its ``foundry.toml`` key, its
+    ``remappings.txt``, its top-level ``node_modules`` / ``lib`` — and a
+    dependency's own ``remappings.txt`` is none of those. Arcadia's
+    ``accounts-v2`` resolves ``@uniswap/v4-core/`` to
+    ``lib/v4-periphery/lib/v4-core/``, a mapping that exists only because
+    ``lib/v4-periphery/remappings.txt`` says ``@uniswap/v4-core/=lib/v4-core/``
+    and forge composes it against the parent path; no scan of this project's
+    own ``lib/`` can produce it. Handed the short list, solc reported ``Source
+    "@uniswap/v4-core/src/types/PoolKey.sol" not found ... Searched the
+    following locations: ""`` and SMTChecker discharged nothing on 137 of 155
+    files. ``project_remappings`` is a strict superset (it unions
+    ``forge remappings`` over the same reader), and it is the same selector the
+    p3 wrappers were consolidated onto for this exact failure. (#3849)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import source_roots
     from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-        _dependency_remappings,
+        project_remappings,
     )
 
     out: list[str] = []
@@ -750,7 +766,7 @@ def gather_remappings(repo: Path) -> list[str]:
     for root in roots:
         if not root.is_dir():
             continue
-        for entry in _dependency_remappings(root):
+        for entry in project_remappings(root):
             if entry not in seen:
                 seen.add(entry)
                 out.append(entry)
@@ -997,14 +1013,21 @@ def _run_solc(
     deliberately **not** passed: it re-roots resolution and reintroduces the
     not-found errors on both 0.8.7 and 0.8.30. (#3313)
     """
-    return subprocess.run(
-        [solc, "--standard-json", "--allow-paths", str(cwd)],
-        cwd=cwd,
-        input=stdin,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+    from audit_core.build_roots import compiler_allowed_paths
+    from audit_core.runner import run
+
+    try:
+        remappings = json.loads(stdin).get("settings", {}).get("remappings", [])
+    except (ValueError, AttributeError):
+        remappings = []
+    allowed = compiler_allowed_paths(cwd, remappings)
+    proc = run(
+        [solc, "--standard-json", "--allow-paths", ",".join(map(str, allowed))],
+        cwd=cwd, timeout=timeout, input_text=stdin, memory_mb=2048,
     )
+    if proc.returncode == 124:
+        raise subprocess.TimeoutExpired(proc.args, timeout, proc.stdout, proc.stderr)
+    return proc
 
 
 def _to_violations(findings: list[dict]) -> list[dict]:
@@ -1766,7 +1789,9 @@ def fold_into_static_analysis(existing: dict | None, result: dict) -> dict:
     from audit_core.phases.p3_automated_triage._sa_merge import merge_into
 
     incoming = StaticAnalysis(runs=[build_run(result)]).to_dict()
-    return merge_into(existing, incoming)
+    # Named, so this fold dates its own row and the rows it does not touch are
+    # marked carried-forward against a producer a reader can identify. (#3742)
+    return merge_into(existing, incoming, producer="smtcheck")
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

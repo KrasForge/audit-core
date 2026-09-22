@@ -360,3 +360,100 @@ contract Manager {
     def test_the_prefix_is_stripped_from_the_description(self):
         cands = from_regression_properties(self._findings(1), self.SRC)
         assert not cands[0].description.startswith("Regression net for")
+
+
+class TestP2StatementKeyedRecordsReachConsolidation:
+    """A p2 record naming its property `statement` is read, not dropped (#3758).
+
+    `description` is the canonical stored name, but `statement` is the alias p2's
+    own authoring API accepts: `invariant_expressions._insert_record` reads
+    ``fields["statement"] or fields["description"]`` and rejects a payload with
+    "a new invariant needs a statement (statement/description)", and
+    `invariant_harness` already reads ``description or property or statement``.
+    This reader required `description`, so an artefact written in the shape the
+    framework asks for contributed nothing and did not even appear in
+    `bySource`.
+
+    Measured on the DeltaPrime run: 57 p2 invariants, 55 carrying an expression
+    hand-authored through prepare -> author -> apply, consolidated as 0.
+    `invariant_suite` then encoded 1 of 126 and every harness was a scaffold.
+    """
+
+    #: Category-grouped, `statement`-keyed, in the two shapes the p2 skill
+    #: documents: a predicate and a `;`-separated scenario.
+    P2_STATEMENT = {
+        "accounting": [
+            {"id": "INV-SOL-01", "statement": "Health ratio is weighted value over debt.",
+             "expression": "T(t).ratio() == T(t).value() * 1e18 / T(t).debt()",
+             "shape": "predicate", "derivedFrom": "SolvencyFacetProd.sol:950"},
+            {"id": "INV-SOL-02", "statement": "A deposit raises total by the amount.",
+             "expression": "uint256 b = T(t).total(); T(t).dep(5); assertEq(T(t).total(), b + 5);",
+             "shape": "scenario"},
+        ],
+        "authorization": [
+            {"id": "INV-AUTH-01", "statement": "Only the owner may pause.",
+             "expression": "T(t).owner() == msg.sender"},
+        ],
+        "lifecycle": [], "economic": [],
+    }
+
+    def test_n_expression_carrying_records_contribute_n_candidates(self):
+        got = from_p2_invariants(self.P2_STATEMENT)
+        assert len(got) == 3
+        assert all(c.expression for c in got)
+        assert {c.source_id for c in got} == {
+            "INV-SOL-01", "INV-SOL-02", "INV-AUTH-01"}
+
+    def test_the_statement_becomes_the_description(self):
+        got = from_p2_invariants(self.P2_STATEMENT)
+        assert got[0].description == "Health ratio is weighted value over debt."
+
+    def test_provenance_stays_p2_and_source_derived(self):
+        # Distinct from p4's `hand-recorded` and p6's `proven-violable`: these
+        # are design-stated properties derived from the source, and the tier is
+        # what the ranking and the notes text key off.
+        got = from_p2_invariants(self.P2_STATEMENT)
+        assert {c.evidence for c in got} == {"source-derived"}
+        assert {c.artifact for c in got} == {"p2_threat_modeling/invariants.json"}
+
+    def test_they_survive_the_full_build_and_are_counted_by_source(self):
+        art = build({"invariants": self.P2_STATEMENT})
+        assert art.bySource["p2_threat_modeling/invariants.json"] == 3
+        assert art.coverage["total"] == 3
+        assert art.coverage["machineCheckableClaimed"] == 3
+
+    def test_empty_expressions_arrive_as_untested_rather_than_dropped(self):
+        # The half that matters most to an auditor: a property stated with no
+        # expression is a CLOSABLE gap, and dropping it under-reports the gap
+        # instead of closing it.
+        no_expr = {
+            "accounting": [{"id": "INV-X-01", "statement": "Fees never exceed 100%.",
+                            "expression": ""}],
+            "authorization": [{"id": "INV-X-02", "statement": "Roles are disjoint."}],
+        }
+        art = build({"invariants": no_expr})
+        assert art.bySource["p2_threat_modeling/invariants.json"] == 2
+        assert art.coverage["total"] == 2
+        assert art.coverage["machineCheckableClaimed"] == 0
+        assert art.coverage["descriptiveOnly"] == 2
+
+    def test_description_still_wins_and_dedups_against_the_other_sources(self):
+        # `description` is the canonical name, so a record carrying both keeps
+        # it; and a p2 statement restating a p4 hand-recorded property merges
+        # into one entry with two sources rather than double-counting.
+        both = {"accounting": [
+            {"id": "b-1", "description": "canonical", "statement": "alias"}]}
+        assert from_p2_invariants(both)[0].description == "canonical"
+
+        art = build({
+            "invariants": {"accounting": [
+                {"id": "p2-1", "statement": "Per-market solvency must hold",
+                 "category": "accounting", "expression": "T(t).solvent()"}]},
+            "untested_invariants": P4,
+        })
+        assert art.coverage["total"] == 1
+        assert art.invariants[0].sourceCount == 2
+        # The better-evidenced tier wins the merged entry, and the p2
+        # expression is what makes it encodable.
+        assert art.invariants[0].evidence == "hand-recorded"
+        assert art.invariants[0].expression == "T(t).solvent()"

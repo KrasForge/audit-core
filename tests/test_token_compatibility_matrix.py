@@ -245,3 +245,63 @@ class TestValueMovementClassifier:
         m = _value_movement("LibAsset.transferFromERC20(t, msg.sender, address(this), a);")
         assert m.pulls_in is True
         assert m.indirect == ("LibAsset.transferFromERC20",)
+
+
+class TestMixedRawAndWrappedTransfer:
+    """A body holding both a raw and a SafeERC20 transfer is not safe. (#3707)
+
+    The `noReturnTransfer` verdict was decided by "does a safe wrapper appear
+    anywhere in this body", checked before the raw-transfer arm, so the
+    `if (useTransfer) token.transfer(...) else token.safeTransfer(...)` two-way
+    branch scored `safe` on the wrapper in the else arm while the taken arm
+    discarded the boolean. Whitechain Bridge's `_executeTokenTransfer` /
+    `_executeTokenTransferFrom` are that shape, and every caller defers the whole
+    dimension to them, so the raw arm read as clean through the indirection.
+    """
+
+    BRANCHED = """
+    contract Bridge {
+      function _executeTokenTransfer(bool useTransfer, bytes32 t, address to, uint256 amount) private {
+        if (useTransfer) {
+          IERC20Upgradeable(address(uint160(uint256(t)))).transfer({ to: to, amount: amount });
+        } else {
+          IERC20Upgradeable(address(uint160(uint256(t)))).safeTransfer({ to: to, value: amount });
+        }
+      }
+
+      function _executeTokenTransferFrom(bool useTransfer, bytes32 t, address from, address to, uint256 amount) private {
+        if (useTransfer) {
+          IERC20Upgradeable(address(uint160(uint256(t)))).transferFrom({ from: from, to: to, amount: amount });
+        } else {
+          IERC20Upgradeable(address(uint160(uint256(t)))).safeTransferFrom({ from: from, to: to, value: amount });
+        }
+      }
+
+      function payOut(address t, address to, uint256 amount) external {
+        IERC20(t).safeTransfer(to, amount);
+      }
+    }
+    """
+
+    def _rows(self) -> dict:
+        return {e.function: e for e in _scan_token_compatibility(self.BRANCHED, "Bridge.sol")}
+
+    def test_raw_arm_decides_the_verdict(self) -> None:
+        rows = self._rows()
+        for name in ("_executeTokenTransfer", "_executeTokenTransferFrom"):
+            check = rows[name].noReturnTransfer
+            assert check.status == "unsafe", name
+            assert check.safe is False, name
+            assert "raw" in check.pattern, name
+
+    def test_wrapper_only_function_stays_safe(self) -> None:
+        """The fix must not turn every `safeTransfer` into a finding."""
+        check = self._rows()["payOut"].noReturnTransfer
+        assert check.status == "safe"
+        assert check.safe is True
+
+    def test_counts_follow_the_verdicts(self) -> None:
+        entries = _scan_token_compatibility(self.BRANCHED, "Bridge.sol")
+        summary = _token_compat_summary(entries)
+        assert summary["unsafeCounts"]["noReturnTransfer"] == 2
+        assert summary["safeCounts"]["noReturnTransfer"] == 1

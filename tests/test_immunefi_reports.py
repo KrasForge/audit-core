@@ -104,9 +104,9 @@ class TestReportStructure:
         assert md.count("Only source.") == 2  # Brief/Intro + Details
 
     def test_brief_and_details_differ_for_a_multi_sentence_paragraph(self):
-        """The reported bug: a description written as one multi-sentence
-        paragraph must not render Brief/Intro and Details byte-identical — the
-        Brief is the lead sentence, the Details the whole thing."""
+        """A description written as one multi-sentence paragraph must not render
+        Brief/Intro and Details with the lead sentence repeated — the Brief is
+        the lead sentence, and Details opens on the SECOND sentence. (#3342)"""
         desc = ("The fee weights are unconstrained. Nothing checks they sum to "
                 "100. The reconciliation is commented out.")
         md = immunefi_report(_bad(description=desc))
@@ -114,7 +114,10 @@ class TestReportStructure:
         details = md.split("### Details")[1].split("## Impact")[0]
         assert "The fee weights are unconstrained." in brief
         assert "Nothing checks they sum to 100." not in brief  # only the lead sentence
-        assert desc in details                                 # Details is the whole thing
+        # Details no longer restates the lead sentence; it opens on the second.
+        assert "The fee weights are unconstrained." not in details
+        assert "Nothing checks they sum to 100." in details
+        assert "The reconciliation is commented out." in details
         assert brief.strip() != details.strip()                # not identical
 
     def test_root_cause_appended_when_it_adds_information(self):
@@ -152,17 +155,43 @@ class TestReportStructure:
         for para in ("First para.", "Second para.", "Third para."):
             assert section.count(para) == 1, f"{para!r} rendered more than once"
 
-    def test_single_paragraph_details_stays_self_contained(self):
-        """The single-paragraph case is deliberately NOT de-duplicated.
+    def test_single_paragraph_details_drops_the_repeated_lead_sentence(self):
+        """The single-paragraph case is de-duplicated too. (#3342)
 
-        There the Brief is one lead *sentence*; dropping it would start Details
-        mid-thought to save a sentence. Self-containment is worth more. (#3342)
+        `_brief_intro` lifts the lead SENTENCE, and Details used to re-render the
+        whole paragraph, so the same opening sentence printed twice at the head
+        of every finding written as one paragraph. The principal ruled that a
+        defect: Details now opens on the SECOND sentence, and the lead sentence
+        appears once, in the Brief.
         """
         desc = ("The fee weights are unconstrained. Nothing checks they sum to "
                 "100. The reconciliation is commented out.")
         md = immunefi_report(_bad(description=desc))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
         details = md.split("### Details")[1].split("## Impact")[0]
-        assert desc in details
+        assert "The fee weights are unconstrained." in brief
+        # The Brief's lead sentence is NOT restated at the head of Details.
+        assert not details.strip().startswith("The fee weights are unconstrained.")
+        assert "The fee weights are unconstrained." not in details
+        # Details opens on the second sentence and keeps the rest.
+        assert details.strip().startswith("Nothing checks they sum to 100.")
+        assert "The reconciliation is commented out." in details
+        # The lead sentence renders exactly once across the two sections.
+        assert (brief + details).count("The fee weights are unconstrained.") == 1
+
+    def test_genuine_one_sentence_description_still_coincides(self):
+        """The sole exception: a description that IS one sentence. (#3342)
+
+        Stripping the Brief leaves nothing, so Details keeps the whole sentence
+        and coincides with its Brief — there is nothing shorter to say, and the
+        section must stay self-contained.
+        """
+        md = immunefi_report(_bad(
+            description="The single deposit path has no reentrancy guard."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert "The single deposit path has no reentrancy guard." in brief
+        assert "The single deposit path has no reentrancy guard." in details
 
     def test_root_cause_narrative_is_also_de_duplicated(self):
         """The narrative reaches Details via rootCause just as often. (#3342)"""

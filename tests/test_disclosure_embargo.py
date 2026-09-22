@@ -259,6 +259,67 @@ def test_engagement_deployed_signal_is_not_manufactured():
         assert res["embargoes"][0]["track"] == "embargoed", scope
 
 
+def test_discovered_deployment_set_reaches_private_live():
+    # #3703, the other artifact that answers the same question. `scope.chains[]`
+    # is a hand-declared intake field: no p0 producer fills it in, so on a
+    # bounty where p0 read the addresses out of the repo's own deployments/*.json
+    # it stays `[]` while `deployment-set.json` holds hundreds of live mainnet
+    # instances. Consulting only scope put every finding of a live, fund-holding
+    # lending protocol (DeltaPrime, Avalanche + Arbitrum) on the `coordinated`
+    # track with no safe-harbor citation.
+    triaged = {"findings": [
+        {"id": "CAND-077", "severity": "High"},
+        {"id": "CAND-112", "severity": "Medium"},
+    ]}
+    terms = {"disclosure": {"policy": "coordinated"},
+             "safeHarbor": {"exists": True, "reference": "HackenProof terms"}}
+    scope = {"chains": []}  # nothing ever populated it
+    deployment_set = {"chains": [
+        {"name": "avalanche", "chainId": 43114, "instances": [
+            {"address": "0x9f0798af8edb4b91301e6716948ae813db31fb95",
+             "chain": "avalanche", "source": "deployments-json",
+             "label": "AssetsExposureController"},
+        ]},
+    ]}
+    res = run_disclosure_embargo(
+        triaged, terms, scope=scope, deployment_set=deployment_set)
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    assert by_id["CAND-077"]["track"] == "private-live"
+    assert by_id["CAND-077"]["safeHarbor"] == "HackenProof terms"
+    assert by_id["CAND-112"]["track"] == "private-live"
+    assert "private-live" in res["notes"]
+
+
+def test_deployment_set_signal_is_not_manufactured():
+    # …and the same guard the scope path carries: an absent, empty or
+    # LOCAL-ONLY deployment set decides nothing, so a pre-deployment source
+    # review is not forced onto the live track by a hardhat localhost run.
+    # `deployment_enumeration` leaves chainId at 0 for any name the chain
+    # registry cannot resolve (localhost, *_devnet, *_alpha, by-factory).
+    triaged = {"findings": [{"id": "C-01", "severity": "Critical"}]}
+    terms = {"disclosure": {"policy": "coordinated", "embargoDays": 90}}
+    live = "0x9f0798af8edb4b91301e6716948ae813db31fb95"
+    for dset in (
+        None,
+        {},
+        {"chains": []},
+        {"chains": [{"name": "avalanche", "chainId": 43114, "instances": []}]},
+        # A real chain, but only placeholder addresses on it.
+        {"chains": [{"name": "avalanche", "chainId": 43114, "instances": [
+            {"address": ""}, {"address": "0x" + "0" * 40}, {"address": "n/a"}]}]},
+        # Real addresses, but no chain the registry could resolve.
+        {"chains": [{"name": "localhost", "chainId": 0,
+                     "instances": [{"address": live}]}]},
+        {"chains": [{"name": "avalanche_alpha", "chainId": 0,
+                     "instances": [{"address": live}]}]},
+        {"chains": [{"name": "by-factory", "chainId": 0,
+                     "instances": [{"address": live}]}]},
+    ):
+        res = run_disclosure_embargo(
+            triaged, terms, scope={"chains": []}, deployment_set=dset)
+        assert res["embargoes"][0]["track"] == "embargoed", dset
+
+
 def test_explicit_scope_deployed_flag_reaches_private_live():
     # A scope may also say it outright, incl. a non-EVM pack target whose
     # instances are not 0x-addresses.

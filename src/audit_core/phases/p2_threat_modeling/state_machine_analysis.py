@@ -36,6 +36,7 @@ from audit_core.models import (
     StateMachineTransition,
 )
 from audit_core.runner import log, save_raw
+from audit_core.sol_scope import claimed_segments, excluded_segment
 
 PHASE = "2.11"
 
@@ -65,22 +66,29 @@ _GENERATED_DIRS = frozenset({
 })
 
 
-def _collect_sol_files(repo: Path) -> list[Path]:
-    """Collect *.sol files, excluding tests, deps, scripts and generated trees."""
+def _collect_sol_files(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Collect *.sol files, excluding tests, deps, scripts and generated trees.
+
+    Second copy of the root-anchored dependency test fixed in p1's
+    `fingerprinting_questions._collect_source_files`: `repo/lib` and
+    `repo/node_modules` compared with `is_relative_to` only recognise a
+    dependency root that sits at the REPO ROOT, so a monorepo's
+    `token-bridge/lib/forge-std/src/Vm.sol` was extracted as a target state
+    machine. Both feed the same lifecycle claim — p1 through Q13 on
+    attack-surface.json, this pass through state-machine-analysis.json — so
+    fixing one alone would have left the contamination reachable by the other
+    route. `sol_scope.excluded_segment` is the shared rule. (#3702)
+    """
     all_sol = list(repo.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+    claimed = claimed_segments(scope)
 
     out: list[Path] = []
     for f in all_sol:
-        parts = f.relative_to(repo).parts
+        rel = f.relative_to(repo)
+        parts = rel.parts
         if any(p.lower() in _GENERATED_DIRS for p in parts[:-1]):
             continue
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
-            continue
-        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+        if excluded_segment(rel, claimed):
             continue
         if f.name.endswith(".t.sol") or f.name.startswith("Test"):
             continue
@@ -1250,6 +1258,8 @@ def run_state_machine_analysis(
     repo: Path,
     *,
     graph_analysis: dict | None = None,
+    coupling_spec: dict | None = None,
+    scope: dict | None = None,
     output_dir: Path | None = None,
 ) -> StateMachineReport:
     """Run the full state-machine extraction and analysis pipeline.
@@ -1260,15 +1270,27 @@ def run_state_machine_analysis(
         Optional graph-analysis.json dict.  When supplied, cross-contract
         call chains are checked against state-transition functions to
         surface coupling risks.
+    scope:
+        Optional scope.json dict.  Only its ``inScope`` entries are read, to
+        keep a segment the engagement actually audits (a target whose sources
+        live under ``test/``) from being excluded by directory name. (#3514)
     """
     _log("starting state machine analysis")
 
-    files = _collect_sol_files(repo)
+    files = _collect_sol_files(repo, scope)
     _log(f"collected {len(files)} source files")
 
+    from audit_core.phases.p2_threat_modeling.joint_lifecycle import (
+        analyze_joint_lifecycle,
+    )
+
+    joint = analyze_joint_lifecycle(
+        [(str(f.relative_to(repo)), f.read_text(encoding="utf-8")) for f in files]
+        if coupling_spec is not None else [], coupling_spec,
+    )
     if not files:
         _log("no source files found, returning empty report")
-        return StateMachineReport(notes="No .sol source files found")
+        return StateMachineReport(notes="No .sol source files found", jointLifecycle=joint)
 
     # Pass 1: Enum discovery
     enums = _discover_enums(files, repo)
@@ -1290,6 +1312,7 @@ def run_state_machine_analysis(
         if promoted:
             _log(f"promoted {len(promoted)} non-enum lifecycle(s) into machines")
         return StateMachineReport(
+            jointLifecycle=joint,
             machines=promoted,
             risks=[
                 *_analyze_unguarded_transitions(promoted),
@@ -1384,6 +1407,7 @@ def run_state_machine_analysis(
     if unbuilt:
         _log(f"{len(unbuilt)} of {len(enums)} enum(s) produced no machine")
     report = StateMachineReport(
+        jointLifecycle=joint,
         machines=machines,
         risks=risks,
         diagrams=diagrams,

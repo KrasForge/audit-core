@@ -19,6 +19,7 @@ from audit_core.models import (
 from audit_core.phases.p6_exploit_development.economic_modeling import (
     _cheapest_cost,
     _economic_severity,
+    _fmt_gwei,
     _fmt_usd,
     _parse_usd,
     _scope_chains,
@@ -1425,16 +1426,98 @@ class TestUndeterminedPrivilegeIsNotEvidenceOfSafety:
         assert r.extractableValueUsd != "unknown"
         assert r.economicSeverity == "critical"
 
-    def test_an_unrecognised_value_class_stays_a_decided_zero(self):
-        # No recognised value class → no evidenced extraction path (#1783),
-        # which is a decision about the classification, not an absence.
+    def test_an_unrecognised_value_class_stays_undetermined(self):
+        # An unsupported taxonomy label is missing model coverage.
         prep = {"candidates": [{
             "id": "CAND-003", "title": "spec drift",
             "suggestedClassification": "spec-drift",
             "privilegeFlag": "unknown"}]}
         r = calculate_attack_profitability(
             prep, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
-        assert r.economicSeverity == "negligible"
+        assert r.economicSeverity == "undetermined"
+
+
+class TestUndeterminedClassificationIsNotEvidenceOfSafety:
+    """#3811 — the same failure through the classification leg.
+
+    ``value_class`` collapses a DECIDED non-value class ("dos") and an EMPTY
+    classification (the taxonomy matched nothing) to the same ``""``, so
+    ``bool(value_class)`` gated both out of the #3435/#3702 guard and the empty
+    ones fell through to ``negligible`` / ``-1.0x``. On the DeltaPrime run 45 of
+    142 rows carried no classification and every one read "negligible" beside an
+    ``extractableValueUsd`` of "unknown".
+    """
+
+    @staticmethod
+    def _prep(classification, privilege="unknown"):
+        return {"candidates": [{
+            "id": "CAND-023",
+            "title": "initiate*FeesBenchMark overwrites a solvent GM cost basis",
+            "suggestedClassification": classification,
+            "privilegeFlag": privilege,
+        }]}
+
+    def _row(self, classification, privilege="unknown", scope=SCOPE_EMPTY):
+        return calculate_attack_profitability(
+            self._prep(classification, privilege),
+            VALUE_FLOW_EMPTY, scope).results[0]
+
+    def test_an_empty_classification_does_not_read_negligible(self):
+        r = self._row("")
+        assert r.extractableValueUsd == "unknown"
+        assert r.netProfitUsd == "unknown"
+        assert r.economicSeverity == "undetermined"
+        assert r.profitabilityRatio == "undetermined"
+        # A $0.00 break-even TVL reads "profitable at any TVL, however small" —
+        # the most optimistic reading of an unmeasured value. (#1783)
+        assert r.minimumTvlRequiredUsd == "undetermined"
+
+    def test_an_absent_classification_field_is_the_same_absence(self):
+        prep = {"candidates": [{"id": "CAND-X", "title": "no class field",
+                                "privilegeFlag": "unknown"}]}
+        r = calculate_attack_profitability(
+            prep, VALUE_FLOW_EMPTY, SCOPE_EMPTY).results[0]
+        assert r.economicSeverity == "undetermined"
+
+    def test_a_known_tvl_does_not_rescue_an_empty_classification(self):
+        # With no class there is no ratio to scale TVL by, so `extractable`
+        # stays 0 however much money is at risk.
+        r = self._row("", scope={"economics": {"custodiedValueUsd": 10_000_000}})
+        assert r.extractableValueUsd == "unknown"
+        assert r.economicSeverity == "undetermined"
+
+    def test_a_decided_untrusted_actor_with_no_class_is_undetermined(self):
+        # The sharpest row: reachability WAS decided (a permissionless actor
+        # gets there) and the taxonomy still said nothing.
+        assert self._row("", "untrusted").economicSeverity == "undetermined"
+
+    def test_the_freeze_and_dos_family_still_reads_negligible(self):
+        # An attacker extracts nothing from a freeze, and saying so is the
+        # useful thing this tool says about that family. Widening the fix to
+        # these would delete it.
+        for cls in ("dos", "permanent-freeze", "temporary-freeze",
+                    "misconfiguration"):
+            r = self._row(cls)
+            assert r.economicSeverity == "negligible", cls
+            assert r.profitabilityRatio == "-1.0x", cls
+
+    def test_a_trusted_empty_classification_still_reads_negligible(self):
+        # "trusted" is a decision that the candidate is not independently
+        # exploitable (#1168), and it outranks the missing class.
+        assert self._row("", "trusted").economicSeverity == "negligible"
+
+    def test_a_measured_value_class_is_still_measured(self):
+        r = self._row("theft", "untrusted",
+                      scope={"economics": {"custodiedValueUsd": 10_000_000}})
+        assert r.extractableValueUsd != "unknown"
+        assert r.economicSeverity == "critical"
+
+    def test_the_unclassified_row_states_its_own_cause(self):
+        report = calculate_attack_profitability(
+            self._prep(""), VALUE_FLOW_EMPTY,
+            {"economics": {"custodiedValueUsd": 10_000_000}})
+        assert "no classification" in report.coverageLimitation
+        assert "suggestedClassification" in report.coverageLimitation
 
 
 _SOULBOUND_GOV_SOL = """
@@ -1526,3 +1609,186 @@ class TestGovernanceVectorsNeedAnAcquirableToken:
         )
         report = self._report(tmp_path, _SOULBOUND_GOV_SOL)
         assert "not in the governance token NexusToken" in report.totalSupply
+
+
+# ── #3866: a chain-registry gas default must never beat a live measurement ────
+
+
+_GAS_PRECEDENCE_CANDIDATES = {
+    "candidates": [
+        {
+            "id": "CAND-001",
+            "chainId": 1,  # This measurement prices the Ethereum candidate.
+            "title": "Unauthorised withdrawal",
+            "suggestedClassification": "theft",
+            "privilegeFlag": "untrusted",
+        }
+    ]
+}
+
+# A scope that names a registry-KNOWN chain but declares no gasPrice — the shape
+# every real scope.json has, and the one that triggered the defect.
+_SCOPE_REGISTRY_CHAIN_NO_GAS = {
+    "chains": [
+        {"name": "ethereum", "chainId": 1},
+        {"name": "whitechain", "chainId": 1875},  # not in the registry
+    ]
+}
+
+# A successful live fetch: sub-gwei gas, its own provenance.
+_LIVE_SUBGWEI = {
+    "eth_price_usd": 2493.25,
+    "gas_price_gwei": 0.135568739,
+    "source": "coingecko",
+    "price_source": "coingecko",
+    "gas_source": "etherscan",
+}
+
+
+def test_registry_gas_default_does_not_override_a_live_gas_price():
+    # #3866: `profile.gas_default` was assigned into the same `gas_price_str`
+    # that holds an auditor's scope-declared gas price, so the hardcoded
+    # "~30 gwei" constant outranked a gas price resolve_live_prices had just
+    # fetched. Every row was then priced at 30 gwei instead of the measured
+    # 0.1356 — a ~221x overstatement of attacker gas cost, in the direction that
+    # makes a thin-margin attack read unprofitable and go unflagged.
+    report = calculate_attack_profitability(
+        _GAS_PRECEDENCE_CANDIDATES, {}, _SCOPE_REGISTRY_CHAIN_NO_GAS,
+        live_prices=_LIVE_SUBGWEI)
+    # 500_000 gas × 0.135568739 gwei × $2493.25 ≈ $0.17, not $37.40.
+    assert report.results[0].costs.gasCostUsd == "$0.17"
+    assert "30" not in report.chainGasPrice
+
+
+def test_scope_declared_gas_price_still_outranks_a_live_one():
+    # The other half of the precedence must not regress: an auditor's declared
+    # gasPrice is a measurement of the deployment and still beats a live API.
+    scope = {"chains": [{"name": "ethereum", "chainId": 1, "gasPrice": "42 gwei"}]}
+    report = calculate_attack_profitability(
+        _GAS_PRECEDENCE_CANDIDATES, {}, scope, live_prices=_LIVE_SUBGWEI)
+    assert report.chainGasPrice == "42.0 gwei"
+    assert "gas source: scope" in report.notes
+
+
+def test_registry_gas_default_applies_when_there_is_no_live_gas_figure():
+    # The registry is still the right answer when nothing else spoke — it just
+    # speaks last, and says so in its own name rather than borrowing the live
+    # feed's provenance label.
+    no_live_gas = {
+        "eth_price_usd": 3000.0,
+        "gas_price_gwei": 30.0,
+        "source": "coingecko",
+        "gas_source": "default",
+    }
+    report = calculate_attack_profitability(
+        _GAS_PRECEDENCE_CANDIDATES, {}, _SCOPE_REGISTRY_CHAIN_NO_GAS,
+        live_prices=no_live_gas)
+    assert "gas source: chain-registry" in report.notes
+
+
+def test_reported_gas_price_and_its_source_describe_the_same_figure():
+    # #3866: `notes` re-read `gas_source` from live_prices while the value had
+    # been overwritten from the scope/registry string, so one sentence carried
+    # the registry's number under the live feed's label — "gas=30.0 gwei (gas
+    # source: etherscan)" on a run whose etherscan figure was 0.1356.
+    report = calculate_attack_profitability(
+        _GAS_PRECEDENCE_CANDIDATES, {}, _SCOPE_REGISTRY_CHAIN_NO_GAS,
+        live_prices=_LIVE_SUBGWEI)
+    assert "gas=0.136 gwei (gas source: etherscan)" in report.notes
+    # The header field must quote the figure the cost model used, too.
+    assert report.chainGasPrice == "0.136 gwei"
+
+
+def test_subgwei_gas_price_is_not_rounded_to_zero():
+    # `f"{gwei:.1f}"` printed a 0.0135 gwei app-chain as "0.0 gwei", which reads
+    # as free rather than as cheap.
+    assert _fmt_gwei(0.0135) == "0.0135 gwei"
+    assert _fmt_gwei(0.135568739) == "0.136 gwei"
+    assert _fmt_gwei(30.0) == "30.0 gwei"
+
+
+# ── #3867: the coverage limitation must not overclaim ─────────────────────────
+
+
+def test_coverage_limitation_counts_undetermined_rows_rather_than_saying_every():
+    # #3867: the string said "every extractable value, profitability ratio and
+    # economic severity below is undetermined" while its own gate is `any`. On a
+    # mixed run the header contradicted the rows — a DECIDED non-value class
+    # correctly reads "negligible" (#3811) — and a reader who trusted the header
+    # read that correct row as a tool bug.
+    prep = {
+        "candidates": [
+            {"id": "CAND-001", "title": "a", "suggestedClassification": "theft",
+             "privilegeFlag": "untrusted"},
+            {"id": "CAND-003", "title": "b", "suggestedClassification": "dos",
+             "privilegeFlag": "untrusted"},
+        ]
+    }
+    report = calculate_attack_profitability(prep, {}, {"chains": []})
+    severities = [r.economicSeverity for r in report.results]
+    assert severities == ["undetermined", "negligible"]  # the mix that matters
+    assert "every extractable value" not in report.coverageLimitation
+    assert "1 of 2 candidates" in report.coverageLimitation
+
+
+# ── L2 gas routing lives in the shared resolver, not in one consumer ──────────
+
+_L2_SCOPE = {"chains": [{"name": "base", "chainId": 8453}]}
+
+
+def test_resolve_live_prices_routes_the_gas_default_by_chain():
+    # The 30.0 gwei seed is an ETHEREUM base fee. Steps 2/3 could only replace
+    # it from a scope-declared gasPrice or from Etherscan on chainId 1, so on an
+    # L2 the resolver handed back a mainnet gas price. #3866 taught only the
+    # attack-profitability consumer to consult the registry; the resolver now
+    # does it, so every consumer gets the target's chain.
+    fake = _FakeResp(b'{"ethereum": {"usd": 2500}}')
+    with patch("urllib.request.urlopen", return_value=fake):
+        prices = resolve_live_prices(_L2_SCOPE)
+
+    assert prices["gas_price_gwei"] == 0.001  # Base, from the chain registry
+    assert prices["gas_source"] == "chain-registry"
+    assert prices["price_source"] == "coingecko"  # price provenance unchanged
+
+
+def test_resolve_live_prices_registry_never_outranks_a_declared_gas_price():
+    # The registry speaks LAST. An auditor's scope-declared figure is a
+    # measurement of the deployment and still wins on an L2.
+    scope = {"chains": [{"name": "base", "chainId": 8453, "gasPrice": "7 gwei"}]}
+    fake = _FakeResp(b'{"ethereum": {"usd": 2500}}')
+    with patch("urllib.request.urlopen", return_value=fake):
+        prices = resolve_live_prices(scope)
+
+    assert prices["gas_price_gwei"] == 7.0
+    assert prices["gas_source"] == "scope"
+
+
+def test_mev_extraction_prices_gas_on_the_targets_chain():
+    # The sibling consumer #3866 left behind. `analyze_mev_extraction` read
+    # `live_prices` raw, so on a Base target the SAME artefact priced the
+    # attack-profitability rows at 0.001 gwei and every MEV row at 30 gwei —
+    # ~30000x over, which made each sandwich read `netProfitUsd: -$5.00` and
+    # turned a real opportunity into a "not profitable" verdict.
+    lp = {
+        "eth_price_usd": 2500.0, "gas_price_gwei": 0.001,
+        "source": "coingecko", "price_source": "coingecko",
+        "gas_source": "chain-registry",
+    }
+    value_flow = {"mevExposure": {"sandwichTargets": ["swap (Pool.sol)"]}}
+    report = analyze_mev_extraction(value_flow, {}, _L2_SCOPE, live_prices=lp)
+
+    # 2 txs × 33_000 gas × 0.001 gwei × $2500 ≈ $0.00017, not $5.00.
+    assert report.sandwichOpportunities[0].gasCostUsd == "$0.00017"
+
+
+def test_fmt_usd_keeps_a_sub_cent_cost_visible():
+    # `.2f` rendered a real 500k-gas Base transaction (~$0.0013) as "$0.00",
+    # which sits beside `extractableValueUsd: "unknown"` and reads as an
+    # unpriced sentinel rather than the priced number it is. Cheap is not free.
+    # Two significant figures keeps it a NUMBER that `_parse_usd` round-trips.
+    assert _fmt_usd(0.0013) == "$0.0013"
+    assert _fmt_usd(0.00042) == "$0.00042"
+    assert _parse_usd(_fmt_usd(0.00042)) == 0.00042
+    assert _fmt_usd(-0.0013) == "-$0.0013"
+    assert _fmt_usd(0.0) == "$0.00"  # a TRUE zero is still a plain zero
+    assert _fmt_usd(0.01) == "$0.01"  # the cent boundary is unchanged

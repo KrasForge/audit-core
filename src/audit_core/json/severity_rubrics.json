@@ -1,9 +1,9 @@
 {
-  "version": "2026.07.1",
+  "version": "2026.08.1",
   "note": "Impact x likelihood -> severity rubrics as versionable data (#2074), and the single source of truth the Cantina grid in automated_severity_prep reads (#2221). The rubric is the table; the CALL on a specific finding stays a reasoning-layer judgment on top. Matrix keys are 'impact|likelihood', both in {high, medium, low}. Each matrix emits only tiers its platform actually has.",
   "rubrics": {
     "cantina": {
-      "description": "Cantina impact x likelihood (7.3.4) — the published grid, and the data _rubric_cantina grades off. Full Critical..Informational scale.",
+      "description": "Cantina impact x likelihood (7.3.4) \u2014 the published grid, and the data _rubric_cantina grades off. Full Critical..Informational scale.",
       "matrix": {
         "high|high": "Critical",
         "high|medium": "High",
@@ -17,7 +17,7 @@
       }
     },
     "code4rena": {
-      "description": "Code4rena 3-tier (High/Medium/QA) — no Critical tier and no Low tier; sub-Medium collapses to QA.",
+      "description": "Code4rena 3-tier (High/Medium/QA) \u2014 no Critical tier and no Low tier; sub-Medium collapses to QA.",
       "matrix": {
         "high|high": "High",
         "high|medium": "High",
@@ -72,8 +72,22 @@
         "low|low": "Low"
       }
     },
+    "hackenproof": {
+      "description": "HackenProof Smart-Contract / Blockchain-DLT ladder: impact-first, scaled by funds-at-risk. Critical = direct theft/loss, protocol insolvency, unauthorized mint, permanent freezing, or total network shutdown; High = temporary freezing, theft of unclaimed yield, reorg-handling causing halt/inconsistent-views/unsafe-rollback, or permanent freeze fixable by upgrade; Medium = griefing without profit / contract unable to operate; Low below that. Runnable PoC expected for Critical/High. Reward math (10%-of-affected, $25k floor, $250k cap, $50k non-funds-Critical, $10k flat-other-Critical) is program-specific and lives in scope.rewardModel.",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "Critical",
+        "high|low": "High",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Low",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
     "private": {
-      "description": "Private engagement — full internal Critical..Informational scale, mapped to the client rubric.",
+      "description": "Private engagement \u2014 full internal Critical..Informational scale, mapped to the client rubric.",
       "matrix": {
         "high|high": "Critical",
         "high|medium": "High",
@@ -86,8 +100,22 @@
         "low|low": "Informational"
       }
     },
+    "remedy": {
+      "description": "Remedy (r.xyz, operated by Hexens) bug-bounty bands (Critical/High/Medium/Low), impact-weighted. Same impact-first ladder as Immunefi: Critical for direct theft, permanent freezing, insolvency or governance manipulation; High for theft of unclaimed yield, temporary freezing of a day or more, or theft under 10% of funds; Medium for griefing, theft of gas and unbounded gas consumption; Low below that. Mapped to the Immunefi matrix rather than given an invented one.",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "Critical",
+        "high|low": "High",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Low",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
     "sherlock": {
-      "description": "Sherlock loss-based High/Medium — no Critical tier (folds into High) and no Low bucket; below strict Medium is invalid.",
+      "description": "Sherlock loss-based High/Medium \u2014 no Critical tier (folds into High) and no Low bucket; below strict Medium is invalid.",
       "matrix": {
         "high|high": "High",
         "high|medium": "High",

@@ -651,3 +651,159 @@ class TestDetectedIntegrationsSurvive:
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "A.sol").write_text("contract A { function f() external {} }\n")
         assert run_integration_packs_scan(tmp_path, {})["summary"]["protocols"] == []
+
+
+LZ_V2_UNGUARDED_SOL = """\
+pragma solidity ^0.8.22;
+import { OFTCore } from "@layerzerolabs/oft-evm/contracts/OFTCore.sol";
+import { ILayerZeroEndpointV2 } from "@layerzerolabs/lz-evm-protocol-v2/contracts/interfaces/ILayerZeroEndpointV2.sol";
+contract Bridge is OFTCore {
+    function lzReceive(
+        Origin calldata _origin,
+        bytes32 _guid,
+        bytes calldata _message,
+        address _executor,
+        bytes calldata _extraData
+    ) external payable {
+        _lzReceive(_origin, _guid, _message, _executor, _extraData);
+    }
+}
+"""
+
+LZ_V2_GUARDED_SOL = """\
+pragma solidity ^0.8.22;
+import { OAppReceiver } from "@layerzerolabs/oapp-evm/contracts/oapp/OAppReceiver.sol";
+contract Good is OAppReceiver {
+    function lzReceive(
+        Origin calldata _origin,
+        bytes32 _guid,
+        bytes calldata _message,
+        address _executor,
+        bytes calldata _extraData
+    ) public payable virtual {
+        if (address(endpoint) != msg.sender) revert OnlyEndpoint(msg.sender);
+        _lzReceive(_origin, _guid, _message, _executor, _extraData);
+    }
+}
+"""
+
+# The idiomatic OApp: the endpoint-authenticated `lzReceive` is inherited and
+# only the internal `_lzReceive` is overridden. Nothing to flag — but the target
+# still composes with LayerZero and must be REPORTED as composing with it.
+LZ_V2_INHERITED_SOL = """\
+pragma solidity ^0.8.22;
+import { OFTCoreUpgradeable } from "@layerzerolabs/oft-evm-upgradeable/contracts/oft/OFTCoreUpgradeable.sol";
+interface ILayerZeroReceiver {
+    function lzReceive(Origin calldata o, bytes32 g, bytes calldata m, address e, bytes calldata x) external payable;
+}
+contract Dest is OFTCoreUpgradeable {
+    function _lzReceive(Origin calldata o, bytes32 g, bytes calldata m, address e, bytes calldata x) internal override {}
+}
+"""
+
+# LayerZero **v1**: `@layerzerolabs/solidity-examples`, `NonblockingLzApp`, no
+# `Origin`/`ILayerZeroEndpointV2` anywhere. The v2 pack must not claim it.
+LZ_V1_SOL = """\
+pragma solidity 0.8.4;
+import "@layerzerolabs/solidity-examples/contracts/lzApp/NonblockingLzApp.sol";
+contract Old is NonblockingLzApp {
+    function _nonblockingLzReceive(uint16 s, bytes memory a, uint64 n, bytes memory p) internal override {}
+}
+"""
+
+LZ_V2_COMPOSER_SOL = """\
+pragma solidity ^0.8.22;
+import { IOAppComposer } from "@layerzerolabs/oapp-evm/contracts/oapp/interfaces/IOAppComposer.sol";
+contract Comp is IOAppComposer {
+    function lzCompose(address _from, bytes32 _guid, bytes calldata _message, address, bytes calldata)
+        external payable {
+        _handle(_message);
+    }
+}
+"""
+
+
+class TestLayerZeroV2Pack3838:
+    """There was no LayerZero pack in `_PACKS` at all.
+
+    A target built entirely on LayerZero v2 OFT/OApp — `lib/layerzero-v2` and
+    `lib/devtools` vendored as submodules, every bridged token an
+    `OFTCore`/`OFTAdapter` subclass — reported "found 0 integrations, 0
+    integration hazards". Not a narrow detector staying quiet: naming what the
+    target composes with is this pass's whole job, and it named nothing about
+    the target's largest external dependency. (#3838)
+    """
+
+    def _write(self, tmp_path, src):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "C.sol").write_text(src)
+
+    def test_the_integration_is_reported(self, tmp_path):
+        self._write(tmp_path, LZ_V2_INHERITED_SOL)
+        summary = run_integration_packs_scan(tmp_path, {})["summary"]
+        assert summary["protocols"] == ["layerzero-v2"]
+
+    def test_an_unauthenticated_lzreceive_override_is_critical(self, tmp_path):
+        self._write(tmp_path, LZ_V2_UNGUARDED_SOL)
+        (hazard,) = run_integration_packs_scan(tmp_path, {})["integrationHazards"]
+        assert hazard["protocol"] == "layerzero"
+        assert hazard["version"] == "v2"
+        assert hazard["risk"] == "critical"
+        assert hazard["guardFound"] is False
+        assert "lzReceive" in hazard["hazard"]
+
+    def test_the_base_contracts_own_check_spelling_counts_as_a_guard(self, tmp_path):
+        # `OAppReceiver` writes `if (address(endpoint) != msg.sender) revert
+        # OnlyEndpoint(...)` — msg.sender on the RIGHT, which the shared
+        # `_CALLER_CHECK` cannot see. An override that copies the base's own
+        # spelling is correctly guarded and must not read as unauthenticated.
+        self._write(tmp_path, LZ_V2_GUARDED_SOL)
+        (hazard,) = run_integration_packs_scan(tmp_path, {})["integrationHazards"]
+        assert hazard["guardFound"] is True
+        assert hazard["risk"] == "low"
+
+    def test_inheriting_the_authenticated_entrypoint_is_no_hazard(self, tmp_path):
+        # The idiomatic OApp overrides only `_lzReceive`; the interface's
+        # bodiless `lzReceive` declaration is an ABI, not an implementation.
+        self._write(tmp_path, LZ_V2_INHERITED_SOL)
+        assert run_integration_packs_scan(tmp_path, {})["integrationHazards"] == []
+
+    def test_an_unauthenticated_lzcompose_is_critical(self, tmp_path):
+        self._write(tmp_path, LZ_V2_COMPOSER_SOL)
+        (hazard,) = run_integration_packs_scan(tmp_path, {})["integrationHazards"]
+        assert "lzCompose" in hazard["hazard"]
+        assert hazard["risk"] == "critical"
+
+    def test_a_v1_target_is_not_reported_as_v2(self, tmp_path):
+        # Every detect token is one v1 does not have, so the pack cannot
+        # mislabel a `NonblockingLzApp` target's version. (v1 remains
+        # uncovered; that is a gap, not a wrong answer.)
+        self._write(tmp_path, LZ_V1_SOL)
+        assert detect_integrations(LZ_V1_SOL) == []
+        assert run_integration_packs_scan(tmp_path, {})["summary"]["protocols"] == []
+
+
+def test_container_rooted_scope_survives_a_per_root_run(tmp_path):
+    """#3742 -- a multi-root engagement's scope.json is rooted at the container
+    (``accounts-v2/src/Foo.sol``) while the build-dependent tools must run per
+    root, so ``rel`` reads ``src/Foo.sol``. Every ``startswith`` prefix test was
+    false for every entry, the walk kept zero files, and the scan reported 0
+    integrations on a target that imports IUniswapV3Pool.
+    """
+    root = tmp_path / "accounts-v2"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "Pricer.sol").write_text(UNIV3_UNGUARDED_SOL)
+
+    container_scope = {
+        "inScope": ["accounts-v2/src/Pricer.sol"],
+        "outOfScope": ["accounts-v2/lib/", "lending-v2/test/"],
+    }
+    integrations, hazards = scan_integrations_and_hazards(root, container_scope)
+    assert ("uniswap", "v3") in integrations
+    assert hazards
+
+    # A sibling root's entry must NOT admit this root's same-named file: the
+    # rebase strips only the leading segment that IS this repo, never matches
+    # by suffix across roots.
+    sibling_only = {"inScope": ["lending-v2/src/Pricer.sol"]}
+    assert scan_integrations_and_hazards(root, sibling_only) == ([], [])

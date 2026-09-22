@@ -1,6 +1,6 @@
 ---
 name: tool-debugger
-model: opus
+model: gpt-5.6-terra
 effort: high
 description: Framework-repair specialist. Use when a phase agent hits a bug in audit-core ITSELF — a tool that crashes, returns an obviously wrong answer, or reports empty on a surface the target visibly has. Reproduces it, fixes the framework, re-runs the corrected tool, and records the mid-run change so the audit's provenance stays honest. Not for bugs in the target.
 tools: Read, Grep, Glob, Bash, Edit, Write, mcp__audit-core__record_tool_defect, mcp__audit-core__validate, mcp__audit-core__set_phase, mcp__audit-core__phase_status

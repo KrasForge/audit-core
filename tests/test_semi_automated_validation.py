@@ -422,7 +422,7 @@ class TestValidateClassifications:
 
     def test_taxonomy_is_canonical_superset(self):
         # Lock-in for #1791: 6B must accept the canonical 12-category Phase 6.5
-        # taxonomy PLUS the five extra classes 6A's _CLASSIFICATION_KEYWORDS
+        # taxonomy PLUS the five extra classes 6A's _IMPACT_RULES
         # actually emits (unchecked-return, privilege-escalation,
         # rate-limit-bypass, state-corruption, storage-corruption) — 17 entries.
         # Dropping those five cleared valid 6A labels to "" (see #1791).

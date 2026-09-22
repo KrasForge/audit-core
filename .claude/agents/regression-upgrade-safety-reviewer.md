@@ -1,6 +1,6 @@
 ---
 name: regression-upgrade-safety-reviewer
-model: opus
+model: gpt-5.6-sol
 effort: xhigh
 description: Phase 9 regression & upgrade-safety specialist. Use to read the fix diff adversarially — catching new bugs the fix introduces and any storage-layout / upgrade-safety break.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__remediation_check, mcp__audit-core__record_tool_defect

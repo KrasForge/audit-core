@@ -23,6 +23,7 @@ from audit_core.phases.p0_scoping.engagement_source import (
     detect_platform,
     normalise_platform,
     normalize_repo_url,
+    platform_override,
     record_engagement_source,
     run_engagement_source,
 )
@@ -106,6 +107,11 @@ def test_normalize_repo_url_scrubs_credentials() -> None:
     got = normalize_repo_url("https://ghp_secrettoken@github.com/Owner/Repo")
     assert got == "https://github.com/Owner/Repo"
     assert "ghp_secrettoken" not in got
+
+
+def test_normalize_repo_url_does_not_trust_github_text_in_foreign_path() -> None:
+    url = "https://example.test/a/github.com/owner/repo"
+    assert normalize_repo_url(url) == url
 
 
 def test_build_engagement_source() -> None:
@@ -542,3 +548,70 @@ class TestPlatformOverride:
         assert normalise_platform("not-a-platform") == ""
         assert build_engagement_source(
             "https://code423n4.com/x", "", "not-a-platform").platform == "code4rena"
+
+
+class TestUnrecognisedOverrideIsNotDropped:
+    """#3742 — the override exists for when detection misses, then was discarded.
+
+    A real platform absent from `_PLATFORM_HOSTS` was named explicitly via
+    ``--platform`` and `scope.source.platform` still came out ``""`` — the same
+    artefact as never having been told, so p7 reported "scope.engagement.
+    platform is empty" and blamed the operator for something they had done.
+    """
+
+    def test_an_unrecognised_override_is_recorded_when_nothing_was_detected(self):
+        src = build_engagement_source("https://self-hosted.example/x", "", "acme")
+        assert src.platform == "acme"
+
+    def test_detection_still_wins_over_an_unrecognised_override(self):
+        """A typo must not unset a slug the link already resolved correctly."""
+        assert build_engagement_source(
+            "https://code423n4.com/x", "", "cod4rena").platform == "code4rena"
+
+    def test_a_recognised_override_still_wins_over_detection(self):
+        assert build_engagement_source(
+            "https://code423n4.com/x", "", "immunefi").platform == "immunefi"
+
+    def test_the_recorded_token_is_slug_shaped(self):
+        """It reaches scope.json, scope.md and the p7 limitation text."""
+        recorded, recognised = platform_override("  Some Platform!!  ")
+        assert recorded == "someplatform"
+        assert recognised is False
+        assert platform_override("") == ("", False)
+        assert platform_override("c4") == ("code4rena", True)
+
+
+class TestRemedy:
+    """#3742 — r.xyz (Remedy, operated by Hexens) was not a known platform."""
+
+    def test_the_host_is_detected(self):
+        assert detect_platform(
+            "https://r.xyz/bug-bounty/programs/bob") == "remedy"
+
+    def test_a_lookalike_host_is_not(self):
+        assert detect_platform("https://r.xyz.evil.io/bob") == ""
+        assert detect_platform("https://notr.xyz/bob") == ""
+
+    def test_the_names_are_accepted_as_an_override(self):
+        assert normalise_platform("Remedy") == "remedy"
+        assert normalise_platform("r.xyz".replace(".", "")) == "remedy"
+        assert normalise_platform("hexens") == "remedy"
+
+    def test_the_slug_reaches_a_real_p7_rubric(self):
+        """A slug with no rubric behind it is the #3441 blank by another name."""
+        from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+            _PLATFORM_ALIASES,
+            _RUBRIC_NOTES,
+            PLATFORM_RULES,
+        )
+
+        assert _PLATFORM_ALIASES["remedy"] == "remedy"
+        assert "remedy" in PLATFORM_RULES
+        assert "Remedy" in _RUBRIC_NOTES["remedy"]
+
+    def test_it_is_a_public_program_so_the_nda_blocker_does_not_fire(self):
+        from audit_core.phases.p0_scoping.rules_of_engagement import (
+            _PUBLIC_PLATFORMS,
+        )
+
+        assert "remedy" in _PUBLIC_PLATFORMS

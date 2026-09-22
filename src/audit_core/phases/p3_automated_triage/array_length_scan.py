@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import strip_noncode
+from ._solparse import literal_oob_index_writes, strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # A dynamic-array parameter: ``TYPE[] [calldata|memory|storage] NAME``. Only
@@ -158,19 +158,6 @@ def _length_ties(body: str, arrays: set[str]) -> dict[str, str]:
     return {name: find(f"len:{name}") for name in arrays}
 
 
-#: `address[] memory path = new address[](2);` — a memory array whose length is
-#: an integer literal, so every literal index into it is decidable by folding.
-_LITERAL_ALLOC_RE = re.compile(
-    r"\b[\w.]+(?:\s*\[\s*\])*\s+memory\s+(\w+)\s*=\s*"
-    r"new\s+[\w.]+\s*\[\s*\]\s*\(\s*(\d+)\s*\)")
-
-#: `path[2] =` — a write at a literal index.
-_LITERAL_INDEX_WRITE_RE = re.compile(r"\b(\w+)\s*\[\s*(\d+)\s*\]\s*=(?!=)")
-
-#: `path = something` — a reassignment that invalidates the folded length.
-_REASSIGN_RE = re.compile(r"\b(\w+)\s*=(?!=)")
-
-
 def constant_index_out_of_bounds(
     body: str,
 ) -> list[tuple[str, int, int, int]]:
@@ -189,28 +176,16 @@ def constant_index_out_of_bounds(
     that pool, so every fee ever accrued is permanently unrecoverable while
     `addReward` keeps crediting. Solidity does not constant-fold memory-array
     bounds at compile time, and the function is untested.
+
+    The resolution is :func:`literal_oob_index_writes`, shared with the p1
+    `unreachable-drain` template, which held a second copy of this shape. Both
+    folded lengths into one flat name-keyed map, which merges two ordinary
+    declarations of the same name (sibling `if`/`else` branches, or a shadowing
+    inner block) into an array that exists nowhere. Only p1 saw the whole file
+    and so only p1 reported the false positives, but the defect was in both.
+    (#3789)
     """
-    out: list[tuple[str, int, int, int]] = []
-    lengths: dict[str, tuple[int, int]] = {}
-    for m in _LITERAL_ALLOC_RE.finditer(body or ""):
-        lengths[m.group(1)] = (int(m.group(2)), m.end())
-    if not lengths:
-        return out
-    for m in _LITERAL_INDEX_WRITE_RE.finditer(body):
-        name, idx = m.group(1), int(m.group(2))
-        entry = lengths.get(name)
-        if entry is None:
-            continue
-        length, alloc_end = entry
-        if m.start() < alloc_end or idx < length:
-            continue
-        # A reassignment between the allocation and the index makes the folded
-        # length unsound, so say nothing rather than guess.
-        between = body[alloc_end:m.start()]
-        if any(r.group(1) == name for r in _REASSIGN_RE.finditer(between)):
-            continue
-        out.append((name, length, idx, m.start()))
-    return out
+    return literal_oob_index_writes(body or "")
 
 
 def find_array_length_issues(

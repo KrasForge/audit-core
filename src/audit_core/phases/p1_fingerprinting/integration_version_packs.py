@@ -20,6 +20,7 @@ from pathlib import Path
 
 from audit_core.models import IntegrationHazard
 from audit_core.runner import log
+from audit_core.sol_scope import rebase_scope_to_repo
 
 PHASE = "1.2.6"
 
@@ -53,6 +54,16 @@ def _hazard_order(h: IntegrationHazard) -> tuple[int, str, int, str]:
 # read as unguarded and stayed critical. Match the *shape* of the check instead
 # (guards are also compiled case-insensitively below). (#2902)
 _CALLER_CHECK = r"require\s*\(\s*msg\.sender\s*==|if\s*\(\s*msg\.sender\s*!="
+
+# LayerZero's own ``OAppReceiver`` writes its endpoint check with the operands
+# the other way round -- ``if (address(endpoint) != msg.sender) revert
+# OnlyEndpoint(msg.sender);`` -- and ``_CALLER_CHECK`` only recognises
+# ``msg.sender`` on the LEFT. An override that copies the base contract's own
+# spelling is correctly guarded and must not read as unauthenticated, so the
+# LayerZero pack accepts either operand order. Kept as its own constant rather
+# than widened into ``_CALLER_CHECK``: the other packs' guard verdicts are not
+# this pack's to change. (#3838)
+_ENDPOINT_CHECK = rf"{_CALLER_CHECK}|[!=]=\s*msg\.sender|onlyEndpoint"
 
 
 def _univ3_callback_hazard(kind: str) -> dict:
@@ -226,6 +237,66 @@ _PACKS: list[dict] = [
         ],
     },
     {
+        # There was no LayerZero pack at all, so a target built entirely on
+        # LayerZero v2 OFT/OApp -- three Foundry roots, `lib/layerzero-v2` and
+        # `lib/devtools` vendored as submodules, every bridged token an
+        # `OFTCore`/`OFTAdapter` subclass -- reported "0 integrations, 0
+        # integration hazards". That is not a narrow detector staying quiet:
+        # the whole point of this pass is naming what the target composes
+        # with, and it named nothing about the target's single largest
+        # external dependency. (#3838)
+        #
+        # Scoped to **v2** deliberately. Every token below is one v1 does not
+        # have: v1 is `@layerzerolabs/solidity-examples`, `LzApp` /
+        # `NonblockingLzApp`, `ILayerZeroEndpoint` (no `V2`), `ProxyOFT`, and
+        # its `lzReceive` takes `(uint16, bytes, uint64, bytes)` rather than an
+        # `Origin`. A shared token (`OFTCore`, which both generations spell the
+        # same) is left out rather than have the pack report a v1 target as v2.
+        "protocol": "layerzero", "version": "v2",
+        "detect": [
+            r"ILayerZeroEndpointV2", r"@layerzerolabs/oapp-evm",
+            r"@layerzerolabs/oft-evm", r"@layerzerolabs/lz-evm-protocol-v2",
+            r"\bOApp(Core|Sender|Receiver)\b", r"\bIOApp\w*\b",
+            r"\bOFTAdapter", r"\bMessagingFee\b", r"\bSendParam\b",
+            r"Origin\s+calldata",
+        ],
+        "hazards": [
+            {
+                "trigger": r"function\s+lzReceive\s*\(",
+                "guard": _ENDPOINT_CHECK,
+                "hazard": "lzReceive without endpoint-caller verification",
+                "requiredGuard": (
+                    "verify msg.sender is the LayerZero endpoint, and "
+                    "_origin.sender is the configured peer"
+                ),
+                "risk": "critical",
+                "note": (
+                    "LayerZero v2 delivers a message by calling lzReceive; the "
+                    "OAppReceiver base reverts unless msg.sender is the endpoint "
+                    "and _origin.sender is the peer for that source eid. An "
+                    "override that implements lzReceive itself and drops those "
+                    "checks lets anyone deliver a forged cross-chain message"
+                ),
+            },
+            {
+                "trigger": r"function\s+lzCompose\s*\(",
+                "guard": _ENDPOINT_CHECK,
+                "hazard": "lzCompose without endpoint-caller verification",
+                "requiredGuard": (
+                    "verify msg.sender is the LayerZero endpoint, and _from is "
+                    "the OApp that composed the message"
+                ),
+                "risk": "critical",
+                "note": (
+                    "an IOAppComposer's lzCompose has no base implementation to "
+                    "inherit the check from: unless it verifies msg.sender is "
+                    "the endpoint and _from is the expected OApp, anyone can "
+                    "call it with an attacker-built compose payload"
+                ),
+            },
+        ],
+    },
+    {
         "protocol": "compound", "version": "v2",
         "detect": [r"CToken", r"ICErc20", r"Comptroller"],
         "hazards": [
@@ -315,6 +386,15 @@ def scan_integrations_and_hazards(
     )
 
     _log("scanning integration version packs")
+
+    # A multi-root engagement's scope.json is rooted at the container while this
+    # runs per root, so every prefix test below would be false for every file
+    # and the scan would report zero integrations on a target full of them.
+    # (#3742)
+    rebased = rebase_scope_to_repo(scope, repo)
+    if rebased is not scope:
+        _log(f"re-rooted scope paths onto sub-repo {repo.name}/")
+        scope = rebased
 
     # An explicit ``null`` in scope.json is not an absent key, so ``or []``
     # rather than a ``get`` default — otherwise the filter iterates None.

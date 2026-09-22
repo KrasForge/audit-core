@@ -1577,3 +1577,60 @@ class TestAuthorizationInvariantsValidateTheirActor:
         [e] = [x for x in self._auth().authorization if x.id == "auth-owner-pause"]
         assert "enforced by onlyOwner" in e.description
         assert e.confidence == ""
+
+
+class TestLifecycleInvariantIdsAreUnique3702:
+    """A truncated id is not an id if two states share its prefix. (#3702)
+
+    `lc-terminal-{st[:20]...}` produced `lc-terminal-accountaccesskind.ca` for
+    BOTH `AccountAccessKind.Call` and `AccountAccessKind.CallCode`, and
+    `lc-terminal-accountaccesskind.ex` for all three `Extcode*` members. One
+    Citrea `invariants.json` carried the first twice and the second three
+    times. p5 keys the set it must DECIDE by id, so four records vanished.
+    """
+
+    def test_slug_separates_names_sharing_a_prefix(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _inv_slug,
+        )
+        names = [
+            "AccountAccessKind.Call", "AccountAccessKind.CallCode",
+            "AccountAccessKind.Extcodesize", "AccountAccessKind.Extcodehash",
+            "AccountAccessKind.Extcodecopy",
+            "BroadcastTxType.Create", "BroadcastTxType.Create2",
+            # Two REAL states of a target collide by the same mechanism.
+            "settlementQueueFinalized", "settlementQueueFinalizing",
+        ]
+        slugs = [_inv_slug(n) for n in names]
+        assert len(set(slugs)) == len(names), slugs
+
+    def test_short_names_keep_their_plain_readable_slug(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _inv_slug,
+        )
+        assert _inv_slug("Closed") == "closed"
+        assert _inv_slug("Active") == "active"
+        assert _inv_slug("Order Queue") == "order-queue"
+
+    def test_equal_names_still_produce_equal_ids(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _inv_slug,
+        )
+        long = "AccountAccessKind.SelfDestruct"
+        assert _inv_slug(long) == _inv_slug(long)
+
+    def test_no_duplicate_ids_in_a_built_lifecycle_set(self):
+        from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+            _extract_invariants,
+        )
+        attack_surface = {"lifecycle": [
+            {"state": n, "entryFunctions": ["enter()"], "exitFunctions": []}
+            for n in ("AccountAccessKind.Call", "AccountAccessKind.CallCode",
+                      "AccountAccessKind.Extcodesize",
+                      "AccountAccessKind.Extcodehash",
+                      "AccountAccessKind.Extcodecopy")
+        ]}
+        inv = _extract_invariants({}, {}, {}, {}, attack_surface)
+        ids = [i.id for i in inv.lifecycle if i.id.startswith("lc-terminal-")]
+        assert len(ids) == 5
+        assert len(set(ids)) == 5, ids

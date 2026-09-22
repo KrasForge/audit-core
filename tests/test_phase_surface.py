@@ -56,6 +56,81 @@ def test_every_row_names_a_real_cli_subcommand() -> None:
     assert not missing, f"phase_surface names non-existent subcommands: {missing}"
 
 
+#: The only phase tool that legitimately has no CLI subcommand. Kept here as
+#: well as in the generator so the guard is pinned from both sides. (#3856)
+_CLI_LESS = {"check_external_server_env"}
+
+
+def test_no_phase_tool_silently_loses_its_cli_subcommand() -> None:
+    """A `""` cli column makes a CLI run of that tool unrecordable. (#3856)
+
+    `prepare_invariant_expressions` / `apply_invariant_expressions` (p2) and
+    their p4 `untested_` twins were absent from the generator's `_NAME_MAP`, so
+    the guessed subcommand (`prepare-invariant-expressions`) was not in the
+    parser and the row fell back to `("tool", "", phase)`. The real subcommands
+    exist and run fine; `canonical_tool("invariant-expressions-prepare")`
+    returned None, `_record_phase_run` returned early, and four tools could run
+    to completion and write their artifacts without ever reaching the ledger.
+    p2 then could not close except by a waiver asserting the tools did not
+    apply — a false statement about the pair that produced 55 of the phase's 58
+    invariant expressions.
+    """
+    unpaired = sorted(t for t, c, _p in TOOLS if not c and t not in _CLI_LESS)
+    assert not unpaired, (
+        f"these tools resolved to no CLI subcommand and can never be recorded "
+        f"from the CLI: {unpaired}"
+    )
+
+
+@pytest.mark.parametrize("subcommand,tool", [
+    ("invariant-expressions-prepare", "prepare_invariant_expressions"),
+    ("invariant-expressions-apply", "apply_invariant_expressions"),
+    ("untested-invariant-expressions-prepare",
+     "prepare_untested_invariant_expressions"),
+    ("untested-invariant-expressions-apply",
+     "apply_untested_invariant_expressions"),
+])
+def test_the_authoring_subcommands_resolve_to_their_ledger_key(
+    subcommand: str, tool: str,
+) -> None:
+    """The name `phase_status` reports must be reachable from the CLI. (#3856)"""
+    assert pc.canonical_tool(subcommand) == tool
+
+
+def test_a_cli_invoked_prepare_lands_in_the_ledger(tmp_path, monkeypatch) -> None:
+    """End to end: run the subcommand, read the row back. (#3856)"""
+    import json
+
+    from audit_core.cli import main
+
+    out = tmp_path / "out"
+    (out / "p2_threat_modeling").mkdir(parents=True)
+    (out / "p2_threat_modeling" / "invariants.json").write_text(json.dumps(
+        {"invariants": [{"id": "inv-1", "statement": "supply <= cap",
+                         "expression": "", "category": "accounting"}]},
+    ))
+    repo = tmp_path / "repo"
+    (repo / "contracts").mkdir(parents=True)
+    (repo / "contracts" / "A.sol").write_text(
+        "pragma solidity ^0.8.24;\ncontract A { uint256 public x; }\n")
+
+    # conftest turns the gate off session-wide, and `record_run` no-ops when the
+    # gate is off — the ledger exists to serve the gate. Turn it back on for
+    # this one test, and keep DIAGNOSTIC so the ORDER gate does not refuse a p2
+    # command on an output dir with no p0/p1.
+    monkeypatch.setenv("AUDIT_CORE_PHASE_GATE", "on")
+    monkeypatch.setenv("AUDIT_CORE_DIAGNOSTIC", "1")
+    monkeypatch.setattr(sys, "argv", [
+        "audit-core", "invariant-expressions-prepare", str(repo),
+        "--output-dir", str(out),
+    ])
+    main()
+
+    ledger = json.loads((out / "phase-ledger.json").read_text())
+    assert "prepare_invariant_expressions" in ledger["runs"]
+    assert ledger["runs"]["prepare_invariant_expressions"]["via"] == "cli"
+
+
 def test_every_row_names_a_real_mcp_tool() -> None:
     from audit_core.mcp_server import _ALL_TOOLS
 

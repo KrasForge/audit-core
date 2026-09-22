@@ -41,7 +41,7 @@ from audit_core.phases.p3_automated_triage._solparse import (
     strip_noncode,
 )
 from audit_core.runner import log, save_raw, which
-from audit_core.slither_multiroot import sweep_slither
+from audit_core.slither_multiroot import DotCollector, sweep_slither
 
 PHASE = "1.2.3"
 
@@ -70,6 +70,26 @@ VALUE_MOVE_PATTERN = re.compile(
 # Group 1 = the multi-arg methods, group 2 = the two-arg bare `transfer`.
 TOKEN_TRANSFER_PATTERN = re.compile(
     r"\.(transferFrom|safeTransfer|safeTransferFrom)\s*\("
+    r"|\.(transfer)\s*\(\s*(?=(?:[^(),]|\([^()]*\))*,)",
+    re.MULTILINE,
+)
+
+# The *unwrapped* subset of TOKEN_TRANSFER_PATTERN: a raw ERC-20 `transfer(to,
+# amt)` / `transferFrom(from, to, amt)` member call, whose bool return a caller
+# must check itself. The SafeERC20 spellings are dropped from the alternation
+# (`.safeTransfer` cannot match `\.transfer` — the preceding character is `e`,
+# and the `T` is capitalised), so a hit here means a raw call is present
+# regardless of what else the body contains.
+#
+# It exists because the `noReturnTransfer` verdict used to be decided by
+# "does _SAFE_WRAPPER_PATTERN match anywhere in this body", first-match-wins,
+# and TOKEN_TRANSFER_PATTERN could not tell the two forms apart. A body holding
+# *both* — the `if (useTransfer) token.transfer(…) else token.safeTransfer(…)`
+# two-way branch — scored `safe` on the wrapper in the else arm while the raw
+# arm silently discarded the return value. That is the shape the dimension
+# exists to catch, and it was the one shape that read as clean. (#3707)
+_RAW_TOKEN_TRANSFER_PATTERN = re.compile(
+    r"\.(transferFrom)\s*\("
     r"|\.(transfer)\s*\(\s*(?=(?:[^(),]|\([^()]*\))*,)",
     re.MULTILINE,
 )
@@ -520,7 +540,8 @@ ORACLE_TRY_CATCH_PATTERN = re.compile(
 # ``require(block.timestamp - lastUpdate <= MAX_AGE)`` was still reported under
 # oracleRisks.timeStalenessGaps / unvalidatedZeroPrice. (#3203)
 _LATEST_ROUND_DESTRUCTURE_RE = re.compile(
-    r"\(\s*([^()]*?)\)\s*=\s*[\w.]+(?:\s*\([^()]*\))?\.latestRoundData\s*\(\s*\)",
+    r"\(\s*([^()]*?)\)\s*=\s*[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?"
+    r"\.latestRoundData\s*\(\s*\)",
 )
 
 
@@ -719,9 +740,17 @@ REPLAY_PROTECTION_PATTERN = re.compile(
 # dominant Solidity idiom ``Interface(addr).method(...)`` (and ``foo().bar()``);
 # without it a cast/call receiver ending in ``)`` never matched, so the most
 # common token-egress form ``IERC20(token).transfer(...)`` was silently skipped.
+# That cast argument admits one level of nesting, because it is very often
+# itself a call: a flat ``[^()]*`` cannot cross the parens of ``asset()``, so
+# the ERC-4626 idiom ``IERC20(asset()).transfer(...)`` was still skipped, and
+# ``IPool(factory.getPool(a,b)).swap(...)`` matched the *inner* ``factory.
+# getPool(`` — attributing the flow to the wrong callee. The two capture
+# patterns below move with it: they decide whether a call found here is
+# already checked, and widening the finder alone would report a correctly
+# written nested-cast call as an unchecked return. (#3701)
 # Group indices are unchanged (1 = leading identifier, 2 = method).
 _EXT_CALL_PATTERN = re.compile(
-    r"(\b\w+)(?:\s*\([^()]*\))?\.(\w+)\s*\(", re.MULTILINE
+    r"(\b\w+)(?:\s*\((?:[^()]|\([^()]*\))*\))?\.(\w+)\s*\(", re.MULTILINE
 )
 
 # Methods whose return values are commonly discarded unsafely.
@@ -773,7 +802,7 @@ _INLINE_RETURN_WRAP_PATTERN = re.compile(
 # correctly-checked transfer written the dominant way was reported as a discarded
 # return while the bare-receiver spelling was suppressed. (#2921)
 _RETURN_CAPTURE_PATTERN = re.compile(
-    r"\b(?:bool\s+)?(\w+)\s*=\s*[\w.]+(?:\s*\([^()]*\))?\.\w+\s*\(",
+    r"\b(?:bool\s+)?(\w+)\s*=\s*[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\.\w+\s*\(",
 )
 
 # Native ETH send: `.transfer(` whose argument list holds no top-level comma.
@@ -1265,17 +1294,23 @@ def _scan_token_compatibility(
             zero_status = "notApplicable"
 
         # ── 5. noReturnTransfer (SafeERC20 usage) ────────────────────
-        has_transfer = bool(TOKEN_TRANSFER_PATTERN.search(body))
+        # A raw call decides the dimension even when a SafeERC20 wrapper is also
+        # present: the wrapper protects the branch it is in, not the sibling
+        # branch that drops the bool. Checking the wrapper first let the safe arm
+        # of a two-way `useTransfer` branch mask the unsafe one. (#3707)
+        raw_m = _RAW_TOKEN_TRANSFER_PATTERN.search(body)
         has_safe_wrapper = bool(_SAFE_WRAPPER_PATTERN.search(body))
         no_return_pattern = ""
-        if has_safe_wrapper:
+        if raw_m:
+            no_return_status = "unsafe"
+            no_return_pattern = (
+                f"raw: {raw_m.group(0)}"[:80] if not has_safe_wrapper
+                else f"mixed: raw {raw_m.group(0).strip()} and a safe wrapper"[:80]
+            )
+        elif has_safe_wrapper:
             sm = _SAFE_WRAPPER_PATTERN.search(body)
             no_return_pattern = sm.group(0)[:80] if sm else ""
             no_return_status = "safe"
-        elif has_transfer:
-            tm = TOKEN_TRANSFER_PATTERN.search(body)
-            no_return_pattern = f"raw: {tm.group(0)}" if tm else ""
-            no_return_status = "unsafe"
         elif opaque:
             # The Connext M-03 shape: the transfer happens inside a hand-rolled
             # wrapper (`LibERC20.wrapCall`), so whether the return value is
@@ -2882,7 +2917,7 @@ def _build_value_entry_points(results: list[_FileScanResult]) -> list[str]:
 
 # ── optional tool runners ──────────────────────────────────────────────────
 
-def _run_slither_call_graph(repo: Path) -> str | None:
+def _run_slither_call_graph(repo: Path, output_dir: Path | None = None) -> str | None:
     """Run ``slither --print call-graph`` over EVERY Solidity project root.
 
     A single ``slither .`` from ``cwd=repo`` is one compilation unit, and a
@@ -2893,12 +2928,38 @@ def _run_slither_call_graph(repo: Path) -> str | None:
     path, so an empty one is a coverage hole that looks like a small protocol.
     Per root, with the per-file fallback for a root that compiles nothing.
     (#3774)
+
+    The ``call-graph`` printer's real output is not the stdout this saves as a
+    sidecar: it is the ``.dot`` files slither writes into the directory it ran
+    from, which the sweep has made a project root INSIDE THE AUDITED REPO. This
+    call site never collected them, so every run dropped one
+    ``all_contracts.call-graph.dot`` plus one per contract into the target's
+    working tree and left them there — 194 untracked files across a
+    three-repo target, which makes ``git status`` unusable and pollutes the
+    diff that p9 ``remediation_check`` / ``remediation_review`` and
+    ``review_diff`` scope themselves by. #3789 fixed exactly this for
+    ``source_level_arch_viz``'s copy of the printer; the fix could not reach
+    here because this module runs its own sweep. :class:`DotCollector` is that
+    remedy factored out, so the two do not drift again. The dots land under
+    ``visualizations/call-graph/<repo>/<root>/`` — the deliverable rather than
+    the evidence, and named so that a target audited one build root at a time
+    (this one has no unified ``foundry.toml``) does not overwrite its own
+    graphs, every root having written a file called
+    ``all_contracts.call-graph.dot``. (#3812)
     """
     if not which("slither"):
         _log("slither not found, skipping call-graph")
         return None
     _log("slither --print call-graph (per project root)")
-    sweep = sweep_slither(repo, ["--print", "call-graph", "--no-fail"])
+    dots = DotCollector(repo)
+    sweep = sweep_slither(
+        repo, ["--print", "call-graph", "--no-fail"],
+        before_unit=dots.before_unit, on_unit=dots.on_unit,
+    )
+    kept = dots.move_into(
+        output_dir / "visualizations" / "call-graph" if output_dir else None)
+    if kept:
+        _log(f"call-graph: {kept} dot files moved into visualizations/call-graph/")
     if sweep.coverageLimitation:
         _log(f"call-graph: {sweep.coverageLimitation}")
         return f"=== coverage: {sweep.coverageLimitation} ===\n{sweep.text()}"
@@ -3321,7 +3382,8 @@ def run_value_flow_scan(
 
     # Optional tool runs
     if not skip_tools:
-        save_raw(output_dir, "slither-call-graph", _run_slither_call_graph(repo))
+        save_raw(output_dir, "slither-call-graph",
+                 _run_slither_call_graph(repo, output_dir))
 
     _reconcile_deadline_claims(mev_exposure, sig_semantics)
 

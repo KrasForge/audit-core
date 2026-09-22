@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core import chains as chain_registry
+from audit_core.kernel import strip_noncode
 from audit_core.models import (
     ContractInstance,
     DeploymentChain,
@@ -95,6 +96,11 @@ _PROBE_CHAIN_FAILURE_LIMIT = 3
 # protocol's instance list cannot turn into hundreds of sequential calls. The
 # truncation is recorded in the notes, never applied silently. (#2769)
 _PROBE_SEED_CAP = 25
+# Upper bound on the `cast code` calls spent verifying one factory's children.
+# A busy factory's creation-event log can hold thousands of address words, and
+# each check is a round-trip; beyond the cap the candidates are withheld (never
+# reported unverified) and `childCount` is a floor, which the notes say. (#3702)
+_CHILD_VERIFY_CAP = 250
 
 # Common EVM chain-id → canonical name, so broadcast artifacts (which record a
 # numeric chainId) group under the same chain the client named in scope.
@@ -130,6 +136,7 @@ _PUBLIC_RPC: dict[str, str] = {
     "linea": "https://rpc.linea.build",
     "blast": "https://rpc.blast.io",
     "polygon-zkevm": "https://zkevm-rpc.com",
+    "bob": "https://rpc.gobob.xyz",
 }
 
 
@@ -182,6 +189,23 @@ def _scope_chain_name(ch: dict) -> str:
     return _canon(ch.get("name", "") or "")
 
 
+def _declared_chain_id(ch: dict) -> int:
+    """Numeric ``chainId`` an entry declares, or 0 when it declares none.
+
+    Kept separate from :func:`_scope_chain_name`, which only *resolves* an id
+    against the registry and therefore discards one the registry does not
+    carry. (#3706)
+    """
+    cid = ch.get("chainId")
+    if isinstance(cid, bool):
+        return 0
+    if isinstance(cid, int):
+        return cid if cid > 0 else 0
+    if isinstance(cid, str) and cid.strip().isdigit():
+        return int(cid.strip())
+    return 0
+
+
 def _valid_addr(addr: str) -> bool:
     return bool(_ADDR_RE.fullmatch(addr)) and int(addr, 16) != 0
 
@@ -197,17 +221,37 @@ _PROXY_HINTS: list[tuple[str, re.Pattern[str]]] = [
     ("minimal-proxy", re.compile(r"Clones|clone\(|cloneDeterministic|EIP1167")),
 ]
 
+# A CONTRACT-CREATION site: the only evidence that names something a factory.
+#
+# This used to also accept two pure NAMING heuristics — `function create…(` and
+# `emit …Created`/`…Deployed` — which say nothing about whether the contract can
+# deploy anything. A registry whose `createOrder(...)` writes a struct into
+# `mapping(uint256 => Order) orders` and emits `OrderCreated(uint256, address,
+# address, address, uint256)` matched BOTH, was named a factory, and had its
+# whole event log enumerated as children: 473 "clones", 470 of them EOAs, the
+# first one the protocol's own owner. `create`/`created` is the vocabulary of
+# every order book, auction, vault-position and proposal in DeFi; it is not the
+# vocabulary of CREATE. Require the deploy expression itself. (#3702)
+#
+# The raw-EVM deploy path is included: a CREATE2 deployer whose CONSTRUCTOR
+# returns runtime code declares no `function create…`, constructs no `new X{}`
+# and emits no `…Deployed` event, and on a beacon-proxy protocol that is the
+# contract which mints every proxy. (#3552)
+#
+# `new bytes(n)` / `new string(n)` are memory allocations, not deployments;
+# `new X[](n)` cannot match because the bracket precedes the paren.
 _FACTORY_HINT = re.compile(
-    r"function\s+(?:create|deploy|clone)\w*\s*\(|new\s+\w+\s*\{|"
-    r"emit\s+\w*(?:Deployed|Created)\b|Clones\.|"
-    # The raw-EVM deploy path. A CREATE2 deployer whose CONSTRUCTOR returns
-    # runtime code declares no `function create…`, constructs no `new X{}` and
-    # emits no `…Deployed` event, so every pattern above missed it — and on a
-    # beacon-proxy protocol that is the contract which mints every proxy. The
-    # artefact named four factories, one of them a pure interface, and omitted
-    # the real deployer. (#3552)
+    r"\bnew\s+(?!bytes\b|string\b)\w+\s*[({]|"
     r"\bcreate2\s*\(|\bcreate\s*\(\s*0|"
-    r"type\s*\(\s*\w+\s*\)\s*\.\s*creationCode|Create2\s*\.\s*deploy")
+    r"\bClones\s*\.|\bcloneDeterministic\s*\(|EIP1167|"
+    r"type\s*\(\s*\w+\s*\)\s*\.\s*creationCode|\bCreate2\s*\.\s*deploy")
+
+# The subset of the creation sites above that mint MINIMAL PROXIES, i.e. the
+# only source evidence that a child is literally a `clone`. Without it a child
+# is recorded as an "instance": kind is a claim later phases reason over (a
+# clone shares its implementation's code and keeps its own storage), and it must
+# follow the evidence rather than the enumeration path. (#3702)
+_CLONE_HINT = re.compile(r"\bClones\s*\.|\bcloneDeterministic\s*\(|EIP1167")
 
 #: A file that declares only interfaces. `function createVault(...) external;`
 #: in an `interface` matches the factory hint above, but an interface has no
@@ -223,8 +267,13 @@ def is_deployable_source(text: str) -> bool:
     False for a file whose only declarations are interfaces. An abstract
     contract still counts: it carries a body, and a factory is routinely
     declared abstract and inherited.
+
+    Comments are blanked first. `_CONTRACT_DECL` is a bare word match, so the
+    NatSpec line `/// @notice The relay contract` followed by `function relay()`
+    read as a `contract` declaration named `function` — which is how an
+    interface-only file passed the very guard that exists to reject it. (#3702)
     """
-    return bool(_CONTRACT_DECL.search(text or ""))
+    return bool(_CONTRACT_DECL.search(strip_noncode(text or "")))
 
 _FACTORY_EVENT = re.compile(
     r"event\s+(\w*(?:Deployed|Created)\s*\([^)]*\))")
@@ -350,11 +399,18 @@ def _scan_factory_sources(
             if pat.search(text):
                 proxy_types.add(ptype)
         static_pairs.extend(static_proxy_pairs(text, p.name))
-        if _FACTORY_HINT.search(text) and is_deployable_source(text):
-            event = _FACTORY_EVENT.search(text)
+        # Factory detection runs on comment-blanked code. A creation site is
+        # now the sole factory evidence, and NatSpec routinely describes one
+        # ("deploys a new Vault (...)", "@dev uses Clones.clone") in a file that
+        # deploys nothing — the grep an auditor runs by hand to check the claim
+        # hits exactly that prose. (#3702)
+        code = strip_noncode(text)
+        if _FACTORY_HINT.search(code) and is_deployable_source(text):
+            event = _FACTORY_EVENT.search(code)
             entry = FactoryEntry(
                 address="",
                 childEvent=event.group(1).strip() if event else "",
+                createsVia="clone" if _CLONE_HINT.search(code) else "create",
                 source=f"deploy-script:{p.name}" if "script" in str(p).lower()
                 else f"source:{p.name}",
             )
@@ -364,7 +420,7 @@ def _scan_factory_sources(
             # deploys would otherwise join to the VAULT's address and enumerate
             # that address's logs as factory children — a fabricated child set.
             # Withhold the ambiguous key rather than guess. (#2579)
-            decls = _CONTRACT_DECL.findall(text)
+            decls = _CONTRACT_DECL.findall(code)
             names = {p.stem}
             if len(decls) == 1:
                 names.update(decls)
@@ -746,20 +802,33 @@ def _probe_cross_chain(
 def _enumerate_factory_children(
     factory: str, event: str, rpc: str, repo: Path,
     *, stats: CastStats | None = None,
-) -> list[str]:
+) -> list[str] | None:
     """Enumerate a factory's child instances via ``cast logs`` (doc 0.6 step 4).
 
-    Filters logs to the factory address (optionally by its child-creation event
-    signature) and extracts the created-contract addresses ABI-encoded in the
+    Filters logs to the factory address AND to its child-creation event
+    signature, then extracts the created-contract addresses ABI-encoded in the
     log topics/data. Returns addresses other than the factory itself.
+
+    Returns ``None`` — "not enumerated" — when there is no child-creation event
+    to key the query on. This used to fall back to an UNFILTERED
+    ``cast logs --address <factory>``, which returns every log the address has
+    ever emitted, and :func:`_addresses_from_logs` then read every left-padded
+    address word in those topics/data as a created contract. Those words are
+    event *parameters*: a sender, an order owner, a token. On a BOB gateway
+    registry whose source contains no contract-creation site at all (its
+    "children" are struct records in a mapping) that fabricated 473 instances
+    stamped ``kind="clone"``, the first of which was the registry's own
+    ``owner()``. An unkeyed log dump cannot tell a created child from a
+    counterparty, so withhold it: the caller records that step 4 did not run,
+    which is not the same claim as "this factory spawned nothing". (#3831)
     """
-    args = ["logs", "--address", factory, "--rpc-url", rpc]
-    # ``childEvent`` may carry the declared name+params e.g.
+    # ``childEvent`` carries the declared name+params e.g.
     # ``InstanceDeployed(address)``; cast accepts it as the event signature and
-    # narrows the query by topic0. Fall back to an unfiltered address query.
+    # narrows the query by topic0.
     ev = (event or "").strip()
-    if ev and "(" in ev:
-        args.append(ev)
+    if not ev or "(" not in ev:
+        return None
+    args = ["logs", "--address", factory, "--rpc-url", rpc, ev]
     out = _cast_call(args, repo, stats=stats, timeout=_LOGS_TIMEOUT)
     factory_lc = factory.lower()
     return [a for a in _addresses_from_logs(out) if a != factory_lc]
@@ -800,97 +869,142 @@ def probe_onchain(
     # host, an expired API key, or a rate-limited endpoint fails EVERY call, and
     # `cast` reports that with a non-zero exit that used to be swallowed whole.
     # Establish once whether the RPC answers at all. (#2590)
-    _, result.rpcReachable = _cast_probe(
+    _, default_rpc_reachable = _cast_probe(
         ["chain-id", "--rpc-url", rpc], repo, stats=result.stats)
-    if not result.rpcReachable:
-        msg = "rpc unreachable, on-chain classification skipped"
+    result.rpcReachable = default_rpc_reachable
+    rpc_health: dict[str, bool] = {rpc: default_rpc_reachable}
+
+    def _rpc_usable(url: str) -> bool:
+        if not url:
+            return False
+        if url not in rpc_health:
+            _, rpc_health[url] = _cast_probe(
+                ["chain-id", "--rpc-url", url], repo, stats=result.stats)
+        if rpc_health[url]:
+            result.rpcReachable = True
+        return rpc_health[url]
+
+    if not default_rpc_reachable:
+        msg = "default rpc unreachable; trying any chain-specific RPCs"
         if result.stats.first_error:
             msg += f" ({result.stats.first_error})"
         _log(msg)
         result.notes.append(msg)
 
-    if result.rpcReachable:
-        for inst in instances:
-            impl = _cast_call(
-                ["implementation", inst.address, "--rpc-url", rpc], repo,
-                stats=result.stats)
-            impl_addr = impl.lower() if impl and _valid_addr(impl) else ""
-            if not impl_addr:
-                # `cast implementation` is not in every foundry build and a
-                # transparent proxy's implementation() reverts for a non-admin
-                # caller, so fall back to reading the ERC-1967 implementation
-                # slot directly — the constant was defined but never read.
-                # (#3026)
-                impl_addr = _decode_addr(_cast_call(
-                    ["storage", inst.address, ERC1967_IMPL_SLOT,
-                     "--rpc-url", rpc], repo, stats=result.stats))
+    for inst in instances:
+        # A deployment belongs to its own chain.  Using the single default RPC
+        # for every instance silently classified Base/Arbitrum addresses against
+        # Ethereum whenever a multi-chain scope was supplied.
+        inst_rpc = chain_rpcs.get(_canon(inst.chain), "") or rpc
+        if not _rpc_usable(inst_rpc):
+            result.notes.append(
+                f"RPC unavailable for {inst.chain or 'unknown chain'}; "
+                f"{inst.address} was not classified on-chain")
+            continue
+        impl = _cast_call(
+            ["implementation", inst.address, "--rpc-url", inst_rpc], repo,
+            stats=result.stats)
+        impl_addr = impl.lower() if impl and _valid_addr(impl) else ""
+        if not impl_addr:
+            # `cast implementation` is not in every foundry build and a
+            # transparent proxy's implementation() reverts for a non-admin
+            # caller, so fall back to reading the ERC-1967 implementation slot.
+            impl_addr = _decode_addr(_cast_call(
+                ["storage", inst.address, ERC1967_IMPL_SLOT,
+                 "--rpc-url", inst_rpc], repo, stats=result.stats))
+        if impl_addr:
+            inst.kind = "proxy"
+            admin_out, admin_ok = _cast_probe(
+                ["storage", inst.address, ERC1967_ADMIN_SLOT,
+                 "--rpc-url", inst_rpc], repo, stats=result.stats)
+            if not admin_ok:
+                proxy_type = "erc1967"
+            else:
+                proxy_type = "transparent" if _decode_addr(admin_out) else "uups"
+            result.pairs.append(ProxyImplPair(
+                proxy=inst.address, implementation=impl_addr,
+                proxyType=proxy_type, source="onchain", chain=inst.chain))
+            continue
+        beacon = _cast_call(
+            ["storage", inst.address, ERC1967_BEACON_SLOT,
+             "--rpc-url", inst_rpc], repo, stats=result.stats)
+        beacon_addr = _decode_addr(beacon)
+        if beacon_addr:
+            inst.kind = "beacon"
+            impl_addr = _decode_addr(_cast_call(
+                ["call", beacon_addr, "implementation()(address)",
+                 "--rpc-url", inst_rpc], repo, stats=result.stats))
             if impl_addr:
-                inst.kind = "proxy"
-                # Distinguish transparent (ERC-1967 admin slot populated by a
-                # ProxyAdmin) from UUPS (upgrade logic in the implementation,
-                # admin slot empty) — proxyType was hardcoded "erc1967", which
-                # the Phase-4 upgradeability lane cannot act on. When the slot
-                # read itself fails the distinction is unproven, so fall back to
-                # "erc1967" rather than asserting "uups" from a failed call.
-                # (#3026)
-                admin_out, admin_ok = _cast_probe(
-                    ["storage", inst.address, ERC1967_ADMIN_SLOT,
-                     "--rpc-url", rpc], repo, stats=result.stats)
-                if not admin_ok:
-                    proxy_type = "erc1967"
-                else:
-                    proxy_type = ("transparent" if _decode_addr(admin_out)
-                                  else "uups")
-                result.pairs.append(ProxyImplPair(
-                    proxy=inst.address, implementation=impl_addr,
-                    proxyType=proxy_type, source="onchain", chain=inst.chain))
-                continue
-            beacon = _cast_call(
-                ["storage", inst.address, ERC1967_BEACON_SLOT,
-                 "--rpc-url", rpc], repo, stats=result.stats)
-            beacon_addr = _decode_addr(beacon)
-            if beacon_addr:
-                inst.kind = "beacon"
-                # Resolve the beacon's implementation() — the shared child impl.
-                impl_addr = _decode_addr(_cast_call(
-                    ["call", beacon_addr, "implementation()(address)",
-                     "--rpc-url", rpc], repo, stats=result.stats))
-                if impl_addr:
-                    result.children.append(ContractInstance(
-                        address=impl_addr, kind="implementation",
-                        source="onchain-beacon", label="beacon-impl",
-                        chain=inst.chain))
-                continue
-            facets = _cast_call(
-                ["call", inst.address, "facetAddresses()(address[])",
-                 "--rpc-url", rpc], repo, stats=result.stats)
-            if facets:
-                inst.kind = "diamond"
-                # ``facetAddresses()`` returns a decoded ``address[]`` of plain
-                # ``0x<40hex>`` addresses, not left-padded 32-byte log words, so
-                # parse it with the plain-address extractor (mirrors the beacon
-                # path's use of ``_decode_addr``).
-                for facet in _addresses_from_call(facets):
-                    result.children.append(ContractInstance(
-                        address=facet, kind="implementation",
-                        source="onchain-diamond", label="facet",
-                        chain=inst.chain))
+                result.children.append(ContractInstance(
+                    address=impl_addr, kind="implementation",
+                    source="onchain-beacon", label="beacon-impl",
+                    chain=inst.chain))
+            continue
+        facets = _cast_call(
+            ["call", inst.address, "facetAddresses()(address[])",
+             "--rpc-url", inst_rpc], repo, stats=result.stats)
+        if facets:
+            inst.kind = "diamond"
+            for facet in _addresses_from_call(facets):
+                result.children.append(ContractInstance(
+                    address=facet, kind="implementation",
+                    source="onchain-diamond", label="facet",
+                    chain=inst.chain))
 
     # Factory child enumeration (doc 0.6 step 4) for factories with an address.
     for fac in factories:
         addr = (fac.address or "").lower()
         if not _valid_addr(addr):
             continue
-        frpc = chain_rpcs.get(fac.chain, "") or rpc
-        if frpc == rpc and not result.rpcReachable:
-            continue  # would be one guaranteed failure per factory
+        frpc = chain_rpcs.get(_canon(fac.chain), "") or rpc
+        if not _rpc_usable(frpc):
+            continue
         child_addrs = _enumerate_factory_children(
             addr, fac.childEvent, frpc, repo, stats=result.stats)
-        fac.childCount = len(child_addrs)
-        for c in child_addrs:
+        if child_addrs is None:
+            # Not enumerable, not empty: ``childCount`` stays -1 (unknown) and
+            # the gap is recorded, rather than the log dump's event
+            # counterparties being reported as spawned instances. (#3831)
+            msg = (f"factory {addr} on {fac.chain or 'the target chain'} not "
+                   "enumerated: no child-creation event declared in source to "
+                   "key the log query on")
+            _log(msg)
+            result.notes.append(msg)
+            continue
+        # Every candidate must HOLD CODE before it is named a child. Even a
+        # creation-event-keyed query returns the event's other address
+        # parameters — `event VaultDeployed(address vault, address owner)`
+        # yields the owner too — and an address with no code is not a contract,
+        # so it cannot be an instance of anything. This check was absent, and
+        # `kind` / `storageIndependent` are claims p2 and p4 reason over: a
+        # phantom per-instance trust surface costs review budget the target
+        # never earned. A candidate whose `cast code` call FAILED is undecided,
+        # not codeless, and is withheld with its own count. (#3702)
+        verified: list[str] = []
+        no_code = 0
+        undecided = 0
+        capped = max(0, len(child_addrs) - _CHILD_VERIFY_CAP)
+        for c in child_addrs[:_CHILD_VERIFY_CAP]:
+            out, ok = _cast_probe(
+                ["code", c, "--rpc-url", frpc], repo, stats=result.stats)
+            if not ok:
+                undecided += 1
+            elif _has_code(out):
+                verified.append(c)
+            else:
+                no_code += 1
+        kind = "clone" if fac.createsVia == "clone" else "instance"
+        fac.childCount = len(verified)
+        for c in verified:
             result.children.append(ContractInstance(
-                address=c, kind="clone", source="onchain-factory",
+                address=c, kind=kind, source="onchain-factory",
                 label="factory-child", chain=fac.chain))
+        if no_code or undecided or capped:
+            result.notes.append(
+                f"factory {addr}: {len(verified)} of {len(child_addrs)} "
+                f"address(es) in its creation-event logs hold code and are "
+                f"reported as children ({no_code} had none, {undecided} could "
+                f"not be checked, {capped} beyond the verification cap)")
 
     # Same-address cross-chain probing (doc 0.6 step 1) — "missing chain".
     seed_addrs: list[str] = []
@@ -986,7 +1100,15 @@ def run_deployment_set(
     # Names are canonicalised through the registry so one physical chain is one
     # chain key however the client spelled it. (#2588)
     chain_names: list[str] = []
-    unresolved_labels: list[str] = []
+    # Declared chain ids for chains the registry does not know, keyed by the
+    # canonical chain key. Without this the id the client stated in
+    # scope.chains[].chainId was dropped on the floor and the chain was
+    # reported with `chainId: 0` — a positive assertion of a WRONG chain id,
+    # which is worse than an absent field, and one that flows downstream into
+    # p5/p6/p8 consumers of deployment-set.json. (#3706)
+    declared_ids: dict[str, int] = {}
+    unregistered_with_id: list[str] = []
+    unregistered_no_id: list[str] = []
     for ch in scope.get("chains", []) or []:
         if not isinstance(ch, dict):
             continue
@@ -994,7 +1116,12 @@ def run_deployment_set(
         if not name:
             continue
         if not chain_registry.resolve(name):
-            unresolved_labels.append(name)
+            cid = _declared_chain_id(ch)
+            if cid:
+                declared_ids.setdefault(name, cid)
+                unregistered_with_id.append(f"{name} (chainId {cid})")
+            else:
+                unregistered_no_id.append(name)
         if name not in chain_names:
             chain_names.append(name)
     if isinstance(intake, dict):
@@ -1005,15 +1132,29 @@ def run_deployment_set(
                 name = _canon(raw)
                 if name and name not in chain_names:
                     chain_names.append(name)
-    if unresolved_labels:
-        # A declared chain the registry cannot resolve stays outside the
-        # declared set, so the cross-chain probe can report the client's OWN
-        # chain as an undeclared discovery. Surface the mislabelled entry rather
-        # than letting it inflate discoveredChains silently. (#2593)
-        msg = ("declared chain(s) not in the registry: "
-               + ", ".join(sorted(set(unresolved_labels)))
+    # A declared chain the registry cannot resolve stays outside the declared
+    # set, so the cross-chain probe can report the client's OWN chain as an
+    # undeclared discovery. Surface the mislabelled entry rather than letting it
+    # inflate discoveredChains silently. (#2593)
+    #
+    # The two cases carry DIFFERENT remediation, and merging them told an
+    # operator who had already declared `chainId: 60808` to "add a chainId" —
+    # advice that names a field they had populated, so following it changed
+    # nothing. Only a missing id is the operator's to fix; an id audit-core
+    # simply does not carry is audit-core's gap, and the honest thing is to name
+    # the consequence instead of inventing a user action. (#3706)
+    if unregistered_no_id:
+        msg = ("declared chain(s) not in the registry and with no chainId: "
+               + ", ".join(sorted(set(unregistered_no_id)))
                + ". Add a chainId to scope.chains[] so cross-chain discovery "
                  "can exclude them")
+        _log(msg)
+        notes.append(msg)
+    if unregistered_with_id:
+        msg = ("declared chain(s) not in audit-core's chain registry: "
+               + ", ".join(sorted(set(unregistered_with_id)))
+               + ". The declared chainId is carried through as-is; "
+                 "same-address cross-chain probing is skipped for them")
         _log(msg)
         notes.append(msg)
 
@@ -1097,7 +1238,18 @@ def run_deployment_set(
             declared_chains=declared_chains,
             chain_rpcs=chain_rpcs,
         )
-        dset.proxyImplementationPairs = probe.pairs
+        # On-chain evidence augments the deterministic source evidence.  An RPC
+        # option must never make an already-known static beacon/implementation
+        # edge disappear merely because cast was absent or the endpoint failed.
+        merged_pairs: list[ProxyImplPair] = []
+        seen_pairs_out: set[tuple[str, str, str, str]] = set()
+        for pair in [*probe.pairs, *static_pairs]:
+            key = (pair.proxy, pair.implementation, pair.proxyType, pair.chain)
+            if key in seen_pairs_out:
+                continue
+            seen_pairs_out.add(key)
+            merged_pairs.append(pair)
+        dset.proxyImplementationPairs = merged_pairs
         dset.discoveredChains = probe.discovered
         dset.enumeratedChildren = probe.children
         notes.extend(probe.notes)
@@ -1128,11 +1280,22 @@ def run_deployment_set(
 
     # Group instances by chain for the output. Resolve each chain's numeric id
     # from the registry so DeploymentChain.chainId is populated (was always 0).
+    # Registry first, then the two ids that are already in hand for a chain the
+    # registry does not carry: the one the client declared in scope.chains[],
+    # and the bare numeric id `_chain_name` falls back to for a broadcast
+    # artifact whose id is unknown. Both were previously dropped, so a chain
+    # audit-core does not know shipped as `chainId: 0` while its real id sat in
+    # the input. Only a chain with NO id anywhere stays 0. (#3706)
     def _new_chain(name: str) -> DeploymentChain:
         profile = (chain_registry.resolve(name)
                    if isinstance(name, (str, int)) else None)
-        return DeploymentChain(
-            name=name, chainId=profile.chain_id if profile else 0)
+        if profile:
+            return DeploymentChain(name=name, chainId=profile.chain_id)
+        key = str(name).strip().lower()
+        chain_id = declared_ids.get(key, 0)
+        if not chain_id and key.isdigit():
+            chain_id = int(key)
+        return DeploymentChain(name=name, chainId=chain_id)
 
     by_chain: dict[str, DeploymentChain] = {}
     for name in chain_names:

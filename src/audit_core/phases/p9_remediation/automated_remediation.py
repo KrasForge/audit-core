@@ -287,17 +287,53 @@ def reexecute_poc(
         result = run(parts, cwd=repo, timeout=180)
     except Exception:
         return "not-runnable"
-    if result.returncode == 0:
-        return "exploit-still-works"
-    # A timeout (runner.run returns rc 124) means the PoC never finished, not
-    # that the exploit was neutralised — reading it as a fix would be a false
-    # positive. Treat it as inconclusive/not-runnable.
-    if result.returncode == 124:
+    return classify_poc_result(parts, result.returncode, result.stdout or "", result.stderr or "")
+
+
+def classify_poc_result(command: list[str], returncode: int, stdout: str, stderr: str) -> str:
+    """Require an observed target-test outcome; process failure is not a fix."""
+    if returncode not in (0, 1):
         return "not-runnable"
-    output = f"{getattr(result, 'stdout', '') or ''}\n{getattr(result, 'stderr', '') or ''}".lower()
-    if any(sig in output for sig in _POC_SETUP_ERROR_SIGNATURES):
+    output = f"{stdout}\n{stderr}"
+    if any(sig in output.lower() for sig in _POC_SETUP_ERROR_SIGNATURES):
         return "not-runnable"
-    return "exploit-neutralised"
+    outcomes: list[tuple[str, str]] = []
+    # Forge text and JSON are the supported evidence formats. Unknown runners
+    # remain unverified rather than inferring an outcome from their exit code.
+    for match in re.finditer(r"\[(PASS|FAIL)(?::[^\]\n]*)?\]\s+([^\s(]+)\(", output):
+        outcomes.append((match.group(2), match.group(1)))
+    try:
+        payload = json.loads(stdout)
+    except (ValueError, TypeError):
+        payload = {}
+    for suite in payload.values() if isinstance(payload, dict) else []:
+        if not isinstance(suite, dict):
+            continue
+        tests = suite.get("test_results") or {}
+        for name, row in tests.items() if isinstance(tests, dict) else []:
+            if isinstance(row, dict) and row.get("status") in {"Success", "Failure"}:
+                outcomes.append((name.split("(")[0],
+                                 "PASS" if row["status"] == "Success" else "FAIL"))
+    target = ""
+    for i, arg in enumerate(command):
+        if arg in {"--match-test", "-mt"} and i + 1 < len(command):
+            target = command[i + 1]
+        elif arg.startswith("--match-test="):
+            target = arg.split("=", 1)[1]
+    try:
+        selected = [v for name, v in outcomes
+                    if not target or re.search(target, name)]
+    except re.error:
+        return "not-runnable"
+    # Without an explicit selector only a single test is attributable to this
+    # PoC. A broad suite's unrelated failures cannot neutralise the exploit.
+    if not selected or (not target and len(set(outcomes)) != 1):
+        return "not-runnable"
+    if all(v == "PASS" for v in selected):
+        return "exploit-still-works" if returncode == 0 else "not-runnable"
+    if all(v == "FAIL" for v in selected) and returncode == 1:
+        return "exploit-neutralised"
+    return "not-runnable"
 
 
 def _collect_fix_commits(
@@ -568,7 +604,7 @@ def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
 
     executed = executed_test_count(
         f"{result.stdout or ''}\n{result.stderr or ''}")
-    if executed == 0:
+    if not executed or result.returncode not in (0, 1):
         return REGRESSION_NOT_RUN
     return "pass" if result.returncode == 0 else "fail"
 

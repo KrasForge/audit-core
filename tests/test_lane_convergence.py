@@ -95,6 +95,11 @@ SINGLETON = [
 ]
 
 
+# These fixtures represent separately recorded discovery runs.
+for _finding_row in CANCEL_BUG + FULFILL_BUGS + SINGLETON:
+    _finding_row["discoveryId"] = "run-" + _finding_row["lane"]
+
+
 class TestMechanismSignature:
     def test_recognises_shared_mechanism_across_wordings(self) -> None:
         a = mechanism_signature(CANCEL_BUG[0]["title"], CANCEL_BUG[0]["description"])
@@ -286,11 +291,11 @@ class TestFunctionResolution:
         src.parent.mkdir(parents=True)
         src.write_text("contract TM {\n  function cancel() external {\n" + "    x();\n" * 4 + "  }\n}\n")
         findings = [
-            {"id": "F-001", "lane": "business-logic", "severity": "High", "line": 3,
+            {"id": "F-001", "discoveryId": "run-business", "lane": "business-logic", "severity": "High", "line": 3,
              "file": "contracts/" + TM,
              "title": "Clawback burns from the wrong balance",
              "description": "unbounded accounting: the bonus stays minted."},
-            {"id": "F-002", "lane": "spec-conformance", "severity": "High", "line": 3,
+            {"id": "F-002", "discoveryId": "run-spec", "lane": "spec-conformance", "severity": "High", "line": 3,
              "file": TM,
              "title": "Clawback contradicts the cooling-off guarantee",
              "description": "The whitepaper says the entitlement returns to the protocol."},
@@ -354,7 +359,7 @@ class TestArtifactRoundTrip:
 
 
 def _finding(fid, lane, line, title, severity="high", description=""):
-    return {"id": fid, "lane": lane, "file": "Auction.sol", "line": line,
+    return {"id": fid, "lane": lane, "discoveryId": "run-" + lane, "file": "Auction.sol", "line": line,
             "title": title, "severity": severity, "description": description}
 
 

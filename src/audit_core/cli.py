@@ -17,6 +17,7 @@ from audit_core.output_location import (
     DEFAULT_OUTPUT_DIR,
     default_output_dir,
 )
+from audit_core.phase_closure import PROPERTY_STATES as _PROPERTY_STATES
 from audit_core.phase_closure import SPECIALIST_STATES as _SPECIALIST_STATES
 from audit_core.phase_inputs import INCOMPLETE_KEY, load_phase_artifacts
 from audit_core.render import render as _render_md
@@ -92,7 +93,11 @@ def _load_json(
                 sys.exit(_explicit_load_failure(p, label, "no such file"))
             continue
         try:
-            data = json.loads(p.read_text())
+            raw = p.read_text()
+            data = json.loads(raw)
+            from audit_core.artifact_provenance import observe_read
+
+            observe_read(p, raw)
         except (json.JSONDecodeError, OSError) as exc:
             if strict:
                 sys.exit(_explicit_load_failure(p, label, str(exc)))
@@ -349,13 +354,15 @@ def _emit(
     # because three separate modules made that mistake independently. (#3521)
     data = stamp_scope_violations(data, scope_beside(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    from audit_core.artifact_io import atomic_write_text
+
+    atomic_write_text(path, json.dumps(data, indent=2))
     if not quiet:
         print(json.dumps(data, indent=2))
     if markdown:
         md = _render_md(path.name, data)
         if md:
-            path.with_suffix(".md").write_text(md + "\n")
+            atomic_write_text(path.with_suffix(".md"), md + "\n")
 
 
 def _today_iso() -> str:
@@ -626,6 +633,40 @@ def _cmd_record_specialist(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _cmd_record_property(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_property
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    try:
+        result = record_property(
+            output_dir, args.invariant, state=args.state,
+            evidence=args.evidence, blocker=args.blocker)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
+def _cmd_seed_properties(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import seed_properties
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    ids = tuple(
+        i.strip() for raw in (args.invariant or []) for i in str(raw).split(",")
+        if i.strip()
+    )
+    result = seed_properties(output_dir, ids=ids)
+    if not result["total"]:
+        result["notes"] = (
+            "no invariants found to register: derive them first (p2 "
+            "spec_reconstruction / p5 consolidate_invariants), or pass "
+            "--invariant explicitly")
+    print(json.dumps(result, indent=2))
+
+
 def _cmd_phase_waive(args: argparse.Namespace) -> None:
     from audit_core.phase_closure import record_waiver
 
@@ -670,12 +711,23 @@ def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
     # Without it the only way to say "the re-run has now happened" was to record
     # the same defect again, which double-counts the fix. Only the re-run fields
     # move; the evidence is immutable. (#3696)
+    #
+    # `--file-changed` / `--regression-test` are FILLED here when the row leaves
+    # them empty, which is the report-first lifecycle: a row filed from the
+    # phase that hit the bug, before a patch exists, otherwise sat on
+    # `validate`'s "changed no source file" error with no way to clear it. They
+    # were accepted and silently dropped on this path, which read as a
+    # successful completion. Filling an empty field is a new assertion;
+    # overwriting a set one is refused. (#3881)
     if args.update_index is not None:
         try:
             row = update_rerun(
                 output_dir, args.update_index,
                 rerun=args.rerun, rerun_via=args.rerun_via or "",
                 evidence=args.rerun_evidence or "",
+                files_changed=_split(args.file_changed),
+                regression_test=args.regression_test or "",
+                repair_status=getattr(args, "repair_status", "") or "",
             )
         except (IndexError, ValueError) as exc:
             sys.exit(f"error: {exc}")
@@ -700,6 +752,7 @@ def _cmd_record_tool_defect(args: argparse.Namespace) -> None:
         symptom=args.symptom,
         diagnosis=args.diagnosis,
         verdict=args.verdict,
+        repairStatus=getattr(args, "repair_status", "") or "",
         filesChanged=changed,
         regressionTest=args.regression_test or "",
         rerun=args.rerun,
@@ -908,6 +961,35 @@ def _cmd_run(args: argparse.Namespace) -> None:
     print(format_summary(summary))
     if summary["failed"] and not args.keep_going:
         sys.exit(1)
+
+
+def _cmd_deploy_audit(args: argparse.Namespace) -> None:
+    """Launch the GCP deployment slash command through headless Claude Code."""
+    from audit_core.deploy_audit import (
+        DeployAuditError,
+        build_deploy_prompt,
+        make_request,
+        run_deploy_audit,
+    )
+
+    try:
+        request = make_request(
+            args.repo_url,
+            competition_url=args.competition_url,
+            target_ref=args.target_ref,
+            worker=args.worker,
+        )
+        if args.print_prompt:
+            print(build_deploy_prompt(request))
+            return
+        returncode = run_deploy_audit(
+            request,
+            claude_binary=args.claude_bin,
+        )
+    except DeployAuditError as exc:
+        sys.exit(f"error: {exc}")
+    if returncode:
+        sys.exit(returncode)
 
 
 def _cmd_manifest(args: argparse.Namespace) -> None:
@@ -1993,7 +2075,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["metadataFingerprints"] = [asdict(f) for f in fps]
     record_fingerprint_coverage(
-        fp_data, "metadataFingerprints", fps, scope,
+        fp_data, "metadataFingerprints", fps, scope, repo,
     )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
@@ -2059,7 +2141,7 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
     record_fingerprint_coverage(
-        fp_data, "selectorFingerprints", sfs, scope,
+        fp_data, "selectorFingerprints", sfs, scope, repo,
     )
     fp_data["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(repo, fp_data)
@@ -2127,7 +2209,7 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["abiFingerprints"] = [asdict(f) for f in afs]
     record_fingerprint_coverage(
-        fp_data, "abiFingerprints", afs, scope,
+        fp_data, "abiFingerprints", afs, scope, repo,
     )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
@@ -2192,7 +2274,7 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
             pass
     fp_data["structuralFingerprints"] = [asdict(f) for f in sfs]
     record_fingerprint_coverage(
-        fp_data, "structuralFingerprints", sfs, scope,
+        fp_data, "structuralFingerprints", sfs, scope, repo,
     )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
@@ -3113,6 +3195,7 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
     )
     result = run_review_allocation(
         threat_model or None,
+        scope=_load_json(None, output_dir / "p0_scoping" / "scope.json", None, "scope.json"),
         budget_hours=getattr(args, "budget_hours", 40),
         triage=triage or None,
         expected_policies=expected_policies or None,
@@ -3952,7 +4035,15 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError) as exc:
             print(f"warning: failed to read graph-analysis.json: {exc}", file=sys.stderr)
 
-    result = run_state_machine_analysis(repo, graph_analysis=ga, output_dir=tm_dir)
+    sc = _read_json_or_none(output_dir / "p0_scoping" / "scope.json") or {}
+    coupling_spec = None
+    if getattr(args, "coupling_spec", None) is not None:
+        coupling_spec = json.loads(args.coupling_spec.read_text(encoding="utf-8"))
+        if not isinstance(coupling_spec, dict):
+            raise ValueError("The coupling specification must be a JSON object.")
+    result = run_state_machine_analysis(
+        repo, graph_analysis=ga, scope=sc, output_dir=tm_dir,
+        coupling_spec=coupling_spec)
 
     out_path = tm_dir / "state-machine-analysis.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4585,7 +4676,11 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
     existing = _load_json(None, sa_path, None, "static-analysis.json") if sa_path.exists() else None
     _emit(
         sa_path,
-        merge_into(existing, result.to_dict()),
+        # Name the producer so the rows this pass did NOT refresh can be
+        # dated and marked carried-forward instead of reading as current.
+        # (#3742)
+        merge_into(
+            existing, result.to_dict(), producer="standard_static_analyzers"),
         markdown=getattr(args, "markdown", False),
     )
 
@@ -5180,6 +5275,19 @@ def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
     }
     result = run_consolidate_invariants(repo, sources, output_dir=p5_dir)
     _emit(p5_dir / "invariants-consolidated.json", result.to_dict(), markdown=True)
+    # Register the denominator the phase is measured against, here rather than
+    # in a separate step an auditor has to remember. "Every invariant was
+    # decided" is unenforceable without knowing how many there are, and the
+    # consolidated set is the first point at which that number exists. (#3733)
+    from audit_core.phase_closure import seed_properties
+
+    seeded = seed_properties(output_dir)
+    if seeded.get("total"):
+        print(json.dumps({
+            "propertiesRegistered": seeded["total"],
+            "notes": "phase 5 cannot close until each is recorded holds / "
+                     "violated / undecidable (audit-core record-property)",
+        }, indent=2))
 
 
 def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
@@ -5501,6 +5609,7 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
         # (#2340)
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
+        generate_only=getattr(args, "generate_only", False),
     )
 
     tr_path = p5_dir / "test-results.json"
@@ -5598,6 +5707,7 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
         manual_findings=manual_findings or None,
         untested_invariants=untested or None,
         target_name=args.target,
+        output_dir=p5_dir,
         skip_tools=args.skip_tools,
     )
 
@@ -7398,6 +7508,12 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
     # already selects its severity rubric from it. The same signal selects the
     # disclosure policy.
     scope = _load_json(None, p0_dir / "scope.json", None, "scope.json")
+    # The DISCOVERED half of the deployed/live signal (#3703). `scope.chains[]`
+    # is hand-declared intake and stays `[]` on a bounty whose addresses p0 read
+    # out of the repo's own deployments/*.json, so consulting only scope put a
+    # live fund-holding protocol on the coordinated track.
+    deployment_set = _load_json(
+        None, p0_dir / "deployment-set.json", None, "deployment-set.json")
     detected = _platform_from_scope(scope)
     chosen = args.platform or detected
     overrides = {"platform": chosen} if chosen else None
@@ -7424,6 +7540,7 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
         # bounty on live mainnet contracts reported every finding as merely
         # `embargoed`, with no safe-harbor reference cited.
         scope=scope or None,
+        deployment_set=deployment_set or None,
     )
 
     out_path = p8_dir / "disclosure.json"
@@ -7991,6 +8108,8 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         p4,
         lane_shard=lane_shard,
         lane=args.lane,
+        discoveryId=getattr(args, "discovery_id", None),
+        briefId=getattr(args, "brief_id", None),
         status=args.status,
         severity=args.severity,
         title=args.title,
@@ -9004,6 +9123,49 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_spec.set_defaults(func=_cmd_record_specialist)
 
+    p_prop = sub.add_parser(
+        "record-property",
+        help="Record how one derived invariant was DECIDED: holds, violated, "
+             "or undecidable with a named blocker. Phase 5 cannot close while "
+             "any registered invariant is still undecided",
+    )
+    p_prop.add_argument("repo", type=Path, help="Path to the target repository")
+    p_prop.add_argument(
+        "--invariant", required=True, metavar="ID",
+        help="Invariant id, as it appears in the derived invariant set")
+    p_prop.add_argument(
+        "--state", required=True, choices=list(_PROPERTY_STATES),
+        help="holds (checked and held), violated (with --evidence), or "
+             "undecidable (with --blocker)")
+    p_prop.add_argument(
+        "--evidence", default="",
+        help="What decided it: the test, the campaign, the counterexample. "
+             "Required for violated")
+    p_prop.add_argument(
+        "--blocker", default="",
+        help="What stopped it being decided. Required for undecidable")
+    p_prop.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_prop.set_defaults(func=_cmd_record_property)
+
+    p_seed = sub.add_parser(
+        "seed-properties",
+        help="Register the invariant set this run must decide, so 'every "
+             "invariant was decided' has a denominator. Idempotent; unions",
+    )
+    p_seed.add_argument("repo", type=Path, help="Path to the target repository")
+    p_seed.add_argument(
+        "--invariant", action="append", metavar="ID",
+        help="Invariant id to register; repeatable or comma-separated. "
+             "Omit to discover them from the derived invariant artefacts")
+    p_seed.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_seed.set_defaults(func=_cmd_seed_properties)
+
     p_tdefect = sub.add_parser(
         "record-tool-defect",
         help="Record an audit-core defect found (and fixed) while an audit ran, "
@@ -9023,10 +9185,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="The root cause in audit-core's own source, named concretely")
     p_tdefect.add_argument(
         "--update-index", type=int, default=None, metavar="N",
-        help="Update the re-run outcome of the EXISTING defects[N] (0-based, as "
-             "`validate` names it) instead of appending a new record. Only "
-             "--rerun / --rerun-via / --rerun-evidence are applied; the "
-             "symptom, diagnosis, verdict and files changed are immutable")
+        help="Update the EXISTING defects[N] (0-based, as `validate` names it) "
+             "instead of appending a new record. --rerun / --rerun-via / "
+             "--rerun-evidence are applied; --file-changed / --regression-test "
+             "are FILLED when the row leaves them empty (the report-first "
+             "lifecycle) and are refused when they would overwrite. The "
+             "symptom, diagnosis and verdict are immutable")
     p_tdefect.add_argument(
         "--rerun-evidence", default="",
         help="With --update-index: the command that was run and what it "
@@ -9037,6 +9201,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         choices=sorted(_TOOL_DEFECT_VERDICTS),
         help="What the investigation concluded. Only framework-defect may "
              "carry a code change")
+    p_tdefect.add_argument("--repair-status", default="",
+                          choices=["reported", "deferred", "fixed"],
+                          help="Repair state, separate from the defect diagnosis")
     p_tdefect.add_argument(
         "--file-changed", action="append", default=[], metavar="PATH",
         help="Source file the fix touched; repeatable or comma-separated")
@@ -9175,6 +9342,38 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_run.set_defaults(func=_cmd_run)
 
+    p_deploy = sub.add_parser(
+        "deploy-audit",
+        help="Deploy a Git target to an existing GCP Spot worker and launch "
+             "the full Claude-driven audit",
+    )
+    p_deploy.add_argument(
+        "repo_url",
+        help="Credential-free HTTPS Git repository URL for the audit target",
+    )
+    p_deploy.add_argument(
+        "--competition-url", default="",
+        help="Optional credential-free HTTPS bounty or competition URL",
+    )
+    p_deploy.add_argument(
+        "--ref", default="", dest="target_ref", metavar="GIT_REF",
+        help="Immutable target commit or Git ref (default: remote default branch)",
+    )
+    p_deploy.add_argument(
+        "--worker", default="", metavar="WORKER",
+        help="Use a specific Terraform worker key such as worker-01",
+    )
+    p_deploy.add_argument(
+        "--claude-bin", default="claude", metavar="PATH",
+        help="Claude Code executable (default: claude)",
+    )
+    p_deploy.add_argument(
+        "--print-prompt", action="store_true",
+        help="Validate inputs and print the /deploy-audit prompt without "
+             "starting Claude or changing cloud state",
+    )
+    p_deploy.set_defaults(func=_cmd_deploy_audit)
+
     p_manifest = sub.add_parser(
         "manifest",
         help="(Re)generate run-manifest.json for an audit-output directory",
@@ -9245,9 +9444,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--platform", default=None,
         help="Override the platform slug when the competition URL's host is "
              "not recognised (code4rena/c4, cantina, codehawks, sherlock, "
-             "immunefi, hackenproof, hats, secure3, private). The slug picks "
-             "the p7 severity rubric, so a blank one grades every finding on "
-             "the generic ladder",
+             "immunefi, hackenproof, hats, secure3, remedy, private). The slug "
+             "picks the p7 severity rubric, so a blank one grades every "
+             "finding on the generic ladder. A name that matches none of them "
+             "is recorded as given, not dropped",
     )
     p_es.add_argument("--scope", type=Path, default=None)
     p_es.add_argument(
@@ -10451,11 +10651,15 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vmd.add_argument("repo", type=Path, help="Path to the target repository")
     p_vmd.add_argument(
         "--source-chain", required=True, dest="source_chain",
-        help="Source chain name (e.g. evm, soroban, cosmwasm, solana)",
+        help=("Source chain. Profiled chains: cosmwasm, evm, solana, soroban "
+              "(plus their aliases, e.g. ethereum -> evm). Any other name "
+              "writes a skipped artifact and does not compare."),
     )
     p_vmd.add_argument(
         "--dest-chain", required=True, dest="dest_chain",
-        help="Destination chain name (e.g. evm, soroban, cosmwasm, solana)",
+        help=("Destination chain. Profiled chains: cosmwasm, evm, solana, "
+              "soroban (plus their aliases). Any other name writes a skipped "
+              "artifact and does not compare."),
     )
     p_vmd.add_argument(
         "--output-dir", type=Path, default=None,
@@ -10615,6 +10819,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sma.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>{_SIBLING_HELP})",
+    )
+    p_sma.add_argument(
+        "--coupling-spec", type=Path, default=None,
+        help="JSON deployment bindings and forbidden cross-contract lifecycle states",
     )
     p_sma.set_defaults(func=_cmd_state_machine_analysis)
 
@@ -11438,7 +11646,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_hc.add_argument("repo", type=Path, help="Path to the target repository")
     p_hc.add_argument("--invariants", type=Path, default=None)
     p_hc.add_argument("--target", type=str, default=None, help="Target contract name")
-    p_hc.add_argument("--skip-tools", action="store_true", help="Do not invoke halmos")
+    p_hc.add_argument("--skip-tools", action="store_true", help="Skip harness generation and execution")
+    p_hc.add_argument("--generate-only", action="store_true",
+                      help="Prepare the harness without executing Halmos")
     p_hc.add_argument(
         "--force", action="store_true",
         help="Run halmos even when Certora already delivered a verdict. Halmos "
@@ -12912,6 +13122,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af.add_argument("--file", type=str, default=None)
     p_af.add_argument("--line", type=int, default=None)
     p_af.add_argument("--lane", type=str, default=None)
+    p_af.add_argument("--discovery-id", default=None,
+                      help="Origin of the independent investigation; reuse for copied findings")
+    p_af.add_argument("--brief-id", default=None,
+                      help="Shared brief identity; findings from one brief do not corroborate independently")
     p_af.add_argument("--status", type=str, default=None)
     p_af.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
     # The int is intentional (models.Finding.attackObjective, and the
@@ -13429,6 +13643,9 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sso.set_defaults(func=_cmd_scope_signoff)
 
+    from audit_core.replay_cli import register as register_replay
+
+    register_replay(sub)
     _register_scan_subcommands(sub)
 
     if include_packs:
@@ -13561,8 +13778,14 @@ def main() -> None:
     # One command per process here, but the reset keeps the recorder honest when
     # `main()` is driven in-process (tests, `run_pipeline`). (#3697)
     reset_decisions()
-    args.func(args)
-    _record_phase_run(args, gate_output)
+    from audit_core.artifact_provenance import begin_run, end_run
+
+    begin_run(str(args.command))
+    try:
+        args.func(args)
+        _record_phase_run(args, gate_output)
+    finally:
+        end_run()
 
 
 if __name__ == "__main__":

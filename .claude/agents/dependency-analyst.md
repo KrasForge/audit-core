@@ -1,6 +1,6 @@
 ---
 name: dependency-analyst
-model: sonnet
+model: gpt-5.6-luna
 effort: medium
 description: Phase 1 dependency & integration specialist. Use to inventory external dependencies and the protocols/versions the target composes with, and to surface version-specific integration hazards.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core__record_tool_defect

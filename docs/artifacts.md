@@ -19,6 +19,15 @@ and the [phases](phases.md) playbook.
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
   (see [tool surface](tool-surface.md)).
 - Class-to-file mapping below is authoritative (from the server's artifact map).
+- CLI/MCP phase writes through the atomic writer record input/output hashes,
+  producer and run identity in `.artifact-provenance.json` at the output root.
+  `validate` checks these receipts and downstream dependencies for staleness.
+  Legacy artifacts have no retrospective receipt; a defect invalidation with
+  no usable timestamp is explicitly unverified.
+- `tool-defects.json` separates the diagnosis (`verdict`) from `repairStatus`
+  (`reported`, `deferred`, `fixed`) and rerun verification. A deferred confirmed
+  defect remains a coverage limitation. Phase closure separately exposes
+  attempted, errored and never-run tools; an error still leaves work open.
 - **Most** artifacts also get a rendered `.md` sibling, but not all: 21 have no
   renderer registered (`scope-conflicts`, `scope-signoff`, `erc-compliance`,
   `storage-layout-diff`, `value-flow-completeness`, `zk-provenance`, `monitoring`,
@@ -560,6 +569,13 @@ business-logic/composition bugs, record findings with evidence.
 
 ### `findings.json`: `ManualFindings`
 The finding ledger produced across the manual review lanes.
+
+Each finding can carry `discoveryId` and `briefId`. Record the discovery run's
+identity and any shared preliminary brief using `add-finding --discovery-id`
+and `--brief-id` (MCP: `discoveryId`, `briefId`). Lane convergence counts
+independent origins only when discovery provenance is supplied; shared briefs,
+shared discovery IDs and repeated lane origins count together. Lane labels
+alone retain descriptive agreement but cannot justify promotion.
 
 | Field | Type | Notes |
 |---|---|---|

@@ -195,3 +195,43 @@ class TestMappingStateVars:
         assert _is_state_var_type("uint256") is True
         assert _is_state_var_type("mapping(address => uint256") is False
         assert _is_state_var_type("doSomething(x)") is False
+
+
+MULTILINE_IMPORT_SRC = """
+pragma solidity ^0.8.20;
+
+import {Initializable} from "@oz-up/proxy/utils/Initializable.sol";
+import {
+    ERC4626Upgradeable,
+    IERC20
+} from "@oz-up/token/ERC20/extensions/ERC4626Upgradeable.sol";
+import "./GaugeVotes.sol";
+
+contract X {}
+"""
+
+
+class TestMultiLineImports:
+
+    def test_a_brace_list_broken_over_lines_is_still_an_import(self):
+        """`_IMPORT_RE` excluded newlines, so it could only see an import
+        written on ONE line -- and the multi-line brace list is the house style
+        of OpenZeppelin v5. The IR's `imports` tuple silently dropped them, and
+        the byte-identical copy in the p5 scribble workspace staged an import
+        closure with holes that failed `scribble --arm` outright. (#3800)"""
+        unit = parse(MULTILINE_IMPORT_SRC, "X.sol")
+        assert unit.imports == (
+            "@oz-up/proxy/utils/Initializable.sol",
+            "@oz-up/token/ERC20/extensions/ERC4626Upgradeable.sol",
+            "./GaugeVotes.sol",
+        )
+
+    def test_the_match_stays_inside_one_statement(self):
+        """Widening past the newline must not let one `import` swallow the
+        text up to some later string literal."""
+        unit = parse(
+            'pragma solidity ^0.8.20;\n'
+            'import {A} from "a.sol";\n'
+            'contract C { string public s = "not-an-import"; }\n',
+            "C.sol")
+        assert unit.imports == ("a.sol",)
