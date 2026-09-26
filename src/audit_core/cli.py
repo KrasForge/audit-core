@@ -6248,6 +6248,7 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
         rpc=args.rpc,
         skip_tools=args.skip_tools,
         validated_findings=validated or None,
+        audit_root=output_dir,
     )
 
     out_path = p6_dir / "profitability-ledger.json"

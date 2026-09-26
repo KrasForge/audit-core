@@ -271,13 +271,13 @@ def test_validation_model_answers_every_check_and_counts_one_signal(tmp_path):
             assert check.probability == 0.9
     # 6.6: repeatable is filled in the screen's own vocabulary, the class and
     # the label rule's value kept beside it; profitable never moves.
-    for new, old in zip(res.incentiveScreens, base.incentiveScreens):
+    for new, old in zip(res.incentiveScreens, base.incentiveScreens, strict=False):
         assert new.repeatable == "likely"
         assert new.jev["repeatable"]["value"] == "repeatable-per-block"
         assert new.jev["repeatable"]["heuristicValue"] == old.repeatable
         assert new.profitable == old.profitable
     # 6.7: one more signal, with its decision id; the count is otherwise the same.
-    for new, old in zip(res.validatedCandidates, base.validatedCandidates):
+    for new, old in zip(res.validatedCandidates, base.validatedCandidates, strict=False):
         assert new.confidenceSignals == old.confidenceSignals + 1
         assert new.jev["exploitLikely"]["jevDecisionId"] in records
         assert new.jev["exploitLikely"]["heuristicValue"] == old.confidenceSignals
@@ -608,6 +608,128 @@ def test_vacuous_green_reads_degraded_rows_as_undecided():
         {"testRuns": [{"tool": "echidna", "result": "skipped"}]})
     assert "vacuous-green" not in kinds(
         {"testRuns": [{"tool": "forge", "result": "pass"}], "degraded": True})
+
+
+# ── 6.14: governance token, trusted set, capabilities, parameter units ─────
+
+
+_ECON_SOL = """pragma solidity ^0.8.20;
+contract Fees {
+    uint256 public governanceFee = 50;
+    uint256 public constant LIQUIDATION_BONUS = 50;
+    function take(uint256 x) external view returns (uint256) {
+        return x * LIQUIDATION_BONUS / 10000;
+    }
+}
+"""
+
+
+def _run_modeling(tmp_path: Path, monkeypatch):
+    from audit_core.phases.p6_exploit_development import economic_modeling as em
+
+    monkeypatch.setattr(em, "resolve_live_prices", lambda scope: {
+        "eth_price_usd": 3000.0, "gas_price_gwei": 30.0, "source": "default",
+        "price_source": "default", "gas_source": "default"})
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Fees.sol").write_text(_ECON_SOL)
+    root = tmp_path / "audit-output"
+    fingerprint = {"contracts": ["governanceFee"], "category": "lending"}
+    report = em.run_economic_modeling(
+        repo, {}, {}, fingerprint, {}, {}, output_dir=root / "p6_exploit_development")
+    return report, root
+
+
+def _econ_answer(name, q, state):
+    if name == "unit":
+        return "bps"
+    return {"governanceToken": 0.1, "trustedSet": 0.9, "gains": 0.05}.get(name)
+
+
+def test_modeling_no_key_is_unchanged(tmp_path, monkeypatch):
+    report, root = _run_modeling(tmp_path, monkeypatch)
+    assert _no_jev_keys(report.to_dict())
+    # The keyword answer: a contract named like governance reads as a surface.
+    assert len(report.governanceAttackCost.vectors) == 3
+    assert not (root / jev.DECISIONS_FILE).exists()
+
+
+def test_governance_fee_is_not_a_governance_token_when_the_model_answers(tmp_path, monkeypatch):
+    with jev.override_transport(StubTransport(_econ_answer)):
+        report, root = _run_modeling(tmp_path, monkeypatch)
+    assert report.governanceAttackCost.vectors == []
+    rec = report.jev["governanceToken"]
+    assert rec["heuristicValue"] is True and rec["value"] is False
+    assert rec["jevDecisionId"] in _decisions(root)
+    # The unit Choice re-bases a sourced parameter: 50 read as 50% by
+    # magnitude is 50 bps by its declaration and use.
+    (row,) = [r for r in report.jev["paramUnits"] if r["identifier"] == "LIQUIDATION_BONUS"]
+    assert row["heuristicValue"] == "percent" and row["value"] == "bps"
+    assert jev.validation_issues(root) == []
+
+
+def test_fee_bps_of_10000_is_classed_bps():
+    from audit_core.phases.p6_exploit_development.economic_modeling import (
+        jev_param_unit_pass,
+    )
+    from audit_core.phases.p6_exploit_development.protocol_params import (
+        SourcedParam,
+        apply_unit,
+    )
+
+    prm = SourcedParam("feeBps", "10000", 10000.0, 1.0, "100%", "bps", "src/F.sol", 3)
+    src = [("src/F.sol", "contract F {\n\n    uint256 feeBps = 10000;\n}\n")]
+
+    def unit(name, q, state):
+        return "bps" if "Bps" in state["identifier"] else "percent"
+
+    with jev.override_transport(StubTransport(unit)):
+        overrides, rows = jev_param_unit_pass(jev.session(None), src, [prm])
+    assert overrides == {("src/F.sol", 3, "feeBps"): "bps"}
+    assert rows[0]["value"] == "bps"
+    assert apply_unit(10000.0, "bps") == (1.0, "bps")
+    assert apply_unit(10000.0, "percent") == (100.0, "percent")
+
+
+def test_ledger_rows_are_byte_identical_with_the_model(tmp_path):
+    from audit_core.phases.p6_exploit_development.profitability_ledger import (
+        run_profitability_ledger,
+    )
+
+    cfg = {"economics": {"trustedSets": [{"name": "validators", "setSize": 4,
+                                          "corruptionCostUsd": 1000,
+                                          "valueAtRiskUsd": 5000}]},
+           "actors": [{"name": "governanceFee", "type": "variable"}]}
+    plain = run_profitability_ledger({}, {}, cfg, repo=tmp_path, skip_tools=True,
+                                     audit_root=tmp_path / "a")
+    with jev.override_transport(StubTransport(_econ_answer)):
+        model = run_profitability_ledger({}, {}, cfg, repo=tmp_path, skip_tools=True,
+                                         audit_root=tmp_path / "b")
+    assert _no_jev_keys(plain)
+    for key in ("entries", "flaggedCount", "undeterminedCount", "notes",
+                "coverageLimitations"):
+        assert json.dumps(model[key]) == json.dumps(plain[key]), key
+    rec = model["jev"]["trustedSet"]
+    assert rec["advisory"] is True and rec["jevDecisionId"] in _decisions(tmp_path / "b")
+
+
+def test_capability_veto_and_operator_params_are_never_asked(tmp_path):
+    from audit_core.phases.p6_exploit_development.economic_paths import run_economic_paths
+
+    fp = {"notes": "uses a flash loan from Aave", "dex": "uniswap spot price"}
+    out_a = tmp_path / "a" / "p2_threat_modeling"
+    out_b = tmp_path / "b" / "p2_threat_modeling"
+    plain = run_economic_paths({}, fp, {"economics": {"poolDepthUsd": 1e6}}, [],
+                               output_dir=out_a)
+    with jev.override_transport(StubTransport(_econ_answer)):
+        model = run_economic_paths({}, fp, {"economics": {"poolDepthUsd": 1e6}}, [],
+                                   output_dir=out_b)
+    assert _no_jev_keys(plain)
+    caps = model["jev"]["capabilities"]
+    assert caps["flash-loan"]["value"] is False and caps["flash-loan"]["heuristicValue"] is True
+    assert "price-move" not in caps  # poolDepthUsd is the operator's input
+    assert any("typed model judged" in n for n in model["coverageLimitations"])
+    assert jev.validation_issues(tmp_path / "b") == []
 
 
 def test_validate_rejects_an_answer_without_a_decision_id(tmp_path):

@@ -6010,7 +6010,7 @@ async def profitability_ledger(
     result = run_profitability_ledger(
         vf or None, fp or None, config or None,
         repo=r, safety_factor=safety_factor, rpc=rpc, skip_tools=skip_tools,
-        validated_findings=validated or None,
+        validated_findings=validated or None, audit_root=o,
     )
     return await _write_and_return(p6 / "profitability-ledger.json", result, ctx)
 
