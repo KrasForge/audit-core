@@ -541,3 +541,52 @@ def test_410_low_confidence_stays_unknown(tmp_path, out):
     with _stub(fn):
         res = run_business_logic_review(_INV, repo=tmp_path, output_dir=out)
     assert {i["status"] for i in res["items"]} == {"unknown"}
+
+
+# ── 4.11 lifecycle (#3901) ──────────────────────────────────────────────────
+
+_LC_SRC = """contract P {
+    uint8 s;
+    function close() external { s = 2; }
+    function open() external { s = 1; }
+    function mature() external { s = 3; }
+}
+"""
+_ATK = {"lifecycle": [
+    {"state": "Maturing", "entryFunctions": ["mature"], "exitFunctions": []},
+    {"state": "Pending", "entryFunctions": ["open"], "exitFunctions": [], "terminal": True},
+    {"state": "Ghost", "entryFunctions": ["nowhere"], "exitFunctions": []},
+], "invariants": ["positions never stay locked", "fees accrue monotonically"]}
+
+
+def test_411_no_key_unchanged(tmp_path, out):
+    _write(tmp_path, "src/P.sol", _LC_SRC)
+    res = run_lifecycle_review(_ATK, repo=tmp_path, output_dir=out)
+    assert res == run_lifecycle_review(_ATK)
+    by = {i["state"]: i for i in res["items"]}
+    assert by["Maturing"]["hazard"] == "no-exit"
+    _no_jev(res)
+
+
+def test_411_model_fills_terminal_but_never_overrides_explicit(tmp_path, out):
+    _write(tmp_path, "src/P.sol", _LC_SRC)
+
+    def fn(name, q, state):
+        maturing = state["state"] == "Maturing"
+        return {"terminal": 0.9 if maturing else 0.05,
+                "hazard": "terminal-state" if maturing else "no-exit",
+                "severity": 0,
+                "invariant": "i0"}.get(name)
+
+    with _stub(fn):
+        res = run_lifecycle_review(_ATK, repo=tmp_path, output_dir=out)
+    by = {i["state"]: i for i in res["items"]}
+    assert by["Maturing"]["hazard"] == "terminal-state"
+    assert by["Maturing"]["jev"]["hazard"]["heuristicValue"] == "no-exit"
+    assert by["Maturing"]["invariant"] == "positions never stay locked"
+    # explicit terminal flag is measured, the model's no-exit cannot undo it
+    assert by["Pending"]["hazard"] == "terminal-state"
+    assert by["Pending"]["jev"]["terminal"]["heuristicValue"] is True
+    # no transition body resolves: not asked, heuristic stands
+    assert "jev" not in by["Ghost"] and by["Ghost"]["hazard"] == "no-exit"
+    assert all(jev.is_decision_id(d["id"]) for d in _decisions(out))
