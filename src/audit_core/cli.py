@@ -6718,7 +6718,8 @@ def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
                     p4_dir / "lane-convergence.json", None,
                     "lane-convergence.json")
     result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {},
-                                      lane_convergence=lc, output_dir=p6_dir)
+                                      lane_convergence=lc, output_dir=p6_dir,
+                                      repo=repo)
     _emit(p6_dir / "refutation-tasks.json", result,
           markdown=getattr(args, "markdown", False))
 

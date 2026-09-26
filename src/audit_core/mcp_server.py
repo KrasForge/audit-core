@@ -6704,7 +6704,7 @@ async def prepare_refutations(
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     lc = _upstream(o, "p4_manual_review", "lane-convergence.json")
     result = prepare_refutation_tasks(
-        vf, tf, tr, lane_convergence=lc, output_dir=p6)
+        vf, tf, tr, lane_convergence=lc, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
 
 

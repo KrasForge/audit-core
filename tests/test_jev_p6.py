@@ -517,6 +517,99 @@ def test_applied_proposal_carries_its_decision_ids_and_never_clobbers(tmp_path):
     assert "jev" not in by_id["CAND-002"]
 
 
+# ── 6.11: refutation proposals ─────────────────────────────────────────────
+
+
+_TRIAGED = {"findings": [
+    # The marker "documented" fires inside "not documented", which argues UP.
+    {"id": "F-010", "severity": "High", "title": "Fee can be set to 100%",
+     "justification": "This limit is not documented anywhere."},
+    # A real benign argument, and a PoC that passed.
+    {"id": "CAND-001", "severity": "Medium", "title": "The setter",
+     "justification": "Griefing only, the attacker gains nothing."},
+]}
+_REF_VF = {"findings": [{"id": "CAND-001", "poc": {"verified": True}}]}
+
+
+def _prepare_refutations(tmp_path: Path, test_results: dict | None = None):
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    repo = _repo(tmp_path)
+    root = _root_with_findings(tmp_path)
+    out = prepare_refutation_tasks(
+        _REF_VF, _TRIAGED, test_results or {},
+        output_dir=root / "p6_exploit_development", repo=repo)
+    return out, root
+
+
+def test_refutation_tasks_no_key_are_unchanged(tmp_path):
+    out, root = _prepare_refutations(tmp_path)
+    assert _no_jev_keys(out)
+    assert all("preScore" not in t for t in out["tasks"])
+    # Today's marker pass: "not documented" is a candidate on the marker alone.
+    assert {t["conclusionId"] for t in out["tasks"]} == {"F-010", "CAND-001"}
+    assert not (root / jev.DECISIONS_FILE).exists()
+
+
+def _refutation_answer(name, q, state):
+    if name == "arguesDown":
+        prose = json.dumps(state.get("prose", {}))
+        return 0.1 if "not documented" in prose else 0.9
+    return {"refuted": 0.9, "severity": 3}.get(name)
+
+
+def test_refutation_model_filter_and_pre_score(tmp_path):
+    with jev.override_transport(StubTransport(_refutation_answer)):
+        out, root = _prepare_refutations(tmp_path)
+    records = _decisions(root)
+    by_id = {t["conclusionId"]: t for t in out["tasks"]}
+    assert "F-010" not in by_id  # not a candidate on the marker alone
+    assert out["jev"]["F-010"]["heuristicValue"] == "documented"
+    assert out["jev"]["F-010"]["value"] is False
+    task = by_id["CAND-001"]
+    # A passing PoC is never marked refuted by the pre-score.
+    assert "refuted" not in task["preScore"] and "refutedProbability" not in task["preScore"]
+    assert task["preScore"]["proposedSeverity"] == "High"
+    assert task["preScore"]["severity"]["jevDecisionId"] in records
+    assert "refuted" not in task  # a pre-score is never a verdict
+    assert jev.validation_issues(root) == []
+
+
+def test_pre_scored_verdict_without_rationale_is_a_reopen_signal_only(tmp_path):
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    res = apply_refutation_verdicts(
+        [{"conclusionId": "F-010", "refuted": True, "jevDecisionId": "JEV-0123456789ab",
+          "refutedProbability": 0.9},
+         {"conclusionId": "F-011", "refuted": True, "rationale": "fee cap bypass"}],
+        output_dir=tmp_path)
+    assert [v["conclusionId"] for v in res["verdicts"]] == ["F-011"]
+    assert [r["conclusionId"] for r in res["reopenSignals"]] == ["F-010"]
+    plain = apply_refutation_verdicts(
+        [{"conclusionId": "F-012", "refuted": False, "rationale": "holds"}],
+        output_dir=tmp_path / "b")
+    assert "reopenSignals" not in plain
+
+
+def test_vacuous_green_reads_degraded_rows_as_undecided():
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    def kinds(tr):
+        return {t["kind"] for t in prepare_refutation_tasks({}, {}, tr)["tasks"]}
+
+    assert "vacuous-green" in kinds({"testRuns": [{"tool": "forge", "result": "pass"}]})
+    assert "vacuous-green" not in kinds(
+        {"testRuns": [{"tool": "echidna", "result": "skipped"}]})
+    assert "vacuous-green" not in kinds(
+        {"testRuns": [{"tool": "forge", "result": "pass"}], "degraded": True})
+
+
 def test_validate_rejects_an_answer_without_a_decision_id(tmp_path):
     from audit_core.validate import _check_red_team_answers
 
