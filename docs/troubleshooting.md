@@ -75,18 +75,39 @@ PYTHONPATH=src python -m audit_core.mcp_server --output-dir audit-output
 
 **Symptom.** The CLI works but the MCP server aborts importing `mcp`.
 
-**Cause.** `mcp>=1.0.0` is the one hard runtime dependency; everything else
+**Cause.** `mcp>=1.0.0,<2` is the one hard runtime dependency; everything else
 degrades gracefully. A bare interpreter does not have it.
 
 **Fix.**
 
 ```bash
-pip install -e .                          # pulls in mcp>=1.0.0
+pip install -e .                          # pulls in mcp>=1.0.0,<2
 # or, if the editable install is blocked:
-pip install --ignore-installed 'mcp>=1.0.0'
+pip install --ignore-installed 'mcp>=1.0.0,<2'
 ```
 
 (This is exactly the fallback chain the `.mcp.json` server command runs for you.)
+
+### `ModuleNotFoundError: No module named 'mcp.server.fastmcp'`
+
+**Symptom.** The server exits on startup (the client reports
+`CONNECTION_CLOSED`) and stderr says `This is mcp 2.x, where FastMCP was renamed
+to MCPServer`.
+
+**Cause.** The environment has `mcp` 2.x. That release removed
+`mcp.server.fastmcp`, which `mcp_server.py` imports. `pyproject.toml` caps `mcp`
+below 2 for this reason.
+
+**Fix.** Install a 1.x release, then reconnect:
+
+```bash
+pip install -e .                          # resolves mcp>=1.0.0,<2
+# or, if the editable install is blocked:
+pip install --ignore-installed 'mcp>=1.0.0,<2'
+```
+
+The shipped `.mcp.json` command and SessionStart hook do this for you: they
+probe `import mcp.server.fastmcp`, so a 2.x install triggers the reinstall.
 
 ### Wrong Python version
 
@@ -143,15 +164,15 @@ install); or the `mcp` dependency is not installed in the server's environment.
 
    ```bash
    # the .mcp.json command, verbatim:
-   python3 -c 'import mcp' 2>/dev/null \
+   python3 -c 'import mcp.server.fastmcp' 2>/dev/null \
      || python3 -m pip install -e . -q 2>/dev/null \
-     || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0'
+     || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'
    exec python3 -m audit_core.mcp_server --output-dir audit-output
    # env: PYTHONPATH=src, AUDIT_CORE_MCP_TERSE=1
    ```
 
 3. **SessionStart hook.** `.claude/settings.json` runs a **SessionStart hook**
-   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp,
+   that pre-warms the same import (`PYTHONPATH=src python3 -c 'import mcp.server.fastmcp,
    audit_core'`, falling back to `pip install`). If it failed (e.g. no network on
    first boot), run the bootstrap above by hand once, then reconnect.
 4. **Confirm tools loaded.** Ask the client to list tools, or call a
@@ -431,7 +452,7 @@ interprets artifacts.
 **CLI or MCP: which do I use?**
 Same pipeline, two front-ends. The **CLI** (`audit-core`, 265 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
-(`audit-core-mcp`, 249 tools) is for driving from an LLM agent like Claude Code,
+(`audit-core-mcp`, 266 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
 surface through slash commands ([Claude Code](claude-code.md)).
 

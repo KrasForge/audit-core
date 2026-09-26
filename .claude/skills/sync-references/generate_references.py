@@ -7,11 +7,12 @@ tool registry, and the ``_Artefact`` dataclasses) and writes markdown-ready
 extract files plus an authoritative count summary and a drift check, so a human
 or agent can update:
 
-  * ``docs/cli-reference.md``   (the 349-subcommand catalogue)
-  * ``docs/mcp-reference.md``   (the 194 MCP tools, grouped by phase)
-  * ``docs/artifacts.md``       (the 97 ``_Artefact`` schemas)
+  * ``docs/cli-reference.md``   (the full subcommand catalogue)
+  * ``docs/mcp-reference.md``   (every MCP tool, grouped by phase)
+  * ``docs/artifacts.md``       (every ``_Artefact`` schema)
   * the headline counts in ``README.md`` / ``AGENTS.md`` / ``docs/`` guarded by
-    ``tests/test_readme_counts.py``.
+    ``tests/test_readme_counts.py``, and every phrasing :func:`run_drift_check`
+    knows, which ``tests/test_p3_docs_review.py`` runs in CI.
 
 Run it (needs ``src`` importable — an editable install or ``PYTHONPATH=src``):
 
@@ -395,6 +396,15 @@ def run_drift_check(counts: dict) -> list[str]:
          "'N `mcp__audit-core__*` tools'"),
         (r"(\d+)-tool surface", {mcp}, "'N-tool surface'"),
         (r"(\d+)\s+audit-core (?:MCP )?tools", {mcp}, "'N audit-core tools'"),
+        # Bare "N tools" was never pinned, so CLAUDE.md said "(`audit-core-mcp`,
+        # 249 tools)", getting-started / docs/README said "MCP server (239 tools)"
+        # and tool-surface.md said "registers 221 tools" — three stale totals
+        # beside a correct "266 MCP tools", and this check reported "no drift".
+        # Three digits or more because only the whole MCP surface is that big:
+        # phase-local counts ("the p2 surface is 21 tools") stay two-digit.
+        (r"(?<![\d.,])(\d{3,})\s+tools\b", {mcp}, "'N tools' (3+ digits)"),
+        (r"(\d+)\s+(?:core\s+)?subcmds\b", {core}, "'N core subcmds'"),
+        (r"(\d+)\s+counting packs", {packs}, "'N counting packs'"),
         (r"(\d+)\s+top-level\s+`_Artefact`", {arte}, "'N top-level `_Artefact`'"),
         (r"(\d+)\s+`_Artefact`\s+classes", {arte}, "'N `_Artefact` classes'"),
     ]

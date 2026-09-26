@@ -76,7 +76,7 @@ applies it automatically, and any outward-facing path can use it.
 ## The MCP server
 
 `audit-core-mcp` (or `python -m audit_core.mcp_server`) is a FastMCP server that
-registers 221 tools named `mcp__audit-core__*`, one per CLI subcommand,
+registers 266 tools named `mcp__audit-core__*`, one per CLI subcommand,
 calling the same orchestrator functions. Start it with an output dir and,
 optionally, pre-gated / pre-terse:
 

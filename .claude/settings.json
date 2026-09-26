@@ -105,7 +105,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { PYTHONPATH=src python3 -c 'import mcp, audit_core' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0'; }"
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && { PYTHONPATH=src python3 -c 'import mcp.server.fastmcp, audit_core' 2>/dev/null || python3 -m pip install -e . -q 2>/dev/null || python3 -m pip install -q --ignore-installed 'mcp>=1.0.0,<2'; }"
           }
         ]
       }

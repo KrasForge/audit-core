@@ -5,8 +5,8 @@ description: Use after adding or removing a CLI subcommand, an MCP tool, an `_Ar
 
 # Sync the generated reference docs
 
-`audit-core` restates its size in several places — "196 CLI subcommands",
-"194 MCP tools", "97 top-level `_Artefact` classes" — and ships three exhaustive
+`audit-core` restates its size in several places — "N CLI subcommands",
+"N MCP tools", "N top-level `_Artefact` classes" — and ships three exhaustive
 reference docs. All of it is derived from the live code but written by hand, so
 adding or removing a subcommand, an MCP tool, or an artifact model silently makes
 the docs and headline counts wrong. `tests/test_readme_counts.py` fails CI when
@@ -78,7 +78,7 @@ Any of these shifts a count and/or leaves a reference doc stale.
      the command tables against `cli_extract.md` (core + pack sections) and fix
      the "N subcommands" / "N core + N ecosystem-pack" / "N tools" headline.
    - [`../../../docs/mcp-reference.md`](../../../docs/mcp-reference.md) — reconcile
-     the per-group tool tables against `mcp_extract.md` and the "194 tools" +
+     the per-group tool tables against `mcp_extract.md` and the "N tools" +
      per-group counts.
    - [`../../../docs/artifacts.md`](../../../docs/artifacts.md) — add/remove the
      class entry against `artifacts_extract.md` and fix the
@@ -96,7 +96,10 @@ Any of these shifts a count and/or leaves a reference doc stale.
 
    `test_readme_counts.py` recomputes the CLI/MCP counts from the same live
    registries and asserts `README.md` / `AGENTS.md` / `docs/tool-surface.md`
-   contain them, so a green run means the counts are back in sync.
+   contain them. `tests/test_p3_docs_review.py` runs the whole drift check
+   (every phrasing, across `README.md`, `AGENTS.md`, `CLAUDE.md` and `docs/*.md`)
+   and fails on any `DRIFT` line, so a green `pytest tests/` means the counts are
+   back in sync.
 
 ## Notes
 
@@ -108,6 +111,6 @@ Any of these shifts a count and/or leaves a reference doc stale.
   numbers.
 - CLI ↔ MCP parity: the MCP surface is one tool per **core** subcommand, so the
   pack subcommands (CLI-only, bridged through `pack_bridge`) are why the CLI
-  total (349) exceeds the MCP total (194). See
+  total exceeds the MCP total. See
   [`../../../docs/contributing.md`](../../../docs/contributing.md) for the wider
   "update the docs when you change the surface" contribution rules.
