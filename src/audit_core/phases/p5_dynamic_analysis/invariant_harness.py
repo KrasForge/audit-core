@@ -15,11 +15,13 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.runner import (
     audit_core_test_dir,
     audit_core_test_rel,
+    log,
     run,
     which,
 )
@@ -728,12 +730,23 @@ class DischargeDecision:
     verdict: str = ""       # tautology | contradiction | contingent | unparsed
     decision: str = "keep"  # keep | drop | prioritise
     reason: str = ""
+    #: The typed model's fuzz-priority Score, normalised to [0, 1], for a
+    #: ``prioritise`` decision only: it orders the contingent pool and nothing
+    #: else. ``None`` when the model did not score it. (#3737)
+    priority: float | None = None
+    #: The provenance stamped beside *priority* (decision id, answer).
+    provenance: tuple[tuple[str, Any], ...] = ()
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
             "decision": self.decision, "reason": self.reason,
         }
+        # Only a scored decision carries the key, so a run without the model
+        # writes the gate exactly as it did before the model existed.
+        if self.priority is not None:
+            out["jev"] = {"fuzzPriority": dict(self.provenance)}
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -759,11 +772,21 @@ class DischargeGate:
         return tuple(d for d in self.decisions if d.decision == "prioritise")
 
     def order(self) -> tuple[int, ...]:
-        """Surviving candidate indexes, contingent ones first, otherwise stable."""
+        """Surviving candidate indexes, contingent ones first, otherwise stable.
+
+        Inside the contingent pool a model-scored candidate goes first, highest
+        score first; without scores the pool keeps insertion order, as it
+        always did. The drop set is decided above and never reads a score.
+        (#3737)
+        """
         kept = [d for d in self.decisions if d.decision != "drop"]
         return tuple(
             d.index for d in sorted(
-                kept, key=lambda d: (0 if d.decision == "prioritise" else 1, d.index))
+                kept, key=lambda d: (
+                    0 if d.decision == "prioritise" else 1,
+                    0 if d.priority is not None else 1,
+                    -(d.priority or 0.0),
+                    d.index))
         )
 
     def to_dict(self) -> dict:
@@ -794,6 +817,8 @@ _GATE_NOT_RUN = (
 def gate_on_discharge(
     candidates: Sequence[tuple[str, str]],
     discharge: Mapping | None,
+    *,
+    contingent_priority: Mapping[str, tuple[float, dict]] | None = None,
 ) -> DischargeGate:
     """Apply ``invariant-discharge.json`` verdicts to ``(id, expression)`` pairs.
 
@@ -810,6 +835,11 @@ def gate_on_discharge(
     classified is not the same as classified harmless, and silently dropping the
     unclassified would turn a coverage gap in the solver into a coverage gap in
     the campaign.
+
+    *contingent_priority* maps a candidate id to ``(normalised score,
+    provenance)`` from the typed model. It is read for a ``contingent``
+    candidate only, after its verdict is decided, so it orders the pool and can
+    never move a candidate across the tautology / contradiction line. (#3737)
     """
     verdicts = (discharge or {}).get("verdicts")
     ran = (
@@ -856,11 +886,14 @@ def gate_on_discharge(
                 reason=f"discharge classified this {kind}, so it decides nothing: "
                        f"fuzzing it burns campaign budget and reports a false green"))
         elif kind == CONTINGENT:
+            scored = (contingent_priority or {}).get(cid)
             decisions.append(DischargeDecision(
                 index=i, id=cid, verdictId=vid, verdict=kind,
                 decision="prioritise",
                 reason="discharge classified this contingent: a genuine property "
-                       "whose truth depends on the transition semantics"))
+                       "whose truth depends on the transition semantics",
+                priority=scored[0] if scored else None,
+                provenance=tuple(scored[1].items()) if scored else ()))
         else:
             note = str(verdict.get("note") or "")
             decisions.append(DischargeDecision(
@@ -872,11 +905,82 @@ def gate_on_discharge(
 
 def apply_discharge_gate(
     invariants: Sequence[Invariant], discharge: Mapping | None,
+    *, contingent_priority: Mapping[str, tuple[float, dict]] | None = None,
 ) -> tuple[list[Invariant], DischargeGate]:
     """The harness pool with the degenerate candidates removed, plus the gate."""
     gate = gate_on_discharge(
-        [(inv.id, inv.expression) for inv in invariants], discharge)
+        [(inv.id, inv.expression) for inv in invariants], discharge,
+        contingent_priority=contingent_priority)
     return [invariants[i] for i in gate.order()], gate
+
+
+_TARGET_CALL_RE = re.compile(r"\b[A-Za-z_]\w*\s*\.\s*([A-Za-z_]\w*)\s*\(")
+
+#: How many constrained functions' bodies go into one contingent state.
+_MAX_CONSTRAINED_BODIES = 8
+
+
+def _constrained_functions(repo: Path | None, expression: str) -> dict[str, str]:
+    """Bodies of the target functions a property expression calls."""
+    names = list(dict.fromkeys(_TARGET_CALL_RE.findall(expression or "")))
+    if repo is None or not names:
+        return {}
+    from audit_core.jev_state import function_body
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    out: dict[str, str] = {}
+    for _path, text in gather_sources(Path(repo)):
+        for name in names:
+            if name in out or f"function {name}" not in text:
+                continue
+            fn = function_body(text, name)
+            if fn is not None:
+                out[name] = fn["source"]
+        if len(out) >= min(len(names), _MAX_CONSTRAINED_BODIES):
+            break
+    return dict(list(out.items())[:_MAX_CONSTRAINED_BODIES])
+
+
+def score_contingent_pool(
+    candidates: Sequence[tuple[str, str]], discharge: Mapping | None, *,
+    repo: Path | None, output_dir: Path | None, consumer: str,
+) -> dict[str, tuple[float, dict]]:
+    """5.5: a fuzz-priority Score per ``contingent`` candidate. Shell. (#3737)
+
+    The gate prioritised the contingent pool uniformly, so the harness worked
+    through it in insertion order. One Score per contingent candidate, with its
+    expression and the bodies of the functions it constrains in state, gives
+    :func:`gate_on_discharge` an order for that pool. The z3 tautology and
+    contradiction verdicts are proved, not judged: the model is never asked
+    about a candidate outside the contingent pool, and its answer is read only
+    after the verdict is fixed. Returns ``{}`` when the model did not run.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    gate = gate_on_discharge(candidates, discharge)
+    pool = [d for d in gate.prioritised if d.id]
+    if not pool:
+        return {}
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            log("5B", f"contingent pool kept its insertion order: {js.skippedReason}")
+            return {}
+        items = []
+        for d in pool:
+            expr = candidates[d.index][1]
+            items.append(({
+                "id": d.id, "expression": expr, "verdict": d.verdict,
+                "constrainedFunctions": _constrained_functions(repo, expr),
+            }, {"priority": jd.FUZZ_PRIORITY}))
+        results = js.ask_many(items, consumers=[
+            f"{consumer}[{d.id}].priority" for d in pool])
+    out: dict[str, tuple[float, dict]] = {}
+    for d, res in zip(pool, results, strict=True):
+        ans = res.get("priority")
+        if ans is not None:
+            out[d.id] = (ans.normalized(), jd.stamp(
+                ans, answer=jd.FUZZ_PRIORITY.levels[ans.level()]))
+    return out
 
 def ghost_invariants(
     entry_points: list[EntryPoint],

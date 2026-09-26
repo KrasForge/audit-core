@@ -286,3 +286,68 @@ def test_derivation_score_reorders_the_same_set(tmp_path):
         assert inv.jev["fuzzPriority"]["jevDecisionId"] in ids
         assert inv.jev["fuzzPriority"]["heuristicValue"] == inv.severity
     assert any(c.endswith(".fuzzPriority") for c in _consumers(tmp_path))
+
+
+# ── 5.5: the contingent discharge pool ───────────────────────────────────────
+
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (  # noqa: E402
+    gate_on_discharge,
+    score_contingent_pool,
+)
+
+_CANDS = [
+    ("T1", "target.a() >= 0"),
+    ("C1", "target.totalAssets() >= target.totalSupply()"),
+    ("X1", "target.a() < 0"),
+    ("C2", "target.debt() <= target.collateral()"),
+]
+_DISCHARGE = {"status": "run", "verdicts": [
+    {"id": "T1", "expression": "target.a() >= 0", "verdict": "tautology", "degenerate": True},
+    {"id": "C1", "expression": "target.totalAssets() >= target.totalSupply()",
+     "verdict": "contingent"},
+    {"id": "X1", "expression": "target.a() < 0", "verdict": "contradiction",
+     "degenerate": True},
+    {"id": "C2", "expression": "target.debt() <= target.collateral()",
+     "verdict": "contingent"},
+]}
+_GATE_CONSUMER = "p5_dynamic_analysis/invariant-suite.json#dischargeGate.decisions"
+
+
+def test_gate_without_key_is_byte_identical(tmp_path):
+    plain = gate_on_discharge(_CANDS, _DISCHARGE)
+    prio = score_contingent_pool(_CANDS, _DISCHARGE, repo=tmp_path,
+                                 output_dir=tmp_path, consumer=_GATE_CONSUMER)
+    assert prio == {}
+    gated = gate_on_discharge(_CANDS, _DISCHARGE, contingent_priority=prio)
+    assert json.dumps(gated.to_dict()) == json.dumps(plain.to_dict())
+    assert gated.order() == plain.order() == (1, 3)
+
+
+def test_score_orders_only_the_contingent_pool(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "L.sol").write_text(
+        "pragma solidity ^0.8.0;\ncontract L {\n"
+        "  function debt() public view returns (uint256) { return 1; }\n"
+        "  function collateral() public view returns (uint256) { return 2; }\n}\n")
+    seen: list[str] = []
+
+    def answer(name, q, state):
+        seen.append(state["id"])
+        if state["id"] == "C2":
+            assert "debt" in state["constrainedFunctions"]
+        return 4 if state["id"] == "C2" else 1
+
+    with jev.override_transport(StubTransport(answer)):
+        prio = score_contingent_pool(_CANDS, _DISCHARGE, repo=tmp_path,
+                                     output_dir=tmp_path, consumer=_GATE_CONSUMER)
+    assert sorted(seen) == ["C1", "C2"]            # never asked about T1 / X1
+    plain = gate_on_discharge(_CANDS, _DISCHARGE)
+    gated = gate_on_discharge(_CANDS, _DISCHARGE, contingent_priority=prio)
+    assert [d.to_dict() for d in gated.dropped] == [d.to_dict() for d in plain.dropped]
+    assert {d.verdict for d in gated.dropped} == {"tautology", "contradiction"}
+    assert gated.order() == (3, 1)
+    rows = {d["id"]: d for d in gated.to_dict()["decisions"]}
+    assert "jev" not in rows["T1"] and "jev" not in rows["X1"]
+    assert rows["C2"]["jev"]["fuzzPriority"]["jevDecisionId"] in _ids(tmp_path)
+    assert all(c.startswith(_GATE_CONSUMER) and c.endswith(("[C1].priority", "[C2].priority"))
+               for c in _consumers(tmp_path))
