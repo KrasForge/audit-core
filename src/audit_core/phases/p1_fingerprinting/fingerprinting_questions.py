@@ -2559,6 +2559,20 @@ def run_fingerprinting_questions(
         scans, fingerprint, actors, value_flow,
     )
     _log(f"Q20: {len(attack_entries)} attack surface entries")
+    # Row 1.14: a Score per entrypoint orders the size-ranked top five. Off
+    # without TYPESAFE_API_KEY, so a keyless attack surface is unchanged. (#3870)
+    if not is_soroban:
+        from audit_core.phases.p1_fingerprinting import jev_p1
+
+        js = jev_p1.session(output_dir)
+        if js.enabled and attack_entries:
+            from audit_core.phases.p1_fingerprinting.attack_surface_jev import (
+                apply_jev as _order_attack_surface,
+            )
+
+            attack_entries = _order_attack_surface(
+                js, repo, scans, attack_entries, actors or {}, value_flow or {})
+            js.flush()
 
     # Assemble result
     result = AttackSurface(
