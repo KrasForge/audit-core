@@ -168,3 +168,69 @@ def test_reworded_invariant_leaves_untested_with_a_decision(tmp_path):
     (pair,) = agg["invariantPairings"]
     assert pair["run"] == "invariant_supplyConserved"
     assert pair["jevDecisionId"] in _ids(tmp_path)
+
+
+# ── 5.3: consolidated order inside a tier, same-property proposals ───────────
+
+from audit_core.phases.p5_dynamic_analysis import invariant_consolidation as ic  # noqa: E402
+
+_CONS_SOURCES = {
+    "invariants": {"accounting": [
+        {"id": "P2-1", "description": "alpha holds",
+         "related": ["deposit (src/Vault.sol)"]},
+        {"id": "P2-2", "description": "beta holds",
+         "related": ["deposit (src/Vault.sol)"]},
+        {"id": "P2-3", "description": "shares never exceed assets",
+         "related": ["deposit (src/Vault.sol)"]},
+    ]},
+    "untested_invariants": {"invariants": [
+        {"id": "U-1", "description": "totalShares must stay <= totalAssets",
+         "source": "src/Vault.sol:3"},
+    ]},
+}
+
+
+def _tiers(result) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for e in result.invariants:
+        out.setdefault(e.evidence, set()).add(e.description)
+    return out
+
+
+def test_consolidation_without_key_is_byte_identical(tmp_path):
+    before = ic.build(_CONS_SOURCES).to_dict()
+    result = ic.run_consolidate_invariants(
+        tmp_path, _CONS_SOURCES, output_dir=tmp_path / "p5_dynamic_analysis")
+    assert json.dumps(result.to_dict()) == json.dumps(before)
+    assert "mergeProposals" not in result.to_dict()
+
+
+def test_score_reorders_only_inside_a_tier_and_pairs_the_paraphrase(tmp_path):
+    def answer(name, q, state):
+        if name == "priority":
+            return {"alpha holds": 0, "beta holds": 4}.get(state["property"], 2)
+        ids = {i["id"]: i["description"] for i in state["invariants"]}
+        a, b = name.split("~")
+        both = {ids[a], ids[b]}
+        return 0.9 if both == {"shares never exceed assets",
+                               "totalShares must stay <= totalAssets"} else 0.1
+
+    heuristic = ic.build(_CONS_SOURCES)
+    with jev.override_transport(StubTransport(answer)):
+        result = ic.run_consolidate_invariants(
+            tmp_path, _CONS_SOURCES, output_dir=tmp_path / "p5_dynamic_analysis")
+    assert _tiers(result) == _tiers(heuristic)
+    order = [e.description for e in result.invariants]
+    assert order[0] == "totalShares must stay <= totalAssets"   # hand-recorded tier first
+    assert order[1:] == ["beta holds", "shares never exceed assets", "alpha holds"]
+    assert [e.id for e in result.invariants] == ["INV-001", "INV-002", "INV-003", "INV-004"]
+    ids = _ids(tmp_path)
+    beta = result.invariants[1]
+    assert beta.jev["order"]["jevDecisionId"] in ids
+    assert beta.jev["order"]["heuristicValue"] == "INV-003"
+    (proposal,) = result.mergeProposals
+    assert {s["id"] for s in proposal["sources"]} == {"P2-3", "U-1"}
+    assert proposal["jevDecisionId"] in ids
+    assert len(result.invariants) == len(heuristic.invariants)   # proposed, not merged
+    tagged = [e for e in result.invariants if e.jev.get("mergeProposals")]
+    assert len(tagged) == 2
