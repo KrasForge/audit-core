@@ -150,6 +150,9 @@ def test_42_pause_only_is_not_owner_role(tmp_path, out):
     assert by["setX"].modifiers == ["whenNotPaused"]  # measured, kept
     assert by["setX"].jev["heuristicValue"] == "guarded"
     assert jev.is_decision_id(by["setX"].jev["guardKind"]["jevDecisionId"])
+    gaps = aggregate_coverage_gaps(review_prep=prep.to_dict())
+    assert gaps.unguardedStateWriters == ["src/V.sol:setX"]
+    assert gaps.jev["unguardedStateWriters"]["src/V.sol:setX"]["heuristicValue"] == "guarded"
 
 
 def test_42_shares_the_p1_access_decision(tmp_path, out):
@@ -200,3 +203,251 @@ def test_43_score_reorders_and_keeps_heuristic_position(tmp_path, out):
     assert leads[0]["heuristicValue"] == 1 and leads[0]["jevPriority"] == "very-high"
     assert jev.is_decision_id(leads[0]["jevDecisionId"])
     assert leads[0]["finalPriority"] == leads[1]["finalPriority"]  # p3's value untouched
+
+
+# ── 4.4 attack objectives (#3873) ───────────────────────────────────────────
+
+_PLAIN = """contract Plain {
+    mapping(address => uint256) bal;
+    function pay(address to, uint256 a) external { bal[to] += a; token.transfer(to, a); }
+}
+"""
+
+
+def test_44_no_key_flips_to_all_true(tmp_path, out):
+    _write(tmp_path, "src/Plain.sol", _PLAIN)
+    ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True,
+                                   attack_surface={"topRiskContracts": [{"name": "Plain"}]})
+    assert all(i.relevant for i in ws.attackChecklist) and len(ws.attackChecklist) == 12
+    _no_jev(ws.to_dict())
+
+
+def test_44_model_yields_a_subset(tmp_path, out):
+    _write(tmp_path, "src/Plain.sol", _PLAIN)
+
+    def fn(name, q, state):
+        if name in jev_review.OBJECTIVE_QUESTIONS:
+            assert "transfer" in " ".join(state["fundMovingFunctions"])
+            return 0.9 if name in ("steal-funds", "freeze-funds") else 0.1
+        return None
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True,
+                                       attack_surface={"topRiskContracts": [{"name": "Plain"}]})
+    rel = {i.objectiveLabel for i in ws.attackChecklist if i.relevant}
+    assert rel == {"steal-funds", "freeze-funds"}
+    item = ws.attackChecklist[0]
+    assert item.jev["relevant"]["heuristicValue"] is True
+    assert jev.is_decision_id(item.jev["relevant"]["jevDecisionId"])
+
+
+# ── 4.5 cluster coverage (#3877) ────────────────────────────────────────────
+
+_TRIAGE = {"confirmedLeads": [{"title": "reentrancy in withdraw", "category": "reentrancy",
+                               "file": "src/V.sol", "line": 3}]}
+_TM = {"riskClusters": [{"name": "reentrancy-vault"}, {"name": "reentrancy-bridge"}]}
+
+
+def test_45_no_key_keyword_covers_both():
+    gaps = aggregate_coverage_gaps(triage=_TRIAGE, threat_model=_TM)
+    assert gaps.untestedRiskClusters == []
+
+
+def test_45_model_covers_only_the_addressed_cluster(tmp_path, out):
+    _write(tmp_path, "src/V.sol", "contract V {\n    uint x;\n    function withdraw() external { x = 0; }\n}\n")
+
+    def fn(name, q, state):
+        if "cluster" in state:
+            assert state["findings"][0]["function"].startswith("function withdraw")
+            return 0.9 if state["cluster"]["name"] == "reentrancy-vault" else 0.1
+        return None
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True,
+                                       triage=_TRIAGE, threat_model=_TM)
+    assert ws.coverageGaps.untestedRiskClusters == ["reentrancy-bridge"]
+    rec = ws.coverageGaps.jev["riskClusters"]["reentrancy-bridge"]
+    assert rec["heuristicValue"] is True and rec["covered"] is False
+    assert jev.is_decision_id(rec["pairs"][0]["jevDecisionId"])
+
+
+# ── 4.6 MEV (#3880) ─────────────────────────────────────────────────────────
+
+_ROUTER = """contract R {
+    function _check(uint256 d) internal view { require(block.timestamp <= d); }
+    function swap(uint256 amt, uint256 minOut, uint256 d) external {
+        _check(d);
+        require(amt >= minOut);
+        pool.swap(amt);
+    }
+}
+"""
+
+
+def test_46_no_key_reports_missing_deadline(tmp_path, out):
+    _write(tmp_path, "src/R.sol", _ROUTER)
+    ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True)
+    assert [(m.function, m.missingProtection) for m in ws.mevSurfaces] == [("swap", "deadline")]
+    _no_jev(ws.to_dict())
+
+
+def test_46_deadline_in_called_helper_is_not_missing(tmp_path, out):
+    _write(tmp_path, "src/R.sol", _ROUTER)
+
+    def fn(name, q, state):
+        if name == "protection":
+            return "slippage-and-deadline"
+        return 0.9 if name == "sandwich" else (0.1 if name in ("frontrun", "backrun",
+                                                                "oracleUpdate") else None)
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True)
+    assert ws.mevSurfaces == []
+
+
+def test_46_model_row_keeps_heuristic(tmp_path, out):
+    _write(tmp_path, "src/R.sol", _ROUTER)
+
+    def fn(name, q, state):
+        if name == "protection":
+            return "none"
+        return 0.9 if name == "sandwich" else 0.1 if name in ("frontrun", "backrun",
+                                                              "oracleUpdate") else None
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True)
+    (m,) = ws.mevSurfaces
+    assert m.missingProtection == "both" and m.jev["heuristicValue"] == "deadline"
+    assert jev.is_decision_id(m.jev["protection"]["jevDecisionId"])
+
+
+def test_46_apply_low_confidence_keeps_heuristic():
+    stub = StubTransport(lambda n, q, s: {"type": "choice", "choice": "none", "confidence": 0.3,
+                                          "probabilities": {"none": 0.3}}
+                         if n == "protection" else 0.9)
+    from audit_core.jev import Noul
+    from audit_core.jev_questions import MEV_PROTECTION, MEV_VECTORS
+
+    with jev.override_transport(stub):
+        res = jev.session(None).ask("s", {**{k: Noul(k) for k in MEV_VECTORS},
+                                          "protection": MEV_PROTECTION})
+    missing, rec = jev_review.apply_mev_answers("deadline", res.answers)
+    assert missing == "deadline" and rec["protection"]["value"] == "unknown"
+
+
+# ── 4.7 accounting role (#3882) ─────────────────────────────────────────────
+
+_SHARES = """contract S {
+    mapping(address => uint256) public _shares;
+    function deposit(uint256 a) external { _shares[msg.sender] += a; }
+    function withdraw(uint256 a) external { require(_shares[msg.sender] >= a); _shares[msg.sender] -= a; }
+}
+"""
+
+
+def test_47_no_key_unlisted_name_gets_nothing(tmp_path, out):
+    _write(tmp_path, "src/S.sol", _SHARES)
+    ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True)
+    assert ws.accountingEquations == []
+
+
+def test_47_unlisted_name_gets_role_and_stub(tmp_path, out):
+    _write(tmp_path, "src/S.sol", _SHARES)
+
+    def fn(name, q, state):
+        if name == "v:_shares":
+            assert any("function withdraw" in b for b in state["functions"])
+            return "balance"
+        return None
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True)
+    (eq,) = ws.accountingEquations
+    (v,) = eq.variables
+    assert (v.name, v.role) == ("_shares", "balance")
+    assert v.jev["role"]["heuristicValue"] == "" and v.jev["role"]["applied"] is True
+    assert "echidna_sum_of_balances_eq_totalSupply()" in eq.propertyStubs
+
+
+def test_47_override_needs_the_higher_threshold():
+    def ans(conf):
+        stub = StubTransport(lambda n, q, s: {"type": "choice", "choice": "debt",
+                                              "confidence": conf, "probabilities": {"debt": conf}})
+        with jev.override_transport(stub):
+            return jev.session(None).ask("s", {"r": jev_review.role_question("x")}).answers["r"]
+
+    assert jev_review.apply_role_answer("totalAssets", ans(0.7))[0] == "totalAssets"
+    assert jev_review.apply_role_answer("totalAssets", ans(0.9))[0] == "debt"
+    assert jev_review.apply_role_answer("", ans(0.7))[0] == "debt"
+
+
+# ── 4.8 cross-contract passes (#3889) ───────────────────────────────────────
+
+_GA = {"callGraph": {"crossContractChains": [
+    {"path": ["Router.route", "Helper.calc"], "contractsCrossed": ["Router", "Helper"]}]}}
+
+
+def _pass1_repo(repo: Path) -> None:
+    _write(repo, "src/Router.sol",
+           "contract Router {\n    function route(uint256 amount) external {\n"
+           "        token.transfer(msg.sender, amount);\n    }\n}\n")
+    _write(repo, "src/Helper.sol",
+           "contract Helper {\n    function calc(uint256 a) external pure returns (uint256) "
+           "{ return a + 1; }\n}\n")
+
+
+def test_48_no_key_helper_without_transfers_is_suspicious(tmp_path, out):
+    _pass1_repo(tmp_path)
+    ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True, graph_analysis=_GA)
+    (flow,) = ws.crossContractAccounting.flows
+    assert (flow.conservationStatus, flow.risk) == ("suspicious", "high")
+    _no_jev(ws.to_dict())
+
+
+def test_48_pass1_status_from_model(tmp_path, out):
+    _pass1_repo(tmp_path)
+
+    def fn(name, q, state):
+        return {"status": "verified", "risk": 0}.get(name)
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True,
+                                       graph_analysis=_GA)
+    rep = ws.crossContractAccounting
+    (flow,) = rep.flows
+    assert (flow.conservationStatus, flow.risk) == ("verified", "low")
+    assert flow.jev["conservationStatus"]["heuristicValue"] == "suspicious"
+    assert rep.suspiciousFlows == 0
+
+
+def _pass5_repo(repo: Path) -> dict:
+    _write(repo, "src/Vault.sol",
+           "contract Vault {\n    uint256 public totalAssets;\n"
+           "    function onFlashLoan(uint256 a) external returns (bytes32) {\n"
+           "        totalAssets += a;\n        uint256 seen = totalAssets;\n"
+           "        return bytes32(seen);\n    }\n"
+           "    function pull(uint256 a) external { token.transfer(msg.sender, a); }\n}\n")
+    _write(repo, "src/Pool.sol",
+           "contract Pool {\n    function lend(uint256 a) external { token.transfer(msg.sender, a); }\n}\n")
+    return {"callGraph": {"crossContractChains": [
+        {"path": ["Pool.lend", "Vault.onFlashLoan"], "contractsCrossed": ["Pool", "Vault"]}]}}
+
+
+def test_48_pass5_read_after_update_is_suppressed(tmp_path, out):
+    ga = _pass5_repo(tmp_path)
+    base = run_semi_automated_review(tmp_path, skip_tools=True, graph_analysis=ga)
+    assert [h.staleVariable for h in base.crossContractAccounting.callbackHazards] == ["totalAssets"]
+
+    def fn(name, q, state):
+        if name == "var:totalAssets":
+            return 0.1
+        return {"status": "verified", "risk": 0}.get(name)
+
+    with _stub(fn):
+        ws = run_semi_automated_review(tmp_path, output_dir=out, skip_tools=True,
+                                       graph_analysis=ga)
+    rep = ws.crossContractAccounting
+    assert rep.callbackHazards == []
+    (sup,) = rep.jev["suppressedCallbackHazards"]
+    assert sup["staleVariable"] == "totalAssets"
+    assert sup["staleRead"]["heuristicValue"] is True

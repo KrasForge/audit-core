@@ -41,6 +41,7 @@ from audit_core.models import (
     ReviewWorkspace,
     TokenFlowEdge,
 )
+from audit_core.phases.p4_manual_review import jev_review
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
@@ -359,12 +360,22 @@ def extract_accounting_equations(
     fingerprint: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    *,
+    role_answers: dict | None = None,
 ) -> list[AccountingEquation]:
     """4B.1 — Find accounting-related variables and flag rounding.
 
     For Soroban repos scans ``.rs`` files for ``i128``/``u128`` amount
     variables, ``token::Client`` interactions, and arithmetic operations.
     For EVM repos scans ``.sol`` files.
+
+    *role_answers* (``{rel: {var: (JevAnswer, varType)}}``, from
+    :func:`_jev_role_answers`) are the typed model's accounting-role Choices.
+    The exact-name dictionary maps an unlisted name to ``""``, which gets no
+    property stub, and the regex never even sees a ledger called ``_shares``.
+    An answer fills a blank role, overrides a dictionary hit only above its own
+    threshold, and adds a declared state variable the regex missed; the
+    dictionary value stays beside it as ``heuristicValue``. (#3882)
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
@@ -440,6 +451,10 @@ def extract_accounting_equations(
             if seq:
                 share_equations.append(seq.group(1).strip())
 
+        answers = (role_answers or {}).get(rel)
+        if answers:
+            acct_hits = _apply_role_answers(contract_name, acct_hits, answers)
+
         if acct_hits or rounding_hits:
             # Key by the file's relative path, not the bare stem: two files that
             # share a stem (``v1/Vault.sol`` and ``v2/Vault.sol``) must produce
@@ -492,6 +507,82 @@ def _property_stubs(eq: AccountingEquation) -> list[str]:
     if eq.suspiciousRounding:
         stubs.append("echidna_rounding_always_favours_protocol()")
     return stubs
+
+
+def _apply_role_answers(
+    contract: str, hits: list[AccountingVar], answers: dict,
+) -> list[AccountingVar]:
+    """Fold 4.7's role answers into one file's variables. Pure. (#3882)"""
+    out = list(hits)
+    seen = {v.name for v in hits}
+    for v in out:
+        if v.name in answers:
+            v.role, v.jev = jev_review.apply_role_answer(v.role, answers[v.name][0])
+    for name, (ans, var_type) in answers.items():
+        if name in seen:
+            continue
+        role, rec = jev_review.apply_role_answer("", ans)
+        if role:
+            out.append(AccountingVar(contract=contract, name=name, varType=var_type,
+                                     role=role, jev=rec))
+    return out
+
+
+_NUMERIC_DECL_RE = re.compile(r"^(mapping\s*\(.*\)|u?int\d*)(?=[\s\[])")
+
+
+def _jev_role_answers(repo: Path, scope: dict | None, js) -> dict:
+    """Ask 4.7's role Choice for every numeric state variable, per contract. (#3882)"""
+    from audit_core.jev_state import contract_context, functions
+
+    items, keys = [], []
+    for sol in _sol_files(repo, scope):
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(sol.relative_to(repo))
+        except ValueError:
+            rel = sol.name
+        contracts: dict[str, tuple[dict, list[dict]]] = {}
+        for f in functions(text):
+            ctx = contract_context(text, f["start"])
+            if ctx and ctx.get("kind") in ("contract", "abstract contract"):
+                contracts.setdefault(ctx["contract"], (ctx, []))[1].append(f)
+        for cname, (ctx, funcs) in contracts.items():
+            variables: dict[str, tuple[str, str]] = {}
+            for decl in ctx.get("stateDeclarations") or []:
+                m = _NUMERIC_DECL_RE.match(decl)
+                if not m or re.search(r"\bconstant\b", decl):
+                    continue
+                # `=(?!>)`: a mapping's `=>` is not an initializer.
+                names = re.findall(r"[A-Za-z_]\w*", re.split(r"=(?!>)", decl)[0].rstrip("; "))
+                if names:
+                    variables[names[-1]] = (decl, m.group(1))
+            if not variables:
+                continue
+            bodies = [text[f["start"]:f["end"]] for f in funcs
+                      if any(re.search(rf"\b{re.escape(v)}\b", text[f["start"]:f["end"]])
+                             for v in variables)]
+            state = {"contract": cname,
+                     "variables": [{"name": n, "declaration": d} for n, (d, _t) in variables.items()],
+                     "functions": bodies}
+            if not jev_review.fits(state):
+                state["functions"] = []
+            qs = {f"v:{n}": jev_review.role_question(n) for n in variables}
+            items.append((state, qs))
+            keys.append((rel, cname, variables))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", f"accountingEquations[{rel}#{cname}]")
+        for rel, cname, _v in keys])
+    out: dict[str, dict] = {}
+    for (rel, _cname, variables), res in zip(keys, results, strict=True):
+        for n, (_d, var_type) in variables.items():
+            ans = res.get(f"v:{n}")
+            if ans is not None:
+                out.setdefault(rel, {})[n] = (ans, var_type)
+    return out
 
 
 def _classify_accounting_role(name: str) -> str:
@@ -920,12 +1011,22 @@ def detect_mev_surfaces(
     environment: dict | None = None,
     scope: dict | None = None,
     value_flow: dict | None = None,
+    *,
+    mev_answers: dict | None = None,
 ) -> list[MevSurface]:
     """4B.3 — Find value-changing functions missing slippage/deadline.
 
     MEV (miner/validator-extracted value) is an EVM-specific concern.
     For Soroban repos this function always returns an empty list — there
     is no mempool or front-running surface on Stellar.
+
+    *mev_answers* (``{(file, line): answers}``) are the shared 1.10 MEV-vector
+    Nouls plus the protection Choice for each candidate function. Verbs in
+    the name and ``"deadline" in window`` decided this before, with five FP
+    fixes on record, and a deadline check in a called internal function still
+    read as missing. A candidate the model answered is a surface only when a
+    vector clears its threshold and a protection is missing; the heuristic's
+    verdict stays beside it as ``heuristicValue``. (#3880)
     """
     if _resolve_is_soroban(fingerprint, environment, scope):
         _log("MEV surface detection skipped (Soroban has no mempool)")
@@ -940,6 +1041,42 @@ def detect_mev_surfaces(
 
     surfaces: list[MevSurface] = []
 
+    for rel, i, func_name, missing in _mev_candidates(repo, scope):
+        is_value_changing = (
+            func_name.lower() in vf_funcs if vf_funcs else True
+        )
+        answers = (mev_answers or {}).get((rel, i))
+        if answers:
+            model_missing, rec = jev_review.apply_mev_answers(missing, answers)
+            if model_missing:
+                surfaces.append(MevSurface(
+                    function=func_name, file=rel, line=i,
+                    missingProtection=model_missing,
+                    isValueChanging=is_value_changing, jev=rec,
+                ))
+            continue
+        if not missing:
+            continue
+        surfaces.append(MevSurface(
+            function=func_name,
+            file=rel,
+            line=i,
+            missingProtection=missing,
+            isValueChanging=is_value_changing,
+        ))
+
+    _log(f"found {len(surfaces)} MEV surfaces")
+    return surfaces
+
+
+def _mev_candidates(repo: Path, scope: dict | None):
+    """Every value-moving, non-view, bodied function 4B.3 considers.
+
+    Yields ``(file, line, name, missing)`` where *missing* is the heuristic's
+    missing protection, ``""`` when it saw both. Split out of
+    :func:`detect_mev_surfaces` so the typed-model shell asks about exactly
+    the functions the heuristic judged, in the same order. (#3880)
+    """
     for sol in _sol_files(repo, scope):
         try:
             text = sol.read_text(errors="replace")
@@ -1000,29 +1137,31 @@ def detect_mev_surfaces(
             has_slippage = bool(_SLIPPAGE_RE.search(window))
             has_deadline = "deadline" in window.lower()
 
-            if has_slippage and has_deadline:
-                continue
-
             missing = "both"
-            if has_slippage:
+            if has_slippage and has_deadline:
+                missing = ""
+            elif has_slippage:
                 missing = "deadline"
             elif has_deadline:
                 missing = "slippage"
+            yield rel, i, func_name, missing
 
-            is_value_changing = (
-                func_name.lower() in vf_funcs if vf_funcs else True
-            )
 
-            surfaces.append(MevSurface(
-                function=func_name,
-                file=rel,
-                line=i,
-                missingProtection=missing,
-                isValueChanging=is_value_changing,
-            ))
+def _jev_mev_answers(repo: Path, scope: dict | None, js) -> dict:
+    """Ask the shared 1.10 MEV request for every 4B.3 candidate. (#3880)"""
+    from audit_core.jev_questions import mev_request
 
-    _log(f"found {len(surfaces)} MEV surfaces")
-    return surfaces
+    items, keys = [], []
+    for rel, line, _name, _missing in _mev_candidates(repo, scope):
+        state, qs = mev_request(repo, rel, line)
+        if state.get("skippedReason"):
+            continue
+        items.append((state, qs))
+        keys.append((rel, line))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", f"mevSurfaces[{rel}:{line}]")
+        for rel, line in keys])
+    return {k: r.answers for k, r in zip(keys, results, strict=True) if r.answers}
 
 
 # ── 4B.4  Coverage-Gap Aggregation ──────────────────────────────────────
@@ -1073,6 +1212,8 @@ def aggregate_coverage_gaps(
     review_prep: dict | None = None,
     coverage_analysis: dict | None = None,
     phase3_synthesis: dict | None = None,
+    *,
+    cluster_answers: dict | None = None,
 ) -> CoverageGapAgg:
     """4B.4 — Aggregate blind spots from all prior phases.
 
@@ -1084,6 +1225,13 @@ def aggregate_coverage_gaps(
       the raw threat-model cluster list.
     - ``synthesisBlindSpots`` is populated from ``uncoveredRiskClusters``
       and ``unvalidatedHypotheses`` (audit dead zones).
+
+    *cluster_answers* (``{cluster: {"f<i>": JevAnswer}}``) are 4.5's per-pair
+    "does this finding address this cluster?" Nouls for the raw-triage
+    fallback. The name / shared-DASP-keyword test let any reentrancy finding
+    cover every reentrancy cluster (#1103); an answered cluster is covered
+    only when some pair clears the threshold, the keyword verdict kept beside
+    it. (#3877)
     """
     gaps = CoverageGapAgg()
 
@@ -1156,7 +1304,12 @@ def aggregate_coverage_gaps(
         tm = threat_model if isinstance(threat_model, dict) else {}
         for cluster in _as_list(tm.get("riskClusters")):
             name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
-            if not _findings_cover_cluster(name, findings):
+            covered = _findings_cover_cluster(name, findings)
+            answers = (cluster_answers or {}).get(name)
+            if answers:
+                covered, rec = jev_review.apply_cluster_answers(covered, answers)
+                gaps.jev.setdefault("riskClusters", {})[name] = rec
+            if not covered:
                 gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
@@ -1178,6 +1331,18 @@ def aggregate_coverage_gaps(
             gaps.unguardedStateWriters.append(
                 f"{entry.get('file', '')}:{entry.get('function', '')}"
             )
+        elif isinstance(entry, dict) and jev_review.model_unguarded(entry):
+            # The tail test counted a pause modifier as a guard (#2456); the
+            # typed model read it as pause-only / none with an arbitrary caller
+            # reaching the write. Added, never removed. (#3861)
+            label = f"{entry.get('file', '')}:{entry.get('function', '')}"
+            gaps.unguardedStateWriters.append(label)
+            gk = (entry.get("jev") or {}).get("guardKind") or {}
+            gaps.jev.setdefault("unguardedStateWriters", {})[label] = {
+                "heuristicValue": "guarded", "guardKind": entry.get("guardKind"),
+                **{k: gk[k] for k in ("jevDecisionId", "jevProbability", "jevConfidence")
+                   if k in gk},
+            }
 
     _log(
         f"aggregated coverage gaps: {len(gaps.unresolvedSuspicious)} suspicious, "
@@ -1185,6 +1350,40 @@ def aggregate_coverage_gaps(
         f"{len(gaps.zeroCoverageFunctions)} zero-coverage"
     )
     return gaps
+
+
+def _jev_cluster_answers(repo: Path, triage: dict | None, threat_model: dict | None,
+                         js) -> dict:
+    """Ask 4.5's per-pair Nouls, every pair of one cluster in one request. (#3877)"""
+    from audit_core.jev_state import locus_state
+
+    raw = triage if isinstance(triage, dict) else {}
+    findings = [f for f in (_as_list(raw.get("confirmedLeads")) + _as_list(raw.get("suspicious")))
+                if isinstance(f, dict)]
+    tm = threat_model if isinstance(threat_model, dict) else {}
+    clusters = [c for c in _as_list(tm.get("riskClusters")) if c]
+    if not findings or not clusters:
+        return {}
+    bodies: list[dict | None] = []
+    for f in findings:
+        body = None
+        if f.get("file") and f.get("line"):
+            st = locus_state(repo, f"{f.get('file')}:{f.get('line')}")
+            if not st.get("skippedReason"):
+                body = {"function": st.get("function", "")}
+        bodies.append(body)
+    items, names = [], []
+    for cluster in clusters:
+        name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
+        state, qs = jev_review.cluster_request(cluster, list(zip(findings, bodies, strict=True)))
+        if not jev_review.fits(state):
+            state, qs = jev_review.cluster_request(cluster, [(f, None) for f in findings])
+        items.append((state, qs))
+        names.append(name)
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", f"coverageGaps.untestedRiskClusters[{n}]")
+        for n in names])
+    return {n: r.answers for n, r in zip(names, results, strict=True) if r.answers}
 
 
 # ── 4B.5  Fuzz Scaffold Generation ─────────────────────────────────────
@@ -1510,6 +1709,8 @@ def generate_attack_checklist(
     target_profile: dict | None = None,
     triage: dict | None = None,
     phase3_synthesis: dict | None = None,
+    *,
+    objective_answers: dict | None = None,
 ) -> list[AttackChecklistItem]:
     """4B.6 — Generate 12-objective × topRiskContracts checklist.
 
@@ -1521,34 +1722,90 @@ def generate_attack_checklist(
     an objective the profile prioritises is always marked relevant and annotated,
     even when threat-model/triage signals would leave it out — this is the
     protocol-type focus the target-profile exists to provide.
+
+    *objective_answers* (``{contract: {objective label: JevAnswer}}``) are
+    4.4's twelve Nouls per contract. The keyword map flips to all-True when
+    nothing fires, so an unrecognised contract got every objective and
+    flooded the proposal list; an answered objective is relevant only above
+    the threshold, which removes that fallback, and the keyword verdict stays
+    beside it as ``heuristicValue``. (#3873)
     """
-    _atk = attack_surface or {}
-    top_contracts = _atk.get("topRiskContracts") or _atk.get("attackSurface") or []
     priority_objs = _priority_objective_nums(target_profile)
     checklist: list[AttackChecklistItem] = []
 
-    for contract in top_contracts:
-        # Support both {name:...} and {target:...} shapes
-        if isinstance(contract, dict):
-            name = contract.get("name") or contract.get("target") or str(contract)
-        else:
-            name = str(contract)
+    for name in _checklist_contracts(attack_surface):
         relevant_objs = _infer_relevant_objectives(
             name, threat_model, triage, phase3_synthesis=phase3_synthesis,
         )
+        answers = (objective_answers or {}).get(name)
         for obj_num, obj_label in _OBJECTIVES:
             is_priority = obj_num in priority_objs
             base_relevant = obj_num in relevant_objs if relevant_objs else True
+            rec: dict = {}
+            if answers:
+                base_relevant, rec = jev_review.apply_objective_answer(
+                    base_relevant, answers.get(obj_label))
             checklist.append(AttackChecklistItem(
                 contract=name,
                 objective=obj_num,
                 objectiveLabel=obj_label,
                 relevant=base_relevant or is_priority,
                 notes="target-profile priority objective" if is_priority else "",
+                jev=rec,
             ))
 
     _log(f"generated attack checklist: {len(checklist)} items")
     return checklist
+
+
+def _checklist_contracts(attack_surface: dict | None) -> list[str]:
+    """The contract names 4B.6 builds a checklist for, in order."""
+    _atk = attack_surface or {}
+    names = []
+    for contract in _atk.get("topRiskContracts") or _atk.get("attackSurface") or []:
+        # Support both {name:...} and {target:...} shapes
+        if isinstance(contract, dict):
+            names.append(contract.get("name") or contract.get("target") or str(contract))
+        else:
+            names.append(str(contract))
+    return names
+
+
+_FUND_MOVE_RE = re.compile(
+    r"\b(?:transfer|transferFrom|safeTransfer|safeTransferFrom|_mint|_burn|mint|burn)\s*\("
+    r"|\.call\s*\{\s*value",
+)
+
+
+def _jev_objective_answers(repo: Path, attack_surface: dict | None, scope: dict | None,
+                           js) -> dict:
+    """Ask 4.4's twelve Nouls per checklist contract. (#3873)"""
+    from audit_core.jev_state import functions
+    from audit_core.phases.p1_fingerprinting.skeleton import skeletonize
+    from audit_core.redact import redact
+
+    names = list(dict.fromkeys(_checklist_contracts(attack_surface)))
+    candidates = _source_candidates(repo, False, scope)
+    items, keys = [], []
+    for name in names:
+        files = _contract_files(repo, name, False, scope, candidates)
+        if not files:
+            continue
+        try:
+            text = files[0].read_text(errors="replace")
+        except OSError:
+            continue
+        skel = str(redact(skeletonize(text, files[0].suffix or ".sol")))
+        bodies = [str(redact(text[f["start"]:f["end"]])) for f in functions(text)
+                  if _FUND_MOVE_RE.search(text[f["start"]:f["end"]])]
+        state, qs = jev_review.objective_request(name, skel, bodies)
+        if not jev_review.fits(state):
+            state, qs = jev_review.objective_request(name, skel, [])
+        items.append((state, qs))
+        keys.append(name)
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", f"attackChecklist[{n}]") for n in keys])
+    return {n: r.answers for n, r in zip(keys, results, strict=True) if r.answers}
 
 
 # ── 4B.7  Off-Chain Actor Mapping ───────────────────────────────────────
@@ -2268,10 +2525,60 @@ def _pass5_callback_hazards(
     equations: list[AccountingEquation],
     is_soroban: bool,
     scope: dict | None = None,
+    *,
+    callback_answers: dict | None = None,
+    suppressed: list | None = None,
 ) -> list[CallbackAccountingHazard]:
-    """Pass 5: Detect callback accounting hazards in cross-contract chains."""
-    hazards: list[CallbackAccountingHazard] = []
+    """Pass 5: Detect callback accounting hazards in cross-contract chains.
 
+    *callback_answers* (``{(file path, var): JevAnswer}``) are 4.8's "is this
+    variable read inside the callback window before it is updated?" Nouls.
+    The heuristic fires on ``var in text`` anywhere in the file; an answered
+    pair fires only above the threshold, and a hazard the model suppressed is
+    appended to *suppressed* with its ``heuristicValue`` rather than
+    vanishing. (#3889)
+    """
+    hazards: list[CallbackAccountingHazard] = []
+    for path, cname, fpath, var, has_callback in _pass5_sites(
+            repo, chains, equations, is_soroban, scope):
+        ans = (callback_answers or {}).get((str(fpath), var))
+        rec: dict = {}
+        if ans is not None:
+            rec = {"staleRead": {"probability": round(float(ans.value), 4),
+                                 **ans.provenance(), "heuristicValue": True}}
+            if not ans.holds(jev_review.CALLBACK_READ_TAU):
+                if suppressed is not None:
+                    suppressed.append({"chain": [str(p) for p in path], "contract": cname,
+                                       "staleVariable": var, **rec})
+                continue
+        hazards.append(CallbackAccountingHazard(
+            chain=path,
+            callbackPoint=cname,
+            staleVariable=var,
+            contract=cname,
+            risk="high" if has_callback else "medium",
+            note=(
+                f"Accounting var '{var}' read in contract with "
+                f"callback pattern; may be stale during re-entry"
+            ),
+            jev=rec,
+        ))
+    return hazards
+
+
+def _pass5_sites(
+    repo: Path,
+    chains: list[dict],
+    equations: list[AccountingEquation],
+    is_soroban: bool,
+    scope: dict | None = None,
+):
+    """Every (chain, contract, file, var) pair pass 5's heuristic fires on.
+
+    Yields ``(path, contract, file path, var, chain hasCallback)`` in the order
+    pass 5 emits hazards. Split out so the typed-model shell asks about exactly
+    these pairs. (#3889)
+    """
     # Collect the *distinct* accounting variable names per contract.
     # `extract_accounting_equations` appends one AccountingVar per matching
     # source line, so indexing them as a plain list emitted one byte-identical
@@ -2322,19 +2629,107 @@ def _pass5_callback_hazards(
                             if key in seen_hazards:
                                 continue
                             seen_hazards.add(key)
-                            hazards.append(CallbackAccountingHazard(
-                                chain=path,
-                                callbackPoint=cname,
-                                staleVariable=var,
-                                contract=cname,
-                                risk="high" if has_callback else "medium",
-                                note=(
-                                    f"Accounting var '{var}' read in contract with "
-                                    f"callback pattern; may be stale during re-entry"
-                                ),
-                            ))
+                            yield path, cname, fpath, var, has_callback
 
-    return hazards
+
+def _jev_callback_answers(repo: Path, chains: list, equations: list[AccountingEquation],
+                          scope: dict | None, js) -> dict:
+    """Ask 4.8's pass-5 Nouls, every variable of one file in one request. (#3889)"""
+    from audit_core.jev_state import functions
+    from audit_core.redact import redact
+
+    per_file: dict[str, tuple[Path, list[str]]] = {}
+    for _path, _cname, fpath, var, _cb in _pass5_sites(repo, chains, equations, False, scope):
+        entry = per_file.setdefault(str(fpath), (fpath, []))
+        if var not in entry[1]:
+            entry[1].append(var)
+    items, keys = [], []
+    for key, (fpath, variables) in per_file.items():
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        bodies = []
+        for f in functions(text):
+            src = text[f["start"]:f["end"]]
+            if _CALLBACK_RE.search(src) or any(re.search(rf"\b{re.escape(v)}\b", src)
+                                                for v in variables):
+                bodies.append(str(redact(src)))
+        try:
+            rel = str(fpath.relative_to(repo))
+        except ValueError:
+            rel = fpath.name
+        state = {"file": rel, "variables": variables, "functions": bodies}
+        if not jev_review.fits(state):
+            continue
+        items.append((state, {f"var:{v}": jev_review.callback_question(v) for v in variables}))
+        keys.append((key, variables))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", "crossContractAccounting.callbackHazards")
+    ] * len(items))
+    out: dict = {}
+    for (key, variables), res in zip(keys, results, strict=True):
+        for v in variables:
+            ans = res.get(f"var:{v}")
+            if ans is not None:
+                out[(key, v)] = ans
+    return out
+
+
+def _flow_key(flow: CrossContractAccountingFlow) -> tuple:
+    return (tuple(str(p) for p in flow.chain), tuple(flow.contracts))
+
+
+def _jev_flow_answers(repo: Path, chains: list, equations: list[AccountingEquation],
+                      scope: dict | None, js) -> dict:
+    """Ask 4.8's pass-1 status Choice and risk Score, one request per flow. (#3889)"""
+    from dataclasses import asdict
+
+    from audit_core.jev_state import function_state
+
+    roles: dict[str, dict[str, str]] = {}
+    for eq in equations:
+        for v in eq.variables:
+            if v.role:
+                roles.setdefault(eq.contract, {})[v.name] = v.role
+    items, keys = [], []
+    for flow in _pass1_token_flow_conservation(repo, chains, False, scope):
+        bodies: dict[tuple[str, str], str] = {}
+        for e in flow.tokenTransfers:
+            if (e.file, e.function) in bodies or not e.function:
+                continue
+            st = function_state(repo, e.file, e.line)
+            if not st.get("skippedReason"):
+                bodies[(e.file, e.function)] = st.get("function", "")
+        state = {
+            "chain": [str(p) for p in flow.chain],
+            "contracts": flow.contracts,
+            "transfers": [asdict(e) for e in flow.tokenTransfers],
+            "functions": list(bodies.values()),
+            "accountingRoles": {c: roles[c] for c in flow.contracts if c in roles},
+        }
+        if not jev_review.fits(state):
+            state["functions"] = []
+        items.append((state, {"status": jev_review.CONSERVATION_STATUS,
+                              "risk": jev_review.FLOW_RISK}))
+        keys.append(_flow_key(flow))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-workspace.json", "crossContractAccounting.flows")
+    ] * len(items))
+    return {k: r.answers for k, r in zip(keys, results, strict=True) if r.answers}
+
+
+def _chains_of(graph_analysis: dict | None) -> list:
+    """The cross-contract chains 4B.8 reads from graph-analysis.json."""
+    ga = graph_analysis if isinstance(graph_analysis, dict) else {}
+    # graph-analysis.json nests chains under callGraph; accept flat dict too.
+    # Coerce null/non-dict shapes so a malformed artifact can't abort the run.
+    cg = ga.get("callGraph")
+    cg = cg if isinstance(cg, dict) else {}
+    chains: list = _as_list(cg.get("crossContractChains"))
+    if not chains:
+        chains = _as_list(ga.get("crossContractChains"))
+    return chains
 
 
 def _pass6_cross_chain_message_accounting(
@@ -2459,6 +2854,8 @@ def analyze_cross_contract_accounting(
     code_scan: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    flow_answers: dict | None = None,
+    callback_answers: dict | None = None,
 ) -> CrossContractAccountingReport:
     """4B.8 — Correlate cross-contract chains with accounting equations.
 
@@ -2474,17 +2871,16 @@ def analyze_cross_contract_accounting(
     fee-extraction contracts are cross-referenced onto the analyzed flows so a
     flow crossing a p1-flagged custody point is surfaced as a fee-propagation
     risk and escalated (#1274). Degrades to a no-op without value_flow.
+
+    *flow_answers* (``{flow key: answers}``) and *callback_answers* are 4.8's
+    typed answers. Pass 1 read "suspicious" whenever any contract in the chain
+    lacked transfers, so a helper that legitimately moves nothing condemned the
+    chain; an answered flow takes the model's status (above its threshold) and
+    risk, the presence verdict kept beside them. (#3889)
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
-    ga = graph_analysis if isinstance(graph_analysis, dict) else {}
-    # graph-analysis.json nests chains under callGraph; accept flat dict too.
-    # Coerce null/non-dict shapes so a malformed artifact can't abort the run.
-    cg = ga.get("callGraph")
-    cg = cg if isinstance(cg, dict) else {}
-    chains: list = _as_list(cg.get("crossContractChains"))
-    if not chains:
-        chains = _as_list(ga.get("crossContractChains"))
+    chains = _chains_of(graph_analysis)
     equations = accounting_equations or []
 
     # `CrossContractAccountingReport.notes` was declared and never written, so a
@@ -2512,6 +2908,10 @@ def analyze_cross_contract_accounting(
 
     # Pass 1: Token flow conservation
     flows = _pass1_token_flow_conservation(repo, chains, is_soroban, scope)
+    for flow in flows:
+        answers = (flow_answers or {}).get(_flow_key(flow))
+        if answers:
+            jev_review.apply_flow_answers(flow, answers)
 
     # Pass 2: Fee propagation
     fee_risks = _pass2_fee_propagation(flows, equations)
@@ -2539,7 +2939,11 @@ def analyze_cross_contract_accounting(
     inv_links = _pass4_invariant_linking(equations, chains)
 
     # Pass 5: Callback accounting hazards
-    cb_hazards = _pass5_callback_hazards(repo, chains, equations, is_soroban, scope)
+    suppressed: list[dict] = []
+    cb_hazards = _pass5_callback_hazards(
+        repo, chains, equations, is_soroban, scope,
+        callback_answers=callback_answers, suppressed=suppressed,
+    )
 
     # Pass 6: Cross-chain message endpoint accounting
     cc_msg_risks = _pass6_cross_chain_message_accounting(
@@ -2558,6 +2962,7 @@ def analyze_cross_contract_accounting(
         totalFlowsAnalyzed=len(flows),
         suspiciousFlows=suspicious,
         notes="; ".join(report_notes),
+        jev={"suppressedCallbackHazards": suppressed} if suppressed else {},
     )
 
     _log(
@@ -2611,6 +3016,12 @@ def run_semi_automated_review(
     _log("starting semi-automated review")
 
     ws = ReviewWorkspace()
+    # The typed model (4.2, 4.4-4.8, #3716). `None` without TYPESAFE_API_KEY:
+    # then no state is built, no answer map exists, and review-workspace.json
+    # is byte-identical. The Soroban paths are not asked about.
+    js = jev_review.session_for(output_dir)
+    if js is not None and _resolve_is_soroban(fingerprint, environment, scope):
+        js = None
 
     # Degradation ledger. `ReviewWorkspace.notes` was declared and never
     # written, so a run where slither was absent *and* every upstream artifact
@@ -2643,6 +3054,7 @@ def run_semi_automated_review(
     ws.accountingEquations = extract_accounting_equations(
         repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
         environment=environment, scope=scope,
+        role_answers=_jev_role_answers(repo, scope, js) if js is not None else None,
     )
 
     # 4B.2
@@ -2655,6 +3067,7 @@ def run_semi_automated_review(
     ws.mevSurfaces = detect_mev_surfaces(
         repo, review_prep=review_prep, fingerprint=fingerprint,
         environment=environment, scope=scope, value_flow=value_flow,
+        mev_answers=_jev_mev_answers(repo, scope, js) if js is not None else None,
     )
 
     # 4B.4
@@ -2665,6 +3078,10 @@ def run_semi_automated_review(
         review_prep=review_prep,
         coverage_analysis=coverage_analysis,
         phase3_synthesis=phase3_synthesis,
+        cluster_answers=(
+            _jev_cluster_answers(repo, triage, threat_model, js)
+            if js is not None and not phase3_synthesis else None
+        ),
     )
 
     # 4B.5
@@ -2680,6 +3097,9 @@ def run_semi_automated_review(
         target_profile=target_profile,
         triage=triage,
         phase3_synthesis=phase3_synthesis,
+        objective_answers=(
+            _jev_objective_answers(repo, attack_surface, scope, js) if js is not None else None
+        ),
     )
 
     # 4B.7
@@ -2699,7 +3119,18 @@ def run_semi_automated_review(
         code_scan=code_scan,
         environment=environment,
         scope=scope,
+        flow_answers=(
+            _jev_flow_answers(repo, _chains_of(graph_analysis), ws.accountingEquations, scope, js)
+            if js is not None else None
+        ),
+        callback_answers=(
+            _jev_callback_answers(repo, _chains_of(graph_analysis), ws.accountingEquations,
+                                  scope, js)
+            if js is not None else None
+        ),
     )
+    if js is not None:
+        js.flush()
 
     if output_dir:
         save_raw(output_dir, "review-workspace", json.dumps(
