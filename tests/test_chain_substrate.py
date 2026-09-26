@@ -42,6 +42,8 @@ from audit_core.phases.p6_exploit_development.chain_substrate import (
     pool_exclusion,
     requires_broken_coverage,
     scorecard,
+    slither_write_summary,
+    target_vocabulary,
 )
 from audit_core.phases.p6_exploit_development.chained_exploit import (
     BASIS_CLUSTERING,
@@ -284,6 +286,68 @@ def test_read_and_write_sets_come_out_of_the_target_source(tmp_path):
     m_reads, m_writes = vocab.effects("mintToAddress")
     assert "globallockedamount" in m_reads
     assert "globallockedamount" not in m_writes
+
+
+def _vars_and_auth(root: Path, tables: dict[str, list[list[str]]]) -> None:
+    """Write a p3 ``slither --print vars-and-auth`` raw file, as save_raw does."""
+    import json as _json
+
+    elements = [
+        {"name": {"name": contract, "content": {
+            "fields_names": ["Function", "State variables written",
+                             "Conditions on msg.sender"],
+            "rows": rows}}}
+        for contract, rows in tables.items()
+    ]
+    raw = root / "p3_automated_triage" / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    (raw / "slither-vars-and-auth.txt").write_text(
+        "stdout\n--- stderr ---\n\n--- json ---\n"
+        + _json.dumps({"results": {"printers": [{"elements": elements}]}}))
+
+
+def test_slither_writes_through_internal_calls_refine_the_source_parse(tmp_path):
+    """Stage 2 names slither's printers as the read/write source. The source
+    parse credits a write made through an internal helper to the helper, never
+    to the function a `callSequence` names; p3 already ran `vars-and-auth`,
+    and nothing read it for chaining. (#3694)"""
+    repo = _target(tmp_path)
+    out = tmp_path / "out"
+    _vars_and_auth(out, {"Vault": [
+        ["setPaused(bool)", "['paused', 'globalBurnedAmount']", "[]"],
+        ["slitherConstructorVariables()", "['x']", "[]"],
+    ]})
+    base = parse_target_vocabulary(repo)
+    assert "globalburnedamount" not in base.effects("setPaused")[1]
+    refined = target_vocabulary(repo, None, out)
+    assert "globalburnedamount" in refined.effects("setPaused")[1]
+    assert refined.source == "source-parse+slither"
+    # A parsed effect is never deleted by the refinement.
+    assert base.effects("unlock")[1] <= refined.effects("unlock")[1]
+    assert "slitherconstructorvariables" not in refined.functions
+
+
+def test_slither_writes_of_a_shared_name_are_intersected_across_contracts(tmp_path):
+    """The same conservative collapse the source parse uses: a write one
+    sibling contract performs is not credited to another. (#3694)"""
+    _vars_and_auth(tmp_path, {
+        "A": [["sync()", "['reserve', 'price']", "[]"]],
+        "B": [["sync()", "['reserve']", "[]"]],
+    })
+    summary = slither_write_summary(tmp_path)
+    assert summary == {"functions": [
+        {"name": "sync", "state_variables_written": ["reserve"]}]}
+
+
+def test_no_recorded_slither_run_leaves_the_vocabulary_exactly_as_parsed(tmp_path):
+    """Graceful degradation: absent printer output changes nothing, and a
+    printer file never grounds a run whose target was not read. (#3694)"""
+    repo = _target(tmp_path)
+    assert slither_write_summary(tmp_path / "nothing-here") is None
+    assert target_vocabulary(repo, None, tmp_path / "nothing-here") is \
+        parse_target_vocabulary(repo)
+    _vars_and_auth(tmp_path, {"Vault": [["f()", "['x']", "[]"]]})
+    assert not target_vocabulary(None, None, tmp_path).grounded
 
 
 def test_a_local_variable_is_never_reported_as_a_state_write(tmp_path):

@@ -6196,7 +6196,10 @@ def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
     result = run_optimal_exploit_chains(
         validated or None, candidates=candidates or None, max_steps=args.max_steps,
         # Typed atoms come from the target's own identifiers (#3694, #3697).
-        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"))
+        repo=repo, scope=_read_json_or_none(output_dir / "p0_scoping" / "scope.json"),
+        # The run root: p3's recorded slither writes refine the atoms, and the
+        # PoCs a transition executes resolve against it. (#3694, #3696)
+        output_dir=output_dir)
     _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
