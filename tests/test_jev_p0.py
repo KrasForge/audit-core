@@ -404,3 +404,81 @@ def test_known_issues_typed(tmp_path):
     # #3008: no invented severity, the section-derived id.
     assert e.severity == "" and e.jev["declared"]["heuristicValue"] is True
     _ids_resolve(tmp_path / "out")
+
+
+# ── 0.7 / 0.8: protocol type and the math-heavy flag ────────────────────────
+
+
+def _profile_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    # A basket read as a vault by the regex (#3410): deposit/withdraw/shares.
+    _w(repo, "src/Basket.sol",
+       "contract Basket { function deposit(uint a) external {} "
+       "function withdraw(uint s) external {} function totalAssets() external view returns (uint) {} "
+       "function rebalance(address[] calldata tokens) external {} }\n")
+    # English "pairing" in a comment, no crypto code.
+    _w(repo, "src/Pairs.sol", "// repairing the accounting, pairing users\n"
+       "contract Pairs { function f() external {} }\n")
+    return repo
+
+
+def test_profile_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.target_profile import run_target_profile
+
+    repo = _profile_repo(tmp_path)
+    prof = run_target_profile(repo, {"inScope": ["src/Basket.sol", "src/Pairs.sol"]},
+                              output_dir=tmp_path / "out" / "p0_scoping")
+    _no_jev(prof.to_dict())
+    assert not (tmp_path / "out" / jev.DECISIONS_FILE).exists()
+
+
+def test_profile_typed(tmp_path):
+    from audit_core.phases.p0_scoping.target_profile import (
+        detect_protocol_type,
+        run_target_profile,
+    )
+
+    repo = _profile_repo(tmp_path)
+    scope = {"inScope": ["src/Basket.sol", "src/Pairs.sol"]}
+    heuristic = detect_protocol_type(repo, scope)
+
+    def fn(name, q, state):
+        if name == "protocolType":
+            labels = [lb for lb in q["criteria"] if lb not in ("other", heuristic)]
+            return next((lb for lb in labels if "basket" in lb or "index" in lb), labels[0])
+        return 0.05
+
+    with jev.override_transport(StubTransport(fn)):
+        prof = run_target_profile(repo, scope, output_dir=tmp_path / "out" / "p0_scoping")
+    d = prof.to_dict()
+    assert d["jev"]["protocolType"]["heuristicValue"] == heuristic
+    assert d["protocolType"] == d["jev"]["protocolType"]["value"] != heuristic
+    assert d["priorityObjectives"]
+    # 0.8: no crypto code, confidently: the flag is false and each contract answered.
+    sel = d["selection"]
+    assert sel["zkOrMathHeavy"] is False
+    assert set(sel["jev"]["zkOrMathHeavy"]["contracts"]) == {"src/Basket.sol", "src/Pairs.sol"}
+    rec = {r["id"]: r for r in jev.load_decisions(tmp_path / "out")}
+    assert rec[d["jev"]["protocolType"]["jevDecisionId"]]["probabilities"]
+    _ids_resolve(tmp_path / "out")
+
+
+def test_protocol_type_low_confidence_keeps_regex_and_records_limitation():
+    from audit_core.phases.p0_scoping.target_profile import apply_protocol_type_answer
+
+    ans = jev.JevAnswer("protocolType", "choice", "amm", 0.4, {"amm": 0.4}, 0.4, "m", "d",
+                        "JEV-000000000005")
+    value, stamp, limit = apply_protocol_type_answer("vault", ans)
+    assert value == "vault" and stamp["value"] == "unknown" and "vault" in limit
+
+
+def test_math_heavy_bands():
+    from audit_core.phases.p0_scoping.target_profile import apply_math_heavy_answers
+
+    def ans(p):
+        return jev.JevAnswer("mathHeavy", "noul", p, p, {}, None, "m", "d", "JEV-000000000006")
+
+    assert apply_math_heavy_answers(False, {"a": ans(0.9), "b": ans(0.1)})[0] is True
+    assert apply_math_heavy_answers(True, {"a": ans(0.1)})[0] is False
+    value, _, limit = apply_math_heavy_answers(True, {"a": ans(0.5)})
+    assert value is True and limit
