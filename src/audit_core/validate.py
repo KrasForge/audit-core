@@ -976,6 +976,51 @@ def _check_scaffold_poc_paths(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _check_proven_without_poc(output_dir: Path) -> list[ValidationIssue]:
+    """A ``proven`` finding must have a passing PoC run behind it.
+
+    6C used to write ``status: "proven"`` for any ``prove-worthy`` red-team
+    verdict -- the additive confidence heuristic, not a run -- so a finding
+    could read "proven" with ``poc.verified: false`` and look, to p7 and p8,
+    identical to one that was demonstrated. The producer is fixed; this holds
+    every run (including a hand-edited ledger) to the rule "a finding is not
+    validated until its PoC reproduces". An error: it is a false claim of
+    evidence. (#3913)
+    """
+    rel = "p6_exploit_development/validated-findings.json"
+    vf, err = _load_json(output_dir / rel)
+    if err or not isinstance(vf, dict):
+        return []
+    tmpl, terr = _load_json(_templates_root() / rel)
+    if not terr and tmpl == vf:
+        return []
+    ev, _ = _load_json(output_dir / "p6_exploit_development" / "exploit-validation.json")
+    passing = {
+        str(r.get("candidateId") or "").strip()
+        for r in ((ev or {}).get("pocRuns") or [] if isinstance(ev, dict) else [])
+        if isinstance(r, dict) and str(r.get("status") or "") == "passing"
+    }
+    issues: list[ValidationIssue] = []
+    for idx, f in enumerate(vf.get("findings") or []):
+        if not isinstance(f, dict) or str(f.get("status") or "") != "proven":
+            continue
+        fid = str(f.get("id") or "").strip()
+        if fid and fid in passing:
+            continue
+        issues.append(ValidationIssue(
+            severity="error",
+            artefact=rel,
+            path=f"findings[{idx}].status",
+            message=(
+                f"{fid or '(unnamed)'} is 'proven' but exploit-validation.json "
+                f"records no passing pocRuns entry for it. Only a PoC that ran "
+                f"green is proof. Run the PoC, or set the status to "
+                f"'investigation'"
+            ),
+        ))
+    return issues
+
+
 def _check_claim_contradictions(output_dir: Path) -> list[ValidationIssue]:
     """A safety claim and a passing PoC at the same locus cannot both stand.
 
@@ -1110,6 +1155,7 @@ def validate_audit_output(output_dir: Path) -> dict:
         + _check_phase_fanout(output_dir)
         + _check_tool_defects(output_dir)
         + _check_claim_contradictions(output_dir)
+        + _check_proven_without_poc(output_dir)
     )
     for pack_check in (
         _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,
