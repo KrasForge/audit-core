@@ -1779,6 +1779,12 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
         sources=sources,
         changes=changes,
         in_scope=in_scope,
+        # The typed model's per-change and pairing inputs (#3890, #3895).
+        repo=repo,
+        audit_output=output_dir,
+        diff_range=(since, getattr(args, "until", None)) if since else None,
+        invariants=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "invariants.json"),
     )
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
@@ -8428,6 +8434,7 @@ def _cmd_exploit_monitor(args: argparse.Namespace) -> None:
         chains or None, validated or None,
         existing=existing or None,
         severity=getattr(args, "severity", "critical"),
+        repo=repo, audit_output=output_dir,
     )
     _emit(p10_dir / "monitor-patterns.json",
           _stamped("exploit_monitor", output_dir, result.to_dict()),
@@ -8483,7 +8490,8 @@ def _cmd_monitor_placement(args: argparse.Namespace) -> None:
     monitoring = _read_json_or_none(p10_dir / "monitoring.json")
     patterns = _read_json_or_none(p10_dir / "monitor-patterns.json")
     result = run_monitor_placement(
-        value_flow or None, monitoring, patterns, budget=args.budget)
+        value_flow or None, monitoring, patterns, budget=args.budget,
+        repo=repo, audit_output=output_dir)
     _emit(p10_dir / "monitor-placement.json",
           _stamped("monitor_placement", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -8513,6 +8521,13 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
     escalation_tree = [str(x) for x in esc] if isinstance(esc, list) else None
     wf = _parse_json_arg(getattr(args, "re_audit_workflow", None), "re-audit-workflow")
     re_audit_workflow = wf if isinstance(wf, dict) else None
+    # 10.9 reads the TVL and the value flow; 10.13 dedups the bounty
+    # submissions an operator drops beside monitoring.json. (#3892, #3898)
+    scope = _read_json_or_none(output_dir / "p0_scoping" / "scope.json")
+    value_flow = _read_json_or_none(output_dir / "p1_fingerprinting" / "value-flow.json")
+    subs = _read_json_or_none(p10_dir / "bounty-submissions.json")
+    if isinstance(subs, dict):
+        subs = subs.get("submissions")
 
     result = run_manual_monitoring(
         repo, monitoring,
@@ -8527,6 +8542,9 @@ def _cmd_monitor_finalize(args: argparse.Namespace) -> None:
         re_audit_scope=getattr(args, "re_audit_scope", None) or "",
         last_diff_reviewed=getattr(args, "last_diff_reviewed", None) or "",
         output_dir=p10_dir,
+        scope=scope if isinstance(scope, dict) else None,
+        value_flow=value_flow if isinstance(value_flow, dict) else None,
+        submissions=subs if isinstance(subs, list) else None,
     )
 
     out_path = p10_dir / "monitoring.json"

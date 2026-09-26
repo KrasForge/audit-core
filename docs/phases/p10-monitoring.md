@@ -158,7 +158,19 @@ schemas: [artifacts › p10](../artifacts.md).
 | `monitor-patterns.json` | `MonitorPatterns` | `sources` (per-origin outcome), `patterns` (the CEP patterns, each citing the property it enforces), `skipped` (what could not be lowered, and why) |
 | `compiled-monitors.json` | `CompiledMonitors` | `monitors` (one backend config per pattern per backend), `deployability` (per backend: the credential env var), `unlowered`, `statefulHandlers` |
 | `reaudit-delta.json` | (element type) | `scope`, the findings-delta buckets, and `changeDecisions`: per change `change`, `kind`, `action`, `reAuditPhase`, `reason` |
+| `bounty-dedup.json` | (plain JSON) | Written by `monitor-finalize` only when `bounty-submissions.json` sits beside `monitoring.json`: per submission, the audited findings it may duplicate, ranked, for the agent to confirm |
 | `scaffolds/` | `MonitorScaffold` files | The emitted stubs (below) |
+
+**With the typed-decision model (`TYPESAFE_API_KEY` set).** Each 10.x judgement in
+[jev-integration §3.10](../jev-integration.md) is answered from the code and stamped beside the
+value it fed, with the heuristic value kept as `heuristicValue`: monitor severity and threshold
+tier, which invariants, events and known findings become monitors (the drops are listed under
+`monitoringPlan.jev`), pause coverage, escalation class and runbook applicability (under
+`incidentResponse.jev`), the exploit monitor's declared event, placement coverage and cost, the
+per-change `action` / `reAuditPhase`, renumbered-finding pairing (`pairedByIdentity`,
+`outOfRescannedScope`, `mergedOrRenamed`) and bounty dedup. Without the key every artifact is
+byte-identical to a run without the model, and `bounty-dedup.json` records the `skippedReason`
+and no dedup record.
 
 The emitted scaffolds:
 

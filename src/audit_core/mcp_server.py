@@ -7648,7 +7648,7 @@ async def exploit_monitor(
         run_exploit_monitors,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     chains = _upstream(o, "p6_exploit_development", "exploit-chains.json")
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
@@ -7656,6 +7656,7 @@ async def exploit_monitor(
     result = run_exploit_monitors(
         chains or None, validated or None,
         existing=existing or None, severity=severity,
+        repo=r, audit_output=o,
     )
     return await _write_and_return(
         p10 / "monitor-patterns.json",
@@ -7725,13 +7726,14 @@ async def monitor_placement(
         run_monitor_placement,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p10 = o / "p10_monitoring"
     vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     patterns = _upstream(o, "p10_monitoring", "monitor-patterns.json")
     result = run_monitor_placement(
-        vf or None, monitoring or None, patterns or None, budget=budget)
+        vf or None, monitoring or None, patterns or None, budget=budget,
+        repo=r, audit_output=o)
     return await _write_and_return(
         p10 / "monitor-placement.json",
         _stamped("monitor_placement", o, result.to_dict()), ctx)
@@ -7760,9 +7762,17 @@ async def monitor_finalize(
     p10 = o / "p10_monitoring"
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     report = _upstream(o, "p8_reporting", "report.json")
+    # 10.9 reads the TVL and the value flow; 10.13 dedups the bounty
+    # submissions beside monitoring.json. (#3892, #3898)
+    subs = _upstream(o, "p10_monitoring", "bounty-submissions.json")
+    if isinstance(subs, dict):
+        subs = subs.get("submissions")
     result = run_manual_monitoring(
         r, monitoring,
         report=report,
+        scope=_upstream(o, "p0_scoping", "scope.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        submissions=subs if isinstance(subs, list) else None,
         re_audit_workflow=re_audit_workflow,
         owner=owner, on_call=on_call, war_room=war_room,
         pause_drill_date=pause_drill_date,
@@ -7867,6 +7877,11 @@ async def reaudit_delta(
         sources=sources,
         changes=change_records,
         in_scope=in_scope,
+        # The typed model's per-change and pairing inputs (#3890, #3895).
+        repo=r,
+        audit_output=o,
+        diff_range=(since, until) if since else None,
+        invariants=_upstream(o, "p2_threat_modeling", "invariants.json") or None,
     )
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)
