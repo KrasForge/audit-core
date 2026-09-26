@@ -686,3 +686,95 @@ def test_dependencies_typed(tmp_path):
         # What the substring test resolves stays resolved; only `review` moves.
         assert row["recommendation"] == (rec if rec != "review" else "include")
     _ids_resolve(tmp_path / "out")
+
+
+# ── 0.13 / 0.14: readiness documents and the questionnaire pre-fill ─────────
+
+
+def _intake_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    # #2862: an image the name heuristic reads as a diagram (it is a screenshot).
+    _w(repo, "docs/img/user-flow.png", "png")
+    _w(repo, "docs/protocol-overview.md", "# Overview\nChangelog of releases.\n")
+    _w(repo, "docs/spec.md", "# Specification\nThe vault must never ...\n")
+    _w(repo, "src/Tok.sol", "contract Tok { function transfer(address,uint) external {} "
+       "function balanceOf(address) external view returns (uint) {} }\n")
+    return repo
+
+
+def test_intake_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    it = run_intake(_intake_repo(tmp_path), {"inScope": ["src/Tok.sol"]},
+                    output_dir=tmp_path / "out" / "p0_scoping").to_dict()
+    _no_jev(it)
+    q = it["questionnaire"]
+    assert q["protocolTypes"] == [] and q["specAvailable"] == "" and q["nonStandardTokens"] == ""
+
+
+def _intake_answers(name, q, state):
+    path = state.get("path", "")
+    if name == "isSpec":
+        return 0.9 if path == "docs/spec.md" else 0.1
+    if name == "isDiagram":
+        return 0.05
+    if name == "isThreatModel":
+        return 0.5 if path == "docs/spec.md" else 0.05
+    if name == "nonStandard":
+        return 0.9
+    return None
+
+
+def test_intake_typed_readiness_and_prefill(tmp_path):
+    from audit_core.phases.p0_scoping.intake_readiness import run_intake
+
+    repo = _intake_repo(tmp_path)
+    out = tmp_path / "out" / "p0_scoping"
+    out.mkdir(parents=True)
+    # A 0.7 answer on the record for the protocolTypes pre-fill.
+    did = "JEV-0123456789ab"
+    jev.record_decisions(out.parent, [{"id": did, "consumer": "p0#x", "consumers": ["p0#x"],
+                                       "probabilities": {"vault": 0.6, "lending": 0.3,
+                                                         "amm": 0.1}}])
+    (out / "target-profile.json").write_text(json.dumps(
+        {"protocolType": "vault", "jev": {"protocolType": {"jevDecisionId": did}}}))
+    with jev.override_transport(StubTransport(_intake_answers)):
+        it = run_intake(repo, {"inScope": ["src/Tok.sol"]}, output_dir=out).to_dict()
+    items = {i["item"]: i for i in it["documentationReadiness"]["items"]}
+    # #2862: the image is not a diagram, whatever its name says.
+    assert items["architecture diagram"]["passed"] is False
+    assert items["architecture diagram"]["jev"]["passed"]["heuristicValue"] is True
+    assert items["spec/whitepaper"]["passed"] is True
+    # The threat model was undecided: not passed, and recorded as a limitation.
+    assert items["threat model"]["passed"] is False
+    assert "threatModel" in it["notes"]
+    q = it["questionnaire"]
+    assert q["protocolTypes"] == ["vault", "lending"]
+    assert q["specAvailable"] == "partial"
+    assert q["nonStandardTokens"] == "src/Tok.sol"
+    for key in ("protocolTypes", "specAvailable", "nonStandardTokens"):
+        assert q["jev"][key]["prefilled"] is True
+    assert q["jev"]["protocolTypes"]["jevDecisionId"] == did
+    _ids_resolve(tmp_path / "out")
+    rec = next(r for r in jev.load_decisions(tmp_path / "out") if r["id"] == did)
+    assert "p0_scoping/intake.json#questionnaire.protocolTypes" in rec["consumers"]
+
+
+def test_client_answers_are_never_clobbered(tmp_path):
+    from audit_core.phases.p0_scoping.intake_readiness import apply_client_answers, run_intake
+
+    repo = _intake_repo(tmp_path)
+    out = tmp_path / "out" / "p0_scoping"
+    with jev.override_transport(StubTransport(_intake_answers)):
+        first = run_intake(repo, {"inScope": ["src/Tok.sol"]}, output_dir=out).to_dict()
+    merged = apply_client_answers(first["questionnaire"],
+                                  {"specAvailable": "full", "nonStandardTokens": ""})
+    assert merged["specAvailable"] == "full" and "specAvailable" not in merged["jev"]
+    assert merged["nonStandardTokens"] == "src/Tok.sol"  # a blank answer changes nothing
+    # A client answer already in intake.json survives a keyed re-run.
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "intake.json").write_text(json.dumps({"questionnaire": merged}))
+    with jev.override_transport(StubTransport(_intake_answers)):
+        again = run_intake(repo, {"inScope": ["src/Tok.sol"]}, output_dir=out).to_dict()
+    assert again["questionnaire"]["specAvailable"] == "full"
+    assert "specAvailable" not in again["questionnaire"]["jev"]

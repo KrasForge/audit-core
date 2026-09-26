@@ -471,8 +471,20 @@ def _roe_gate_state(terms: dict | None) -> tuple[bool, bool, str]:
 
 def compute_readiness(
     repo: Path, scope: dict, terms: dict | None,
+    *,
+    doc_answers: dict[str, dict] | None = None,
 ) -> DocumentationReadiness:
-    """Score each readiness item and derive the gate + blocking gaps."""
+    """Score each readiness item and derive the gate + blocking gaps.
+
+    *doc_answers* carries the 0.13 typed verdicts for the three document
+    items (``{"spec" | "diagram" | "threatModel": {"passed", "jev"}}``); an
+    item it does not name is scored by its name / prose heuristic. (#3786)
+    """
+    doc_answers = doc_answers or {}
+
+    def _doc(key: str, heuristic) -> bool:
+        hit = doc_answers.get(key)
+        return bool(hit["passed"]) if hit is not None else heuristic(repo)
     scope = _as_dict(scope)
     fp = _as_str(_as_dict(scope.get("target")).get("framework")).strip().lower()
     threshold = _COMPLEX_INSCOPE_THRESHOLD_BY_FRAMEWORK.get(
@@ -484,11 +496,11 @@ def compute_readiness(
     roe_passed, roe_blocking, roe_detail = _roe_gate_state(terms)
 
     checks: list[tuple[str, bool, bool, str]] = [
-        ("spec/whitepaper", _has_spec(repo), complex_system,
+        ("spec/whitepaper", _doc("spec", _has_spec), complex_system,
          "spec-drift review needs a spec to drift from"),
-        ("architecture diagram", _has_diagram(repo), False,
+        ("architecture diagram", _doc("diagram", _has_diagram), False,
          "or small enough to map in 0.6"),
-        ("threat model", _has_threat_model(repo), False,
+        ("threat model", _doc("threatModel", _has_threat_model), False,
          "a documented adversary/threat model to audit the design against"),
         ("NatSpec on core contracts",
          natspec in ("partial", "full"), False,
@@ -506,9 +518,14 @@ def compute_readiness(
 
     items: list[ReadinessItem] = []
     blocking: list[str] = []
+    doc_keys = {"spec/whitepaper": "spec", "architecture diagram": "diagram",
+                "threat model": "threatModel"}
     for name, passed, blocks, detail in checks:
         items.append(ReadinessItem(
             item=name, passed=passed, blocking=blocks, detail=detail))
+        hit = doc_answers.get(doc_keys.get(name, ""))
+        if hit is not None and hit.get("jev"):
+            items[-1].jev["passed"] = hit["jev"]
         if not passed and blocks:
             blocking.append(f"{name}: {detail}")
 
@@ -533,7 +550,21 @@ def run_intake(
     _log("starting client intake / readiness gate")
     intake = Intake()
     intake.questionnaire = build_questionnaire(scope)
-    intake.documentationReadiness = compute_readiness(repo, scope, terms)
+    # 0.13 / 0.14: typed document verdicts for the readiness gate, and three
+    # questionnaire pre-fills for the client to confirm. Off without
+    # TYPESAFE_API_KEY, so the scaffold and the gate are what they always
+    # were. (#3786, #3790)
+    from audit_core.phases.p0_scoping import jev_p0
+
+    doc_answers: dict[str, dict] | None = None
+    jev_limits: list[str] = []
+    with jev_p0.session(output_dir) as js:
+        if js.enabled:
+            doc_answers, jev_limits, doc_decisions = _jev_readiness_docs(js, repo)
+            _jev_prefill(js, repo, _as_dict(scope), intake.questionnaire,
+                         doc_decisions, output_dir)
+    intake.documentationReadiness = compute_readiness(
+        repo, scope, terms, doc_answers=doc_answers)
 
     dr = intake.documentationReadiness
     _log(
@@ -544,4 +575,316 @@ def run_intake(
     if dr.gate == "fail":
         intake.notes = ("readiness gate FAIL: do not start the clock. "
                         "Return the blocking gaps to the client")
+    if jev_limits:
+        intake.notes = "; ".join(filter(None, [intake.notes, *jev_limits]))
     return intake
+
+
+# ── typed-model (Jev) consumers, rows 0.13 and 0.14 (#3712) ─────────────────
+
+_INTAKE = "p0_scoping/intake.json"
+#: Documents and images per readiness scan. The candidates a name matches
+#: come first, so the cap drops the least likely ones.
+_READINESS_DOC_CAP = 60
+_READINESS_IMAGE_CAP = 30
+#: Characters of a document the 0.13 state carries.
+_READINESS_DOC_CHARS = 2_000
+_DOC_FLAGS = {"spec": "isSpec", "diagram": "isDiagram", "threatModel": "isThreatModel"}
+
+
+def _doc_head(path: Path) -> str:
+    if path.suffix.lower() == ".pdf":
+        from audit_core.phases.p0_scoping.prior_audits import extract_report_text
+
+        return extract_report_text(path)[:_READINESS_DOC_CHARS]
+    if path.suffix.lower() in (".docx",):
+        return ""
+    return _read_text_safe(path)[:_READINESS_DOC_CHARS]
+
+
+def _image_context(repo: Path, img: Path, mds: list[Path]) -> str:
+    """The markdown around the first place the image is embedded, if any."""
+    for md in mds:
+        text = _read_text_safe(md)
+        i = text.find(img.name)
+        if i != -1:
+            return text[max(0, i - 300):i + 300]
+    return ""
+
+
+def readiness_doc_candidates(repo: Path) -> tuple[list[Path], list[Path]]:
+    """``(documents, images)`` the 0.13 questions are asked about, capped."""
+    def named(p: Path) -> bool:
+        return bool(_SPEC_DOC_NAME_RE.search(p.stem) or _THREAT_MODEL_NAME_RE.search(p.name)
+                    or _DIAGRAM_NAME_RE.search(p.stem))
+
+    docs = sorted(_walk_suffix(repo, *_SPEC_DOC_SUFFIXES),
+                  key=lambda p: (not named(p), len(p.relative_to(repo).parts), str(p)))
+    imgs = sorted(_walk_suffix(repo, *_DIAGRAM_EXT),
+                  key=lambda p: (_BRANDING_NAME_RE.search(p.stem) is not None,
+                                 not named(p), str(p)))
+    return docs[:_READINESS_DOC_CAP], imgs[:_READINESS_IMAGE_CAP]
+
+
+def apply_readiness_doc_answers(heuristic: dict[str, bool],
+                                answers: dict[str, dict[str, object]]
+                                ) -> tuple[dict[str, dict], list[str]]:
+    """``(doc_answers for compute_readiness, limitations)``. Pure.
+
+    *answers* maps a document path to ``{"isSpec" | "isDiagram" |
+    "isThreatModel": Noul}``. A flag is present when any document clears
+    ``READINESS_DOC_TAU``. Anything less keeps it FALSE, because these gates
+    feed the class-36 process-defect rows and a false "present" suppresses a
+    finding: a logo read as a diagram (#2862), a vendored spec dir passed the
+    gate (#2632). A flag some document left in the unknown band is recorded
+    as a limitation. The name / prose verdict is kept as ``heuristicValue``.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    out: dict[str, dict] = {}
+    limits: list[str] = []
+    for flag, qname in _DOC_FLAGS.items():
+        docs: dict[str, dict] = {}
+        verdicts = []
+        for path in sorted(answers):
+            ans = answers[path].get(qname)
+            if ans is None:
+                continue
+            v = jev_p0.band(ans.probability, jev_p0.READINESS_DOC_TAU, jev_p0.READINESS_DOC_LOW)
+            verdicts.append(v)
+            if v != "no":
+                docs[path] = jev_p0.stamp(ans, value=v)
+        if not verdicts:
+            continue
+        passed = "yes" in verdicts
+        out[flag] = {"passed": passed, "jev": {
+            "heuristicValue": heuristic[flag], "value": passed, "documents": docs}}
+        if not passed and "unknown" in verdicts:
+            limits.append(
+                f"readiness {flag}: no document was confidently a {flag}, and "
+                f"{verdicts.count('unknown')} could not be classified, so the item is "
+                f"not passed")
+    return out, limits
+
+
+def _jev_readiness_docs(js, repo: Path) -> tuple[dict[str, dict], list[str], dict]:
+    """0.13 shell: three Nouls per document (the diagram one per image)."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    docs, imgs = readiness_doc_candidates(repo)
+    mds = list(_walk_suffix(repo, ".md"))[:200]
+    items, paths = [], []
+    for d in docs:
+        rel = d.relative_to(repo).as_posix()
+        items.append(({"path": rel, "head": _doc_head(d)},
+                      {"isSpec": jev_p0.IS_SPEC, "isDiagram": jev_p0.IS_DIAGRAM,
+                       "isThreatModel": jev_p0.IS_THREAT_MODEL}))
+        paths.append(rel)
+    for img in imgs:
+        rel = img.relative_to(repo).as_posix()
+        try:
+            size = img.stat().st_size
+        except OSError:
+            size = 0
+        items.append(({"path": rel, "image": True, "bytes": size,
+                       "embeddedIn": _image_context(repo, img, mds)},
+                      {"isDiagram": jev_p0.IS_DIAGRAM}))
+        paths.append(rel)
+    item_consumers = {"isSpec": "spec/whitepaper", "isDiagram": "architecture diagram",
+                      "isThreatModel": "threat model"}
+    results = js.ask_many(items, consumers=[
+        {q: f"{_INTAKE}#documentationReadiness.items[{item}].passed"
+         for q, item in item_consumers.items()} for _ in paths])
+    answers = {path: dict(res.answers or {}) for path, res in zip(paths, results, strict=True)
+               if res.ok}
+    heuristic = {"spec": _has_spec(repo), "diagram": _has_diagram(repo),
+                 "threatModel": _has_threat_model(repo)}
+    out, limits = apply_readiness_doc_answers(heuristic, answers)
+    return out, limits, answers
+
+
+# 0.14 ───────────────────────────────────────────────────────────────────────
+
+_PREFILL_FIELDS = ("protocolTypes", "specAvailable", "nonStandardTokens")
+
+
+def _blank(v: object) -> bool:
+    return v in (None, "", [], {})
+
+
+def apply_client_answers(questionnaire: dict, client: dict) -> dict:
+    """*questionnaire* with every non-blank *client* answer applied. Pure.
+
+    A client answer always wins over a model pre-fill, and the pre-fill marker
+    for that field is dropped, so the intake reader never mistakes a client
+    answer for a model one. A blank client answer leaves the pre-fill as it
+    was. (#3790)
+    """
+    out = dict(questionnaire)
+    marks = dict(out.get("jev") or {})
+    for key, value in (client or {}).items():
+        if key == "jev" or _blank(value):
+            continue
+        out[key] = value
+        marks.pop(key, None)
+    if marks:
+        out["jev"] = marks
+    else:
+        out.pop("jev", None)
+    return out
+
+
+def _prior_client_answers(output_dir: Path | None) -> dict:
+    """Questionnaire answers already in intake.json that no model pre-filled."""
+    if output_dir is None:
+        return {}
+    import json
+
+    try:
+        data = json.loads((output_dir / "intake.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    q = _as_dict(_as_dict(data).get("questionnaire"))
+    marks = _as_dict(q.get("jev"))
+    return {k: q[k] for k in _PREFILL_FIELDS
+            if not _blank(q.get(k)) and not _as_dict(marks.get(k)).get("prefilled")}
+
+
+def prefill_protocol_types(record: dict | None) -> tuple[list[str], dict]:
+    """The 0.7 labels whose probability clears ``PROTOCOL_PREFILL_TAU``. Pure."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    if not record:
+        return [], {}
+    probs = record.get("probabilities") or {}
+    labels = sorted((lb for lb, p in probs.items()
+                     if lb not in ("other", "unknown")
+                     and isinstance(p, (int, float)) and p >= jev_p0.PROTOCOL_PREFILL_TAU),
+                    key=lambda lb: (-probs[lb], lb))
+    return labels, {"prefilled": True, "jevDecisionId": record.get("id", ""),
+                    "probabilities": {lb: probs[lb] for lb in labels}}
+
+
+def prefill_spec_available(answers: dict[str, dict[str, object]]) -> tuple[str, dict]:
+    """``partial`` when a document is confidently a spec, ``none`` when none is.
+
+    ``partial`` rather than ``full``: that a document IS a specification says
+    nothing about how complete it is, and the client confirms either way.
+    Pure.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    best = None
+    verdicts = []
+    for path in sorted(answers):
+        ans = answers[path].get("isSpec")
+        if ans is None:
+            continue
+        verdicts.append(jev_p0.band(ans.probability, jev_p0.READINESS_DOC_TAU,
+                                    jev_p0.READINESS_DOC_LOW))
+        if best is None or ans.probability > best.probability:
+            best = ans
+    if best is None:
+        return "", {}
+    if "yes" in verdicts:
+        value = "partial"
+    elif all(v == "no" for v in verdicts):
+        value = "none"
+    else:
+        return "", {}
+    return value, {"prefilled": True, **best.provenance()}
+
+
+def _token_contracts(repo: Path, scope: dict) -> list[str]:
+    decl = re.compile(r"function\s+transfer\s*\(")
+    bal = re.compile(r"function\s+balanceOf\s*\(")
+    out = []
+    for rel in _as_list(scope.get("inScope")):
+        p = _safe_repo_path(repo, rel)
+        if p is None or p.suffix != ".sol":
+            continue
+        text = _read_text_safe(p)
+        if decl.search(text) and bal.search(text):
+            out.append(rel)
+    return sorted(out)
+
+
+def prefill_non_standard_tokens(answers: dict[str, object]) -> tuple[str, dict]:
+    """The token files that confidently deviate from ERC-20, or ``none``. Pure."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    if not answers:
+        return "", {}
+    verdicts = {rel: jev_p0.band(a.probability, jev_p0.NON_STANDARD_TOKEN_TAU,
+                                 jev_p0.NON_STANDARD_TOKEN_LOW)
+                for rel, a in answers.items()}
+    yes = sorted(rel for rel, v in verdicts.items() if v == "yes")
+    if yes:
+        value = ", ".join(yes)
+    elif all(v == "no" for v in verdicts.values()):
+        value = "none"
+    else:
+        return "", {}
+    return value, {"prefilled": True, "tokens": {
+        rel: answers[rel].provenance() for rel in sorted(answers)}}
+
+
+def _jev_prefill(js, repo: Path, scope: dict, questionnaire: dict,
+                 doc_answers: dict, output_dir: Path | None) -> None:
+    """0.14 shell: wire the 0.7 / 0.13 answers and one token Noul per token."""
+    from audit_core.jev_state import file_state
+    from audit_core.phases.p0_scoping import jev_p0
+
+    client = _prior_client_answers(output_dir)
+    marks: dict[str, dict] = {}
+    root = jev_p0.root_of(output_dir)
+
+    # protocolTypes: the 0.7 distribution, read off its decision record.
+    if "protocolTypes" not in client and output_dir is not None:
+        try:
+            import json
+
+            prof = json.loads((output_dir / "target-profile.json").read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            prof = {}
+        did = _as_str(_as_dict(_as_dict(_as_dict(prof).get("jev")).get("protocolType"))
+                      .get("jevDecisionId"))
+        labels, mark = prefill_protocol_types(jev_p0.decision_record(root, did) if did else None)
+        if labels:
+            questionnaire["protocolTypes"] = labels
+            marks["protocolTypes"] = mark
+            jev_p0.add_consumer(root, did, f"{_INTAKE}#questionnaire.protocolTypes")
+
+    # specAvailable: the 0.13 "is this a specification?" answers.
+    if "specAvailable" not in client:
+        value, mark = prefill_spec_available(doc_answers)
+        if value:
+            questionnaire["specAvailable"] = value
+            marks["specAvailable"] = mark
+            jev_p0.add_consumer(root, mark["jevDecisionId"],
+                                f"{_INTAKE}#questionnaire.specAvailable")
+
+    # nonStandardTokens: one Noul per in-scope token contract.
+    if "nonStandardTokens" not in client:
+        rels, items = [], []
+        for rel in _token_contracts(repo, scope):
+            st = file_state(repo, rel)
+            if "skippedReason" in st:
+                continue
+            items.append((st, {"nonStandard": jev_p0.NON_STANDARD_TOKEN}))
+            rels.append(rel)
+        results = js.ask_many(items, consumers=[
+            f"{_INTAKE}#questionnaire.nonStandardTokens" for _ in rels])
+        answers = {rel: res.get("nonStandard") for rel, res in zip(rels, results, strict=True)
+                   if res.get("nonStandard") is not None}
+        value, mark = prefill_non_standard_tokens(answers)
+        if value:
+            questionnaire["nonStandardTokens"] = value
+            marks["nonStandardTokens"] = mark
+
+    for key, value in client.items():
+        questionnaire[key] = value
+    if marks:
+        questionnaire["jev"] = marks
