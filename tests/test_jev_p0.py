@@ -537,3 +537,51 @@ def test_segment_low_confidence_keeps_keyword_tier():
                         0.4, "m", "d", "JEV-000000000007")
     limit = apply_segment_tier(seg, ans, [])
     assert seg.multiplier == 3.0 and limit and seg.jev["complexityTier"]["value"] == "unknown"
+
+
+# ── 0.10: vendored-dep diff security relevance (advisory) ───────────────────
+
+
+def test_vendored_security_advisory(monkeypatch, tmp_path):
+    from audit_core.models import VendoredDep
+    from audit_core.phases.p0_scoping import jev_p0, provenance_check
+
+    diffs = {
+        "lib/oz-comments": "-// old comment\n+// new comment\n",
+        "lib/oz-guard": "-    function withdraw() external nonReentrant {\n"
+                        "+    function withdraw() external {\n",
+    }
+    monkeypatch.setattr(provenance_check, "_vendored_diff", lambda repo, p: (diffs[p], ""))
+    deps = [VendoredDep(path=p, locallyModified=True, diffSummary=" M x.sol") for p in diffs]
+    before = [(d.path, d.locallyModified, d.diffSummary) for d in deps]
+
+    def fn(name, q, state):
+        return 0.9 if "nonReentrant" in state["diff"] else 0.1
+
+    with jev.override_transport(StubTransport(fn)):
+        with jev_p0.session(tmp_path / "out" / "p0_scoping") as js:
+            provenance_check._jev_vendored_security(js, tmp_path, {}, deps)
+    assert [(d.path, d.locallyModified, d.diffSummary) for d in deps] == before
+    by = {d.path: d.jev["securityRelevant"] for d in deps}
+    assert by["lib/oz-comments"]["value"] == "no"
+    assert by["lib/oz-guard"]["value"] == "yes"
+    assert all(v["advisory"] for v in by.values())
+    _ids_resolve(tmp_path / "out")
+
+
+def test_vendored_security_no_key_is_not_asked(monkeypatch, tmp_path):
+    from audit_core.models import VendoredDep
+    from audit_core.phases.p0_scoping import provenance_check
+
+    dep = VendoredDep(path="lib/x", locallyModified=True, diffSummary=" M a.sol")
+    monkeypatch.setattr(provenance_check, "_is_git_worktree", lambda repo: True)
+    monkeypatch.setattr(provenance_check, "check_vendored_deps",
+                        lambda repo, degraded=None: [dep])
+
+    def boom(*_a, **_k):
+        raise AssertionError("no diff is read without the key")
+
+    monkeypatch.setattr(provenance_check, "_vendored_diff", boom)
+    prov = provenance_check.run_provenance_check(
+        tmp_path, {}, output_dir=tmp_path / "out" / "p0_scoping", skip_tools=True)
+    _no_jev(prov.to_dict())
