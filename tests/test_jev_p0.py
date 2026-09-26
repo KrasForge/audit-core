@@ -241,3 +241,45 @@ def test_low_confidence_firm_is_unknown_not_the_top_label():
         [(PreviousAuditEntry(auditor="Spearbit", reportPath="a.md"), True)], [(rep, firm)])
     assert kept[0].auditor == "Spearbit"
     assert kept[0].jev["auditor"]["value"] == "unknown"
+
+
+# ── 0.4: README link is a prior-audit report ────────────────────────────────
+
+
+def _link_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    _w(repo, "README.md",
+       "# P\n## Audits\nWe were audited by Coinspect. Report "
+       "[here](https://example.com/Coinspect-Audit.pdf).\n"
+       "Also see [the badge](https://img.shields.io/badge.svg) and "
+       "[our blog](https://blog.example.com/audit-process).\n")
+    return repo
+
+
+def test_linked_audits_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.prior_audits import detect_linked_audits
+
+    urls = [e.url for e in detect_linked_audits(_link_repo(tmp_path))]
+    assert urls == ["https://example.com/Coinspect-Audit.pdf",
+                    "https://blog.example.com/audit-process"]
+
+
+def test_linked_audits_typed(tmp_path):
+    from audit_core.phases.p0_scoping import jev_p0
+    from audit_core.phases.p0_scoping.scope_recon import ScopeArtefact, _jev_linked_audits
+
+    def fn(name, q, state):
+        href = state.get("href", "")
+        return 0.95 if "Coinspect" in href else 0.5 if "blog" in href else 0.05
+
+    scope = ScopeArtefact()
+    with jev.override_transport(StubTransport(fn)):
+        with jev_p0.session(tmp_path / "out" / "p0_scoping") as js:
+            entries = _jev_linked_audits(js, _link_repo(tmp_path), scope)
+    assert [e.url for e in entries] == ["https://example.com/Coinspect-Audit.pdf"]
+    assert entries[0].jev["report"]["heuristicValue"] is True
+    # The blog post was in the unknown band: left out and said so.
+    assert "https://blog.example.com/audit-process" in scope.notes
+    dropped = {d["url"]: d for d in scope.jev["previousAudits"]["dropped"]}
+    assert dropped["https://blog.example.com/audit-process"]["value"] == "unknown"
+    _ids_resolve(tmp_path / "out")

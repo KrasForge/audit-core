@@ -36,6 +36,7 @@ from audit_core.models import KnownIssueEntry, PreviousAuditEntry
 __all__ = [
     "detect_linked_audits", "extract_report_text", "parse_report_findings",
     "fetch_enabled", "fetch_linked_issues", "FETCH_ENV_VAR",
+    "linked_audit_candidates",
 ]
 
 #: Opt in to retrieving a linked report. Off by default -- see the module
@@ -100,6 +101,57 @@ def _heading_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
+def linked_audit_candidates(repo: Path) -> list[dict]:
+    """Every README/docs link that could be a prior-audit report. (#3736)
+
+    Each item is ``{"entry", "label", "href", "window", "heuristic"}``, in
+    document order and one per link occurrence. ``heuristic`` is the
+    heading-and-href rule :func:`detect_linked_audits` applies; ``window`` is
+    the text that rule reads (the heading and the 600 characters under it, or
+    the link's own surroundings), which is the state a typed answer is asked
+    over. Pure over the repo's files.
+    """
+    out: list[dict] = []
+    for path in _doc_files(repo):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        spans = _heading_spans(text)
+        for m in _MD_LINK.finditer(text):
+            label, href = m.group(1).strip(), m.group(3).strip()
+            if not href.lower().startswith(("http://", "https://")):
+                continue
+            span = next(((s, e) for s, e in spans if s <= m.start() < e), None)
+            under_heading = span is not None
+            named = bool(_AUDIT_LINK.search(label) or _AUDIT_LINK.search(href))
+            if not (under_heading or named):
+                continue
+            # A link under an audit heading that is plainly something else --
+            # a badge, a CI status, the auditor's home page -- would otherwise
+            # be recorded as a report. Require it to look like a document, or
+            # to name an audit outright.
+            heuristic = not (under_heading and not named
+                             and not _looks_like_a_document(href))
+            if span is not None:
+                line_start = text.rfind("\n", 0, span[0]) + 1
+                window = text[line_start:span[1]]
+            else:
+                window = text[max(0, m.start() - 300):m.end() + 300]
+            out.append({
+                "entry": PreviousAuditEntry(
+                    auditor=_auditor_of(label, href),
+                    date=_date_of(href),
+                    url=href,
+                ),
+                "label": label,
+                "href": href,
+                "window": window,
+                "heuristic": heuristic,
+            })
+    return out
+
+
 def detect_linked_audits(repo: Path) -> list[PreviousAuditEntry]:
     """Prior-audit reports the target's own docs LINK to. (#3493)
 
@@ -114,34 +166,11 @@ def detect_linked_audits(repo: Path) -> list[PreviousAuditEntry]:
     """
     out: list[PreviousAuditEntry] = []
     seen: set[str] = set()
-    for path in _doc_files(repo):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+    for cand in linked_audit_candidates(repo):
+        if not cand["heuristic"] or cand["href"] in seen:
             continue
-        spans = _heading_spans(text)
-        for m in _MD_LINK.finditer(text):
-            label, href = m.group(1).strip(), m.group(3).strip()
-            if not href.lower().startswith(("http://", "https://")):
-                continue
-            under_heading = any(s <= m.start() < e for s, e in spans)
-            named = bool(_AUDIT_LINK.search(label) or _AUDIT_LINK.search(href))
-            if not (under_heading or named):
-                continue
-            # A link under an audit heading that is plainly something else --
-            # a badge, a CI status, the auditor's home page -- would otherwise
-            # be recorded as a report. Require it to look like a document, or
-            # to name an audit outright.
-            if under_heading and not named and not _looks_like_a_document(href):
-                continue
-            if href in seen:
-                continue
-            seen.add(href)
-            out.append(PreviousAuditEntry(
-                auditor=_auditor_of(label, href),
-                date=_date_of(href),
-                url=href,
-            ))
+        seen.add(cand["href"])
+        out.append(cand["entry"])
     return out
 
 

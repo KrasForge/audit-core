@@ -1181,13 +1181,14 @@ def run_scope_recon(
     # ever looked at files already in the repo, so a target that links its
     # prior report -- the common case -- produced `previousAudits: []` and no
     # known-issue screening at all. (#3493)
-    # 0.3: with the key, a typed "is this an audit report?" reads each
-    # document's first page. (#3732)
+    # 0.3 / 0.4: with the key, a typed "is this an audit report?" reads each
+    # document's first page and each link's heading window. (#3732, #3736)
     if js.enabled:
         prev_audits = _jev_previous_audits(js, repo, scope)
+        linked = _jev_linked_audits(js, repo, scope)
     else:
         prev_audits = detect_previous_audits(repo)
-    linked = detect_linked_audits(repo)
+        linked = detect_linked_audits(repo)
     scope.previousAudits = prev_audits + linked
     if scope.previousAudits:
         _log(
@@ -1775,5 +1776,76 @@ def _jev_previous_audits(js: Any, repo: Path, scope: ScopeArtefact
     if dropped:
         scope.jev.setdefault("previousAudits", {}).setdefault("dropped", []).extend(dropped)
     return kept
+
+
+def apply_linked_audit_answers(
+    candidates: list[dict], answers: dict[str, Any],
+) -> tuple[list[PreviousAuditEntry], list[dict], list[str]]:
+    """``(entries, dropped, undecided urls)`` from 0.4 answers. Pure.
+
+    One answer per distinct href (the first occurrence the regex accepted,
+    else the first occurrence). At or above ``AUDIT_REPORT_TAU`` the link is a
+    prior report, at or below ``AUDIT_REPORT_LOW`` it is not, and between the
+    two it is left out and listed as undecided, so the scope says it could not
+    tell rather than asserting either way. A link with no answer keeps the
+    regex verdict. (#3736)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    first: dict[str, dict] = {}
+    for c in candidates:
+        cur = first.get(c["href"])
+        if cur is None or (c["heuristic"] and not cur["heuristic"]):
+            first[c["href"]] = c
+    heur_by = {h: any(c["heuristic"] for c in candidates if c["href"] == h) for h in first}
+    out: list[PreviousAuditEntry] = []
+    dropped: list[dict] = []
+    undecided: list[str] = []
+    for href, c in first.items():
+        ans = answers.get(href)
+        heur = heur_by[href]
+        if ans is None:
+            if heur:
+                out.append(c["entry"])
+            continue
+        verdict = jev_p0.band(ans.probability, jev_p0.AUDIT_REPORT_TAU, jev_p0.AUDIT_REPORT_LOW)
+        if verdict == "yes":
+            c["entry"].jev["report"] = jev_p0.stamp(ans, heur, value=verdict)
+            out.append(c["entry"])
+            continue
+        if verdict == "unknown":
+            undecided.append(href)
+        if heur or verdict == "unknown":
+            dropped.append({"url": href, **jev_p0.stamp(ans, heur, value=verdict)})
+    return out, dropped, undecided
+
+
+def _jev_linked_audits(js: Any, repo: Path, scope: ScopeArtefact
+                       ) -> list[PreviousAuditEntry]:
+    """0.4 shell: the 0.3 question over each link and its heading window."""
+    from audit_core.phases.p0_scoping import jev_p0
+    from audit_core.phases.p0_scoping.prior_audits import linked_audit_candidates
+
+    cands = linked_audit_candidates(repo)
+    first: dict[str, dict] = {}
+    for c in cands:
+        cur = first.get(c["href"])
+        if cur is None or (c["heuristic"] and not cur["heuristic"]):
+            first[c["href"]] = c
+    hrefs = list(first)
+    items = [({"linkText": first[h]["label"], "href": h, "context": first[h]["window"]},
+              {"auditReport": jev_p0.AUDIT_REPORT}) for h in hrefs]
+    results = js.ask_many(items, consumers=[f"{_SCOPE}#previousAudits[{h}]" for h in hrefs])
+    answers = {h: res.get("auditReport") for h, res in zip(hrefs, results, strict=True)
+               if res.ok}
+    out, dropped, undecided = apply_linked_audit_answers(cands, answers)
+    if dropped:
+        scope.jev.setdefault("previousAudits", {}).setdefault("dropped", []).extend(dropped)
+    if undecided:
+        scope.notes = "; ".join(filter(None, [scope.notes, (
+            f"{len(undecided)} linked document(s) could not be classified as prior "
+            f"audit reports with confidence and are left out of previousAudits: "
+            f"{', '.join(undecided[:3])}")]))
+    return out
 
 
