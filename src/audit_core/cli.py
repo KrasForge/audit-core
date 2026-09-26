@@ -1691,7 +1691,8 @@ def _cmd_fork_delta(args: argparse.Namespace) -> None:
     ) or {}
     artefact = run_fork_delta(
         sources, boost, engagement_date=_engagement_date(scope),
-        docs=gather_provenance_docs(repo))
+        docs=gather_provenance_docs(repo),
+        output_dir=output_dir / "p1_fingerprinting")
 
     out_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     _emit(out_path, artefact, markdown=getattr(args, "markdown", False))
