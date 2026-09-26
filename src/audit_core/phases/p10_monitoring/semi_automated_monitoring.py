@@ -474,6 +474,59 @@ def _sentinel_targets(scope: dict, report: dict) -> tuple[list[str], str]:
     return addresses, (network or "mainnet")
 
 
+def _runbook_support(
+    repo: Path,
+    monitoring: dict,
+    scope: dict,
+    output_dir: Path | None,
+) -> dict[str, bool] | None:
+    """Runbook kind → emit it?, or ``None`` when the model did not answer.
+
+    The shell half of 10.8. The record lands in *monitoring*
+    (``incidentResponse.jev.runbooks``), which the caller writes back as
+    ``monitoring.json``; nothing is recorded, and ``None`` is returned, when
+    the model is off, so the no-key output is byte-identical. (#3891)
+    """
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    if not isinstance(monitoring, dict):
+        return None
+    with _js.session(output_dir) as js:
+        asked = _js.ask_runbook_support(js, repo, monitoring=monitoring, scope=scope)
+    answers = asked.of("target")
+    if not answers:
+        return None
+    return apply_runbook_support(monitoring, answers)
+
+
+def apply_runbook_support(monitoring: dict, answers: dict) -> dict[str, bool]:
+    """Which runbook kinds to emit, from the per-kind Nouls. Records each. Pure."""
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    out: dict[str, bool] = {}
+    rows: dict[str, dict] = {}
+    for kind in _INCIDENT_RUNBOOKS:
+        ans = answers.get(kind)
+        if ans is None:
+            continue
+        emit = float(ans.value) >= _js.RUNBOOK_TAU
+        out[kind] = emit
+        row = _js.stamp(ans, "emitted", applied=True,
+                        value="emitted" if emit else "not-applicable")
+        if not emit:
+            row["reason"] = (
+                f"the typed model judged that the target does not support the "
+                f"{kind} action, so no {kind} runbook was emitted"
+            )
+        rows[kind] = row
+    ir = monitoring.get("incidentResponse")
+    if not isinstance(ir, dict):
+        ir = monitoring["incidentResponse"] = {}
+    rec = ir.get("jev") if isinstance(ir.get("jev"), dict) else {}
+    ir["jev"] = {**rec, "runbooks": rows}
+    return out
+
+
 def run_semi_automated_monitoring(
     repo: Path,
     monitoring: dict,
@@ -623,7 +676,16 @@ def run_semi_automated_monitoring(
         ))
 
     # 10B.6 — on-chain incident-response runbook scaffolds (pause/upgrade/rescue).
+    # These used to be emitted whatever the target, so the IR package for an
+    # immutable contract with no pause and no rescue told the responder to do
+    # three things the contract cannot do. With the typed model, each kind is
+    # emitted only when the target supports it; an omitted kind is recorded
+    # with its reason in `incidentResponse.jev.runbooks`. The runbook text is
+    # the same function's output either way. (#3891)
+    support = _runbook_support(repo, monitoring, scope, output_dir)
     for kind in ("pause", "upgrade", "rescue"):
+        if support is not None and not support.get(kind, True):
+            continue
         rel = f"incident/{kind}_runbook.md"
         path = _write(scaffold_dir, rel, incident_runbook_markdown(kind, monitoring))
         scaffolds.append(MonitorScaffold(
