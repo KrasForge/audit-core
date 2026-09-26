@@ -5585,6 +5585,13 @@ def _chain_scorecard_block(d: dict) -> list[str]:
             f"{cov.get('pocVerified', 0)} poc-verified",
             ">= 90%",
         ])
+        if cov.get("outOfVocabulary"):
+            # An id no finding provides can never satisfy a hop. (#3695)
+            rows.append([
+                "requiresBroken ids nobody provides",
+                ", ".join(cov["outOfVocabulary"]),
+                "none",
+            ])
     parts.append(_table(["Metric", "This run", "Target"], rows))
     return parts
 

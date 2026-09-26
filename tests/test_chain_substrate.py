@@ -608,6 +608,35 @@ def test_requires_broken_coverage_measures_the_ninety_percent_criterion():
     assert cov["coverage"] < 0.9
 
 
+def test_the_coverage_floor_gates_publication():
+    """Coverage computed and never read is not an acceptance criterion. Under
+    the 90% floor the chain set is not publishable, and the reason names the
+    gap; at or above it the floor is silent. (#3695)"""
+    low = [{"id": f"V{i}", "poc": {"verified": True}} for i in range(3)]
+    card = scorecard([], low, TargetVocabulary(functions=frozenset({"f"})),
+                     transitions=1, executed=1)
+    assert card["publishable"] is False
+    assert "never decided requiresBroken" in card["notPublishableBecause"]
+    decided = [dict(n, **{REQUIRES_BROKEN: [SELF_CONTAINED]}) for n in low]
+    card = scorecard([], decided, TargetVocabulary(functions=frozenset({"f"})),
+                     transitions=1, executed=1)
+    assert "requiresBroken" not in card["notPublishableBecause"]
+    assert card["requiresBrokenCoverage"]["coverage"] == 1.0
+
+
+def test_a_required_invariant_nobody_provides_is_reported_as_out_of_vocabulary():
+    """The vocabulary is closed: `requiresBroken` must name ids the pool's own
+    `invariantViolated` uses. One nobody provides can never satisfy a hop and
+    is usually a paraphrase of one that is. (#3695)"""
+    nodes = [
+        {"id": "A", "invariantViolated": "p5 noDoubleMintInOneBlock VIOLATED"},
+        {"id": "B", REQUIRES_BROKEN: ["noDoubleMintInOneBlock"]},
+        {"id": "C", REQUIRES_BROKEN: ["noDoubleMintPerBlock"]},
+    ]
+    cov = requires_broken_coverage(nodes)
+    assert cov["outOfVocabulary"] == ["nodoublemintperblock"]
+
+
 # ── Stage 4 (#3696): execution as ground truth ───────────────────────────────
 
 
