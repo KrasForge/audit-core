@@ -15,8 +15,11 @@ Output: ``monitoring.json`` (``Monitoring`` model).
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+from audit_core.jev import JevAnswer
 from audit_core.models import (
     BugBounty,
     ContinuousAudit,
@@ -63,7 +66,19 @@ def _derive_monitors(
     remediation: dict,
     fingerprint: dict | None = None,
     report: dict | None = None,
+    *,
+    invariant_answers: Mapping[int, Mapping[str, JevAnswer]] | None = None,
+    event_answers: Mapping[str, JevAnswer] | None = None,
+    finding_answers: Mapping[str, Mapping[str, JevAnswer]] | None = None,
+    dropped: dict | None = None,
 ) -> list[Monitor]:
+    """The monitor plan. Pure.
+
+    The ``*_answers`` are the typed model's (10.2, 10.3, 10.4), keyed by
+    invariant position, event name and finding key; ``None`` (the no-key path)
+    is today's selection exactly. *dropped* receives what an answer kept out of
+    the plan, so the caller can record it. (#3722)
+    """
     fingerprint = fingerprint or {}
     report = report or {}
     monitors: list[Monitor] = []
@@ -132,14 +147,15 @@ def _derive_monitors(
         )
 
     # Invariant monitors — only for invariants that are monitorable on-chain
-    # (skip off-chain/documentary ones), capped to keep it actionable. Mirrors
-    # build_invariant_coverage so the two never disagree.
-    monitorable_invs = [
-        inv for (_bucket, inv) in _iter_invariant_entries(invariants)
-        if not _is_unmonitorable_offchain(_invariant_text(inv))
-    ]
-    for inv in monitorable_invs[:5]:
-        desc = _invariant_text(inv)
+    # (skip off-chain/documentary ones), capped to keep it actionable. The
+    # selection is `plan_invariant_monitors`, which build_invariant_coverage
+    # also reads, so the two never disagree: they used to mirror one keyword
+    # test by hand, and a second classifier (the 10.2 Choice) would have let
+    # them drift. (#3884)
+    entries = _iter_invariant_entries(invariants)
+    inv_plan = plan_invariant_monitors(invariants, invariant_answers)
+    for pos in inv_plan["chosen"]:
+        desc = _invariant_text(entries[pos][1])
         _add(
             type="invariant",
             tool="custom-watcher",
@@ -147,12 +163,31 @@ def _derive_monitors(
             threshold="invariant == false",
             severity="critical",
         )
+        if inv_plan["jev"].get(pos):
+            monitors[-1].jev = dict(inv_plan["jev"][pos])
 
     # Seed from remediation's operational-readiness monitoring recommendations.
+    # These are the event names p9 collected from every `emit`; the 10.3 Noul
+    # keeps an event out when it carries no security signal for this target
+    # (an ENS resolver record used for display, #3461), and the drop is
+    # recorded with its probability rather than lost. (#3903)
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
     for rec in (op.get("monitoring", []) or []):
         text = rec if isinstance(rec, str) else rec.get("description", "")
         if text:
+            ans = (event_answers or {}).get(text) if isinstance(rec, str) else None
+            if ans is not None and float(ans.value) < _jev().EVENT_RELEVANCE_TAU:
+                if dropped is not None:
+                    dropped.setdefault("skippedEvents", []).append({
+                        "event": text,
+                        "reason": (
+                            "the typed model judged this event not security-relevant "
+                            "for this target, so it emits no monitor"
+                        ),
+                        "heuristicValue": "monitor every emitted event",
+                        **ans.provenance(),
+                    })
+                continue
             _add(
                 type="invariant",
                 tool="custom-watcher",
@@ -160,6 +195,8 @@ def _derive_monitors(
                 threshold="",
                 severity="medium",
             )
+            if ans is not None:
+                monitors[-1].jev = {"securityRelevant": _stamp(ans, True, applied=True)}
 
     # Known-finding monitors — each material audit finding is a proven attack
     # vector to watch for a live variant of on-chain. Doc 10.1 lists report.json
@@ -170,22 +207,42 @@ def _derive_monitors(
     # Absent report / findings → no monitors (clean no-op). This is the 10A-side
     # consumption of the threaded report; the 10.4 bounty dedup / triage baseline
     # is seeded separately in 10C (#1252). (#1241)
-    seen_findings: set[str] = set()
-    emitted = 0
-    for f in (report.get("findings") or []):
-        if emitted >= _FINDING_MONITOR_CAP:
-            break
-        if not isinstance(f, dict):
-            continue
-        sev = str(f.get("severity", "") or "").strip().lower()
-        if sev not in _LIVE_VARIANT_SEVERITIES:
-            continue
-        fid = str(f.get("id") or "").strip()
-        title = str(f.get("title") or "").strip()
-        key = fid or title
-        if not key or key in seen_findings:
-            continue
-        seen_findings.add(key)
+    #
+    # With the typed model, the 10.4 Noul drops a finding whose live variant
+    # leaves no on-chain trace and the likelihood Score orders the rest, so the
+    # cap spends its ten slots on the likeliest observable variants rather than
+    # on report order. The finding's own severity is never changed. (#3885)
+    candidates = known_finding_candidates(report)
+    ranks = {c[0]: r for r, c in enumerate(candidates)}
+    ordered = candidates
+    if finding_answers:
+        kept: list[tuple[str, str, str, str]] = []
+        for cand in candidates:
+            obs = (finding_answers.get(cand[0]) or {}).get("observable")
+            if obs is not None and float(obs.value) < _jev().FINDING_OBSERVABLE_TAU:
+                if dropped is not None:
+                    dropped.setdefault("skippedFindings", []).append({
+                        "finding": cand[0],
+                        "reason": (
+                            "the typed model judged a live variant of this finding "
+                            "not observable on-chain, so it emits no monitor"
+                        ),
+                        "heuristicValue": f"report order {ranks[cand[0]] + 1}",
+                        **obs.provenance(),
+                    })
+                continue
+            kept.append(cand)
+
+        # Answered first, by likelihood; an unanswered finding keeps its report
+        # position behind them. Stable, so equal scores keep report order.
+        def _order(cand: tuple[str, str, str, str]) -> tuple:
+            lk = (finding_answers.get(cand[0]) or {}).get("likelihood")
+            if lk is not None:
+                return (0, -float(lk.value), ranks[cand[0]])
+            return (1, 0.0, ranks[cand[0]])
+
+        ordered = sorted(kept, key=_order)
+    for key, fid, title, sev in ordered[:_FINDING_MONITOR_CAP]:
         label = f"{fid} ({title})" if fid and title else key
         _add(
             type="known-finding",
@@ -194,9 +251,82 @@ def _derive_monitors(
             threshold="known attack pattern re-observed on-chain",
             severity=sev,
         )
-        emitted += 1
+        a = (finding_answers or {}).get(key) or {}
+        rec_jev: dict = {}
+        if a.get("observable") is not None:
+            rec_jev["observable"] = _stamp(a["observable"], True, applied=True)
+        if a.get("likelihood") is not None:
+            rec_jev["liveVariantLikelihood"] = _stamp(
+                a["likelihood"], f"report order {ranks[key] + 1}", applied=True,
+                value=_level(a["likelihood"], _jev().LIKELIHOOD_LEVELS))
+        if rec_jev:
+            monitors[-1].jev = rec_jev
 
     return monitors
+
+
+def known_finding_candidates(report: dict | None) -> list[tuple[str, str, str, str]]:
+    """``(key, id, title, severity)`` of every material finding, deduped, in
+    report order. Pure. The monitor loop and the 10.4 shell read one list."""
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for f in ((report or {}).get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity", "") or "").strip().lower()
+        if sev not in _LIVE_VARIANT_SEVERITIES:
+            continue
+        fid = str(f.get("id") or "").strip()
+        title = str(f.get("title") or "").strip()
+        key = fid or title
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, fid, title, sev))
+    return out
+
+
+# ── Jev (typed-decision model) helpers ─────────────────────────────────
+
+def _jev():
+    # Imported lazily: every threshold the pure core applies lives in
+    # `jev_signals` (provisional, docs/jev-integration.md §2.7), and the no-key
+    # path never reaches a line that reads one.
+    from audit_core.phases.p10_monitoring import jev_signals
+
+    return jev_signals
+
+
+def _stamp(answer: JevAnswer, heuristic: Any, *, applied: bool, value: Any = None) -> dict:
+    return _jev().stamp(answer, heuristic, applied=applied, value=value)
+
+
+def _level(answer: JevAnswer, levels: tuple[str, ...]) -> str:
+    return _jev().level_name(answer, levels)
+
+
+def apply_monitor_severity(monitors: list[Monitor],
+                           answers: Mapping[int, Mapping[str, JevAnswer]] | None) -> None:
+    """10.1 — a scored severity per monitor, beside the per-type literal. Pure.
+
+    Every monitor of a type used to carry that type's literal, so a privileged
+    action that can only set a fee read the same as one that can drain the
+    treasury. The Score reads the actor's powers, the value flow and the TVL;
+    it replaces the literal only when it clears its bench threshold, and the
+    literal stays as ``heuristicValue`` either way. (#3883)
+    """
+    js = _jev()
+    for i, m in enumerate(monitors):
+        ans = ((answers or {}).get(i) or {}).get("severity")
+        if ans is None:
+            continue
+        label = js.score_label(ans, js.MONITOR_SEVERITY_LEVELS, js.MONITOR_SEVERITY_TAU)
+        heuristic = m.severity
+        if label is not None:
+            m.severity = label
+        m.jev = {**m.jev, "severity": _stamp(
+            ans, heuristic, applied=label is not None,
+            value=_level(ans, js.MONITOR_SEVERITY_LEVELS))}
 
 
 # ── 10.5  invariant → monitor coverage matrix ──────────────────────────
@@ -261,20 +391,78 @@ def _invariant_text(inv: object) -> str:
     return str(inv)
 
 
-def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCoverageMatrix:
+#: How many invariants become monitors.
+_INVARIANT_MONITOR_CAP = 5
+
+
+def plan_invariant_monitors(
+    invariants: dict,
+    answers: Mapping[int, Mapping[str, JevAnswer]] | None = None,
+) -> dict:
+    """Which invariants become monitors, in emission order. Pure. (#3884)
+
+    Returns ``{"offchain": {pos: bool}, "chosen": [pos, ...], "jev": {pos:
+    {...}}}``. Without *answers* (the no-key path) this is the keyword test and
+    the first :data:`_INVARIANT_MONITOR_CAP` monitorable invariants in bucket
+    order, exactly as before. With them, the observability Choice replaces the
+    keyword test where it clears its threshold (the keyword result kept as
+    ``heuristicValue``), and the importance Score orders the candidates, so an
+    invariant listed sixth with a higher score displaces one listed first.
+    """
+    js = _jev() if answers else None
+    entries = _iter_invariant_entries(invariants)
+    offchain: dict[int, bool] = {}
+    records: dict[int, dict] = {}
+    for pos, (_b, inv) in enumerate(entries):
+        heur = _is_unmonitorable_offchain(_invariant_text(inv))
+        off = heur
+        a = (answers or {}).get(pos) or {}
+        rec: dict = {}
+        obs = a.get("observability")
+        if obs is not None and js is not None:
+            label = js.confident_label(obs, js.INVARIANT_OBSERVABILITY_TAU)
+            if label is not None:
+                off = label == "off-chain"
+            rec["observability"] = _stamp(
+                obs, "off-chain" if heur else "monitorable (keyword test)",
+                applied=label is not None, value=label or "unknown")
+        imp = a.get("importance")
+        if imp is not None:
+            rec["importance"] = _stamp(
+                imp, f"bucket order {pos + 1}", applied=True,
+                value=_level(imp, js.IMPORTANCE_LEVELS) if js else imp.level())
+        offchain[pos] = off
+        if rec:
+            records[pos] = rec
+
+    monitorable = [pos for pos in range(len(entries)) if not offchain[pos]]
+
+    def _order(pos: int) -> tuple:
+        imp = ((answers or {}).get(pos) or {}).get("importance")
+        return (0, -float(imp.value), pos) if imp is not None else (1, 0.0, pos)
+
+    if answers:
+        monitorable.sort(key=_order)
+    return {"offchain": offchain, "chosen": monitorable[:_INVARIANT_MONITOR_CAP],
+            "jev": records}
+
+
+def build_invariant_coverage(
+    invariants: dict,
+    monitors: list,
+    answers: Mapping[int, Mapping[str, JevAnswer]] | None = None,
+) -> InvariantCoverageMatrix:
     """10.5 — map each extracted invariant to its live monitor (or lack thereof)."""
     inv_entries = _iter_invariant_entries(invariants)
     inv_monitors = [m for m in (monitors or []) if _attr(m, "type") == "invariant"]
 
-    # Positions of the invariants that receive an on-chain monitor, mirroring
-    # _derive_monitors (monitorable-only, capped at 5). Pairing by these
-    # positions keeps monitorId assignment correct even when some invariants
-    # are unmonitorable-offchain (which _derive_monitors skips).
-    monitorable_positions = [
-        idx for idx, (_b, inv) in enumerate(inv_entries)
-        if not _is_unmonitorable_offchain(_invariant_text(inv))
-    ][:5]
-    pos_to_monitor = dict(zip(monitorable_positions, inv_monitors, strict=False))
+    # Positions of the invariants that receive an on-chain monitor, in the
+    # order _derive_monitors emitted them: both read `plan_invariant_monitors`
+    # with the same answers. Pairing by these positions keeps monitorId
+    # assignment correct even when some invariants are unmonitorable-offchain
+    # (which _derive_monitors skips). (#3884)
+    plan = plan_invariant_monitors(invariants, answers)
+    pos_to_monitor = dict(zip(plan["chosen"], inv_monitors, strict=False))
 
     entries: list[InvariantCoverage] = []
     for idx, (bucket, inv) in enumerate(inv_entries):
@@ -284,7 +472,9 @@ def build_invariant_coverage(invariants: dict, monitors: list) -> InvariantCover
             inv_id = str(inv["id"])
 
         cov = InvariantCoverage(invariantId=inv_id, description=desc, bucket=bucket)
-        if _is_unmonitorable_offchain(desc):
+        if plan["jev"].get(idx):
+            cov.jev = dict(plan["jev"][idx])
+        if plan["offchain"][idx]:
             cov.status = "unmonitorable-offchain"
             cov.reason = "no on-chain-evaluable signal (off-chain / documentary concern)"
         elif idx in pos_to_monitor:
@@ -399,8 +589,80 @@ _PAUSE_RE = re.compile(
 )
 
 
-def detect_pause_paths(repo: Path, remediation: dict) -> tuple[bool, list[str]]:
-    """Scan Solidity sources (+ remediation text) for an on-chain emergency stop."""
+def pause_candidates(repo: Path) -> list[str]:
+    """The in-tree contracts whose text names a pause, vendored code excluded.
+
+    What the 10.5 shell asks the shared 9.4 question about. The regex scan in
+    :func:`detect_pause_paths` has no vendored exclusion, so a ``Pausable``
+    under ``contracts/node_modules/`` counted as this protocol's stop; the
+    model is only ever asked about code the protocol owns. (#3886)
+    """
+    from audit_core.sol_scope import excluded_segment
+
+    out: list[str] = []
+    for sub in ("src", "contracts"):
+        base = repo / sub
+        if not base.is_dir():
+            continue
+        for sol in sorted(base.rglob("*.sol")):
+            try:
+                rel_path = sol.relative_to(repo)
+                text = sol.read_text(errors="ignore")
+            except (OSError, ValueError):
+                continue
+            if excluded_segment(rel_path) or not _PAUSE_RE.search(text):
+                continue
+            rel = rel_path.as_posix()
+            if rel not in out:
+                out.append(rel)
+    return out
+
+
+def detect_pause_paths(
+    repo: Path,
+    remediation: dict,
+    answers: Mapping[str, JevAnswer | None] | None = None,
+    record: dict | None = None,
+) -> tuple[bool, list[str]]:
+    """Scan Solidity sources (+ remediation text) for an on-chain emergency stop.
+
+    *answers* maps each :func:`pause_candidates` contract to the shared 9.4 /
+    10.5 ``emergencyStop`` Noul ("an exercisable stop that covers every
+    fund-moving function"), or ``None`` for one the model did not answer.
+    ``None`` as a whole (the no-key path) is the regex scan exactly. With them,
+    a contract is a pause path only when its answer clears the bench
+    threshold, so a ``Pausable`` import that leaves ``withdraw`` unguarded no
+    longer reads as covered, and a vendored match never does. The regex result
+    is kept in *record* as ``heuristicValue``. (#3886)
+    """
+    heuristic = _regex_pause_paths(repo, remediation)
+    if answers is None:
+        return bool(heuristic), heuristic
+    js = _jev()
+    paths: list[str] = []
+    per: list[dict] = []
+    for rel, ans in answers.items():
+        if ans is None:
+            # Unanswered: the regex matched it (it is a candidate), so the
+            # heuristic stands for this contract.
+            covered = True
+        else:
+            covered = float(ans.value) >= js.PAUSE_TAU
+            per.append({"path": rel, "covers": covered, **ans.provenance()})
+        if covered and rel not in paths:
+            paths.append(rel)
+    paths = paths[:5]
+    if record is not None:
+        record["pausePaths"] = {
+            "answer": paths,
+            "heuristicValue": heuristic,
+            "applied": True,
+            "perContract": per,
+        }
+    return bool(paths), paths
+
+
+def _regex_pause_paths(repo: Path, remediation: dict) -> list[str]:
     paths: list[str] = []
     for sub in ("src", "contracts"):
         base = repo / sub
@@ -430,7 +692,7 @@ def detect_pause_paths(repo: Path, remediation: dict) -> tuple[bool, list[str]]:
         if note not in paths and len(paths) < 5:
             paths.append(note)
 
-    return bool(paths), paths[:5]
+    return paths[:5]
 
 
 def _escalation_rank(name: str) -> int:
@@ -442,8 +704,39 @@ def _escalation_rank(name: str) -> int:
     return 1  # operator / keeper / relayer / other privileged roles
 
 
-def build_escalation_tree(actors: dict) -> list[str]:
-    """Derive an ordered escalation chain from privileged actors (low → high trust)."""
+def privileged_actors(actors: dict) -> list[dict]:
+    """The privileged actor records, deduped by name, in actor order. Pure."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for a in (actors.get("actors", []) if isinstance(actors, dict) else []):
+        if not isinstance(a, dict):
+            continue
+        privileged = a.get("powers") or (a.get("trustLevel") or "").lower() in (
+            "privileged", "admin", "trusted", "owner",
+        )
+        name = (a.get("name") or "").strip()
+        if not privileged or not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append(a)
+    return out
+
+
+def build_escalation_tree(
+    actors: dict,
+    answers: Mapping[str, JevAnswer] | None = None,
+    record: dict | None = None,
+) -> list[str]:
+    """Derive an ordered escalation chain from privileged actors (low → high trust).
+
+    *answers* maps a lower-cased actor name to the 10.6 escalation-class
+    Choice. The rank used to be a substring of the name alone, so a
+    ``guardian`` with no powers outranked an ``operator`` holding the upgrade
+    key. A confident class replaces the name rank; a low-confidence one is
+    recorded ``unknown`` and the name rank stands, never the more probable
+    class. Every answered actor is recorded in *record* beside its name rank as
+    ``heuristicValue``. (#3888)
+    """
     actor_list = actors.get("actors", []) if isinstance(actors, dict) else []
     if not actor_list:
         return ["on-call", "security-lead", "protocol-multisig"]
@@ -464,6 +757,19 @@ def build_escalation_tree(actors: dict) -> list[str]:
             continue
         seen.add(name.lower())
         rank = _escalation_rank(name)
+        ans = (answers or {}).get(name.lower())
+        if ans is not None:
+            js = _jev()
+            classes = list(js.ESCALATION_CLASSES)
+            label = js.confident_label(ans, js.ESCALATION_TAU)
+            heur = classes[rank - 1]
+            if label in classes:
+                rank = classes.index(label) + 1
+            if record is not None:
+                record.setdefault("escalationTree", []).append({
+                    "actor": name,
+                    **_stamp(ans, heur, applied=label in classes, value=label or "unknown"),
+                })
         if rank == 3:
             has_multisig = True
         roles.append((rank, name))
@@ -706,16 +1012,37 @@ def run_monitoring_setup(
 
     mon = Monitoring()
 
+    # The typed model (#3722): every answer is asked here, in the shell, and
+    # handed to the pure cores below. Without TYPESAFE_API_KEY nothing is
+    # asked, no state is built, and every answer map is None, which is today's
+    # plan exactly.
+    ans = _ask_setup(repo, output_dir, actors=actors, value_flow=value_flow,
+                     invariants=invariants, remediation=remediation, report=report)
+
     # 10.2 — Live monitoring plan.
+    dropped: dict = {}
     mon.monitoringPlan = MonitoringPlan(
         monitors=_derive_monitors(
             actors, value_flow, invariants, remediation, fingerprint, report,
+            invariant_answers=ans.get("invariants"),
+            event_answers=ans.get("events"),
+            finding_answers=ans.get("findings"),
+            dropped=dropped,
         ),
     )
+    mon.monitoringPlan.jev = dropped
+    # 10.1 — a scored severity per monitor, asked over the final plan (ids are
+    # fixed by now; only severity moves).
+    if ans:
+        with _jev().session(output_dir) as js:
+            sev = _jev().ask_monitor_severity(
+                js, mon.monitoringPlan.monitors, repo=repo, actors=actors,
+                value_flow=value_flow, tvl=_resolve_tvl(scope, report))
+        apply_monitor_severity(mon.monitoringPlan.monitors, sev.answers)
 
     # 10.5 — invariant → monitor coverage matrix.
     mon.invariantCoverage = build_invariant_coverage(
-        invariants, mon.monitoringPlan.monitors,
+        invariants, mon.monitoringPlan.monitors, ans.get("invariants"),
     )
 
     # 10.5 — close the finding→PoC→invariant→monitor loop: read each report
@@ -734,12 +1061,15 @@ def run_monitoring_setup(
 
     # 10.1 — Incident-response skeleton (seed from operational readiness).
     op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
-    pause_exists, pause_paths = detect_pause_paths(repo, remediation)
+    ir_jev: dict = {}
+    pause_exists, pause_paths = detect_pause_paths(
+        repo, remediation, ans.get("pause"), ir_jev)
     mon.incidentResponse = IncidentResponse(
         onChainResponsePlaybook=op.get("emergencyProcedures", ""),
         pausePathExists=pause_exists,
         pausePaths=pause_paths,
-        escalationTree=build_escalation_tree(actors),
+        escalationTree=build_escalation_tree(actors, ans.get("escalation"), ir_jev),
+        jev=ir_jev,
     )
 
     # 10.3 — Continuous / re-audit loop.
@@ -771,6 +1101,56 @@ def run_monitoring_setup(
         f"bounty={'active' if active else 'none'}"
     )
     return mon
+
+
+def _ask_setup(
+    repo: Path,
+    output_dir: Path | None,
+    *,
+    actors: dict,
+    value_flow: dict,
+    invariants: dict,
+    remediation: dict,
+    report: dict,
+) -> dict:
+    """Every 10A typed-model answer the pure cores read, or ``{}``. The shell.
+
+    Returns ``{}`` without asking or reading a source file when the model is
+    off, so the no-key artifact is byte-identical. The keys: ``invariants``
+    (position → answers, 10.2), ``events`` (name → Noul, 10.3), ``findings``
+    (key → answers, 10.4), ``pause`` (contract → Noul or None, 10.5, the shared
+    9.4 question), ``escalation`` (name → Choice, 10.6).
+    """
+    js_mod = _jev()
+    with js_mod.session(output_dir) as js:
+        if not js.enabled:
+            return {}
+        index = js_mod.SourceIndex(repo)
+        out: dict = {}
+        inv = js_mod.ask_invariants(js, _iter_invariant_entries(invariants),
+                                    index=index, value_flow=value_flow)
+        out["invariants"] = inv.answers
+        op = remediation.get("operationalReadiness", {}) if isinstance(remediation, dict) else {}
+        names = [r for r in (op.get("monitoring", []) or []) if isinstance(r, str) and r]
+        ev = js_mod.ask_event_relevance(js, names, index=index, actors=actors,
+                                        value_flow=value_flow)
+        out["events"] = {k: a["securityRelevant"] for k, a in ev.answers.items()
+                         if "securityRelevant" in a}
+        by_key = {}
+        for f in (report.get("findings") or []):
+            if isinstance(f, dict):
+                by_key.setdefault(str(f.get("id") or "").strip()
+                                  or str(f.get("title") or "").strip(), f)
+        cands = [(c[0], by_key.get(c[0], {})) for c in known_finding_candidates(report)]
+        out["findings"] = js_mod.ask_known_findings(
+            js, cands, repo=repo, index=index).answers
+        candidates = pause_candidates(repo)
+        pause = js_mod.ask_pause_paths(js, repo, candidates)
+        out["pause"] = {rel: pause.get(rel, "emergencyStop") for rel in candidates}
+        esc = js_mod.ask_escalation(js, privileged_actors(actors), repo=repo)
+        out["escalation"] = {k: a["escalationClass"] for k, a in esc.answers.items()
+                             if "escalationClass" in a}
+        return out
 
 
 # Canonical 10A name; ``run_monitoring_setup`` is kept as a back-compat alias.
