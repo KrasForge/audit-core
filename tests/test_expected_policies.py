@@ -273,3 +273,57 @@ class TestFormulaLines:
         )
         assert _formula_policy("**Block Height** = (parent height + 1)") is None
         assert _formula_policy("Rewards are distributed pro-rata to lockers") is None
+
+
+class TestDocPolicyResolvesItsFunction:
+    """Doc-derived policies were written with `locus=""` and `function=""`, so
+    `review_allocation.policy_targets` could never route them to the
+    spec-conformance lane. (#3911)"""
+
+    _SOL = """pragma solidity ^0.8.0;
+interface IStaking { function distributeRewards() external; }
+contract Staking {
+    mapping(address => uint256) public staked;
+    function distributeRewards() external {}
+    function balanceOf(address a) external view returns (uint256) {}
+    function pause() external {}
+}
+"""
+
+    def _run(self, tmp_path, readme):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Staking.sol").write_text(self._SOL)
+        (tmp_path / "README.md").write_text(readme)
+        return run_expected_policies(tmp_path)
+
+    def _doc(self, art, needle):
+        return next(p for p in art["policies"]
+                    if p["source"] == "doc" and needle in p["statement"])
+
+    def test_readme_sentence_resolves_to_distribute_rewards(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.review_allocation import (
+            policy_targets,
+        )
+
+        art = self._run(tmp_path, "# Staking\n"
+                        "Rewards are distributed pro rata to staked balance.\n")
+        pol = self._doc(art, "pro rata")
+        assert pol["function"] == "distributeRewards"
+        assert pol["candidates"][0] == "Staking.distributeRewards"
+        assert "distributeRewards" in policy_targets(art)
+
+    def test_sentence_with_no_candidate_keeps_a_blank_function(self, tmp_path):
+        art = self._run(tmp_path, "# Staking\n"
+                        "Liquidation must seize collateral before any payout.\n")
+        pol = self._doc(art, "Liquidation")
+        assert pol["function"] == ""
+        assert pol["candidates"] == []
+
+    def test_resolver_scopes_to_a_named_contract(self):
+        from audit_core.phases.p2_threat_modeling.expected_policies import (
+            resolve_policy_functions,
+        )
+
+        index = [("Vault", "claimRewards"), ("Gauge", "claimRewards")]
+        assert resolve_policy_functions(
+            "The Gauge pays rewards weekly.", index) == ["Gauge.claimRewards"]

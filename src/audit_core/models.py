@@ -3122,6 +3122,12 @@ class ExpectedPolicy:
     category: str = "behavioral"
     valueAffecting: bool = False
     checkHint: str = ""      # what the reviewer should verify against the code
+    #: For a ``doc`` policy, the ``Contract.function`` candidates its sentence
+    #: shares identifiers with, best first; ``function`` is the first. Doc
+    #: policies used to carry neither a locus nor a function, so
+    #: `review_allocation.policy_targets` could never route one to the
+    #: spec-conformance lane. Empty when nothing matched. (#3911)
+    candidates: list[str] = field(default_factory=list)
 
 
 @dataclass
