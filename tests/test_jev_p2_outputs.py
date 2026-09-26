@@ -405,3 +405,63 @@ def test_state_machine_signals(auction_repo, tmp_path):
     close = next(r for r in signed["risks"]
                  if r["category"] == "no-access-control" and r["function"] == "close")
     assert close["modelSignal"]["reading"] == "unknown"
+
+
+# ── 2.29: assumption ledger ─────────────────────────────────────────────────
+
+LEDGER_STMTS = [
+    # #2521: a benign vote-escrow lock, which older ladders called liveness
+    "Users lock tokens for 4 years and the owner sets the multiplier",
+    # #1834-style: "deadline" is timing, not a dead channel
+    "The keeper calls settle before the deadline",
+]
+
+
+def _ledger(out):
+    from audit_core.models import AssumptionLivenessInput
+    from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+        analyze_assumption_liveness,
+    )
+
+    inp = AssumptionLivenessInput(manualAssumptions=list(LEDGER_STMTS))
+    return analyze_assumption_liveness(inp, output_dir=out).to_dict()
+
+
+def test_ledger_no_key_is_byte_identical(tmp_path):
+    a = _ledger(tmp_path / "a" / "p2_threat_modeling")
+    b = _ledger(None)
+    assert _dump(a) == _dump(b)
+    assert all("jev" not in r for r in a["ledger"])
+    assert not (tmp_path / "a" / jev.DECISIONS_FILE).exists()
+
+
+def test_ledger_columns_from_choices(tmp_path):
+    plain = {r["statement"]: r for r in _ledger(None)["ledger"]}
+
+    def answers(name, q, state):
+        stmt = state["assumption"]
+        table = {
+            "dependencyType": "config" if "lock" in stmt else "external-actor",
+            "impactClass": "operational-friction" if "lock" in stmt else "liveness-failure",
+            "detectability": "observable",
+            "recoverability": "privileged-recovery" if "lock" in stmt else "permissionless-recovery",
+            "owner": "protocol-operator" if "lock" in stmt else "infrastructure-provider",
+            "whatBreaksIfFalse": "config-drift" if "lock" in stmt else "stuck-operations",
+            "whoPaysRecoveryCost": "protocol-operator" if "lock" in stmt else "anyone",
+        }
+        return table[name]
+
+    root = tmp_path / "out"
+    with jev.override_transport(StubTransport(answers)):
+        rep = _ledger(root / "p2_threat_modeling")
+    rows = {r["statement"]: r for r in rep["ledger"]}
+    keeper = rows[LEDGER_STMTS[1]]
+    assert keeper["dependencyType"] == "external-actor"
+    assert keeper["recoverability"] == "permissionless-recovery"
+    assert keeper["permissionlessRecovery"] is True
+    assert keeper["whatBreaksIfFalse"] == "Pending operations never executed; messages stuck"
+    assert keeper["whoPaysRecoveryCost"] == "anyone (permissionless)"
+    assert keeper["status"] == "unverified"  # never model-set
+    for col, prov in keeper["jev"].items():
+        assert prov["heuristicValue"] == plain[LEDGER_STMTS[1]][col]
+        assert prov["jevDecisionId"] in _ids(root)

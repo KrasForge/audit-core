@@ -3820,7 +3820,7 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
                                  tm_dir / "expected-policies.json") if p.is_file()
             ],
         )
-    result = analyze_assumption_liveness(inp, output_dir=tm_dir)
+    result = analyze_assumption_liveness(inp, output_dir=tm_dir, repo=repo)
     _check_strict(args, result.validationErrors)
 
     out_path = tm_dir / "assumption-liveness.json"

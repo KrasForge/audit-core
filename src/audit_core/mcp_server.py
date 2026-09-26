@@ -2694,7 +2694,7 @@ async def assumption_liveness_analysis(
         feeAssumptions=_split(fee_assumptions),
         priorPhaseArtifacts=artefacts,
     )
-    result = analyze_assumption_liveness(inp, output_dir=p2)
+    result = analyze_assumption_liveness(inp, output_dir=p2, repo=r)
     return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
 
 

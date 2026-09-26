@@ -8415,6 +8415,10 @@ class AssumptionLedgerRow:
     status: str = "unverified"  # verified | unverified | contradicted
     source: str = ""
     notes: str = ""
+    #: Per column the typed model classified (Jev 2.29), its decision id and
+    #: the keyword ladder's answer as ``heuristicValue``. Absent without Jev.
+    #: ``status`` is never model-set. (#3871)
+    jev: dict | None = jev_field()
 
 
 @dataclass

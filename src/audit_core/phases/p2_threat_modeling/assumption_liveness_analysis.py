@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from audit_core.models import (
     AssumptionLedgerRow,
@@ -162,8 +163,136 @@ _SOURCE_MAP = {
 }
 
 
-def build_ledger(inp: AssumptionLivenessInput) -> list[AssumptionLedgerRow]:
-    """Construct the assumption ledger from all input sources."""
+# ── Jev 2.29: the ledger columns as Choices ─────────────────────────────────
+
+#: Confidence a column Choice must clear to replace the keyword ladder's
+#: answer. A provisional default until measured on bugbench
+#: (docs/jev-integration.md §2.7). (#3871)
+COLUMN_CONFIDENCE = 0.6
+
+_WHAT_BREAKS: dict[str, str] = {
+    "pricing": "Stale or manipulated price data leads to incorrect valuations",
+    "transaction-cost": "Transactions fail or become uneconomical",
+    "stuck-operations": "Pending operations never executed; messages stuck",
+    "verification": "Verification stalls; messages cannot be confirmed",
+    "config-drift": "Protocol behavior changes unexpectedly",
+    "timing": "Time-sensitive operations fail or produce stale results",
+    "halt": "Protocol halts or becomes unusable",
+    "manual-intervention": "Manual intervention required to restore service",
+    "ux": "User experience degraded; delays or confusion",
+    "funds-at-risk": "Funds or access at risk",
+}
+_WHO_PAYS: dict[str, str] = {
+    "caller-gas": "caller (gas costs)",
+    "anyone": "anyone (permissionless)",
+    "protocol-operator": "protocol-operator",
+    "end-user": "end-user",
+}
+
+#: column → (Choice instructions, {label: description}). The labels are the
+#: ladders' own vocabularies, so every consumer reads the same values.
+LEDGER_COLUMNS: dict[str, tuple[str, dict[str, str | None]]] = {
+    "dependencyType": ("What does this assumption depend on?", {
+        "environment": "the chain, gas, block production or the network",
+        "config": "a parameter, threshold or flag someone sets",
+        "external-actor": "an oracle, keeper, relayer, validator or operator",
+        "timing": "a deadline, delay, epoch or expiry",
+        "fee": "a fee, price or cost staying in range"}),
+    "impactClass": ("If the assumption is false, what kind of harm follows?", {
+        "exploitability": "an attacker can extract value or bypass a control",
+        "liveness-failure": "the protocol or funds get stuck or halt",
+        "operational-friction": "operators must intervene manually",
+        "ux-degradation": "users see delays or confusing behaviour"}),
+    "detectability": ("How visible would the failure be?", {
+        "observable": "events, logs or monitoring show it",
+        "hard-to-detect": "it is silent or accumulates slowly",
+        "moderate": "someone looking would notice"}),
+    "recoverability": ("How can the protocol recover once it fails?", {
+        "irrecoverable": "it cannot be undone",
+        "privileged-recovery": "an admin, owner or governance action",
+        "permissionless-recovery": "anyone can retry or repair it",
+        "uncertain": "the code does not say"}),
+    "owner": ("Who is responsible for keeping this assumption true?", {
+        "oracle-provider": None, "protocol-operator": None,
+        "infrastructure-provider": None, "network-participant": None,
+        "end-user": None, "network": None, "unspecified": None}),
+    "whatBreaksIfFalse": ("What breaks if the assumption is false?",
+                          dict(_WHAT_BREAKS)),
+    "whoPaysRecoveryCost": ("Who pays the cost of recovery?", dict(_WHO_PAYS)),
+}
+
+
+def ledger_questions() -> dict:
+    """One Choice per ledger column, asked in one request per assumption."""
+    from audit_core.jev import Choice
+
+    return {col: Choice(instr, opts) for col, (instr, opts) in LEDGER_COLUMNS.items()}
+
+
+def apply_ledger_answers(row: AssumptionLedgerRow, answers: dict | None) -> None:
+    """Replace a column where its Choice clears the bar. Pure (mutates *row*)."""
+    if not answers:
+        return
+    prov: dict[str, Any] = {}
+    for col in LEDGER_COLUMNS:
+        a = answers.get(col)
+        if a is None:
+            continue
+        label = a.label(COLUMN_CONFIDENCE)
+        if label == "unknown":
+            continue
+        value = (_WHAT_BREAKS.get(label, label) if col == "whatBreaksIfFalse"
+                 else _WHO_PAYS.get(label, label) if col == "whoPaysRecoveryCost"
+                 else label)
+        prov[col] = {**a.provenance(), "heuristicValue": getattr(row, col)}
+        setattr(row, col, value)
+    if "recoverability" in prov:
+        row.permissionlessRecovery = row.recoverability == "permissionless-recovery"
+    if prov:
+        row.jev = prov
+
+
+def ask_ledger_answers(statements: list[str], source_of: dict[str, str],
+                       impacts: dict[str, str], repo: Path | None,
+                       output_dir: Path | None) -> dict[str, dict]:
+    """One request per assumption carrying every column Choice. The shell."""
+    from audit_core import jev
+    from audit_core.phases.p2_threat_modeling.jev_support import (
+        SourceIndex,
+        function_state,
+        output_root,
+    )
+
+    index = SourceIndex(repo)
+    names = {r["name"] for r in index.rows()} if repo is not None else set()
+    qs = ledger_questions()
+    items, keys = [], []
+    for stmt in dict.fromkeys(statements):
+        state: dict[str, Any] = {"assumption": stmt, "source": source_of.get(stmt, ""),
+                                 "violationImpact": impacts.get(stmt, "")}
+        named = next((w for w in re.findall(r"\b([A-Za-z_]\w{2,})\b", stmt)
+                      if w in names), None)
+        if named:
+            fs = function_state(repo, index, named)
+            if not fs.get("skippedReason"):
+                state["function"] = {"name": fs.get("name"), "body": fs.get("function")}
+        items.append((state, qs))
+        keys.append(stmt)
+    if not items:
+        return {}
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many(items, consumers=[
+            "p2_threat_modeling/assumption-liveness.json#ledger"] * len(items))
+    return {k: r.answers for k, r in zip(keys, results, strict=True) if r.answers}
+
+
+def build_ledger(inp: AssumptionLivenessInput,
+                 answers: dict[str, dict] | None = None) -> list[AssumptionLedgerRow]:
+    """Construct the assumption ledger from all input sources.
+
+    *answers* maps a statement to its 2.29 column Choices; ``None`` (the
+    no-key default) leaves every column on its keyword ladder. (#3871)
+    """
     rows: list[AssumptionLedgerRow] = []
     counter = 0
     for field_name, source_label in _SOURCE_MAP.items():
@@ -197,6 +326,7 @@ def build_ledger(inp: AssumptionLivenessInput) -> list[AssumptionLedgerRow]:
                 status=status,
                 source=source_label,
             ))
+            apply_ledger_answers(rows[-1], (answers or {}).get(stmt))
     return rows
 
 
@@ -990,8 +1120,15 @@ def analyze_assumption_liveness(
     inp: AssumptionLivenessInput,
     *,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> AssumptionLivenessReport:
-    """Run assumption liveness analysis and return the report."""
+    """Run assumption liveness analysis and return the report.
+
+    With ``TYPESAFE_API_KEY`` set, the ledger columns are asked as Choices
+    (Jev 2.29); *repo* lets the state carry the body of a function the
+    assumption names. The scenario generators and the risk summary stay
+    deterministic and read the columns as before. (#3871)
+    """
     _log("Starting assumption liveness analysis")
 
     # Import from prior-phase artifacts BEFORE validating, and into a local
@@ -1027,7 +1164,14 @@ def analyze_assumption_liveness(
     errors = _validate_input(work) + dup_errors
 
     # Build ledger
-    ledger = build_ledger(work)
+    from audit_core import jev
+
+    answers = None
+    if jev.enabled():
+        source_of = {stmt: label for f, label in _SOURCE_MAP.items()
+                     for stmt in (getattr(work, f, None) or [])}
+        answers = ask_ledger_answers(list(source_of), source_of, impacts, repo, output_dir)
+    ledger = build_ledger(work, answers)
     for row in ledger:
         # The imported entry's consequence-of-violation rides alongside the
         # statement instead of inside it, so the classifiers never key off
