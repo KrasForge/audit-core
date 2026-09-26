@@ -6688,7 +6688,7 @@ class ExcludedRecord:
 
 
 @dataclass
-class ReportPrep(_Artefact):
+class ReportPrep(_JevArtefact):
     meta: ReportMeta = field(default_factory=ReportMeta)
     findingIds: list[FindingIdMapping] = field(default_factory=list)
     preFilled: list[PreFilledFinding] = field(default_factory=list)
@@ -6718,6 +6718,11 @@ class ReportPrep(_Artefact):
     #: numbered informationals. They are excluded, and the exclusion is recorded
     #: here rather than being a silent drop. (#3613, and #2198 for the p6 half)
     excludedRecords: list[ExcludedRecord] = field(default_factory=list)
+    #: The typed model's "same mechanism?" answers for the cross-tier merge,
+    #: one per judged same-locus pair, each beside the root-cause overlap
+    #: verdict it replaced (`heuristicValue`). Absent unless the model ran.
+    #: (#3774)
+    jev: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────

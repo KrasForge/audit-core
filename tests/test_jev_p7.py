@@ -428,6 +428,46 @@ def test_7_14_prescore_orders_uncertain_first_and_never_applies(repo, out):
     assert "finalSeverity" not in res["triagedFindings"]["findings"][0]
 
 
+def _same_locus():
+    return [
+        {"id": "A", "file": "V.sol", "function": "f", "classification": "theft",
+         "rootCause": "missing access check lets anyone overwrite x"},
+        {"id": "B", "file": "V.sol", "function": "f", "classification": "theft",
+         "rootCause": "unguarded storage write in setter"},
+        {"id": "C", "file": "V.sol", "function": "g", "classification": "theft",
+         "rootCause": "unguarded storage write in setter"},
+    ]
+
+
+def test_7_9_merge_judge_replaces_overlap_threshold_behind_locus_gate():
+    from audit_core.dedup import mechanism_candidate_pairs, merge_findings_by_locus
+
+    fs = _same_locus()
+    assert mechanism_candidate_pairs(fs) == [(0, 1)]  # C is at another locus
+    assert len(merge_findings_by_locus(fs)) == 3  # overlap below 0.4
+    assert len(merge_findings_by_locus(fs, same_mechanism=lambda a, b: None)) == 3
+    merged = merge_findings_by_locus(fs, same_mechanism=lambda a, b: True)
+    assert len(merged) == 2  # the gate still keeps C apart
+
+
+def test_7_9_mechanism_judge_no_key_is_none(repo, out):
+    assert js7.mechanism_judge(repo, out, _same_locus(), "c") is None
+
+
+def test_7_9_mechanism_judge_with_stub(repo, out):
+    from audit_core.dedup import merge_findings_by_locus
+
+    fs = _same_locus()
+    with jev.override_transport(_stub({"same.*": 0.9})) as _:
+        judge = js7.mechanism_judge(repo, out, fs, "p8_reporting/report-prep.json#mergeGroups")
+    assert judge is not None
+    assert len(merge_findings_by_locus(fs, same_mechanism=judge)) == 2
+    (rec,) = judge.records()
+    assert rec["pair"] == ["A", "B"]
+    assert rec["sameMechanism"]["heuristicValue"] is False
+    assert rec["sameMechanism"]["answer"] is True
+
+
 def test_7_14_carries_proposed_duplicate_from_7c(repo, out):
     prep = _prep(repo, out)
     cal = _calib(repo, out, prep)
