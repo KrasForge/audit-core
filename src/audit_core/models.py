@@ -3167,6 +3167,12 @@ class ExpectedPolicy:
     category: str = "behavioral"
     valueAffecting: bool = False
     checkHint: str = ""      # what the reviewer should verify against the code
+    #: For a ``doc`` policy, the ``Contract.function`` candidates its sentence
+    #: shares identifiers with, best first; ``function`` is the first. Doc
+    #: policies used to carry neither a locus nor a function, so
+    #: `review_allocation.policy_targets` could never route one to the
+    #: spec-conformance lane. Empty when nothing matched. (#3911)
+    candidates: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3432,6 +3438,10 @@ class CorrelationEntry:
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
+    # The finding's line. `triage_output` joins a verdict to its triage row on
+    # (detector, file, line); this field used to be missing, so every verdict
+    # keyed at line 0 and never reached the row it was computed for. (#3900)
+    line: int = 0
 
 
 @dataclass
@@ -7539,6 +7549,23 @@ class ScannerHealth:
 # ── Phase 9B — Semi-Automated Remediation Review ─────────────────────────
 
 
+@dataclass(frozen=True, slots=True)
+class FixInducedFinding:
+    """One hazard a fix diff INTRODUCED, located on the line it added. (#3906)
+
+    ``source`` is ``pattern`` (the 9B.4 added-line regex scan) or
+    ``diff-rescan`` (9B.6, the real detectors scoped to added lines). ``file``
+    is blank and ``line`` 0 only when a pattern matched across added lines and
+    no single one carries it.
+    """
+
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    source: str = ""
+    description: str = ""
+
+
 @dataclass
 class FixDiffReview:
     findingId: str = ""
@@ -7561,6 +7588,12 @@ class FixDiffReview:
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
+    #: The two lists above as structured records (detector, file, line). They
+    #: used to reach only `regressionRiskNotes` as prose, which nothing reads,
+    #: so a fix that introduced a new reentrancy or unchecked call was still
+    #: reported `fixed`. `derive_statuses` now refuses `fixed` while this is
+    #: non-empty. The string lists stay for the reader. (#3906)
+    fixInducedFindings: list[FixInducedFinding] = field(default_factory=list)
     #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
     #: where nothing was read, which `derive_statuses` then consults. Only
     #: promoted off `unknown` when a diff was actually read. (#3463)

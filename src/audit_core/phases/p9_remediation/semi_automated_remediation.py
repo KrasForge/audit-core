@@ -27,7 +27,7 @@ import json
 import re
 from pathlib import Path
 
-from audit_core.models import FixDiffReview, RemediationReview
+from audit_core.models import FixDiffReview, FixInducedFinding, RemediationReview
 from audit_core.runner import log, run, save_raw
 
 PHASE = "9B"
@@ -492,9 +492,63 @@ def scan_fix_induced(diff_text: str) -> list[str]:
     return hits
 
 
+def _added_line_records(diff_text: str) -> list[tuple[str, int, str]]:
+    """``(file, new-file line, text)`` for every ``+`` line of *diff_text*."""
+    out: list[tuple[str, int, str]] = []
+    for path, block in _diff_file_blocks(diff_text):
+        lineno = 0
+        for line in block:
+            hunk = _HUNK_RE.match(line)
+            if hunk:
+                lineno = int(hunk.group(1))
+                continue
+            if line.startswith(_DIFF_MARKER_PREFIXES):
+                continue
+            if line.startswith("+"):
+                if not line.startswith("+++"):
+                    out.append((path, lineno, line[1:]))
+                lineno += 1
+            elif not line.startswith("-"):
+                lineno += 1
+    return out
+
+
+def locate_fix_induced(diff_text: str) -> list[FixInducedFinding]:
+    """9B.4 hits as structured records, each on the added line carrying it.
+
+    Pure. Same hits as :func:`scan_fix_induced`; a pattern that only matches
+    across added lines keeps a blank locus rather than guessing one. (#3906)
+    """
+    records = _added_line_records(diff_text)
+    out: list[FixInducedFinding] = []
+    for name in scan_fix_induced(diff_text):
+        pat = dict(_INDUCED_PATTERNS)[name]
+        where = next(((f, n) for f, n, text in records if pat.search(text)),
+                     ("", 0))
+        out.append(FixInducedFinding(
+            detector=name, file=where[0], line=where[1], source="pattern",
+        ))
+    return out
+
+
 def diff_scoped_rescan(
     repo: Path, diff_text: str, *, skip_tools: bool = False,
 ) -> tuple[list[str], str]:
+    """9B.6 (#709) — the rescan hits as reader-facing strings.
+
+    See :func:`diff_scoped_rescan_findings`, which this renders.
+    """
+    found, note = diff_scoped_rescan_findings(
+        repo, diff_text, skip_tools=skip_tools,
+    )
+    return [
+        f"{f.detector} {f.file}:{f.line} {f.description}"[:200] for f in found
+    ], note
+
+
+def diff_scoped_rescan_findings(
+    repo: Path, diff_text: str, *, skip_tools: bool = False,
+) -> tuple[list[FixInducedFinding], str]:
     """9B.6 (#709) — run the real detectors, scoped to the fix diff's added lines.
 
     Only Solidity files touched by *diff_text* are scanned (using their current
@@ -537,7 +591,7 @@ def diff_scoped_rescan(
     except Exception as exc:
         return [], f"diff-scoped rescan detector error: {exc}"
 
-    hits: list[str] = []
+    hits: list[FixInducedFinding] = []
     for _tool, findings in results:
         for f in findings:
             if f.file not in touched_set:
@@ -549,9 +603,10 @@ def diff_scoped_rescan(
             # line" contract instead of surfacing pre-existing findings (#1765).
             if f.line not in added.get(f.file, set()):
                 continue
-            hits.append(
-                f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
-            )
+            hits.append(FixInducedFinding(
+                detector=f.detector, file=f.file, line=f.line,
+                source="diff-rescan", description=f.description,
+            ))
     return hits, ""
 
 
@@ -637,9 +692,15 @@ def review_single_fix(
     review.incompleteFix = bool(review.incompleteFixLocations)
 
     review.fixInducedHits = scan_fix_induced(prod_diff)
-    review.diffScopedFindings, rescan_note = diff_scoped_rescan(
+    scoped, rescan_note = diff_scoped_rescan_findings(
         repo, diff_text, skip_tools=skip_tools,
     )
+    review.diffScopedFindings = [
+        f"{f.detector} {f.file}:{f.line} {f.description}"[:200] for f in scoped
+    ]
+    # Structured, so `derive_statuses` can act on them. As prose in
+    # `regressionRiskNotes` alone they never affected the fix status. (#3906)
+    review.fixInducedFindings = [*locate_fix_induced(prod_diff), *scoped]
     if rescan_note:
         review.notes = (
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note

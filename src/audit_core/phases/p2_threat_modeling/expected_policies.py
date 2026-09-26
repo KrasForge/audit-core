@@ -324,6 +324,117 @@ def _extract_doc_policies(doc_text: str) -> list[ExpectedPolicy]:
     return out
 
 
+# ── doc policy → implementing function ──────────────────────────────────────
+#
+# A doc policy used to be written with `locus=""` and `function=""`, so
+# `review_allocation.policy_targets` had nothing to route and the
+# spec-conformance lane started empty for every target whose policies live in
+# the README rather than in NatSpec -- the usual case. This is the deterministic
+# candidate pass: identifier overlap between the sentence and function names,
+# scoped to a contract the sentence names. It picks a function only when one
+# shares a word with the sentence, and records the whole ranked list so the
+# reviewer (or a model-assisted choice layered on top) can see the alternatives.
+# (#3911)
+
+_CONTRACT_DECL_RE = re.compile(
+    r"\b(abstract\s+contract|contract|library|interface)\s+(\w+)")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_STEM_SUFFIXES = ("ations", "ation", "ings", "ing", "ed", "es", "s", "e")
+#: Name fragments too generic to count as evidence of a match.
+_NAME_NOISE = frozenset({
+    "get", "set", "is", "has", "the", "to", "of", "and", "for", "all", "by",
+    "on", "in", "at", "from", "with", "do", "can", "internal", "external",
+    "total", "amount", "value", "address", "user", "account", "data", "info",
+})
+_MAX_CANDIDATES = 5
+
+
+def _word_stem(word: str) -> str:
+    w = word.lower()
+    for suf in _STEM_SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[: -len(suf)]
+    return w
+
+
+def _name_stems(name: str) -> set[str]:
+    return {
+        _word_stem(p) for p in _CAMEL_SPLIT_RE.findall(name)
+        if len(p) >= 3 and p.lower() not in _NAME_NOISE
+    }
+
+
+def function_index(sources: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``(contract, function)`` for every implemented function. Pure.
+
+    Interface members are skipped: a policy is implemented by the contract, not
+    by the declaration it conforms to.
+    """
+    out: list[tuple[str, str]] = []
+    for _path, raw in sources or ():
+        if not isinstance(raw, str):
+            continue
+        decls = [(m.start(), m.group(1), m.group(2))
+                 for m in _CONTRACT_DECL_RE.finditer(raw)]
+        for fm in _FUNC_RE.finditer(raw):
+            owner = next(((kind, name) for pos, kind, name in reversed(decls)
+                          if pos < fm.start()), ("", ""))
+            if owner[0] == "interface":
+                continue
+            pair = (owner[1], fm.group(1))
+            if pair not in out:
+                out.append(pair)
+    return out
+
+
+def resolve_policy_functions(
+    sentence: str, index: list[tuple[str, str]],
+) -> list[str]:
+    """Ranked ``Contract.function`` candidates for a doc *sentence*. Pure.
+
+    A function is a candidate when a word of its name (camelCase-split, lightly
+    stemmed, generic fragments dropped) appears in the sentence. Ranked by the
+    number of shared words, then by the share of the name they cover, then by
+    name for stability. When the sentence names a contract that has a
+    candidate, only that contract's functions are kept.
+    """
+    words = _WORD_RE.findall(sentence)
+    sent_stems = {_word_stem(w) for w in words if len(w) >= 3}
+    named = {w.lower() for w in words}
+
+    scored: list[tuple[int, float, str, str]] = []
+    for contract, fn in index:
+        stems = _name_stems(fn)
+        if not stems:
+            continue
+        hit = len(stems & sent_stems)
+        if hit:
+            scored.append((hit, hit / len(stems), contract, fn))
+    scoped = [s for s in scored if s[2] and s[2].lower() in named]
+    if scoped:
+        scored = scoped
+    scored.sort(key=lambda s: (-s[0], -s[1], s[2], s[3]))
+    out: list[str] = []
+    for _h, _c, contract, fn in scored:
+        label = f"{contract}.{fn}" if contract else fn
+        if label not in out:
+            out.append(label)
+    return out[:_MAX_CANDIDATES]
+
+
+def _attach_doc_functions(
+    policies: list[ExpectedPolicy], index: list[tuple[str, str]],
+) -> None:
+    """Fill ``function`` / ``candidates`` on each doc policy. Mutates."""
+    for p in policies:
+        if p.source != "doc" or p.function:
+            continue
+        p.candidates = resolve_policy_functions(p.statement, index)
+        if p.candidates:
+            p.function = p.candidates[0].rsplit(".", 1)[-1]
+
+
 def run_expected_policies(
     repo: Path,
     *,
@@ -351,7 +462,9 @@ def run_expected_policies(
     except OSError:
         doc_text = ""
     if doc_text:
-        policies.extend(_extract_doc_policies(doc_text))
+        doc_policies = _extract_doc_policies(doc_text)
+        _attach_doc_functions(doc_policies, function_index(sources))
+        policies.extend(doc_policies)
 
     # Deduplicate on (source, locus, statement); then rank value-affecting first,
     # preserving discovery order within each rank so the catalog is stable.

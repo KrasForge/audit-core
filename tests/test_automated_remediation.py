@@ -551,3 +551,34 @@ def test_load_prior_review_none_output_dir_returns_fallback() -> None:
     """A ``None`` output_dir cannot read disk, so the fallback is returned."""
     fallback = {"reviews": [{"findingId": "F-1"}]}
     assert _load_prior_review(None, fallback) is fallback
+
+
+# ── #3905: an EVM Panic revert is an assertion outcome, not a setup error ──
+
+
+def _reexecute_with(stdout: str, rc: int = 1) -> str:
+    from audit_core.phases.p9_remediation.automated_remediation import (
+        reexecute_poc,
+    )
+
+    with patch(MODULE, lambda *_a, **_k: SimpleNamespace(
+            returncode=rc, stdout=stdout, stderr="")), \
+            patch(WHICH, lambda _tool: "/usr/bin/forge"):
+        return reexecute_poc(Path("."), {"command": "forge test --mt testExploit"})
+
+
+def test_checked_arithmetic_panic_reads_as_neutralised() -> None:
+    """Foundry prints a Solidity Panic(uint256) inside a failing test as
+    `[FAIL: panic: ...]`. `"panic:"` was a setup-error signature, so the most
+    common shape of an arithmetic fix read as `not-runnable`. (#3905)"""
+    out = ("Ran 1 test for test/Exploit.t.sol:ExploitTest\n"
+           "[FAIL: panic: arithmetic underflow or overflow (0x11)] "
+           "testExploit() (gas: 41234)\n"
+           "Suite result: FAILED. 0 passed; 1 failed; 0 skipped")
+    assert _reexecute_with(out) == "exploit-neutralised"
+
+
+def test_rust_tooling_panic_reads_as_not_runnable() -> None:
+    out = ("thread 'main' panicked at crates/forge/src/lib.rs:12:5:\n"
+           "called `Option::unwrap()` on a `None` value")
+    assert _reexecute_with(out) == "not-runnable"

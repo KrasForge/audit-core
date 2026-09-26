@@ -42,6 +42,11 @@ class CorrelationDecision:
     detector: str = ""
     file: str = ""
     why: list[str] = field(default_factory=list)
+    # The finding's own line. `triage_output._correlation_index` keys a verdict
+    # on (detector, file, line), and without a line here every verdict keyed at
+    # line 0 -- so only a line-0 triage row could ever receive one, and
+    # `blocked` suppressed nothing. (#3900)
+    line: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +64,14 @@ def _finding_field(f: dict, *names: str) -> str:
         if isinstance(v, list) and v and isinstance(v[0], str):
             return v[0]
     return ""
+
+
+def _finding_line(f: dict) -> int:
+    """The finding's ``line``, as the triage rows carry it (``0`` if absent)."""
+    try:
+        return int(str(f.get("line", 0) or 0).strip())
+    except (TypeError, ValueError):
+        return 0
 
 
 def _finding_files(f: dict) -> list[str]:
@@ -193,7 +206,8 @@ def correlate(
         # Use the normalised stem as the join key; keep the first full file for
         # reporting.
         file_key = _join_key(files[0]) if files else ""
-        meta[fid] = {"detector": detector, "file": files[0] if files else ""}
+        meta[fid] = {"detector": detector, "file": files[0] if files else "",
+                     "line": _finding_line(f)}
         engine.add_fact("finding", (fid, file_key, detector))
 
     model = engine.run(provenance=True)
@@ -207,7 +221,8 @@ def correlate(
             m = meta.get(fid_s, {})
             out.append(CorrelationDecision(
                 id=fid_s, decision=label,
-                detector=m.get("detector", ""), file=m.get("file", ""), why=why))
+                detector=m.get("detector", ""), file=m.get("file", ""), why=why,
+                line=m.get("line", 0)))
         return out
 
     return CorrelationResult(
@@ -254,7 +269,7 @@ def run_correlation(
         return [
             CorrelationEntry(
                 id=d.id, decision=d.decision, detector=d.detector,
-                file=d.file, why=list(d.why),
+                file=d.file, why=list(d.why), line=d.line,
             )
             for d in decs
         ]

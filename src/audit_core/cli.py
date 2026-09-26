@@ -1765,12 +1765,20 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
             sys.exit(f"error: --since {exc}")
         sources = dict(gather_sources(repo))
 
+    # Per-change classification (#3909): the audited scope from scope.json, and
+    # any on-chain change records (upgrade / deployment / param / dependency).
+    from audit_core.reaudit_delta import load_change_inputs
+    changes, in_scope = load_change_inputs(
+        output_dir, getattr(args, "changes", None))
+
     artefact = run_reaudit_delta(
         baseline_findings,
         current_findings,
         baseline_ref=since or str(getattr(args, "baseline", "") or ""),
         changed_files=changed,
         sources=sources,
+        changes=changes,
+        in_scope=in_scope,
     )
 
     out_path = output_dir / "p10_monitoring" / "reaudit-delta.json"
@@ -9585,6 +9593,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rd.add_argument(
         "--until", default=None,
         help="Optional end ref for the diff range (default: working tree)",
+    )
+    p_rd.add_argument(
+        "--changes", default=None,
+        help="JSON file of on-chain change records ({kind, target|files, ...}; "
+             "kind: upgrade|new-deployment|param-change|dependency-bump) to "
+             "classify as no-op / diff-aware-audit / re-scope / full-reaudit",
     )
     p_rd.add_argument(
         "--output-dir", type=Path, default=None,

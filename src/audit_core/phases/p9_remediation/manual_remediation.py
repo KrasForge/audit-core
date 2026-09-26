@@ -20,6 +20,7 @@ from pathlib import Path
 from audit_core.models import (
     DeploymentVerification,
     FixDiffReview,
+    FixInducedFinding,
     FixVerification,
     KnowledgeCaptured,
     OperationalReadiness,
@@ -114,6 +115,14 @@ def _review_from_dict(d: dict) -> RemediationReview:
         })
         for r in (d.get("reviews") or []) if isinstance(r, dict)
     ]
+    for rv in review.reviews:
+        rv.fixInducedFindings = [
+            FixInducedFinding(**{
+                k: v for k, v in f.items()
+                if k in FixInducedFinding.__dataclass_fields__
+            }) if isinstance(f, dict) else f
+            for f in (rv.fixInducedFindings or [])
+        ]
     return review
 
 
@@ -233,6 +242,26 @@ def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
     for r in rows or []:
         if isinstance(r, dict) and r.get("findingId"):
             out[str(r["findingId"])] = r
+    return out
+
+
+def _fix_induced(rv: FixDiffReview | None) -> list[str]:
+    """``detector file:line`` for each structured fix-induced hit. (#3906)
+
+    Tolerates dict rows: a review re-read from ``remediation-review.json``
+    carries them as plain dicts.
+    """
+    def _field(f: object, key: str) -> object:
+        return f.get(key) if isinstance(f, dict) else getattr(f, key, None)
+
+    out: list[str] = []
+    for f in (getattr(rv, "fixInducedFindings", None) or []):
+        det = str(_field(f, "detector") or "")
+        loc = str(_field(f, "file") or "")
+        line = _field(f, "line") or 0
+        if loc and line:
+            loc = f"{loc}:{line}"
+        out.append(f"{det} {loc}".strip() or "unnamed hazard")
     return out
 
 
@@ -360,6 +389,15 @@ def derive_statuses(
         else:
             status = "acknowledged"
 
+        # A fix that INTRODUCED a hazard is not a clean fix. 9B's added-line
+        # scan and diff-scoped rescan used to reach only `regressionRiskNotes`
+        # as prose, so a fix adding a new reentrancy or unchecked call was
+        # still `fixed` / `accept` and a regression the framework itself had
+        # detected could not block sign-off. (#3906)
+        induced = _fix_induced(rv)
+        if induced and status in ("fixed", "mitigated"):
+            status = "partial"
+
         # verdict + note — derived from status; never auto-accept an unreviewed
         # or unresolved finding.
         note = ""
@@ -380,6 +418,8 @@ def derive_statuses(
                 note = "re-run PoC still succeeds (exploit-still-works)"
             elif regression_fails:
                 note = "regression suite fails after the fix"
+            elif induced:
+                note = "fix introduced: " + ", ".join(induced)
         else:  # acknowledged / unreviewed
             verdict = ""
 

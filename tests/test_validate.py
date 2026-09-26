@@ -710,6 +710,32 @@ def test_a_contradiction_names_the_artifact_the_record_came_from(tmp_path):
         assert (tmp_path / hit["artefact"]).exists(), hit["artefact"]
 
 
+class TestProvenNeedsAPassingPoc:
+    """6C wrote `status: "proven"` from a `prove-worthy` verdict alone, so a
+    finding could read proven with no PoC run behind it. (#3913)"""
+
+    @staticmethod
+    def _p6(tmp_path, runs):
+        d = tmp_path / "p6_exploit_development"
+        d.mkdir(parents=True)
+        (d / "validated-findings.json").write_text(json.dumps({"findings": [
+            {"id": "CAND-001", "status": "proven", "poc": {"verified": False}},
+            {"id": "CAND-002", "status": "investigation", "poc": {}},
+        ]}))
+        (d / "exploit-validation.json").write_text(json.dumps({"pocRuns": runs}))
+        return [i for i in validate_audit_output(tmp_path)["issues"]
+                if "pocRuns" in i["message"]]
+
+    def test_proven_without_a_passing_run_is_an_error(self, tmp_path):
+        issues = self._p6(tmp_path, [{"candidateId": "CAND-001", "status": "failing"}])
+        assert [(i["severity"], i["path"]) for i in issues] == [
+            ("error", "findings[0].status")]
+
+    def test_proven_with_a_passing_run_is_clean(self, tmp_path):
+        assert self._p6(tmp_path, [
+            {"candidateId": "CAND-001", "status": "passing"}]) == []
+
+
 def test_no_validation_issue_names_an_absent_artifact(tmp_path):
     """The cheap general guard: an issue whose artifact is not on disk cannot
     be acted on, whatever the check that raised it."""
