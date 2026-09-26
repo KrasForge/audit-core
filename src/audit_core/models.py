@@ -3417,6 +3417,13 @@ class StaticAnalysis(_Artefact):
     #: ``{excluded segment: count}`` behind that tally, so a future analyzer
     #: that reintroduces a leak shows up as a number rather than as silence.
     outOfScopeDropReasons: dict = field(default_factory=dict)
+    #: Jev 3.2: the rule categories the protocol-category Nouls selected, the
+    #: token intersection's selection as ``heuristicValue``, and each bucket's
+    #: decision. Written only when the model ran; pruned while empty. (#3740)
+    ruleCategoryDecision: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _prune_unset(asdict(self), ("ruleCategoryDecision",))  # type: ignore[return-value]
 
 
 # ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
