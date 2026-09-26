@@ -3,5 +3,6 @@
   "trustBoundaries": [],
   "authModel": "",
   "missingAuthFunctions": [],
-  "coverageLimitation": ""
+  "coverageLimitation": "",
+  "jev": {}
 }

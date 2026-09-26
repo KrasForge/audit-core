@@ -19,6 +19,7 @@
     "viaIR": false
   },
   "upgradeModel": "",
+  "upgradeSurface": "",
   "primaryContract": "",
   "ercsDetected": [],
   "assemblyUsed": false,
@@ -44,7 +45,8 @@
     "bulloakMissingBranches": [],
     "formalSpecs": [],
     "testsByFramework": {},
-    "coverageLimitation": ""
+    "coverageLimitation": "",
+    "jev": {}
   },
   "metadataFingerprints": [],
   "selectorFingerprints": [],
@@ -62,5 +64,6 @@
   "complexityMetrics": {},
   "storagePatterns": {},
   "panicCount": 0,
-  "unwrapCount": 0
+  "unwrapCount": 0,
+  "jev": {}
 }

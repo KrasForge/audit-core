@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
+from audit_core.phases.p1_fingerprinting import jev_p1
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
@@ -181,6 +182,28 @@ UPGRADE_PATTERNS = re.compile(
     r"|Initializable|initializer\b|reinitializer|_disableInitializers",
     re.IGNORECASE,
 )
+
+#: The initializer tokens `UPGRADE_PATTERNS` also matches. They name the
+#: storage-init surface, not an upgrade family, so on their own they never make
+#: `upgradeSurface` read `detected` — p0's rule in `scan_upgrade_patterns`.
+_INITIALIZER_TOKEN_RE = re.compile(
+    r"^(?:Initializable|initializer|reinitializer|_disableInitializers)$", re.IGNORECASE)
+
+
+def upgrade_surface(upgrades: list[str], scanned: bool) -> str:
+    """The three-state upgrade claim for the regex tokens, by p0's rules. Pure.
+
+    ``unknown`` when nothing was scanned, ``detected`` when a proxy-family
+    token matched, ``none-found`` otherwise. p1 used to have only
+    ``upgradeModel``, so an empty value there read as "not upgradeable" — the
+    claim p0 stopped making in #3412. (#3823)
+    """
+    if not scanned:
+        return "unknown"
+    if any(not _INITIALIZER_TOKEN_RE.match(t) for t in upgrades):
+        return "detected"
+    return "none-found"
+
 
 # `assembly ("memory-safe") { … }` — the dominant modern (solc >= 0.8.13)
 # spelling — never matched `\bassembly\s*\{`, so an assembly-heavy Solady/OZ
@@ -785,6 +808,16 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
     40 MB tree) — after the caller's own single pass had already read every one of
     those files. (#3195)
     """
+    return _compose_system_class(*_system_class_parts(seen_tokens))
+
+
+def _system_class_parts(seen_tokens: set[str]) -> tuple[str, list[str]]:
+    """``(primary class, mix-ins)`` the keyword rules read from *seen_tokens*. Pure.
+
+    Split out of ``_derive_system_class`` so the typed-model answer (#3827) can
+    replace either half and keep the other, and so the keyword answer it sits
+    beside is the same one this module has always produced.
+    """
     def _present(tokens: tuple[str, ...]) -> bool:
         return any(tok in seen_tokens for tok in tokens)
 
@@ -792,6 +825,11 @@ def _derive_system_class(seen_tokens: set[str]) -> str:
         (label for label, toks in _SYSTEM_CLASS_PRIMARY if _present(toks)), "",
     )
     mixins = [label for label, toks in _SYSTEM_CLASS_MIXINS if _present(toks)]
+    return primary, mixins
+
+
+def _compose_system_class(primary: str, mixins: list[str]) -> str:
+    """The ``compositionModel`` string for a primary class and its mix-ins. Pure."""
     if primary and mixins:
         return f"{primary} ({', '.join(mixins)})"
     return primary or ", ".join(mixins)
@@ -859,6 +897,20 @@ _PROFILE_TO_BUCKET: dict[str, str] = {
 }
 
 
+def _p0_expected_bucket(repo: Path, output_dir: Path | None) -> tuple[str, str]:
+    """``(p0 protocolType, the p1 bucket meaning the same)``, ``""`` when absent."""
+    base = output_dir.parent if output_dir else repo / "audit-output"
+    profile_path = base / "p0_scoping" / "target-profile.json"
+    if not profile_path.is_file():
+        return "", ""
+    try:
+        profile = json.loads(profile_path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return "", ""
+    declared = str(profile.get("protocolType") or "").strip().lower()
+    return declared, _PROFILE_TO_BUCKET.get(declared, "")
+
+
 def _category_disagreement(
     category: str, repo: Path, output_dir: Path | None,
 ) -> str:
@@ -872,16 +924,7 @@ def _category_disagreement(
     for three phases as ``governance-timelock``. Returns "" when they agree, when
     either side is absent, or when the profile type has no p1 equivalent. (#3311)
     """
-    base = output_dir.parent if output_dir else repo / "audit-output"
-    profile_path = base / "p0_scoping" / "target-profile.json"
-    if not profile_path.is_file():
-        return ""
-    try:
-        profile = json.loads(profile_path.read_text(errors="replace"))
-    except (OSError, ValueError):
-        return ""
-    declared = str(profile.get("protocolType") or "").strip().lower()
-    expected = _PROFILE_TO_BUCKET.get(declared)
+    declared, expected = _p0_expected_bucket(repo, output_dir)
     if not expected:
         return ""
     buckets = {c.strip() for c in category.split(",") if c.strip()}
@@ -1108,6 +1151,27 @@ def run_surface_scan(
             if not any(s in str(f.relative_to(repo)) for s in out_scope)
         ]
 
+    # Typed-model answers (rows 1.1 to 1.5). Off without TYPESAFE_API_KEY, and
+    # every step below checks `js.enabled` first, so a keyless run never builds
+    # a state and its fingerprint is byte-identical. (#3713)
+    js = jev_p1.session(output_dir)
+    jev_notes: list[str] = []
+    bucket_answers: dict = {}
+    if js.enabled and not is_soroban and not in_scope:
+        # An explicit scope.json inScope is ground truth and is never
+        # second-guessed; without one, the shared p0 in-scope answer can promote
+        # a file the path test excluded — the #3499 shape, where every audited
+        # contract lived under `test/`. (#3801)
+        from audit_core.phases.p1_fingerprinting import surface_scan_jev as sj
+
+        (source_files, test_files, dep_files, files_ann,
+         unsettled) = sj.jev_promote_sources(
+            js, repo, out_scope, source_files, test_files, dep_files)
+        if files_ann:
+            fp.jev["scope"] = {"files": files_ann}
+        if note := sj.scope_limitation(unsettled):
+            jev_notes.append(note)
+
     # An empty source set with source files on disk is never a valid result: it
     # means the classifier sorted every one of them into test/dependency, and
     # every metric below is about to be computed over nothing. Say so on the
@@ -1208,6 +1272,8 @@ def run_surface_scan(
         fp.ercsDetected = []  # no ERCs on Stellar
         if upgrades:
             fp.upgradeModel = ", ".join(upgrades)
+        fp.upgradeSurface = (
+            "detected" if upgrades else "none-found" if source_files else "unknown")
         # Soroban p1 signals for the Phase 2 storage-TTL / panic-unwrap-DoS
         # trust boundaries and environment-audit assumptions (#1268). Reuse the
         # shared Soroban Rust scanner over the already scope-filtered files.
@@ -1236,8 +1302,50 @@ def run_surface_scan(
         # in-scope contract by body size: the one a member lookup, a spec module
         # or a two-instance harness most usefully binds to. (#3574)
         fp.primaryContract = primary_name
+        fp.upgradeSurface = upgrade_surface(upgrades, bool(source_files))
+
+        if js.enabled and source_files:
+            from audit_core.phases.p1_fingerprinting import surface_scan_jev as sj
+
+            rels = [str(f.relative_to(repo)).replace("\\", "/") for f in sorted(source_files)]
+            # 1.2: a Noul per bucket (the shared request p2 and p3 also read).
+            cats, fp.jev["category"], bucket_answers = sj.jev_categories(
+                js, repo, rels, categories)
+            fp.category = ", ".join(cats)
+            # 1.3: a Noul per ERC per contract, arbitrating the regex.
+            ercs_j, fp.jev["ercsDetected"], erc_unsettled = sj.jev_ercs(
+                js, repo, source_files, ercs)
+            fp.ercsDetected = ercs_j
+            if note := sj.erc_limitation(erc_unsettled):
+                jev_notes.append(note)
+            # 1.4: p0's per-family answer, in p0's three-state claim shape.
+            model, surface, fp.jev["upgradeModel"] = sj.jev_upgrade(
+                js, repo, source_files, fp.upgradeModel, fp.upgradeSurface, upgrades)
+            fp.jev["upgradeSurface"] = {"value": surface, "heuristicValue": fp.upgradeSurface}
+            fp.upgradeModel, fp.upgradeSurface = model, surface
+            # 1.5: the composition model, fed the 1.2 and 1.3 answers as facts.
+            comp, fp.jev["compositionModel"] = sj.jev_composition(
+                js, repo, rels, sys_tokens, {
+                    "categoryProbabilities": {
+                        b: round(float(a.value), 4) for b, a in bucket_answers.items()},
+                    "ercs": list(fp.ercsDetected),
+                })
+            if comp is not None:
+                fp.compositionModel = comp
 
     _disagreement = _category_disagreement(fp.category, repo, output_dir)
+    if bucket_answers:
+        # 1.2: the bucket answers settle a p0/p1 disagreement only when the
+        # winning bucket clears 0.7; below that both sides stay on the record.
+        from audit_core.phases.p1_fingerprinting import surface_scan_jev as sj
+
+        declared, expected = _p0_expected_bucket(repo, output_dir)
+        _disagreement, dis_ann = sj.resolve_category_disagreement(
+            _disagreement,
+            _category_disagreement(fp.jev["category"]["heuristicValue"], repo, output_dir),
+            declared, expected, fp.category, bucket_answers)
+        if dis_ann:
+            fp.jev["categoryDisagreement"] = dis_ann
     if _disagreement:
         fp.categoryDisagreement = _disagreement
         _log(f"WARNING: {_disagreement}")
@@ -1311,4 +1419,10 @@ def run_surface_scan(
             if metrics:
                 fp.complexityMetrics = metrics
 
+    # What the model could not settle is a limitation of the fields it fed,
+    # recorded beside the path-classifier's own note rather than instead of it.
+    if jev_notes:
+        fp.coverageLimitation = "; ".join(
+            n for n in (fp.coverageLimitation, *jev_notes) if n)
+    js.flush()
     return fp
