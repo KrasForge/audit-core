@@ -585,3 +585,57 @@ def test_vendored_security_no_key_is_not_asked(monkeypatch, tmp_path):
     prov = provenance_check.run_provenance_check(
         tmp_path, {}, output_dir=tmp_path / "out" / "p0_scoping", skip_tools=True)
     _no_jev(prov.to_dict())
+
+
+# ── 0.11: address-kind pre-classification ───────────────────────────────────
+
+
+def _deploy_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    _w(repo, "src/Vault.sol", "contract Vault { function f() external {} }\n")
+    _w(repo, "broadcast/Deploy.s.sol/1/run-latest.json", json.dumps({
+        "chain": 1, "transactions": [
+            {"contractAddress": "0x" + "11" * 20, "contractName": "ERC1967Proxy",
+             "transactionType": "CREATE", "arguments": ["0x" + "22" * 20, "0x"]},
+            {"contractAddress": "0x" + "22" * 20, "contractName": "Vault",
+             "transactionType": "CREATE"},
+        ]}))
+    return repo
+
+
+def test_deployment_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.deployment_enumeration import run_deployment_set
+
+    d = run_deployment_set(_deploy_repo(tmp_path), {},
+                           output_dir=tmp_path / "out" / "p0_scoping").to_dict()
+    _no_jev(d)
+    assert all(": classify (proxy/factory/singleton) via RPC" in u for u in d["unresolved"])
+
+
+def test_deployment_preclassified(tmp_path):
+    from audit_core.phases.p0_scoping.deployment_enumeration import run_deployment_set
+
+    def fn(name, q, state):
+        return "proxy" if "ERC1967Proxy" in _state_text(state) else "singleton"
+
+    with jev.override_transport(StubTransport(fn)):
+        d = run_deployment_set(_deploy_repo(tmp_path), {},
+                               output_dir=tmp_path / "out" / "p0_scoping").to_dict()
+    inst = {i["address"]: i for c in d["chains"] for i in c["instances"]}
+    proxy = inst["0x" + "11" * 20]
+    assert proxy["kind"] == "proxy" and proxy["jev"]["kind"]["preClassification"]
+    assert jev.is_decision_id(proxy["jev"]["kind"]["jevDecisionId"])
+    assert inst["0x" + "22" * 20]["kind"] == "singleton"
+    # The RPC lead is kept, reworded.
+    assert len(d["unresolved"]) == 2
+    assert all("confirm via RPC" in u for u in d["unresolved"])
+    _ids_resolve(tmp_path / "out")
+
+
+def test_measured_kind_wins_over_preclassification():
+    from audit_core.models import ContractInstance
+    from audit_core.phases.p0_scoping.deployment_enumeration import apply_address_kinds
+
+    inst = ContractInstance(address="0x" + "33" * 20, kind="beacon")
+    apply_address_kinds([inst], {id(inst): ("singleton", {"jevDecisionId": "JEV-000000000008"})})
+    assert inst.kind == "beacon" and inst.jev["kind"]["applied"] is False
