@@ -539,3 +539,11 @@ class TestJevLaneBriefing:
             res = run_lane_briefing(repo, known_exploits=exploits, output_dir=out)
         row = res["priorArtAppendix"][0]
         assert row["jev"]["gate"]["applied"] is False
+
+
+def test_4_16_uses_the_real_p2_lane_facts_builder() -> None:
+    """The shared 2.16 builder is merged, so 4.16 is live, not skipped. (#3802, #3912)"""
+    from audit_core.phases.p2_threat_modeling.review_allocation import lane_facts
+    from audit_core.phases.p4_manual_review import lane_briefing_jev as lbj
+
+    assert lbj.shared_lane_facts() is lane_facts
