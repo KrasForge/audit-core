@@ -3204,7 +3204,8 @@ def _cmd_checklist(args: argparse.Namespace) -> None:
         None,
         "fingerprint.json",
     )
-    data = build_checklist(fingerprint, gather_sources(repo))
+    data = build_checklist(fingerprint, gather_sources(repo), repo=repo,
+                           jev_root=output_dir)
     out_path = output_dir / "p2_threat_modeling" / "checklist.json"
     _emit(out_path, data, markdown=getattr(args, "markdown", False))
 

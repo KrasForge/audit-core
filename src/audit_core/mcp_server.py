@@ -2351,7 +2351,7 @@ async def checklist(
 
     r, o = _resolve(repo, output_dir)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    data = build_checklist(fp, gather_sources(r))
+    data = build_checklist(fp, gather_sources(r), repo=r, jev_root=o)
     return await _write_and_return(
         o / "p2_threat_modeling" / "checklist.json", data, ctx)
 

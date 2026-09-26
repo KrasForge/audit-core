@@ -259,12 +259,126 @@ def match_corpus(
 _SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
-def build_checklist(fingerprint: dict, sources: list[tuple[str, str]]) -> dict:
+# -- Jev 2.22: relevance and precondition per (pattern, site) ----------------
+#
+# `_is_relevant` gates a pattern on a category / ERC substring, and every
+# pattern carries `preconditions[]` that nothing ever evaluated, so a pattern
+# that passed the gate matched every site of the right shape. With the key set,
+# each site is asked, for every pattern localised to it, whether the pattern is
+# relevant to this target and whether its preconditions hold in this body.
+# Sites below the threshold move to a low-probability list; nothing is
+# deleted and the pattern text is unchanged. (#3836)
+
+#: P(preconditions hold at this site) at or above which a site stays on the
+#: checklist. A provisional default until measured on bugbench
+#: (docs/jev-integration.md §2.7).
+PRECONDITION_THRESHOLD = 0.5
+
+
+def site_questions(patterns: list[CorpusPattern]) -> dict:
+    """Two Nouls per pattern localised to one site. Reads ``preconditions``."""
+    from audit_core.jev import Noul
+
+    qs: dict = {}
+    for p in patterns:
+        pre = "; ".join(p.preconditions) or f"the code shape '{p.title}' is present"
+        qs[f"relevant:{p.id}"] = Noul(
+            f"Is the historical bug pattern '{p.title}' ({p.category}) relevant to "
+            f"this target, judged from the fingerprint and the contract?")
+        qs[f"precondition:{p.id}"] = Noul(
+            f"Do the preconditions of '{p.title}' hold in this function: {pre}? "
+            f"Answer about this body, not about the pattern in general.")
+    return qs
+
+
+def apply_site_answers(items: list[dict], answers: dict[tuple[str, int], dict]) -> dict:
+    """Fold per-site answers into the checklist items. Pure. (#3836)
+
+    Returns ``{"items": kept, "lowProbability": demoted}``. A site gains
+    ``jevPreconditionProbability`` and its decision id; an item keeps the
+    sites at or above :data:`PRECONDITION_THRESHOLD`, ranked by that
+    probability, and an item with none left moves to ``lowProbability``
+    whole. An item with no site, or no answered site, is untouched.
+    """
+    kept: list[dict] = []
+    low: list[dict] = []
+    for item in items:
+        pid = item["id"]
+        answered = False
+        rel_prov = None
+        for site in item.get("sites") or []:
+            ans = answers.get((site["file"], site["line"])) or {}
+            pre = ans.get(f"precondition:{pid}")
+            rel = ans.get(f"relevant:{pid}")
+            if pre is None:
+                continue
+            answered = True
+            site["jevPreconditionProbability"] = round(float(pre.value), 4)
+            site["jev"] = {"precondition": pre.provenance()}
+            if rel is not None and rel_prov is None:
+                rel_prov = {**rel.provenance(), "heuristicValue": item["reason"] != "smell"}
+        if not answered:
+            kept.append(item)
+            continue
+        sites = item["sites"]
+        above = [s for s in sites if s.get("jevPreconditionProbability", 1.0)
+                 >= PRECONDITION_THRESHOLD]
+        below = [s for s in sites if s not in above]
+        above.sort(key=lambda s: -s.get("jevPreconditionProbability", 1.0))
+        item["sites"] = above
+        if below:
+            item["lowProbabilitySites"] = below
+        item["rank"] = max((s.get("jevPreconditionProbability", 0.0) for s in sites),
+                           default=0.0)
+        if rel_prov:
+            item["jev"] = {"relevant": rel_prov}
+        (kept if above else low).append(item)
+    return {"items": kept, "lowProbability": low}
+
+
+def ask_site_answers(repo: Path, fingerprint: dict, matches: list[CorpusMatch],
+                     jev_root: Path | None) -> dict[tuple[str, int], dict]:
+    """One request per site carrying every pattern localised to it. The shell."""
+    from audit_core import jev
+    from audit_core.jev_state import function_state
+    from audit_core.phases.p2_threat_modeling.jev_support import askable, output_root
+
+    by_site: dict[tuple[str, int], list[CorpusPattern]] = {}
+    for m in matches:
+        for s in m.sites:
+            by_site.setdefault((s.file, s.line), []).append(m.pattern)
+    fp = {k: fingerprint.get(k) for k in ("category", "categories", "protocolType",
+                                          "ercsDetected", "unusualPatterns")
+          if fingerprint.get(k)}
+    keys, items, consumers = [], [], []
+    for (file, line), patterns in by_site.items():
+        state = function_state(repo, file, line, context={
+            "fingerprint": fp,
+            "patterns": [{"id": p.id, "title": p.title, "preconditions": list(p.preconditions)}
+                         for p in patterns]})
+        if not askable(state):
+            continue
+        keys.append((file, line))
+        items.append((state, site_questions(patterns)))
+        consumers.append(f"p2_threat_modeling/checklist.json#sites[{file}:{line}]")
+    if not items:
+        return {}
+    with jev.session(output_root(jev_root), phase="p2") as js:
+        results = js.ask_many(items, consumers=consumers)
+    return {k: r.answers for k, r in zip(keys, results, strict=True) if r.answers}
+
+
+def build_checklist(fingerprint: dict, sources: list[tuple[str, str]], *,
+                    repo: Path | None = None, jev_root: Path | None = None) -> dict:
     """Assemble the ``checklist.json`` artefact for a run.
 
     Matches the corpus against the fingerprint and localises each pattern, then
     emits a checklist ordered by severity (high first) with the specific sites to
     inspect and per-severity counts.
+
+    With *repo* and ``TYPESAFE_API_KEY`` set, each site is asked whether its
+    patterns' preconditions hold there (Jev 2.22). Without the key the
+    artefact is byte-identical to the heuristic one. (#3836)
     """
     matches = match_corpus(fingerprint, sources)
     matches.sort(key=lambda m: (
@@ -288,4 +402,17 @@ def build_checklist(fingerprint: dict, sources: list[tuple[str, str]]) -> dict:
             "reason": m.reason,
             "sites": [s.to_dict() for s in m.sites],
         })
+    if repo is not None and any(m.sites for m in matches):
+        from audit_core import jev
+
+        if jev.enabled():
+            answers = ask_site_answers(Path(repo), fingerprint or {}, matches, jev_root)
+            if answers:
+                split = apply_site_answers(items, answers)
+                items = split["items"]
+                counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+                for it in items:
+                    counts[it["severity"]] = counts.get(it["severity"], 0) + 1
+                return {"items": items, "counts": counts,
+                        "lowProbability": split["lowProbability"]}
     return {"items": items, "counts": counts}
