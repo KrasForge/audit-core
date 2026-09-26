@@ -1078,6 +1078,115 @@ def _enrich_from_graph(transitions_raw: list[dict], ga: dict) -> None:
 # ── Orchestrator ───────────────────────────────────────────────────────────
 
 
+# ── Jev 2.28: the signals this module withholds ─────────────────────────────
+
+#: A signal Noul reads ``true`` at or above this, ``false`` at or below its
+#: complement, ``unknown`` between. Provisional until measured on bugbench
+#: (docs/jev-integration.md §2.7). (#3868)
+SIGNAL_THRESHOLD = 0.7
+
+
+def machine_request(sm: StateMachine, repo: Path) -> tuple[dict, dict, dict]:
+    """``(state, questions, targets)`` for one machine. (#3868)
+
+    *targets* maps a question name to what it is about: ``("terminal",
+    state)``, ``("reversal", transition index)`` or ``("access", index)``.
+    """
+    from audit_core.jev import Noul
+    from audit_core.jev_state import function_state
+
+    order = {m: i for i, m in enumerate(sm.enumMembers)}
+    qs: dict = {}
+    targets: dict = {}
+    for st in sm.terminalStates:
+        qs[f"terminal:{st}"] = Noul(
+            f"Is {sm.enumName}.{st} a terminal state by design (a lifecycle that "
+            f"is meant to end there, like Settled or Closed), rather than a "
+            f"state that should have an exit and is missing one?")
+        targets[f"terminal:{st}"] = ("terminal", st)
+    bodies: dict[str, str] = {}
+    transitions = []
+    for i, t in enumerate(sm.transitions):
+        if t.file and t.line and t.function not in bodies:
+            fs = function_state(repo, t.file, t.line)
+            if not fs.get("skippedReason"):
+                bodies[t.function] = str(fs.get("function") or "")
+        transitions.append({"n": i, "function": t.function, "from": t.fromState or "*",
+                            "to": t.toState, "guard": t.guard or t.modifierGuard})
+        f_idx, t_idx = order.get(t.fromState, -1), order.get(t.toState, -1)
+        if f_idx >= 0 and t_idx >= 0 and t_idx < f_idx:
+            qs[f"reversal:{i}"] = Noul(
+                f"Is transition #{i} ({t.fromState} to {t.toState} in {t.function}) "
+                f"an intended reversal, rather than a way back into an earlier "
+                f"phase that should be closed?")
+            targets[f"reversal:{i}"] = ("reversal", i)
+        if t.kind != "precondition" and t.mutability not in ("view", "pure") \
+                and not _is_deploy_time_function(t.function):
+            qs[f"access:{i}"] = Noul(
+                f"Is transition #{i} ({t.function}) access-controlled: can only a "
+                f"privileged or specific caller make it?")
+            targets[f"access:{i}"] = ("access", i)
+    state = {"enum": {"name": sm.enumName, "members": sm.enumMembers,
+                      "contract": sm.contract, "variable": sm.stateVariable},
+             "transitions": transitions, "functions": bodies}
+    return state, qs, targets
+
+
+def apply_machine_answers(sm: StateMachine, risks: list[StateMachineRisk],
+                          answers: dict | None, targets: dict) -> None:
+    """Land one machine's answers as ``modelSignal`` / ``terminalSignals``. Pure."""
+    if not answers:
+        return
+    from audit_core.phases.p2_threat_modeling.jev_index import tri_state
+
+    def signal(name: str, kind: str) -> dict:
+        a = answers[name]
+        reading = tri_state(a, SIGNAL_THRESHOLD)
+        return {"signal": kind, "probability": round(float(a.value), 4),
+                "reading": reading if isinstance(reading, str) else str(reading).lower(),
+                **a.provenance()}
+
+    terminal: dict = {}
+    for name, (kind, ref) in targets.items():
+        if name not in answers:
+            continue
+        if kind == "terminal":
+            terminal[ref] = signal(name, "terminalByDesign")
+            continue
+        t = sm.transitions[ref]
+        wanted = "backward-transition" if kind == "reversal" else "no-access-control"
+        for r in risks:
+            if (r.category == wanted and r.contract == sm.contract
+                    and r.function == t.function and r.toState == t.toState
+                    and r.modelSignal is None):
+                r.modelSignal = signal(
+                    name, "intendedReversal" if kind == "reversal" else "accessControlled")
+    if terminal:
+        sm.terminalSignals = terminal
+
+
+def ask_machine_signals(machines: list[StateMachine], risks: list[StateMachineRisk],
+                        repo: Path, output_dir: Path | None) -> list[StateMachineRisk]:
+    """One request per machine; risks re-ordered, never removed. The shell. (#3868)"""
+    from audit_core import jev
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
+
+    reqs = [machine_request(sm, repo) for sm in machines]
+    pending = [(sm, r) for sm, r in zip(machines, reqs, strict=True) if r[1]]
+    if not pending:
+        return risks
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many([(r[0], r[1]) for _sm, r in pending], consumers=[
+            f"p2_threat_modeling/state-machine-analysis.json#machines[{sm.contract}.{sm.enumName}]"
+            for sm, _r in pending])
+    for (sm, r), res in zip(pending, results, strict=True):
+        apply_machine_answers(sm, risks, res.answers, r[2])
+    # A benign reading (an intended reversal, a controlled transition) sinks
+    # the risk; everything else keeps its place. Stable, so without an answer
+    # the order is the analyses' own.
+    return sorted(risks, key=lambda r: (r.modelSignal or {}).get("probability", 0.0))
+
+
 def run_state_machine_analysis(
     repo: Path,
     *,
@@ -1182,6 +1291,10 @@ def run_state_machine_analysis(
     risks.extend(_analyze_temporal_ordering(machines, transitions_raw))
     risks.extend(_analyze_cross_contract_coupling(machines, transitions_raw))
     _log(f"identified {len(risks)} risks across 6 analyses")
+    from audit_core import jev
+
+    if risks and jev.enabled():
+        risks = ask_machine_signals(machines, risks, repo, output_dir)
 
     # Mermaid diagrams
     diagrams = [_generate_mermaid(sm) for sm in machines]

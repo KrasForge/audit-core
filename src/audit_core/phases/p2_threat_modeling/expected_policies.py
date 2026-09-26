@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.models import ExpectedPolicies, ExpectedPolicy
 from audit_core.phases.p1_fingerprinting.doc_recon import (
     _collect_docs,
@@ -435,6 +437,190 @@ def _attach_doc_functions(
             p.function = p.candidates[0].rsplit(".", 1)[-1]
 
 
+# ── Jev 2.21: gate, categorise and link doc policies with a typed model ─────
+#
+# Layered on the deterministic pass above, never instead of it. The regex gate
+# rejected the reward-basis sentences it existed to find (#2503), the category
+# is a keyword ladder, and the #3911 function pick is identifier overlap. One
+# request per candidate sentence asks all four questions; each answer replaces
+# the heuristic only above its threshold, with the heuristic kept beside it.
+# A sentence the model rejects is never removed from the catalog: the gate
+# answer admits, it does not delete. (#3832)
+
+#: P(isPolicy) and P(valueAffecting) at or above which a sentence the regex
+#: rejected is admitted. Provisional defaults until measured on bugbench
+#: (docs/jev-integration.md §2.7).
+POLICY_GATE_THRESHOLD = 0.7
+VALUE_AFFECTING_THRESHOLD = 0.6
+#: Confidence the category and function Choices must clear. Provisional (§2.7).
+POLICY_CHOICE_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+#: Candidate sentences asked about per run, and function options per Choice.
+#: Both caps are stated in the notes when they bite, never applied silently.
+MAX_DOC_SENTENCES = 300
+_MAX_FUNCTION_OPTIONS = 254  # + "none" = the Choice's 255-option limit
+_PARAGRAPH_CHARS = 1500
+
+POLICY_CATEGORIES: dict[str, str] = {
+    "reward-basis": "who earns rewards, emissions or yield, and on what basis",
+    "loss-allocation": "who bears a loss, a liquidation, a slash or bad debt",
+    "fee-routing": "where fees go and who collects them",
+    "access-intent": "who may call or change something",
+    "behavioral": "any other rule the code must follow",
+}
+
+
+def _doc_candidates(doc_text: str) -> list[tuple[str, str]]:
+    """``(sentence, paragraph)`` for every sentence the gate could consider. Pure."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for para in re.split(r"\n\s*\n", doc_text):
+        for sent in _split_sentences(para):
+            if len(sent) < 20 or len(sent) > 300 or sent.lower() in seen:
+                continue
+            seen.add(sent.lower())
+            out.append((sent, para.strip()[:_PARAGRAPH_CHARS]))
+    return out
+
+
+def _function_loci(sources: list[tuple[str, str]]) -> dict[str, str]:
+    """``{Contract.function: path:line}`` for every implemented function. Pure."""
+    out: dict[str, str] = {}
+    for path, raw in sources or ():
+        if not isinstance(raw, str):
+            continue
+        decls = [(m.start(), m.group(1), m.group(2))
+                 for m in _CONTRACT_DECL_RE.finditer(raw)]
+        for fm in _FUNC_RE.finditer(raw):
+            owner = next(((kind, name) for pos, kind, name in reversed(decls)
+                          if pos < fm.start()), ("", ""))
+            if owner[0] == "interface":
+                continue
+            label = f"{owner[1]}.{fm.group(1)}" if owner[1] else fm.group(1)
+            out.setdefault(label, f"{path}:{_line_of(raw, fm.start())}")
+    return out
+
+
+def doc_policy_questions(function_labels: list[str]) -> dict:
+    """The four questions asked per candidate sentence. (#3832)"""
+    from audit_core.jev import Choice, Noul
+
+    qs: dict[str, Any] = {
+        "isPolicy": Noul(
+            "Does this sentence state a policy the code must honour: a rule "
+            "about who gets what, who may do what, or how a quantity is "
+            "computed? A bare description of what a function returns is not "
+            "a policy."),
+        "category": Choice("Which kind of policy is it?", POLICY_CATEGORIES),
+        "valueAffecting": Noul(
+            "If the code implemented this rule wrongly, would funds move to "
+            "the wrong party or in the wrong amount?"),
+    }
+    if function_labels:
+        qs["function"] = Choice(
+            "Which in-scope function implements this rule?",
+            {**dict.fromkeys(function_labels[:_MAX_FUNCTION_OPTIONS]),
+             "none": "no listed function implements it"})
+    return qs
+
+
+def apply_doc_policy_answers(
+    doc_policies: list[ExpectedPolicy],
+    candidates: list[tuple[str, str]],
+    answers: list[dict | None],
+    loci: dict[str, str],
+) -> list[ExpectedPolicy]:
+    """Fold the per-sentence answers into the doc policies. Pure. (#3832)
+
+    *answers* is aligned with *candidates*; ``None`` means not answered. A
+    regex-admitted policy keeps its place and gains the model's category and
+    implementing function when they clear the bar; a regex-rejected sentence
+    is admitted when the model calls it a value-affecting policy. The
+    function Choice fills ``function`` / ``locus`` when blank and replaces
+    only the #3911 identifier-overlap guess, never a NatSpec-derived locus.
+    """
+    by_stmt = {p.statement.lower(): p for p in doc_policies}
+    out = list(doc_policies)
+    for (sent, _para), ans in zip(candidates, answers, strict=True):
+        if not ans:
+            continue
+        policy = by_stmt.get(sent.lower())
+        prov: dict[str, Any] = {}
+        gate = ans.get("isPolicy")
+        value = ans.get("valueAffecting")
+        if policy is None:
+            if not (gate is not None and gate.holds(POLICY_GATE_THRESHOLD)
+                    and value is not None and value.holds(VALUE_AFFECTING_THRESHOLD)):
+                continue
+            cat, _ = _categorise(sent)
+            policy = ExpectedPolicy(
+                source="doc", locus="", statement=sent, category=cat,
+                valueAffecting=True,
+                checkHint=(
+                    "locate the code path that implements this documented rule "
+                    "and confirm it matches. Docs can be aspirational, so verify."),
+            )
+            prov["isPolicy"] = {**gate.provenance(), "heuristicValue": False}
+            prov["valueAffecting"] = {**value.provenance(), "heuristicValue": False}
+            out.append(policy)
+        else:
+            if gate is not None:
+                prov["isPolicy"] = {**gate.provenance(), "heuristicValue": True}
+        cat_ans = ans.get("category")
+        if cat_ans is not None:
+            label = cat_ans.label(POLICY_CHOICE_CONFIDENCE)
+            if label in POLICY_CATEGORIES:
+                prov["category"] = {**cat_ans.provenance(),
+                                    "heuristicValue": policy.category}
+                policy.category = label
+        fn_ans = ans.get("function")
+        if fn_ans is not None and policy.source == "doc":
+            label = fn_ans.label(POLICY_CHOICE_CONFIDENCE)
+            if label not in ("unknown", "none"):
+                prov["function"] = {**fn_ans.provenance(),
+                                    "heuristicValue": policy.function}
+                policy.function = label.rsplit(".", 1)[-1]
+                if label not in policy.candidates:
+                    policy.candidates = [label, *policy.candidates]
+                if not policy.locus and label in loci:
+                    policy.locus = loci[label]
+        if prov:
+            policy.jev = {**(policy.jev or {}), **prov}
+    return out
+
+
+def ask_doc_policies(
+    doc_text: str,
+    doc_policies: list[ExpectedPolicy],
+    sources: list[tuple[str, str]],
+    output_dir: Path | None,
+) -> list[ExpectedPolicy]:
+    """Ask the 2.21 questions per candidate sentence. The shell. (#3832)"""
+    from audit_core.phases.p2_threat_modeling.jev_index import output_root
+
+    candidates = _doc_candidates(doc_text)
+    if len(candidates) > MAX_DOC_SENTENCES:
+        _log(f"Jev 2.21: asked about the first {MAX_DOC_SENTENCES} of "
+             f"{len(candidates)} doc sentences")
+        candidates = candidates[:MAX_DOC_SENTENCES]
+    if not candidates:
+        return doc_policies
+    loci = _function_loci(sources)
+    labels = list(loci)
+    by_contract: dict[str, list[str]] = {}
+    for lb in labels[:_MAX_FUNCTION_OPTIONS]:
+        c, _, f = lb.rpartition(".")
+        by_contract.setdefault(c, []).append(f)
+    qs = doc_policy_questions(labels)
+    items = [({"sentence": sent, "paragraph": para, "functions": by_contract}, qs)
+             for sent, para in candidates]
+    consumers = [f"p2_threat_modeling/expected-policies.json#policies[doc:{i}]"
+                 for i in range(len(items))]
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many(items, consumers=consumers)
+    return apply_doc_policy_answers(
+        doc_policies, candidates, [r.answers for r in results], loci)
+
+
 def run_expected_policies(
     repo: Path,
     *,
@@ -464,6 +650,8 @@ def run_expected_policies(
     if doc_text:
         doc_policies = _extract_doc_policies(doc_text)
         _attach_doc_functions(doc_policies, function_index(sources))
+        if jev.enabled():  # Jev 2.21: a separate, key-gated step (#3832)
+            doc_policies = ask_doc_policies(doc_text, doc_policies, sources, output_dir)
         policies.extend(doc_policies)
 
     # Deduplicate on (source, locus, statement); then rank value-affecting first,

@@ -2109,7 +2109,7 @@ async def review_allocation(
         run_review_allocation,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
@@ -2119,7 +2119,7 @@ async def review_allocation(
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
         expected_policies=expected_policies or None,
-        fingerprint=fingerprint or None)
+        fingerprint=fingerprint or None, repo=r, jev_root=o)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)
@@ -2372,7 +2372,7 @@ async def checklist(
 
     r, o = _resolve(repo, output_dir)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
-    data = build_checklist(fp, gather_sources(r))
+    data = build_checklist(fp, gather_sources(r), repo=r, jev_root=o)
     return await _write_and_return(
         o / "p2_threat_modeling" / "checklist.json", data, ctx)
 
@@ -2715,7 +2715,7 @@ async def assumption_liveness_analysis(
         feeAssumptions=_split(fee_assumptions),
         priorPhaseArtifacts=artefacts,
     )
-    result = analyze_assumption_liveness(inp, output_dir=p2)
+    result = analyze_assumption_liveness(inp, output_dir=p2, repo=r)
     return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
 
 
@@ -6372,7 +6372,7 @@ async def prepare_invariant_expressions(
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     target = str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
-        invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        invariants, public_members=list(public_members(r, target)), output_dir=p2, repo=r,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx
@@ -6414,7 +6414,7 @@ async def apply_invariant_expressions(
         return gated
     p2 = o / "p2_threat_modeling"
     invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
-    result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2)
+    result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2, repo=r)
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
     )

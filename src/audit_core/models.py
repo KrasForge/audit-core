@@ -2,7 +2,48 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import copy
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from typing import Any
+
+#: Field metadata marking a field that is written only when a typed-model
+#: (Jev) answer fed it. Such a field defaults to ``None`` and is left OUT of
+#: ``to_dict()`` while it is ``None``: a run without ``TYPESAFE_API_KEY`` must
+#: produce byte-identical artefacts, and an ``"applicability": null`` key is a
+#: different artefact from no key at all ("absent, not zero"). (#3710, #3714)
+_OMIT_UNSET = {"omitWhenUnset": True}
+
+
+def jev_field() -> Any:
+    """A ``None``-defaulted field that ``to_dict()`` omits while unset. (#3714)"""
+    return field(default=None, metadata=_OMIT_UNSET)
+
+
+def _asdict_omitting(obj: Any) -> Any:
+    """``dataclasses.asdict`` that drops unset :func:`jev_field` fields.
+
+    The same walk as the stdlib's ``_asdict_inner`` (namedtuples, list/tuple
+    subclasses, dict keys, ``deepcopy`` at the leaves), so an artefact with no
+    model-fed field serialises exactly as ``asdict`` did.
+    """
+    if is_dataclass(obj) and not isinstance(obj, type):
+        out = {}
+        for f in fields(obj):
+            value = getattr(obj, f.name)
+            if value is None and f.metadata.get("omitWhenUnset"):
+                continue
+            if f.name in JEV_OMIT_WHEN_EMPTY and not value:
+                continue
+            out[f.name] = _asdict_omitting(value)
+        return out
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        return type(obj)(*[_asdict_omitting(v) for v in obj])
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_asdict_omitting(v) for v in obj)
+    if isinstance(obj, dict):
+        return type(obj)((_asdict_omitting(k), _asdict_omitting(v)) for k, v in obj.items())
+    return copy.deepcopy(obj)
+
 
 #: Typed-model (Jev) provenance fields written only when the model actually
 #: answered. A dataclass default is always serialised, so a new ``jev: {}`` on a
@@ -35,7 +76,9 @@ def prune_empty_jev(obj: object) -> object:
 
 def jev_asdict(obj: object) -> dict:
     """``dataclasses.asdict`` for an artefact row, minus empty Jev annotation keys."""
-    out = prune_empty_jev(asdict(obj, dict_factory=_artefact_dict))  # type: ignore[call-overload]
+    # `_asdict_omitting` drops unset `jev_field`s and empty Jev keys on
+    # dataclass fields; the prune reaches plain dicts nested inside them.
+    out = prune_empty_jev(_asdict_omitting(obj))
     assert isinstance(out, dict)
     return out
 
@@ -2503,6 +2546,11 @@ class PrivilegeMatrixEntry:
     canSteal: bool = False
     canFreeze: bool = False
     canBrick: bool = False
+    #: Typed-model provenance per danger flag (``canSteal`` / ``canFreeze`` /
+    #: ``canBrick``): the Noul's probability and decision id, with the keyword
+    #: flag as ``heuristicValue``. The flags above are the Noul read at the
+    #: bench threshold. Absent without Jev. (#3844)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -2523,6 +2571,11 @@ class Hypothesis:
     #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
     #: and then not serialised, unless the model ran. (#3714)
     jev: dict = field(default_factory=dict)
+    #: P(this hypothesis applies to this target), from the typed model. Orders
+    #: the list so the agent opens the applicable ones first; no hypothesis is
+    #: removed for a low value. Absent (not zero) without Jev; its provenance
+    #: is ``jev["applicability"]``. (#3848)
+    applicability: float | None = jev_field()
 
 
 @dataclass
@@ -2795,6 +2848,12 @@ class AllocatedLocus:
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
+    #: Typed-model provenance, present only when Jev answered for this locus:
+    #: ``lanes`` (per-lane decision ids, the substring table's answer as
+    #: ``heuristicValue``), ``lane`` (the primary-lane Choice), ``risk`` and
+    #: ``hours`` (the two Scores, the additive values as ``heuristicValue``).
+    #: Absent, not empty, without ``TYPESAFE_API_KEY``. (#3802, #3810)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -2994,6 +3053,12 @@ class InvariantEntry:
     # every downstream consumer can now tell reconstructed intent from
     # boilerplate. (#3410)
     origin: str = ""
+    #: Typed-model provenance per judgement that fed this entry: ``template``
+    #: (the template-gate Noul, #3815), ``corroborated`` / ``memberReference``
+    #: / ``powerRisk`` (#3821), ``expressionStatesDescription`` (the 2.20
+    #: validator, #3828). Each carries its decision id and the heuristic answer
+    #: as ``heuristicValue``. Absent without Jev.
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -3007,6 +3072,12 @@ class Invariants(_Artefact):
     #: complete set; mythril's target cap already records its own limit this
     #: way. (#3313)
     coverageLimitation: str = ""
+    #: Invariant templates the typed-model gate declined, each with its
+    #: probability and decision id, so the agent can restore one. (#3815)
+    rejectedTemplates: list | None = jev_field()
+    #: The powers the 25-per-actor cap cut when the model's power-risk Score
+    #: ordered them, each with its Score and decision id. (#3821, #3568)
+    cutPowers: list | None = jev_field()
 
 
 # ── invariants-consolidated.json ────────────────────────────────────────────
@@ -3334,6 +3405,10 @@ class ExpectedPolicy:
     #: `review_allocation.policy_targets` could never route one to the
     #: spec-conformance lane. Empty when nothing matched. (#3911)
     candidates: list[str] = field(default_factory=list)
+    #: Typed-model provenance per field it fed (``isPolicy``, ``category``,
+    #: ``valueAffecting``, ``function``), each with its decision id and the
+    #: heuristic answer as ``heuristicValue``. Absent without Jev. (#3832)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -6226,6 +6301,16 @@ class InvariantExpressionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model triage of this task (Jev 2.30, shared with p4 4.21):
+    #: ``single-contract-predicate`` | ``needs-scenario`` | ``not-encodable``
+    #: | ``unknown``, the contract the invariant constrains and that contract's
+    #: members. A pre-score for the agent's pass, never an expression, and a
+    #: ``not-encodable`` label never removes the task. Absent without Jev;
+    #: provenance under ``jev``. (#3876)
+    encodability: str | None = jev_field()
+    contract: str | None = jev_field()
+    members: list | None = jev_field()
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -8475,12 +8560,21 @@ class MessageEdge:
     dstFile: str = ""
     dstLine: int = 0
     payloadShape: str = ""   # best-effort encode/decode signature, or "opaque"
-    # delivery semantics — the attack surface each edge exposes
-    ordered: bool = False           # ordered-nonce delivery enforced
-    replayProtected: bool = False   # nonce/guid dedup present
-    peerAuthenticated: bool = False  # trusted-remote / peer check present
-    failable: bool = True           # message can fail / be retried
+    # delivery semantics — the attack surface each edge exposes. Protocol-wide
+    # booleans from the pass that fired; with Jev set, the per-edge answer
+    # (``True`` / ``False`` / ``"unknown"`` when the model is not confident),
+    # so an unmeasured edge never reads as protected. (#3858)
+    ordered: bool | str = False           # ordered-nonce delivery enforced
+    replayProtected: bool | str = False   # nonce/guid dedup present
+    peerAuthenticated: bool | str = False  # trusted-remote / peer check present
+    failable: bool | str = True           # message can fail / be retried
     notes: str = ""
+    #: The receive-side handler the model paired this send with (Jev 2.26).
+    #: Advisory beside ``dstHandler``, never written over it. (#3858)
+    pairedHandler: str | None = jev_field()
+    #: Provenance per delivery property the model answered, the protocol-wide
+    #: flag kept as ``heuristicValue``. Absent without Jev. (#3858)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -8521,6 +8615,9 @@ class CrossInstanceInvariant:
     coversExamples: list[str] = field(default_factory=list)
     confidence: str = ""     # "" = deterministic template
     tested: bool = False     # is there a harness that checks it?
+    #: Provenance for the ledger / backing names the model chose (Jev 2.27),
+    #: the positional pick kept as ``heuristicValue``. Absent without Jev. (#3862)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -8618,6 +8715,10 @@ class AssumptionLedgerRow:
     status: str = "unverified"  # verified | unverified | contradicted
     source: str = ""
     notes: str = ""
+    #: Per column the typed model classified (Jev 2.29), its decision id and
+    #: the keyword ladder's answer as ``heuristicValue``. Absent without Jev.
+    #: ``status`` is never model-set. (#3871)
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -8761,6 +8862,12 @@ class StateMachineRisk:
     fromState: str = ""
     toState: str = ""
     description: str = ""
+    #: The typed-model answer to the signal this risk's analysis withholds
+    #: (Jev 2.28): ``{signal, probability, reading, jevDecisionId, …}`` where
+    #: ``signal`` is ``intendedReversal`` or ``accessControlled`` and
+    #: ``reading`` is ``true`` / ``false`` / ``unknown``. It orders the risks
+    #: and never removes one. Absent without Jev. (#3868)
+    modelSignal: dict | None = jev_field()
 
 
 @dataclass
@@ -8785,6 +8892,11 @@ class StateMachine:
     #: Detecting a lifecycle and not emitting it as a machine is equivalent to
     #: not detecting it. (#3411)
     shape: str = ""
+    #: Per dead-end state, the typed-model answer to "is this a terminal state
+    #: by design?" (Jev 2.28, read by p4 4.11): probability, three-state
+    #: ``reading`` and decision id. The signal #2549 withholds. Absent without
+    #: Jev. (#3868)
+    terminalSignals: dict | None = jev_field()
 
 
 @dataclass
