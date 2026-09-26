@@ -251,6 +251,30 @@ def _line_of(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+@dataclass(frozen=True, slots=True)
+class FactCandidate:
+    """A structural fact the extractor considered, with its hint-word verdict.
+
+    ``heuristic`` is whether the extractor's own rule emits it. The candidates
+    it rejects are kept (today only the external calls whose receiver the hint
+    words did not read as caller-chosen) so a typed model can be asked about
+    them too; ``function`` / ``functionLine`` name the function the fact is
+    about, or are blank for a declaration-level fact. (#3910)
+    """
+
+    fields: tuple[tuple[str, object], ...]
+    heuristic: bool = True
+    function: str = ""
+    functionLine: int = 0
+
+    @property
+    def kind(self) -> str:
+        return str(dict(self.fields).get("kind") or "")
+
+    def fact(self, fid: str) -> StructuralFact:
+        return StructuralFact(id=fid, **dict(self.fields))  # type: ignore[arg-type]
+
+
 def extract_structural_facts(
     sources: list[tuple[str, str]],
 ) -> list[StructuralFact]:
@@ -262,13 +286,25 @@ def extract_structural_facts(
     """
     facts: list[StructuralFact] = []
     counter = 0
+    for cand in fact_candidates(sources):
+        if cand.heuristic:
+            counter += 1
+            facts.append(cand.fact(f"SF-{counter:03d}"))
+    return _cap_by_kind(facts)
 
-    def add(**kw: object) -> None:
-        nonlocal counter
-        counter += 1
-        facts.append(StructuralFact(id=f"SF-{counter:03d}", **kw))  # type: ignore[arg-type]
+
+def fact_candidates(sources: list[tuple[str, str]]) -> list[FactCandidate]:
+    """Every fact the extractor considered, emitted or not, in order. Pure."""
+    cands: list[FactCandidate] = []
+    fn_ctx: tuple[str, int] = ("", 0)
+
+    def add(*, heuristic: bool = True, **kw: object) -> None:
+        cands.append(FactCandidate(
+            fields=tuple(kw.items()), heuristic=heuristic,
+            function=fn_ctx[0], functionLine=fn_ctx[1]))
 
     for rel, raw in sources:
+        fn_ctx = ("", 0)
         text = _blank_comments(raw)
         aa_file = bool(_AA_SCOPE.search(text))
         fixed_addresses = _fixed_address_names(text)
@@ -296,6 +332,7 @@ def extract_structural_facts(
             fname, params, quals = fm.group(1), fm.group(2), fm.group(3)
             body, _end = _brace_block(text, fm.end() - 1)
             fline = _line_of(text, fm.start())
+            fn_ctx = (fname, fline)
             external = bool(re.search(r"\b(external|public)\b", quals))
 
             # 1. Caller-growable collection: an external path pushes onto a
@@ -355,10 +392,12 @@ def extract_structural_facts(
                 receiver = (em.group(1) or em.group(2) or em.group(3) or "").lower()
                 controlled = _receiver_is_caller_chosen(
                     receiver, param_names, fixed_addresses)
-                if not controlled:
-                    continue
+                # A rejected receiver is still a candidate: the hint words are
+                # what put 13 false facts in one class (#3755), so a typed model
+                # asked about every call may emit one they missed. (#3910)
                 in_try = bool(_TRY.search(body))
                 add(
+                    heuristic=controlled,
                     kind="attacker-controlled-call", file=rel, line=fline,
                     subject=f"{fname}() calls {em.group(1) or em.group(2) or em.group(3)}",
                     detail=(
@@ -440,7 +479,7 @@ def extract_structural_facts(
                         fragment=_fragment(f"{led}[...] updated in {fname}()"),
                     )
 
-    return _cap_by_kind(facts)
+    return cands
 
 
 def _cap_by_kind(facts: list[StructuralFact]) -> list[StructuralFact]:
@@ -833,6 +872,17 @@ def build_briefing(
     #: How many in-scope sources the structural walk actually read. `None` when
     #: the caller did not measure it. (#3525)
     sourcesRead: int | None = None,
+    #: Typed-model answers, from `lane_briefing_jev.run_model_passes`. Each is
+    #: `None` without `TYPESAFE_API_KEY`, and then nothing below changes:
+    #: `lane_routing` (4.16) maps a `file:line` locus to the lanes the shared
+    #: 2.16 answer chose; `lead_order` (4.17) is the per-lane read order;
+    #: `exploit_gate` (4.17) decides a known-exploit match into a lane;
+    #: `fact_jev` (4.15) is the provenance of each model-judged fact.
+    #: (#3910, #3912, #3914)
+    lane_routing: dict | None = None,
+    lead_order: dict | None = None,
+    exploit_gate: dict | None = None,
+    fact_jev: dict | None = None,
 ) -> dict:
     """The whole ``lane-briefing.json`` payload. Pure.
 
@@ -868,7 +918,7 @@ def build_briefing(
     vmdiff_leads = vm_semantic_diff_leads(vm_semantic_diff)
     zk_leads = zk_provenance_leads(zk_provenance)
     mono_leads = monotonicity_leads(monotonicity)
-    prior_leads, prior_appendix = known_exploit_leads(known_exploits)
+    prior_leads, prior_appendix = known_exploit_leads(known_exploits, gate=exploit_gate)
     # The prior audit's own FIXED findings, re-opened as "did the fix reach
     # every site". Routed like any other lead, so a lane cannot tell where it
     # came from. (#3493)
@@ -894,12 +944,29 @@ def build_briefing(
         *prior_leads,
         *priorfix_leads,
     ]
+    if lane_routing:
+        # 4.16: the table-routed leads go to the lane the shared 2.16 answer
+        # chose for their locus, and a fact whose table never reaches that
+        # lane gets a lead there too. (#3912)
+        from audit_core.phases.p4_manual_review.lane_briefing_jev import (
+            reroute_leads,
+            routed_fact_leads,
+        )
+
+        wired = reroute_leads(wired, lane_routing)
+        wired += routed_fact_leads(facts, lane_routing, ROUTES)
 
     by_lane = {entry["lane"]: entry for entry in lanes}
     for lead in wired:
         lane = lead.pop("lane")
         entry = by_lane.setdefault(lane, {"lane": lane, "leadCount": 0, "leads": []})
         entry["leads"].append(lead)
+    if lead_order:
+        # 4.17: each lane's read order from its Score. Ordering only. (#3914)
+        from audit_core.phases.p4_manual_review.lane_briefing_jev import order_lane
+
+        for lane, entry in by_lane.items():
+            entry["leads"] = order_lane(entry["leads"], lane, lead_order)
     for entry in by_lane.values():
         entry["leadCount"] = len(entry["leads"])
         entry["reason"] = ""
@@ -1047,7 +1114,11 @@ def build_briefing(
         )
     return {
         "protocolModel": protocol_model,
-        "structuralFacts": [asdict(f) for f in facts],
+        "structuralFacts": [
+            {**asdict(f), "jev": fact_jev[f.id]} if fact_jev and f.id in fact_jev
+            else asdict(f)
+            for f in facts
+        ],
         "laneBriefings": lanes,
         # Low-confidence prior art, kept out of the lanes so it cannot crowd the
         # briefing, but not discarded. (#3318)
@@ -1158,23 +1229,38 @@ def run_lane_briefing(
         fingerprint=fingerprint, actors=actors, value_flow=value_flow,
         policies=policies, recon=recon,
     )
-    result = build_briefing(
-        facts, model,
-        surface_sweep=surface_sweep, async_composition=async_composition,
-        known_exploits=known_exploits, adversary=adversary, taint=taint,
-        privilege=privilege, allocation=allocation,
-        read_only_reentrancy=read_only_reentrancy,
-        policies=policies, recon=recon,
-        message_lifecycle=message_lifecycle, oapp_misuse=oapp_misuse,
-        config_interactions=config_interactions,
-        lifecycle_review=lifecycle_review,
-        value_flow_completeness=value_flow_completeness,
-        vm_semantic_diff=vm_semantic_diff,
-        scope=scope,
-        zk_provenance=zk_provenance,
-        monotonicity=monotonicity,
-        sourcesRead=len(sources),
-    )
+    def build(facts_: list[StructuralFact], **jev_inputs: object) -> dict:
+        return build_briefing(
+            facts_, model,
+            surface_sweep=surface_sweep, async_composition=async_composition,
+            known_exploits=known_exploits, adversary=adversary, taint=taint,
+            privilege=privilege, allocation=allocation,
+            read_only_reentrancy=read_only_reentrancy,
+            policies=policies, recon=recon,
+            message_lifecycle=message_lifecycle, oapp_misuse=oapp_misuse,
+            config_interactions=config_interactions,
+            lifecycle_review=lifecycle_review,
+            value_flow_completeness=value_flow_completeness,
+            vm_semantic_diff=vm_semantic_diff,
+            scope=scope,
+            zk_provenance=zk_provenance,
+            monotonicity=monotonicity,
+            sourcesRead=len(sources),
+            **jev_inputs,  # type: ignore[arg-type]
+        )
+
+    from audit_core import jev
+
+    if output_dir is not None and jev.enabled():
+        # The typed-model passes (4.15 facts, 4.16 lane routing, 4.17 read
+        # order and gate). Off without TYPESAFE_API_KEY. (#3910, #3912, #3914)
+        from audit_core.phases.p4_manual_review.lane_briefing_jev import run_model_passes
+
+        result = run_model_passes(
+            Path(repo), sources, output_dir, build, fingerprint=fingerprint,
+            policies=policies, known_exploits=known_exploits)
+    else:
+        result = build(facts)
     _log(
         f"{result['summary']['factCount']} structural fact(s) produced "
         f"{result['summary']['leadCount']} lead(s) across "
@@ -1661,7 +1747,9 @@ def async_boundary_leads(async_composition: dict | None) -> list[dict]:
     return out
 
 
-def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
+def known_exploit_leads(
+    matches: dict | None, *, gate: dict | None = None,
+) -> tuple[list[dict], list[dict]]:
     """High-confidence prior art as leads; the rest as an appendix. (#3318)
 
     A match is a *prior* — "this target resembles a protocol that was drained
@@ -1670,10 +1758,15 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
 
     Confidence gates it, or every bridge is told it looks like Nomad and the
     briefing fills with noise. Returns ``(leads, appendix)``.
+
+    *gate* (Jev 4.17) maps a match's id (``#<index>`` when it has none) to a
+    typed "worth the lane's pass?" answer. A decided answer replaces the
+    confidence gate either way, with the gate's verdict kept beside it as
+    ``heuristicValue``; an undecided one leaves the gate standing. (#3914)
     """
     leads: list[dict] = []
     appendix: list[dict] = []
-    for m in _as_rows(matches, "matches"):
+    for i, m in enumerate(_as_rows(matches, "matches")):
         confidence = str(m.get("confidence") or "").strip().lower()
         name = str(m.get("exploitName") or "")
         bug_class = str(m.get("bugClass") or "")
@@ -1684,7 +1777,17 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
             "confidence": confidence,
             "reference": str(m.get("reference") or ""),
         }
-        if confidence != "high":
+        admit = confidence == "high"
+        g = (gate or {}).get(str(m.get("matchId") or f"#{i}"))
+        jev_rec: dict = {}
+        if g is not None:
+            decided = g.get("decided")
+            jev_rec = {"gate": {**g.get("provenance", {}), "value": decided,
+                                "applied": decided is not None, "heuristicValue": admit}}
+            if decided is not None:
+                admit = bool(decided)
+            row["jev"] = jev_rec
+        if not admit:
             appendix.append(row)
             continue
         lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
@@ -1711,6 +1814,7 @@ def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
                 "detail": str(m.get("matchedDetail") or ""),
                 "fragment": str(m.get("reference") or ""),
             }],
+            **({"jev": jev_rec} if jev_rec else {}),
         })
     return leads, appendix
 
