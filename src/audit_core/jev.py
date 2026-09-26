@@ -390,9 +390,16 @@ def request_digest(state: Any, questions: Sequence[tuple[str, dict]], model: str
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def decision_id(digest: str, name: str, consumer: str) -> str:
-    """Stable per (request, question, consumer): re-running a phase upserts."""
-    h = hashlib.sha256(f"{digest}\x00{name}\x00{consumer}".encode("utf-8")).hexdigest()
+def decision_id(digest: str, name: str) -> str:
+    """Stable per (request, question).
+
+    Not per consumer: a shared answer — the p0 in-scope Noul that p1 and p3
+    also read — is ONE decision with several consumers, which is how the
+    issues state it ("one decision id, three consumers"). A second consumer
+    re-asking the identical request hits the cache and gets the same id; the
+    record accumulates it under ``consumers``. Re-running a phase upserts.
+    """
+    h = hashlib.sha256(f"{digest}\x00{name}".encode("utf-8")).hexdigest()
     return f"{DECISION_ID_PREFIX}{h[:12]}"
 
 
@@ -445,7 +452,7 @@ def enabled() -> bool:
 def _parse(name: str, q: Question, raw: dict, *, model_version: str, digest: str,
            consumer: str, cached: bool) -> JevAnswer:
     prim = _primitive(q)
-    did = decision_id(digest, name, consumer)
+    did = decision_id(digest, name)
     if prim == "noul":
         p = float(raw.get("noul", 0.5))
         return JevAnswer(name, prim, p, p, {}, None, model_version, digest, did, cached)
@@ -615,6 +622,7 @@ class JevSession:
             "modelVersion": ans.modelVersion,
             "stateDigest": ans.stateDigest,
             "consumer": consumer,
+            "consumers": [consumer] if consumer else [],
             "phase": self.phase,
             "cached": ans.cached,
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -628,7 +636,10 @@ class JevSession:
         with self._lock:
             for rec in self._decisions:
                 if rec["id"] == did:
-                    rec["consumer"] = consumer
+                    if not rec["consumer"]:
+                        rec["consumer"] = consumer
+                    if consumer and consumer not in rec["consumers"]:
+                        rec["consumers"].append(consumer)
 
     @property
     def decisions(self) -> list[dict]:
@@ -694,9 +705,16 @@ def record_decisions(output_dir: Path | str, records: Sequence[dict]) -> Path:
             if rid in index:
                 prev = existing[index[rid]]
                 merged = {**prev, **rec}
-                # A consumer named earlier is not erased by a re-ask that did not name one.
-                if not rec.get("consumer") and prev.get("consumer"):
-                    merged["consumer"] = prev["consumer"]
+                # The first consumer stays `consumer`; every consumer, across
+                # phases, accumulates in `consumers`. A re-ask that named none
+                # erases nothing.
+                merged["consumer"] = prev.get("consumer") or rec.get("consumer") or ""
+                seen = [c for c in (prev.get("consumers") or []) if c]
+                for c in [*(rec.get("consumers") or []), rec.get("consumer") or ""]:
+                    if c and c not in seen:
+                        seen.append(c)
+                merged["consumers"] = seen
+                merged["phase"] = prev.get("phase") or rec.get("phase") or ""
                 existing[index[rid]] = merged
             else:
                 index[rid] = len(existing)

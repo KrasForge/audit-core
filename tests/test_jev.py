@@ -155,6 +155,19 @@ def test_decisions_round_trip_and_two_phases_append(tmp_path):
         assert key in model.decisions[0].to_dict()
 
 
+def test_shared_answer_is_one_decision_many_consumers(tmp_path):
+    stub = StubTransport(lambda n, q, s: 0.7)
+    with jev.override_transport(stub):
+        with jev.session(tmp_path, phase="p0") as s0:
+            a0 = s0.ask("file", {"in": Noul("?")}, consumer="p0_scoping/scope.json#x").answers["in"]
+        with jev.session(tmp_path, phase="p1") as s1:
+            a1 = s1.ask("file", {"in": Noul("?")}, consumer="p1_fingerprinting/f.json#y").answers["in"]
+    assert a0.decisionId == a1.decisionId and len(stub.calls) == 1
+    (rec,) = jev.load_decisions(tmp_path)
+    assert rec["consumer"] == "p0_scoping/scope.json#x" and rec["phase"] == "p0"
+    assert rec["consumers"] == ["p0_scoping/scope.json#x", "p1_fingerprinting/f.json#y"]
+
+
 def test_rerun_upserts_by_id(tmp_path):
     stub = StubTransport(lambda n, q, s: 0.7)
     with jev.override_transport(stub):
@@ -279,3 +292,41 @@ def test_p8_coverage_note_once(tmp_path):
     assert sum("Jev" in n for n in once) == 1
     twice = run().meta.coverageLimitations
     assert sum("Jev" in n for n in twice) == 1
+
+
+def test_shared_question_library_builds(tmp_path):
+    from audit_core import jev_questions as jq
+
+    (tmp_path / "A.sol").write_text("contract A { uint x; function f() external { x = 1; } }")
+    for state, qs in (
+        jq.in_scope_file_request(tmp_path, "A.sol"),
+        jq.upgrade_family_request(tmp_path, "A.sol"),
+        jq.protocol_type_request(tmp_path, ["A.sol"]),
+        jq.protocol_category_request(tmp_path, ["A.sol"]),
+        jq.access_request(tmp_path, "A.sol", "f"),
+        jq.mev_request(tmp_path, "A.sol", "f"),
+        jq.review_lane_request(tmp_path, "A.sol", "f"),
+        jq.invariant_encodability_request({"id": "I-1", "description": "x"},
+                                          [{"contract": "A", "members": ["x"]}]),
+        jq.guard_closes_finding_request({"id": "G"}, {"id": "F", "title": "t"}),
+        jq.operational_control_request(tmp_path, "A.sol"),
+    ):
+        assert "skippedReason" not in state and qs
+        for q in qs.values():
+            q.wire()
+
+
+def test_shared_request_is_one_decision_across_phases(tmp_path):
+    from audit_core import jev_questions as jq
+
+    (tmp_path / "A.sol").write_text("contract A {}")
+    stub = StubTransport(lambda n, q, s: 0.9)
+    with jev.override_transport(stub):
+        ids = []
+        for phase in ("p0", "p1", "p3"):
+            with jev.session(tmp_path / "out", phase=phase) as s:
+                st, qs = jq.in_scope_file_request(tmp_path, "A.sol")
+                ids.append(s.ask(st, qs, consumer=f"{phase}#x").answers["inScope"].decisionId)
+    assert len(set(ids)) == 1 and len(stub.calls) == 1
+    (rec,) = jev.load_decisions(tmp_path / "out")
+    assert len(rec["consumers"]) == 3

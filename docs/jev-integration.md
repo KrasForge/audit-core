@@ -536,7 +536,14 @@ tests in `tests/test_jev.py` are the reference shape.
    `jevProbability`, `jevConfidence`) beside the value it fed. A model answer
    never sets `status`, `verified`, `poc.verified`, `matchesRiskCluster` or
    `recordKind`, and never overwrites an auditor's or the agent's value.
-5. **Test with a stub**: `with jev.override_transport(jev.StubTransport(fn)):`
+5. **Shared questions come from `audit_core/jev_questions.py`.** When a row says
+   "shares X" (0.2/1.1/3.3 in-scope, 0.1/1.4 upgrade families, 0.7/2.8 protocol
+   type, 1.2/2.8/3.2 categories, 1.8/4.2 access, 1.10/4.6 MEV, 2.16/4.16 lanes,
+   2.30/4.21 encodability, 2.12/9.14 guard closes finding, 9.4/10.5 emergency
+   stop), build the request with that module's `*_request` function. Identical
+   state and questions are what make it one cached decision with several
+   `consumers`; a locally re-worded copy forks it into two that can disagree.
+6. **Test with a stub**: `with jev.override_transport(jev.StubTransport(fn)):`
    runs the consumer with a fake key and deterministic answers; assert both the
    answered path and the unchanged no-key path.
 

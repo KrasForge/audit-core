@@ -73,6 +73,9 @@ class JevDecision(_Artefact):
     #: The artifact path and field the answer fed, e.g.
     #: `p3_automated_triage/triage.json#suspicious[3].llmReasoning`.
     consumer: str = ""
+    #: Every artifact field this one answer fed, across phases (a shared
+    #: answer is one decision with several consumers).
+    consumers: list[str] = field(default_factory=list)
     phase: str = ""
     cached: bool = False
     at: str = ""
