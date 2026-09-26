@@ -11,7 +11,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.jev import JevAnswer, Noul, Question
 from audit_core.models import BugClass, RiskCluster, ThreatModel
+from audit_core.phases.p2_threat_modeling.jev_support import (
+    P2_NOUL_THRESHOLD,
+    bodies,
+    boundary_pairs,
+    boundary_record,
+    merge_suppressed,
+    session,
+    stamp,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "2.1.2"
@@ -543,6 +553,87 @@ def _match_boundary_to_patterns(
     return matches
 
 
+# ── 2.3: risk clusters with defence polarity, from the code (#3743) ─────────
+
+
+def pattern_questions() -> dict[str, Question]:
+    """One Noul per risk pattern, phrased as the defence being ABSENT.
+
+    The substring match cannot tell "nonReentrant" from "no reentrancy
+    guard": both contain the word, and masking the defence names (#2532)
+    only works for the phrases it lists. The question is about the code the
+    boundary's functions contain, so a present guard answers "no".
+    """
+    return {
+        f"p{i}": Noul(
+            f"Does this trust boundary LACK the defence against '{cluster}' "
+            f"({desc})? Judge from the function bodies that cross it: if the code "
+            f"already guards against it, the answer is no. A comment or a name "
+            f"that mentions the defence is not the defence.",
+            true="The defence is absent or broken, so the risk is open here.",
+            false="The code guards against it, or the risk does not arise here.",
+        )
+        for i, (_kw, cluster, desc, _bug) in enumerate(_BOUNDARY_RISK_PATTERNS)
+    }
+
+
+def boundary_state(repo: Path | None, boundary: dict, actors: dict | None) -> dict:
+    """The boundary record plus the bodies of the functions that cross it."""
+    return {"boundary": boundary_record(boundary),
+            "crossingFunctions": bodies(repo, boundary_pairs(boundary, actors))}
+
+
+def _model_matches(
+    boundary: dict | str,
+    answers: dict[str, JevAnswer],
+    rejected: list[dict] | None = None,
+) -> list[tuple[str, str, str, dict]]:
+    """The patterns the model holds open, most probable first. Pure.
+
+    The substring hit is kept as ``heuristicValue`` on each cluster, and a
+    substring hit the model puts below the threshold is appended to
+    *rejected* with its probability rather than lost.
+    """
+    heuristic = {c for c, _d, _b in _match_boundary_to_patterns(boundary)}
+    b_name = boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
+    ranked: list[tuple[float, int, tuple[str, str, str, dict]]] = []
+    for i, (_kw, cluster, desc, bug) in enumerate(_BOUNDARY_RISK_PATTERNS):
+        ans = answers.get(f"p{i}")
+        if ans is None:
+            if cluster in heuristic:
+                ranked.append((-1.0, i, (cluster, desc, bug, {})))
+            continue
+        if ans.holds(P2_NOUL_THRESHOLD):
+            ranked.append((float(ans.value), i, (
+                cluster, desc, bug, {"match": stamp(ans, cluster in heuristic)})))
+        elif cluster in heuristic and rejected is not None:
+            rejected.append({"boundary": b_name, "cluster": cluster,
+                             **stamp(ans, True)})
+    ranked.sort(key=lambda r: (-r[0], r[1]))
+    return [r[2] for r in ranked]
+
+
+def _ask_patterns(
+    repo: Path | None, boundaries: list, actors: dict | None, output_dir: Path | None,
+) -> dict[int, dict[str, JevAnswer]]:
+    """One request per boundary carrying every pattern Noul. The shell."""
+    out: dict[int, dict[str, JevAnswer]] = {}
+    with session(output_dir) as js:
+        if not js.enabled:
+            return out
+        items = [(i, b) for i, b in enumerate(boundaries) if isinstance(b, dict)]
+        qs = pattern_questions()
+        results = js.ask_many(
+            [(boundary_state(repo, b, actors), qs) for _, b in items],
+            consumers=[f"p2_threat_modeling/threat-model.json#riskClusters"
+                       f"[boundary={b.get('name', '')}]" for _, b in items],
+        )
+        for (i, _), res in zip(items, results, strict=True):
+            if res.answers:
+                out[i] = res.answers
+    return out
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_boundary_analysis(
@@ -573,11 +664,18 @@ def run_boundary_analysis(
     # (mirrors threat_tooling.run_stride_matrix, which uses a set). (#1828)
     bug_class_boundaries: dict[str, set[str]] = {}
 
+    pattern_answers = _ask_patterns(repo, boundaries, actors, output_dir)
+    rejected: list[dict] = []
+
     # Analyse each boundary
-    for boundary in boundaries:
+    for b_idx, boundary in enumerate(boundaries):
         b_name = boundary.get("name", "") if isinstance(boundary, dict) else str(boundary)
-        matches = _match_boundary_to_patterns(boundary)
-        for cluster_name, desc, bug_class in matches:
+        answers = pattern_answers.get(b_idx)
+        if answers:
+            matches = _model_matches(boundary, answers, rejected)
+        else:
+            matches = [(c, d, b, {}) for c, d, b in _match_boundary_to_patterns(boundary)]
+        for cluster_name, desc, bug_class, jev_stamp in matches:
             # SWC classification
             swc = _classify_swc(bug_class)
             swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
@@ -587,6 +685,7 @@ def run_boundary_analysis(
                 description=f"{desc}{swc_note}",
                 risks=[cluster_name],
                 relatedBoundaries=[b_name],
+                jev=jev_stamp,
             ))
             bug_class_boundaries.setdefault(bug_class, set()).add(b_name)
 
@@ -651,6 +750,7 @@ def run_boundary_analysis(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+    result.jevSuppressed = merge_suppressed(existing_tm, "riskClusters", rejected)
 
     lines = [
         "=== Phase 2.1.2: Boundary Analysis ===",

@@ -1932,8 +1932,9 @@ async def trust_boundaries(
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     env = _upstream(o, "p1_fingerprinting", "environment.json")
+    vf = _upstream(o, "p1_fingerprinting", "value-flow.json")
     result = run_trust_boundaries(
-        r, actors, fp, atk, tm, environment=env, output_dir=p2,
+        r, actors, fp, atk, tm, environment=env, output_dir=p2, value_flow=vf,
     )
     out = tm.copy()
     out.update(result.to_dict())
@@ -2034,7 +2035,15 @@ async def mitigation_cutset(
     _, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     scenarios = _upstream(o, "p2_threat_modeling", "attack-scenarios.json")
-    result = run_mitigation_cutset(scenarios or None)
+    # With no TYPESAFE_API_KEY the finding set is never read. (#3782)
+    result = run_mitigation_cutset(
+        scenarios or None,
+        findings=_upstream(o, "p6_exploit_development", "validated-findings.json") or None,
+        scope=_upstream(o, "p0_scoping", "scope.json"),
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        target_profile=_upstream(o, "p0_scoping", "target-profile.json"),
+        audit_root=o,
+    )
     return await _write_and_return(
         p2 / "mitigation-cutset.json",
         _stamped("mitigation_cutset", o, result.to_dict()), ctx)
@@ -2127,7 +2136,11 @@ async def threat_tooling(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_threat_tooling(r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp)
+    result = run_threat_tooling(
+        r, scope, tm, output_dir=p2, skip_tools=skip_tools, fingerprint=fp,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json"),
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json"),
+    )
     out = tm.copy()
     out.update(result.to_dict())
     return await _write_and_return(p2 / "threat-model.json", out, ctx)

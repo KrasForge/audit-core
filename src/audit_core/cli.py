@@ -2959,9 +2959,13 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
         None, fp_dir / "environment.json", None, "environment.json",
     )
 
+    value_flow = _load_json(
+        None, fp_dir / "value-flow.json", None, "value-flow.json",
+    )
+
     result = run_trust_boundaries(
         repo, actors, fingerprint, attack_surface, existing_tm,
-        environment=environment, output_dir=tm_dir,
+        environment=environment, output_dir=tm_dir, value_flow=value_flow,
     )
 
     tm_path = tm_dir / "threat-model.json"
@@ -3003,7 +3007,19 @@ def _cmd_mitigation_cutset(args: argparse.Namespace) -> None:
         args.attack_scenarios, tm_dir / "attack-scenarios.json", None,
         "attack-scenarios.json",
     )
-    result = run_mitigation_cutset(scenarios or None)
+    # The finding set, when one exists yet, is what 2.12 asks each guard
+    # against; with no TYPESAFE_API_KEY it is never read. (#3782)
+    result = run_mitigation_cutset(
+        scenarios or None,
+        findings=_load_json(None, output_dir / "p6_exploit_development" / "validated-findings.json",
+                            None, "validated-findings.json") or None,
+        scope=_load_json(None, output_dir / "p0_scoping" / "scope.json", None, "scope.json"),
+        fingerprint=_load_json(None, output_dir / "p1_fingerprinting" / "fingerprint.json",
+                               None, "fingerprint.json"),
+        target_profile=_load_json(None, output_dir / "p0_scoping" / "target-profile.json",
+                                  None, "target-profile.json"),
+        audit_root=output_dir,
+    )
     _emit(tm_dir / "mitigation-cutset.json",
           _stamped("mitigation_cutset", output_dir, result.to_dict()),
           markdown=getattr(args, "markdown", False))
@@ -3179,6 +3195,8 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
         fingerprint=fingerprint,
+        actors=_load_json(None, fp_dir / "actors.json", None, "actors.json"),
+        value_flow=_load_json(None, fp_dir / "value-flow.json", None, "value-flow.json"),
     )
 
     tm_path = tm_dir / "threat-model.json"

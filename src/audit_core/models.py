@@ -4,12 +4,25 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+#: Typed-model (Jev) provenance fields that are written only when the model
+#: actually answered. A dataclass default is always serialised, so a new
+#: ``jev: {}`` on a Phase-2 record would have changed every artifact of a run
+#: with no ``TYPESAFE_API_KEY``, and the rule is that such a run is
+#: byte-identical to one before the model existed (docs/jev-integration.md §2).
+#: Dropping these keys while empty keeps that rule without a per-class
+#: ``to_dict``; a record the model did answer still carries them. (#3714)
+JEV_OMIT_WHEN_EMPTY: frozenset[str] = frozenset({"jev", "jevSuppressed", "guardJoins"})
+
+
+def _artefact_dict(pairs: list[tuple[str, object]]) -> dict:
+    return {k: v for k, v in pairs if not (k in JEV_OMIT_WHEN_EMPTY and not v)}
+
 
 class _Artefact:
     """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
 
     def to_dict(self) -> dict:
-        return asdict(self)  # type: ignore[call-overload]
+        return asdict(self, dict_factory=_artefact_dict)  # type: ignore[call-overload]
 
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
@@ -2328,14 +2341,25 @@ class TrustBoundary:
     validation: str = ""
     assumptions: list[str] = field(default_factory=list)
     riskLevel: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
 class EnvironmentAssumption:
     assumption: str = ""
-    enforcedInCode: bool = False
+    #: ``True`` / ``False``, or ``"unknown"`` when a Jev answer was asked and
+    #: could not settle it (2.4). ``"unknown"`` is truthy: read it with
+    #: ``is True``. (#3744)
+    enforcedInCode: bool | str = False
     enforcementLocation: str = ""
     breakageConsequence: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2344,6 +2368,10 @@ class RiskCluster:
     description: str = ""
     risks: list[str] = field(default_factory=list)
     relatedBoundaries: list[str] = field(default_factory=list)
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2361,6 +2389,10 @@ class ReviewQueueEntry:
     externalCalls: list[str] = field(default_factory=list)
     accessControl: str = ""
     crossFunctionDeps: list[str] = field(default_factory=list)
+    #: Typed-model provenance for ``priority`` (2.14/2.15): the Score level,
+    #: the keyword-tier-plus-boosts value as ``heuristicValue`` and the
+    #: decision id. Empty, and then not serialised, unless the model ran. (#3792)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2419,6 +2451,10 @@ class Hypothesis:
     weakestActor: str = ""
     profitability: str = ""
     feasibility: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2431,6 +2467,10 @@ class AttackTreeNode:
     mitigated: bool = False
     mitigatedBy: str = ""  # name of the trust-boundary defense that mitigates this leaf
     children: list[AttackTreeNode] = field(default_factory=list)
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2564,6 +2604,12 @@ class MitigationCutSet(_Artefact):
     fixes: list[MitigationFix] = field(default_factory=list)
     pathCoverage: list[MitigationPathCoverage] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers to "does fixing guard G close finding F?" for every
+    #: (guard, finding) pair the token join proposed: ``{"fixId", "guard",
+    #: "findingId", "closes", "heuristicValue", "jevDecisionId", ...}``. p9's
+    #: ``remediation_priority`` (9.14) reads these instead of asking again.
+    #: Empty, and then not serialised, unless the model ran. (#3782)
+    guardJoins: list[dict] = field(default_factory=list)
 
 
 # ── privilege-minimization.json (least privilege over the role model, #3377) ─
@@ -2763,6 +2809,10 @@ class ExternalStateDependency:
     multiBlockProtected: bool = False
     risk: str = ""
     note: str = ""
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 # ── adversary-hypotheses.json (Phase 2.1.7) ─────────────────────────────────
@@ -2794,6 +2844,10 @@ class AdversaryHypothesis:
     rationale: str = ""
     confidence: str = "candidate"
     source: str = ""                     # "" deterministic | "llm"
+    #: Typed-model provenance per field a model answer fed:
+    #: ``{field: {"heuristicValue": ..., "jevDecisionId": ..., ...}}``. Empty,
+    #: and then not serialised, unless the model ran. (#3714)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -2831,6 +2885,14 @@ class ThreatModel(_Artefact):
     #: (#3313)
     substance: dict = field(default_factory=dict)
     notes: str = ""
+    #: What a typed-model answer kept OUT of this threat model, by kind
+    #: (``filteredDependencies``, ``riskClusters``, ``suppressedAssumptions``, ``strideCells``,
+    #: ``attackTrees``), each row with the heuristic value it overrode and the
+    #: decision id. A probability below the bench threshold is a ranking
+    #: signal, not a proof of absence, so nothing it removes is dropped
+    #: silently: the agent can restore any row. Empty, and then not serialised,
+    #: unless the model ran. (#3742, #3749, #3755, #3762)
+    jevSuppressed: dict = field(default_factory=dict)
 
 
 # ── invariants.json ────────────────────────────────────────────────────────

@@ -938,7 +938,7 @@ def validate_assumptions(
                     tm_assumptions.add(a.lower())
             elif isinstance(a, dict):
                 # An assumption enforced in code cannot be silently violated.
-                if a.get("enforcedInCode"):
+                if a.get("enforcedInCode") is True:
                     continue
                 text = (
                     a.get("assumption", "")
