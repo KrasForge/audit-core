@@ -148,6 +148,7 @@ def prepare_severity_decision_tasks(
     triaged_findings: dict | None = None,
     platform: str = "",
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare severity-decision tasks (posture-B *prepare* step). Deterministic,
     no LLM call. Writes ``severity-decision-tasks.json`` when *output_dir* is
@@ -162,6 +163,10 @@ def prepare_severity_decision_tasks(
     addressable by a hand-written proposal. On the run that motivated this a real
     Critical was the 102nd record against 101 tasks. Its ids are unioned in, so
     "one task per finding" is one task per finding. (#3444)
+
+    With the typed model on, each task also carries a pre-score (see
+    :func:`prescore_tasks`); *repo* lets it read the finding's function body.
+    (#3800)
     """
     prep = _index(severity_prep)
     cal = _index(severity_calibration)
@@ -217,6 +222,8 @@ def prepare_severity_decision_tasks(
             f"calibration context"
         )
     _log(note)
+    tasks = prescore_tasks(tasks, prep, cal, graded, platform=platform,
+                           output_dir=output_dir, repo=repo)
     result = SeverityDecisionTasks(
         tasks=tasks, taskCount=len(tasks),
         schemaHint=schema_hint(platform), notes=note,
@@ -226,6 +233,68 @@ def prepare_severity_decision_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+def prescore_tasks(tasks: list[SeverityDecisionTask], prep: dict[str, dict],
+                   cal: dict[str, dict], graded: dict[str, dict], *, platform: str,
+                   output_dir: Path | None, repo: Path | None) -> list[SeverityDecisionTask]:
+    """Pre-score each task with a Choice over the platform's tiers. (#3800)
+
+    Every task opened with the same priority, so the agent could not start
+    with the uncertain ones. With the typed model on, each task carries
+    ``proposedSeverity`` (the most probable tier, or ``unknown`` below the
+    threshold) and ``tierProbabilities``, and the list is ordered so the least
+    confident come first (an unscored task counts as the least confident).
+    ``proposedDuplicateOf`` is carried from the 7C record's own proposal
+    (7.12), not asked again.
+
+    It is a pre-score, not a grade: ``justification`` stays the agent's, and
+    ``apply_severity_decisions`` writes ``finalSeverity`` only from the agent's
+    answer. Without a key the tasks are returned unchanged, in order.
+    """
+    from audit_core.phases.p7_severity_triage import jev_signals as js7
+    from audit_core.severity_rubrics import tiers_for
+
+    tiers = tiers_for(platform or "default")
+
+    def build() -> list[js7.Request]:
+        reqs: list[js7.Request] = []
+        for i, t in enumerate(tasks):
+            fid = t.findingId
+            record = {**prep.get(fid, {}), **cal.get(fid, {}), **graded.get(fid, {}),
+                      "id": fid, "title": t.title}
+            signals = {k: v for k, v in (t.context or {}).items()
+                       if k in ("prep", "calibration")}
+            state, qs = js7.severity_request(repo, record, tiers=tiers,
+                                             signals=signals, platform=platform)
+            reqs.append((fid, state, qs,
+                         {"severity": f"{js7.TASKS_ARTIFACT}#tasks[{i}].proposedSeverity"}))
+        return reqs
+
+    asked = js7.ask_requests(output_dir, builder=build) if tiers and tasks else None
+    for t in tasks:
+        g = graded.get(t.findingId) or {}
+        if g.get("proposedDuplicateOf"):
+            t.proposedDuplicateOf = str(g["proposedDuplicateOf"])
+            rec = (g.get("jev") or {}).get("proposedDuplicateOf")
+            if isinstance(rec, dict):
+                t.jev["proposedDuplicateOf"] = dict(rec)
+        ans = asked.of(t.findingId).get("severity") if asked else None
+        if ans is None:
+            continue
+        picked = js7.confident_label(ans, js7.SEVERITY_TAU)
+        t.proposedSeverity = picked or "unknown"
+        t.tierProbabilities = {k: round(v, 4) for k, v in ans.probabilities.items()}
+        heuristic = str((cal.get(t.findingId) or {}).get("severitySuggestion") or "")
+        js7.stamp(t.jev, "proposedSeverity", ans, heuristic=heuristic,
+                  applied=picked is not None, answer=t.proposedSeverity)
+    if not asked or not asked.answers:
+        return tasks
+
+    def certainty(t: SeverityDecisionTask) -> float:
+        return max(t.tierProbabilities.values()) if t.tierProbabilities else -1.0
+
+    return sorted(tasks, key=certainty)
 
 
 #: Wrapper keys a caller plausibly reaches for. Only `proposals` was unwrapped,

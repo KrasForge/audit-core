@@ -383,3 +383,54 @@ def test_7_13_contradiction_noul(repo, out):
     rec = f1["jev"]["assumptionContradiction.0"]
     assert rec["heuristicValue"] == "" and rec["answer"].startswith("the oracle")
     assert f1["severity"] == {f["id"]: f for f in _triage(repo, out, vf)["findings"]}["F-1"]["severity"]
+
+
+# ── 7.14 severity decision tasks ────────────────────────────────────────────
+
+from audit_core.phases.p7_severity_triage.severity_proposals import (  # noqa: E402
+    apply_severity_decisions,
+    prepare_severity_decision_tasks,
+)
+
+
+def _tasks(repo, out, prep, cal, tf=None):
+    return prepare_severity_decision_tasks(prep, cal, triaged_findings=tf, platform="cantina",
+                                           output_dir=out, repo=repo)
+
+
+def test_7_14_no_key_tasks_unchanged(repo, out):
+    prep = _prep(repo, out)
+    cal = _calib(repo, out, prep)
+    data = _tasks(repo, out, prep, cal)
+    assert [t["findingId"] for t in data["tasks"]] == ["F-1", "F-2"]
+    blob = json.dumps(data)
+    assert "proposedSeverity" not in blob and "tierProbabilities" not in blob
+
+
+def test_7_14_prescore_orders_uncertain_first_and_never_applies(repo, out):
+    prep = _prep(repo, out)
+    cal = _calib(repo, out, prep)
+    unsure = {"type": "choice", "choice": "High", "confidence": 0.4,
+              "probabilities": {"High": 0.4, "Medium": 0.35, "Low": 0.25}}
+
+    def fn(name, q, state):
+        return unsure if state["finding"]["id"] == "F-2" else "Critical"
+
+    with jev.override_transport(StubTransport(fn)):
+        data = _tasks(repo, out, prep, cal)
+    t = data["tasks"]
+    assert [x["findingId"] for x in t] == ["F-2", "F-1"]
+    assert t[0]["proposedSeverity"] == "unknown" and t[1]["proposedSeverity"] == "Critical"
+    assert t[1]["tierProbabilities"]["Critical"] == pytest.approx(0.9)
+    assert jev.is_decision_id(t[1]["jev"]["proposedSeverity"]["jevDecisionId"])
+    triaged = {"findings": [{"id": "F-1", "title": "x overwrite"}]}
+    res = apply_severity_decisions(triaged, {"F-1": {"justification": "j"}})
+    assert "finalSeverity" not in res["triagedFindings"]["findings"][0]
+
+
+def test_7_14_carries_proposed_duplicate_from_7c(repo, out):
+    prep = _prep(repo, out)
+    cal = _calib(repo, out, prep)
+    tf = {"findings": [{"id": "F-1", "proposedDuplicateOf": "F-2"}]}
+    data = _tasks(repo, out, prep, cal, tf)
+    assert data["tasks"][0]["proposedDuplicateOf"] == "F-2"
