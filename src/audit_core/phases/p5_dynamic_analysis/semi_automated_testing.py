@@ -2236,10 +2236,23 @@ def triage_invariants(
     test_prep: dict,
     invariants_json: dict,
     threat_model: dict,
+    *,
+    records_out: list[dict] | None = None,
 ) -> list[TriagedInvariant]:
-    """5B.4 — Classify all candidate invariants for testing."""
+    """5B.4 — Classify all candidate invariants for testing.
+
+    *records_out*, when given, receives one entry per triaged row, in row
+    order: the upstream record the row came from and its category. The typed
+    model's shell (:func:`jev_triage_invariants`) needs the record to find the
+    invariant's code, and re-walking the three inputs to rebuild the pairing
+    would be a second copy of the skip rules below. (#3725)
+    """
     triaged: list[TriagedInvariant] = []
     seen_properties: set[str] = set()
+
+    def _note(record: dict, category: str) -> None:
+        if records_out is not None:
+            records_out.append({"record": record, "category": category})
 
     # 5A discovered invariants
     for inv in test_prep.get("discoveredInvariants") or []:
@@ -2249,6 +2262,7 @@ def triage_invariants(
         if not prop:
             continue
         norm = prop.strip().lower()
+        _note(inv, str(inv.get("category") or ""))
         if norm in seen_properties:
             triaged.append(
                 TriagedInvariant(
@@ -2278,6 +2292,7 @@ def triage_invariants(
             if not desc:
                 continue
             norm = desc.strip().lower()
+            _note(inv, category)
             if norm in seen_properties:
                 triaged.append(
                     TriagedInvariant(
@@ -2311,6 +2326,7 @@ def triage_invariants(
         if norm in seen_properties:
             continue
         seen_properties.add(norm)
+        _note(hyp, "")
         triaged.append(
             TriagedInvariant(
                 property=prop,
@@ -2326,6 +2342,113 @@ def triage_invariants(
         f"{sum(1 for t in triaged if t.verdict == 'duplicate')} duplicate"
     )
     return triaged
+
+
+# ── 5B.4 typed-model triage (#3725, #3728) ──────────────────────────────
+
+
+def _row_label(meta: dict, index: int) -> str:
+    """How a triaged row is named to the model and in ``duplicateOf``.
+
+    The upstream id when the record has one, else the row's own JSON path, so a
+    ``duplicateOf`` value always resolves to a row a reader can find.
+    """
+    rid = str((meta.get("record") or {}).get("id") or "").strip()
+    return rid or f"triagedInvariants[{index}]"
+
+
+def _auditor_lane(meta: dict) -> str:
+    """A lane an auditor already put on the upstream record, or ``""``."""
+    rec = meta.get("record") or {}
+    return str(rec.get("assignedTo") or rec.get("testingLane") or "").strip()
+
+
+def apply_triage_answers(
+    triaged: list[TriagedInvariant], meta: list[dict],
+    answers: dict[int, dict],
+) -> None:
+    """Fold the typed answers into the triaged rows, in place. Pure.
+
+    *answers* maps a row index to ``{question name: JevAnswer}``. The verdict is
+    never changed: the test-worthiness probability sits beside it as a decision
+    id, with the exact-duplicate verdict kept as ``heuristicValue``, and the
+    agent confirms. A paraphrase answer becomes a ``duplicateOf`` proposal on
+    the later row, never a deletion. A lane replaces the category lookup only
+    at :data:`~jev_dynamic.LANE_TAU` and never over a lane an auditor set.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    for i, ans in sorted(answers.items()):
+        row = triaged[i]
+        rec = dict(row.jev)
+        tw = ans.get("testWorthy")
+        if tw is not None:
+            rec["verdict"] = jd.stamp(tw, heuristicValue=row.verdict)
+        para = ans.get("paraphraseOf")
+        if para is not None:
+            label = para.label(jd.PARAPHRASE_TAU)
+            if label not in ("unknown", "none"):
+                row.duplicateOf = label
+            rec["duplicateOf"] = jd.stamp(para, answer=label)
+        lane = ans.get("lane")
+        if lane is not None:
+            label = lane.label(jd.LANE_TAU)
+            heuristic = row.assignedTo
+            if label in jd.TESTING_LANES and not _auditor_lane(meta[i]):
+                row.assignedTo = label
+            rec["assignedTo"] = jd.stamp(lane, answer=label, heuristicValue=heuristic)
+        row.jev = rec
+
+
+def jev_triage_invariants(
+    triaged: list[TriagedInvariant], meta: list[dict], *,
+    repo: Path | None, output_dir: Path | None,
+) -> str:
+    """Ask the 5.1 / 5.2 questions about every test-worthy row. Shell.
+
+    One request per invariant carries all three questions about it: is it a
+    checkable state predicate, which earlier invariant over the same contract
+    does it paraphrase (a Choice over their ids plus ``none``), and which 5C
+    lane checks it best. An exact-string duplicate folded without a model call
+    and is not asked about. Returns the skip reason when the model did not run,
+    and then nothing on any row changes.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    worthy = [i for i, t in enumerate(triaged) if t.verdict == "test-worthy"]
+    if not worthy:
+        return ""
+    base = "p5_dynamic_analysis/test-workspace.json#triagedInvariants"
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            return js.skippedReason
+        items: list[tuple[Any, dict]] = []
+        cons: list[dict[str, str]] = []
+        seen_by_group: dict[str, dict[str, str]] = {}
+        for i in worthy:
+            row, m = triaged[i], meta[i]
+            group = jd.group_key(m.get("record"))
+            earlier = seen_by_group.setdefault(group, {})
+            qs: dict[str, Any] = {"testWorthy": jd.TEST_WORTHY, "lane": jd.TESTING_LANE}
+            if earlier:
+                qs["paraphraseOf"] = jd.paraphrase_question(jd.capped(earlier))
+            state = jd.record_state(repo, m.get("record"), {
+                "invariant": row.property, "source": row.source,
+                "category": m.get("category") or "",
+            })
+            items.append((state, qs))
+            cons.append({
+                "testWorthy": f"{base}[{i}].verdict",
+                "lane": f"{base}[{i}].assignedTo",
+                "paraphraseOf": f"{base}[{i}].duplicateOf",
+            })
+            earlier[_row_label(m, i)] = row.property
+        results = js.ask_many(items, consumers=cons)
+    answers = {i: (res.answers or {}) for i, res in zip(worthy, results, strict=True)
+               if res.answers}
+    apply_triage_answers(triaged, meta, answers)
+    missed = next((r.skippedReason for r in results if not r.answers), "")
+    return missed
 
 
 # ── 5B.5  Result Aggregation ────────────────────────────────────────────
@@ -2451,6 +2574,52 @@ def _invariant_match_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", stripped.lower())
 
 
+def match_invariants_to_runs(
+    invariants: list[dict], runs: dict[str, str], *, output_dir: Path | None,
+) -> list[dict]:
+    """5.11: pair an exact-key-unmatched invariant with the run that checks it. Shell.
+
+    ``_invariant_match_key`` pairs ``invariant_TotalSupply`` with "Total
+    supply", but any rewording between the invariant's prose and the harness
+    function's name misses, and each miss inflates ``untestedInvariants``. One
+    Choice per unmatched invariant over the decided runs' names plus ``none``:
+    a confident run name pairs it, carrying its decision id; ``none`` or a
+    low-confidence answer leaves it untested. Returns the pairings, or ``[]``
+    when the model did not run.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    if not invariants or not runs:
+        return []
+    question = jd.run_match_question(jd.capped(runs))
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            _log(f"untested-invariant count kept its exact-key match: {js.skippedReason}")
+            return []
+        items = [
+            ({"invariant": str(inv.get("property") or ""),
+              "category": str(inv.get("category") or ""),
+              "source": str(inv.get("source") or "")},
+             {"run": question})
+            for inv in invariants
+        ]
+        results = js.ask_many(items, consumers=[
+            "p5_dynamic_analysis/test-workspace.json#aggregatedResults.invariantPairings"
+        ] * len(items))
+    pairings: list[dict] = []
+    for inv, res in zip(invariants, results, strict=True):
+        ans = res.get("run")
+        if ans is None:
+            continue
+        label = ans.label(jd.RUN_MATCH_TAU)
+        if label in runs:
+            pairings.append({
+                "invariant": str(inv.get("property") or ""), "run": label,
+                **jd.stamp(ans),
+            })
+    return pairings
+
+
 def aggregate_results(
     output_dir: Path | None,
     test_prep: dict,
@@ -2492,6 +2661,8 @@ def aggregate_results(
         if Path(path).name not in _OWN_CONFIG_BASENAMES
     ]
     tested_keys: set[str] = set()
+    #: The decided runs by property, for the 5.11 run-matching Choice.
+    tested_runs: dict[str, str] = {}
     run_coverages: list[float] = []
 
     for path, fmt in detected:
@@ -2512,6 +2683,8 @@ def aggregate_results(
                 key = _invariant_match_key(r.property)
                 if key and r.result != "inconclusive":
                     tested_keys.add(key)
+                    tested_runs.setdefault(
+                        r.property, f"{r.tool} {r.method} run on {r.target}".strip())
                 # The #1810 percentage guard was applied only inside
                 # `_baseline_coverage_pct`, never on the run side, so a
                 # `SuiteRun.coverage` string embedding a *count*
@@ -2533,12 +2706,21 @@ def aggregate_results(
     # (template + LLM), so all are considered here.
     discovered = test_prep.get("discoveredInvariants") or []
     untested_count = 0
+    unmatched: list[dict] = []
     for inv in discovered:
         if isinstance(inv, dict):
             key = _invariant_match_key(inv.get("property", "") or "")
             if key and key not in tested_keys:
                 untested_count += 1
+                unmatched.append(inv)
     agg["untestedInvariants"] = untested_count
+    # The exact key stays first and needs no model; only an invariant it left
+    # untested is asked which run checks it. (#3779)
+    pairings = match_invariants_to_runs(unmatched, tested_runs, output_dir=output_dir)
+    if pairings:
+        agg["untestedInvariants"] = untested_count - len(pairings)
+        agg["invariantPairings"] = pairings
+        agg["jev"] = {"untestedInvariants": {"heuristicValue": untested_count}}
 
     _log(
         f"aggregated {agg['totalCampaigns']} campaigns, "
@@ -2651,7 +2833,16 @@ def run_semi_automated_testing(
 
     # 5B.4
     _log("── 5B.4 Invariant Triage ──")
-    triaged = triage_invariants(test_prep, invariants_json, threat_model)
+    triage_meta: list[dict] = []
+    triaged = triage_invariants(
+        test_prep, invariants_json, threat_model, records_out=triage_meta)
+    # The typed answers sit beside the heuristic verdicts; without the model
+    # nothing on any row changes and the reason is only logged, so the
+    # artefact stays byte-identical to a run before the model existed. (#3725)
+    jev_skip = jev_triage_invariants(
+        triaged, triage_meta, repo=repo, output_dir=output_dir)
+    if jev_skip:
+        _log(f"invariant triage kept its heuristic verdicts: {jev_skip}")
 
     # 5B.5
     _log("── 5B.5 Result Aggregation ──")

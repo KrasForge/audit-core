@@ -1,0 +1,170 @@
+"""Phase 5 typed-decision consumers (#3717): 5.1 to 5.14.
+
+Every consumer is exercised twice: with the key unset (the default here,
+``tests/conftest.py`` deletes it), where the artefact must be byte-identical to
+the one written before the model existed, and under a
+:class:`~audit_core.jev.StubTransport`, where the answer must land beside the
+heuristic value with its decision id and never over the hard evidence.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from audit_core import jev
+from audit_core.jev import StubTransport
+from audit_core.models import SuiteWorkspace, TriagedInvariant
+from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+from audit_core.phases.p5_dynamic_analysis import semi_automated_testing as sat
+
+
+def _choice(label: str, confidence: float) -> dict:
+    return {"type": "choice", "choice": label, "confidence": confidence,
+            "probabilities": {label: confidence}}
+
+
+def _ids(output_root: Path) -> set[str]:
+    return {d["id"] for d in jev.load_decisions(output_root)}
+
+
+def _consumers(output_root: Path) -> list[str]:
+    return [c for d in jev.load_decisions(output_root) for c in d.get("consumers") or []]
+
+
+# ── 5.1 / 5.2: invariant triage ──────────────────────────────────────────────
+
+_PREP = {"discoveredInvariants": [
+    {"property": "totalSupply equals the sum of balances", "category": "accounting"},
+    {"property": "totalSupply equals the sum of balances", "category": "accounting"},
+    {"property": "sum of all balances is always totalSupply", "category": "accounting"},
+]}
+_INVS = {"authorization": [
+    {"id": "INV-A1", "description": "only owner can pause",
+     "assignedTo": "5C.3"},
+]}
+_TM = {"hypotheses": [{"hypothesis": "a donation inflates the share price"}]}
+
+
+def _legacy_rows(rows: list[TriagedInvariant]) -> list[dict]:
+    return [{"property": r.property, "source": r.source, "verdict": r.verdict,
+             "assignedTo": r.assignedTo} for r in rows]
+
+
+def test_triage_without_key_is_byte_identical_and_reports_the_skip(tmp_path):
+    meta: list[dict] = []
+    rows = sat.triage_invariants(_PREP, _INVS, _TM, records_out=meta)
+    before = json.dumps(_legacy_rows(rows))
+    reason = sat.jev_triage_invariants(
+        rows, meta, repo=tmp_path, output_dir=tmp_path / "p5_dynamic_analysis")
+    assert "TYPESAFE_API_KEY" in reason
+    ws = SuiteWorkspace(triagedInvariants=rows).to_dict()
+    assert json.dumps(ws["triagedInvariants"]) == before
+    assert not (tmp_path / jev.DECISIONS_FILE).exists()
+
+
+def test_records_out_is_aligned_with_rows():
+    meta: list[dict] = []
+    rows = sat.triage_invariants(_PREP, _INVS, _TM, records_out=meta)
+    assert len(meta) == len(rows) == 5
+    assert meta[3]["record"]["id"] == "INV-A1"
+
+
+def test_triage_answers_sit_beside_the_verdict(tmp_path):
+    first = "triagedInvariants[0]"
+
+    def answer(name, q, state):
+        if name == "testWorthy":
+            return 0.2 if "donation" in state["invariant"] else 0.9
+        if name == "paraphraseOf":
+            return first if "sum of all" in state["invariant"] else "none"
+        if name == "lane":
+            return "5C.7"
+        return None
+
+    stub = StubTransport(answer)
+    out = tmp_path / "p5_dynamic_analysis"
+    meta: list[dict] = []
+    rows = sat.triage_invariants(_PREP, _INVS, _TM, records_out=meta)
+    with jev.override_transport(stub):
+        assert sat.jev_triage_invariants(rows, meta, repo=tmp_path, output_dir=out) == ""
+    # The exact-string duplicate folded without a model call: 4 test-worthy rows.
+    assert len(stub.calls) == 4
+    assert rows[1].verdict == "duplicate" and not rows[1].jev
+    worthy = [r for r in rows if r.verdict == "test-worthy"]
+    ids = _ids(tmp_path)
+    for r in worthy:
+        assert r.jev["verdict"]["jevDecisionId"] in ids
+        assert r.jev["verdict"]["heuristicValue"] == "test-worthy"
+    # A low probability does not flip the verdict: the agent confirms.
+    assert rows[4].verdict == "test-worthy"
+    assert rows[4].jev["verdict"]["jevProbability"] == pytest.approx(0.2)
+    # The paraphrase keeps both rows; only the later one carries the proposal.
+    assert rows[2].duplicateOf == first and rows[0].duplicateOf == ""
+    assert rows[2].jev["duplicateOf"]["jevDecisionId"] in ids
+    # The lane: model-assigned with the lookup kept, except where an auditor set one.
+    assert rows[0].assignedTo == "5C.7"
+    assert rows[0].jev["assignedTo"]["heuristicValue"] == "5C.3"
+    assert rows[3].assignedTo == "5C.8"  # INV-A1 carries an auditor lane
+    assert rows[3].jev["assignedTo"]["answer"] == "5C.7"
+    consumers = _consumers(tmp_path)
+    assert "p5_dynamic_analysis/test-workspace.json#triagedInvariants[0].verdict" in consumers
+    ws = SuiteWorkspace(triagedInvariants=rows).to_dict()
+    assert ws["triagedInvariants"][2]["duplicateOf"] == first
+    assert "duplicateOf" not in ws["triagedInvariants"][0]
+
+
+def test_low_confidence_lane_stays_with_the_lookup(tmp_path):
+    def answer(name, q, state):
+        return _choice("5C.7", 0.3) if name == "lane" else 0.9
+
+    meta: list[dict] = []
+    rows = sat.triage_invariants(_PREP, {}, {}, records_out=meta)
+    with jev.override_transport(StubTransport(answer)):
+        sat.jev_triage_invariants(rows, meta, repo=None, output_dir=tmp_path)
+    assert rows[0].assignedTo == "5C.3"
+    assert rows[0].jev["assignedTo"]["answer"] == "unknown"
+
+
+# ── 5.11: invariant-to-run matching ──────────────────────────────────────────
+
+
+def _forge_file(tmp_path: Path, names: list[str]) -> None:
+    body = {"test/Inv.t.sol:Inv": {"test_results": {
+        n: {"status": "Success", "reason": None, "counterexample": None,
+            "decoded_logs": [], "kind": {}} for n in names}}}
+    (tmp_path / "forge-results.json").write_text(json.dumps(body))
+
+
+def test_run_matching_without_key_keeps_the_count(tmp_path):
+    _forge_file(tmp_path, ["invariant_supplyConserved"])
+    prep = {"discoveredInvariants": [{"property": "Total supply is conserved"}]}
+    agg = sat.aggregate_results(tmp_path, prep)
+    assert agg["untestedInvariants"] == 1
+    assert "invariantPairings" not in agg and "jev" not in agg
+
+
+def test_reworded_invariant_leaves_untested_with_a_decision(tmp_path):
+    _forge_file(tmp_path, ["invariant_supplyConserved", "invariant_TotalAssets"])
+    prep = {"discoveredInvariants": [
+        {"property": "Total supply is conserved"},
+        {"property": "Total assets"},
+        {"property": "no one can drain the vault"},
+    ]}
+
+    def answer(name, q, state):
+        return ("invariant_supplyConserved" if "supply" in state["invariant"]
+                else "none")
+
+    stub = StubTransport(answer)
+    with jev.override_transport(stub):
+        agg = sat.aggregate_results(tmp_path, prep)
+    # "Total assets" matched by exact key: no request was made about it.
+    assert len(stub.calls) == 2
+    assert agg["untestedInvariants"] == 1
+    assert agg["jev"]["untestedInvariants"]["heuristicValue"] == 2
+    (pair,) = agg["invariantPairings"]
+    assert pair["run"] == "invariant_supplyConserved"
+    assert pair["jevDecisionId"] in _ids(tmp_path)
