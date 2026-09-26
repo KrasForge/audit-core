@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.logic.monitor_placement import monitors_from_specs, place_monitors
@@ -140,16 +142,9 @@ def _covers(monitor: dict, flows: list[str]) -> list[str]:
     return [f for f in flows if f and re.escape(f.lower()) and f.lower() in blob]
 
 
-def candidate_monitors(
-    monitoring: dict | None, patterns: dict | None, flows: list[str],
-) -> list[MonitorCandidate]:
-    """Every monitor the pipeline has proposed, priced and mapped to flows. Pure.
-
-    Two sources: the p10 monitoring plan, and the patterns the #2115 / #2116
-    lowering produced. A pattern that has not been placed yet is still a
-    candidate — that is the point of placing them.
-    """
-    out: list[MonitorCandidate] = []
+def candidate_rows(monitoring: dict | None, patterns: dict | None) -> list[tuple[str, dict]]:
+    """``(source, row)`` for every proposed monitor, first id wins. Pure."""
+    out: list[tuple[str, dict]] = []
     seen: set[str] = set()
     for src, rows in (
         ("monitoring-plan", _rows(monitoring, "monitoringPlan", "monitors")),
@@ -160,18 +155,83 @@ def candidate_monitors(
             if not mid or mid in seen:
                 continue
             seen.add(mid)
-            cost, basis = monitor_cost(row)
-            out.append(MonitorCandidate(
-                id=mid,
-                source=src,
-                type=str(row.get("type") or ""),
-                tool=str(row.get("tool") or ""),
-                severity=str(row.get("severity") or ""),
-                cost=cost,
-                costBasis=basis,
-                covers=_covers(row, flows),
-            ))
+            out.append((src, row))
     return out
+
+
+def candidate_monitors(
+    monitoring: dict | None, patterns: dict | None, flows: list[str],
+    answers: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[MonitorCandidate]:
+    """Every monitor the pipeline has proposed, priced and mapped to flows. Pure.
+
+    Two sources: the p10 monitoring plan, and the patterns the #2115 / #2116
+    lowering produced. A pattern that has not been placed yet is still a
+    candidate — that is the point of placing them.
+
+    *answers* (10.11, keyed by monitor id) carry a ``covers:<i>`` Noul per flow
+    and a ``cost`` Score. The name match undercounts whenever a monitor
+    describes a flow in other words, and the type proxy prices every monitor
+    of a type the same. A confident coverage answer adds (P >= τ) or removes
+    (P <= 1-τ) a pair, and a confident cost tier replaces the type proxy as
+    the solver's cost input; the name match and the proxy stay as
+    ``heuristicValue``. The solver itself is untouched. ``None`` is today's
+    placement exactly. (#3894)
+    """
+    out: list[MonitorCandidate] = []
+    for src, row in candidate_rows(monitoring, patterns):
+        mid = str(row.get("id") or row.get("name") or "")
+        cost, basis = monitor_cost(row)
+        covers = _covers(row, flows)
+        jev_rec: dict = {}
+        a = (answers or {}).get(mid)
+        if a:
+            covers, cost, basis, jev_rec = _apply_answers(a, flows, covers, cost, basis)
+        out.append(MonitorCandidate(
+            id=mid,
+            source=src,
+            type=str(row.get("type") or ""),
+            tool=str(row.get("tool") or ""),
+            severity=str(row.get("severity") or ""),
+            cost=cost,
+            costBasis=basis,
+            covers=covers,
+            jev=jev_rec,
+        ))
+    return out
+
+
+def _apply_answers(
+    a: Mapping[str, Any], flows: list[str], covers: list[str], cost: int, basis: str,
+) -> tuple[list[str], int, str, dict]:
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    named = set(covers)
+    kept: list[str] = []
+    rows: list[dict] = []
+    for i, flow in enumerate(flows):
+        ans = a.get(f"covers:{i}")
+        has = flow in named
+        if ans is not None:
+            p = float(ans.value)
+            verdict = True if p >= _js.COVERAGE_TAU else False if p <= 1 - _js.COVERAGE_TAU else None
+            rows.append({"flow": flow, **_js.stamp(ans, has, applied=verdict is not None)})
+            if verdict is not None:
+                has = verdict
+        if has:
+            kept.append(flow)
+    rec: dict = {"covers": rows} if rows else {}
+    c = a.get("cost")
+    if c is not None:
+        label = _js.score_label(c, _js.COST_TIER_LEVELS, _js.COST_TIER_TAU)
+        rec["cost"] = _js.stamp(c, cost, applied=label is not None,
+                                value=label or "unknown")
+        if label is not None:
+            new = _js.COST_TIER_LEVELS.index(label) + 1
+            basis = (f"Jev cost-tier score '{label}' (the type proxy said {cost}: {basis}); "
+                     f"estimated, not measured")
+            cost = new
+    return kept, cost, basis, rec
 
 
 def build_monitor_placement(
@@ -180,6 +240,7 @@ def build_monitor_placement(
     patterns: dict | None = None,
     *,
     budget: int = DEFAULT_BUDGET,
+    answers: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> MonitorPlacement:
     """The whole ``monitor-placement.json`` payload. Pure."""
     flows = value_flows(value_flow)
@@ -197,7 +258,7 @@ def build_monitor_placement(
             ),
         )
 
-    candidates = candidate_monitors(monitoring, patterns, flows)
+    candidates = candidate_monitors(monitoring, patterns, flows, answers)
     if not candidates:
         return MonitorPlacement(
             status="skipped", budget=budget, flows=flows,
@@ -256,11 +317,28 @@ def run_monitor_placement(
     *,
     budget: int = DEFAULT_BUDGET,
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    audit_output: Path | None = None,
 ) -> MonitorPlacement:
-    """Place monitors under *budget* and write the artefact. The shell."""
+    """Place monitors under *budget* and write the artefact. The shell.
+
+    With the typed model on, each candidate gets one request (10.11): a
+    coverage Noul per flow and a cost-tier Score. *audit_output* is the
+    audit-output root the Jev session records under. (#3894)
+    """
     _log(f"placing monitors under a budget of {budget}")
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    answers = None
+    with _js.session(audit_output if audit_output is not None else output_dir) as js:
+        flows = value_flows(value_flow)
+        if js.enabled and flows:
+            answers = _js.ask_monitor_coverage(
+                js, [r for _s, r in candidate_rows(monitoring, patterns)], flows,
+                value_flow=value_flow,
+                index=_js.SourceIndex(repo) if repo is not None else None).answers
     result = build_monitor_placement(
-        value_flow, monitoring, patterns, budget=budget)
+        value_flow, monitoring, patterns, budget=budget, answers=answers)
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
     else:

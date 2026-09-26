@@ -22,7 +22,9 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from audit_core.models import canonical_finding_id
 
@@ -161,7 +163,12 @@ def _index(findings: list[dict]) -> dict[str, dict]:
     return out
 
 
-def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
+def diff_findings(
+    baseline: list[dict],
+    current: list[dict],
+    *,
+    pairing: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict:
     """Bucket findings into new / changed / still-open / newly-fixed.
 
     Matching is by finding id. For an id present in both runs the transition
@@ -177,9 +184,20 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
     An id only in the current run is ``new``. A baseline id absent from the
     current run is treated as ``newlyFixed`` when it was open (the re-scan of the
     changed surface no longer reports it) and otherwise carried forward.
+
+    *pairing* is the typed model's answers (10.12), keyed by a baseline id with
+    no id match: ``{"pairs": {current id: same-issue Noul}, "missing": Choice}``.
+    Id equality used to be the only join, so a renumbered finding read as new
+    plus newly fixed, and a finding whose file was not re-scanned counted as
+    fixed. With *pairing*, a pair that clears the bench threshold is joined
+    whatever its id, and an open baseline finding that is still unmatched is
+    ``newlyFixed`` only when the missing-id Choice says ``fixed``; the other
+    classes get their own buckets. ``None`` (the no-key path) is the id join
+    exactly, and adds no key to the result. (#3895)
     """
     base_idx = _index(baseline)
     cur_idx = _index(current)
+    paired, pair_rows = _identity_pairs(base_idx, cur_idx, pairing)
 
     new: list[str] = []
     changed: list[dict] = []
@@ -189,6 +207,8 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
 
     for fid, cur in cur_idx.items():
         base = base_idx.get(fid)
+        if base is None and fid in paired:
+            base = base_idx[paired[fid]]
         if base is None:
             new.append(fid)
             continue
@@ -206,11 +226,29 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
         else:
             carried.append(fid)
 
+    out_of_scope: list[str] = []
+    merged: list[str] = []
+    missing_rows: list[dict] = []
+    paired_base = set(paired.values())
     for fid, base in base_idx.items():
-        if fid in cur_idx:
+        if fid in cur_idx or fid in paired_base:
             continue
         # Present at baseline, gone from the current run.
-        (newly_fixed if _is_open(base) else carried).append(fid)
+        if not _is_open(base):
+            carried.append(fid)
+            continue
+        ans = ((pairing or {}).get(fid) or {}).get("missing")
+        if ans is None:
+            newly_fixed.append(fid)
+            continue
+        from audit_core.phases.p10_monitoring import jev_signals as _js
+
+        label = _js.confident_label(ans, _js.MISSING_TAU)
+        bucket = {"out-of-rescanned-scope": out_of_scope,
+                  "merged/renamed": merged}.get(label or "", newly_fixed)
+        bucket.append(fid)
+        missing_rows.append({"id": fid, **_js.stamp(
+            ans, "newlyFixed", applied=label is not None, value=label or "unknown")})
 
     new.sort()
     still_open.sort()
@@ -225,7 +263,7 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
         "newlyFixed": len(newly_fixed),
         "carriedForward": len(carried),
     }
-    return {
+    out: dict = {
         "counts": counts,
         "new": new,
         "changed": changed,
@@ -233,6 +271,61 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
         "newlyFixed": newly_fixed,
         "carriedForward": carried,
     }
+    if pairing:
+        out_of_scope.sort()
+        merged.sort()
+        counts["pairedByIdentity"] = len(pair_rows)
+        counts["outOfRescannedScope"] = len(out_of_scope)
+        counts["mergedOrRenamed"] = len(merged)
+        out["pairedByIdentity"] = pair_rows
+        out["outOfRescannedScope"] = out_of_scope
+        out["mergedOrRenamed"] = merged
+        out["missingIdDecisions"] = sorted(missing_rows, key=lambda r: r["id"])
+    return out
+
+
+def _identity_pairs(
+    base_idx: dict[str, dict],
+    cur_idx: dict[str, dict],
+    pairing: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[dict[str, str], list[dict]]:
+    """``({current id: baseline id}, records)`` for the same-issue pairs. Pure.
+
+    Only ids with no id match on either side are paired, highest probability
+    first, one-to-one, and only at P >= the bench threshold. (#3895)
+    """
+    if not pairing:
+        return {}, []
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    cands = []
+    for bid, rec in pairing.items():
+        if bid not in base_idx or bid in cur_idx:
+            continue
+        for cid, ans in ((rec or {}).get("pairs") or {}).items():
+            if cid in cur_idx and cid not in base_idx and ans is not None \
+                    and float(ans.value) >= _js.SAME_ISSUE_TAU:
+                cands.append((-float(ans.value), bid, cid, ans))
+    cands.sort(key=lambda t: (t[0], t[1], t[2]))
+    paired: dict[str, str] = {}
+    rows: list[dict] = []
+    used: set[str] = set()
+    for _p, bid, cid, ans in cands:
+        if bid in used or cid in paired:
+            continue
+        used.add(bid)
+        paired[cid] = bid
+        rows.append({"baseline": bid, "current": cid,
+                     "heuristicValue": "unpaired: the ids differ", **ans.provenance()})
+    rows.sort(key=lambda r: (r["baseline"], r["current"]))
+    return paired, rows
+
+
+def unmatched_ids(baseline: list[dict], current: list[dict]) -> tuple[list[dict], list[dict]]:
+    """``(baseline-only, current-only)`` findings by id: what 10.12 pairs. Pure."""
+    base_idx, cur_idx = _index(baseline), _index(current)
+    return ([f for k, f in base_idx.items() if k not in cur_idx],
+            [f for k, f in cur_idx.items() if k not in base_idx])
 
 
 # ── per-change re-scope classification ──────────────────────────────────────
@@ -343,6 +436,52 @@ def classify_changes(changes: list[dict], in_scope: list[str]) -> list[dict]:
     return [classify_change(c, in_scope) for c in changes if isinstance(c, dict)]
 
 
+def apply_change_answers(
+    decisions: list[dict], answers: Mapping[int, Mapping[str, Any]] | None,
+) -> None:
+    """Layer the 10.7 typed answers over the deterministic rows, in place. Pure.
+
+    ``classify_change`` decides from the change KIND and whether it touches
+    scope, so every in-scope source change is a diff-aware audit and every
+    on-chain change a re-scope, whatever it did: a comment-only diff costs the
+    same as a rewrite of ``withdraw``. The action and re-entry Choices read the
+    hunk and the function it touches. A confident answer replaces the row's
+    ``action`` / ``reAuditPhase``; a low-confidence one records ``unknown`` and
+    the conservative ``re-scope`` (or the deterministic action when that is
+    already the more expensive ``full-reaudit``). The deterministic values stay
+    as ``heuristicValue``, and a row the model did not answer is untouched. (#3890)
+    """
+    if not answers:
+        return
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    for i, row in enumerate(decisions):
+        a = answers.get(i) or {}
+        act, ph = a.get("action"), a.get("reAuditPhase")
+        if act is None:
+            continue
+        h_action, h_phase = row.get("action", ""), row.get("reAuditPhase", "")
+        label = _js.confident_label(act, _js.CHANGE_TAU)
+        phase = _js.confident_label(ph, _js.CHANGE_TAU) if ph is not None else None
+        if label is None:
+            action = h_action if h_action == "full-reaudit" else "re-scope"
+            new_phase = h_phase if h_action == "full-reaudit" else (
+                phase or h_phase or CHANGE_CLASS_TABLE["upgrade"][1])
+        elif label == "no-op":
+            action, new_phase = "no-op", ""
+        else:
+            action = label
+            new_phase = phase or h_phase or "0"
+        row["action"], row["reAuditPhase"] = action, new_phase
+        jev_rec = {"action": _js.stamp(act, h_action, applied=label is not None,
+                                       value=label or "unknown")}
+        if ph is not None:
+            jev_rec["reAuditPhase"] = _js.stamp(ph, h_phase, applied=phase is not None
+                                                and label not in (None, "no-op"),
+                                                value=phase or "unknown")
+        row["jev"] = jev_rec
+
+
 def _read_json(path: Path) -> object:
     try:
         return json.loads(path.read_text())
@@ -390,6 +529,10 @@ def run_reaudit_delta(
     sources: dict[str, str] | None = None,
     changes: list[dict] | None = None,
     in_scope: list[str] | None = None,
+    repo: Path | None = None,
+    audit_output: Path | None = None,
+    diff_range: tuple[str, str | None] | None = None,
+    invariants: dict | None = None,
 ) -> dict:
     """Assemble the ``reaudit-delta.json`` artefact.
 
@@ -402,6 +545,13 @@ def run_reaudit_delta(
     the explicit *changes* (on-chain upgrades, deployments, parameter changes,
     dependency bumps), plus one ``code-change`` per changed file, classified
     against *in_scope* (the engagement's ``scope.json`` ``inScope``). (#3909)
+
+    *repo*, *audit_output* (the audit-output root the Jev session records
+    under), *diff_range* (``(since, until)``, for the hunks) and *invariants*
+    feed the typed model: 10.7 layers an action / re-entry Choice on each
+    change row, 10.12 pairs renumbered findings and classifies a missing id.
+    Without ``TYPESAFE_API_KEY`` none of it runs and the artefact is
+    byte-identical. (#3890, #3895)
     """
     changed = list(changed_files or [])
     scope: dict = {
@@ -416,10 +566,34 @@ def run_reaudit_delta(
         scope["reAuditScope"] = sorted(changed)
         scope["dependents"] = []
 
-    delta = diff_findings(baseline_findings, current_findings)
     all_changes = [
         *(changes or []),
         *({"kind": "code-change", "files": [f]} for f in sorted(changed)),
     ]
+    all_changes = [c for c in all_changes if isinstance(c, dict)]
     decisions = classify_changes(all_changes, list(in_scope or []))
+
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    pairing = None
+    with _js.session(audit_output) as js:
+        if js.enabled:
+            hunks: dict[str, str] = {}
+            if repo is not None and diff_range and diff_range[0]:
+                for f in sorted(changed):
+                    hunks[f] = _js.file_diff(repo, diff_range[0], diff_range[1], f)
+            asked = _js.ask_changes(js, decisions, all_changes, repo=repo, hunks=hunks,
+                                    baseline=baseline_findings, invariants=invariants)
+            apply_change_answers(decisions, asked.answers)
+            base_only, cur_only = unmatched_ids(baseline_findings, current_findings)
+            if base_only:
+                pa = _js.ask_pairings(js, base_only, cur_only, repo=repo,
+                                      rescanned=scope["reAuditScope"] or None, fid=_fid)
+                pairing = {
+                    bid: {"pairs": {k.split(":", 1)[1]: v for k, v in a.items()
+                                    if k.startswith("same:")},
+                          "missing": a.get("missing")}
+                    for bid, a in pa.answers.items()
+                }
+    delta = diff_findings(baseline_findings, current_findings, pairing=pairing)
     return {"scope": scope, **delta, "changeDecisions": decisions}

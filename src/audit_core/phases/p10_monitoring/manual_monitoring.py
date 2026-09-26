@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
+from audit_core.jev import JevAnswer
 from audit_core.models import (
     BugBounty,
     ContinuousAudit,
@@ -137,13 +139,62 @@ def _is_placeholder_threshold(th: str) -> bool:
     return bool(_VAGUE_WORDS_RE.search(th)) and not _HAS_NUMBER_RE.search(th)
 
 
-def calibrate_thresholds(monitors: list[Monitor]) -> int:
-    """10C.4 — replace generic placeholders with concrete thresholds."""
+#: 10.9 — the preset threshold tiers per monitor type, one per
+#: ``jev_signals.THRESHOLD_TIER_LEVELS`` rung (smallest target first). Each
+#: type's ``_DEFAULT_THRESHOLDS`` value is one of its tiers, so the no-key
+#: default is a tier too. The model picks a rung; every number written is
+#: this table's, never a model output. (#3892)
+_THRESHOLD_TIERS: dict[str, tuple[str, str, str, str]] = {
+    "value-movement": (
+        "> 5000 USD per tx or > 25000 USD per day",
+        _DEFAULT_THRESHOLDS["value-movement"],
+        "> 500000 USD per tx or > 2500000 USD per day",
+        "> 5000000 USD per tx or > 25000000 USD per day",
+    ),
+    "oracle-deviation": (
+        "deviation > 5% or staleness > heartbeat",
+        _DEFAULT_THRESHOLDS["oracle-deviation"],
+        "deviation > 1% or staleness > heartbeat",
+        "deviation > 0.5% or staleness > heartbeat",
+    ),
+}
+
+
+def tiered_placeholders(monitors: list[Monitor]) -> list[int]:
+    """Positions of the monitors 10.9 may tier: a placeholder with a tier table."""
+    return [i for i, m in enumerate(monitors)
+            if m.type in _THRESHOLD_TIERS and _is_placeholder_threshold(m.threshold or "")]
+
+
+def calibrate_thresholds(
+    monitors: list[Monitor],
+    tier_answers: Mapping[int, Mapping[str, JevAnswer]] | None = None,
+) -> int:
+    """10C.4 — replace generic placeholders with concrete thresholds.
+
+    The replacement used to be one static default per type, so a $200k
+    protocol and a $2B protocol got the same $50k alert line. *tier_answers*
+    (the 10.9 Score, keyed by monitor position) picks which preset tier's
+    value is written when it clears its bench threshold; the static default
+    stays as ``heuristicValue``. ``None`` is today's calibration. (#3892)
+    """
     changed = 0
-    for m in monitors:
+    for i, m in enumerate(monitors):
         th = m.threshold or ""
         if _is_placeholder_threshold(th):
             default = _DEFAULT_THRESHOLDS.get(m.type, "")
+            ans = ((tier_answers or {}).get(i) or {}).get("tier")
+            if ans is not None and m.type in _THRESHOLD_TIERS:
+                from audit_core.phases.p10_monitoring import jev_signals as _js
+
+                label = _js.score_label(ans, _js.THRESHOLD_TIER_LEVELS,
+                                        _js.THRESHOLD_TIER_TAU)
+                if label is not None:
+                    default = _THRESHOLD_TIERS[m.type][
+                        _js.THRESHOLD_TIER_LEVELS.index(label)]
+                m.jev = {**m.jev, "threshold": _js.stamp(
+                    ans, _DEFAULT_THRESHOLDS.get(m.type, ""), applied=label is not None,
+                    value=label or "unknown", preset=default)}
             if default and default != th:
                 m.threshold = default
                 changed += 1
@@ -201,8 +252,18 @@ def run_manual_monitoring(
     re_audit_scope: str = "",
     last_diff_reviewed: str = "",
     output_dir: Path | None = None,
+    scope: dict | None = None,
+    value_flow: dict | None = None,
+    submissions: list[dict] | None = None,
 ) -> Monitoring:
-    """Phase 10C — populate human-owned monitoring fields → Monitoring."""
+    """Phase 10C — populate human-owned monitoring fields → Monitoring.
+
+    *scope* and *value_flow* feed the 10.9 threshold-tier Score (the TVL and
+    the flow a monitor watches); *submissions* are incoming bounty submissions
+    the 10.13 dedup ranks against the audited findings into
+    ``bounty-dedup.json``. Neither changes anything without the typed model or
+    without a submission. (#3892, #3898)
+    """
     _log("finalising monitoring plan")
 
     report = report or {}
@@ -287,8 +348,27 @@ def run_manual_monitoring(
             acknowledge="24h", validate="72h", payout="30d",
         )
 
-    # 10C.4 — threshold calibration.
-    calibrated = calibrate_thresholds(mon.monitoringPlan.monitors)
+    # 10C.4 — threshold calibration. The tier Score is asked in the shell
+    # only when the model is on, and only for the placeholders it may tier.
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+    from audit_core.phases.p10_monitoring.automated_monitoring import _resolve_tvl
+
+    tiers = None
+    idx = tiered_placeholders(mon.monitoringPlan.monitors)
+    if idx:
+        with _js.session(output_dir) as js:
+            tiers = _js.ask_threshold_tiers(
+                js, mon.monitoringPlan.monitors, idx,
+                tvl=_resolve_tvl(scope or {}, report), value_flow=value_flow,
+            ).answers or None
+    calibrated = calibrate_thresholds(mon.monitoringPlan.monitors, tiers)
+
+    # 10.13 — bounty dedup of incoming submissions against the audited
+    # findings (#1235). Only when submissions were supplied. (#3898)
+    if submissions:
+        from audit_core.phases.p10_monitoring.bounty_dedup import run_bounty_dedup
+
+        run_bounty_dedup(submissions, report, repo=repo, output_dir=output_dir)
 
     if output_dir:
         save_raw(

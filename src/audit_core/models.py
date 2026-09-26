@@ -6087,6 +6087,9 @@ class MonitorCandidate:
     #: budget without meeting the word that says the prices are estimated.
     costMeasured: bool = False
     covers: list[str] = field(default_factory=list)
+    #: Typed-model (Jev) coverage Nouls per flow and the cost-tier Score
+    #: (10.11), beside the name match and the type proxy. Omitted while empty.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9450,6 +9453,11 @@ class Monitor:
     # when the monitor guards no traced finding. (#1284)
     findingId: str = ""
     sourceId: str = ""
+    #: Typed-model (Jev) provenance: the scored severity (10.1), the invariant
+    #: importance (10.2), the event relevance (10.3), the finding observability
+    #: and live-variant likelihood (10.4) and the threshold tier (10.9), each
+    #: beside the heuristic value it replaced. Omitted while empty. (#3722)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9458,6 +9466,10 @@ class MonitoringPlan:
     onCallRotation: str = ""
     coverageSource: str = "remediation.operationalReadiness.monitoring"
     monitors: list[Monitor] = field(default_factory=list)
+    #: What the typed model kept OUT of the plan and why: events it judged not
+    #: security-relevant (10.3), findings it judged unobservable (10.4). A
+    #: dropped monitor is a recorded decision, not a silent absence. (#3722)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9472,6 +9484,10 @@ class IncidentResponse:
     pausePathExists: bool = False
     pausePaths: list[str] = field(default_factory=list)
     responsePlaybooks: list[str] = field(default_factory=list)
+    #: Typed-model (Jev) provenance: the pause coverage (10.5), the escalation
+    #: classes (10.6) and the runbook applicability (10.8). Omitted while
+    #: empty. (#3722)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9534,6 +9550,9 @@ class InvariantCoverage:
     status: str = ""
     monitorId: str = ""
     reason: str = ""
+    #: Typed-model (Jev) observability Choice and importance Score (10.2),
+    #: beside the keyword result. Omitted while empty. (#3722)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9670,6 +9689,9 @@ class MonitorPattern:
     #: ``monitor_dsl.pattern_from_dict`` when the compiler reads it back.
     body: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    #: Typed-model (Jev) event and correlation-key Choices per step (10.10),
+    #: beside the name guessed from the call. Omitted while empty. (#3722)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -9685,6 +9707,9 @@ class UnloweredSource:
     sourceId: str = ""
     source: str = ""      # the invariant expression / scenario title
     reason: str = ""
+    #: Typed-model (Jev) answers that flagged this record for the agent
+    #: (10.10: a step with no matching declared event). Omitted while empty.
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass

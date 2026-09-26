@@ -37,7 +37,9 @@ monitors".
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from audit_core.artifact_io import atomic_write_text
 from audit_core.exploit_monitor import lower_scenario
@@ -148,6 +150,7 @@ def _existing_patterns(existing: dict | None, keep_origin: str) -> list[MonitorP
                 dict(row["provenance"])
                 if isinstance(row.get("provenance"), dict) else {}
             ),
+            jev=dict(row["jev"]) if isinstance(row.get("jev"), dict) else {},
         ))
     return out
 
@@ -192,6 +195,7 @@ def _merge(
             sourceId=str(r.get("sourceId") or ""),
             source=str(r.get("source") or ""),
             reason=str(r.get("reason") or ""),
+            jev=dict(r["jev"]) if isinstance(r.get("jev"), dict) else {},
         )
         for r in kept_skipped
     ] + fresh_skipped
@@ -376,12 +380,66 @@ def _exploit_scenarios(
     return out
 
 
+def exploit_step_actions(
+    exploit_chains: dict | None, validated_findings: dict | None,
+) -> list[tuple[str, list[str]]]:
+    """``(source id, [step action, ...])`` per p6 record: what 10.10 asks about."""
+    from audit_core.exploit_monitor import _steps_of
+
+    return [(sid, [a for a, _ in _steps_of(sc)])
+            for sid, sc in _exploit_scenarios(exploit_chains, validated_findings)]
+
+
+def _resolve_events(
+    source_id: str, steps: list[str], answers: Mapping[Any, Mapping[str, Any]],
+) -> tuple[list[str] | None, dict]:
+    """The declared event per step from the 10.10 answers, and the record.
+
+    ``(names, jev)``: *names* is ``None`` unless every step resolved to a
+    declared event with confidence, because a monitor that watches a real
+    event for one step and a guessed one for the next never fires either.
+    """
+    from audit_core.exploit_monitor import _event_name
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    names: list[str] = []
+    rows: list[dict] = []
+    ok = True
+    for i, action in enumerate(steps):
+        a = answers.get((source_id, i)) or {}
+        ev, corr = a.get("event"), a.get("correlation")
+        guess = _event_name(action)
+        label = _js.confident_label(ev, _js.EXPLOIT_EVENT_TAU) if ev is not None else None
+        if label == "none":
+            label = None
+        row: dict = {"step": i, "call": action}
+        if ev is None:
+            row["event"] = {"answer": "unknown", "heuristicValue": guess, "applied": False,
+                            "reason": ("the called function or its contract declares no "
+                                       "event to choose from")}
+        else:
+            row["event"] = _js.stamp(ev, guess, applied=label is not None,
+                                     value=label or "unknown")
+        if corr is not None:
+            ck = _js.confident_label(corr, _js.EXPLOIT_EVENT_TAU)
+            ck = ck if ck and label and ck.startswith(f"{label}.") else None
+            row["correlationKey"] = _js.stamp(
+                corr, "victim", applied=ck is not None,
+                value=ck.split(".", 1)[1] if ck else "unknown")
+        rows.append(row)
+        if label is None:
+            ok = False
+        names.append(label or "")
+    return (names if ok else None), {"steps": rows}
+
+
 def build_exploit_monitors(
     exploit_chains: dict | None,
     validated_findings: dict | None,
     *,
     existing: dict | None = None,
     severity: str = "critical",
+    event_answers: Mapping[Any, Mapping[str, Any]] | None = None,
 ) -> MonitorPatterns:
     """Lower every p6 exploit sequence to a correlated detection pattern. Pure.
 
@@ -389,14 +447,46 @@ def build_exploit_monitors(
     instead of the ``lower_scenarios`` roll-up: the roll-up loses which chain or
     finding each monitor watches for, and a detection pattern that cannot cite
     the exploit it detects is a monitor nobody can triage an alert from.
+
+    *event_answers* are the 10.10 Choices keyed ``(source id, step)``. The
+    event name used to be guessed from the call (``withdraw`` → ``Withdraw``),
+    so a monitor for a function that emits ``Withdrawn`` never fired. With the
+    answers, a record whose every step resolves to a declared event lowers to
+    those events; a record with a step that does not is flagged for the agent
+    in ``skipped`` rather than emitted with a guessed name. ``None`` (the
+    no-key path) is today's lowering exactly. (#3893)
     """
     scenarios = _exploit_scenarios(exploit_chains, validated_findings)
     patterns: list[MonitorPattern] = []
     unlowered: list[UnloweredSource] = []
+    step_actions = dict(exploit_step_actions(exploit_chains, validated_findings)) \
+        if event_answers is not None else {}
 
     for source_id, scenario in scenarios:
         title = str(scenario.get("title") or "")
-        ep = lower_scenario(scenario, severity=_severity_of(scenario, severity))
+        names: list[str] | None = None
+        jev_rec: dict = {}
+        if event_answers is not None and step_actions.get(source_id):
+            names, jev_rec = _resolve_events(source_id, step_actions[source_id], event_answers)
+            if names is None:
+                unlowered.append(UnloweredSource(
+                    origin=ORIGIN_EXPLOIT, sourceId=source_id, source=title,
+                    reason=(
+                        "the typed model could not match every exploit step to an "
+                        "event the contract declares, so no monitor is emitted with "
+                        "a guessed name. Name the emitted event for each step"
+                    ),
+                    jev=jev_rec,
+                ))
+                continue
+        kw: dict[str, Any] = {}
+        keys = [r.get("correlationKey") or {} for r in jev_rec.get("steps", [])]
+        if names and keys and all(k.get("applied") for k in keys):
+            # Correlate on the argument each declared event names the victim
+            # by, not on an assumed `victim` field no event carries. (#3893)
+            kw["correlate_on"] = tuple(dict.fromkeys(str(k["answer"]) for k in keys))
+        ep = lower_scenario(scenario, severity=_severity_of(scenario, severity),
+                            event_names=names, **kw)
         if ep is None:
             unlowered.append(UnloweredSource(
                 origin=ORIGIN_EXPLOIT, sourceId=source_id, source=title,
@@ -411,6 +501,8 @@ def build_exploit_monitors(
             ep, origin=ORIGIN_EXPLOIT, index=len(patterns) + 1,
             source_id=source_id,
         ))
+        if jev_rec:
+            patterns[-1].jev = jev_rec
 
     if not scenarios:
         source = LoweringSource(
@@ -438,11 +530,26 @@ def run_exploit_monitors(
     existing: dict | None = None,
     severity: str = "critical",
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    audit_output: Path | None = None,
 ) -> MonitorPatterns:
-    """Lower the p6 exploits and write ``monitor-patterns.json``. The shell."""
+    """Lower the p6 exploits and write ``monitor-patterns.json``. The shell.
+
+    *repo* and *audit_output* (the audit-output root the Jev session records
+    under) feed the 10.10 event Choices; nothing is asked without the key.
+    """
     _log("10.7", "lowering p6 exploit scenarios to detection patterns")
+    from audit_core.phases.p10_monitoring import jev_signals as _js
+
+    answers = None
+    with _js.session(audit_output if audit_output is not None else output_dir) as js:
+        if js.enabled and repo is not None:
+            answers = _js.ask_exploit_events(
+                js, exploit_step_actions(exploit_chains, validated_findings),
+                index=_js.SourceIndex(repo)).answers
     result = build_exploit_monitors(
         exploit_chains, validated_findings, existing=existing, severity=severity,
+        event_answers=answers,
     )
     _report(result, "10.7", ORIGIN_EXPLOIT)
     _write(result.to_dict(), output_dir, "monitor-patterns.json")
