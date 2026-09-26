@@ -337,6 +337,102 @@ def test_triage_signal_never_downgrades_and_never_touches_poc_runs():
     assert low[0].jev["exploitLikely"]["counted"] is False
 
 
+# ── 6.8 / 6.9: manual exploit development ──────────────────────────────────
+
+
+_NA_PREP = {"candidates": [
+    # A substring carve-out: the class says "informational".
+    {"id": "CAND-001", "title": "The setter lets anyone change the fee",
+     "sourceId": "F-001", "suggestedClassification": "informational"},
+    # A passing PoC with the same carve-out label: never N/A. (#3531)
+    {"id": "CAND-002", "title": "Owner can sweep the vault balance",
+     "sourceId": "F-002", "suggestedClassification": "informational"},
+    # An N/A reason someone wrote: it stands whatever the model says.
+    {"id": "CAND-003", "title": "Gas nit", "sourceId": "",
+     "pocNotApplicableReason": "gas-only: no state an attacker can move"},
+]}
+_NA_VALIDATION = {
+    "validatedCandidates": [
+        {"candidateId": "CAND-001", "verdict": "discard"},
+        {"candidateId": "CAND-002", "verdict": "discard"},
+        {"candidateId": "CAND-003", "verdict": "discard"},
+    ],
+    "incentiveScreens": [
+        {"candidateId": "CAND-001", "profitable": "unknown"},
+        {"candidateId": "CAND-002", "profitable": "likely", "outcome": "destruction"},
+    ],
+    "pocRuns": [{"candidateId": "CAND-002", "status": "passing",
+                 "path": "test/Sweep.t.sol"}],
+}
+
+
+def _run_6c(tmp_path: Path):
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        run_manual_exploit_development,
+    )
+
+    repo = _repo(tmp_path)
+    root = _root_with_findings(tmp_path)
+    res = run_manual_exploit_development(
+        repo, _NA_PREP, _NA_VALIDATION, manual_findings=FINDINGS,
+        output_dir=root / "p6_exploit_development")
+    return {f.id: f for f in res.findings}, res, root
+
+
+def test_6c_no_key_is_unchanged(tmp_path):
+    by_id, res, root = _run_6c(tmp_path)
+    assert _no_jev_keys(res.to_dict())
+    assert by_id["CAND-001"].status == "not-applicable"
+    assert by_id["CAND-001"].poc.notApplicableReason.startswith("classified 'informational'")
+    assert by_id["CAND-002"].status == "proven"
+    assert not (root / jev.DECISIONS_FILE).exists()
+
+
+def test_6c_model_na_carries_a_decision_and_class_but_no_invented_text(tmp_path):
+    answers = {"notApplicable": 0.95, "reasonClass": "informational",
+               "outcome": "extraction"}
+    with jev.override_transport(StubTransport(lambda n, q, s: answers.get(n))):
+        by_id, res, root = _run_6c(tmp_path)
+    records = _decisions(root)
+    na = by_id["CAND-001"]
+    assert na.status == "not-applicable"
+    assert na.poc.notApplicableReason == ""  # the reason text is the agent's
+    assert na.jev["notApplicable"]["jevDecisionId"] in records
+    assert na.jev["notApplicable"]["reasonClass"] == "informational"
+    # A passing PoC is proof, whatever the Noul says.
+    assert by_id["CAND-002"].status == "proven"
+    # The written reason stands, with the pre-score beside it.
+    assert by_id["CAND-003"].status == "not-applicable"
+    assert by_id["CAND-003"].poc.notApplicableReason.startswith("gas-only")
+    assert "jevDecisionId" in by_id["CAND-003"].jev["notApplicable"]
+    # 6.9: a blank outcome is filled; a set one is not.
+    assert na.economics.outcome == "extraction"
+    assert na.jev["economics.outcome"]["jevDecisionId"] in records
+    assert by_id["CAND-002"].economics.outcome == "destruction"
+    assert "economics.outcome" not in by_id["CAND-002"].jev
+    assert jev.validation_issues(root) == []
+
+
+def test_6c_below_threshold_the_candidate_stays_a_candidate(tmp_path):
+    answers = {"notApplicable": 0.4, "reasonClass": "informational"}
+    with jev.override_transport(StubTransport(lambda n, q, s: answers.get(n))):
+        by_id, res, _ = _run_6c(tmp_path)
+    assert "CAND-001" not in by_id
+    assert "CAND-001" in {d.id for d in res.discarded}
+
+
+def test_low_confidence_outcome_stays_blank():
+    from audit_core.models import FindingEconomics
+    from audit_core.phases.p6_exploit_development.manual_exploit_development import (
+        apply_outcome_answer,
+    )
+
+    econ = FindingEconomics()
+    entry = apply_outcome_answer(
+        econ, _choice("extraction", ["extraction", "destruction", "transfer"], 0.4))
+    assert econ.outcome == "" and entry["value"] == "unknown"
+
+
 def test_validate_rejects_an_answer_without_a_decision_id(tmp_path):
     from audit_core.validate import _check_red_team_answers
 
