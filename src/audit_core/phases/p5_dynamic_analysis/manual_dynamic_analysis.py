@@ -1043,6 +1043,10 @@ def _campaign_to_models(camp: dict) -> tuple[list[SuiteRun], list[Violation]]:
             counterexample=v.get("counterexample", ""),
             severity=v.get("severity", ""),
             findingId=v.get("findingId", ""),
+            # The 5.6 class rides along when the model classed the break; it
+            # is absent (and stays absent) otherwise. (#3750)
+            triageClass=v.get("triageClass", ""),
+            jev=dict(v.get("jev") or {}),
         )
         for v in camp.get("violations") or []
     ]
@@ -1230,7 +1234,7 @@ def run_manual_dynamic_analysis(
     # forge) keeps a non-Foundry target degrading cleanly; ``run_invariants``
     # reports a build/setup failure as not-run (never a fabricated violation).
     if should_autorun_campaign(repo, skip_tools):
-        camp = run_invariants(repo, skip_tools=skip_tools)
+        camp = run_invariants(repo, skip_tools=skip_tools, output_dir=output_dir)
         if camp.get("ran"):
             camp_runs, camp_viols = _campaign_to_models(camp)
             all_runs.extend(camp_runs)

@@ -35,6 +35,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     invariant_coverage,
     invariants_from_artefacts,
     select_target_contract,
+    triage_violations,
 )
 from audit_core.runner import (
     audit_core_test_dir,
@@ -715,6 +716,10 @@ def run_halmos(
     parsed = parse_halmos_output(out)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
+    # A counterexample is classed as a breach or a harness artefact when the
+    # typed model runs; the rows themselves are what halmos reported. (#3750)
+    triage_violations(result["violations"], repo=repo, output_dir=output_dir,
+                      raw_output=out, tool="halmos")
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["inconclusiveProperties"] = [
         {"property": u["name"], "tool": "halmos", "verdict": u["verdict"]}

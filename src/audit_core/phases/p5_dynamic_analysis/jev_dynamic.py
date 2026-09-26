@@ -338,13 +338,19 @@ _VERDICT_LINE_RE = re.compile(r"^\s*\[(?:PASS|FAIL)", re.MULTILINE)
 
 
 def failure_block(raw: str, name: str) -> str:
-    """The tool output for the failure named *name*: its line to the next verdict."""
+    """The tool output for the failure named *name*, from its ``[FAIL`` head.
+
+    Foundry prints a stateful-invariant break as the ``[FAIL …]`` head, then
+    the shrunk ``[Sequence]``, then the name; a unit failure puts the name on
+    the head's line. Starting at the head before the name covers both.
+    """
     if not raw or not name:
         return ""
     at = raw.find(name)
     if at == -1:
         return ""
-    start = raw.rfind("\n", 0, at) + 1
+    head = raw.rfind("[FAIL", 0, at)
+    start = raw.rfind("\n", 0, head if head != -1 else at) + 1
     nxt = _VERDICT_LINE_RE.search(raw, at + len(name))
     end = nxt.start() if nxt else len(raw)
     return raw[start:min(end, start + FAILURE_WINDOW_CHARS)]
@@ -399,6 +405,11 @@ def counterexample_state(row: Any, *, repo: Path | str | None = None,
     ):
         if value:
             state[key] = value
+    # A formal tool's row names the source line it refuted (SMTChecker): the
+    # function there is the code the counterexample is about.
+    file, line = str(_get(row, "file") or ""), _get(row, "line")
+    if file and isinstance(line, int) and line > 0:
+        return code_state(repo, file, line, state)
     return state
 
 
@@ -407,6 +418,7 @@ def triage_counterexamples(
     consumer: str, raw_output: str = "",
     expressions: Mapping[str, str] | None = None,
     test_sources: Mapping[str, str] | None = None,
+    extra_questions: Any = None,
 ) -> str:
     """5.6: class every violation row as a breach or a harness artefact. Shell.
 
@@ -421,6 +433,11 @@ def triage_counterexamples(
     function, so a stub is never sent. Without the model nothing is written
     and the skip reason is returned for the caller to log. Rows are dicts or
     model objects; both are updated in place.
+
+    *extra_questions*, a callable ``row -> {name: question}``, adds a
+    producer's own advisory questions about the same state to the same request
+    (one request per state); each answer is stamped under ``jev[name]`` and
+    changes nothing else.
     """
     if not rows:
         return ""
@@ -431,23 +448,29 @@ def triage_counterexamples(
         cons = []
         for row in rows:
             prop = str(_get(row, "property") or "")
+            qs: dict[str, Any] = {"triageClass": COUNTEREXAMPLE_TRIAGE}
+            extra = dict(extra_questions(row) if extra_questions else {})
+            qs.update(extra)
             items.append((
                 counterexample_state(
                     row, repo=repo, raw_output=raw_output,
                     expression=(expressions or {}).get(prop, ""),
                     test_source=(test_sources or {}).get(prop, "")),
-                {"triageClass": COUNTEREXAMPLE_TRIAGE}))
-            cons.append(f"{consumer}[{_get(row, 'tool') or ''}:{prop}].triageClass")
+                qs))
+            key = f"{consumer}[{_get(row, 'tool') or ''}:{prop}]"
+            cons.append({name: f"{key}.{'triageClass' if name == 'triageClass' else 'jev.' + name}"
+                         for name in qs})
         results = js.ask_many(items, consumers=cons)
     reason = ""
     for row, res in zip(rows, results, strict=True):
-        ans = res.get("triageClass")
-        if ans is None:
+        if not res.answers:
             reason = reason or res.skippedReason
             continue
-        _set(row, "triageClass", ans.label(TRIAGE_TAU))
         jev_rec = dict(_get(row, "jev") or {})
-        jev_rec["triageClass"] = stamp(ans)
+        for name, ans in res.answers.items():
+            if name == "triageClass":
+                _set(row, "triageClass", ans.label(TRIAGE_TAU))
+            jev_rec[name] = stamp(ans)
         _set(row, "jev", jev_rec)
     return reason
 

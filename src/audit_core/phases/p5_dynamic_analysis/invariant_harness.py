@@ -1509,6 +1509,31 @@ def _to_violations(failures: list[dict]) -> list[dict]:
     ]
 
 
+def triage_violations(
+    violations: list[dict], *, repo: Path | None, output_dir: Path | None,
+    raw_output: str = "", tool: str = "forge",
+    extra_questions: object = None,
+) -> None:
+    """5.6: stamp ``triageClass`` on violation rows when the model runs. Shell.
+
+    Every non-stub ``[FAIL]`` used to become a High with nothing checking the
+    p5 doc's "confirmed a real breach, not a harness artifact"; a setUp
+    mistake, an unreachable precondition, a wrong assertion and a fee sink
+    (which ``ghost_invariants`` admits trips its own conservation property)
+    all arrived downstream as the same High. The class sits beside the row as
+    one more signal. The row count and ``severity`` are what the tool produced,
+    and without the key nothing is added to any row. (#3750)
+    """
+    from audit_core.phases.p5_dynamic_analysis.jev_dynamic import triage_counterexamples
+
+    skipped = triage_counterexamples(
+        violations, repo=repo, output_dir=output_dir,
+        consumer="p5_dynamic_analysis/test-results.json#violations",
+        raw_output=raw_output, extra_questions=extra_questions)
+    if skipped:
+        log("5C", f"{tool} violations were not triaged: {skipped}")
+
+
 #: `invariant_reg_F_002_fam_solvency` → `F-002`. Keyed on the id shape the
 #: regression producer mints, so an ordinary invariant never matches.
 _REGRESSION_NAME_RE = re.compile(r"^invariant_reg_([A-Za-z]+)_(\d+)_fam_")
@@ -1536,11 +1561,17 @@ def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
 
 def run_invariants(
     repo: Path, *, skip_tools: bool = False, timeout: int = 1800,
+    output_dir: Path | None = None,
 ) -> dict:
     """Run the generated invariant suite with ``forge test`` and ingest failures.
 
     Skips gracefully when Foundry is absent; the parser is covered directly so a
     seeded violation is caught without the toolchain present.
+
+    Every real violation is then classed by the typed model as a breach or a
+    harness artefact (``triageClass``) when the key is set; *output_dir* is
+    where that decision is recorded. The stub filter has already run, so a stub
+    never reaches the model. (#3750)
     """
     repo = Path(repo)
     result: dict = {
@@ -1584,6 +1615,7 @@ def run_invariants(
         return result
     result["ran"] = True
     violations = _to_violations(failures)
+    triage_violations(violations, repo=repo, output_dir=output_dir, raw_output=text)
     # `ok` keys on REAL violations: a suite whose only failures are unencoded
     # stubs has not broken any property, so it must not be reported as a failed
     # campaign either.

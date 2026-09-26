@@ -351,3 +351,163 @@ def test_score_orders_only_the_contingent_pool(tmp_path):
     assert rows["C2"]["jev"]["fuzzPriority"]["jevDecisionId"] in _ids(tmp_path)
     assert all(c.startswith(_GATE_CONSUMER) and c.endswith(("[C1].priority", "[C2].priority"))
                for c in _consumers(tmp_path))
+
+
+# ── 5.6: counterexample triage ───────────────────────────────────────────────
+
+from audit_core.models import DynamicAnalysisResults  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import manual_dynamic_analysis as mda  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import smtchecker as smt  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (  # noqa: E402
+    harness_violations,
+)
+
+_FORGE_FAIL = """
+Ran 3 tests for test/audit-core/Invariants.t.sol:Invariants
+[FAIL: solvency broken] invariant_solvency() (runs: 1, calls: 1, reverts: 0)
+[FAIL: ghost conservation]
+	[Sequence] (original: 2, shrunk: 1)
+		sender=0x01 addr=[test/audit-core/Handler.sol:Handler]0x02 calldata=donate(uint256) args=[5]
+ invariant_ghostConservation() (runs: 1, calls: 1, reverts: 0)
+[FAIL: invariant_x not implemented] invariant_x() (runs: 1, calls: 1, reverts: 0)
+Test result: FAILED. 0 passed; 3 failed
+"""
+
+_LEGACY_VIOLATION_KEYS = {"property", "method", "tool", "counterexample", "severity", "findingId"}
+
+
+def _fake_forge(monkeypatch, output: str) -> None:
+    class _Proc:
+        returncode = 1
+        stdout = output
+        stderr = ""
+
+    monkeypatch.setattr(ih, "which", lambda name: True)
+    monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+
+
+def _harness_repo(tmp_path: Path) -> Path:
+    d = tmp_path / "test" / "audit-core"
+    d.mkdir(parents=True)
+    (d / "Invariants.t.sol").write_text(
+        "contract Invariants {\n"
+        "  function invariant_solvency() public { assertLe(target.owed(), target.held()); }\n"
+        "  function invariant_ghostConservation() public {\n"
+        "    assertLe(handler.ghost_sumDeposits(), target.totalAssets() + handler.ghost_sumWithdrawals());\n"
+        "  }\n}\n")
+    (d / "Handler.sol").write_text(
+        "contract Handler {\n"
+        "  function donate(uint256 a) public { token.transfer(address(target), a); }\n}\n")
+    return tmp_path
+
+
+def test_violations_without_key_keep_their_legacy_shape(tmp_path, monkeypatch):
+    _fake_forge(monkeypatch, _FORGE_FAIL)
+    res = ih.run_invariants(_harness_repo(tmp_path), output_dir=tmp_path / "out")
+    assert [v["property"] for v in res["violations"]] == [
+        "invariant_solvency", "invariant_ghostConservation"]
+    assert all(set(v) == _LEGACY_VIOLATION_KEYS for v in res["violations"])
+    _runs, viols = mda._campaign_to_models(res)
+    dumped = DynamicAnalysisResults(violations=viols).to_dict()["violations"]
+    assert all(set(v) == _LEGACY_VIOLATION_KEYS for v in dumped)
+
+
+def test_each_violation_is_classed_and_the_stub_is_never_sent(tmp_path, monkeypatch):
+    _fake_forge(monkeypatch, _FORGE_FAIL)
+    repo = _harness_repo(tmp_path)
+    seen: list[dict] = []
+
+    def answer(name, q, state):
+        seen.append(state)
+        if "ghost_sumDeposits" in state.get("propertySource", ""):
+            assert "donate" in state["handlerFunctions"]
+            return "fee/donation-sink"
+        return "real-breach"
+
+    plain = ih.run_invariants(repo, output_dir=tmp_path / "out")
+    with jev.override_transport(StubTransport(answer)):
+        res = ih.run_invariants(repo, output_dir=tmp_path / "out")
+    assert len(seen) == 2 and all(s["property"] != "invariant_x" for s in seen)
+    assert len(res["violations"]) == len(plain["violations"])
+    assert [v["severity"] for v in res["violations"]] == [
+        v["severity"] for v in plain["violations"]]
+    by_prop = {v["property"]: v for v in res["violations"]}
+    assert by_prop["invariant_ghostConservation"]["triageClass"] == "fee/donation-sink"
+    assert by_prop["invariant_solvency"]["triageClass"] == "real-breach"
+    for v in res["violations"]:
+        assert v["jev"]["triageClass"]["jevDecisionId"] in _ids(tmp_path / "out")
+    # The class survives the 5C campaign mapping into test-results.json.
+    _runs, viols = mda._campaign_to_models(res)
+    dumped = DynamicAnalysisResults(violations=viols).to_dict()["violations"]
+    assert {v["triageClass"] for v in dumped} == {"real-breach", "fee/donation-sink"}
+
+
+def test_a_low_confidence_class_lands_as_unknown(tmp_path, monkeypatch):
+    _fake_forge(monkeypatch, _FORGE_FAIL)
+    with jev.override_transport(StubTransport(
+            lambda n, q, s: _choice("harness-setup", 0.4))):
+        res = ih.run_invariants(_harness_repo(tmp_path), output_dir=tmp_path)
+    assert {v["triageClass"] for v in res["violations"]} == {"unknown"}
+
+
+def _smt_result() -> dict:
+    findings = [
+        {"target": "overflow", "file": "src/C.sol", "line": 3, "engine": "chc",
+         "code": "4984", "message": "Overflow", "counterexample": "x = 2**256-1"},
+        {"target": "divByZero", "file": "src/C.sol", "line": 4, "engine": "chc",
+         "code": "4281", "message": "Division by zero", "counterexample": ""},
+    ]
+    return {"tool": "smtchecker", "engine": "chc", "findings": findings,
+            "violations": smt._to_violations(findings), "provenProperties": [],
+            "testRuns": []}
+
+
+def test_smtchecker_without_key_is_unchanged(tmp_path):
+    before = json.dumps(_smt_result())
+    after = smt._jev_triage(_smt_result(), tmp_path, tmp_path)
+    assert json.dumps(after) == before
+    sa = smt.fold_into_static_analysis(None, after)
+    assert all("jev" not in f for f in sa["runs"][0]["findings"])
+
+
+def test_smtchecker_counterexample_is_classed_and_its_reachability_advised(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "C.sol").write_text(
+        "contract C {\n  function f(uint x) public {\n    uint y = x + 1;\n"
+        "    uint z = 1 / x;\n  }\n}\n")
+    asked: dict[str, set[str]] = {}
+
+    def answer(name, q, state):
+        asked.setdefault(state["property"], set()).add(name)
+        assert "function f" in state["function"]
+        return 0.2 if name == "reachable" else "real-breach"
+
+    with jev.override_transport(StubTransport(answer)):
+        res = smt._jev_triage(_smt_result(), tmp_path, tmp_path)
+    # One request per diagnostic; reachability only where there is a counterexample.
+    assert asked == {"overflow": {"triageClass", "reachable"}, "divByZero": {"triageClass"}}
+    over = res["violations"][0]
+    assert over["severity"] == "high" and over["triageClass"] == "real-breach"
+    assert over["jev"]["reachable"]["jevProbability"] == pytest.approx(0.2)
+    sa = smt.fold_into_static_analysis(None, res)
+    rows = sa["runs"][0]["findings"]
+    assert len(rows) == 2
+    assert rows[0]["jev"]["reachable"]["jevDecisionId"] in _ids(tmp_path)
+    assert [r["severity"] for r in rows] == ["high", "medium"]
+
+
+def test_two_instance_break_carries_the_campaign_class():
+    manifest = {"status": "scaffolded", "assertedInvariants": ["XI-1"]}
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        HARNESS_INVARIANTS,
+    )
+    prop = sorted(HARNESS_INVARIANTS)[0]
+    plain = harness_violations(manifest, {"violations": [
+        {"property": prop, "counterexample": "sum broke"}]})
+    assert "triageClass" not in plain[0] and "jev" not in plain[0]
+    classed = harness_violations(manifest, {"violations": [
+        {"property": prop, "counterexample": "sum broke", "triageClass": "real-breach",
+         "jev": {"triageClass": {"jevDecisionId": "JEV-000000000000"}}}]})
+    assert classed[0]["triageClass"] == "real-breach"
+    assert classed[0]["jev"]["triageClass"]["jevDecisionId"] == "JEV-000000000000"
