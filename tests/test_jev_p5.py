@@ -234,3 +234,55 @@ def test_score_reorders_only_inside_a_tier_and_pairs_the_paraphrase(tmp_path):
     assert len(result.invariants) == len(heuristic.invariants)   # proposed, not merged
     tagged = [e for e in result.invariants if e.jev.get("mergeProposals")]
     assert len(tagged) == 2
+
+
+# ── 5.4: derived-invariant fuzz priority ─────────────────────────────────────
+
+from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (  # noqa: E402
+    run_invariant_derivation,
+)
+
+_VAULT = """
+pragma solidity ^0.8.20;
+contract Vault is ERC4626 {
+    function convertToAssets(uint256 s) public view returns (uint256) {}
+    function convertToShares(uint256 a) public view returns (uint256) {}
+    function totalAssets() public view returns (uint256) {}
+    function totalSupply() public view returns (uint256) {}
+    function balanceOf(address a) public view returns (uint256) {}
+    function deposit(uint256 a) external {}
+}
+"""
+
+
+def test_derivation_without_key_is_byte_identical(tmp_path):
+    src = [("src/Vault.sol", _VAULT)]
+    plain = run_invariant_derivation(Path("."), src).to_dict()
+    keyed = run_invariant_derivation(
+        Path("."), src, output_dir=tmp_path / "p5_dynamic_analysis").to_dict()
+    assert json.dumps(keyed) == json.dumps(plain)
+    assert all("jev" not in i for i in keyed["candidateInvariants"])
+
+
+def test_derivation_score_reorders_the_same_set(tmp_path):
+    src = [("src/Vault.sol", _VAULT)]
+    heuristic = run_invariant_derivation(Path("."), src)
+    last = heuristic.candidateInvariants[-1].id
+
+    def answer(name, q, state):
+        assert state["contract_context"]["contract"] == "Vault"
+        return 4 if state["invariant"] == next(
+            i.description or i.id for i in heuristic.candidateInvariants
+            if i.id == last) else 1
+
+    with jev.override_transport(StubTransport(answer)):
+        res = run_invariant_derivation(
+            Path("."), src, output_dir=tmp_path / "p5_dynamic_analysis")
+    assert sorted(i.id for i in res.candidateInvariants) == sorted(
+        i.id for i in heuristic.candidateInvariants)
+    assert res.candidateInvariants[0].id == last
+    ids = _ids(tmp_path)
+    for inv in res.candidateInvariants:
+        assert inv.jev["fuzzPriority"]["jevDecisionId"] in ids
+        assert inv.jev["fuzzPriority"]["heuristicValue"] == inv.severity
+    assert any(c.endswith(".fuzzPriority") for c in _consumers(tmp_path))

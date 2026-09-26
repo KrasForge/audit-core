@@ -519,6 +519,80 @@ def _priority_fuzz_targets(
     return out
 
 
+def _contract_context(
+    sources: list[tuple[str, str]], contract: str,
+) -> dict:
+    """The declaring file's skeleton for *contract*, or ``{}`` when not found."""
+    from audit_core.jev_state import contract_context
+
+    pat = re.compile(rf"\b(?:contract|library|abstract\s+contract)\s+{re.escape(contract)}\b")
+    for path, text in sources:
+        m = pat.search(text or "")
+        if m:
+            brace = text.find("{", m.end())
+            if brace != -1:
+                return {"file": str(path), **contract_context(text, brace + 1)}
+    return {}
+
+
+def jev_fuzz_priority(
+    invariants: list[DerivedInvariant], sources: list[tuple[str, str]], *,
+    output_dir: Path | None,
+) -> list[DerivedInvariant]:
+    """5.4: order the derived invariants by a per-target Score. Shell. (#3734)
+
+    The Datalog template's ``severity`` is "a RANKING and nothing else" (#3353),
+    and it is a property of the TEMPLATE: every ERC-4626 share-price candidate
+    ranks the same on every vault. One Score per derived invariant, with its
+    property, family and contract context in state, replaces it as the sort
+    key; family, contract and id stay the deterministic tie-breaks, and the
+    template severity is kept as ``heuristicValue``. The set of invariants is
+    never changed, only its order. Returns *invariants* unchanged, and logs
+    why, when the model did not run.
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+    from audit_core.runner import log
+
+    if not invariants:
+        return invariants
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            log("5-derive", f"derived-invariant order kept the template severity: "
+                            f"{js.skippedReason}")
+            return invariants
+        contexts: dict[str, dict] = {}
+        items = []
+        for inv in invariants:
+            if inv.contract not in contexts:
+                contexts[inv.contract] = _contract_context(sources, inv.contract)
+            items.append(({
+                "invariant": inv.description or inv.id,
+                "expression": inv.expression,
+                "family": inv.family,
+                "contract": inv.contract,
+                "preconditions": list(inv.preconditions),
+                "contract_context": contexts[inv.contract],
+            }, {"priority": jd.FUZZ_PRIORITY}))
+        results = js.ask_many(items, consumers=[
+            f"p5_dynamic_analysis/invariant-derivation.json#candidateInvariants"
+            f"[{inv.contract}:{inv.id}].fuzzPriority" for inv in invariants])
+    scores: dict[int, float] = {}
+    for n, (inv, res) in enumerate(zip(invariants, results, strict=True)):
+        ans = res.get("priority")
+        if ans is None:
+            continue
+        scores[n] = ans.normalized()
+        inv.jev = {**inv.jev, "fuzzPriority": jd.stamp(
+            ans, answer=jd.FUZZ_PRIORITY.levels[ans.level()],
+            heuristicValue=inv.severity)}
+    if not scores:
+        return invariants
+    order = sorted(range(len(invariants)), key=lambda n: (
+        0 if n in scores else 1, -scores.get(n, 0.0),
+        invariants[n].family, invariants[n].contract, invariants[n].id))
+    return [invariants[n] for n in order]
+
+
 def _suffix(note: str) -> str:
     """*note* appended to an existing sentence, or nothing at all."""
     return f"; {note}" if note else ""
@@ -571,6 +645,7 @@ def run_invariant_derivation(
     writes_by_function: dict[str, list[str]] | None = None,
     sample_provenance: dict | None = None,
     changed_surface: frozenset[str] | None = None,
+    output_dir: Path | None = None,
 ) -> InvariantDerivation:
     """Derive ranked candidate invariants + harness skeletons for a target.
 
@@ -588,6 +663,9 @@ def run_invariant_derivation(
     the identifier set ``fork_delta`` reports as modified: a mined predicate over
     it is listed in ``priorityFuzzTargets``, which is a ranking and never a
     promotion — the seed stays ``verified: False``. (#3353, #3354)
+
+    *output_dir* is read only by the typed model's fuzz-priority Score, when
+    the key is set; without it the order is the template severity. (#3734)
     """
     facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
     # The miner's derived terms (`sum(<ledger>)`, `count(<ledger>)`) are steered
@@ -696,6 +774,7 @@ def run_invariant_derivation(
         # counting it as descriptive here would under-report the only assertions
         # a non-protocol-typed target has. (#3268)
         seeded_checkable = sum(1 for i in seeded if i.machineCheckable)
+        seeded = jev_fuzz_priority(seeded, sources, output_dir=output_dir)
         return InvariantDerivation(
             status="run", rulesetVersion=RULESET_VERSION,
             factSources=sources_used, contractsAnalyzed=contracts,
@@ -735,6 +814,9 @@ def run_invariant_derivation(
     # taxonomy templates), so one ranked queue covers both origins. (#3079)
     invariants.extend(seeded)
     invariants.sort(key=lambda i: (-i.severity, i.family, i.contract, i.id))
+    # The template severity is a property of the template, not of this target;
+    # a model Score replaces it as the sort key when the key is set. (#3734)
+    invariants = jev_fuzz_priority(invariants, sources, output_dir=output_dir)
 
     harnesses = [
         DerivedHarness(
