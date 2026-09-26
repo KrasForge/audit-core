@@ -21,6 +21,7 @@ from audit_core.models import (
     EngagementSource,
     KnownIssueEntry,
     PreviousAuditEntry,
+    ScopeActor,
     ScopeArtefact,
     ScopeDependency,
     TargetRepo,
@@ -1265,6 +1266,9 @@ def run_scope_recon(
     # step (the bounty competition + resolved repo link) would be clobbered.
     _merge_prior_source(scope, output_dir)
 
+    # 0.15: the p1 actor trust answer, when one exists. (#3795)
+    _seed_scope_actor_trust(scope, output_dir)
+
     js.flush()
     _log("done")
     return scope
@@ -1936,3 +1940,119 @@ def _jev_known_issue_reader(js: Any) -> Callable[[str, str], list[KnownIssueEntr
     return read
 
 
+# ── 0.15: the p1 actor trust answer, carried into scope.actors ──────────────
+
+_TRUST_LEVELS = ("trusted", "semi-trusted", "untrusted")
+
+
+def _p1_trust(actor: dict) -> tuple[str, str, dict]:
+    """``(trustLevel, decision id, provenance)`` of one p1 actor, or blanks.
+
+    Only a model-origin level counts: the answer #3835 (row 1.7) stamps with a
+    decision id. The id is read from the actor's ``jev.trustLevel`` map, or
+    from a flat ``trustLevelJevDecisionId`` / ``jevDecisionId``, whichever
+    the p1 producer writes; a level with no id is the agent's or the scope's
+    own and is not the answer this row consumes.
+    """
+    level = actor.get("trustLevel")
+    if not isinstance(level, str) or level.strip().lower() not in _TRUST_LEVELS:
+        return "", "", {}
+    ann = actor.get("jev") if isinstance(actor.get("jev"), dict) else {}
+    tl = ann.get("trustLevel") if isinstance(ann.get("trustLevel"), dict) else {}
+    did = (tl.get("jevDecisionId") or actor.get("trustLevelJevDecisionId")
+           or actor.get("jevDecisionId") or "")
+    from audit_core import jev
+
+    if not jev.is_decision_id(did):
+        return "", "", {}
+    prov = {"jevDecisionId": did}
+    for k in ("jevProbability", "jevConfidence"):
+        v = tl.get(k, actor.get(k))
+        if isinstance(v, (int, float)):
+            prov[k] = v
+    return level.strip().lower(), did, prov
+
+
+def _actor_key(name: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+def seed_actor_trust(actors: list[ScopeActor], assumptions: list[str],
+                     p1_actors: list[dict]) -> list[tuple[int, str]]:
+    """Fill blank ``trustLevel`` from the p1 answer and seed assumptions. (#3795)
+
+    Mutates *actors* and *assumptions*; returns ``(actor index, decision id)``
+    per level it filled. A level the auditor set is never touched, and an
+    assumption is appended for a trusted actor only when no existing
+    assumption already names it. Each seeded assumption carries the decision
+    id, so ``validate`` can resolve it. Pure apart from the mutation.
+    """
+    by_name: dict[str, tuple[str, str, dict, list[str]]] = {}
+    for a in p1_actors:
+        if not isinstance(a, dict):
+            continue
+        level, did, prov = _p1_trust(a)
+        if level:
+            powers = [p for p in a.get("powers") or [] if isinstance(p, str)]
+            by_name.setdefault(_actor_key(a.get("name")), (level, did, prov, powers))
+    filled: list[tuple[int, str]] = []
+    for i, actor in enumerate(actors):
+        hit = by_name.get(_actor_key(actor.name))
+        if hit is None or actor.trustLevel:
+            continue
+        level, did, prov, p1_powers = hit
+        actor.trustLevel = level
+        actor.jev["trustLevel"] = {**prov, "heuristicValue": "",
+                                   "source": "p1_fingerprinting/actors.json"}
+        filled.append((i, did))
+        if level != "trusted":
+            continue
+        if any(actor.name and actor.name.lower() in s.lower() for s in assumptions):
+            continue
+        powers = actor.powers or p1_powers
+        what = ", ".join(powers[:4]) if powers else "exercise its role"
+        assumptions.append(f"`{actor.name}` is trusted to {what} ({did})")
+    return filled
+
+
+def _seed_scope_actor_trust(scope: ScopeArtefact, output_dir: Path | None) -> None:
+    """0.15 shell: read p1 actors.json and the prior scope.json's actors.
+
+    Recon rebuilds scope.json, and its only actors are the ones an auditor or
+    intake wrote into the previous one. They are carried forward here only
+    when the p1 answer exists to seed them, so a run with no such answer (every
+    run without the key) writes what it always wrote.
+    """
+    if output_dir is None:
+        return
+    from audit_core.phases.p0_scoping import jev_p0
+
+    try:
+        p1 = json.loads((output_dir.parent / "p1_fingerprinting" / "actors.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return
+    p1_actors = [a for a in (p1.get("actors") if isinstance(p1, dict) else None) or []
+                 if isinstance(a, dict)]
+    if not any(_p1_trust(a)[0] for a in p1_actors):
+        return
+    if not scope.actors:
+        try:
+            prior = json.loads((output_dir / "scope.json").read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            prior = {}
+        if isinstance(prior, dict):
+            from audit_core.artifact_io import from_dict
+
+            scope.actors = [from_dict(ScopeActor, a) for a in prior.get("actors") or []
+                            if isinstance(a, dict)]
+            if not scope.assumptions:
+                scope.assumptions = [s for s in prior.get("assumptions") or []
+                                     if isinstance(s, str)]
+    filled = seed_actor_trust(scope.actors, scope.assumptions, p1_actors)
+    root = jev_p0.root_of(output_dir)
+    for i, did in filled:
+        jev_p0.add_consumer(root, did, f"{_SCOPE}#actors[{i}].trustLevel")
+    if filled:
+        _log(f"trust level from the p1 answer for {len(filled)} actor(s)")

@@ -778,3 +778,57 @@ def test_client_answers_are_never_clobbered(tmp_path):
         again = run_intake(repo, {"inScope": ["src/Tok.sol"]}, output_dir=out).to_dict()
     assert again["questionnaire"]["specAvailable"] == "full"
     assert "specAvailable" not in again["questionnaire"]["jev"]
+
+
+# ── 0.15: scope.actors trust level from the p1 answer ───────────────────────
+
+
+def _p1_actors(root: Path, did: str) -> None:
+    _w(root, "p1_fingerprinting/actors.json", json.dumps({"actors": [
+        {"name": "Owner", "trustLevel": "trusted", "powers": ["setFee", "pause"],
+         "jev": {"trustLevel": {"jevDecisionId": did, "jevConfidence": 0.9}}},
+        {"name": "Keeper", "trustLevel": "semi-trusted", "powers": ["harvest"],
+         "jev": {"trustLevel": {"jevDecisionId": did}}},
+        {"name": "User", "trustLevel": "untrusted", "powers": []},  # no id: not a model answer
+    ]}))
+
+
+def test_actor_trust_seeded_from_p1(tmp_path):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    repo = tmp_path / "repo"
+    _w(repo, "src/A.sol", "contract A {}\n")
+    out = tmp_path / "out" / "p0_scoping"
+    did = "JEV-abcdefabcdef"
+    jev.record_decisions(out.parent, [{"id": did, "consumer": "p1#a", "consumers": ["p1#a"]}])
+    _p1_actors(out.parent, did)
+    _w(out, "scope.json", json.dumps({
+        "actors": [{"name": "owner", "trustLevel": "", "powers": []},
+                   {"name": "Keeper", "trustLevel": "trusted", "powers": []},  # intake-set
+                   {"name": "User", "trustLevel": "", "powers": []}],
+        "assumptions": ["Rates are set off-chain."]}))
+    d = run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict()
+    actors = {a["name"]: a for a in d["actors"]}
+    assert actors["owner"]["trustLevel"] == "trusted"
+    assert actors["owner"]["jev"]["trustLevel"]["jevDecisionId"] == did
+    assert actors["Keeper"]["trustLevel"] == "trusted" and "jev" not in actors["Keeper"]
+    assert actors["User"]["trustLevel"] == ""
+    assert d["assumptions"][0] == "Rates are set off-chain."
+    assert d["assumptions"][1] == f"`owner` is trusted to setFee, pause ({did})"
+    _ids_resolve(tmp_path / "out")
+    rec = next(r for r in jev.load_decisions(tmp_path / "out") if r["id"] == did)
+    assert "p0_scoping/scope.json#actors[0].trustLevel" in rec["consumers"]
+
+
+def test_actor_trust_no_p1_answer_is_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    repo = tmp_path / "repo"
+    _w(repo, "src/A.sol", "contract A {}\n")
+    out = tmp_path / "out" / "p0_scoping"
+    _w(out.parent, "p1_fingerprinting/actors.json", json.dumps({"actors": [
+        {"name": "Owner", "trustLevel": "trusted", "powers": []}]}))
+    _w(out, "scope.json", json.dumps({"actors": [{"name": "Owner"}]}))
+    d = run_scope_recon(repo, output_dir=out, skip_tools=True).to_dict()
+    assert d["actors"] == [] and d["assumptions"] == []
+    _no_jev(d)
