@@ -3578,7 +3578,7 @@ async def triage_workflow(
     # scope.json outranks the test/mock path guess. (#3514)
     triage_result = run_triage_workflow(
         sa, tm, fp, atk, output_dir=p3,
-        scope=_upstream(o, "p0_scoping", "scope.json"),
+        scope=_upstream(o, "p0_scoping", "scope.json"), repo=r,
     )
     triage_dict = triage_result.to_dict()
 
@@ -3591,7 +3591,7 @@ async def triage_workflow(
 
     # 3.2.3 — FP classification (context-aware dismissals)
     triage_result = run_fp_classification(
-        triage_dict, fp, act, threat_model=tm, output_dir=p3,
+        triage_dict, fp, act, threat_model=tm, output_dir=p3, repo=r,
     )
     triage_dict = triage_result.to_dict()
 

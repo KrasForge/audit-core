@@ -22,6 +22,7 @@ from audit_core.models import (
     SuspiciousItem,
     Triage,
 )
+from audit_core.phases.p3_automated_triage.jev_triage import jev_row_fields
 from audit_core.runner import log, save_raw
 
 PHASE = "3.2.2"
@@ -1071,6 +1072,8 @@ def run_cross_referencing(
                 # Carried, not dropped: 3.2.3 reads the reasoning 3.2.1
                 # attached to the item. (#2755)
                 llmReasoning=s.llmReasoning,
+                # So are the model answers, which bugbench reads. (#3850)
+                **jev_row_fields(s),
             ))
             continue
 
@@ -1148,6 +1151,7 @@ def run_cross_referencing(
                 # (#1051, #2755)
                 llmReasoning=s.llmReasoning,
                 tool=s.tool,
+                **jev_row_fields(s),
             ))
             promoted_count += 1
         else:
@@ -1293,6 +1297,7 @@ def _reconstruct_dismissed(d: dict):
         # Carried forward means *all* of it — dropping ``llmReasoning`` here
         # wiped the reasoning 3.2.1 wrote on every round-trip. (#2755)
         llmReasoning=d.get("llmReasoning", ""),
+        **jev_row_fields(d),
     )
 
 

@@ -24,6 +24,7 @@ from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     canonical_shape,
     cross_source_authority,
 )
+from audit_core.phases.p3_automated_triage import jev_triage as jt
 from audit_core.runner import log, save_raw
 
 PHASE = "3.2.1"
@@ -140,6 +141,8 @@ _LINE_BUCKET = 50
 def assign_correlation_groups(
     confirmed: list[ConfirmedLead],
     suspicious: list[SuspiciousItem],
+    *,
+    skip_files: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Assign ``correlationGroup`` to findings sharing
     ``(normalizedFile, lineBucket, dasp10Category)`` that at least two
@@ -151,11 +154,16 @@ def assign_correlation_groups(
     carries a line bucket and a group forms only when ≥2 distinct tools agree.
     The group ID is ``<file>:<lineBucket>:<DASP-category>``. (#1051)
 
+    *skip_files* are files whose grouping the typed model already decided
+    (Jev 3.5): a model "same defect?" answer replaces the 50-line bucket there,
+    which split a bug sitting on a bucket edge (#1051). Empty without a key.
+
     Mutates the input lists in-place.
     """
     from collections import defaultdict
 
-    all_items: list[ConfirmedLead | SuspiciousItem] = [*confirmed, *suspicious]
+    all_items: list[ConfirmedLead | SuspiciousItem] = [
+        it for it in (*confirmed, *suspicious) if it.file not in skip_files]
 
     def _key(item: ConfirmedLead | SuspiciousItem) -> str | None:
         if item.category and item.file and item.category != "DASP-10: Unknown":
@@ -411,7 +419,7 @@ def _is_audit_artefact(path: str) -> bool:
     return any(seg in p for seg in _AUDIT_ARTEFACT_SEGMENTS)
 
 
-def _is_informational(finding: dict) -> bool:
+def _is_informational(finding: dict, answers: dict | None = None) -> bool:
     """Check if a finding is informational/optimization severity.
 
     Keyed on the severity STRING alone, this dismissed slither's
@@ -434,6 +442,13 @@ def _is_informational(finding: dict) -> bool:
     # claim this heuristic has no standing to dismiss.
     if sev in ("high", "critical", "medium"):
         return False
+    # With a model answer the detector-name substring list gives way to the
+    # per-finding "style, gas or QA?" Noul: a detector whose name was not on
+    # the list was carried into the confirmed bucket as security. (Jev 3.7,
+    # #3777)
+    style = (answers or {}).get("styleOrGas")
+    if style is not None:
+        return style.holds(jt.STYLE_GAS_THRESHOLD)
     return is_style_or_gas(str(finding.get("detector") or ""))
 
 
@@ -576,6 +591,303 @@ def _is_critical_function(finding: dict, review_queue: list[dict]) -> bool:
     return _matches_review_queue(file_path, _review_queue_tokens(review_queue))
 
 
+# ── typed-model (Jev) answers for the bucket ───────────────────────────────
+#
+# One request per file carries every question the bucket needs about that
+# file's hits: true positive (3.8), style/gas (3.7), severity (3.1), DASP
+# category (3.4), known-benign for a hit a test-path or FP rule would dismiss
+# (3.6), and "same defect?" for each nearby pair (3.5). Asked over the RAW hits,
+# before dedup, so a pair and its members' own answers share one request and
+# the same body is never sent twice (docs/jev-integration.md §2.2). Nothing here
+# runs without TYPESAFE_API_KEY: every helper then returns empty and the bucket
+# below is the code that ran before.
+
+_DASP_LABELS: list[str] = [label for label, _ in _DASP_10] + ["DASP-10: Unknown"]
+
+
+def _heuristic_same_defect(a: dict, b: dict) -> bool:
+    """Whether today's dedup / cross-source collapse would merge *a* and *b*."""
+    la, lb = int(a.get("line", 0) or 0), int(b.get("line", 0) or 0)
+    if la == lb:
+        def _cat(f: dict) -> str:
+            d = classify_dasp10(f.get("detector", ""))
+            return d if d != "DASP-10: Unknown" else f.get("detector", "")
+        if _cat(a) == _cat(b):
+            return True
+    if a.get("tool", "") == b.get("tool", ""):
+        return False
+    return (canonical_shape(a.get("detector", "")) == canonical_shape(b.get("detector", ""))
+            and abs(la - lb) <= _CROSS_SOURCE_LINE_WINDOW)
+
+
+def _benign_rule(f: dict, scope: dict | None) -> str:
+    """The rule a heuristic would dismiss *f* by, or ``""``."""
+    if _is_test_file(f.get("file", ""), scope):
+        return "Finding in test/mock file"
+    return _match_fp_rule(f) or ""
+
+
+def ask_jev_bucket(
+    js, raw: list[dict], repo: Path | None, scope: dict | None,
+) -> tuple[dict[int, dict], dict[tuple[int, int], tuple], set[str], list]:
+    """Ask the per-file bucket questions. The imperative shell. (#3715)
+
+    Returns ``(answers, pairs, answered_files, results)``: ``answers`` maps
+    ``id(finding)`` to ``{question: JevAnswer}``; ``pairs`` maps
+    ``(id(a), id(b))`` to ``(JevAnswer, heuristic_merge)``. All empty when the
+    model is off.
+    """
+    answers: dict[int, dict] = {}
+    pairs: dict[tuple[int, int], tuple] = {}
+    answered: set[str] = set()
+    if js is None or not js.enabled:
+        return answers, pairs, answered, []
+    by_file: dict[str, list[dict]] = {}
+    for f in raw:
+        if f.get("file"):
+            by_file.setdefault(str(f["file"]), []).append(f)
+
+    groups: list[tuple] = []
+    meta: list[tuple] = []
+    for file, fs in sorted(by_file.items()):
+        fs = sorted(fs, key=lambda f: (int(f.get("line", 0) or 0),
+                                       str(f.get("detector", "")), str(f.get("tool", ""))))
+        fid = {id(f): f"F{i + 1}" for i, f in enumerate(fs)}
+
+        def _build(part: list[dict], _file: str = file, _fid: dict = fid) -> dict:
+            views = []
+            for f in part:
+                view = jt.finding_view(repo, f, _fid[id(f)])
+                rule = _benign_rule(f, scope)
+                if rule:
+                    view["matchedRule"] = rule
+                views.append(view)
+            return jt.file_state(repo, _file, views)
+
+        for part in jt.chunk(fs, _build):
+            qs: dict = {}
+            for f in part:
+                k = fid[id(f)]
+                qs[f"{k}.truePositive"] = jt.true_positive_q(k)
+                qs[f"{k}.styleOrGas"] = jt.style_gas_q(k)
+                qs[f"{k}.severity"] = jt.severity_q(k)
+                qs[f"{k}.category"] = jt.dasp_q(k, _DASP_LABELS)
+                rule = _benign_rule(f, scope)
+                if rule:
+                    qs[f"{k}.benign"] = jt.benign_q(k, rule)
+            cands = []
+            for i, a in enumerate(part):
+                for b in part[i + 1:]:
+                    d = abs(int(a.get("line", 0) or 0) - int(b.get("line", 0) or 0))
+                    if d <= jt.PAIR_WINDOW:
+                        cands.append((d, a, b))
+            cands.sort(key=lambda t: t[0])
+            cands = cands[: jt.MAX_PAIRS_PER_FILE]
+            for _d, a, b in cands:
+                qs[f"{fid[id(a)]}~{fid[id(b)]}.sameDefect"] = jt.same_defect_q(
+                    fid[id(a)], fid[id(b)])
+            rel = jt.rel_path(repo, file)
+            groups.append((_build(part), qs, f"{jt.P3_DIR}/triage.json#file[{rel}]"))
+            meta.append((file, part, fid, cands))
+
+    results = jt.ask_file_groups(js, groups)
+    for res, (file, part, fid, cands) in zip(results, meta):
+        if not res.ok:
+            continue
+        answered.add(file)
+        for f in part:
+            k = fid[id(f)]
+            got = {}
+            for q in ("truePositive", "styleOrGas", "severity", "category", "benign"):
+                a = res.get(f"{k}.{q}")
+                if a is not None:
+                    got[q] = a
+            answers[id(f)] = got
+        for _d, a, b in cands:
+            ans = res.get(f"{fid[id(a)]}~{fid[id(b)]}.sameDefect")
+            if ans is not None:
+                pairs[(id(a), id(b))] = (ans, _heuristic_same_defect(a, b))
+    return answers, pairs, answered, results
+
+
+def _jev_dedup(
+    sorted_findings: list[dict],
+    pairs: dict[tuple[int, int], tuple],
+    answered: set[str],
+) -> tuple[list[dict], dict[int, str], dict[int, list[dict]]]:
+    """Dedup with "same defect?" answers where the model gave them. Pure. (3.5)
+
+    Files the model answered merge by the pair answers (a pair past the cap
+    keeps the heuristic verdict); every other file goes through today's
+    ``deduplicate_findings`` + ``collapse_cross_source_duplicates`` unchanged.
+    A merged group spanning two or more tools keeps that corroboration as its
+    survivor's ``correlationGroup``, the field the 50-line bucket used to set,
+    so a bug on a bucket edge is no longer split (#1051). Returns
+    ``(survivors, groupOf, mergesOf)`` keyed by ``id(finding)``.
+    """
+    heur_part = [f for f in sorted_findings if f.get("file") not in answered]
+    keep = {id(f) for f in collapse_cross_source_duplicates(deduplicate_findings(heur_part))}
+    by_id = {id(f): f for f in sorted_findings}
+    parent = {i: i for i in by_id}
+    order = {id(f): i for i, f in enumerate(sorted_findings)}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _join(ia: int, ib: int) -> None:
+        ra, rb = _find(ia), _find(ib)
+        if ra != rb:
+            # The earlier (more severe, the list is severity-sorted) survives.
+            if order[ra] < order[rb]:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    notes: dict[int, list[dict]] = {}
+    for (ia, ib), (ans, heur) in pairs.items():
+        if ia not in by_id or ib not in by_id:
+            continue
+        merged = ans.holds(jt.SAME_DEFECT_THRESHOLD)
+        a, b = by_id[ia], by_id[ib]
+        for x, y in ((ia, b), (ib, a)):
+            notes.setdefault(x, []).append(jt.prov(
+                ans,
+                withFinding=f"{y.get('tool', '')}/{y.get('detector', '')}@{y.get('line', 0)}",
+                merged=merged, heuristicValue=heur))
+        if merged:
+            _join(ia, ib)
+    # A same-file pair the model never saw (past the per-file cap) keeps the
+    # heuristic verdict rather than silently becoming "different".
+    answered_rows = [f for f in sorted_findings if f.get("file") in answered]
+    for i, a in enumerate(answered_rows):
+        for b in answered_rows[i + 1:]:
+            if a.get("file") != b.get("file"):
+                continue
+            if (id(a), id(b)) in pairs or (id(b), id(a)) in pairs:
+                continue
+            if _heuristic_same_defect(a, b):
+                _join(id(a), id(b))
+
+    groups: dict[int, list[dict]] = {}
+    for f in answered_rows:
+        groups.setdefault(_find(id(f)), []).append(f)
+    group_of: dict[int, str] = {}
+    merges_of: dict[int, list[dict]] = {}
+    for root, members in groups.items():
+        keep.add(root)
+        tools = {m.get("tool", "") for m in members if m.get("tool")}
+        if len(members) > 1 and len(tools) >= 2:
+            surv = by_id[root]
+            line = min(int(m.get("line", 0) or 0) for m in members)
+            cat = surv.get("dasp10") or classify_dasp10(surv.get("detector", ""))
+            group_of[root] = f"{surv.get('file', '')}:L{line}:{cat}"
+        merged_notes = [n for m in members for n in notes.get(id(m), [])]
+        if merged_notes:
+            merges_of[root] = merged_notes
+    return [f for f in sorted_findings if id(f) in keep], group_of, merges_of
+
+
+def _jev_benign_ok(a: dict | None) -> bool:
+    """A test-path / FP-rule dismissal stands: always without a model answer,
+    and with one only when "known benign?" clears its threshold. (3.6)"""
+    ans = (a or {}).get("benign")
+    return ans is None or ans.holds(jt.BENIGN_THRESHOLD)
+
+
+def _jev_tp_agrees(a: dict | None) -> bool:
+    """A heuristic promotion stands: always without a model answer, and with one
+    only when the true-positive probability agrees. The model can withhold a
+    promotion; it never makes one. (3.8, #2595)"""
+    ans = (a or {}).get("truePositive")
+    return ans is None or ans.holds(jt.TP_THRESHOLD)
+
+
+def _heuristic_bucket(
+    f: dict, scope: dict | None, risk_clusters: list[dict], review_queue: list[dict],
+) -> str:
+    """The bucket today's rules give *f* (at its heuristic severity). Pure."""
+    if _is_test_file(f.get("file", ""), scope):
+        return "dismissed"
+    fp_reason = _match_fp_rule(f)
+    if fp_reason and _is_informational(f):
+        return "dismissed"
+    rank = _severity_rank(f.get("severity", ""))
+    if _matches_risk_cluster(f, risk_clusters) or (
+            _is_critical_function(f, review_queue) and rank <= 1):
+        return "confirmed"
+    if rank <= 1:
+        return "suspicious"
+    if fp_reason or _is_informational(f):
+        return "dismissed"
+    return "suspicious"
+
+
+def _stamp_rows(
+    js, deduped: list[dict], ja: dict, jmerges: dict, jgroup: dict,
+    heur_sev: dict, heur_cat: dict, confirmed: list, suspicious: list,
+    dismissed: list, scope: dict | None, risk_clusters: list[dict],
+    review_queue: list[dict],
+) -> dict[int, dict]:
+    """Stamp every bucketed row with its finding's answers. Returns
+    ``id(row) -> answers`` for the confidence step. (3.8, 3.19)"""
+    src: dict[tuple, dict] = {}
+    for f in deduped:
+        key = (f.get("detector", ""), f.get("file", ""), f.get("line", 0))
+        src.setdefault((*key, f.get("tool", "")), f)
+        src.setdefault((*key, None), f)
+    out: dict[int, dict] = {}
+    for bucket, rows in (("confirmedLeads", confirmed), ("suspicious", suspicious),
+                         ("dismissed", dismissed)):
+        for i, row in enumerate(rows):
+            key = (row.detector, row.file, row.line)
+            f = src.get((*key, getattr(row, "tool", None))) or src.get((*key, None))
+            if f is None:
+                continue
+            fa = ja.get(id(f)) or {}
+            heur_f = {**f, "severity": heur_sev.get(id(f), f.get("severity", ""))}
+            heuristic = {
+                "bucket": _heuristic_bucket(heur_f, scope, risk_clusters, review_queue),
+                "severity": heur_f["severity"],
+                "category": heur_cat.get(id(f), f.get("dasp10", "")),
+            }
+            _stamp_row(row, fa, heuristic, jmerges.get(id(f)))
+            if id(f) in jgroup and hasattr(row, "correlationGroup"):
+                row.correlationGroup = jgroup[id(f)]
+            out[id(row)] = fa
+            for ans in fa.values():
+                js.set_consumer(ans, f"{jt.P3_DIR}/triage.json#{bucket}[{i}]")
+    return out
+
+
+def _stamp_row(row, a: dict | None, heuristic: dict, merges: list[dict] | None) -> None:
+    """Write the model answers onto a bucketed row. Never touches the bucket,
+    ``matchesRiskCluster`` or an agent's ``llmReasoning``. (3.8, 3.19)"""
+    a = a or {}
+    tp = a.get("truePositive")
+    if tp is not None:
+        row.jevProbability = round(float(tp.probability or 0.0), 4)
+        row.jevDecisionId = tp.decisionId
+        row.llmReasoning = jt.merge_reasoning(row.llmReasoning, tp)
+    signals: dict = {}
+    if (st := a.get("styleOrGas")) is not None:
+        signals["styleOrGas"] = jt.prov(st)
+    if (sv := a.get("severity")) is not None:
+        signals["severity"] = jt.prov(sv, label=sv.label(jt.SEVERITY_CONFIDENCE))
+    if (ct := a.get("category")) is not None:
+        signals["category"] = jt.prov(ct, label=ct.label(jt.CATEGORY_CONFIDENCE))
+    if (bn := a.get("benign")) is not None:
+        signals["benign"] = jt.prov(bn)
+    if merges:
+        signals["sameDefect"] = merges
+    if signals:
+        row.jevSignals = {**row.jevSignals, **signals}
+    if a or merges:
+        row.heuristicValue = {**row.heuristicValue, **heuristic}
+
+
 # ── orchestrator ───────────────────────────────────────────────────────────
 
 def run_triage_workflow(
@@ -586,6 +898,7 @@ def run_triage_workflow(
     *,
     output_dir: Path | None = None,
     scope: dict | None = None,
+    repo: Path | None = None,
 ) -> Triage:
     """Phase 3.2.1 — triage workflow.
 
@@ -610,16 +923,47 @@ def run_triage_workflow(
 
     _log(f"raw findings: {len(raw)}")
 
+    # ── typed-model answers (Jev), one request per file ─────────────────
+    # Off without TYPESAFE_API_KEY: every map below is then empty and each
+    # step is the code that ran before. (#3715)
+    from audit_core import jev
+
+    js = jev.session(jt.jev_root(output_dir), phase=jt.PHASE)
+    ja, jpairs, janswered, jresults = ask_jev_bucket(
+        js, raw, jt.resolve_repo(repo, output_dir), scope)
+    # The lookup severity and the keyword category, kept as `heuristicValue`
+    # wherever an answer replaces them. (3.1, 3.4)
+    heur_sev: dict[int, str] = {}
+    for f in raw:
+        sv = ja.get(id(f), {}).get("severity")
+        label = sv.label(jt.SEVERITY_CONFIDENCE) if sv is not None else "unknown"
+        if label != "unknown":
+            heur_sev[id(f)] = str(f.get("severity", "") or "")
+            f["severity"] = jt.SEVERITY_CANON[label]
+
     sorted_findings = sort_findings(raw)
-    deduped = deduplicate_findings(sorted_findings)
-    # Cross-source collapse: a semgrep/slither complement and its Python-floor
-    # twin describe one root cause — merge them so triage counts it once. (#1935)
-    deduped = collapse_cross_source_duplicates(deduped)
+    jgroup: dict[int, str] = {}
+    jmerges: dict[int, list[dict]] = {}
+    if janswered:
+        # "Same defect?" per pair replaces the line window and shape table in
+        # the files the model answered. (3.5, #1935, #1051)
+        deduped, jgroup, jmerges = _jev_dedup(sorted_findings, jpairs, janswered)
+    else:
+        deduped = deduplicate_findings(sorted_findings)
+        # Cross-source collapse: a semgrep/slither complement and its Python-floor
+        # twin describe one root cause — merge them so triage counts it once. (#1935)
+        deduped = collapse_cross_source_duplicates(deduped)
     _log(f"after dedup: {len(deduped)} (removed {len(raw) - len(deduped)} duplicates)")
 
     # ── DASP-10 tag each finding ────────────────────────────────────────
+    heur_cat: dict[int, str] = {}
     for f in deduped:
         f["dasp10"] = classify_dasp10(f.get("detector", ""))
+        ct = ja.get(id(f), {}).get("category")
+        label = ct.label(jt.CATEGORY_CONFIDENCE) if ct is not None else "unknown"
+        if label != "unknown":
+            heur_cat[id(f)] = f["dasp10"]
+            f["dasp10"] = label
 
     # ── gather context ──────────────────────────────────────────────────
     risk_clusters = threat_model.get("riskClusters", [])
@@ -645,9 +989,10 @@ def run_triage_workflow(
 
     for f in deduped:
         file_path = f.get("file", "")
+        a = ja.get(id(f))  # the model's answers for f; None without a key
 
         # 1. Dismiss test/mock files
-        if _is_test_file(file_path, scope):
+        if _is_test_file(file_path, scope) and _jev_benign_ok(a):
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
@@ -658,7 +1003,7 @@ def run_triage_workflow(
 
         # 2. Check known FP patterns
         fp_reason = _match_fp_rule(f)
-        if fp_reason and _is_informational(f):
+        if fp_reason and _is_informational(f, a) and _jev_benign_ok(a):
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
@@ -680,7 +1025,7 @@ def run_triage_workflow(
         sev_rank = _severity_rank(f.get("severity", ""))
         dasp_category = f.get("dasp10", "")
 
-        if cluster or (is_critical and sev_rank <= 1):
+        if (cluster or (is_critical and sev_rank <= 1)) and _jev_tp_agrees(a):
             reason_parts = []
             if cluster:
                 reason_parts.append(f"matches risk cluster '{cluster}'")
@@ -716,14 +1061,14 @@ def run_triage_workflow(
             )
             suspicious.append(item)
             susp_severity_rank[id(item)] = sev_rank
-        elif fp_reason:
+        elif fp_reason and _jev_benign_ok(a):
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 dismissalReason=fp_reason,
             ))
-        elif _is_informational(f):
+        elif _is_informational(f, a):
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
                 file=file_path,
@@ -766,8 +1111,14 @@ def run_triage_workflow(
             reason="scanner found findings in file not on review queue",
         ))
 
+    # ── model answers onto the rows (3.8, 3.19) ─────────────────────────
+    row_answers = _stamp_rows(
+        js, deduped, ja, jmerges, jgroup, heur_sev, heur_cat,
+        confirmed, suspicious, dismissed, scope, risk_clusters, review_queue,
+    ) if (ja or jmerges) else {}
+
     # ── root-cause correlation ──────────────────────────────────────────
-    assign_correlation_groups(confirmed, suspicious)
+    assign_correlation_groups(confirmed, suspicious, skip_files=frozenset(janswered))
 
     # ── heuristic confidence scoring for suspicious items ───────────────
     # The in-scope list lives at ``fingerprint["scope"]["contracts"]``; reading
@@ -826,6 +1177,21 @@ def run_triage_workflow(
 
         s.confidence = min(conf, 1.0)
 
+        # 3.9: with a true-positive answer the additive stack is one input and
+        # the probability the other, and a style/gas answer lowers the result.
+        # The stack's value stays beside it. (#3788)
+        sa = row_answers.get(id(s)) or {}
+        tp = sa.get("truePositive")
+        if tp is not None:
+            heur_conf = s.confidence
+            conf = (jt.SUSPICIOUS_TP_WEIGHT * float(tp.probability or 0.0)
+                    + (1 - jt.SUSPICIOUS_TP_WEIGHT) * heur_conf)
+            style = sa.get("styleOrGas")
+            if style is not None:
+                conf *= 1 - jt.STYLE_GAS_PENALTY * float(style.probability or 0.0)
+            s.confidence = round(min(max(conf, 0.0), 1.0), 4)
+            s.heuristicValue = {**s.heuristicValue, "confidence": heur_conf}
+
     _log(
         f"classified: {len(confirmed)} confirmed, "
         f"{len(suspicious)} suspicious, {len(dismissed)} dismissed, "
@@ -845,6 +1211,11 @@ def run_triage_workflow(
     )
     if result.degraded:
         _log("static-analysis input was degraded and empty, so triage is marked unknown")
+    # Only when the model was on: a no-key run records nothing new. (#3715)
+    note = jt.skip_note(jresults, "per-file triage")
+    if note:
+        result.notes = f"{result.notes}; {note}" if result.notes else note
+    js.flush()
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
