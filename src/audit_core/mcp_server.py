@@ -7808,6 +7808,7 @@ async def reaudit_delta(
     since: str | None = None,
     until: str | None = None,
     current: str | None = None,
+    changes: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 10 — Incremental re-audit delta: diff a *baseline* findings set against the current findings, scoped to the git diff (``since``..``until``) and its reverse-dependency closure → reaudit-delta.json.
@@ -7815,6 +7816,10 @@ async def reaudit_delta(
     ``baseline`` is a findings/report JSON file or a directory; ``current``
     defaults to the output dir. When ``since`` is given, the changed ``.sol``
     files (and their caller closure) record what the incremental run covered.
+    ``changes`` is an optional JSON file of on-chain change records; each change
+    (and each changed file) gets a ``changeDecisions`` row: no-op /
+    diff-aware-audit / re-scope / full-reaudit plus the phase to re-enter,
+    classified against ``scope.json`` ``inScope``.
     """
     from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
@@ -7837,12 +7842,18 @@ async def reaudit_delta(
             return {"error": f"since: {exc}"}
         sources = dict(gather_sources(r))
 
+    # Per-change classification (#3909), same inputs as the CLI.
+    from audit_core.reaudit_delta import load_change_inputs
+    change_records, in_scope = load_change_inputs(o, changes)
+
     artefact = run_reaudit_delta(
         baseline_findings,
         current_findings,
         baseline_ref=since or str(baseline or ""),
         changed_files=changed,
         sources=sources,
+        changes=change_records,
+        in_scope=in_scope,
     )
     out_path = o / "p10_monitoring" / "reaudit-delta.json"
     return await _write_and_return(out_path, artefact, ctx)

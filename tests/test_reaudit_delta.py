@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from audit_core.reaudit_delta import (
+    CHANGE_ACTIONS,
+    CHANGE_CLASS_TABLE,
+    classify_change,
+    classify_changes,
     diff_findings,
     import_edges,
     reverse_dependency_closure,
@@ -198,3 +202,78 @@ class TestRunReauditDelta:
         assert art["scope"]["reAuditScope"] == []
         assert art["scope"]["dependents"] == []
         assert art["counts"]["new"] == 0
+
+
+# ── per-change re-scope classification (#3909) ─────────────────────────────
+
+class TestChangeDecisions:
+    """The p10 docs described a per-change no-op / diff-audit / re-scope
+    classifier that did not exist; the trigger table was static and every row
+    was `re-scope`. (#3909)"""
+
+    IN_SCOPE = ["src/Vault.sol", "src/Router.sol"]
+
+    def test_out_of_scope_change_and_upgrade_yield_two_decisions(self):
+        art = run_reaudit_delta(
+            [], [],
+            changes=[
+                {"kind": "param-change", "target": "lib/Unrelated.sol"},
+                {"kind": "upgrade", "target": "Vault"},
+            ],
+            in_scope=self.IN_SCOPE,
+        )
+        decisions = art["changeDecisions"]
+        assert [d["action"] for d in decisions] == ["no-op", "re-scope"]
+        assert decisions[0]["reAuditPhase"] == ""
+        assert decisions[1]["reAuditPhase"] == "1"
+        assert all(set(d) == {"change", "kind", "action", "reAuditPhase", "reason"}
+                   for d in decisions)
+
+    def test_changed_in_scope_file_is_a_diff_aware_audit(self):
+        art = run_reaudit_delta(
+            [], [], changed_files=["src/Router.sol", "test/Mock.sol"],
+            in_scope=self.IN_SCOPE,
+        )
+        by_change = {d["change"]: d for d in art["changeDecisions"]}
+        router = by_change["code-change: src/Router.sol"]
+        assert (router["action"], router["reAuditPhase"]) == ("diff-aware-audit", "3")
+        assert by_change["code-change: test/Mock.sol"]["action"] == "no-op"
+
+    def test_unknown_scope_is_never_a_no_op(self):
+        [d] = classify_changes([{"kind": "upgrade", "target": "lib/X.sol"}], [])
+        assert d["action"] == "re-scope"
+        assert "scope is unknown" in d["reason"]
+
+    def test_unrecognised_kind_in_scope_is_a_full_reaudit(self):
+        d = classify_change({"kind": "selfdestruct", "target": "Vault"}, self.IN_SCOPE)
+        assert (d["action"], d["reAuditPhase"]) == ("full-reaudit", "0")
+
+    def test_every_action_is_in_the_vocabulary(self):
+        for kind in [*CHANGE_CLASS_TABLE, "weird"]:
+            for scope in (self.IN_SCOPE, []):
+                d = classify_change({"kind": kind, "target": "Vault"}, scope)
+                assert d["action"] in CHANGE_ACTIONS
+
+    def test_monitoring_trigger_table_is_built_from_the_same_table(self):
+        from audit_core.phases.p10_monitoring.automated_monitoring import (
+            _default_diff_triggers,
+        )
+
+        rows = {t.trigger: (t.action, t.reAuditPhase) for t in _default_diff_triggers()}
+        assert rows == {k: v for k, v in CHANGE_CLASS_TABLE.items()
+                        if k != "code-change"}
+
+    def test_load_change_inputs_reads_scope_and_changes(self, tmp_path):
+        import json
+
+        from audit_core.reaudit_delta import load_change_inputs
+
+        (tmp_path / "p0_scoping").mkdir()
+        (tmp_path / "p0_scoping" / "scope.json").write_text(
+            json.dumps({"inScope": self.IN_SCOPE}))
+        cf = tmp_path / "changes.json"
+        cf.write_text(json.dumps({"changes": [{"kind": "upgrade", "target": "Vault"}]}))
+        changes, in_scope = load_change_inputs(tmp_path, cf)
+        assert changes == [{"kind": "upgrade", "target": "Vault"}]
+        assert in_scope == self.IN_SCOPE
+        assert load_change_inputs(tmp_path / "nowhere", None) == ([], [])

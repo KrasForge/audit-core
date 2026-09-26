@@ -666,12 +666,16 @@ def _derive_watched_contracts(scope: dict, fingerprint: dict) -> list[str]:
 def _default_diff_triggers() -> list[DiffTrigger]:
     # Actions follow doc 10.3.2's change-class → action table: an upgrade-model
     # change and a dependency bump both re-scope (they re-enter Phase 1), not a
-    # lighter diff-aware audit.
+    # lighter diff-aware audit. These rows are the IN-SCOPE action per trigger;
+    # the per-change decision (including `no-op` for a change that touches no
+    # in-scope contract) is `reaudit_delta.classify_change`, which owns the
+    # table this is built from so the two cannot drift. (#3909)
+    from audit_core.reaudit_delta import CHANGE_CLASS_TABLE
+
     return [
-        DiffTrigger(trigger="upgrade", action="re-scope", reAuditPhase="1"),
-        DiffTrigger(trigger="new-deployment", action="re-scope", reAuditPhase="0"),
-        DiffTrigger(trigger="param-change", action="re-scope", reAuditPhase="2"),
-        DiffTrigger(trigger="dependency-bump", action="re-scope", reAuditPhase="1"),
+        DiffTrigger(trigger=kind, action=action, reAuditPhase=phase)
+        for kind, (action, phase) in CHANGE_CLASS_TABLE.items()
+        if kind != "code-change"
     ]
 
 

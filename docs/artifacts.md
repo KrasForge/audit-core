@@ -1144,8 +1144,17 @@ which writes each config as a real file under `scaffolds/`.
 | `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
 | `notes` | `str` | Roll-up |
 
-*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
-re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*
+### `reaudit-delta.json` (`reaudit_delta`)
+Diff-aware re-audit: the findings delta against a baseline, and a per-change re-scope
+decision (#3909). It serialises from a plain dict, not a top-level `_Artefact`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `scope` | `dict` | `baselineRef`, `changedFiles`, `reAuditScope` (changed files plus reverse-dependency closure), `dependents` |
+| `counts` | `dict` | Per-bucket sizes |
+| `new` / `stillOpen` / `newlyFixed` / `carriedForward` | `list[str]` | Finding ids per bucket |
+| `changed` | `list[dict]` | `{id, from, to}` status / severity transitions |
+| `changeDecisions` | `list[dict]` | One per change: `change`, `kind`, `action` (`no-op` / `diff-aware-audit` / `re-scope` / `full-reaudit`), `reAuditPhase`, `reason`. A change touching no `scope.json` `inScope` contract is `no-op`; otherwise `reaudit_delta.CHANGE_CLASS_TABLE` decides by kind, and an unknown scope is never read as out of scope |
 
 ---
 
