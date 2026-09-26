@@ -517,7 +517,7 @@ def jev_grade_hotspots(
         if not js.enabled:
             runner.log(PHASE, f"hotspot grades kept their regex kind: {js.skippedReason}")
             return {}
-        items = []
+        items: list[tuple[dict, dict]] = []
         for h in hotspots:
             text = texts.get(h.file, "")
             fn = None

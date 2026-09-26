@@ -1314,10 +1314,11 @@ def annotate_result_merge_hints(
     if skipped:
         _log(f"result rows carry no same-observation hints: {skipped}")
         return
-    for bucket, rows in (("violations", result.violations), ("testRuns", result.testRuns)):
-        for row, hinted in zip(rows, data.get(bucket) or [], strict=False):
-            if hinted.get("mergeHint"):
-                row.mergeHint = list(hinted["mergeHint"])
+    rows: list[Violation | SuiteRun] = [*result.violations, *result.testRuns]
+    hinted_rows = [*(data.get("violations") or []), *(data.get("testRuns") or [])]
+    for row, hinted in zip(rows, hinted_rows, strict=True):
+        if hinted.get("mergeHint"):
+            row.mergeHint = list(hinted["mergeHint"])
 
 
 def run_manual_dynamic_analysis(

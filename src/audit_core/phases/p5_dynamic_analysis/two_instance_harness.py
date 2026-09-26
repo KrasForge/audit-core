@@ -665,7 +665,7 @@ def harness_violations(
         counterexample = str(v.get("counterexample") or "")
         if any(m in counterexample.lower() for m in _UNWIRED_MARKERS):
             continue
-        row = {
+        row: dict[str, object] = {
             "property": prop,
             "invariantIds": asserted,
             "counterexample": counterexample,

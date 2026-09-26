@@ -738,7 +738,7 @@ class DischargeDecision:
     provenance: tuple[tuple[str, Any], ...] = ()
 
     def to_dict(self) -> dict:
-        out = {
+        out: dict[str, Any] = {
             "id": self.id, "verdictId": self.verdictId, "verdict": self.verdict,
             "decision": self.decision, "reason": self.reason,
         }
