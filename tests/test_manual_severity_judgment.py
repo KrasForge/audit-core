@@ -1860,3 +1860,48 @@ def test_the_confidence_fallback_no_longer_reads_a_disclaimer_as_a_verdict():
 
     score, assessed = _economic_score({"economics": asdict(tf.economics)})
     assert assessed is False
+
+
+class TestMissingAccessIsUnknownNotPermissionless:
+    """7C used to re-default a blank access level to "permissionless", undoing
+    the 7A fix that made "unknown" the no-signal default: a record with no prep
+    row was graded as "anyone can do this" on no evidence. (#3897)"""
+
+    def test_no_prep_row_records_unknown(self):
+        triaged = assign_severity(
+            {"findings": []}, {"findings": []},
+            {"findings": [{"id": "CAND-001", "title": "No prep row"}]},
+        )
+        assert triaged[0].access == "unknown"
+        assert "access level unknown" in triaged[0].conditions
+
+    def test_blank_prep_access_records_unknown(self):
+        triaged = assign_severity(
+            {"findings": [{"findingId": "CAND-001", "accessLevel": ""}]},
+            {"findings": []},
+            {"findings": [{"id": "CAND-001", "title": "Blank access"}]},
+        )
+        assert triaged[0].access == "unknown"
+
+    def test_privileged_prep_is_unchanged(self):
+        triaged = assign_severity(
+            {"findings": [{"findingId": "CAND-001", "accessLevel": "privileged"}]},
+            {"findings": []},
+            {"findings": [{"id": "CAND-001", "title": "Admin only"}]},
+        )
+        assert triaged[0].access == "privileged"
+        assert "access level unknown" not in triaged[0].conditions
+
+    def test_unknown_access_fires_no_trusted_role_ceiling(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            apply_trusted_role_ceiling,
+        )
+
+        triaged = assign_severity(
+            {"findings": []}, {"findings": []},
+            {"findings": [{"id": "CAND-001", "title": "No prep row"}]},
+        )
+        before = triaged[0].severity
+        notes = apply_trusted_role_ceiling(triaged, "code4rena")
+        assert triaged[0].severity == before
+        assert notes == []
