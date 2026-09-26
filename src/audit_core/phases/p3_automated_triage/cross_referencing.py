@@ -2063,3 +2063,194 @@ def build_audit_synopsis(
         "unvalidatedHypotheses": len(unvalidated),
         "specDriftConfirmed": spec_drift_confirmed,
     }
+
+
+# ── typed-model (Jev) synthesis rankers (3.16) ─────────────────────────────
+#
+# `find_invariants_threatened_by_triage` and `score_attack_tree_leaf_coverage`
+# decide "does this lead threaten / cover that item" by a whole-word or
+# any-two-words test, and `synthesize_review_priority_queue` orders entries
+# by an integer boost stack. With TYPESAFE_API_KEY set, each (invariant, lead)
+# and (leaf, lead) pairing is asked over the lead's code, all pairs for a file
+# in one request, and each queue entry gets a Score from its leads' 3.8
+# probabilities and 3.10 pairings. The heuristic values stay beside them.
+
+#: Rungs of the queue Score and how far one rung moves ``finalPriority``: the
+#: whole Score spans the same range the boost stack could add (+9). Provisional
+#: until the rank of labelled bugs in the queue is measured on bugbench.
+QUEUE_SCORE_LEVELS = ["minimal", "low", "moderate", "high", "critical"]
+QUEUE_SCORE_STEP = 2
+#: Candidate items per request, heuristic matches first.
+_MAX_SYNTH_ITEMS = 40
+
+
+def _all_invariants(invariants: dict) -> list[dict]:
+    out: list[dict] = []
+    for bucket in ("accounting", "authorization", "lifecycle", "economic"):
+        out.extend(i for i in (invariants.get(bucket) or []) if isinstance(i, dict))
+    return out
+
+
+def _all_leaves(threat_model: dict) -> list[tuple[str, str]]:
+    """(tree key, leaf goal) for every childless node, keyed as the scorer keys."""
+    out: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+    for n, tree in enumerate(threat_model.get("attackTrees") or []):
+        if not isinstance(tree, dict):
+            continue
+        tid = tree.get("id") or tree.get("protocolType") or f"tree-{n}"
+        if tid in seen:
+            seen[tid] += 1
+            tid = f"{tid}#{seen[tid]}"
+        else:
+            seen[tid] = 1
+        for leaf in _collect_leaves(tree.get("root", tree)):
+            if leaf.get("goal"):
+                out.append((tid, str(leaf["goal"])))
+    return out
+
+
+def jev_synthesis(
+    js, repo: Path | None, triage: dict, threat_model: dict, invariants: dict,
+    threatened: list[dict], leaf_coverage: dict, queue: list[dict],
+) -> tuple[list[dict], dict, list[dict], list]:
+    """The three rankers with model answers where they exist. The shell.
+
+    Returns ``(threatened, leaf_coverage, queue, results)``; each is the input
+    unchanged when the model is off or answered nothing about it.
+    """
+    from audit_core.jev import Noul, Score
+    from audit_core.phases.p3_automated_triage import jev_triage as jt
+
+    if js is None or not js.enabled:
+        return threatened, leaf_coverage, queue, []
+    leads = [c for c in (triage.get("confirmedLeads") or []) if isinstance(c, dict)]
+    invs = _all_invariants(invariants)[:_MAX_SYNTH_ITEMS]
+    leaves = _all_leaves(threat_model)[:_MAX_SYNTH_ITEMS]
+    heur_inv = {(t.get("invariantId"), (f.get("file"), f.get("line"), f.get("detector")))
+                for t in threatened for f in t.get("threateningFindings") or []}
+
+    by_file: dict[str, list[dict]] = {}
+    for lead in leads:
+        if lead.get("file"):
+            by_file.setdefault(str(lead["file"]), []).append(lead)
+    groups, meta = [], []
+    for file, ls in sorted(by_file.items()):
+        ls = sorted(ls, key=lambda d: (int(d.get("line") or 0), str(d.get("detector") or "")))
+        fid = {id(d): f"F{n + 1}" for n, d in enumerate(ls)}
+        pairs = []
+        for d in ls:
+            key = (d.get("file"), d.get("line"), d.get("detector"))
+            for k, inv in enumerate(invs):
+                pairs.append(((inv.get("id"), key) not in heur_inv, "inv", k, d))
+            for k, _leaf in enumerate(leaves):
+                pairs.append((True, "leaf", k, d))
+        pairs.sort(key=lambda p: p[0])  # heuristic matches first
+        pairs = pairs[: jt.MAX_PAIRS_PER_FILE]
+        qs: dict = {}
+        for _, kind, k, d in pairs:
+            name = f"{fid[id(d)]}.{kind}{k}"
+            if kind == "inv":
+                qs[name] = Noul(f"Does finding {fid[id(d)]} evidence a threat to invariant I{k}?")
+            else:
+                qs[name] = Noul(f"Does finding {fid[id(d)]} realise attack-tree leaf L{k}, "
+                                f"so the leaf is covered by a concrete lead?")
+        state = jt.file_state(repo, file, [
+            jt.finding_view(repo, d, fid[id(d)]) for d in ls], extra={
+            "invariants": {f"I{k}": str(i.get("description") or "")[:300]
+                           for k, i in enumerate(invs)},
+            "attackTreeLeaves": {f"L{k}": g[:300] for k, (_t, g) in enumerate(leaves)},
+        })
+        if qs:
+            groups.append((state, qs, f"{jt.P3_DIR}/phase3-synthesis.json#pairs[{jt.rel_path(repo, file)}]"))
+            meta.append((pairs, fid))
+    results = jt.ask_file_groups(js, groups)
+
+    inv_hits: dict[int, list[dict]] = {}
+    leaf_hits: dict[int, list[dict]] = {}
+    answered_inv: set[int] = set()
+    answered_leaf: set[int] = set()
+    for res, (pairs, fid) in zip(results, meta):
+        if not res.ok:
+            continue
+        for _, kind, k, d in pairs:
+            ans = res.get(f"{fid[id(d)]}.{kind}{k}")
+            if ans is None:
+                continue
+            (answered_inv if kind == "inv" else answered_leaf).add(k)
+            if ans.holds(jt.INVARIANT_PAIR_THRESHOLD if kind == "inv" else jt.LEAF_PAIR_THRESHOLD):
+                (inv_hits if kind == "inv" else leaf_hits).setdefault(k, []).append({
+                    "detector": d.get("detector", ""), "file": d.get("file", ""),
+                    "line": d.get("line", 0), **jt.prov(ans)})
+
+    # Invariants: an answered invariant's threat list is the model's; the
+    # token test's list stays beside it.
+    heur_by_id = {t.get("invariantId"): t for t in threatened}
+    new_threatened: list[dict] = []
+    for k, inv in enumerate(invs):
+        h = heur_by_id.get(inv.get("id", ""))
+        if k not in answered_inv:
+            if h is not None:
+                new_threatened.append(h)
+            continue
+        if not inv_hits.get(k) and h is None:
+            continue
+        new_threatened.append({
+            "invariantId": inv.get("id", ""), "description": inv.get("description", ""),
+            "category": inv.get("category", ""), "relatedFunctions": inv.get("related") or [],
+            "threateningFindings": inv_hits.get(k, []),
+            "heuristicValue": (h or {}).get("threateningFindings", []),
+        })
+    asked_ids = {invs[k].get("id", "") for k in answered_inv}
+    new_threatened += [t for t in threatened
+                       if t.get("invariantId") not in asked_ids and t not in new_threatened]
+    new_threatened = [t for t in new_threatened if t.get("threateningFindings")
+                      or t.get("heuristicValue")]
+
+    # Leaves: an answered leaf is covered when any lead realises it.
+    new_cov = {k: dict(v) for k, v in leaf_coverage.items()}
+    for k, (tid, goal) in enumerate(leaves):
+        if k not in answered_leaf or tid not in new_cov:
+            continue
+        row = new_cov[tid]
+        row.setdefault("heuristicValue", {kk: vv for kk, vv in leaf_coverage[tid].items()})
+        unc = list(row.get("uncoveredLeaves") or [])
+        covered = bool(leaf_hits.get(k))
+        if covered and goal in unc:
+            unc.remove(goal)
+        elif not covered and goal not in unc:
+            unc.append(goal)
+        row["uncoveredLeaves"] = unc
+        row["covered"] = int(row.get("totalLeaves") or 0) - len(unc)
+        if covered:
+            row.setdefault("jevCoveredBy", {})[goal] = leaf_hits[k]
+
+    # Queue: one Score per entry from its leads and their answers.
+    score_q = Score("How urgently should a reviewer open this entry point, given the "
+                    "static-analysis leads in its file and how likely each is a real bug?",
+                    QUEUE_SCORE_LEVELS)
+    items = []
+    for e in queue:
+        stem = _entry_point_stem(str(e.get("entryPoint", "")))
+        e_leads = [{k: d.get(k) for k in ("detector", "file", "line", "severity",
+                                           "jevProbability", "matchesRiskCluster")}
+                   | {"threat": (d.get("jevSignals") or {}).get("threat", [])}
+                   for d in leads if _basename_stem(str(d.get("file", ""))) == stem]
+        items.append(({"entry": {k: e.get(k) for k in ("entryPoint", "accessControl",
+                                                       "basePriority", "callChain")},
+                       "leads": e_leads}, {"priority": score_q}))
+    qres = js.ask_many(items, consumers=[
+        f"{jt.P3_DIR}/phase3-synthesis.json#reviewPriorityQueue[{e.get('entryPoint', '')}]"
+        for e in queue]) if items else []
+    new_queue = []
+    for e, res in zip(queue, qres):
+        ans = res.get("priority") if res.ok else None
+        if ans is None:
+            new_queue.append(e)
+            continue
+        base = e.get("basePriority", 0) or 0
+        new_queue.append({**e, "heuristicValue": e["finalPriority"],
+                          "finalPriority": (_PRIORITY_CEILING - base) + QUEUE_SCORE_STEP * ans.level(),
+                          **jt.prov(ans, level=QUEUE_SCORE_LEVELS[ans.level()])})
+    new_queue.sort(key=lambda x: x["finalPriority"], reverse=True)
+    return new_threatened, new_cov, new_queue, [*results, *qres]
