@@ -15,10 +15,10 @@ Also invocable via the ``integration-packs-scan`` CLI command and MCP tool.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
-from audit_core.models import IntegrationHazard
+from audit_core.models import IntegrationHazard, jev_asdict
 from audit_core.runner import log
 
 PHASE = "1.2.6"
@@ -500,8 +500,23 @@ def run_integration_packs_scan(
     protocols = sorted({f"{p}-{v}" for p, v in integrations})
     hazard_protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
     emitted = hazards[:_HAZARD_CAP]
+    rows = [jev_asdict(h) for h in emitted]
+    # Row 1.11: both typed answers per hazard row, as a ranking signal. Off
+    # without TYPESAFE_API_KEY, so a keyless artefact is unchanged. (#3857)
+    from audit_core.phases.p1_fingerprinting import jev_p1
+
+    js = jev_p1.session(output_dir)
+    if js.enabled and rows:
+        from audit_core.phases.p1_fingerprinting.dependency_jev import apply_hazards
+
+        rows = apply_hazards(js, repo, rows)
+        # Within a risk level, a hazard whose guard the model observed sorts
+        # after the unguarded ones; none is removed.
+        rows.sort(key=lambda r: (_RISK_RANK.get(str(r.get("risk")), 4),
+                                 bool((r.get("jev") or {}).get("guardObserved"))))
+        js.flush()
     return {
-        "integrationHazards": [asdict(h) for h in emitted],
+        "integrationHazards": rows,
         "summary": {
             # Counts describe the full hazard set; the array is capped at
             # _HAZARD_CAP. ``returned``/``truncated`` let a consumer reconcile

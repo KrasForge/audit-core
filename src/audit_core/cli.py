@@ -1778,7 +1778,7 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
 
 
 def _cmd_dependency_scan(args: argparse.Namespace) -> None:
-    from dataclasses import asdict
+    from audit_core.models import jev_asdict
 
     from audit_core.phases.p1_fingerprinting.dependency_scan import (
         run_dependency_scan,
@@ -1831,13 +1831,13 @@ def _cmd_dependency_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["dependencies"] = [asdict(d) for d in deps]
+    fp_data["dependencies"] = [jev_asdict(d) for d in deps]
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
 
 def _cmd_test_scan(args: argparse.Namespace) -> None:
-    from dataclasses import asdict
+    from audit_core.models import jev_asdict
 
     from audit_core.phases.p1_fingerprinting.test_scan import run_test_scan
 
@@ -1888,7 +1888,7 @@ def _cmd_test_scan(args: argparse.Namespace) -> None:
             fp_data = json.loads(fp_path.read_text())
         except (json.JSONDecodeError, OSError):
             pass
-    fp_data["testScan"] = asdict(ts)
+    fp_data["testScan"] = jev_asdict(ts)
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 

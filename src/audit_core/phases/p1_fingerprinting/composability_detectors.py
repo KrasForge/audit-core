@@ -33,6 +33,7 @@ from audit_core.models import (
     ReadOnlyReentrancyEntry,
     ReturnValueAssumption,
     TokenCompatibilityEntry,
+    jev_asdict,
 )
 from audit_core.runner import log
 
@@ -274,7 +275,7 @@ def run_token_compatibility_matrix(
 
     emitted = entries[:_ENTRY_CAP]
     data = {
-        "tokenCompatibilityMatrix": [asdict(e) for e in emitted],
+        "tokenCompatibilityMatrix": [jev_asdict(e) for e in emitted],
         "summary": {
             "functionsAnalysed": len(entries),
             **_token_compat_summary(entries),
