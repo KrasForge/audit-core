@@ -322,3 +322,86 @@ def test_cross_instance_binds_the_chosen_ledger(bridge_repo, tmp_path):
     assert "credit" in cons["expression"] and "backingOf(credit)" in cons["expression"]
     assert cons["jev"]["ledger"]["heuristicValue"] == ledgers[0]
     assert cons["jev"]["ledger"]["jevDecisionId"] in _ids(root)
+
+
+# ── 2.28: state machine signals ─────────────────────────────────────────────
+
+AUCTION = """pragma solidity ^0.8.0;
+contract Auction {
+    enum Status { Created, Active, Paused, Closed }
+    Status public status;
+    address owner;
+    modifier onlyOwner() { require(msg.sender == owner, "o"); _; }
+    function start() external onlyOwner {
+        require(status == Status.Created, "s");
+        status = Status.Active;
+    }
+    function pause() external onlyOwner {
+        require(status == Status.Active, "a");
+        status = Status.Paused;
+    }
+    function resume() external {
+        require(status == Status.Paused, "p");
+        status = Status.Active;
+    }
+    function close() external {
+        require(status == Status.Active, "a");
+        status = Status.Closed;
+    }
+}
+"""
+
+
+@pytest.fixture
+def auction_repo(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "contracts").mkdir(parents=True)
+    (repo / "contracts" / "Auction.sol").write_text(AUCTION)
+    return repo
+
+
+def _sm(repo, out):
+    from audit_core.phases.p2_threat_modeling.state_machine_analysis import (
+        run_state_machine_analysis,
+    )
+
+    return run_state_machine_analysis(repo, output_dir=out).to_dict()
+
+
+def _risk_key(r):
+    return (r["category"], r["contract"], r["function"], r["fromState"], r["toState"],
+            r["description"])
+
+
+def test_state_machine_signals(auction_repo, tmp_path):
+    plain = _sm(auction_repo, None)
+    assert all("modelSignal" not in r for r in plain["risks"])
+    assert all("terminalSignals" not in m for m in plain["machines"])
+
+    def answers(name, q, state):
+        if name.startswith("terminal:"):
+            return 0.95
+        if name.startswith("reversal:"):
+            return 0.9  # resume() is an intended reversal
+        if name.startswith("access:"):
+            n = int(name.split(":")[1])
+            fn = state["transitions"][n]["function"]
+            return 0.5 if fn == "close" else 0.05  # close: not confident
+        return None
+
+    root = tmp_path / "out"
+    with jev.override_transport(StubTransport(answers)):
+        signed = _sm(auction_repo, root / "p2_threat_modeling")
+    # the set of risks is identical; only modelSignal and the order differ
+    strip = [{k: v for k, v in r.items() if k != "modelSignal"} for r in signed["risks"]]
+    assert sorted(map(_risk_key, strip)) == sorted(map(_risk_key, plain["risks"]))
+    m = signed["machines"][0]
+    assert m["terminalSignals"]["Closed"]["reading"] == "true"
+    assert m["terminalSignals"]["Closed"]["jevDecisionId"] in _ids(root)
+    back = next(r for r in signed["risks"] if r["category"] == "backward-transition")
+    assert back["modelSignal"]["signal"] == "intendedReversal"
+    assert signed["risks"][-1] is not None and signed["risks"][-1]["category"] == \
+        "backward-transition"  # the benign reading sinks it
+    close = next(r for r in signed["risks"]
+                 if r["category"] == "no-access-control" and r["function"] == "close")
+    assert close["modelSignal"]["reading"] == "unknown"

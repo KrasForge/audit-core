@@ -8558,6 +8558,12 @@ class StateMachineRisk:
     fromState: str = ""
     toState: str = ""
     description: str = ""
+    #: The typed-model answer to the signal this risk's analysis withholds
+    #: (Jev 2.28): ``{signal, probability, reading, jevDecisionId, …}`` where
+    #: ``signal`` is ``intendedReversal`` or ``accessControlled`` and
+    #: ``reading`` is ``true`` / ``false`` / ``unknown``. It orders the risks
+    #: and never removes one. Absent without Jev. (#3868)
+    modelSignal: dict | None = jev_field()
 
 
 @dataclass
@@ -8582,6 +8588,11 @@ class StateMachine:
     #: Detecting a lifecycle and not emitting it as a machine is equivalent to
     #: not detecting it. (#3411)
     shape: str = ""
+    #: Per dead-end state, the typed-model answer to "is this a terminal state
+    #: by design?" (Jev 2.28, read by p4 4.11): probability, three-state
+    #: ``reading`` and decision id. The signal #2549 withholds. Absent without
+    #: Jev. (#3868)
+    terminalSignals: dict | None = jev_field()
 
 
 @dataclass
