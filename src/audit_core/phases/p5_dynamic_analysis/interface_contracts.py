@@ -14,8 +14,8 @@ copy of the same detection.
 The one thing an auditor can add is
 ``p5_dynamic_analysis/interface-contract-overrides.json``: a declared callee
 guarantee (an oracle's price band, a token known to be well-behaved). audit-core
-makes no LLM calls, so the agent driving the audit is where a number like that
-comes from. A declared guarantee is a trust assumption like every other one and
+makes no generative-model calls, so the agent driving the audit is where a number
+like that comes from. A declared guarantee is a trust assumption like every other one and
 is labelled ``origin: declared``; it never sets ``verified``.
 """
 

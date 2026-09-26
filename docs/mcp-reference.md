@@ -18,8 +18,8 @@ front-end drives it. In an MCP client the tools appear namespaced as
 `mcp__audit-core__<tool>` (e.g. `mcp__audit-core__scan_all`); this doc drops
 the prefix in tables.
 
-The framework makes no LLM API calls of its own. Each tool is a deterministic
-producer that writes a JSON (+ rendered Markdown) artifact under
+The framework makes no generative-model calls of its own. Each tool is a
+deterministic producer that writes a JSON (+ rendered Markdown) artifact under
 `audit-output/p{N}_{phase}/` and returns a result. *You*, the agent, are the
 reasoning layer that sequences the tools, reads the artifacts, and decides the
 next step. Startup and environment knobs (output dir, `PYTHONPATH`, API keys for

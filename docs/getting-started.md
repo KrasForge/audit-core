@@ -5,7 +5,7 @@ a CLI (`audit-core`, 265 core subcommands), an MCP server
 (`audit-core-mcp`, 239 tools) for driving from an LLM agent, and a ready-made
 Claude Code integration. The framework is the tooling and data layer. The
 reasoning layer (you, or an agent) sequences the tools and interprets the
-artifacts, and audit-core itself makes no LLM API calls.
+artifacts, and audit-core itself makes no generative-model calls.
 
 ---
 

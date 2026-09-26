@@ -424,9 +424,11 @@ but anything you copy out manually is on you. Details:
 ## FAQ
 
 **Does audit-core call an LLM / an API?**
-No. The framework is the tooling and data layer; it makes **no** LLM API calls.
-*You* (or the driving agent) are the reasoning layer that sequences tools and
-interprets artifacts.
+Not a generative one. The framework is the tooling and data layer; it makes **no**
+generative-model calls. *You* (or the driving agent) are the reasoning layer that
+sequences tools and interprets artifacts. It does call an external API when a tool
+is keyed for one (Etherscan, a hosted analyzer, a non-generative typed-decision
+model), always opt-in and skipped with a `skippedReason` when the key is absent.
 
 **CLI or MCP: which do I use?**
 Same pipeline, two front-ends. The **CLI** (`audit-core`, 265 subcommands) is for

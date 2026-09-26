@@ -4,7 +4,7 @@
 tools and exposes them through a CLI (265 core subcommands), an MCP server (239 tools),
 and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
 is the reasoning layer that sequences the tools and interprets the artifacts, and the
-framework itself makes no LLM API calls.
+framework itself makes no generative-model calls.
 
 ## Start here
 

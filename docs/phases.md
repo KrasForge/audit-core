@@ -34,7 +34,7 @@ the complete tool and artifact set, the subagent team and the gotchas:
 [p8 Reporting](phases/p8-reporting.md), [p9 Remediation](phases/p9-remediation.md),
 [p10 Monitoring](phases/p10-monitoring.md).
 
-The framework makes no LLM API calls. The agent (you) is the reasoning layer that
+The framework makes no generative-model calls. The agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: 266 MCP tools
 and 265 core CLI subcommands, or 427 with the 12 non-EVM packs, including 73
 source-level `*_scan` detectors. Do not enumerate it. Pick by phase.

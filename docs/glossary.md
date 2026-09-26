@@ -264,9 +264,11 @@ old. Caught by `proxy_scan` (+ p9 upgrade-safety review). See [detectors](detect
 
 ### Reasoning-layer boundary
 
-The deliberate separation whereby **the framework makes no LLM API calls**. It runs
-analyzers and writes typed artifacts, while the LLM agent (Claude Code) is the
-reasoning layer that sequences tools and interprets output. Model-owned decisions are
+The deliberate separation whereby **the framework makes no generative-model calls**.
+It runs analyzers and writes typed artifacts, while the LLM agent (Claude Code) is
+the reasoning layer that sequences tools and interprets output. A non-generative
+model (a classifier or typed-decision model) sits on the tool side of the boundary,
+as an opt-in external tool whose output ranks and pre-scores but never decides. Model-owned decisions are
 staged as `prepare → apply` pairs so the framework scaffolds the decision and records
 the answer without ever guessing it. See [architecture](architecture.md).
 

@@ -11,7 +11,9 @@ fingerprinting, threat-modeling, triage, manual review, dynamic analysis,
 exploit dev, severity, reporting, remediation, monitoring. It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
 an MCP server (`audit-core-mcp`, 249 tools) designed to be driven by an
-LLM agent, which is Claude Code. The framework itself makes no LLM API calls.
+LLM agent, which is Claude Code. The framework itself makes no generative-model
+calls (a non-generative typed-decision model is an ordinary opt-in external tool,
+see `docs/architecture.md`).
 *You* are the reasoning layer that sequences the tools and interprets the
 artifacts.
 

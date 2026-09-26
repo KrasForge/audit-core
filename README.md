@@ -12,9 +12,12 @@ every stage: scope, fingerprint, threat model, static-analysis triage, manual-re
 prep, dynamic analysis, exploit development, severity calibration, reporting,
 remediation verification, and monitoring.
 
-The framework makes **no LLM calls itself**. It is the tooling and data layer. An LLM
-agent (Claude Code, Copilot, a custom agent) is the reasoning layer that sequences the
-tools and interprets the artifacts. audit-core exposes the whole pipeline three ways:
+The framework makes **no generative-model calls itself**. It is the tooling and data
+layer. An LLM agent (Claude Code, Copilot, a custom agent) is the reasoning layer that
+sequences the tools and interprets the artifacts. A non-generative model, one that
+returns a typed label or probability over state the framework supplies, is an
+external tool like any other: opt-in, keyed by an env var, and skipped with a
+`skippedReason` when the key is absent. audit-core exposes the whole pipeline three ways:
 
 - a **CLI** (`audit-core`) with 265 CLI subcommands, plus per-ecosystem pack subcommands;
 - an **MCP server** (`audit-core-mcp`) with 266 MCP tools, designed to be driven by an agent;
