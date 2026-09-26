@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from audit_core.jev import JevAnswer, Score
+from audit_core.jev_state import function_state
 from audit_core.models import ReviewQueueEntry, ThreatModel, TraceSpec
+from audit_core.phases.p2_threat_modeling.jev_support import FunctionIndex, session, stamp
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.2"
@@ -479,6 +482,111 @@ def _boost_by_complexity(
     return queue
 
 
+# ── 2.14 / 2.15: one review-priority Score per entry point (#3792, #3798) ───
+
+#: The Score's rungs, lowest first, and the queue priority each maps to.
+#: ``low`` shares priority 3 with ``medium``: the queue has three tiers and p4
+#: runs it verbatim, so the model orders within a tier rather than adding one.
+REVIEW_PRIORITY_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+_LEVEL_PRIORITY: dict[str, int] = {"low": 3, "medium": 3, "high": 2, "critical": 1}
+
+REVIEW_PRIORITY = Score(
+    "How urgently should an auditor review this function for a vulnerability "
+    "that loses or locks funds or takes control, given its body, what it can "
+    "reach, and the drivers listed (untested, denial-of-service exposure, "
+    "complexity)? A pure view or preview function that moves nothing is low.",
+    REVIEW_PRIORITY_LEVELS,
+)
+
+
+def entry_state(
+    repo: Path | None,
+    located: tuple[str, str],
+    entry: ReviewQueueEntry,
+    *,
+    category: str,
+    drivers: dict,
+) -> dict:
+    """The function body plus the p1 category and the 2.15 drivers."""
+    file, name = located
+    return function_state(repo, file, name, context={
+        "entryPoint": entry.entryPoint, "category": category, "drivers": drivers})
+
+
+def apply_priority_answers(
+    queue: list[ReviewQueueEntry], answers: dict[int, JevAnswer],
+) -> list[ReviewQueueEntry]:
+    """Re-tier and re-sort the queue by the Score. Pure.
+
+    *answers* maps a queue index to its Score. The keyword tier plus the
+    untested / DoS / complexity boosts is kept as ``heuristicValue``: that
+    additive stack now only feeds the heuristic, never the model's order.
+    Entries the model scored sort by expected level within their tier, and
+    every tie falls back to the heuristic position, so the order is total
+    and deterministic.
+    """
+    rank: dict[int, float] = {}
+    for i, ans in answers.items():
+        entry = queue[i]
+        label = REVIEW_PRIORITY_LEVELS[min(ans.level(), len(REVIEW_PRIORITY_LEVELS) - 1)]
+        entry.jev["priority"] = stamp(ans, entry.priority, level=label)
+        entry.priority = _LEVEL_PRIORITY[label]
+        rank[i] = ans.normalized()
+    order = sorted(range(len(queue)),
+                   key=lambda i: (queue[i].priority, -rank.get(i, -1.0), i))
+    return [queue[i] for i in order]
+
+
+def _ask_priorities(
+    repo: Path,
+    queue: list[ReviewQueueEntry],
+    *,
+    fingerprint: dict,
+    untested: list[str],
+    complexity: dict[str, int],
+    output_dir: Path | None,
+) -> list[ReviewQueueEntry]:
+    """Ask one Score per locatable entry point. The shell.
+
+    An entry point whose name resolves to exactly one function body is asked
+    about; a risk-cluster boundary, a DoS vector or a selector-only entry
+    has no body and keeps its heuristic tier.
+    """
+    with session(output_dir) as js:
+        if not js.enabled or not queue:
+            return queue
+        index = FunctionIndex(repo)
+        category = str(fingerprint.get("category") or "")
+        untested_set = set(untested)
+        # A DoS vector is queued as "<file> (<pattern>)"; its file is the
+        # hotspot a function in it inherits as a driver.
+        dos_files = {e.entryPoint.split(" (")[0] for e in queue
+                     if e.accessControl == "dos-vector"}
+        work: list[tuple[int, dict]] = []
+        for i, e in enumerate(queue):
+            if e.accessControl in ("risk-cluster", "dos-vector"):
+                continue
+            located = index.locate(e.entryPoint)
+            if located is None:
+                continue
+            drivers = {
+                "untested": e.entryPoint in untested_set or e.accessControl == "untested",
+                "dosHotspot": located[0] in dos_files,
+                "complexity": _best_complexity_match(e.entryPoint.lower(), complexity),
+            }
+            st = entry_state(repo, located, e, category=category, drivers=drivers)
+            if not st.get("skippedReason"):
+                work.append((i, st))
+        results = js.ask_many(
+            [(st, {"priority": REVIEW_PRIORITY}) for _, st in work],
+            consumers=[f"p2_threat_modeling/threat-model.json#reviewQueue"
+                       f"[{queue[i].entryPoint}].priority" for i, _ in work],
+        )
+        answers = {i: ans for (i, _), res in zip(work, results)
+                   if (ans := res.get("priority")) is not None}
+    return apply_priority_answers(queue, answers) if answers else queue
+
+
 # ── trace-spec generation ──────────────────────────────────────────────────
 
 _FLOW_TEMPLATES: dict[str, dict] = {
@@ -626,11 +734,18 @@ def run_review_planning(
     trace_specs = _generate_trace_specs(entry_points, actors)
 
     # Complexity-driven prioritisation
+    complexity: dict[str, int] = {}
     if not skip_tools:
         tool_dir = output_dir / "review-tools" if output_dir else repo / "review-tools"
         tool_dir.mkdir(parents=True, exist_ok=True)
         complexity = _run_solidity_metrics(repo, tool_dir)
         review_queue = _boost_by_complexity(review_queue, complexity)
+
+    # 2.14 / 2.15: one Score per entry point over its body and the drivers
+    # above replaces the keyword tier plus boost stack for ordering. (#3792)
+    review_queue = _ask_priorities(
+        repo, review_queue, fingerprint=fingerprint, untested=untested,
+        complexity=complexity, output_dir=output_dir)
 
     _log(f"review queue: {len(review_queue)} entries, traces: {len(trace_specs)}")
 
