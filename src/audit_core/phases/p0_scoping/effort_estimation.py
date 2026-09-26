@@ -428,6 +428,127 @@ def build_segments(
     return segments
 
 
+# ── typed-model (Jev) consumer, row 0.9 (#3712) ─────────────────────────────
+
+#: The base multiplier a typed tier stands for: each tier's lower bound in
+#: ``_TIER_BY_MULTIPLIER`` (and ×0.75 for "trivial", which that table reaches
+#: only through reducing factors). The codebase-wide reducing factors still
+#: multiply in and the product is clamped as before, so the Score is one input
+#: to the same deterministic formula, not a replacement for it. (#3768)
+_TIER_BASE_MULTIPLIER = {
+    "trivial": 0.75, "standard": 1.0, "complex": 1.75, "very-complex": 2.5,
+}
+
+
+def _code_tier(seg: EffortSegment, global_factors: list[tuple[float, str]]) -> str:
+    """The keyword tier of *seg*'s CODE: its signals' product before the
+    codebase-wide discounts, which grade the engagement and not the code."""
+    by_label = {label: mult for _, mult, label in _COMPLEXITY_SIGNALS}
+    by_label.setdefault("advanced-math", 2.0)
+    discounts = {label for _, label in global_factors}
+    product = 1.0
+    for label in seg.factors:
+        if label not in discounts:
+            product *= by_label.get(label, 1.0)
+    return _tier_for(min(_MULTIPLIER_CAP, max(_MULTIPLIER_FLOOR, product)))
+
+
+def apply_segment_tier(seg: EffortSegment, answer, global_factors: list[tuple[float, str]]
+                       ) -> str:
+    """Grade *seg* from its 0.9 Score. Returns a limitation, or ``""``. Pure-ish.
+
+    The Score grades the segment's code, so it is compared with the keyword
+    tier of the code (before the fork / prior-audit discounts). When they
+    agree nothing changes, which keeps the estimate of plain code identical
+    to today's. When they differ the tier's base multiplier replaces the
+    keyword product, the discounts still multiply in, the product is clamped,
+    and ``complexityTier`` is derived from it exactly as the keyword path
+    derives it. A Score below ``SEGMENT_TIER_CONFIDENCE`` leaves the keyword
+    result in place and returns the limitation. The keyword multiplier,
+    review-days and factors are kept in ``jev.complexityTier.heuristicValue``.
+    Prose "pairing" tripled review-days (#2819); the Score reads the code.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    tiers = jev_p0.SEGMENT_TIERS
+    level = answer.level()
+    tier = tiers[level] if 0 <= level < len(tiers) else ""
+    conf = answer.confidence if answer.confidence is not None else 0.0
+    heuristic = {"complexityTier": seg.complexityTier, "multiplier": seg.multiplier,
+                 "auditorDays": seg.auditorDays, "factors": list(seg.factors)}
+    confident = bool(tier) and conf >= jev_p0.SEGMENT_TIER_CONFIDENCE
+    applied = confident and tier != _code_tier(seg, global_factors)
+    seg.jev["complexityTier"] = jev_p0.stamp(
+        answer, heuristic, value=tier if confident else "unknown", applied=applied)
+    if not confident:
+        return (f"segment {seg.name}: the typed complexity grade was not confident "
+                f"({conf:.2f}), so the keyword tier {seg.complexityTier} stands.")
+    if not applied:
+        return ""
+    multiplier = _TIER_BASE_MULTIPLIER[tier]
+    for mult, _label in global_factors:
+        multiplier *= mult
+    multiplier = round(min(_MULTIPLIER_CAP, max(_MULTIPLIER_FLOOR, multiplier)), 4)
+    seg.complexityTier = _tier_for(multiplier)
+    seg.multiplier = multiplier
+    seg.auditorDays = round(seg.nsloc * multiplier / BASELINE_NSLOC_PER_DAY, 2)
+    seg.factors = [f"jev-tier:{tier}", *(label for _, label in global_factors)]
+    return ""
+
+
+def _jev_segment_tiers(js, repo: Path, scope: dict, target_profile: dict | None,
+                       est: EffortEstimate) -> None:
+    """0.9 shell: one Score per segment over its skeletons and flagged bodies."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    contracts = _dict(_dict(_dict(_dict(target_profile).get("selection")).get("jev"))
+                      .get("zkOrMathHeavy")).get("contracts")
+    math_answers = contracts if isinstance(contracts, dict) else {}
+    by_segment: dict[str, list[str]] = {}
+    for f in _in_scope_files(repo, scope):
+        p = f if isinstance(f, Path) else Path(f)
+        if not p.is_file():
+            continue
+        try:
+            rel = str(p.resolve().relative_to(repo.resolve()))
+        except (ValueError, OSError):
+            continue
+        by_segment.setdefault(_segment_key(repo, p), []).append(rel)
+    items, segs = [], []
+    for seg in est.segments:
+        files = []
+        for rel in by_segment.get(seg.name, []):
+            text = jev_p0.read_text(repo, rel)
+            st = jev_p0.file_skeleton(repo, rel, text)
+            if "skeleton" not in st or text is None:
+                continue
+            st["flaggedFunctions"] = jev_p0.flagged_bodies(text)
+            if rel in math_answers:
+                st["mathHeavy"] = math_answers[rel]
+            files.append(st)
+        if not files:
+            continue
+        items.append(({"segment": seg.name, "files": files},
+                      {"tier": jev_p0.SEGMENT_TIER}))
+        segs.append(seg)
+    results = js.ask_many(items, consumers=[
+        f"p0_scoping/effort-estimate.json#segments[{seg.name}].complexityTier"
+        for seg in segs])
+    global_factors = _codebase_factors(target_profile)
+    limits = []
+    for seg, res in zip(segs, results, strict=True):
+        ans = res.get("tier")
+        if ans is None:
+            seg.jev["complexityTier"] = {"heuristicValue": seg.complexityTier,
+                                         "skippedReason": res.skippedReason}
+            continue
+        limit = apply_segment_tier(seg, ans, global_factors)
+        if limit:
+            limits.append(limit)
+    if limits:
+        est.notes = " ".join(filter(None, [est.notes, *limits]))
+
+
 def _window_dates(scope: dict) -> tuple[date, date] | None:
     eng = _dict(scope.get("engagement"))
     start, end = eng.get("startDate", ""), eng.get("endDate", "")
@@ -640,6 +761,14 @@ def run_effort_estimate(
     est.overheadFraction = overhead
 
     est.segments = build_segments(repo, scope, target_profile)
+    # 0.9: a typed Score per segment grades its complexity tier; the keyword
+    # multiplier stays beside it and the review-days formula is unchanged.
+    # Off without TYPESAFE_API_KEY. (#3768)
+    from audit_core.phases.p0_scoping import jev_p0
+
+    with jev_p0.session(output_dir) as js:
+        if js.enabled:
+            _jev_segment_tiers(js, repo, scope, target_profile, est)
     prescan_nsloc = sum(s.nsloc for s in est.segments)
 
     fp_nsloc = 0

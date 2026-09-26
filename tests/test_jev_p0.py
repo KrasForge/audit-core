@@ -482,3 +482,58 @@ def test_math_heavy_bands():
     assert apply_math_heavy_answers(True, {"a": ans(0.1)})[0] is False
     value, _, limit = apply_math_heavy_answers(True, {"a": ans(0.5)})
     assert value is True and limit
+
+
+# ── 0.9: segment complexity tier ────────────────────────────────────────────
+
+
+def _effort_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    _w(repo, "src/core/Plain.sol",
+       "contract Plain { uint x; function f() external { x = 1; } }\n")
+    # A ZK-verifier NAME the keyword ladder reads as x3.0 novel crypto, with
+    # no cryptography in the code.
+    _w(repo, "src/zk/Groth16Verifier.sol",
+       "contract Groth16Verifier { function g() external {} }\n")
+    return repo
+
+
+def test_effort_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.effort_estimation import run_effort_estimate
+
+    est = run_effort_estimate(_effort_repo(tmp_path), {},
+                              output_dir=tmp_path / "out" / "p0_scoping")
+    _no_jev(est.to_dict())
+
+
+def test_effort_typed(tmp_path):
+    from audit_core.phases.p0_scoping.effort_estimation import run_effort_estimate
+
+    repo = _effort_repo(tmp_path)
+    plain = run_effort_estimate(repo, {}).to_dict()
+    with jev.override_transport(StubTransport(lambda n, q, s: 1)):  # "standard"
+        est = run_effort_estimate(repo, {}, output_dir=tmp_path / "out" / "p0_scoping")
+    d = est.to_dict()
+    segs = {s["name"]: s for s in d["segments"]}
+    before = {s["name"]: s for s in plain["segments"]}
+    # Plain code: the Score agrees with the keyword tier, so nothing changes.
+    assert segs["core"]["multiplier"] == before["core"]["multiplier"]
+    assert segs["core"]["jev"]["complexityTier"]["applied"] is False
+    # The x3.0 verifier name is graded from the code instead.
+    assert before["zk"]["multiplier"] == 3.0
+    assert segs["zk"]["multiplier"] == 1.0 and segs["zk"]["complexityTier"] == "standard"
+    assert segs["zk"]["jev"]["complexityTier"]["heuristicValue"]["multiplier"] == 3.0
+    assert d["reviewDaysTotal"] < plain["reviewDaysTotal"]
+    _ids_resolve(tmp_path / "out")
+
+
+def test_segment_low_confidence_keeps_keyword_tier():
+    from audit_core.models import EffortSegment
+    from audit_core.phases.p0_scoping.effort_estimation import apply_segment_tier
+
+    seg = EffortSegment(name="zk", nsloc=10, complexityTier="very-complex", multiplier=3.0,
+                        factors=["novel-crypto-zk"])
+    ans = jev.JevAnswer("tier", "score", 1.0, None, {"0": 0.2, "1": 0.4, "2": 0.2, "3": 0.2},
+                        0.4, "m", "d", "JEV-000000000007")
+    limit = apply_segment_tier(seg, ans, [])
+    assert seg.multiplier == 3.0 and limit and seg.jev["complexityTier"]["value"] == "unknown"
