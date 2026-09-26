@@ -12,6 +12,7 @@ sign-off in 0C:
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from collections import deque
@@ -501,6 +502,86 @@ def reconcile_dependencies(
     return out
 
 
+# ── typed-model (Jev) consumer, row 0.12 (#3712) ─────────────────────────
+
+
+def apply_dependency_answers(entry: DependencyScopeReconciliation, rec, reason) -> None:
+    """Refine one reconciliation row from its two 0.12 Choices. Pure-ish.
+
+    The substring test's ``include`` / ``exclude`` stand: they are what it
+    resolves today, and they resolve the same way with the key. Only its
+    ``review`` fallback is refined, and only by a Choice that clears
+    ``DEPENDENCY_CONFIDENCE``; below it ``review`` stays. The reason label is
+    recorded for every row either way, and the substring result is kept as
+    ``heuristicValue``.
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    heuristic = {"recommendation": entry.recommendation, "reason": entry.reason}
+    rec_label = rec.label(jev_p0.DEPENDENCY_CONFIDENCE) if rec is not None else "unknown"
+    reason_label = (reason.label(jev_p0.DEPENDENCY_CONFIDENCE)
+                    if reason is not None else "unknown")
+    applied = (entry.recommendation == "review"
+               and rec_label in ("include", "exclude"))
+    if rec is not None:
+        entry.jev["recommendation"] = jev_p0.stamp(rec, heuristic, value=rec_label,
+                                                   applied=applied)
+    if reason is not None:
+        entry.jev["reasonLabel"] = jev_p0.stamp(reason, value=reason_label)
+    if applied:
+        entry.recommendation = rec_label
+
+
+def _vendored_status(output_dir: Path | None) -> dict[str, dict]:
+    """``path -> vendored-dep row`` from provenance.json, when 0.2 has run."""
+    if output_dir is None:
+        return {}
+    try:
+        data = json.loads((output_dir / "provenance.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    rows = data.get("vendoredDeps") if isinstance(data, dict) else None
+    return {r["path"]: r for r in rows or []
+            if isinstance(r, dict) and isinstance(r.get("path"), str)}
+
+
+def _jev_dependencies(js, repo: Path, in_scope: list[str],
+                      rows: list[DependencyScopeReconciliation], output_dir: Path | None,
+                      cache: ImportCache, remaps) -> None:
+    """0.12 shell: one request per dependency carrying both Choices."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    vendored = _vendored_status(output_dir)
+    imports: dict[str, list[str]] = {}
+    for rel in _scan_seeds(repo, in_scope):
+        for imp in _imports_of(repo, rel, cache):
+            if _is_import_dependency(repo, rel, imp, remaps):
+                imports.setdefault(rel, []).append(imp)
+    items = []
+    for row in rows:
+        key = re.sub(r"\W", "", row.name).lower()
+        importers = sorted(rel for rel, imps in imports.items()
+                           if key and any(key in re.sub(r"\W", "", i).lower() for i in imps))
+        v = vendored.get(row.path) or {}
+        state = {"dependency": {"name": row.name, "path": row.path, "type": row.type,
+                                "currentScope": row.currentScope},
+                 "importedBy": importers[:20],
+                 "vendoredStatus": {k: v.get(k) for k in ("locallyModified", "jev")
+                                    if v.get(k) is not None}}
+        items.append((state, jev_p0.dependency_questions()))
+    consumer = "p0_scoping/scope-conflicts.json#dependencyReconciliation"
+    results = js.ask_many(items, consumers=[
+        {"recommendation": f"{consumer}[{r.name}].recommendation",
+         "reason": f"{consumer}[{r.name}].reasonLabel"} for r in rows])
+    for row, res in zip(rows, results, strict=True):
+        if not res.ok:
+            row.jev["recommendation"] = {"skippedReason": res.skippedReason,
+                                         "heuristicValue": row.recommendation}
+            continue
+        apply_dependency_answers(row, res.get("recommendation"), res.get("reason"))
+
+
 # ── orchestrator ───────────────────────────────────────────────────────
 
 
@@ -563,6 +644,14 @@ def run_semi_automated_scoping(
     dep_recon = reconcile_dependencies(
         repo, scope, in_scope, remaps=remaps, cache=cache,
     )
+    # 0.12: a typed include / exclude / review Choice plus a reason label per
+    # dependency, refining only the `review` fallback. Off without the key.
+    # (#3781)
+    from audit_core.phases.p0_scoping import jev_p0
+
+    with jev_p0.session(output_dir) as js:
+        if js.enabled and dep_recon:
+            _jev_dependencies(js, repo, in_scope, dep_recon, output_dir, cache, remaps)
 
     result = ScopeConflicts(
         outOfScopeReferenced=out_of_scope,

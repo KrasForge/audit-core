@@ -639,3 +639,50 @@ def test_measured_kind_wins_over_preclassification():
     inst = ContractInstance(address="0x" + "33" * 20, kind="beacon")
     apply_address_kinds([inst], {id(inst): ("singleton", {"jevDecisionId": "JEV-000000000008"})})
     assert inst.kind == "beacon" and inst.jev["kind"]["applied"] is False
+
+
+# ── 0.12: dependency include / exclude / review ─────────────────────────────
+
+
+def _deps_repo(tmp_path: Path) -> tuple[Path, dict]:
+    repo = tmp_path / "repo"
+    _w(repo, "src/A.sol", 'import "solmate/tokens/ERC20.sol";\ncontract A {}\n')
+    _w(repo, "lib/solmate/src/tokens/ERC20.sol", "contract ERC20 {}\n")
+    _w(repo, "lib/unused/src/X.sol", "contract X {}\n")
+    scope = {"inScope": ["src/A.sol"], "dependencies": [
+        {"name": "solmate", "type": "git-submodule"},
+        {"name": "unused", "type": "git-submodule"}]}
+    return repo, scope
+
+
+def test_dependencies_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.semi_automated_scoping import run_semi_automated_scoping
+
+    repo, scope = _deps_repo(tmp_path)
+    d = run_semi_automated_scoping(repo, scope,
+                                   output_dir=tmp_path / "out" / "p0_scoping").to_dict()
+    _no_jev(d)
+
+
+def test_dependencies_typed(tmp_path):
+    from audit_core.phases.p0_scoping.semi_automated_scoping import run_semi_automated_scoping
+
+    repo, scope = _deps_repo(tmp_path)
+    base = {r["name"]: r["recommendation"] for r in run_semi_automated_scoping(
+        repo, scope).to_dict()["dependencyReconciliation"]}
+    assert "review" in base.values() and "exclude" in base.values()
+
+    def fn(name, q, state):
+        return "include" if name == "recommendation" else "well-known-library"
+
+    with jev.override_transport(StubTransport(fn)):
+        d = run_semi_automated_scoping(repo, scope,
+                                       output_dir=tmp_path / "out" / "p0_scoping").to_dict()
+    rows = {r["name"]: r for r in d["dependencyReconciliation"]}
+    for name, rec in base.items():
+        row = rows[name]
+        assert row["jev"]["recommendation"]["heuristicValue"]["recommendation"] == rec
+        assert row["jev"]["reasonLabel"]["value"] == "well-known-library"
+        # What the substring test resolves stays resolved; only `review` moves.
+        assert row["recommendation"] == (rec if rec != "review" else "include")
+    _ids_resolve(tmp_path / "out")
