@@ -6026,6 +6026,17 @@ def _render_reaudit_delta(d: dict) -> str:
         parts.append(_h2(f"Still-Open ({len(still_open)})"))
         parts.extend(_bullet(fid) for fid in still_open)
 
+    # The per-change re-scope decision the p10 docs describe. (#3909)
+    decisions = [c for c in (d.get("changeDecisions") or []) if isinstance(c, dict)]
+    if decisions:
+        parts.append(_h2(f"Change Decisions ({len(decisions)})"))
+        parts.append(_table(
+            ["Change", "Action", "Re-enter phase", "Reason"],
+            [[str(c.get("change", "")), str(c.get("action", "")),
+              str(c.get("reAuditPhase", "") or "none"), str(c.get("reason", ""))]
+             for c in decisions],
+        ))
+
     return "\n".join(parts)
 
 

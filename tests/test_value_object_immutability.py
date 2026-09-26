@@ -40,6 +40,7 @@ from audit_core.logic.assume_guarantee import (
     ResidualTrustAssumption,
 )
 from audit_core.modelcheck.ctl import EscapeVerdict, Fsm, ReachabilityReport
+from audit_core.models import FixInducedFinding
 from audit_core.outcome import Failed, Produced, Skipped
 from audit_core.phases.p2_threat_modeling.design_model_check import ModelSources
 from audit_core.phases.p3_automated_triage.backward_slice import (
@@ -152,6 +153,8 @@ VALUE_OBJECTS = [
     # The two Phase-3 EVM-semantics / ERC-777 detector records (#3373, #3374).
     BlobIssue,
     Erc777Issue,
+    # A 9B fix-induced hazard record, located on its added line (#3906).
+    FixInducedFinding,
     # The design-level model-checking track's value objects (#3362, #3363). An
     # FSM or a reachability verdict that could be mutated in place would be
     # aliased across the AG(EF exit) quantification, which reads the same

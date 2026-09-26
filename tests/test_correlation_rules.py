@@ -170,3 +170,53 @@ def test_threat_scope_files_reads_entry_points_and_prose_refs() -> None:
     assert "Vault.withdraw" in review
     assert "src/Pair.sol" in clusters
     assert "User <-> Pair" not in clusters
+
+
+def _blocked_triage(lead_line: int) -> tuple[dict, dict]:
+    from audit_core.phases.p3_automated_triage.correlation_rules import (
+        run_correlation,
+    )
+
+    sa = {"runs": [{"findings": [{
+        "id": "F1", "detector": "reentrancy-events",
+        "file": "src/Vault.sol", "line": 42,
+    }]}]}
+    corr = run_correlation(sa).to_dict()
+    triage = {"confirmedLeads": [{
+        "detector": "reentrancy-events", "file": "src/Vault.sol",
+        "line": lead_line,
+    }], "suspicious": [], "dismissed": []}
+    return corr, triage
+
+
+def test_correlation_entry_carries_the_finding_line() -> None:
+    """`CorrelationEntry` had no `line`, so every verdict keyed at line 0 in
+    `triage_output._correlation_index` and never reached its triage row. (#3900)"""
+    corr, _ = _blocked_triage(42)
+    assert corr["blocked"][0]["line"] == 42
+
+
+def test_blocked_verdict_reaches_the_triage_row_at_its_line() -> None:
+    from audit_core.phases.p3_automated_triage.triage_output import (
+        apply_correlation,
+    )
+
+    corr, triage = _blocked_triage(42)
+    out = apply_correlation(triage, corr)
+    assert out["confirmedLeads"] == []
+    assert [d["line"] for d in out["dismissed"]] == [42]
+    assert out["correlationApplied"]["blockedSuppressed"] == 1
+    assert out["correlationApplied"]["disagreements"] == []
+
+
+def test_blocked_verdict_does_not_reach_a_row_at_another_line() -> None:
+    from audit_core.phases.p3_automated_triage.triage_output import (
+        apply_correlation,
+    )
+
+    corr, triage = _blocked_triage(43)
+    out = apply_correlation(triage, corr)
+    assert [r["line"] for r in out["confirmedLeads"]] == [43]
+    assert "correlationDecision" not in out["confirmedLeads"][0]
+    assert out["dismissed"] == []
+    assert out["correlationApplied"]["blockedSuppressed"] == 0

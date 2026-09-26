@@ -19,9 +19,10 @@ unit-testable and free of pipeline wiring. ``run_reaudit_delta`` assembles the
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict, deque
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from audit_core.models import canonical_finding_id
 
@@ -234,6 +235,149 @@ def diff_findings(baseline: list[dict], current: list[dict]) -> dict:
     }
 
 
+# ── per-change re-scope classification ──────────────────────────────────────
+
+# The p10 docs described a per-change no-op / diff-audit / re-scope classifier,
+# and none existed: `_default_diff_triggers` was a static table whose every row
+# was `re-scope`, so the answer was always the most expensive one and there was
+# no field for a later classifier to fill or for `validate` to hold a run to.
+# This is the deterministic default. It is also the ONE change-class table:
+# `automated_monitoring._default_diff_triggers` is built from it. (#3909)
+
+#: The actions a change can map to, cheapest first.
+CHANGE_ACTIONS: tuple[str, ...] = (
+    "no-op", "diff-aware-audit", "re-scope", "full-reaudit",
+)
+
+#: change kind → (action, phase to re-enter) for a change that touches scope.
+#: The four on-chain trigger kinds follow doc 10.3.2's table: an upgrade-model
+#: change and a dependency bump re-enter Phase 1, a new deployment re-scopes from
+#: Phase 0, a parameter change re-enters the threat model. A source change to
+#: in-scope code is the one the diff-aware mode exists for: re-run triage on the
+#: changed surface and its reverse-dependency closure.
+CHANGE_CLASS_TABLE: dict[str, tuple[str, str]] = {
+    "upgrade": ("re-scope", "1"),
+    "new-deployment": ("re-scope", "0"),
+    "param-change": ("re-scope", "2"),
+    "dependency-bump": ("re-scope", "1"),
+    "code-change": ("diff-aware-audit", "3"),
+}
+
+_CHANGE_REF_KEYS = ("files", "file", "target", "contract", "contracts", "address")
+
+
+def _change_refs(change: dict) -> list[str]:
+    refs: list[str] = []
+    for key in _CHANGE_REF_KEYS:
+        v = change.get(key)
+        if isinstance(v, str) and v.strip():
+            refs.append(v.strip())
+        elif isinstance(v, list):
+            refs += [str(x).strip() for x in v if str(x or "").strip()]
+    return refs
+
+
+def _stem(ref: str) -> str:
+    base = ref.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return base.split(".", 1)[0].lower()
+
+
+def _ref_in_scope(ref: str, in_scope: list[str]) -> bool:
+    """Whether *ref* (a path, contract name or address) names in-scope code.
+
+    Path containment in either direction (a scope entry may be a directory), or
+    an equal case-folded stem, so ``Vault``, ``src/Vault.sol`` and a scope entry
+    ``contracts/Vault.sol`` agree.
+    """
+    r = _normalise(ref.replace("\\", "/")).lower()
+    for s in in_scope:
+        sn = _normalise(str(s).replace("\\", "/")).lower().rstrip("/")
+        if not sn:
+            continue
+        if r == sn or r.startswith(sn + "/") or sn.endswith("/" + r):
+            return True
+        if _stem(r) and _stem(r) == _stem(sn):
+            return True
+    return False
+
+
+def classify_change(change: dict, in_scope: list[str]) -> dict:
+    """One change → ``{change, kind, action, reAuditPhase, reason}``. Pure.
+
+    A change that touches no in-scope code is ``no-op``. Otherwise the kind
+    decides via :data:`CHANGE_CLASS_TABLE`, and an unrecognised kind is a
+    ``full-reaudit`` from Phase 0: a change nobody classified is not cheap.
+    When the scope is unknown, or the change names nothing to place, it is
+    treated as touching scope — absence of a scope is not evidence a change is
+    out of it (empty != clean).
+    """
+    kind = str(change.get("kind") or change.get("trigger") or "").strip().lower()
+    refs = _change_refs(change)
+    label = str(change.get("change") or change.get("id") or "") or (
+        f"{kind or 'change'}: {', '.join(refs)}" if refs else (kind or "change"))
+
+    if not in_scope:
+        why = "the audited scope is unknown, so the change is treated as in scope"
+    elif not refs:
+        why = "the change names no file, contract or address to place against scope"
+    elif not any(_ref_in_scope(r, in_scope) for r in refs):
+        return {
+            "change": label, "kind": kind, "action": "no-op", "reAuditPhase": "",
+            "reason": "touches no in-scope contract: " + ", ".join(refs),
+        }
+    else:
+        why = "touches in-scope code: " + ", ".join(
+            r for r in refs if _ref_in_scope(r, in_scope))
+
+    action, phase = CHANGE_CLASS_TABLE.get(kind, ("full-reaudit", "0"))
+    if kind not in CHANGE_CLASS_TABLE:
+        why += f"; unrecognised change kind {kind or '(blank)'!r}"
+    return {
+        "change": label, "kind": kind, "action": action, "reAuditPhase": phase,
+        "reason": why,
+    }
+
+
+def classify_changes(changes: list[dict], in_scope: list[str]) -> list[dict]:
+    """Classify every change record; non-dict rows are skipped. Pure."""
+    return [classify_change(c, in_scope) for c in changes if isinstance(c, dict)]
+
+
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def load_change_inputs(
+    output_dir: Path, changes_path: str | Path | None,
+) -> tuple[list[dict], list[str]]:
+    """Shell: read the change records and the audited ``inScope`` list.
+
+    *changes_path* is a JSON file holding a list of change records (or
+    ``{"changes": [...]}``); the scope comes from ``p0_scoping/scope.json``
+    under *output_dir*. Anything missing or malformed degrades to empty, which
+    :func:`classify_change` treats as "scope unknown", never as out of scope.
+    """
+    changes: list[dict] = []
+    if changes_path:
+        raw = _read_json(Path(changes_path).expanduser().resolve())
+        if isinstance(raw, dict):
+            raw = raw.get("changes")
+        if isinstance(raw, list):
+            changes = [c for c in raw if isinstance(c, dict)]
+
+    in_scope: list[str] = []
+    scope = _read_json(Path(output_dir) / "p0_scoping" / "scope.json")
+    if isinstance(scope, dict):
+        inner = scope.get("scope") if isinstance(scope.get("scope"), dict) else scope
+        vals = inner.get("inScope")
+        if isinstance(vals, list):
+            in_scope = [str(v) for v in vals if str(v or "").strip()]
+    return changes, in_scope
+
+
 # ── orchestrator ─────────────────────────────────────────────────────────────
 
 
@@ -244,6 +388,8 @@ def run_reaudit_delta(
     baseline_ref: str = "",
     changed_files: list[str] | None = None,
     sources: dict[str, str] | None = None,
+    changes: list[dict] | None = None,
+    in_scope: list[str] | None = None,
 ) -> dict:
     """Assemble the ``reaudit-delta.json`` artefact.
 
@@ -251,6 +397,11 @@ def run_reaudit_delta(
     when *sources* is supplied, their reverse-dependency closure (the changed
     surface widened to its callers). Both scope fields are always present so the
     artefact records what the incremental run actually covered.
+
+    ``changeDecisions`` holds one :func:`classify_change` record per change:
+    the explicit *changes* (on-chain upgrades, deployments, parameter changes,
+    dependency bumps), plus one ``code-change`` per changed file, classified
+    against *in_scope* (the engagement's ``scope.json`` ``inScope``). (#3909)
     """
     changed = list(changed_files or [])
     scope: dict = {
@@ -266,4 +417,9 @@ def run_reaudit_delta(
         scope["dependents"] = []
 
     delta = diff_findings(baseline_findings, current_findings)
-    return {"scope": scope, **delta}
+    all_changes = [
+        *(changes or []),
+        *({"kind": "code-change", "files": [f]} for f in sorted(changed)),
+    ]
+    decisions = classify_changes(all_changes, list(in_scope or []))
+    return {"scope": scope, **delta, "changeDecisions": decisions}

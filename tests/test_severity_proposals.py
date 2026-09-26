@@ -333,3 +333,52 @@ def test_a_task_with_signals_keeps_the_normal_instructions():
     )
     task = next(t for t in res["tasks"] if t["findingId"] == "F-002")
     assert "No 7A prep" not in task["instructions"]
+
+
+class TestTheTaskCarriesTheFindingText:
+    """`_NO_SIGNALS_INSTRUCTIONS` asked the agent to grade "from the finding
+    text itself", and the task carried no finding text. (#3915)"""
+
+    LEDGER = {"findings": [
+        {"id": "F-001", "title": "no gap reserve",
+         "description": "The vault omits the gap reserve on withdraw.",
+         "rootCause": "reserve not subtracted", "impact": "insolvency",
+         "attackScenario": "withdraw all", "poc": {"file": "test/X.t.sol"},
+         "pocStatus": "passing"},
+        {"id": "F-002", "title": "t", "description": "Second finding text."},
+    ]}
+
+    def _tasks(self):
+        res = prepare_severity_decision_tasks(
+            severity_prep={"findings": [
+                {"findingId": "F-002", "title": "t", "typicalSeverity": "High"}]},
+            severity_calibration={"findings": [
+                {"findingId": "F-002", "severitySuggestion": "High"}]},
+            triaged_findings=self.LEDGER,
+        )
+        return {t["findingId"]: t for t in res["tasks"]}
+
+    def test_ledger_only_finding_carries_its_description(self):
+        block = self._tasks()["F-001"]["context"]["finding"]
+        assert block["description"] == self.LEDGER["findings"][0]["description"]
+        assert block["rootCause"] == "reserve not subtracted"
+        assert block["attackScenario"] == "withdraw all"
+        assert block["poc"]["status"] == "passing"
+
+    def test_signalled_finding_carries_the_block_beside_them(self):
+        ctx = self._tasks()["F-002"]["context"]
+        assert ctx["prep"]["typicalSeverity"] == "High"
+        assert ctx["calibration"]["severitySuggestion"] == "High"
+        assert ctx["finding"]["description"] == "Second finding text."
+
+    def test_the_block_passes_the_redaction_guard(self):
+        key = "0x" + "ab" * 32
+        res = prepare_severity_decision_tasks(
+            severity_prep={"findings": []}, severity_calibration={"findings": []},
+            triaged_findings={"findings": [{
+                "id": "F-009",
+                "description": f"deployer PRIVATE_KEY={key} leaked in script",
+            }]},
+        )
+        desc = res["tasks"][0]["context"]["finding"]["description"]
+        assert key not in desc

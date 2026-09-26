@@ -134,11 +134,37 @@ def _index(source: dict) -> dict[str, dict]:
 #: (#3668)
 _NO_SIGNALS_INSTRUCTIONS = (
     "No 7A prep or 7B calibration signals exist for this record: it reached "
-    "the graded ledger without passing through them, so every context field "
-    "below is null. Grade it from the finding text itself, and state in the "
-    "justification that the calibration signals were unavailable rather than "
-    "that they were weighed."
+    "the graded ledger without passing through them, so every prep and "
+    "calibration field below is null. Grade it from the finding text in "
+    "context.finding, and state in the justification that the calibration "
+    "signals were unavailable rather than that they were weighed."
 )
+
+#: Ledger fields that make up "the finding text" an agent grades from.
+_FINDING_TEXT_KEYS = ("description", "rootCause", "impact", "attackScenario")
+
+
+def _finding_block(record: dict) -> dict:
+    """The graded ledger's own text for a finding, redacted. Pure. (#3915)
+
+    `_NO_SIGNALS_INSTRUCTIONS` told the agent to "grade it from the finding
+    text itself", and the task carried no finding text: only the title, with
+    every prep and calibration field null. So exactly the records with the
+    least upstream evidence were graded from a title, or the agent went looking
+    for the finding elsewhere. Carried on every task, not only the no-signals
+    ones. The task file is read outside the framework, so the block passes the
+    redaction guard.
+    """
+    from audit_core.redact import redact_obj
+
+    poc = record.get("poc") if isinstance(record.get("poc"), dict) else {}
+    block: dict = {k: str(record.get(k) or "") for k in _FINDING_TEXT_KEYS}
+    block["poc"] = {
+        "file": str(poc.get("file") or ""),
+        "verified": poc.get("verified"),
+        "status": str(record.get("pocStatus") or poc.get("status") or ""),
+    }
+    return redact_obj(block)
 
 
 def prepare_severity_decision_tasks(
@@ -197,6 +223,7 @@ def prepare_severity_decision_tasks(
                     "designVsImpl": c.get("designVsImpl"),
                     "calibrationWarnings": c.get("calibrationWarnings"),
                 },
+                "finding": _finding_block(g),
             },
             instructions=(
                 _INSTRUCTIONS if (p or c) else _NO_SIGNALS_INSTRUCTIONS

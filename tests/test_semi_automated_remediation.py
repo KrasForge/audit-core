@@ -547,3 +547,98 @@ def test_diff_scoped_rescan_drops_finding_in_removal_only_file(
     monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
     hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_REMOVAL_ONLY_DIFF)
     assert hits == []
+
+
+# ── #3906 fix-induced hits reach the fix status ───────────────────────────
+
+# Adds one line (new-file line 10) that no 9B.4 pattern matches, so only the
+# diff-scoped rescan can report anything.
+_PLAIN_ADD_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -8,3 +8,4 @@
+ contract Vault {
+     function pull(address t) external {
++        owed[t] = 0;
+     }
+"""
+
+
+def _review_and_status(tmp_path: Path, monkeypatch, rescan_hits: list):
+    from audit_core.phases.p9_remediation.manual_remediation import (
+        derive_statuses,
+    )
+
+    _write_vault(tmp_path)
+    monkeypatch.setattr(
+        f"{_MODULE}._fix_diff",
+        lambda repo, commit, *, skip_tools=False: _PLAIN_ADD_DIFF,
+    )
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", rescan_hits)])
+    remediation = {"fixes": [{
+        "findingId": "H-01", "commitHash": "abc",
+        "status": "fix-identified", "rootCauseAddressed": True,
+    }]}
+    review = run_semi_automated_remediation(tmp_path, remediation)
+    return review, derive_statuses(remediation, review)[0]
+
+
+def test_diff_rescan_hit_blocks_fixed_and_is_structured(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """9B's rescan hits reached only `regressionRiskNotes` as prose, so a fix
+    that introduced a detector hit was still `fixed` / `accept`. (#3906)"""
+    hit = StaticAnalysisFinding(
+        detector="reentrancy-eth", file="src/Vault.sol", line=10,
+        description="state write after external call",
+    )
+    review, status = _review_and_status(tmp_path, monkeypatch, [hit])
+    assert status.status != "fixed"
+    assert status.verdict == "reject"
+    assert "reentrancy-eth src/Vault.sol:10" in status.note
+    found = review.to_dict()["reviews"][0]["fixInducedFindings"]
+    assert [(f["detector"], f["file"], f["line"]) for f in found] == [
+        ("reentrancy-eth", "src/Vault.sol", 10)]
+    assert any("reentrancy-eth" in n for n in review.regressionRiskNotes)
+
+
+def test_empty_rescan_leaves_the_status_fixed(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    review, status = _review_and_status(tmp_path, monkeypatch, [])
+    assert review.reviews[0].fixInducedFindings == []
+    assert status.status == "fixed"
+    assert status.verdict == "accept"
+
+
+def test_pattern_hit_is_located_on_its_added_line() -> None:
+    from audit_core.phases.p9_remediation.semi_automated_remediation import (
+        locate_fix_induced,
+    )
+
+    [f] = locate_fix_induced(_RESCAN_ADD_DIFF)
+    assert (f.detector, f.file, f.line, f.source) == (
+        "unchecked-external-call", "src/Vault.sol", 10, "pattern")
+
+
+def test_structured_hits_survive_a_json_round_trip() -> None:
+    """9C re-reads the review from JSON; the rows must still block `fixed`."""
+    from audit_core.models import FixDiffReview, FixInducedFinding, RemediationReview
+    from audit_core.phases.p9_remediation.manual_remediation import (
+        _review_from_dict,
+        derive_statuses,
+    )
+
+    review = RemediationReview(reviews=[FixDiffReview(
+        findingId="H-01", classification="fix",
+        fixInducedFindings=[FixInducedFinding(
+            detector="tx-origin-introduced", file="src/V.sol", line=4,
+            source="pattern")],
+    )])
+    back = _review_from_dict(json.loads(json.dumps(review.to_dict())))
+    remediation = {"fixes": [{
+        "findingId": "H-01", "status": "fix-identified",
+        "rootCauseAddressed": True,
+    }]}
+    assert derive_statuses(remediation, back)[0].status == "partial"

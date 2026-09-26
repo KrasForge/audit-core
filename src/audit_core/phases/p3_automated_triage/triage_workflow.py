@@ -320,27 +320,6 @@ def _cross_source_loser(a: dict, b: dict, authority: str) -> dict:
 
 # ── false positive classification ──────────────────────────────────────────
 
-#: Patterns that are likely false positives — (detector_substring, file/context pattern)
-_FP_RULES: list[tuple[str, str, str]] = [
-    # (detector pattern, file/context pattern, reason)
-    # Specific Slither reentrancy sub-variants must come BEFORE the generic
-    # "reentrancy" rule so the more-specific match wins.
-    ("reentrancy-benign", "", "Slither reentrancy-benign: state change after CALL with no exploitable desync"),
-    ("reentrancy-events", "", "Slither reentrancy-events: event emission after external call; not exploitable"),
-    ("reentrancy", "view", "Reentrancy on view function: no state mutation"),
-    ("reentrancy", "nonreentrant", "Reentrancy with nonReentrant guard"),
-    ("uninitialized", "default", "Uninitialized variable with default-is-correct"),
-    ("unused-return", "", "Unused return value on known-safe call"),
-    ("strict-equality", "enum", "Strict equality on enum comparison: exact by design"),
-    ("missing-zero-check", "constructor", "Missing zero-address check in constructor: deployer controls input"),
-    ("constable-states", "", "State variable could be constant: informational"),
-    ("naming-convention", "", "Naming convention violation: style only"),
-    ("solc-version", "", "Compiler version pragma: informational"),
-    ("dead-code", "", "Dead code detection: informational"),
-    ("pragma", "", "Pragma-related finding: informational"),
-    ("assembly", "", "Inline assembly usage: flagged but may be intentional"),
-]
-
 _TEST_PATH_SEGMENTS = ("test/", "tests/", "test_", ".t.sol", "mock/", "mocks/",
                        "Mock", "script/", "scripts/")
 
@@ -385,16 +364,23 @@ def _match_fp_rule(finding: dict) -> str | None:
     # cross-function reentrancy in ``src/views/Router.sol`` was dismissed as
     # "reentrancy on a view function" purely because the path contains "view".
     # (#1846)
-    combined = f"{detector} {description}"
+    #
+    # One rule table, not two. This module used to carry its own copy of
+    # `fp_classification._STATIC_FP_RULES`, and the copies drifted: the
+    # `unused-return` row here had no `_unused_return_is_safe` guard, so its
+    # empty context pattern dismissed EVERY Low unused-return in 3.2.1 --
+    # including an unchecked `token.transfer()` -- before 3.2.3's guarded path
+    # ever saw it. Delegating to the guarded classifier also brings the
+    # word-boundary context match (#1846). (#3902)
+    from audit_core.phases.p3_automated_triage.fp_classification import (
+        classify_static_fp,
+    )
 
-    for det_pattern, ctx_pattern, reason in _FP_RULES:
-        if det_pattern and det_pattern not in detector:
-            continue
-        if ctx_pattern and ctx_pattern not in combined:
-            continue
-        return reason
-
-    return None
+    snippet = str(finding.get("snippet", "") or finding.get("code", "") or "")
+    return classify_static_fp(
+        detector, str(finding.get("file", "") or ""),
+        f"{description} {snippet}".strip(),
+    )
 
 
 #: Phase directories audit-core writes its own artefacts into.

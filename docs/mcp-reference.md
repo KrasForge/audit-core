@@ -437,7 +437,7 @@ triggers.
 | `monitor_scaffold` | 10B: Emit runnable monitoring scaffolds (Forta / Defender / Tenderly / CI) under `scaffolds/` |
 | `monitor_finalize` | 10C: Populate ownership, incident response, bug bounty, thresholds, writes `monitoring.json` |
 | `monitor_placement` | 10.9: Monitor set covering the most value flow within a cost budget; splits "no monitor names this flow" from "the budget did not reach it" |
-| `reaudit_delta` | 10: Incremental re-audit delta scoped to the git diff and its reverse-dependency closure, writes `reaudit-delta.json` |
+| `reaudit_delta` | 10: Incremental re-audit delta scoped to the git diff and its reverse-dependency closure, plus a per-change re-scope decision (`changeDecisions`), writes `reaudit-delta.json` |
 
 ## CLI and MCP parity
 

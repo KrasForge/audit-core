@@ -75,7 +75,9 @@ a `FixDiffReview`:
   `incompleteFix` / `incompleteFixLocations`.
 - **Diff-scoped rescan**. Run the curated detectors scoped to the diff's *added* lines
   (`fixInducedHits`, `diffScopedFindings`), so a bug the fix introduces is caught the same way
-  the original code was.
+  the original code was. Both also land as structured `fixInducedFindings` rows (`detector`,
+  `file`, `line`, `source`), and 9C will not give a fix with any such row the status `fixed` or
+  `mitigated`: it becomes `partial` / `reject` (#3906).
 - **Fix-vs-mitigation classify**. `classification` = `fix` (root-cause) vs `mitigation`
   (compensating control), which separates a `fixed` from a `mitigated` status downstream.
 

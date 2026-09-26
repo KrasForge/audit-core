@@ -1413,3 +1413,42 @@ def test_the_confirmed_queue_carries_the_severity_it_is_ordered_by():
         f"a null severity on the queue's ordering key: "
         f"{[(i.detector, i.severity) for i in graded]}")
     assert {i.severity for i in graded} == {"High", "Low"}
+
+
+class TestUnusedReturnGuardIn321:
+    """3.2.1 carried its own copy of the FP rule table, and its blanket
+    `unused-return` row lacked the `_unused_return_is_safe` guard 3.2.3 has, so
+    a Low unchecked `token.transfer()` was dismissed before 3.2.3 saw it. (#3902)"""
+
+    @staticmethod
+    def _triage(snippet: str, tmp_path):
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            run_triage_workflow,
+        )
+
+        static = {"runs": [{"tool": "slither", "status": "ok", "findings": [
+            {"detector": "unused-return", "file": "src/Vault.sol", "line": 12,
+             "severity": "Low", "description": "ignores return value",
+             "snippet": snippet},
+        ]}]}
+        return run_triage_workflow(static, {}, {}, {}, output_dir=tmp_path)
+
+    def test_unchecked_transfer_is_not_dismissed(self, tmp_path):
+        art = self._triage("token.transfer(to, amt);", tmp_path)
+        assert not any(d.detector == "unused-return" for d in art.dismissed)
+        assert any(s.detector == "unused-return" for s in art.suspicious)
+
+    def test_known_safe_callee_is_still_dismissed(self, tmp_path):
+        art = self._triage("SafeERC20.safeTransfer(token, to, amt);", tmp_path)
+        assert [d.dismissalReason for d in art.dismissed
+                if d.detector == "unused-return"] == [
+            "Unused return value on known-safe call"]
+
+    def test_match_fp_rule_has_no_private_table(self):
+        import audit_core.phases.p3_automated_triage.triage_workflow as tw
+
+        assert not hasattr(tw, "_FP_RULES")
+        assert _match_fp_rule({
+            "detector": "unused-return",
+            "description": "token.transfer(to, amt) return ignored",
+        }) is None

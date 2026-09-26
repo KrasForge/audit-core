@@ -246,6 +246,14 @@ def _poc_map(validated_findings: dict) -> dict[str, dict]:
 # post-fix revert AND a tooling failure (compile error, removed/renamed test,
 # missing dependency). These signatures mark the latter, so a build break is
 # reported ``not-runnable`` rather than mistaken for a neutralised exploit.
+#
+# A bare "panic:" used to be one of them, but Foundry prints a Solidity
+# Panic(uint256) revert inside a failing test as
+# `[FAIL: panic: arithmetic underflow or overflow (0x11)]` -- an assertion
+# outcome, and the most common shape of a checked-arithmetic fix -- so a
+# neutralised exploit read as `not-runnable`. Meanwhile the genuine tooling
+# panic, a Rust `thread 'main' panicked at ...`, never contained "panic:" and
+# read as neutralised. Only the Rust shapes are tooling. (#3905)
 _POC_SETUP_ERROR_SIGNATURES = (
     "compiler error", "compilation failed", "failed to compile",
     "could not compile", "error: expected", "parsererror",
@@ -253,8 +261,8 @@ _POC_SETUP_ERROR_SIGNATURES = (
     "command not found", "unknown command", "no such file",
     "cannot find", "modulenotfounderror", "importerror",
     "traceback (most recent call last)", "failed to resolve",
-    "error: failed to", "setup failed", "panic:",
-    "timed out after",
+    "error: failed to", "setup failed", "' panicked at",
+    "stack backtrace:", "timed out after",
 )
 
 

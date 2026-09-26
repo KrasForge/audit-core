@@ -438,7 +438,7 @@ policies are ordered first.
 |---|---|---|
 | `status` | `str` | Run status |
 | `policyCount` / `valueAffectingCount` | `int` | Totals, the second is the p4-priority subset |
-| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint`, `candidates` (a `doc` policy's ranked `Contract.function` matches; `function` is the first, blank when none matched, #3911) |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`, with no
@@ -494,7 +494,7 @@ The fold target for every static analyzer and `*_scan` detector run.
 | `degraded` | `bool` | Some analyzer absent |
 
 ### `correlation.json`: `Correlation`
-Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset into promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance).
+Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset into promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance). Each `CorrelationEntry` carries `id`, `decision`, `detector`, `file`, `line` and `why`; `(detector, file, line)` is the key `triage-output` joins a verdict to its triage row on (#3900).
 
 | Field | Type | Notes |
 |---|---|---|
@@ -1087,7 +1087,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 | Field | Type | Notes |
 |---|---|---|
-| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification; `fixInducedFindings` (`list[FixInducedFinding]`: detector, file, line, source) holds the hazards a fix added and blocks a `fixed` status (#3906) |
 | `regressionRiskNotes` | `list[str]` | New-bug risk |
 | `incompleteFixes` | `list[str]` | Symptom-only fixes |
 | `degraded` | `bool` | Diff-tooling flag |
@@ -1144,8 +1144,17 @@ which writes each config as a real file under `scaffolds/`.
 | `deployability` | `list[BackendDeployability]` | Per backend: the credential env var, and the reason a deploy would no-op without it |
 | `notes` | `str` | Roll-up |
 
-*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
-re-scope decision. It serialises from an element type, not a top-level `_Artefact`.*
+### `reaudit-delta.json` (`reaudit_delta`)
+Diff-aware re-audit: the findings delta against a baseline, and a per-change re-scope
+decision (#3909). It serialises from a plain dict, not a top-level `_Artefact`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `scope` | `dict` | `baselineRef`, `changedFiles`, `reAuditScope` (changed files plus reverse-dependency closure), `dependents` |
+| `counts` | `dict` | Per-bucket sizes |
+| `new` / `stillOpen` / `newlyFixed` / `carriedForward` | `list[str]` | Finding ids per bucket |
+| `changed` | `list[dict]` | `{id, from, to}` status / severity transitions |
+| `changeDecisions` | `list[dict]` | One per change: `change`, `kind`, `action` (`no-op` / `diff-aware-audit` / `re-scope` / `full-reaudit`), `reAuditPhase`, `reason`. A change touching no `scope.json` `inScope` contract is `no-op`; otherwise `reaudit_delta.CHANGE_CLASS_TABLE` decides by kind, and an unknown scope is never read as out of scope |
 
 ---
 
