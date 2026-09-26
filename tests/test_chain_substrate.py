@@ -134,6 +134,35 @@ def test_a_finding_with_no_poc_and_no_precondition_is_held_out_of_the_pool():
     assert not pool_exclusion({"id": "X", REQUIRES_BROKEN: ["solvency"]})
 
 
+def test_a_self_contained_marker_alone_does_not_admit_an_unverified_finding():
+    """"none (self-contained)" is a decision that the finding needs NOTHING,
+    which is the opposite of a precondition. Admitting it put an unverified,
+    precondition-less finding in the pool, where requiring nothing it could
+    only ever be step 1. (#3692)"""
+    assert pool_exclusion(
+        {"id": "X", "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED]})
+    # A verified finding that is self-contained is still in: the PoC admits it.
+    assert not pool_exclusion(
+        {"id": "X", "poc": {"verified": True}, REQUIRES_BROKEN: [SELF_CONTAINED]})
+
+
+def test_no_enabler_slot_holds_a_finding_with_no_precondition_and_no_poc(tmp_path):
+    """STAGE 0 MECHANICAL ACCEPTANCE, over both lanes' output rather than the
+    pool predicate alone. (#3692)"""
+    bare = {"id": "F-9", "title": "unlock rounding", "classification": "access-control",
+            "severity": "high", "callSequence": ["unlock(1)"],
+            "poc": {"verified": False}, REQUIRES_BROKEN: [SELF_CONTAINED],
+            "impact": "ratio collapses"}
+    res = run_chained_exploit(
+        {"findings": [bare, _ENABLER, _EXTRACTOR]},
+        repo=_target(tmp_path), output_dir=tmp_path)
+    for chain in res["chains"]:
+        for step in chain["steps"]:
+            if step["role"] == "enabler":
+                assert step["findingId"] != "F-9"
+    assert "F-9" in {e["id"] for e in res["excludedNodes"]}
+
+
 def test_the_excluded_finding_is_recorded_with_its_reason(tmp_path):
     """Held OUT, not silently dropped: a reader has to be able to see which
     findings were not candidates and why. (#3692)"""
