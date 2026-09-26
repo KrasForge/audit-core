@@ -13,6 +13,7 @@
 //   never_promote_detector(Detector)    // p3 _NEVER_PROMOTE_DETECTORS
 //   threat_review_lane(File)            // a file in a p2 review lane / review queue
 //   risk_cluster_file(File)             // a file named by a p2 risk cluster
+//   true_positive(Id, Bucket)           // Jev 3.8 at the bench τ: "likely" | "unlikely"
 //
 // Derived:
 //   promote(Id) / needs_review(Id) / blocked(Id)
@@ -27,8 +28,15 @@ in_threat_scope(F) :- finding(F, File, _), risk_cluster_file(File).
 
 // Promote a high-signal detector's finding anywhere (near-zero FP), unless blocked.
 promote(F) :- finding(F, _, D), always_promote_detector(D), not blocked(F).
-// Promote an in-threat-scope finding, unless blocked.
-promote(F) :- in_threat_scope(F), not blocked(F).
+// Promote an in-threat-scope finding, unless blocked. The file-level test alone
+// promoted every finding in a review-lane file; when the typed model scored the
+// finding (Jev 3.8, fed as true_positive(F, "likely"|"unlikely") at the bench
+// threshold), the finding-level fact must agree too. An unscored finding keeps
+// the file-level rule, so a run without the model derives exactly what it did.
+// (#3822)
+jev_scored(F) :- true_positive(F, _).
+promote(F) :- in_threat_scope(F), not blocked(F), not jev_scored(F).
+promote(F) :- in_threat_scope(F), not blocked(F), true_positive(F, "likely").
 
 // Everything else that is neither promoted nor blocked is queued for manual review.
 needs_review(F) :- finding(F, _, _), not promote(F), not blocked(F).

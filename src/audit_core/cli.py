@@ -4370,7 +4370,9 @@ def _cmd_correlate(args: argparse.Namespace) -> None:
         args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
         None, "threat-model.json",
     )
-    result = run_correlation(static_analysis or None, threat_model or None)
+    # triage.json carries the Jev 3.8 probability when the model ran. (#3822)
+    result = run_correlation(static_analysis or None, threat_model or None,
+                             triage=_read_json_or_none(triage_dir / "triage.json"))
     _emit(triage_dir / "correlation.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 

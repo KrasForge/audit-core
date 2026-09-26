@@ -161,6 +161,7 @@ def correlate(
     *,
     review_lane_files: set[str] | None = None,
     risk_cluster_files: set[str] | None = None,
+    true_positive: dict[str, str] | None = None,
 ) -> CorrelationResult:
     """Correlate findings against the threat model, declaratively.
 
@@ -169,6 +170,11 @@ def correlate(
     ``Vault`` contract or ``Vault.withdraw`` entry point), mirroring the
     imperative path's stem-based matching but done as a fact-normalisation step
     so the join logic stays clean.
+
+    *true_positive* maps a finding id to ``"likely"`` / ``"unlikely"`` (the
+    Jev 3.8 probability bucketed at the bench threshold). A scored finding in
+    threat scope is promoted only when it is ``likely``; an unscored one keeps
+    the file-level rule. (#3822)
     """
     if threat_model is not None and review_lane_files is None and risk_cluster_files is None:
         review_lane_files, risk_cluster_files = threat_scope_files(threat_model)
@@ -195,6 +201,8 @@ def correlate(
         file_key = _join_key(files[0]) if files else ""
         meta[fid] = {"detector": detector, "file": files[0] if files else ""}
         engine.add_fact("finding", (fid, file_key, detector))
+        if true_positive and fid in true_positive:
+            engine.add_fact("true_positive", (fid, true_positive[fid]))
 
     model = engine.run(provenance=True)
 
@@ -235,26 +243,75 @@ def _flatten_findings(static_analysis: dict | None) -> list[dict]:
     return flat
 
 
+def _true_positive_facts(
+    findings: list[dict], triage: dict | None,
+) -> tuple[dict[str, str], dict[str, dict]]:
+    """``true_positive`` facts from the triage rows' Jev 3.8 probabilities.
+
+    Joined on (detector, file, line), the key both artefacts carry. Returns
+    ``(facts, provenance)`` keyed by finding id; both empty when the triage
+    carries no probability, so a no-key run adds no fact. (#3822)
+    """
+    from audit_core.phases.p3_automated_triage.jev_triage import CORRELATION_TP_THRESHOLD
+
+    if not isinstance(triage, dict):
+        return {}, {}
+    scored: dict[tuple, dict] = {}
+    for key in ("confirmedLeads", "suspicious", "dismissed"):
+        for r in triage.get(key) or []:
+            if isinstance(r, dict) and isinstance(r.get("jevProbability"), (int, float)):
+                scored.setdefault((r.get("detector"), r.get("file"), r.get("line")), r)
+    facts: dict[str, str] = {}
+    prov: dict[str, dict] = {}
+    if not scored:
+        return facts, prov
+    for i, f in enumerate(findings):
+        r = scored.get((f.get("detector"), f.get("file"), f.get("line")))
+        if r is None:
+            continue
+        fid = _finding_field(f, "id", "findingId", "check") or f"F{i}"
+        p = float(r["jevProbability"])
+        facts[fid] = "likely" if p >= CORRELATION_TP_THRESHOLD else "unlikely"
+        prov[fid] = {"jevProbability": round(p, 4),
+                     "jevDecisionId": str(r.get("jevDecisionId") or "")}
+    return facts, prov
+
+
 def run_correlation(
     static_analysis: dict | None,
     threat_model: dict | None = None,
+    *,
+    triage: dict | None = None,
 ) -> Correlation:
     """Phase 3 — correlate static-analysis findings against the threat model.
 
     Flattens the static-analysis findings, runs the ``correlation`` ruleset
     (promote / needs-review / blocked with why-provenance), and returns a
     :class:`~audit_core.models.Correlation` artefact.
+
+    *triage* is ``triage.json``: when its rows carry the Jev 3.8 probability,
+    each scored finding enters the rules as a ``true_positive`` fact, and the
+    file-level-only verdict is kept beside the decision as ``heuristicValue``.
+    (#3822)
     """
     from audit_core.models import Correlation, CorrelationEntry
 
     findings = _flatten_findings(static_analysis)
-    res = correlate(findings, threat_model or None)
+    tp_facts, tp_prov = _true_positive_facts(findings, triage)
+    res = correlate(findings, threat_model or None, true_positive=tp_facts or None)
+    heuristic: dict[str, str] = {}
+    if tp_facts:
+        base = correlate(findings, threat_model or None)
+        for d in (*base.promoted, *base.needsReview, *base.blocked):
+            heuristic[d.id] = d.decision
 
     def _entries(decs: list[CorrelationDecision]) -> list[CorrelationEntry]:
         return [
             CorrelationEntry(
                 id=d.id, decision=d.decision, detector=d.detector,
                 file=d.file, why=list(d.why),
+                **({**tp_prov[d.id], "heuristicValue": heuristic.get(d.id, "")}
+                   if d.id in tp_prov else {}),
             )
             for d in decs
         ]

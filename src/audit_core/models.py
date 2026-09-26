@@ -3432,6 +3432,12 @@ class CorrelationEntry:
     # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
     # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
     why: list[str] = field(default_factory=list)
+    #: The Jev 3.8 probability fed in as ``true_positive``, its decision id,
+    #: and the file-level-only decision it sat beside. Pruned while unset, so
+    #: a no-key run is byte-identical. (#3822)
+    jevProbability: float | None = None
+    jevDecisionId: str = ""
+    heuristicValue: str = ""
 
 
 @dataclass
@@ -3447,6 +3453,10 @@ class Correlation(_Artefact):
     needsReviewCount: int = 0
     blockedCount: int = 0
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        # Jev fields only when the model's answer fed a decision. (#3822)
+        return _prune_unset(asdict(self))  # type: ignore[return-value]
 
 
 # ── taint.json (inter-procedural taint over Slither IR, #1988/#2018) ─────────
