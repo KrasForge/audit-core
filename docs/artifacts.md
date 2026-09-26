@@ -359,7 +359,7 @@ privilege matrix, and the review queue p4 executes.
 | `hypotheses` / `attackTrees` | `list[…]` | Attacker reasoning |
 | `externalStateDependencies` | `list[ExternalStateDependency]` | External-state trust |
 
-*(+7 more, see `models.py`)*
+*(+8 more, see `models.py`)*
 
 ### `attack-scenarios.json`: `AttackScenarios`
 Minimal attack-tree cut sets enumerated by clingo (#2013): the concrete leaf-precondition combinations that achieve each root goal, ranked by plausibility (weakest leaf's feasibility) then size. No-ops (`status: skipped`) when clingo is absent.
@@ -383,6 +383,7 @@ The remediation dual of the attack tree (#3376): the smallest set of guards that
 | `method` / `optimal` | `str` / `bool` | `exact` / `greedy` / `trivial`, and whether the set is provably minimum |
 | `pathProvenance` / `targetDerivedPaths` | `str` / `int` | `target-derived` / `template` / `mixed`. Minimal over a protocol-class template is not minimal over the target, so `template` forces `optimal: false` (#3464) |
 | `pathsAnalyzed` / `pathsSevered` / `pathsUncuttable` | `int` | A path with no leaf precondition is uncuttable, never "covered" |
+| `guardJoins` | `list[dict]` | Only when the Jev model ran: per (guard, finding) pair, the "does this guard close the finding?" probability, the token-join `heuristicValue` and the decision id. p9 reads it for the fix order (#3782) |
 
 ### `privilege-minimization.json`: `PrivilegeMinimization`
 Least privilege over the p1 role map and the p2 privilege matrix (#3377): the capabilities a role holds that no code-enforced path requires, ranked by blast radius. A role whose every power is merely declared is reported as unverified, not as wholly excessive.

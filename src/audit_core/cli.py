@@ -2951,9 +2951,13 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
         None, fp_dir / "environment.json", None, "environment.json",
     )
 
+    value_flow = _load_json(
+        None, fp_dir / "value-flow.json", None, "value-flow.json",
+    )
+
     result = run_trust_boundaries(
         repo, actors, fingerprint, attack_surface, existing_tm,
-        environment=environment, output_dir=tm_dir,
+        environment=environment, output_dir=tm_dir, value_flow=value_flow,
     )
 
     tm_path = tm_dir / "threat-model.json"
