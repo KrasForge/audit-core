@@ -2092,7 +2092,7 @@ async def review_allocation(
         run_review_allocation,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     triage = _upstream(o, "p3_automated_triage", "triage.json")
@@ -6344,7 +6344,7 @@ async def prepare_invariant_expressions(
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     target = str(fingerprint.get("primaryContract") or "")
     result = prepare_invariant_expression_tasks(
-        invariants, public_members=list(public_members(r, target)), output_dir=p2,
+        invariants, public_members=list(public_members(r, target)), output_dir=p2, repo=r,
     )
     return await _write_and_return(
         p2 / "invariant-expression-tasks.json", result, ctx
@@ -6386,7 +6386,7 @@ async def apply_invariant_expressions(
         return gated
     p2 = o / "p2_threat_modeling"
     invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
-    result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2)
+    result = _apply_ie(invariants, proposals, replace=replace, output_dir=p2, repo=r)
     return await _write_and_return(
         p2 / "invariant-expression-apply.json", result, ctx
     )

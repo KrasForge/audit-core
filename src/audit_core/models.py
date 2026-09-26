@@ -2877,6 +2877,12 @@ class InvariantEntry:
     # every downstream consumer can now tell reconstructed intent from
     # boilerplate. (#3410)
     origin: str = ""
+    #: Typed-model provenance per judgement that fed this entry: ``template``
+    #: (the template-gate Noul, #3815), ``corroborated`` / ``memberReference``
+    #: / ``powerRisk`` (#3821), ``expressionStatesDescription`` (the 2.20
+    #: validator, #3828). Each carries its decision id and the heuristic answer
+    #: as ``heuristicValue``. Absent without Jev.
+    jev: dict | None = jev_field()
 
 
 @dataclass
@@ -2890,6 +2896,12 @@ class Invariants(_Artefact):
     #: complete set; mythril's target cap already records its own limit this
     #: way. (#3313)
     coverageLimitation: str = ""
+    #: Invariant templates the typed-model gate declined, each with its
+    #: probability and decision id, so the agent can restore one. (#3815)
+    rejectedTemplates: list | None = jev_field()
+    #: The powers the 25-per-actor cap cut when the model's power-risk Score
+    #: ordered them, each with its Score and decision id. (#3821, #3568)
+    cutPowers: list | None = jev_field()
 
 
 # ── invariants-consolidated.json ────────────────────────────────────────────
@@ -6014,6 +6026,16 @@ class InvariantExpressionTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: The typed-model triage of this task (Jev 2.30, shared with p4 4.21):
+    #: ``single-contract-predicate`` | ``needs-scenario`` | ``not-encodable``
+    #: | ``unknown``, the contract the invariant constrains and that contract's
+    #: members. A pre-score for the agent's pass, never an expression, and a
+    #: ``not-encodable`` label never removes the task. Absent without Jev;
+    #: provenance under ``jev``. (#3876)
+    encodability: str | None = jev_field()
+    contract: str | None = jev_field()
+    members: list | None = jev_field()
+    jev: dict | None = jev_field()
 
 
 @dataclass

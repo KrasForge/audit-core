@@ -28,7 +28,9 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.handshake import (
     reconciliation_note,
@@ -198,12 +200,17 @@ def prepare_invariant_expression_tasks(
     *,
     public_members: list[str] | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare invariant-expression tasks (posture-B *prepare* step).
 
     Deterministic, no LLM call. One task per invariant that has no expression;
     an invariant that already carries one is counted, not re-asked. Writes
     ``invariant-expression-tasks.json`` when *output_dir* is given.
+
+    With ``TYPESAFE_API_KEY`` set, each task is pre-scored (Jev 2.30) for
+    encodability and the contract it constrains, and single-contract
+    predicates are ordered first. Triage only: no expression is written.
     """
     rows = _rows(invariants)
     members = list(public_members or [])
@@ -251,6 +258,8 @@ def prepare_invariant_expression_tasks(
             ),
         ))
 
+    if tasks and jev.enabled():
+        tasks = triage_tasks(tasks, rows, repo, output_dir)
     note = (
         f"{len(tasks)} invariant(s) need a machine-checkable expression; "
         f"{already} already carry one"
@@ -268,6 +277,76 @@ def prepare_invariant_expression_tasks(
         out.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+# ── Jev 2.30: triage the blank-expression tasks ─────────────────────────────
+
+#: Confidence the encodability and contract Choices must clear; below it the
+#: task records ``unknown``. Provisional until measured on bugbench
+#: (docs/jev-integration.md §2.7). (#3876)
+ENCODABILITY_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+#: Candidate contracts offered per task when the invariant names none.
+_MAX_CANDIDATE_CONTRACTS = 24
+_ENCODABILITY_ORDER = {"single-contract-predicate": 0, "needs-scenario": 1,
+                       "unknown": 2, "not-encodable": 3}
+
+
+def _candidates(row: dict, contracts: dict[str, dict]) -> list[dict]:
+    """The contracts (with members) a task's invariant may concern. Pure."""
+    named = {str(x).split(".", 1)[0].strip() for x in (row.get("related") or [])}
+    pick = [c for c in contracts if c in named] or list(contracts)[:_MAX_CANDIDATE_CONTRACTS]
+    return [{"contract": c, "members": contracts[c].get("functions", [])} for c in pick]
+
+
+def apply_task_triage(task: InvariantExpressionTask, answers: dict | None,
+                      candidates: list[dict]) -> None:
+    """Fold a 2.30 answer onto *task*. Pure (mutates the task). (#3876)"""
+    if not answers:
+        return
+    prov: dict[str, Any] = {}
+    enc = answers.get("encodability")
+    if enc is not None:
+        task.encodability = enc.label(ENCODABILITY_CONFIDENCE)
+        prov["encodability"] = enc.provenance()
+    con = answers.get("contract")
+    if con is not None:
+        label = con.label(ENCODABILITY_CONFIDENCE)
+        task.contract = label
+        task.members = next((list(c["members"]) for c in candidates
+                             if c["contract"] == label), [])
+        prov["contract"] = {**con.provenance(), "heuristicValue": task.locus}
+    if prov:
+        task.jev = prov
+
+
+def triage_tasks(tasks: list[InvariantExpressionTask], rows: list[dict],
+                 repo: Path | None, output_dir: Path | None
+                 ) -> list[InvariantExpressionTask]:
+    """Ask the shared 2.30 / 4.21 encodability request per task. The shell.
+
+    Uses ``jev_questions.invariant_encodability_request``, so p4's
+    untested-invariant tasks (4.21) read the same decision. Tasks are
+    re-ordered single-contract predicates first; none is removed. (#3876)
+    """
+    from audit_core.jev_questions import invariant_encodability_request
+    from audit_core.phases.p2_threat_modeling.jev_support import SourceIndex, output_root
+
+    contracts = SourceIndex(repo).contracts()
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    items, cands = [], []
+    for t in tasks:
+        row = by_id.get(t.invariantId, {})
+        cand = _candidates(row, contracts)
+        cands.append(cand)
+        items.append(invariant_encodability_request(
+            {**row, "contract": t.locus} if t.locus else dict(row), cand))
+    consumers = [f"p2_threat_modeling/invariant-expression-tasks.json#tasks[{t.invariantId}]"
+                 for t in tasks]
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many(items, consumers=consumers)
+    for t, res, cand in zip(tasks, results, cands, strict=True):
+        apply_task_triage(t, res.answers, cand)
+    return sorted(tasks, key=lambda t: _ENCODABILITY_ORDER.get(t.encodability or "unknown", 2))
 
 
 def _no_invariants_note(invariants: object) -> str:
@@ -379,8 +458,14 @@ def apply_invariant_expressions(
     *,
     replace: bool = False,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Apply proposed expressions onto ``invariants.json`` (posture-B *apply*).
+
+    With ``TYPESAFE_API_KEY`` set, every applied expression is checked against
+    its description (Jev 2.20). A low answer adds a ``validationWarning`` to
+    the receipt entry. It never rejects a proposal and never touches the
+    never-clobber rule below. (#3828)
 
     Three behaviours, in the order they are checked:
 
@@ -503,6 +588,8 @@ def apply_invariant_expressions(
         row["expressionLang"] = str(fields.get("expressionLang") or "solidity")
         applied.append({"invariantId": inv_id, "expression": expr})
 
+    if applied and jev.enabled():
+        validate_applied(applied, by_id, props, repo, output_dir)
     notes = (
         f"applied {len(applied)} invariant expression(s)"
         + (f" ({len(inserted)} newly recorded)" if inserted else "")
@@ -564,6 +651,47 @@ def apply_invariant_expressions(
                 and inv_out.parent.is_dir():
             atomic_write_text(inv_out, json.dumps(invariants, indent=2) + "\n")
     return result.to_dict()
+
+
+def validate_applied(applied: list[dict], by_id: dict[str, dict], props: dict[str, dict],
+                     repo: Path | None, output_dir: Path | None) -> None:
+    """The 2.20 validator over this call's applied expressions. Mutates *applied*.
+
+    The same shared request ``spec_reconstruction`` asks, over the applied
+    (description, expression) pairs in one request. (#3828)
+    """
+    from audit_core.phases.p2_threat_modeling.jev_support import (
+        SourceIndex,
+        expression_match_request,
+        output_root,
+    )
+    from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+        EXPRESSION_MATCH_THRESHOLD,
+    )
+
+    pairs = []
+    for a in applied:
+        inv_id = a["invariantId"]
+        row = by_id.get(inv_id) or {}
+        prop = props.get(inv_id, {})
+        desc = str(row.get("description") or prop.get("statement")
+                   or prop.get("description") or "")
+        pairs.append({"id": inv_id, "description": desc, "expression": a["expression"]})
+    contracts = {c: i["functions"] for c, i in SourceIndex(repo).contracts().items()}
+    state, qs = expression_match_request(pairs, contracts)
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        res = js.ask(state, qs,
+                     consumer="p2_threat_modeling/invariant-expression-apply.json#applied")
+    for i, a in enumerate(applied):
+        ans = (res.answers or {}).get(f"pair{i}")
+        if ans is None:
+            continue
+        a["jev"] = {"expressionStatesDescription": ans.provenance()}
+        if float(ans.value) < EXPRESSION_MATCH_THRESHOLD:
+            a["validationWarning"] = (
+                "The typed model reads this expression as not stating the "
+                "invariant's description. The expression was applied. Check "
+                "the relation before Phase 5 asserts it.")
 
 
 def _read_json(path: Path) -> dict:

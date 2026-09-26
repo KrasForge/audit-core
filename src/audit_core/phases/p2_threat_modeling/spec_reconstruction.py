@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.models import (
     FlowSpec,
     InvariantEntry,
@@ -1165,15 +1167,141 @@ def _finalise_invariants(
     return invariants
 
 
+# ── typed-model gates (Jev 2.18 / 2.19 / 2.20) ──────────────────────────────
+
+#: The precondition each protocol-class template assumes. The template gate
+#: asks, per entry, whether THIS target has the property, instead of reading a
+#: category substring: an index protocol filed under "vault" took seven ERC-4626
+#: invariants that described a vault it is not. (#3815, #3410)
+TEMPLATE_PRECONDITIONS: dict[str, str] = {
+    "erc4626": ("the target implements an ERC-4626 tokenized vault: deposit, "
+                "mint, withdraw and redeem against one underlying asset, with "
+                "convertToAssets and totalAssets"),
+    "vault-shares": ("the target issues shares that holders redeem for a "
+                     "proportional part of a pool of assets it custodies"),
+    "lending": ("the target lends assets against collateral and records the "
+                "debt each borrower owes"),
+    "bridge-replay": ("the target receives and executes messages from another "
+                      "chain or domain"),
+    "share-price": ("the target has a share price (assets per share) that "
+                    "holders redeem at"),
+}
+#: P(target has the property) at or above which a template is instantiated.
+#: A provisional default until measured on bugbench (docs/jev-integration.md
+#: §2.7). The substring gate's answer is kept as ``heuristicValue``.
+TEMPLATE_THRESHOLD = 0.5
+#: Corroboration and member-reference Nouls override the regex only at or
+#: above this (or at or below its complement); between, the regex stands.
+#: Provisional until measured on bugbench (§2.7). (#3821)
+ACTOR_THRESHOLD = 0.7
+#: P(expression states its description) below which the 2.20 validator writes
+#: a mismatch note. Provisional until measured on bugbench (§2.7). (#3828)
+EXPRESSION_MATCH_THRESHOLD = 0.3
+POWER_RISK_LEVELS: tuple[str, ...] = (
+    "cosmetic: changes nothing a user relies on",
+    "operational: pauses, limits or schedules without moving value",
+    "value: moves, mints or redirects funds",
+    "pricing: sets the price, oracle or rate value is measured by",
+    "control: upgrades the code or hands over every other power",
+)
+
+
+class _TemplateGate:
+    """The template-gate answers, applied one template at a time. (#3815)"""
+
+    def __init__(self, answers: dict | None) -> None:
+        self.answers = answers or {}
+        self.used: dict[str, dict] = {}
+        self.rejected: list[dict] = []
+
+    def __call__(self, key: str, heuristic: bool) -> bool:
+        ans = self.answers.get(key)
+        if ans is None:
+            return heuristic
+        ok = ans.holds(TEMPLATE_THRESHOLD)
+        self.used[key] = {**ans.provenance(), "heuristicValue": heuristic}
+        if not ok:
+            self.rejected.append({
+                "template": key, "precondition": TEMPLATE_PRECONDITIONS.get(key, ""),
+                **self.used[key],
+            })
+        return ok
+
+    def mark(self, key: str, entries: list[InvariantEntry]) -> list[InvariantEntry]:
+        prov = self.used.get(key)
+        if prov:
+            for e in entries:
+                e.jev = {**(e.jev or {}), "template": dict(prov)}
+        return entries
+
+
+def _power_override(ans: Any, heuristic: bool) -> tuple[bool, dict | None]:
+    """A corroboration / member Noul read three-state; ``unknown`` keeps the regex."""
+    if ans is None:
+        return heuristic, None
+    from audit_core.phases.p2_threat_modeling.jev_support import tri_state
+
+    verdict = tri_state(ans, ACTOR_THRESHOLD)
+    prov = {**ans.provenance(), "heuristicValue": heuristic}
+    return (heuristic if verdict == "unknown" else bool(verdict)), prov
+
+
+def template_request(fingerprint: dict, contracts: dict[str, dict]) -> tuple[dict, dict]:
+    """``(state, questions)`` for the 2.18 template gate: one Noul per template."""
+    from audit_core.jev import Noul
+
+    state = {
+        "fingerprint": {k: fingerprint.get(k) for k in (
+            "category", "categories", "protocolType", "ercsDetected",
+            "upgradeModel") if fingerprint.get(k)},
+        "contracts": {c: info.get("functions", []) for c, info in contracts.items()},
+    }
+    qs = {key: Noul(f"Does this target have the property this invariant template "
+                    f"assumes: {pre}? Judge from the contracts and their functions.")
+          for key, pre in TEMPLATE_PRECONDITIONS.items()}
+    return state, qs
+
+
+def actor_request(actor: dict, modifiers: dict[str, str]) -> tuple[dict, dict]:
+    """``(state, questions)`` for 2.19: every (actor, power) pair in one request."""
+    from audit_core.jev import Noul, Score
+
+    powers = [str(p) for p in (actor.get("powers") or [])]
+    state = {"actor": {"name": actor.get("name"), "enforcedBy": actor.get("enforcedBy") or {},
+                       "powers": powers},
+             "modifiers": modifiers}
+    qs: dict[str, Any] = {"corroborated": Noul(
+        "Is this actor corroborated by the code: a modifier, a role constant or a "
+        "stored address that restricts calls to it? A name derived only from a "
+        "function name does not count.")}
+    for i, p in enumerate(powers):
+        qs[f"member{i}"] = Noul(
+            f"Is power #{i} ({p[:120]!r}) a reference to a function or member the "
+            f"actor can call, rather than prose describing the actor?")
+        qs[f"risk{i}"] = Score(
+            f"How much does power #{i} ({p[:120]!r}) reach?", POWER_RISK_LEVELS)
+    return state, qs
+
+
 def _extract_invariants(
     fingerprint: dict,
     value_flow: dict,
     actors: dict,
     threat_model: dict,
     attack_surface: dict | None = None,
+    *,
+    model: dict | None = None,
 ) -> Invariants:
-    """Extract formal invariants from threat model and fingerprint data."""
+    """Extract formal invariants from threat model and fingerprint data.
+
+    *model* carries the typed-model answers from the shell: ``templates``
+    (2.18) and ``actors`` (``{name: answers}``, 2.19). ``None`` — the no-key
+    default — leaves every gate on its heuristic.
+    """
     attack_surface = attack_surface or {}
+    gate = _TemplateGate((model or {}).get("templates"))
+    actor_answers: dict = (model or {}).get("actors") or {}
+    cut_powers: list[dict] = []
     accounting: list[InvariantEntry] = []
     authorization: list[InvariantEntry] = []
     lifecycle: list[InvariantEntry] = []
@@ -1194,9 +1322,9 @@ def _extract_invariants(
     # the expression and emitted `[](convertToAssets >= totalSupply)`, a formula
     # over symbols with no referent. One category substring, a contaminated spec
     # and a contaminated formal model. (#3410)
-    is_erc4626 = any("4626" in e for e in ercs)
+    is_erc4626 = gate("erc4626", any("4626" in e for e in ercs))
     if is_erc4626:
-        accounting.extend(_template([
+        accounting.extend(gate.mark("erc4626", _template([
             InvariantEntry(
                 id="acc-1",
                 description="token.balanceOf(vault) >= vault.totalAssets()",
@@ -1253,14 +1381,14 @@ def _extract_invariants(
                 category="accounting",
                 related=["redeem", "previewRedeem"],
             ),
-        ]))
-    elif "vault" in category:
+        ])))
+    elif gate("vault-shares", "vault" in category):
         # A category of "vault" without the ERC still says something real —
         # there are shares and there is backing — so it contributes the generic
         # share-accounting properties, written against no API in particular.
         # A reviewer (or the p2E expression pass) binds them to the members this
         # target actually has, which is what the 4626 block presumed. (#3410)
-        accounting.extend(_template([
+        accounting.extend(gate.mark("vault-shares", _template([
             InvariantEntry(
                 id="acc-shares-backed",
                 description=(
@@ -1285,10 +1413,10 @@ def _extract_invariants(
                 category="accounting",
                 related=["deposit", "withdraw", "rounding"],
             ),
-        ]))
+        ])))
 
-    if "lending" in category:
-        accounting.extend(_template([
+    if gate("lending", "lending" in category):
+        accounting.extend(gate.mark("lending", _template([
             InvariantEntry(
                 id="acc-4",
                 description="totalAssets >= totalDebt + reserves",
@@ -1307,7 +1435,7 @@ def _extract_invariants(
                 category="accounting",
                 related=["liquidation", "bonus"],
             ),
-        ]))
+        ])))
 
     # Name the custodian this target actually has. The description used to be a
     # fixed string over `user_claims` and `token`, neither of which is a symbol
@@ -1351,15 +1479,25 @@ def _extract_invariants(
         enforced = actor.get("enforcedBy") or {}
         name_slug = name.lower().replace(" ", "-")
         corroborated = actor_is_corroborated(actor, threat_model, source_names)
+        answers = actor_answers.get(name) or {}
+        corroborated, corr_prov = _power_override(
+            answers.get("corroborated"), corroborated)
         if not corroborated and name:
             unverified.append(name)
         # Prose is a finding ABOUT the actor, not a power it holds. Dropped
         # BEFORE the cap, so an unusable entry cannot displace a real
         # authorization property under `MAX_POWERS_PER_ACTOR`. (#3642, #3568)
         kept: list = []
-        for p_raw in powers or []:
-            if power_is_member_reference(p_raw):
+        power_prov: dict[int, dict] = {}
+        index_of: dict[int, int] = {}
+        for i, p_raw in enumerate(powers or []):
+            member, m_prov = _power_override(
+                answers.get(f"member{i}"), power_is_member_reference(p_raw))
+            if m_prov:
+                power_prov.setdefault(i, {})["memberReference"] = m_prov
+            if member:
                 kept.append(p_raw)
+                index_of[id(p_raw)] = i
             elif str(p_raw).strip():
                 prose_powers.append(f"{name}: {str(p_raw)[:60]}")
         # Collapse `f` and `f (contracts/X.sol)` to one property.
@@ -1367,6 +1505,25 @@ def _extract_invariants(
         for p_raw in kept:
             by_norm.setdefault(normalise_power(p_raw), p_raw)
         powers = rank_powers(list(by_norm.values()))
+        # The model's power-risk Score cuts the cap when it answered; the
+        # keyword rank breaks its ties, and source order breaks those. A
+        # keyword miss silently dropped a real power before. (#3821, #3568)
+        levels: dict[int, int] = {}
+        for p in powers:
+            r_ans = answers.get(f"risk{index_of.get(id(p), -1)}")
+            if r_ans is not None:
+                levels[id(p)] = r_ans.level()
+                power_prov.setdefault(index_of[id(p)], {})["powerRisk"] = {
+                    **r_ans.provenance(), "heuristicValue": power_risk_rank(p),
+                    "level": r_ans.level()}
+        if levels:
+            powers = sorted(powers, key=lambda p: (
+                -levels.get(id(p), -1), -power_risk_rank(p)))
+        if len(powers) > MAX_POWERS_PER_ACTOR and levels:
+            for p in powers[MAX_POWERS_PER_ACTOR:]:
+                prov = power_prov.get(index_of.get(id(p), -1), {}).get("powerRisk")
+                if prov:
+                    cut_powers.append({"actor": name, "power": str(p), **prov})
         if len(powers) > MAX_POWERS_PER_ACTOR:
             dropped = [str(p) for p in powers[MAX_POWERS_PER_ACTOR:]]
             # Name the dropped powers, not just the actor and its total: the
@@ -1406,6 +1563,8 @@ def _extract_invariants(
                 # emitting it and silently deleting it. (#3642)
                 confidence="" if corroborated else "low",
                 related=related,
+                jev=({**({"corroborated": corr_prov} if corr_prov else {}),
+                      **power_prov.get(index_of.get(id(power), -1), {})} or None),
             ))
     limits: list[str] = []
     if truncated:
@@ -1453,13 +1612,13 @@ def _extract_invariants(
                 related=[name],
             ))
 
-    if "bridge" in category:
-        lifecycle.append(InvariantEntry(
+    if gate("bridge-replay", "bridge" in category):
+        lifecycle.extend(gate.mark("bridge-replay", [InvariantEntry(
             id="lc-bridge-replay",
             description="A bridge message cannot be processed twice",
             category="lifecycle",
             related=["bridge", "receive", "finalize"],
-        ))
+        )]))
 
     # State machine completeness from attack-surface lifecycle states.
     # The lifecycle states {state, entryFunctions, exitFunctions} live on
@@ -1524,14 +1683,14 @@ def _extract_invariants(
     # share-issuing contract, so unlike the accounting block this one keeps the
     # category half of the gate — it just stops naming `totalAssets` on a target
     # that has no such member. (#3410)
-    if is_erc4626 or "vault" in category:
-        economic.extend(_template([InvariantEntry(
+    if gate("share-price", is_erc4626 or "vault" in category):
+        economic.extend(gate.mark("share-price", _template([InvariantEntry(
             id="econ-share-price",
             description="Share price is monotonically non-decreasing (absent loss events)",
             category="economic",
             related=(["deposit", "withdraw", "totalAssets"] if is_erc4626
                      else ["deposit", "withdraw", "share-price"]),
-        )]))
+        )])))
 
     fee_points = value_flow.get("feeExtractionPoints", [])
     if fee_points:
@@ -1557,6 +1716,8 @@ def _extract_invariants(
         lifecycle=lifecycle,
         economic=economic,
         coverageLimitation=coverage_limitation,
+        rejectedTemplates=gate.rejected or None,
+        cutPowers=cut_powers or None,
     )
     _explain_an_empty_spec(result, fingerprint, value_flow, actors, threat_model)
     return result
@@ -1629,6 +1790,103 @@ def _explain_an_empty_spec(
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
+def ask_invariant_model(
+    repo: Path, fingerprint: dict, actors: dict, output_dir: Path | None,
+) -> dict:
+    """Ask the 2.18 template gate and the 2.19 actor questions. The shell.
+
+    One request for the templates, one per actor carrying every power. The
+    answers go to :func:`_extract_invariants` as plain inputs. (#3815, #3821)
+    """
+    from audit_core.jev_state import function_body
+    from audit_core.phases.p2_threat_modeling.jev_support import (
+        SourceIndex,
+        output_root,
+    )
+
+    index = SourceIndex(repo)
+    items: list[tuple[Any, dict]] = []
+    consumers: list[str] = []
+    keys: list[str] = []
+    items.append(template_request(fingerprint, index.contracts()))
+    consumers.append("p2_threat_modeling/invariants.json#templates")
+    keys.append("")
+    for actor in actors.get("actors") or []:
+        if not isinstance(actor, dict) or not str(actor.get("name") or "").strip():
+            continue
+        mods: dict[str, str] = {}
+        for guard in (actor.get("enforcedBy") or {}).values():
+            g = str(guard or "").split("(", 1)[0].strip()
+            row = next((r for r in index.rows()
+                        if r["name"] == g and r["kind"] == "modifier"), None)
+            if row is None or g in mods:
+                continue
+            try:
+                text = (Path(repo) / row["file"]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            body = function_body(text, row["line"])
+            if body:
+                mods[g] = body["source"]
+        items.append(actor_request(actor, mods))
+        consumers.append(
+            f"p2_threat_modeling/invariants.json#authorization[{actor['name']}]")
+        keys.append(str(actor["name"]))
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        results = js.ask_many(items, consumers=consumers)
+    out: dict[str, Any] = {"templates": results[0].answers, "actors": {}}
+    for name, res in zip(keys[1:], results[1:], strict=True):
+        if res.answers:
+            out["actors"][name] = res.answers
+    return out
+
+
+def validate_invariant_expressions(
+    invariants: Invariants, repo: Path | None, output_dir: Path | None,
+) -> None:
+    """The 2.20 validator over every invariant that carries an expression.
+
+    Stamps ``jev.expressionStatesDescription`` on each entry, with a mismatch
+    note below :data:`EXPRESSION_MATCH_THRESHOLD`. Never drops or rewrites an
+    expression: the token-overlap check in :func:`_finalise_invariants` stays
+    the only thing that does. Mutates. (#3828)
+    """
+    from audit_core.phases.p2_threat_modeling.jev_support import (
+        SourceIndex,
+        expression_match_request,
+        output_root,
+    )
+
+    entries = [e for bucket in (invariants.accounting, invariants.authorization,
+                                invariants.lifecycle, invariants.economic)
+               for e in bucket if e.expression.strip()]
+    if not entries:
+        return
+    contracts = {c: info["functions"] for c, info in SourceIndex(repo).contracts().items()}
+    state, qs = expression_match_request(
+        [{"id": e.id, "description": e.description, "expression": e.expression}
+         for e in entries], contracts)
+    with jev.session(output_root(output_dir), phase="p2") as js:
+        res = js.ask(state, qs, consumer="p2_threat_modeling/invariants.json#expression")
+    apply_expression_validation(entries, res.answers)
+
+
+def apply_expression_validation(entries: list[InvariantEntry], answers: dict | None) -> None:
+    """Fold the 2.20 answers onto *entries*. Pure (mutates the entries). (#3828)"""
+    for i, e in enumerate(entries):
+        ans = (answers or {}).get(f"pair{i}")
+        if ans is None:
+            continue
+        heuristic = ("consistent" if e.category == "lifecycle"
+                     and not _lifecycle_expression_mismatch(e) else "not-checked")
+        prov: dict[str, Any] = {**ans.provenance(), "heuristicValue": heuristic}
+        if float(ans.value) < EXPRESSION_MATCH_THRESHOLD:
+            prov["note"] = (
+                "The typed model reads this expression as not stating its "
+                "description. Check the relation before Phase 5 asserts it.")
+        e.jev = {**(e.jev or {}), "expressionStatesDescription": prov}
+
+
 def run_spec_reconstruction(
     repo: Path,
     fingerprint: dict,
@@ -1680,8 +1938,11 @@ def run_spec_reconstruction(
     else:
         flow_specs = _match_flow_specs(ep_names, category)
         drift_findings = _detect_spec_drift(existing_tm, fingerprint, actors, value_flow)
+        model = (ask_invariant_model(repo, fingerprint, actors, output_dir)
+                 if jev.enabled() else None)
         invariants = _extract_invariants(
-            fingerprint, value_flow, actors, existing_tm, attack_surface
+            fingerprint, value_flow, actors, existing_tm, attack_surface,
+            model=model,
         )
     invariants = _finalise_invariants(invariants, fingerprint, attack_surface)
 
@@ -1704,6 +1965,8 @@ def run_spec_reconstruction(
     # assembled above; a later LLM merge, when present, is responsible for
     # promoting its own checkable descriptions. (#1308)
     _populate_invariant_expressions(invariants)
+    if jev.enabled() and not is_soroban:
+        validate_invariant_expressions(invariants, repo, output_dir)
 
     _log(f"flow specs: {len(flow_specs)}, drift findings: {len(drift_findings)}")
     _log(f"invariants: accounting={len(invariants.accounting)}, "

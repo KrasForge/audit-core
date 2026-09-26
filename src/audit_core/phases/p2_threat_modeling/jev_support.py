@@ -176,6 +176,31 @@ def function_state(repo: Path | str | None, index: SourceIndex, label: str,
     return _fs(repo, loc[0], loc[1], context=context)
 
 
+# ── 2.20: does an expression state its description? ─────────────────────────
+
+
+def expression_match_request(pairs: list[dict], contracts: dict[str, list[str]] | None = None
+                             ) -> tuple[dict, dict]:
+    """``(state, questions)``: one Noul per ``{id, description, expression}`` pair.
+
+    Shared by the ``spec_reconstruction`` check and the
+    ``apply_invariant_expressions`` step so both ask the identical question.
+    A validator only: the model never writes or rewrites an expression. (#3828)
+    """
+    from audit_core.jev import Noul
+
+    state = {"pairs": [{k: str(p.get(k) or "") for k in ("id", "description", "expression")}
+                       for p in pairs],
+             "contracts": contracts or {}}
+    qs = {f"pair{i}": Noul(
+        f"Does expression #{i} state exactly the property description #{i} "
+        f"states: the same quantities in the same relation and direction? An "
+        f"expression that names the right variables in the wrong relation does "
+        f"not; a paraphrase that states the same property does.")
+        for i in range(len(pairs))}
+    return state, qs
+
+
 def askable(state: dict) -> bool:
     """A state carrying a ``skippedReason`` is not asked about (jev_questions)."""
     return isinstance(state, dict) and not state.get("skippedReason")
