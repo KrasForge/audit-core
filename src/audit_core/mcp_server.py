@@ -6198,7 +6198,7 @@ async def prepare_author_fields(
     p6 = o / "p6_exploit_development"
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
     test_results = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    result = prepare_author_field_tasks(validated, test_results, output_dir=p6)
+    result = prepare_author_field_tasks(validated, test_results, output_dir=p6, repo=r)
     return await _write_and_return(p6 / "author-field-tasks.json", result, ctx)
 
 

@@ -433,6 +433,90 @@ def test_low_confidence_outcome_stays_blank():
     assert econ.outcome == "" and entry["value"] == "unknown"
 
 
+# ── 6.10: author-field proposals ───────────────────────────────────────────
+
+
+_VF = {"findings": [
+    {"id": "CAND-001", "title": "The setter lets anyone change the fee",
+     "sourceId": "F-001", "classification": "privilege-escalation",
+     "poc": {"file": "test/Fee.t.sol", "verified": True}},
+    {"id": "CAND-002", "title": "Owner can sweep the vault balance",
+     "sourceId": "F-002", "requiresBroken": ["invariant_feeBounded"],
+     "invariantViolated": "invariant_balanceConserved"},
+]}
+_INVARIANTS = {"invariants": [
+    {"id": "invariant_feeBounded", "description": "fee never exceeds 10%"},
+    {"id": "invariant_balanceConserved", "description": "balance equals deposits"},
+]}
+
+
+def _prepare_authors(tmp_path: Path):
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        prepare_author_field_tasks,
+    )
+
+    repo = _repo(tmp_path)
+    root = _root_with_findings(tmp_path)
+    (root / "p2_threat_modeling").mkdir()
+    (root / "p2_threat_modeling" / "invariants.json").write_text(json.dumps(_INVARIANTS))
+    out = prepare_author_field_tasks(
+        json.loads(json.dumps(_VF)), {}, output_dir=root / "p6_exploit_development",
+        repo=repo)
+    return {t["findingId"]: t for t in out["tasks"]}, out, root
+
+
+def test_author_tasks_no_key_are_unchanged(tmp_path):
+    tasks, out, root = _prepare_authors(tmp_path)
+    assert _no_jev_keys(out) and all("proposal" not in t for t in tasks.values())
+    assert not (root / jev.DECISIONS_FILE).exists()
+
+
+def _author_answer(name, q, state):
+    if name == "violated":
+        return "invariant_feeBounded"
+    return 0.1  # no invariant needs to be broken first
+
+
+def test_author_proposal_fills_only_the_typed_blank_fields(tmp_path):
+    with jev.override_transport(StubTransport(_author_answer)):
+        tasks, out, root = _prepare_authors(tmp_path)
+    records = _decisions(root)
+    blank = tasks["CAND-001"]["proposal"]
+    assert blank["invariantViolated"] == "invariant_feeBounded"
+    # Never empty: the explicit decision, with a decision id per invariant.
+    assert blank["requiresBroken"] == ["none (self-contained)"]
+    per_inv = blank["jev"]["requiresBroken"]["perInvariant"]
+    assert set(per_inv) == {"invariant_feeBounded", "invariant_balanceConserved"}
+    assert all(v["jevDecisionId"] in records for v in per_inv.values())
+    for prose in ("callSequence", "attackPath", "redTeamReason", "preconditions",
+                  "rootCause", "impact"):
+        assert prose not in blank
+    # The agent already filled both typed fields on CAND-002: nothing proposed.
+    assert "proposal" not in tasks["CAND-002"] or not {
+        "invariantViolated", "requiresBroken"} & set(tasks["CAND-002"]["proposal"])
+    assert jev.validation_issues(root) == []
+
+
+def test_applied_proposal_carries_its_decision_ids_and_never_clobbers(tmp_path):
+    from audit_core.phases.p6_exploit_development.author_proposals import (
+        apply_author_field_proposals,
+    )
+
+    with jev.override_transport(StubTransport(_author_answer)):
+        tasks, _, root = _prepare_authors(tmp_path)
+    vf = json.loads(json.dumps(_VF))
+    proposals = [
+        {"findingId": "CAND-001", **tasks["CAND-001"]["proposal"]},
+        {"findingId": "CAND-002", "requiresBroken": ["none (self-contained)"]},
+    ]
+    res = apply_author_field_proposals(vf, proposals)
+    by_id = {f["id"]: f for f in res["validatedFindings"]["findings"]}
+    assert by_id["CAND-001"]["requiresBroken"] == ["none (self-contained)"]
+    assert "perInvariant" in by_id["CAND-001"]["jev"]["requiresBroken"]
+    assert by_id["CAND-002"]["requiresBroken"] == ["invariant_feeBounded"]
+    assert "jev" not in by_id["CAND-002"]
+
+
 def test_validate_rejects_an_answer_without_a_decision_id(tmp_path):
     from audit_core.validate import _check_red_team_answers
 
