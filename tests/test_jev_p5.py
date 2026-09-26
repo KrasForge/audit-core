@@ -666,7 +666,7 @@ def test_merge_hint_is_a_hint_on_both_rows_never_a_merge(tmp_path):
 
 def test_result_rows_carry_the_hint_through_the_model(tmp_path):
     result = DynamicAnalysisResults(
-        violations=[Violation(**{k: v for k, v in r.items()}) for r in _dyn()["violations"][:2]],
+        violations=[Violation(**r) for r in _dyn()["violations"][:2]],
         testRuns=[SuiteRun(property="p", tool="forge", result="fail")])
     plain = json.dumps(result.to_dict())
     mda.annotate_result_merge_hints(result, output_dir=tmp_path)
@@ -860,3 +860,101 @@ def test_owner_only_growth_is_not_ordered_above_open_growth(tmp_path, monkeypatc
     assert owner["jev"]["severity"]["heuristicValue"] == heuristic[
         (owner["file"], owner["line"], owner["kind"])]
     assert owner["jev"]["severity"]["jevDecisionId"] in _ids(tmp_path / "out")
+
+
+# ── 5.14: divergence cause, equivalent mutants ───────────────────────────────
+
+from audit_core.models import (  # noqa: E402
+    InvariantKillRate,
+    MutantKill,
+    MutationResults,
+    MutationSurvivor,
+)
+from audit_core.models import Mutant as MutantRow  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import invariant_kill_rate as ikr  # noqa: E402
+from audit_core.phases.p5_dynamic_analysis import mutation_testing as mt  # noqa: E402
+
+_KR_DISCHARGE = {"status": "run", "verdicts": [
+    {"id": "INV-1", "verdict": "tautology", "note": "holds for every uint"},
+    {"id": "INV-2", "verdict": "contingent"},
+    {"id": "INV-3", "verdict": "contingent"},
+]}
+_KILLS = {"INV-1": 2, "INV-2": 0, "INV-3": 4}
+_UNKILLED = [MutantKill(mutantId="M-9", file="src/V.sol", line=7, operator="ROR",
+                        snippet="a < b", status="survived")]
+
+
+def _checks() -> list:
+    return ikr.cross_check_discharge(_KR_DISCHARGE, _KILLS, scored=6)
+
+
+def test_divergence_without_key_is_byte_identical(tmp_path):
+    plain = InvariantKillRate(dischargeCrossCheck=_checks()).to_dict()
+    checks = _checks()
+    ikr.jev_divergence_causes(checks, _KR_DISCHARGE, _UNKILLED, output_dir=tmp_path)
+    assert json.dumps(InvariantKillRate(dischargeCrossCheck=checks).to_dict()) == json.dumps(plain)
+
+
+def test_each_divergence_gets_a_proposed_cause_and_stays_flagged(tmp_path):
+    asked: list[str] = []
+
+    def answer(name, q, state):
+        asked.append(state["invariantId"])
+        assert state["survivingMutants"][0]["mutantId"] == "M-9"
+        return "discharge-wrong" if state["verdict"] == "tautology" else _choice(
+            "kill-rate-wrong", 0.3)
+
+    plain = _checks()
+    checks = _checks()
+    with jev.override_transport(StubTransport(answer)):
+        ikr.jev_divergence_causes(checks, _KR_DISCHARGE, _UNKILLED, output_dir=tmp_path)
+    assert sorted(asked) == ["INV-1", "INV-2"]          # INV-3 does not diverge
+    assert [(c.invariantId, c.divergence, c.mutantsKilled, c.verdict) for c in checks] == [
+        (c.invariantId, c.divergence, c.mutantsKilled, c.verdict) for c in plain]
+    by = {c.invariantId: c for c in checks}
+    assert by["INV-1"].proposedCause == "discharge-wrong"
+    assert by["INV-1"].jev["proposedCause"]["jevDecisionId"] in _ids(tmp_path)
+    assert by["INV-2"].proposedCause == "unknown"
+    assert by["INV-3"].proposedCause == "" and not by["INV-3"].jev
+
+
+_MUT_SRC = ("pragma solidity ^0.8.0;\ncontract V {\n"
+            "  function f(uint a) public pure returns (uint) {\n"
+            "    uint tmp = a + 1;\n    return tmp;\n  }\n}\n")
+
+
+def _mutation_rows() -> tuple[list, list]:
+    mutants = [MutantRow(id="M-1", file="src/V.sol", line=4, operator="LVR",
+                         original="uint tmp = a + 1;", mutated="uint tmp2 = a + 1;",
+                         snippet="uint tmp = a + 1;", status="survived")]
+    survivors = [MutationSurvivor(id="M-1", file="src/V.sol", line=4, operator="LVR",
+                                  snippet="uint tmp = a + 1;",
+                                  reason="mutant not caught by the suite (test-adequacy gap)")]
+    return mutants, survivors
+
+
+def test_equivalent_mutant_without_key_is_byte_identical(tmp_path):
+    mutants, survivors = _mutation_rows()
+    plain = json.dumps(MutationResults(mutants=mutants, survivors=survivors).to_dict())
+    mt.jev_equivalent_mutants(survivors, mutants, repo=tmp_path, output_dir=tmp_path)
+    assert json.dumps(MutationResults(mutants=mutants, survivors=survivors).to_dict()) == plain
+
+
+def test_a_renamed_local_reads_as_equivalent_and_still_survives(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "V.sol").write_text(_MUT_SRC)
+    mutants, survivors = _mutation_rows()
+
+    def answer(name, q, state):
+        assert "function f" in state["function"]
+        assert state["mutant"]["mutated"] == "uint tmp2 = a + 1;"
+        return 0.95
+
+    with jev.override_transport(StubTransport(answer)):
+        mt.jev_equivalent_mutants(survivors, mutants, repo=tmp_path, output_dir=tmp_path)
+    doc = MutationResults(mutants=mutants, survivors=survivors).to_dict()
+    assert len(doc["survivors"]) == 1 and doc["mutants"][0]["status"] == "survived"
+    s = doc["survivors"][0]
+    assert s["equivalentMutant"] >= jd.EQUIVALENT_MUTANT_TAU
+    assert s["jev"]["equivalentMutant"]["answer"] is True
+    assert s["jev"]["equivalentMutant"]["jevDecisionId"] in _ids(tmp_path)

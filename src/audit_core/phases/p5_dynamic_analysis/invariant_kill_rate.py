@@ -335,6 +335,60 @@ def cross_check_discharge(
     return out
 
 
+#: Surviving mutants carried into one divergence state. Provisional.
+_MAX_DIVERGENCE_MUTANTS = 20
+
+
+def jev_divergence_causes(
+    checks: list[DischargeCrossCheck], discharge: Mapping | None,
+    unkilled: Sequence[MutantKill], *, output_dir: Path | None,
+) -> None:
+    """5.14: which pass the model thinks is wrong, per divergence. Shell.
+
+    A divergence between the kill-rate and the discharge verdict was "flagged,
+    not resolved, left for a human", and that stays true: the flag stays set,
+    the kill counts and the z3 verdict are untouched, and a human decides. One
+    Choice per divergent row over {kill-rate-wrong, discharge-wrong,
+    both-consistent-different-scope, unknown}, with the invariant, the
+    discharge reasoning and the surviving mutants in state, lands as
+    ``proposedCause`` (``unknown`` below the bench threshold) with its decision
+    id. Rows without a divergence are not asked about; without the key nothing
+    is added. (#3794)
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    divergent = [c for c in checks if c.divergence]
+    if not divergent:
+        return
+    verdicts = {
+        str(row.get("id") or row.get("invariantId") or ""): dict(row)
+        for row in ((discharge or {}).get("verdicts") or []) if isinstance(row, Mapping)
+    }
+    survivors = [
+        {"mutantId": m.mutantId, "file": m.file, "line": m.line,
+         "operator": m.operator, "snippet": m.snippet}
+        for m in list(unkilled)[:_MAX_DIVERGENCE_MUTANTS]
+    ]
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            runner.log(PHASE, f"divergences carry no proposed cause: {js.skippedReason}")
+            return
+        results = js.ask_many(
+            [({"invariantId": c.invariantId, "verdict": c.verdict,
+               "mutantsKilled": c.mutantsKilled, "flag": c.note,
+               "discharge": verdicts.get(c.invariantId, {}),
+               "survivingMutants": survivors},
+              {"cause": jd.DIVERGENCE_CAUSE}) for c in divergent],
+            consumers=[f"p5_dynamic_analysis/invariant-kill-rate.json"
+                       f"#dischargeCrossCheck[{c.invariantId}].proposedCause"
+                       for c in divergent])
+    for c, res in zip(divergent, results, strict=True):
+        ans = res.get("cause")
+        if ans is not None:
+            c.proposedCause = ans.label(jd.DIVERGENCE_TAU)
+            c.jev = {**c.jev, "proposedCause": jd.stamp(ans)}
+
+
 def build_gate(methods: Sequence[MethodKillScore]) -> dict:
     """The #3304-parallel gate payload: which methods carry a measured number.
 
@@ -515,6 +569,7 @@ def run_invariant_kill_rate(
     discharge: Mapping | None = None,
     max_mutants: int = DEFAULT_MAX_MUTANTS,
     skip_tools: bool = False,
+    output_dir: Path | None = None,
 ) -> InvariantKillRate:
     """Score the generated invariants by how many seeded mutants they kill.
 
@@ -678,5 +733,9 @@ def run_invariant_kill_rate(
         gate=build_gate(per_method),
         notes=notes,
     )
+    # The divergence stays flagged for a human; the model only proposes which
+    # pass is wrong. (#3794)
+    jev_divergence_causes(result.dischargeCrossCheck, discharge, unkilled,
+                          output_dir=output_dir)
     runner.log(PHASE, notes)
     return result

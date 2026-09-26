@@ -5763,6 +5763,7 @@ def _cmd_invariant_kill_rate(args: argparse.Namespace) -> None:
             else DEFAULT_MAX_MUTANTS
         ),
         skip_tools=args.skip_tools,
+        output_dir=p5_dir,
     )
     _emit(p5_dir / "invariant-kill-rate.json",
           _stamped("invariant_kill_rate", output_dir, result.to_dict(),

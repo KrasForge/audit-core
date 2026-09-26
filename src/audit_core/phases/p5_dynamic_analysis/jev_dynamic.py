@@ -55,6 +55,9 @@ ROUNDING_TAU = 0.7
 GAS_GROWTH_TAU = 0.5
 #: 5.14: a divergence cause below this confidence is ``unknown``.
 DIVERGENCE_TAU = 0.6
+#: 5.14: at or above this a surviving mutant reads as likely equivalent. It
+#: stays listed as surviving either way; the reading is advisory.
+EQUIVALENT_MUTANT_TAU = 0.7
 
 #: A Choice over candidates (earlier invariants, findings, runs) carries at
 #: most this many labels plus ``none``. The model accepts 255.
@@ -130,7 +133,7 @@ def code_state(repo: Path | str | None, file: str, where: str | int | None,
     its code cannot be found (the text is the state then); what must never
     happen is a truncated body, which :func:`jev_state.function_state` refuses.
     """
-    if repo is not None and file and where not in (None, ""):
+    if repo is not None and file and where is not None and where != "":
         from audit_core.jev_state import function_state
 
         st = function_state(repo, file, where, context=dict(facts))
@@ -482,7 +485,7 @@ def triage_counterexamples(
 __all__ = [
     "CERTORA_VACUOUS", "COUNTEREXAMPLE_CLASSES", "COUNTEREXAMPLE_TRIAGE",
     "DIVERGENCE_CAUSE", "DIVERGENCE_CAUSES", "DIVERGENCE_TAU",
-    "EQUIVALENT_MUTANT", "FINDING_JOIN_TAU", "FUZZ_PRIORITY", "GAS_GROWTH",
+    "EQUIVALENT_MUTANT", "EQUIVALENT_MUTANT_TAU", "FINDING_JOIN_TAU", "FUZZ_PRIORITY", "GAS_GROWTH",
     "GAS_GROWTH_TAU", "GAS_RECOVERY", "GAS_SEVERITY", "GAS_SEVERITY_LEVELS",
     "LANE_TAU", "MAX_CANDIDATES", "PARAPHRASE_TAU", "PHASE", "ROUNDING_CREDITS",
     "ROUNDING_TAU", "RUN_MATCH_TAU", "SAME_OBSERVATION", "SAME_PROPERTY_TAU",
