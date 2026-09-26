@@ -42,13 +42,6 @@ from audit_core.models import (
     FindingProposalTask,
     FindingProposalTasks,
 )
-from audit_core.phases.p4_manual_review.manual_findings import (
-    _load,
-    _next_id,
-    _save,
-    _upsert_raw,
-    add_suspicious_site,
-)
 from audit_core.phases.p4_manual_review.jev_support import (
     SourceIndex,
     askable,
@@ -57,6 +50,13 @@ from audit_core.phases.p4_manual_review.jev_support import (
     record_skips,
     stamp,
     tri_state,
+)
+from audit_core.phases.p4_manual_review.manual_findings import (
+    _load,
+    _next_id,
+    _save,
+    _upsert_raw,
+    add_suspicious_site,
 )
 from audit_core.runner import log
 
