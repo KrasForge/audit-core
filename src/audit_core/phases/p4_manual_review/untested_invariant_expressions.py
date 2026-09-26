@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.handshake import (
     reconciliation_note,
@@ -51,6 +52,12 @@ from audit_core.models import (
 )
 from audit_core.phases.p2_threat_modeling.invariant_expressions import (
     expression_defect,
+)
+from audit_core.phases.p4_manual_review.jev_support import (
+    SourceIndex,
+    output_root,
+    record_skips,
+    stamp,
 )
 from audit_core.runner import log
 
@@ -108,11 +115,18 @@ def prepare_untested_invariant_expression_tasks(
     *,
     public_members: list[str] | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Prepare p4 invariant-expression tasks (posture-B *prepare* step).
 
     Deterministic, no LLM call. One task per recorded invariant with no
     expression; one that already carries an expression is counted, not re-asked.
+
+    *repo* turns on the shared 2.30 encodability triage (Jev 4.21) when
+    ``TYPESAFE_API_KEY`` is set: each task carries the encodability class, the
+    contract and its members, and the list is ordered encodable-first. The
+    expression itself stays the agent's. Without the key nothing changes.
+    (#3919)
     """
     rows = _rows(untested)
     members = list(public_members or [])
@@ -162,12 +176,119 @@ def prepare_untested_invariant_expression_tasks(
     result = InvariantExpressionTasks(
         tasks=tasks, taskCount=len(tasks), alreadyEncoded=already,
         schemaHint=dict(_SCHEMA_HINT), notes=note,
-    )
+    ).to_dict()
+    if repo is not None and result["tasks"] and jev.enabled():
+        _triage_tasks(result, rows, repo, output_dir)
     if output_dir is not None:
         out = Path(output_dir) / TASKS_FILE
         out.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
-    return result.to_dict()
+        atomic_write_text(out, json.dumps(result, indent=2) + "\n")
+    return result
+
+
+# ── Jev 4.21: the shared 2.30 encodability triage ───────────────────────────
+#
+# One task per blank expression, in artifact order, with no pre-score: the
+# agent authored a scenario-only property before a one-line predicate and had
+# no hint which was which. Each task is asked the SHARED 2.30 question
+# (`jev_questions.invariant_encodability_request`, the same state shape p2
+# builds), so the class and the contract come from one decision identity
+# across both phases. The model never writes an expression: `apply` reads only
+# the agent's proposals, and a `not-encodable` label never removes a task.
+# (#3919)
+
+#: Confidence the encodability and contract Choices must clear; below it the
+#: task records ``unknown``. The value the p2 producer of this shared answer
+#: reads it at; provisional until measured on bugbench (§2.7). (#3919)
+ENCODABILITY_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+_MAX_CANDIDATE_CONTRACTS = 24
+_ENCODABILITY_ORDER = {"single-contract-predicate": 0, "needs-scenario": 1,
+                       "unknown": 2, "not-encodable": 3}
+
+
+def _contracts(index: SourceIndex) -> dict[str, dict]:
+    """``{contract: {file, functions}}`` in discovery order."""
+    out: dict[str, dict] = {}
+    for r in index.rows():
+        if not r["contract"]:
+            continue
+        c = out.setdefault(r["contract"], {"file": r["file"], "functions": []})
+        if r["kind"] == "function" and r["name"] not in c["functions"]:
+            c["functions"].append(r["name"])
+    return out
+
+
+def _candidates(locus: str, contracts: dict[str, dict]) -> list[dict]:
+    """The contracts an invariant recorded at *locus* may concern. Pure.
+
+    The contracts of the file the lane recorded it in when the locus names
+    one; otherwise the first in-scope contracts, as p2 offers.
+    """
+    file = str(locus or "").split(":", 1)[0].replace("\\", "/")
+    named = [c for c, v in contracts.items()
+             if file and (v["file"] == file or v["file"].endswith("/" + file)
+                          or file.endswith(v["file"]))]
+    pick = named or list(contracts)[:_MAX_CANDIDATE_CONTRACTS]
+    return [{"contract": c, "members": contracts[c].get("functions", [])} for c in pick]
+
+
+def apply_task_triage(task: dict, answers: dict | None, candidates: list[dict]) -> None:
+    """Fold a 2.30 answer onto a p4 task dict. Pure (mutates *task*)."""
+    if not answers:
+        return
+    prov: dict = {}
+    enc = answers.get("encodability")
+    if enc is not None:
+        task["encodability"] = enc.label(ENCODABILITY_CONFIDENCE)
+        prov["encodability"] = stamp(enc, value=task["encodability"], applied=True)
+    con = answers.get("contract")
+    if con is not None:
+        label = con.label(ENCODABILITY_CONFIDENCE)
+        task["contract"] = label
+        task["members"] = next((list(c["members"]) for c in candidates
+                                if c["contract"] == label), [])
+        prov["contract"] = stamp(con, task.get("locus"), value=label, applied=True)
+    if prov:
+        task["jev"] = {**dict(task.get("jev") or {}), **prov}
+
+
+def order_tasks(tasks: list[dict]) -> list[dict]:
+    """Encodable first; the artifact position kept beside it. Pure (stable)."""
+    ranked = sorted(enumerate(tasks), key=lambda pt: _ENCODABILITY_ORDER.get(
+        str(pt[1].get("encodability") or "unknown"), 2))
+    out = []
+    for new, (old, t) in enumerate(ranked):
+        if "jev" in t:
+            t["jev"]["order"] = {"value": new, "heuristicValue": old}
+        out.append(t)
+    return out
+
+
+def _triage_tasks(result: dict, rows: list[dict], repo: Path,
+                  output_dir: Path | None) -> None:
+    """The shell: the shared encodability request per task."""
+    from audit_core.jev_questions import invariant_encodability_request
+
+    contracts = _contracts(SourceIndex(repo))
+    by_id = {str(r.get("id") or ""): r for r in rows}
+    items, cands = [], []
+    for t in result["tasks"]:
+        row = by_id.get(str(t.get("invariantId")), {})
+        cand = _candidates(str(t.get("locus") or ""), contracts)
+        cands.append(cand)
+        items.append(invariant_encodability_request(dict(row), cand))
+    consumers = [f"p4_manual_review/{TASKS_FILE}#tasks[{t.get('invariantId')}]"
+                 for t in result["tasks"]]
+    with jev.session(output_root(output_dir), phase="p4") as js:
+        results = js.ask_many(items, consumers=consumers)
+    skips = []
+    for t, res, cand in zip(result["tasks"], results, cands, strict=True):
+        if res.answers is None:
+            skips.append(res.skippedReason)
+            continue
+        apply_task_triage(t, res.answers, cand)
+    result["tasks"] = order_tasks(result["tasks"])
+    record_skips(result, skips)
 
 
 def _normalise(proposals: object) -> dict[str, dict]:

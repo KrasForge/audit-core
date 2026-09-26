@@ -533,3 +533,110 @@ class TestTheRefutationQueueIsNeverSilentlyEmpty:
         result = build_convergence(rows, function_of=fn, lanes_dispatched=7)
         queued = {e["findingId"] for e in result["refutationQueue"]}
         assert queued == {"F-010", "F-011"}
+
+
+# ── Jev 4.22: mechanism, same bug, action (#3920) ───────────────────────────
+
+import re as _re  # noqa: E402
+
+import pytest  # noqa: E402
+
+from audit_core import jev  # noqa: E402
+
+_SRC = "contract V {\n" + "\n".join(
+    f"  function f{i}(uint256 a) external {{ uint256 x = a; x += 1; }}" for i in range(60)
+) + "\n}\n"
+
+
+def _run(tmp_path, rows, stub=None, name="run"):
+    repo = tmp_path / "repo"
+    if not repo.exists():
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "V.sol").write_text(_SRC)
+    out = tmp_path / name / "p4_manual_review"
+    out.mkdir(parents=True)
+    (out / "findings.json").write_text(json.dumps({"findings": rows}))
+    if stub is None:
+        return run_lane_convergence(out, repo=repo), out
+    with jev.override_transport(stub):
+        return run_lane_convergence(out, repo=repo), out
+
+
+def _stub(*, mech=None, pair=None, action=None):
+    def fn(name, q, state):
+        if _re.fullmatch(r"m\d+", name):
+            k = int(name[1:])
+            label = mech(state["findings"][k]) if mech else None
+            return ({"type": "choice", "choice": label, "confidence": 0.9} if label
+                    else {"type": "choice", "choice": "other", "confidence": 0.2})
+        if _re.fullmatch(r"p\d+_\d+", name):
+            a, b = (int(x) for x in name[1:].split("_"))
+            return pair(state["findings"][a], state["findings"][b]) if pair else 0.5
+        if name.endswith(".action"):
+            return ({"type": "choice", "choice": action, "confidence": 0.9} if action
+                    else {"type": "choice", "choice": "review", "confidence": 0.1})
+        return None
+    return jev.StubTransport(fn)
+
+
+def _f(fid, lane, line, title, sev="Medium"):
+    return {"id": fid, "lane": lane, "line": line, "file": "contracts/V.sol",
+            "title": title, "severity": sev, "status": "proposed"}
+
+
+class TestJevConvergence:
+    def test_no_key_is_byte_identical(self, tmp_path):
+        rows = [_f("F-1", "a", 3, "reentrancy in f1"), _f("F-2", "b", 4, "reentrancy f2")]
+        wired, out = _run(tmp_path, rows, name="wired")
+        out2 = tmp_path / "plain" / "p4_manual_review"
+        out2.mkdir(parents=True)
+        (out2 / "findings.json").write_text(json.dumps({"findings": rows}))
+        base = run_lane_convergence(out2, repo=tmp_path / "repo")
+        assert json.dumps(wired) == json.dumps(base)
+        assert "jev" not in json.dumps(wired)
+        assert not (out.parent / "jev-decisions.json").exists()
+
+    def test_the_same_bug_cited_30_lines_apart_converges(self, tmp_path):
+        rows = [_f("F-1", "accounting", 5, "the fee math loses value"),
+                _f("F-2", "business-logic", 40, "payout short by the fee")]
+        base = build_convergence(rows)
+        assert len(base["clusters"]) == 2
+        res, out = _run(tmp_path, rows, _stub(pair=lambda a, b: 0.95))
+        assert len(res["clusters"]) == 1 and res["clusters"][0]["convergence"] == 2
+        pair = res["clusters"][0]["jev"]["pairs"][0]
+        assert pair["value"] is True and pair["heuristicValue"] is False
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert pair["jevDecisionId"] in ids
+
+    def test_two_bugs_in_one_function_split(self, tmp_path):
+        rows = [_f("F-1", "a", 5, "reentrancy via callback"),
+                _f("F-2", "b", 6, "reentrancy lets the balance go negative")]
+        assert len(build_convergence(rows)["clusters"]) == 1
+        res, _ = _run(tmp_path, rows, _stub(pair=lambda a, b: 0.05))
+        assert len(res["clusters"]) == 2
+
+    def test_mechanism_choice_replaces_the_regex_signature(self, tmp_path):
+        # "receives" once carried `cei`, "permissionless" once `access-control`
+        # (#3611). The model's label lands; the regex signature stays beside it.
+        rows = [_f("F-1", "a", 5, "anyone can call the permissionless setter", "High")]
+        res, _ = _run(tmp_path, rows, _stub(mech=lambda f: "access-control"))
+        c = res["clusters"][0]
+        assert c["mechanisms"] == ["access-control"]
+        rec = c["jev"]["mechanisms"]["F-1"]
+        assert rec["value"] == "access-control" and rec["heuristicValue"] == []
+
+    def test_other_keeps_the_regex_signature(self, tmp_path):
+        rows = [_f("F-1", "a", 5, "reentrancy in f1")]
+        res, _ = _run(tmp_path, rows, _stub())
+        assert res["clusters"][0]["mechanisms"] == ["reentrancy"]
+        assert res["clusters"][0]["jev"]["mechanisms"]["F-1"]["applied"] is False
+
+    @pytest.mark.parametrize("action", ["refute", None])
+    def test_action_choice_lands_on_the_queue_only(self, tmp_path, action):
+        rows = [_f("F-1", "a", 5, "rounding in f1"), _f("F-2", "b", 6, "rounding again")]
+        res, out = _run(tmp_path, rows, _stub(action=action))
+        item = res["queue"][0]
+        assert item["jev"]["action"]["heuristicValue"] == "promote"
+        assert item["action"] == (action or "promote")
+        on_disk = json.loads((out / "findings.json").read_text())["findings"]
+        assert all(r["status"] == "proposed" and "verified" not in r for r in on_disk)

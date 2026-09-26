@@ -3995,7 +3995,12 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # repo + the audit-output root turn on the Jev 4.12 pass (off without
+    # TYPESAFE_API_KEY). (#3904)
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, repo=r, output_dir=o,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+    )
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 
@@ -6303,6 +6308,13 @@ async def prepare_finding_proposals(
         prep, workspace, max_tasks=max_tasks, output_dir=p4,
         # Validate the anchors this step inherits. (#3521)
         scope=_upstream(o, "p0_scoping", "scope.json"),
+        # repo + the upstream facts turn on the Jev 4.18 / 4.19 pre-score and
+        # pre-fill (off without TYPESAFE_API_KEY). (#3916, #3917)
+        repo=r,
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        expected_policies=_upstream(
+            o, "p2_threat_modeling", "expected-policies.json") or None,
     )
     return await _write_and_return(p4 / "finding-proposal-tasks.json", result, ctx)
 
@@ -6338,7 +6350,8 @@ async def apply_finding_proposals(
 
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
-    result = _apply_fp(proposals, output_dir=p4)
+    # repo turns on the Jev 4.20 same-bug match (off without the key). (#3918)
+    result = _apply_fp(proposals, output_dir=p4, repo=r)
     return await _write_and_return(
         p4 / "finding-proposals-applied.json", result, ctx
     )
@@ -6457,6 +6470,8 @@ async def prepare_untested_invariant_expressions(
     target = target_type or str(fingerprint.get("primaryContract") or "")
     result = prepare_untested_invariant_expression_tasks(
         untested, public_members=list(public_members(r, target)), output_dir=p4,
+        # the shared 2.30 encodability triage, off without the key (#3919)
+        repo=r,
     )
     return await _write_and_return(p4 / TASKS_FILE, result, ctx)
 

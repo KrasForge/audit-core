@@ -332,3 +332,125 @@ def test_module_header_does_not_claim_unread_phase2_inputs():
     doc = mod.__doc__ or ""
     assert "threat-model.json" in doc
     assert "does not read" in doc
+
+
+# ── Jev 4.12: hazard / phase / severity from the handler code (#3904) ───────
+
+import pytest  # noqa: E402
+
+from audit_core import jev  # noqa: E402
+
+_GUARDED = """pragma solidity ^0.8.0;
+contract Bridge {
+    mapping(bytes32 => bool) public usedNonces;
+    function lzReceive(bytes32 guid, bytes calldata m) external {
+        require(!usedNonces[guid], "replayed");
+        usedNonces[guid] = true;
+        _credit(m);
+    }
+    function _credit(bytes calldata m) internal {}
+}
+"""
+_UNGUARDED = """pragma solidity ^0.8.0;
+contract Bridge {
+    function lzReceive(bytes32 guid, bytes calldata m) external {
+        _credit(m);
+    }
+    function _credit(bytes calldata m) internal {}
+}
+"""
+
+
+def _bridge(tmp_path, name, src):
+    repo = tmp_path / name
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Bridge.sol").write_text(src)
+    return repo
+
+
+def _reads_code(name, q, state):
+    """A stub that answers from the handler code the state carries."""
+    guarded = "usedNonces" in json.dumps(state)
+    if name.endswith(".hazard"):
+        return {"type": "choice", "choice": "ordering" if guarded else "replay",
+                "confidence": 0.9}
+    if name.endswith(".phase"):
+        return {"type": "choice", "choice": "receive", "confidence": 0.9}
+    return 1 if guarded else 3  # severity rung
+
+
+_BRIDGE_SURFACE = {"asyncBoundaries": [{"pattern": "bridge-message",
+                                        "files": ["src/Bridge.sol"]}]}
+
+
+def test_jev_no_key_is_byte_identical(tmp_path):
+    repo = _bridge(tmp_path, "a", _UNGUARDED)
+    base = run_async_composition_review(_BRIDGE_SURFACE)
+    wired = run_async_composition_review(_BRIDGE_SURFACE, repo=repo,
+                                         output_dir=tmp_path / "out")
+    assert json.dumps(wired) == json.dumps(base)
+    assert not (tmp_path / "out" / jev.DECISIONS_FILE).exists()
+
+
+def test_jev_two_bridges_with_different_replay_code_differ(tmp_path):
+    # The #2441 regression: every bridge target got byte-identical rows because
+    # the classification read the label, not the code.
+    a = _bridge(tmp_path, "a", _GUARDED)
+    b = _bridge(tmp_path, "b", _UNGUARDED)
+    stub = jev.StubTransport(_reads_code)
+    with jev.override_transport(stub):
+        ra = run_async_composition_review(_BRIDGE_SURFACE, repo=a, output_dir=tmp_path / "oa")
+        rb = run_async_composition_review(_BRIDGE_SURFACE, repo=b, output_dir=tmp_path / "ob")
+    ia, ib = ra["items"][0], rb["items"][0]
+    assert ia["hazard"] == "ordering" and ib["hazard"] == "replay"
+    assert ia["severity"] == "medium" and ib["severity"] == "critical"
+    assert ib["lifecyclePhase"] == "receive"
+    # The label's values are kept beside every field.
+    assert ib["jev"]["hazard"]["heuristicValue"] == "reentrancy"
+    assert ib["jev"]["lifecyclePhase"]["heuristicValue"] == "callback"
+    assert ib["jev"]["severity"]["heuristicValue"] == "high"
+    assert "replay" in ib["reviewerPrompt"]
+    # One request per target, carrying every question, over the handler code.
+    assert len(stub.calls) == 2
+    assert "usedNonces" in json.dumps(stub.calls[0]["state"])
+    ids = {d["id"] for d in jev.load_decisions(tmp_path / "ob")}
+    assert ib["jev"]["hazard"]["jevDecisionId"] in ids
+
+
+def test_jev_low_confidence_hazard_keeps_the_heuristic(tmp_path):
+    repo = _bridge(tmp_path, "a", _UNGUARDED)
+    stub = jev.StubTransport(lambda n, q, s: (
+        {"type": "choice", "choice": "replay", "confidence": 0.3}
+        if n.endswith((".hazard", ".phase")) else 2))
+    with jev.override_transport(stub):
+        res = run_async_composition_review(_BRIDGE_SURFACE, repo=repo,
+                                           output_dir=tmp_path / "o")
+    item = res["items"][0]
+    assert item["hazard"] == "reentrancy"
+    assert item["jev"]["hazard"]["applied"] is False
+    assert item["jev"]["hazard"]["value"] == "unknown"
+
+
+def test_jev_transport_failure_records_the_skip(tmp_path):
+    repo = _bridge(tmp_path, "a", _UNGUARDED)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("down")
+
+    base = run_async_composition_review(_BRIDGE_SURFACE)
+    with jev.override_transport(boom):
+        res = run_async_composition_review(_BRIDGE_SURFACE, repo=repo,
+                                           output_dir=tmp_path / "o")
+    assert res["items"] == base["items"]
+    assert "RuntimeError" in res["jevSkippedReasons"][0]
+
+
+@pytest.mark.parametrize("sev,expected", [(0, "low"), (3, "critical")])
+def test_jev_severity_score_feeds_severity(tmp_path, sev, expected):
+    repo = _bridge(tmp_path, "a", _UNGUARDED)
+    with jev.override_transport(jev.StubTransport(
+            lambda n, q, s: sev if n.endswith(".severity") else None)):
+        res = run_async_composition_review(_BRIDGE_SURFACE, repo=repo,
+                                           output_dir=tmp_path / "o")
+    assert res["items"][0]["severity"] == expected
+    assert res["items"][0]["hazard"] == "reentrancy"  # unanswered: untouched

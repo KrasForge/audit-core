@@ -404,3 +404,190 @@ def test_normalise_accepts_lone_suspicious_site_dict():
             "reason": "fee-on-transfer not handled"}
     assert _normalise_proposals(site) == [site]
     assert _normalise_proposals({"kind": "suspicious-site", "lane": "4.3"}) == []
+
+
+# ── Jev 4.18 / 4.19 / 4.20 (#3916, #3917, #3918) ────────────────────────────
+
+import pytest  # noqa: E402
+
+from audit_core import jev  # noqa: E402
+from audit_core.phases.p4_manual_review import lane_briefing_jev as _lbj  # noqa: E402
+
+_VAULT_SRC = """pragma solidity ^0.8.0;
+contract Vault {
+    mapping(address => uint256) public balances;
+    function deposit(uint256 a) external {
+        balances[msg.sender] += a;
+    }
+    function withdraw(uint256 a) external {
+        (bool ok,) = msg.sender.call{value: a}("");
+        require(ok);
+        balances[msg.sender] -= a;
+    }
+}
+"""
+
+
+def _vault_repo(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(_VAULT_SRC)
+    out = tmp_path / "out" / "p4_manual_review"
+    out.mkdir(parents=True)
+    return repo, out
+
+
+_TM = {"riskClusters": [{"name": "reentrancy"}, {"name": "accounting"}]}
+
+
+def _prep_stub(yield_of=None, worth=0.9):
+    def fn(name, q, state):
+        target = state["task"]["target"]
+        if name == "yield":
+            return yield_of(target) if yield_of else 1
+        if name == "worthPass":
+            return worth(target) if callable(worth) else worth
+        if name == "kind":
+            return {"type": "choice", "choice": "finding", "confidence": 0.9}
+        if name == "riskCluster":
+            return {"type": "choice", "choice": "reentrancy", "confidence": 0.9}
+        if name == "attackObjective":
+            return {"type": "choice", "choice": "1", "confidence": 0.9}
+        if name == "severity":
+            return 3
+        if name == "needsPoc":
+            return 0.95
+        return 0.5  # needsFuzz / needsFormal: undecided
+    return jev.StubTransport(fn)
+
+
+class TestJevProposals:
+    def test_no_key_is_byte_identical(self, tmp_path):
+        repo, out = _vault_repo(tmp_path)
+        base = prepare_finding_proposal_tasks(_PREP, _WORKSPACE)
+        wired = prepare_finding_proposal_tasks(
+            _PREP, _WORKSPACE, output_dir=out, repo=repo, threat_model=_TM)
+        assert json.dumps(wired) == json.dumps(base)
+        props = [{"title": "t", "file": "src/Vault.sol", "line": 8, "taskId": "lead-0"}]
+        a = apply_finding_proposals(props, output_dir=out, repo=repo)
+        assert "jev" not in json.dumps(a)
+        assert not (out.parent / "jev-decisions.json").exists()
+
+    def test_4_18_the_score_orders_the_cap(self, tmp_path):
+        repo, out = _vault_repo(tmp_path)
+        base = prepare_finding_proposal_tasks(_PREP, _WORKSPACE, max_tasks=1)
+        assert base["tasks"][0]["kind"] == "lead"  # the priority-0 cell is cut
+        stub = _prep_stub(yield_of=lambda t: 3 if t == "Vault" else 0)
+        with jev.override_transport(stub):
+            res = prepare_finding_proposal_tasks(
+                _PREP, _WORKSPACE, max_tasks=1, output_dir=out, repo=repo)
+        task = res["tasks"][0]
+        assert task["kind"] == "checklist" and task["priority"] == 3
+        assert task["jev"]["priority"]["heuristicValue"] == 0
+        assert "withdraw" in json.dumps(res["tasks"][0]["jevState"]) or task["jevState"]["code"]
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert task["jev"]["priority"]["jevDecisionId"] in ids
+        # One request per task, all carrying the lead's function body.
+        lead_states = [c["state"] for c in stub.calls if c["state"]["task"]["kind"] == "lead"]
+        assert any("balances[msg.sender] -= a" in json.dumps(s) for s in lead_states)
+
+    def test_4_18_a_decided_no_goes_to_the_back(self, tmp_path):
+        repo, out = _vault_repo(tmp_path)
+        stub = _prep_stub(yield_of=lambda t: 3,
+                          worth=lambda t: 0.05 if t == "Vault.withdraw" else 0.9)
+        with jev.override_transport(stub):
+            res = prepare_finding_proposal_tasks(_PREP, _WORKSPACE, output_dir=out, repo=repo)
+        assert res["tasks"][-1]["target"] == "Vault.withdraw"
+        assert res["taskCount"] == 3  # never removed
+
+    def test_4_19_prefills_and_never_clobbers(self, tmp_path):
+        repo, out = _vault_repo(tmp_path)
+        with jev.override_transport(_prep_stub()):
+            res = prepare_finding_proposal_tasks(
+                _PREP, _WORKSPACE, output_dir=out, repo=repo, threat_model=_TM)
+        task = next(t for t in res["tasks"] if t["taskId"] == "lead-0")
+        pf = task["prefill"]
+        assert pf["severity"] == "High" and pf["riskCluster"] == "reentrancy"
+        assert pf["needsPoc"] is True and "needsFuzz" not in pf
+        assert pf["attackObjective"] == 1
+        assert "title" not in pf and "description" not in pf
+        assert task["jev"]["needsFuzz"]["applied"] is False
+        assert "PRE-FILLED" in task["instructions"]
+
+        # Apply: a blank field takes the pre-fill, a supplied one wins.
+        props = [{"title": "reentrancy in withdraw", "file": "src/Vault.sol",
+                  "line": 8, "taskId": "lead-0", "severity": "Low"}]
+        apply_finding_proposals(props, output_dir=out)
+        row = json.loads((out / "findings.json").read_text())["findings"][0]
+        assert row["severity"] == "Low"
+        assert row["riskCluster"] == "reentrancy" and row["needsPoc"] is True
+        assert row["jev"]["riskCluster"]["jevDecisionId"]
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert row["jev"]["riskCluster"]["jevDecisionId"] in ids
+        # Re-run: the auditor edited the cluster; a pre-fill never resets it.
+        data = json.loads((out / "findings.json").read_text())
+        data["findings"][0]["riskCluster"] = "accounting"
+        (out / "findings.json").write_text(json.dumps(data))
+        apply_finding_proposals(props, output_dir=out)
+        row = json.loads((out / "findings.json").read_text())["findings"][0]
+        assert row["riskCluster"] == "accounting"
+
+    def test_4_19_lane_prefill_reads_the_shared_answer(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(_lbj, "shared_lane_facts", lambda: (
+            lambda name, fingerprint=None, expected_policies=None: {"x": 1}))
+        repo, out = _vault_repo(tmp_path)
+
+        base = _prep_stub()
+
+        def fn(name, q, state):
+            if name == "primaryLane":
+                return {"type": "choice", "choice": "reentrancy-composition",
+                        "confidence": 0.9}
+            if "task" not in state:
+                return 0.1  # a lane Noul
+            return base.answer_fn(name, q, state)
+
+        with jev.override_transport(jev.StubTransport(fn)):
+            res = prepare_finding_proposal_tasks(_PREP, _WORKSPACE, output_dir=out, repo=repo)
+        task = next(t for t in res["tasks"] if t["taskId"] == "lead-0")
+        assert task["prefill"]["lane"] == "reentrancy-composition"
+        assert task["jev"]["lane"]["jevDecisionId"]
+
+    @pytest.mark.parametrize("title,p,merged", [
+        ("withdraw re-enters before the balance update", 0.9, True),
+        ("rounding loss in withdraw", 0.1, False),
+    ])
+    def test_4_20_same_bug_pairs(self, tmp_path, title, p, merged):
+        repo, out = _vault_repo(tmp_path)
+        (out / "findings.json").write_text(json.dumps({"findings": [{
+            "id": "F-001", "title": "Reentrancy in withdraw", "file": "src/Vault.sol",
+            "line": 8, "status": "confirmed", "description": "CEI violated"}]}))
+        props = [{"title": title, "file": "src/Vault.sol", "line": 10,
+                  "description": "d"}]
+        stub = jev.StubTransport(lambda n, q, s: p)
+        with jev.override_transport(stub):
+            res = apply_finding_proposals(props, output_dir=out, repo=repo)
+        rows = json.loads((out / "findings.json").read_text())["findings"]
+        assert len(stub.calls) == 1
+        assert "balances[msg.sender] -= a" in json.dumps(stub.calls[0]["state"])
+        if merged:
+            assert len(rows) == 1 and res["addedCount"] == 0
+            skip = res["skipped"][0]
+            assert skip["jev"]["match"]["findingId"] == "F-001"
+            assert skip["jev"]["match"]["heuristicValue"] is None
+            assert rows[0]["status"] == "confirmed"  # never touched
+        else:
+            assert len(rows) == 2 and res["addedCount"] == 1
+
+    def test_4_20_merges_onto_a_proposed_finding_with_provenance(self, tmp_path):
+        repo, out = _vault_repo(tmp_path)
+        (out / "findings.json").write_text(json.dumps({"findings": [{
+            "id": "F-001", "title": "Reentrancy in withdraw", "file": "src/Vault.sol",
+            "line": 8, "status": "proposed"}]}))
+        props = [{"title": "withdraw re-enters", "file": "src/Vault.sol", "line": 10}]
+        with jev.override_transport(jev.StubTransport(lambda n, q, s: 0.9)):
+            apply_finding_proposals(props, output_dir=out, repo=repo)
+        rows = json.loads((out / "findings.json").read_text())["findings"]
+        assert len(rows) == 1 and rows[0]["id"] == "F-001"
+        assert rows[0]["jev"]["match"]["findingId"] == "F-001"
+        assert rows[0]["status"] == "proposed"

@@ -6541,9 +6541,18 @@ def _cmd_finding_proposals_prepare(args: argparse.Namespace) -> None:
         output_dir / "p0_scoping" / "scope.json",
         repo / "scope.json", "scope.json",
     )
+    # repo + the upstream facts turn on the Jev 4.18 / 4.19 pre-score and
+    # pre-fill (off without TYPESAFE_API_KEY). (#3916, #3917)
     result = prepare_finding_proposal_tasks(
         review_prep or {}, review_workspace or {},
         max_tasks=args.max_tasks, output_dir=p4_dir, scope=scope,
+        repo=repo,
+        threat_model=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "threat-model.json"),
+        fingerprint=_read_json_or_none(
+            output_dir / "p1_fingerprinting" / "fingerprint.json"),
+        expected_policies=_read_json_or_none(
+            output_dir / "p2_threat_modeling" / "expected-policies.json"),
     )
     _emit(p4_dir / "finding-proposal-tasks.json", result,
           markdown=getattr(args, "markdown", False))
@@ -6566,7 +6575,8 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     # payload to the phase's own normaliser, which accepts the list, the
     # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
     proposals = _load_required_json(args.proposals, "finding proposals")
-    result = apply_finding_proposals(proposals, output_dir=p4_dir)
+    # repo turns on the Jev 4.20 same-bug match (off without the key). (#3918)
+    result = apply_finding_proposals(proposals, output_dir=p4_dir, repo=repo)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -6640,6 +6650,8 @@ def _cmd_untested_invariant_expressions_prepare(args: argparse.Namespace) -> Non
     result = prepare_untested_invariant_expression_tasks(
         untested or {}, public_members=list(public_members(repo, target)),
         output_dir=p4_dir,
+        # the shared 2.30 encodability triage, off without the key (#3919)
+        repo=repo,
     )
     _emit(p4_dir / TASKS_FILE, result,
           markdown=getattr(args, "markdown", False))
@@ -7637,7 +7649,12 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # repo + the audit-output root turn on the Jev 4.12 pass (off without
+    # TYPESAFE_API_KEY). (#3904)
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, repo=repo, output_dir=output_dir,
+        message_catalog=_read_json_or_none(p2 / "message-catalog.json"),
+    )
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

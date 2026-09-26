@@ -47,6 +47,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.filelock import artifact_lock
 from audit_core.runner import log
@@ -260,7 +261,8 @@ class _Cluster:
     rows: list[_Row] = field(default_factory=list)
     mechanisms: frozenset[str] = frozenset()
 
-    def accepts(self, row: _Row, *, function_of: dict[str, str] | None) -> bool:
+    def accepts(self, row: _Row, *, function_of: dict[str, str] | None,
+                same_bug: dict[frozenset[str], bool | None] | None = None) -> bool:
         """Whether ``row`` is the same bug as this cluster.
 
         Same file, plus either the same resolved function or a line within
@@ -276,9 +278,22 @@ class _Cluster:
         therefore required whenever it can be established, and mere line
         proximity is not enough for a row whose mechanism is unrecognised.
         (#3420)
+
+        *same_bug* holds the decided typed-model "same bug?" verdicts (Jev
+        4.22) by finding-id pair. One decided yes with a member admits the row
+        wherever in the file it sits, which is how the same bug reported 30
+        lines apart converges; a decided no with every member keeps it out
+        however close it is. Undecided or unasked pairs fall through to the
+        window and mechanism rule below. (#3920)
         """
         if row.file != self.file:
             return False
+        if same_bug:
+            verdicts = [same_bug.get(frozenset((row.id, r.id))) for r in self.rows]
+            if any(v is True for v in verdicts):
+                return True
+            if verdicts and all(v is False for v in verdicts):
+                return False
         near = abs(row.line - self.anchor) <= LINE_WINDOW
         same_fn = False
         if function_of is not None:
@@ -304,19 +319,26 @@ class _Cluster:
         self.mechanisms = self.mechanisms | row.mechanisms
 
 
-def _row_of(entry: dict) -> _Row:
+def _row_of(entry: dict, mechanism_of: dict[str, frozenset[str]] | None = None) -> _Row:
+    fid = str(entry.get("id") or "")
+    if mechanism_of is not None and fid in mechanism_of:
+        # The typed-model mechanism (Jev 4.22) replaces the regex signature;
+        # the signature is kept beside it in the artifact. (#3920)
+        mechanisms = mechanism_of[fid]
+    else:
+        mechanisms = mechanism_signature(
+            str(entry.get("title") or ""),
+            str(entry.get("description") or ""),
+            str(entry.get("hypothesis") or ""),
+        )
     return _Row(
-        id=str(entry.get("id") or ""),
+        id=fid,
         lane=str(entry.get("lane") or "").strip(),
         severity=str(entry.get("severity") or ""),
         title=str(entry.get("title") or ""),
         file=_norm_file(str(entry.get("file") or "")),
         line=_as_int(entry.get("line")),
-        mechanisms=mechanism_signature(
-            str(entry.get("title") or ""),
-            str(entry.get("description") or ""),
-            str(entry.get("hypothesis") or ""),
-        ),
+        mechanisms=mechanisms,
     )
 
 
@@ -324,15 +346,18 @@ def cluster_findings(
     findings: list[dict],
     *,
     function_of: dict[str, str] | None = None,
+    mechanism_of: dict[str, frozenset[str]] | None = None,
+    same_bug: dict[frozenset[str], bool | None] | None = None,
 ) -> list[dict]:
     """Cluster recorded findings by locus-and-mechanism. Pure.
 
     ``function_of`` maps finding id → enclosing function name when the caller
     could resolve it from source; without it, locus falls back to file plus line
     neighbourhood. Returns one dict per cluster, ranked by convergence (distinct
-    lanes) then severity.
+    lanes) then severity. ``mechanism_of`` and ``same_bug`` are the typed-model
+    answers (Jev 4.22), ``None`` without the key. (#3920)
     """
-    rows = [_row_of(f) for f in findings if isinstance(f, dict)]
+    rows = [_row_of(f, mechanism_of) for f in findings if isinstance(f, dict)]
     # Group deterministically: file, then line, then id — so the same input
     # always yields the same clusters and the same representative.
     rows.sort(key=lambda r: (r.file, r.line, r.id))
@@ -340,7 +365,7 @@ def cluster_findings(
     clusters: list[_Cluster] = []
     for row in rows:
         for c in clusters:
-            if c.accepts(row, function_of=function_of):
+            if c.accepts(row, function_of=function_of, same_bug=same_bug):
                 c.add(row)
                 break
         else:
@@ -414,6 +439,7 @@ def cluster_findings(
 
 def _single_lane_high_findings(
     findings: list[dict], clusters: list[dict],
+    mechanism_of: dict[str, frozenset[str]] | None = None,
 ) -> list[dict]:
     """Every High/Critical finding only one lane reached, by mechanism. (#3420)
 
@@ -453,7 +479,7 @@ def _single_lane_high_findings(
     mechanism_less_lanes: dict[str, set[str]] = {}
     for c in clusters:
         member_rows = (
-            _row_of(by_id[m])
+            _row_of(by_id[m], mechanism_of)
             for m in (c.get("findingIds") or [])
             if m in by_id
         )
@@ -464,7 +490,7 @@ def _single_lane_high_findings(
     for fid, finding in by_id.items():
         if not fid or _sev_key(str(finding.get("severity") or "")) > 1:
             continue
-        row = _row_of(finding)
+        row = _row_of(finding, mechanism_of)
         cluster = cluster_of.get(fid, {})
         per_mech = cluster.get("mechanismConvergence") or {}
         # The lanes that reached THIS finding's mechanism. With no recognised
@@ -511,14 +537,18 @@ def build_convergence(
     *,
     function_of: dict[str, str] | None = None,
     lanes_dispatched: int = 0,
+    mechanism_of: dict[str, frozenset[str]] | None = None,
+    same_bug: dict[frozenset[str], bool | None] | None = None,
 ) -> dict:
     """The full ``lane-convergence.json`` payload. Pure.
 
     ``lanes_dispatched`` is how many lanes actually ran; without it the
     denominator of "5 of 7" is unknown and the artifact says so rather than
-    implying agreement it cannot measure.
+    implying agreement it cannot measure. ``mechanism_of`` / ``same_bug`` are
+    the typed-model answers (Jev 4.22), ``None`` without the key. (#3920)
     """
-    clusters = cluster_findings(findings, function_of=function_of)
+    clusters = cluster_findings(findings, function_of=function_of,
+                                mechanism_of=mechanism_of, same_bug=same_bug)
     lanes_seen = sorted({
         str(f.get("lane") or "").strip()
         for f in findings
@@ -546,7 +576,7 @@ def build_convergence(
     # `_single_lane_high_findings` for why the cluster-level derivation was a
     # silent false negative. Cluster-level singletons are kept alongside, so a
     # consumer that reads `clusterId` still resolves. (#3420)
-    refutation_queue = _single_lane_high_findings(findings, clusters)
+    refutation_queue = _single_lane_high_findings(findings, clusters, mechanism_of)
     degenerate = [c for c in clusters if c.get("degenerate")]
 
     # Convergence is only a signal when the lanes were independent. One lane, or
@@ -706,11 +736,18 @@ def run_lane_convergence(
     rows = raw.get("findings")
     findings = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
 
+    function_of = resolve_functions(repo, findings)
     result = build_convergence(
         findings,
-        function_of=resolve_functions(repo, findings),
+        function_of=function_of,
         lanes_dispatched=lanes_dispatched,
     )
+    if repo is not None and findings and jev.enabled():
+        # The typed-model mechanism, same-bug and action answers (Jev 4.22).
+        # Off without TYPESAFE_API_KEY. (#3920)
+        result = _model_convergence(
+            findings, result, repo, output_dir, function_of=function_of,
+            lanes_dispatched=lanes_dispatched)
     _log(
         f"{result['summary']['findings']} finding(s) in "
         f"{result['summary']['clusters']} cluster(s); "
@@ -773,3 +810,238 @@ def _annotate_findings(findings_path: Path, result: dict) -> None:
         atomic_write_text(
             findings_path, json.dumps({**raw, "findings": rows}, indent=2) + "\n",
         )
+
+
+# ── Jev 4.22: mechanism, same bug, queue action (typed answers) ─────────────
+#
+# The mechanism axis was a 13-term regex vocabulary that took two rounds of
+# fixes (`cei` matched "receives", `permission` matched "permissionless",
+# #3611) and still decides merges on wording; clustering is greedy over a
+# 25-line window, so unrelated findings in a dense function converge and the
+# same bug cited 30 lines apart does not (#3420, #3689, #3756); and the queue
+# action is a function of lane count and severity. With the model on: a
+# mechanism Choice per finding and a "same bug?" Noul per pair of a file (one
+# request per file, over the write-ups and the functions they cite), then an
+# action Choice per resulting cluster. Each lands in the existing field with
+# the regex / window / rule value beside it. The action is a queue signal: it
+# never touches a finding's status or `verified`. (#3920)
+
+#: P(same bug) at or above which a pair merges, and at or below ``1 - x`` at
+#: which it is kept apart; between them the window rule decides. Pairing
+#: precision / recall to be measured on bugbench's multi-lane bugs at 0.3 /
+#: 0.5 / 0.7 before this is fixed (docs/jev-integration.md §2.7). (#3920)
+PAIR_THRESHOLD = 0.7
+
+#: Confidence the mechanism and action Choices must clear; below it the regex
+#: signature / the rule's action stands. Provisional (§2.7). (#3920)
+MECHANISM_CONFIDENCE = 0.6
+ACTION_CONFIDENCE = 0.6
+
+#: Pairs asked per file. A file with more findings than this allows keeps the
+#: window rule for the pairs past the cap, nearest pairs first.
+_MAX_PAIRS_PER_FILE = 300
+#: Characters of each write-up the state carries.
+_TEXT_CHARS = 1200
+#: Function-body characters one file's request carries.
+_BODY_BUDGET = 40_000
+
+ACTIONS: dict[str, str] = {
+    "promote": "independent lanes corroborate the same bug: take it to PoC",
+    "review": "plausible but not corroborated: a reviewer should look again",
+    "refute": "the shape of a false positive: send it to the refutation lane first",
+}
+
+
+def _mechanism_choice() -> dict[str, str]:
+    out = {m: ", ".join(forms[:4]) for m, forms in MECHANISM_VOCAB.items()}
+    out["other"] = "none of the listed mechanisms"
+    return out
+
+
+def convergence_requests(findings: list[dict], repo: Path | None) -> list[dict]:
+    """One request per file: every finding's mechanism and every pair's "same bug?"."""
+    from audit_core.jev_state import function_state
+
+    by_file: dict[str, list[dict]] = {}
+    for f in findings:
+        if isinstance(f, dict) and str(f.get("id") or ""):
+            by_file.setdefault(_norm_file(str(f.get("file") or "")), []).append(f)
+    mech_q = _mechanism_choice()
+    out = []
+    for file, rows in sorted(by_file.items()):
+        rows = sorted(rows, key=lambda r: (_as_int(r.get("line")), str(r.get("id"))))
+        bodies: dict[str, str] = {}
+        budget = _BODY_BUDGET
+        if repo is not None:
+            for r in rows:
+                path = _source_path(Path(repo), str(r.get("file") or ""))
+                line = _as_int(r.get("line"))
+                if path is None or line <= 0:
+                    continue
+                st = function_state(None, path, line)
+                name = str(st.get("name") or "")
+                if name and name not in bodies and not st.get("skippedReason"):
+                    body = str(st.get("function") or "")
+                    if len(body) <= budget:
+                        bodies[name] = body
+                        budget -= len(body)
+        qs: dict = {}
+        cons: dict[str, str] = {}
+        names: dict[str, tuple] = {}
+        where = "p4_manual_review/lane-convergence.json#clusters"
+        for k, r in enumerate(rows):
+            qs[f"m{k}"] = jev.Choice(
+                f"Which mechanism (what goes wrong) does finding F{k} describe? "
+                f"Judge the bug, not the words: 'permissionless' is the ABSENCE of "
+                f"access control, and a word that merely contains a term is not it.",
+                mech_q)
+            cons[f"m{k}"] = f"{where}[*].jev.mechanisms.{r.get('id')}"
+            names[f"m{k}"] = ("mech", str(r.get("id")))
+        pairs = [(a, b) for a in range(len(rows)) for b in range(a + 1, len(rows))]
+        pairs.sort(key=lambda ab: abs(_as_int(rows[ab[0]].get("line"))
+                                      - _as_int(rows[ab[1]].get("line"))))
+        for a, b in pairs[:_MAX_PAIRS_PER_FILE]:
+            qs[f"p{a}_{b}"] = jev.Noul(
+                f"Do findings F{a} and F{b} report the same bug: one root cause that "
+                f"one fix closes? Two separately fixable bugs in one function are "
+                f"NOT the same bug; one bug cited at two lines of its path is.")
+            cons[f"p{a}_{b}"] = f"{where}[*].jev.pairs"
+            names[f"p{a}_{b}"] = ("pair", str(rows[a].get("id")), str(rows[b].get("id")))
+        state = {
+            "file": file,
+            "functions": bodies,
+            "findings": [{
+                "id": f"F{k}", "lane": r.get("lane"), "severity": r.get("severity"),
+                "line": r.get("line"),
+                **{t: str(r.get(t) or "")[:_TEXT_CHARS]
+                   for t in ("title", "description", "hypothesis")},
+            } for k, r in enumerate(rows)],
+        }
+        out.append({"state": state, "questions": qs, "consumers": cons, "names": names})
+    return out
+
+
+def fold_convergence(reqs: list[dict], results: list) -> tuple[dict, dict, dict, dict, list[str]]:
+    """``(mechanism_of, same_bug, mech_prov, pair_prov, skips)``. Pure."""
+    mechanism_of: dict[str, frozenset[str]] = {}
+    same_bug: dict[frozenset[str], bool | None] = {}
+    mech_prov: dict[str, dict] = {}
+    pair_prov: dict[frozenset[str], dict] = {}
+    skips: list[str] = []
+    for req, res in zip(reqs, results, strict=True):
+        if res.answers is None:
+            skips.append(res.skippedReason)
+            continue
+        for short, meta in req["names"].items():
+            a = res.answers.get(short)
+            if a is None:
+                continue
+            if meta[0] == "mech":
+                label = a.label(MECHANISM_CONFIDENCE)
+                applied = label not in ("unknown", "other")
+                if applied:
+                    mechanism_of[meta[1]] = frozenset({label})
+                mech_prov[meta[1]] = {**a.provenance(), "value": label, "applied": applied}
+            else:
+                p = float(a.value)
+                decided = True if p >= PAIR_THRESHOLD else False if p <= 1 - PAIR_THRESHOLD else None
+                key = frozenset((meta[1], meta[2]))
+                same_bug[key] = decided
+                pair_prov[key] = {**a.provenance(), "value": decided,
+                                  "applied": decided is not None}
+    return mechanism_of, same_bug, mech_prov, pair_prov, skips
+
+
+def annotate_model_convergence(result: dict, heuristic: dict, findings: list[dict],
+                               mech_prov: dict, pair_prov: dict) -> None:
+    """Put the regex / window values beside each model answer. Pure (mutates)."""
+    by_id = {str(f.get("id") or ""): f for f in findings if isinstance(f, dict)}
+    h_cluster = {fid: c["clusterId"] for c in heuristic["clusters"] for fid in c["findingIds"]}
+    for c in result["clusters"]:
+        ids = list(c["findingIds"])
+        mechs = {}
+        for fid in ids:
+            if fid in mech_prov and fid in by_id:
+                f = by_id[fid]
+                sig = sorted(mechanism_signature(str(f.get("title") or ""),
+                                                 str(f.get("description") or ""),
+                                                 str(f.get("hypothesis") or "")))
+                mechs[fid] = {**mech_prov[fid], "heuristicValue": sig}
+        pairs = []
+        for key, prov in pair_prov.items():
+            a, b = sorted(key)
+            if a in ids or b in ids:
+                together = h_cluster.get(a) is not None and h_cluster.get(a) == h_cluster.get(b)
+                pairs.append({"findingIds": [a, b], **prov, "heuristicValue": together})
+        pairs.sort(key=lambda p: p["findingIds"])
+        jev_rec: dict = {}
+        if mechs:
+            jev_rec["mechanisms"] = mechs
+        if pairs:
+            jev_rec["pairs"] = pairs
+        if jev_rec:
+            c["jev"] = jev_rec
+
+
+def action_request(result: dict, findings: list[dict]) -> tuple[dict, dict, dict]:
+    """``(state, questions, consumers)``: one action Choice per cluster, one request."""
+
+    by_id = {str(f.get("id") or ""): f for f in findings if isinstance(f, dict)}
+    state = {"clusters": [{
+        "clusterId": c["clusterId"], "file": c["file"], "lineSpan": c["lineSpan"],
+        "convergence": c["convergence"], "foundByLanes": c["foundByLanes"],
+        "topSeverity": c["topSeverity"], "degenerate": c.get("degenerate"),
+        "members": [{"id": fid, "lane": by_id.get(fid, {}).get("lane"),
+                     "severity": by_id.get(fid, {}).get("severity"),
+                     "title": str(by_id.get(fid, {}).get("title") or "")[:200],
+                     "description": str(by_id.get(fid, {}).get("description") or "")[:400]}
+                    for fid in c["findingIds"][:8]],
+    } for c in result["clusters"]]}
+    qs = {f"{c['clusterId']}.action": jev.Choice(
+        f"What should the review queue do next with cluster {c['clusterId']}?", ACTIONS)
+        for c in result["clusters"]}
+    cons = {f"{c['clusterId']}.action":
+            f"p4_manual_review/lane-convergence.json#queue[{c['clusterId']}].action"
+            for c in result["clusters"]}
+    return state, qs, cons
+
+
+def apply_actions(result: dict, answers: dict | None) -> None:
+    """Fold the action Choices onto the queue. Pure. Never a status or `verified`."""
+    if not answers:
+        return
+    for item in result["queue"]:
+        a = answers.get(f"{item['clusterId']}.action")
+        if a is None:
+            continue
+        label = a.label(ACTION_CONFIDENCE)
+        applied = label in ACTIONS
+        item["jev"] = {"action": {**a.provenance(), "value": label, "applied": applied,
+                                  "heuristicValue": item["action"]}}
+        if applied:
+            item["action"] = label
+
+
+def _model_convergence(findings: list[dict], heuristic: dict, repo: Path,
+                       output_dir: Path, *, function_of: dict[str, str],
+                       lanes_dispatched: int) -> dict:
+    """The shell: pairs and mechanisms per file, then the cluster actions."""
+    from audit_core.phases.p4_manual_review.jev_support import output_root, record_skips
+
+    reqs = convergence_requests(findings, repo)
+    with jev.session(output_root(output_dir), phase="p4") as js:
+        results = js.ask_many([(r["state"], r["questions"]) for r in reqs],
+                              consumers=[r["consumers"] for r in reqs])
+        mechanism_of, same_bug, mech_prov, pair_prov, skips = fold_convergence(reqs, results)
+        result = build_convergence(
+            findings, function_of=function_of, lanes_dispatched=lanes_dispatched,
+            mechanism_of=mechanism_of or None, same_bug=same_bug or None)
+        annotate_model_convergence(result, heuristic, findings, mech_prov, pair_prov)
+        if result["clusters"]:
+            state, qs, cons = action_request(result, findings)
+            res = js.ask(state, qs, consumers=cons)
+            if res.answers is None:
+                skips.append(res.skippedReason)
+            apply_actions(result, res.answers)
+    record_skips(result, skips)
+    return result

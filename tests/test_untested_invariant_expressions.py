@@ -234,3 +234,83 @@ def test_both_prepare_steps_demand_a_cast_for_a_cross_contract_receiver():
     assert "CAST A CROSS-CONTRACT RECEIVER" in P2
     for text in (P2, P4):
         assert "cast" in text.lower()
+
+
+# ── Jev 4.21: the shared 2.30 encodability triage (#3919) ───────────────────
+
+_VAULT = """pragma solidity ^0.8.0;
+contract Vault {
+    uint256 public totalAssets;
+    function deposit(uint256 a) external { totalAssets += a; }
+}
+"""
+_UNTESTED = {"invariants": [
+    {"id": "UI-001", "description": "every claim emits one event", "source": "src/Vault.sol:4"},
+    {"id": "UI-002", "description": "totalAssets never decreases on deposit",
+     "source": "src/Vault.sol:4"},
+]}
+
+
+def _vault(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "Vault.sol").write_text(_VAULT)
+    p4 = tmp_path / "out" / "p4_manual_review"
+    p4.mkdir(parents=True)
+    return repo, p4
+
+
+def _stub():
+    from audit_core import jev
+
+    def fn(name, q, state):
+        desc = state["invariant"].get("description", "")
+        if name == "encodability":
+            return {"type": "choice", "confidence": 0.9, "choice":
+                    "not-encodable" if "event" in desc else "single-contract-predicate"}
+        return {"type": "choice", "choice": "Vault", "confidence": 0.9}
+    return jev.StubTransport(fn)
+
+
+class TestJevEncodability:
+    def test_no_key_is_byte_identical(self, tmp_path: Path):
+        repo, p4 = _vault(tmp_path)
+        base = prepare_untested_invariant_expression_tasks(_UNTESTED)
+        wired = prepare_untested_invariant_expression_tasks(
+            _UNTESTED, output_dir=p4, repo=repo)
+        assert json.dumps(wired) == json.dumps(base)
+        assert not (p4.parent / "jev-decisions.json").exists()
+
+    def test_tasks_carry_the_shared_answer_and_are_ordered_by_it(self, tmp_path: Path):
+        from audit_core import jev
+        from audit_core.jev_questions import ENCODABILITY
+
+        repo, p4 = _vault(tmp_path)
+        stub = _stub()
+        with jev.override_transport(stub):
+            res = prepare_untested_invariant_expression_tasks(
+                _UNTESTED, output_dir=p4, repo=repo)
+        first, second = res["tasks"]
+        assert first["invariantId"] == "UI-002"
+        assert first["encodability"] == "single-contract-predicate"
+        assert first["contract"] == "Vault" and "deposit" in first["members"]
+        assert first["jev"]["order"] == {"value": 0, "heuristicValue": 1}
+        assert second["encodability"] == "not-encodable"  # kept, never removed
+        ids = {d["id"] for d in jev.load_decisions(p4.parent)}
+        assert first["jev"]["encodability"]["jevDecisionId"] in ids
+        assert first["jev"]["encodability"]["jevConfidence"] == 0.9
+        # The shared question, verbatim: one decision identity with p2 (2.30).
+        assert stub.calls[0]["questions"]["encodability"] == ENCODABILITY.wire()
+        assert "expression" not in first or not first.get("expression")
+
+    def test_apply_never_reads_a_model_value_into_expression(self, tmp_path: Path):
+        from audit_core import jev
+
+        repo, p4 = _vault(tmp_path)
+        (p4 / "untested-invariants.json").write_text(json.dumps(_UNTESTED))
+        with jev.override_transport(_stub()):
+            prepare_untested_invariant_expression_tasks(_UNTESTED, output_dir=p4, repo=repo)
+        apply_untested_invariant_expressions(p4, {"UI-001": {"notes": "event oracle"}})
+        rows = {r["id"]: r for r in _read(p4)["invariants"]}
+        assert not rows["UI-001"].get("expression")
+        assert not rows["UI-002"].get("expression")

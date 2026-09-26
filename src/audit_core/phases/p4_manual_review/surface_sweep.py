@@ -23,12 +23,21 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
+from audit_core import jev
+from audit_core.jev import Choice, Noul, Score
+from audit_core.jev_state import match_brace
 from audit_core.models import EntrypointSweep, SurfaceConsequence, SurfaceSweep
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+from audit_core.phases.p4_manual_review.jev_support import (
+    land,
+    output_root,
+    record_skips,
+    stamp,
+    tri_state,
+)
 from audit_core.runner import log
-from audit_core.jev_state import match_brace
 
 PHASE = "4-surface-sweep"
 
@@ -464,6 +473,10 @@ def run_surface_sweep(
         _log(scope_note)
 
     entrypoints: list[EntrypointSweep] = []
+    # What the Jev pass needs per entrypoint (the stripped file text, the
+    # function and its same-file callees), keyed by the row's identity. Only
+    # read when the model is on. (#3907)
+    aux: dict[tuple[str, str, int], tuple[str, _Func, dict[str, _Func]]] = {}
     considered = 0
     for path, raw in sources or ():
         if not isinstance(raw, str):
@@ -531,6 +544,7 @@ def run_surface_sweep(
                 consequences=guards + cons,
                 multiConsequence=len({c.kind for c in sinks}) > 1,
             ))
+            aux[(path, fn.name, entrypoints[-1].line)] = (text, fn, internal_bodies)
 
     # Rank: attacker-controlled multi-consequence entrypoints first — those are
     # where a flagship finding most likely left a second consequence unreviewed.
@@ -564,12 +578,257 @@ def run_surface_sweep(
         multiConsequenceCount=multi,
         entrypoints=entrypoints,
         notes=note,
-    )
+    ).to_dict()
+    if output_dir is not None and result["entrypoints"] and jev.enabled():
+        _ask_model(result, aux, output_dir)
     if output_dir is not None:
         out = output_dir / "surface-sweep.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    return result.to_dict()
+        out.write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+# ── Jev 4.13 / 4.14: labels and rank from the entrypoint body ───────────────
+#
+# Every label above is a regex over names: a state write counts as critical
+# only when the variable is NAMED like owner / fee / balance, so
+# `lastCheckpoint = x` in a function that gates withdrawals on it was never a
+# consequence at all; access checks are a pattern list that took three rounds
+# of fixes (#2459, #2460, #2482) and still reads any unrecognised guard as
+# "attacker-controlled"; and the rank is four buckets with no order inside one.
+# With the model on, one request per file asks, per entrypoint: privileged and
+# attacker-controlled (Nouls), the sink kind of every consequence statement (a
+# Choice over the seven kinds), whether each state write the name regex did NOT
+# flag is security-critical (a Noul), and one Score that orders the sweep. Every
+# answer lands in the existing field with the regex value beside it as
+# `heuristicValue`; a label flips only at the bench threshold. (#3907, #3908)
+
+#: P(label) at or above which a model Noul flips a regex boolean (and at or
+#: below ``1 - x`` flips it the other way); between them the regex stands. Also
+#: the bar a neutrally named write must clear to become a `state-write`
+#: consequence. A provisional default until measured on bugbench's
+#: access-control bugs at 0.3 / 0.5 / 0.7 (docs/jev-integration.md §2.7). (#3907)
+SWEEP_LABEL_THRESHOLD = 0.7
+
+#: Confidence the sink-kind Choice must clear to relabel a consequence.
+#: Provisional until measured on bugbench (§2.7). (#3907)
+SINK_KIND_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+
+#: The seven consequence kinds the sweep emits.
+SINK_KINDS: dict[str, str] = {
+    "delegatecall": "executes external code in this contract's context",
+    "selfdestruct": "can destroy the contract",
+    "value-transfer": "moves tokens or ETH",
+    "mint-burn": "changes token supply or balances by minting or burning",
+    "external-call": "hands control to another contract",
+    "state-write": "writes security-critical state (authority, accounting, pricing, pause, nonce, implementation)",
+    _GUARD_KIND: "an access check that gates what follows it",
+}
+
+#: The ordering Score, lowest rung first. A bucket maps onto the same scale
+#: (``_BUCKET_LEVEL``), so an entrypoint the model did not score still sorts
+#: among the scored ones instead of falling to the bottom.
+RANK_LEVELS: tuple[str, ...] = (
+    "peripheral: little value or privilege reachable",
+    "limited: some state reachable, bounded impact",
+    "significant: value or privileged state reachable",
+    "critical: an unprivileged caller reaches value or authority",
+)
+
+#: Same-file callee bodies carried per entrypoint.
+_MAX_CALLEES = 6
+
+#: An assignment's target: `x = …`, `x[k] = …`, `x.f = …`, `x += …`.
+_ASSIGN_RE = re.compile(
+    r"(?<![.\w])(\w+)\s*(?:\[[^\]]*\]\s*)*(?:\.\s*\w+\s*)*"
+    r"(?:=(?!=)|\+=|-=|\*=|/=|\|=|&=)")
+
+
+def _state_var_names(text: str, pos: int) -> frozenset[str]:
+    """The state variables of the contract enclosing *pos*."""
+    from audit_core.jev_state import contract_context
+
+    names = set()
+    for decl in contract_context(text, pos).get("stateDeclarations") or []:
+        head = str(decl).split("=", 1)[0]
+        toks = re.findall(r"\w+", head)
+        if toks:
+            names.add(toks[-1])
+    return frozenset(names)
+
+
+def _callee_sources(fn: _Func, bodies: dict[str, _Func]) -> list[dict]:
+    """The same-file callee bodies *fn* dispatches to, to ``_CALLEE_DEPTH``."""
+    out: list[dict] = []
+    seen = {fn.name}
+    frontier = [(fn, 0)]
+    while frontier and len(out) < _MAX_CALLEES:
+        current, level = frontier.pop(0)
+        if level >= _CALLEE_DEPTH:
+            continue
+        for m in _INTERNAL_CALL_RE.finditer(current.body):
+            callee = bodies.get(m.group(1))
+            if callee is None or callee.name in seen or len(out) >= _MAX_CALLEES:
+                continue
+            seen.add(callee.name)
+            out.append({"name": callee.name, "source": callee.body})
+            frontier.append((callee, level + 1))
+    return out
+
+
+def _candidate_writes(text: str, fn: _Func, entry: dict) -> list[dict]:
+    """State writes in *fn* that the name regex did NOT flag as critical."""
+    state_vars = _state_var_names(text, fn.decl_pos)
+    flagged = {int(c.get("line") or 0) for c in entry.get("consequences") or []
+               if c.get("kind") == "state-write"}
+    base = _line_of(text, fn.brace_pos)
+    out, seen = [], set()
+    for m in _ASSIGN_RE.finditer(fn.body):
+        name = m.group(1)
+        line = base + fn.body.count("\n", 0, m.start())
+        if name not in state_vars or line in flagged or (name, line) in seen:
+            continue
+        seen.add((name, line))
+        stmt = fn.body[m.start():].split(";", 1)[0].strip()
+        out.append({"variable": name, "line": line, "statement": stmt[:120]})
+    return out
+
+
+def _eid(e: dict) -> str:
+    return f"{e.get('file', '')}:{e.get('function', '')}:{e.get('line', 0)}"
+
+
+def sweep_request(path: str, rows: list[tuple[dict, str, _Func, dict[str, _Func]]]
+                  ) -> tuple[dict, dict[str, jev.Question], dict[str, str], dict[str, list[dict]]]:
+    """``(state, questions, consumers, writes)`` for every entrypoint of one file.
+
+    *writes* maps each entrypoint key to its candidate critical writes, so the
+    answers can be folded back without re-deriving them.
+    """
+    eps_state, qs, cons, writes = [], {}, {}, {}
+    where = "p4_manual_review/surface-sweep.json#entrypoints"
+    for k, (entry, text, fn, bodies) in enumerate(rows):
+        key = f"E{k}"
+        eid = _eid(entry)
+        cands = _candidate_writes(text, fn, entry)
+        writes[key] = cands
+        eps_state.append({
+            "id": key,
+            "contract": entry.get("contract"),
+            "function": entry.get("function"),
+            "line": entry.get("line"),
+            "source": text[fn.decl_pos:fn.brace_pos] + fn.body,
+            "callees": _callee_sources(fn, bodies),
+            "consequenceStatements": [
+                {"id": f"c{j}", "line": c.get("line"), "statement": c.get("snippet")}
+                for j, c in enumerate(entry.get("consequences") or [])
+            ],
+            "otherStateWrites": [
+                {"id": f"w{j}", "line": w["line"], "statement": w["statement"]}
+                for j, w in enumerate(cands)
+            ],
+        })
+        qs[f"{key}.privileged"] = Noul(
+            f"Is entrypoint {key} ({entry.get('function')}) privileged: can only an "
+            f"owner, admin, role holder or other specific authority call it? A "
+            f"per-record check (the caller must own the record it touches) and a "
+            f"pause or reentrancy guard do NOT make it privileged.")
+        qs[f"{key}.attackerControlled"] = Noul(
+            f"Can an arbitrary caller of entrypoint {key} choose a value that reaches "
+            f"one of its consequences (a receiver, an amount, a call target, calldata)?")
+        qs[f"{key}.rank"] = Score(
+            f"How much value or privilege does entrypoint {key} expose to an "
+            f"unprivileged caller, through every consequence it reaches?", RANK_LEVELS)
+        cons[f"{key}.privileged"] = f"{where}[{eid}].privileged"
+        cons[f"{key}.attackerControlled"] = f"{where}[{eid}].attackerControlled"
+        cons[f"{key}.rank"] = f"{where}[{eid}].rank"
+        for j, _c in enumerate(entry.get("consequences") or []):
+            qs[f"{key}.c{j}.kind"] = Choice(
+                f"Which kind of consequence is statement c{j} of entrypoint {key}?",
+                SINK_KINDS)
+            cons[f"{key}.c{j}.kind"] = f"{where}[{eid}].consequences[{j}].kind"
+        for j, w in enumerate(cands):
+            qs[f"{key}.w{j}.critical"] = Noul(
+                f"Is the write to `{w['variable']}` in statement w{j} of entrypoint "
+                f"{key} security-critical: does other code rely on it for "
+                f"authority, accounting, pricing, pausing, replay protection or "
+                f"which implementation runs?")
+            cons[f"{key}.w{j}.critical"] = f"{where}[{eid}].consequences"
+    return {"file": path, "entrypoints": eps_state}, qs, cons, writes
+
+
+def _bucket(e: dict) -> int:
+    return _rank(e)
+
+
+def apply_sweep_answers(entry: dict, key: str, answers: dict | None,
+                        writes: list[dict]) -> None:
+    """Fold one entrypoint's 4.13 / 4.14 answers onto its row. Pure (mutates)."""
+    if not answers:
+        return
+    bucket = _bucket(entry)
+    for name in ("privileged", "attackerControlled"):
+        ans = answers.get(f"{key}.{name}")
+        if ans is None:
+            continue
+        decided = tri_state(ans, SWEEP_LABEL_THRESHOLD)
+        land(entry, name, ans, entry.get(name) if decided is None else decided,
+             applied=decided is not None)
+    cons = [c for c in entry.get("consequences") or [] if isinstance(c, dict)]
+    for j, c in enumerate(cons):
+        ans = answers.get(f"{key}.c{j}.kind")
+        if ans is None:
+            continue
+        label = ans.label(SINK_KIND_CONFIDENCE)
+        land(c, "kind", ans, label, applied=label != "unknown")
+    for j, w in enumerate(writes):
+        ans = answers.get(f"{key}.w{j}.critical")
+        if ans is None or not ans.holds(SWEEP_LABEL_THRESHOLD):
+            continue
+        # A consequence the regex never emitted: its heuristic value is "absent".
+        cons.append({
+            "kind": "state-write", "line": w["line"], "snippet": w["statement"][:60],
+            "note": f"writes security-critical state '{w['variable']}' (typed-model label)",
+            "jev": {"kind": stamp(ans, None, value="state-write", applied=True)},
+        })
+    cons.sort(key=lambda c: int(c.get("line") or 0))
+    entry["consequences"] = cons
+    multi = len({c.get("kind") for c in cons if c.get("kind") != _GUARD_KIND}) > 1
+    if multi != entry.get("multiConsequence"):
+        entry.setdefault("jev", {})["multiConsequence"] = {
+            "heuristicValue": entry.get("multiConsequence"), "value": multi,
+            "applied": True, "derivedFrom": "consequences[].kind"}
+        entry["multiConsequence"] = multi
+    rank = answers.get(f"{key}.rank")
+    if rank is not None:
+        land(entry, "rank", rank, rank.level(), applied=True, heuristic=bucket)
+
+
+def _ask_model(result: dict, aux: dict, output_dir: Path) -> None:
+    """The shell: one request per file, carrying every entrypoint's questions."""
+    by_file: dict[str, list] = {}
+    for e in result["entrypoints"]:
+        a = aux.get((e.get("file"), e.get("function"), e.get("line")))
+        if a is not None:
+            by_file.setdefault(str(e.get("file")), []).append((e, *a))
+    items, meta = [], []
+    for path, rows in by_file.items():
+        state, qs, cons, writes = sweep_request(path, rows)
+        items.append((state, qs))
+        meta.append((rows, cons, writes))
+    with jev.session(output_root(output_dir), phase="p4") as js:
+        results = js.ask_many(items, consumers=[m[1] for m in meta])
+    skips = []
+    for (rows, _cons, writes), res in zip(meta, results, strict=True):
+        if res.answers is None:
+            skips.append(res.skippedReason)
+            continue
+        for k, row in enumerate(rows):
+            apply_sweep_answers(row[0], f"E{k}", res.answers, writes[f"E{k}"])
+    result["entrypoints"].sort(key=_order_key)
+    result["multiConsequenceCount"] = sum(
+        1 for e in result["entrypoints"] if e.get("multiConsequence"))
+    record_skips(result, skips)
 
 
 # ── Markdown view ────────────────────────────────────────────────────────────
@@ -620,6 +879,24 @@ def _rank(e: dict) -> int:
     return 2 if e.get("attackerControlled") else 3
 
 
+#: A bucket's place on the :data:`RANK_LEVELS` scale (bucket 0 is the top rung).
+_BUCKET_LEVEL = {0: 3, 1: 2, 2: 1, 3: 0}
+
+
+def _order_key(e: dict) -> tuple[int, int]:
+    """Sort key for the sweep: the Jev ``rank`` Score first, then the bucket.
+
+    An entrypoint the model scored sorts by its Score; one it did not (no key,
+    or a file over the state cap) sorts by its bucket mapped onto the same
+    scale. With no Score anywhere the key reduces to the bucket order, so a
+    no-key run sorts exactly as :func:`_rank` always did. (#3908)
+    """
+    b = _rank(e)
+    r = e.get("rank")
+    level = int(r) if isinstance(r, (int, float)) and not isinstance(r, bool) else _BUCKET_LEVEL[b]
+    return (-level, b)
+
+
 def render_markdown(d: dict) -> str:
     """Markdown for ``surface-sweep.json`` — the review-completeness map.
 
@@ -632,7 +909,7 @@ def render_markdown(d: dict) -> str:
     """
     d = d or {}
     eps = [e for e in (d.get("entrypoints") or []) if isinstance(e, dict)]
-    eps.sort(key=_rank)
+    eps.sort(key=_order_key)
     parts: list[str] = ["# Surface Sweep: Entrypoint Consequences\n"]
     parts.append(
         f"**Entrypoints:** {d.get('entrypointCount', len(eps))} | "

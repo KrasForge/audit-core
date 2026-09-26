@@ -363,3 +363,179 @@ class TestTheMissingSamePhaseFeedsAreNamed:
         assert "surface-sweep" in note
         assert "surface-sweep" not in out["coverageLimitation"]
         assert "lifecycle-review" in out["coverageLimitation"]
+
+
+# ── Jev 4.15 / 4.16 / 4.17 (#3910, #3912, #3914) ────────────────────────────
+
+import re as _re  # noqa: E402
+
+import pytest  # noqa: E402
+
+from audit_core import jev  # noqa: E402
+from audit_core.phases.p4_manual_review import lane_briefing_jev as lbj  # noqa: E402
+
+CALLS = """
+contract Hub {
+  address public handler;
+  address public pool;
+  function setHandler(address h) external { handler = h; }
+  function route(uint256 a) external { IHelper(handler).go(a); }
+  function stake(uint256 a) external { IPool(pool).deposit(a); }
+  function fulfill(address callTo, uint256 a) external { IHelper(callTo).addFunds(a); }
+}
+"""
+
+
+def _repo(tmp_path: Path, src: str = CALLS) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    (repo / "contracts").mkdir(parents=True)
+    (repo / TM).write_text(src)
+    return repo, tmp_path / "out" / "p4_manual_review"
+
+
+def _line(src: str, needle: str) -> int:
+    return next(i for i, ln in enumerate(src.splitlines(), 1) if needle in ln)
+
+
+def _fake_lane_facts(name, *, fingerprint=None, expected_policies=None):
+    return {"ercs": [], "accountAbstractionSurface": False, "bridgeSurface": False,
+            "policyTarget": False}
+
+
+def _answers(*, fact=None, primary=None, read=None, worth=0.5):
+    """A stub dispatching on the question name each pass uses."""
+
+    def fn(name, q, state):
+        if _re.fullmatch(r"f\d+", name):
+            return fact(q["instructions"]) if fact else 0.9
+        if name == "primaryLane":
+            label = primary(state) if primary else None
+            return ({"type": "choice", "choice": label, "confidence": 0.9}
+                    if label else {"type": "choice", "choice": "business-logic",
+                                   "confidence": 0.1})
+        if name.endswith(".readFirst"):
+            return read(state, name) if read else 0
+        if name.endswith(".worthPass"):
+            return worth
+        return 0.1  # a lane Noul
+    return fn
+
+
+class TestJevLaneBriefing:
+    def test_no_key_is_byte_identical(self, tmp_path: Path) -> None:
+        repo, out = _repo(tmp_path, CONNEXT)
+        base = run_lane_briefing(repo)
+        wired = run_lane_briefing(repo, output_dir=out)
+        assert json.dumps(wired) == json.dumps(base)
+        assert '"jev' not in json.dumps(wired)
+        assert not (out.parent / "jev-decisions.json").exists()
+
+    def test_4_15_facts_follow_the_model_with_the_hint_verdict_beside(
+            self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(lbj, "shared_lane_facts", lambda: None)
+        repo, out = _repo(tmp_path)
+        base = {f.subject for f in extract_structural_facts([(TM, CALLS)])
+                if f.kind == "attacker-controlled-call"}
+        # `handler` is a hint word, so the heuristic emits it though only the
+        # admin sets it; `pool` is not, so it misses it.
+        assert any("handler" in s for s in base) and not any("pool" in s for s in base)
+
+        stub = jev.StubTransport(_answers(
+            fact=lambda text: 0.1 if "handler" in text else 0.9))
+        with jev.override_transport(stub):
+            res = run_lane_briefing(repo, output_dir=out)
+        facts = {f["subject"]: f for f in res["structuralFacts"]
+                 if f["kind"] == "attacker-controlled-call"}
+        assert not [s for s in facts if "handler" in s]
+        pool = next(f for s, f in facts.items() if "pool" in s)
+        assert pool["id"].startswith("SF-J")
+        assert pool["jev"]["emitted"]["heuristicValue"] is False
+        call_to = next(f for s, f in facts.items() if "callTo" in s)
+        assert call_to["jev"]["emitted"]["heuristicValue"] is True
+        dropped = [d for d in res["jevDroppedFacts"] if "handler" in d["subject"]]
+        assert dropped and dropped[0]["jev"]["emitted"]["heuristicValue"] is True
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert pool["jev"]["emitted"]["jevDecisionId"] in ids
+        assert lbj.SKIP_NO_LANE_FACTS in res["jevSkippedReasons"]
+
+    def test_4_16_a_lead_reaches_the_lane_the_shared_answer_chose(
+            self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(lbj, "shared_lane_facts", lambda: _fake_lane_facts)
+        repo, out = _repo(tmp_path, CONNEXT)
+        ln = _line(CONNEXT, "function fulfill")
+        sweep = {"entrypoints": [{
+            "function": "fulfill", "file": TM, "line": ln,
+            "consequences": [
+                {"kind": "external-call", "line": ln + 3, "snippet": "addFunds"},
+                {"kind": "value-transfer", "line": ln + 4, "snippet": "transferAsset"},
+            ]}]}
+        base = run_lane_briefing(repo, surface_sweep=sweep)
+        base_lanes = {e["lane"] for e in base["laneBriefings"]
+                      if any(x["leadId"] == "L-sweep-fulfill" for x in e["leads"])}
+        assert "spec-conformance" not in base_lanes  # #3413: unreachable by table
+
+        stub = jev.StubTransport(_answers(
+            primary=lambda s: "spec-conformance" if s.get("name") == "fulfill"
+            else "account-abstraction"))
+        with jev.override_transport(stub):
+            res = run_lane_briefing(repo, surface_sweep=sweep, output_dir=out)
+        lanes = {e["lane"]: e for e in res["laneBriefings"]}
+        sweep_leads = [x for x in lanes["spec-conformance"]["leads"]
+                       if x["leadId"] == "L-sweep-fulfill"]
+        assert sweep_leads
+        assert sorted(sweep_leads[0]["jev"]["lane"]["heuristicValue"]) == sorted(base_lanes)
+        # A structural fact whose table never reaches the chosen lane gets a
+        # lead there too.
+        aa = lanes["account-abstraction"]["leads"]
+        assert any(x["leadId"].startswith("L-account-abstraction-jev-") for x in aa)
+        ids = {d["id"] for d in jev.load_decisions(out.parent)}
+        assert sweep_leads[0]["jev"]["lane"]["jevDecisionId"] in ids
+
+    def test_4_16_an_unsure_answer_keeps_the_table(self) -> None:
+        facts = _facts()
+        stub_answers = jev.JevSession(None, transport=jev.StubTransport(
+            lambda n, q, s: {"type": "choice", "choice": "accounting", "confidence": 0.2}
+            if n == "primaryLane" else 0.2))
+        with jev.override_transport(jev.StubTransport()):
+            res = stub_answers.ask({"x": 1}, {"primaryLane": jev.Choice("?", ["accounting"]),
+                                             "accounting": jev.Noul("?")})
+        assert lbj.routing_from_answers(res.answers) is None
+        routed = build_briefing(facts, build_protocol_model(), lane_routing={})
+        assert routed == build_briefing(facts, build_protocol_model())
+
+    def test_4_17_read_order_and_gate(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(lbj, "shared_lane_facts", lambda: None)
+        repo, out = _repo(tmp_path, CONNEXT)
+        exploits = {"matches": [{
+            "matchId": "KE-1", "exploitName": "Nomad", "bugClass": "rounding",
+            "pattern": "p", "confidence": "low"}]}
+        base = run_lane_briefing(repo, known_exploits=exploits)
+        acc = next(e for e in base["laneBriefings"] if e["lane"] == "accounting")
+        assert not any(x["leadId"] == "L-prior-KE-1" for x in acc["leads"])
+        last = acc["leads"][-1]["leadId"]
+
+        def read(state, name):
+            k = int(name[1:].split(".")[0])
+            return 3 if state["leads"][k]["leadId"] == last else 0
+
+        stub = jev.StubTransport(_answers(read=read, worth=0.9))
+        with jev.override_transport(stub):
+            res = run_lane_briefing(repo, known_exploits=exploits, output_dir=out)
+        acc = next(e for e in res["laneBriefings"] if e["lane"] == "accounting")
+        assert acc["leads"][0]["leadId"] == last
+        assert acc["leads"][0]["jev"]["readOrder"]["heuristicValue"] > 0
+        prior = [x for x in acc["leads"] if x["leadId"] == "L-prior-KE-1"]
+        assert prior and prior[0]["jev"]["gate"]["heuristicValue"] is False
+        assert res["priorArtAppendix"] == []
+
+    @pytest.mark.parametrize("worth", [0.5])
+    def test_4_17_undecided_gate_keeps_the_confidence_gate(
+            self, tmp_path: Path, monkeypatch, worth) -> None:
+        monkeypatch.setattr(lbj, "shared_lane_facts", lambda: None)
+        repo, out = _repo(tmp_path, CONNEXT)
+        exploits = {"matches": [{"exploitName": "N", "bugClass": "rounding",
+                                 "confidence": "low"}]}
+        with jev.override_transport(jev.StubTransport(_answers(worth=worth))):
+            res = run_lane_briefing(repo, known_exploits=exploits, output_dir=out)
+        row = res["priorArtAppendix"][0]
+        assert row["jev"]["gate"]["applied"] is False
