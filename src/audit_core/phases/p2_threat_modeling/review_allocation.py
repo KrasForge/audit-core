@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
+from audit_core import jev
 from audit_core.artifact_io import atomic_write_text
 from audit_core.logic.review_allocation import allocate, lanes_from_specs
 from audit_core.models import (
@@ -60,6 +62,34 @@ _MAX_LOCI = 200
 #: Per-locus hour cost ceiling. Past this the estimate says "large" rather than a
 #: number the queue entry cannot support.
 _MAX_LOCUS_HOURS = 6
+
+#: P(lane) at or above which a Jev lane Noul routes the locus to that lane.
+#: A provisional default until measured on bugbench (docs/jev-integration.md
+#: §2.7); the substring table's answer is kept beside it either way. (#3802)
+LANE_THRESHOLD = 0.5
+
+#: Confidence the primary-lane Choice must clear to name the primary lane.
+#: Provisional until measured on bugbench (§2.7). (#3802)
+PRIMARY_LANE_CONFIDENCE = jev.DEFAULT_CHOICE_CONFIDENCE
+
+#: The two Jev Scores that stand in for the additive risk stack and the hours
+#: estimate. Level *i* maps to ``RISK_BY_LEVEL[i]`` / ``i + 1`` hours, spread
+#: over the same range the additive terms span, so the knapsack reads a scored
+#: locus and an unscored one on one scale. (#3810, #3570)
+RISK_LEVELS: tuple[str, ...] = (
+    "negligible: nothing of value is reachable from this locus",
+    "low: touches value only through well-guarded or read-only paths",
+    "moderate: moves or accounts for value under ordinary guards",
+    "elevated: moves value, calls out, or is reachable by any caller",
+    "high: a mistake here loses or locks user funds",
+    "critical: a mistake here drains the protocol or hands over control",
+)
+RISK_BY_LEVEL: tuple[int, ...] = (1, 4, 7, 10, 13, 16)
+HOURS_LEVELS: tuple[str, ...] = (
+    "about one reviewer-hour", "about two reviewer-hours",
+    "about three reviewer-hours", "about four reviewer-hours",
+    "about five reviewer-hours", "six or more reviewer-hours",
+)
 
 #: A queue entry's ``accessControl`` label that marks the entry as unguarded
 #: rather than naming a guard. ``review_planning`` writes the label, not a
@@ -225,6 +255,147 @@ def lanes_for(
     return lanes or ["business-logic"]
 
 
+# ── typed-model routing and scoring (Jev 2.16 / 2.17) ───────────────────────
+
+#: Fingerprint signals that the target has a bridge / messaging surface.
+_BRIDGE_SURFACE_MARKERS = (
+    "bridge", "cross-chain", "crosschain", "messaging", "omnichain", "layerzero",
+    "oapp", "ccip", "wormhole", "hyperlane", "axelar",
+)
+
+
+def has_bridge_surface(fingerprint: dict | None) -> bool:
+    """True when p1 found a bridge / messaging surface. Pure. (#3802)"""
+    if not isinstance(fingerprint, dict):
+        return False
+    haystack = " ".join([
+        str(fingerprint.get("category") or ""),
+        str(fingerprint.get("protocolType") or ""),
+        " ".join(str(e) for e in (fingerprint.get("categories") or [])),
+        " ".join(str(e) for e in (fingerprint.get("standardsDetected") or [])),
+    ]).lower()
+    return any(marker in haystack for marker in _BRIDGE_SURFACE_MARKERS)
+
+
+def lane_facts(
+    entry_point: str,
+    *,
+    fingerprint: dict | None = None,
+    expected_policies: dict | None = None,
+) -> dict[str, Any]:
+    """The p1/p2 facts that go into the shared lane-routing state. Pure.
+
+    ``jev_questions.review_lane_request`` puts these facts INTO the state, so
+    the decision id is a digest over them: p4's ``lane_briefing`` (row 4.16)
+    shares this answer only if it passes the identical facts. Both consumers
+    therefore build them here rather than each assembling its own dict, which
+    would fork one decision into two that can disagree. (#3802)
+    """
+    fp = fingerprint if isinstance(fingerprint, dict) else {}
+    bare = str(entry_point or "").rsplit(".", 1)[-1].split("(", 1)[0]
+    return {
+        "ercs": sorted({str(e) for e in (fp.get("ercsDetected") or []) if str(e).strip()}),
+        "accountAbstractionSurface": has_aa_surface(fp),
+        "bridgeSurface": has_bridge_surface(fp),
+        "policyTarget": bool(bare) and bare in policy_targets(expected_policies),
+    }
+
+
+def model_lanes(
+    heuristic: list[str],
+    answers: dict | None,
+    *,
+    hard_includes: tuple[str, ...] | list[str] = (),
+) -> tuple[list[str], dict | None]:
+    """``(lanes, provenance)`` from the lane Nouls and the primary Choice. Pure.
+
+    *answers* is the ``JevResult.answers`` of a ``review_lane_request``, or
+    ``None`` when the model did not run — the substring table's answer then
+    stands unchanged. A lane is included at :data:`LANE_THRESHOLD`; the
+    structural routes (*hard_includes*: a reconstructed policy, a detected AA
+    surface) stay included whatever the model says, because they are evidence
+    and not a guess. When no lane clears the threshold the table's answer
+    stands rather than an empty routing. (#3802)
+    """
+    if not answers:
+        return heuristic, None
+    per_lane = {
+        lane: answers[lane] for lane in P4_LANES
+        if lane in answers and answers[lane].primitive == "noul"
+    }
+    above = sorted(
+        (lane for lane, a in per_lane.items() if a.holds(LANE_THRESHOLD)),
+        key=lambda lane: (-float(per_lane[lane].value), P4_LANES.index(lane)),
+    )
+    primary_ans = answers.get("primaryLane")
+    primary = (primary_ans.label(PRIMARY_LANE_CONFIDENCE)
+               if primary_ans is not None and primary_ans.primitive == "choice"
+               else "unknown")
+    lanes: list[str] = []
+    if primary in P4_LANES:
+        lanes.append(primary)
+    for lane in [*hard_includes, *above]:
+        if lane not in lanes:
+            lanes.append(lane)
+    if not lanes:
+        lanes = list(heuristic)
+    prov: dict[str, Any] = {
+        "lanes": {
+            "heuristicValue": list(heuristic),
+            "byLane": {lane: a.provenance() for lane, a in per_lane.items()},
+        },
+    }
+    if primary_ans is not None and primary_ans.primitive == "choice":
+        prov["lane"] = {**primary_ans.provenance(), "heuristicValue": heuristic[0],
+                        "label": primary}
+    return lanes, prov
+
+
+def model_score(
+    risk: int, hours: int, answers: dict | None,
+) -> tuple[int, int, dict | None]:
+    """``(risk, hours, provenance)`` from the two Scores. Pure. (#3810)
+
+    The additive stack's values are kept as ``heuristicValue``. Only the two
+    numbers change; the knapsack that consumes them does not.
+    """
+    if not answers:
+        return risk, hours, None
+    prov: dict[str, Any] = {}
+    r_ans = answers.get("risk")
+    if r_ans is not None and r_ans.primitive == "score":
+        lvl = max(0, min(r_ans.level(), len(RISK_BY_LEVEL) - 1))
+        prov["risk"] = {**r_ans.provenance(), "heuristicValue": risk, "level": lvl}
+        risk = RISK_BY_LEVEL[lvl]
+    h_ans = answers.get("hours")
+    if h_ans is not None and h_ans.primitive == "score":
+        lvl = max(0, min(h_ans.level(), _MAX_LOCUS_HOURS - 1))
+        prov["hours"] = {**h_ans.provenance(), "heuristicValue": hours, "level": lvl}
+        hours = lvl + 1
+    return risk, hours, (prov or None)
+
+
+def score_questions() -> dict:
+    """The two Scores asked over a locus's state beside the lane request.
+
+    Asked as a SECOND request over the identical state rather than folded into
+    the lane request: the lane request's questions are fixed by
+    ``jev_questions.review_lane_request`` so p4 shares its decision, and adding
+    two questions to it would change the digest and fork the lane answer. The
+    state is memoised, so the body is still assembled once. (#3810)
+    """
+    from audit_core.jev import Score
+
+    return {
+        "risk": Score(
+            "How much review risk does this function carry: what can a bug in "
+            "it lose, lock or hand over, and who can reach it?", RISK_LEVELS),
+        "hours": Score(
+            "How long would a careful reviewer need to review this function "
+            "and everything it calls?", HOURS_LEVELS),
+    }
+
+
 def lane_for(entry_point: str, access_control: str) -> str:
     """The p4 review lane that owns *entry_point*, by name alone. Pure.
 
@@ -349,8 +520,14 @@ def build_allocation(
     triage: dict | None = None,
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
+    model_answers: dict[str, dict] | None = None,
 ) -> ReviewAllocation:
     """The whole ``review-allocation.json`` payload. Pure.
+
+    *model_answers* maps an ``entryPoint`` to ``{"lanes": answers, "scores":
+    answers}`` from the Jev shell (:func:`ask_model`); ``None`` — the no-key
+    default — leaves every lane and weight exactly as the heuristics set
+    them. (#3802, #3810)
 
     *threat_model* is a ``threat-model.json`` payload; its ``reviewQueue`` is the
     locus list. *triage* is an optional p3 ``triage.json``, used only to lift the
@@ -407,6 +584,18 @@ def build_allocation(
         except (TypeError, ValueError):
             priority = 3
         lanes = lanes_for(entry, policies=policies, aa_surface=aa_surface)
+        answered = (model_answers or {}).get(entry_point) or {}
+        jev_prov: dict | None = None
+        if answered:
+            bare = entry_point.rsplit(".", 1)[-1].split("(", 1)[0]
+            hard = [lane for lane in lanes if (
+                (lane == "spec-conformance" and bare in policies)
+                or (lane == "account-abstraction" and aa_surface))]
+            lanes, lane_prov = model_lanes(
+                lanes, answered.get("lanes"), hard_includes=hard)
+            risk, hours, score_prov = model_score(
+                risk, hours, answered.get("scores"))
+            jev_prov = {**(lane_prov or {}), **(score_prov or {})} or None
         scored.append({
             "id": entry_point,
             "priority": priority,
@@ -418,6 +607,7 @@ def build_allocation(
             # the hours still sum to the budget. `lanes` carries the rest.
             "lane": lanes[0],
             "lanes": lanes,
+            "jev": jev_prov,
         })
 
     if not scored:
@@ -460,6 +650,7 @@ def build_allocation(
             lane=s["lane"],
             lanes=s["lanes"],
             drivers=s["drivers"],
+            jev=s["jev"],
         )
         for s in scored
     ]
@@ -579,12 +770,27 @@ def run_review_allocation(
     expected_policies: dict | None = None,
     fingerprint: dict | None = None,
     output_dir: Path | None = None,
+    repo: Path | None = None,
+    jev_root: Path | None = None,
 ) -> ReviewAllocation:
-    """Allocate the review budget and write ``review-allocation.json``. The shell."""
+    """Allocate the review budget and write ``review-allocation.json``. The shell.
+
+    *repo* and *jev_root* (the audit-output root) enable the typed-model lane
+    routing and locus scoring when ``TYPESAFE_API_KEY`` is set. Without the key
+    nothing is read or asked, and the artefact is byte-identical to the
+    heuristic one. (#3802, #3810)
+    """
     _log(f"allocating {budget_hours} reviewer-hour(s) across the review queue")
+    answers = None
+    if repo is not None and jev.enabled():
+        answers = ask_model(
+            repo, threat_model, expected_policies=expected_policies,
+            fingerprint=fingerprint,
+            jev_root=jev_root if jev_root is not None else output_dir)
     result = build_allocation(
         threat_model, budget_hours=budget_hours, triage=triage,
         expected_policies=expected_policies, fingerprint=fingerprint,
+        model_answers=answers,
     )
     if result.status == "skipped":
         _log(f"skipped: {result.skippedReason}")
@@ -600,3 +806,63 @@ def run_review_allocation(
             json.dumps(result.to_dict(), indent=2) + "\n",
         )
     return result
+
+
+def ask_model(
+    repo: Path,
+    threat_model: dict | None,
+    *,
+    expected_policies: dict | None = None,
+    fingerprint: dict | None = None,
+    jev_root: Path | None = None,
+) -> dict[str, dict]:
+    """Ask the lane routing (2.16) and the two locus Scores (2.17). The shell.
+
+    One lane request per locus, built by the shared
+    ``jev_questions.review_lane_request`` so p4's briefing (4.16) reads the
+    same decision, and one Score request over the identical state. Returns
+    ``{entryPoint: {"lanes": answers, "scores": answers}}`` for the loci the
+    model answered. A locus with no resolvable body (a DoS-vector label, a
+    risk-cluster name) is left to the heuristics. (#3802, #3810)
+    """
+    from audit_core.jev_questions import review_lane_request
+    from audit_core.phases.p2_threat_modeling.jev_support import (
+        SourceIndex,
+        askable,
+        output_root,
+    )
+
+    index = SourceIndex(repo)
+    items: list[tuple[Any, dict]] = []
+    consumers: list[str | dict[str, str]] = []
+    keys: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for entry in _rows(threat_model, "reviewQueue"):
+        ep = str(entry.get("entryPoint") or "").strip()
+        if not ep or ep in seen:
+            continue
+        seen.add(ep)
+        loc = index.locate(ep)
+        if loc is None:
+            continue
+        facts = lane_facts(ep, fingerprint=fingerprint,
+                           expected_policies=expected_policies)
+        state, lane_qs = review_lane_request(repo, loc[0], loc[1], facts)
+        if not askable(state):
+            continue
+        where = f"p2_threat_modeling/review-allocation.json#allocations[{ep}]"
+        items.append((state, lane_qs))
+        consumers.append(f"{where}.lanes")
+        keys.append((ep, "lanes"))
+        items.append((state, score_questions()))
+        consumers.append({"risk": f"{where}.risk", "hours": f"{where}.hours"})
+        keys.append((ep, "scores"))
+    if not items:
+        return {}
+    out: dict[str, dict] = {}
+    with jev.session(output_root(jev_root), phase="p2") as js:
+        results = js.ask_many(items, consumers=consumers)
+    for (ep, kind), res in zip(keys, results, strict=True):
+        if res.answers:
+            out.setdefault(ep, {})[kind] = res.answers
+    return out

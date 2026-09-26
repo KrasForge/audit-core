@@ -2,14 +2,52 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import copy
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import Any
+
+#: Field metadata marking a field that is written only when a typed-model
+#: (Jev) answer fed it. Such a field defaults to ``None`` and is left OUT of
+#: ``to_dict()`` while it is ``None``: a run without ``TYPESAFE_API_KEY`` must
+#: produce byte-identical artefacts, and an ``"applicability": null`` key is a
+#: different artefact from no key at all ("absent, not zero"). (#3710, #3714)
+_OMIT_UNSET = {"omitWhenUnset": True}
+
+
+def jev_field() -> Any:
+    """A ``None``-defaulted field that ``to_dict()`` omits while unset. (#3714)"""
+    return field(default=None, metadata=_OMIT_UNSET)
+
+
+def _asdict_omitting(obj: Any) -> Any:
+    """``dataclasses.asdict`` that drops unset :func:`jev_field` fields.
+
+    The same walk as the stdlib's ``_asdict_inner`` (namedtuples, list/tuple
+    subclasses, dict keys, ``deepcopy`` at the leaves), so an artefact with no
+    model-fed field serialises exactly as ``asdict`` did.
+    """
+    if is_dataclass(obj) and not isinstance(obj, type):
+        out = {}
+        for f in fields(obj):
+            value = getattr(obj, f.name)
+            if value is None and f.metadata.get("omitWhenUnset"):
+                continue
+            out[f.name] = _asdict_omitting(value)
+        return out
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        return type(obj)(*[_asdict_omitting(v) for v in obj])
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_asdict_omitting(v) for v in obj)
+    if isinstance(obj, dict):
+        return type(obj)((_asdict_omitting(k), _asdict_omitting(v)) for k, v in obj.items())
+    return copy.deepcopy(obj)
 
 
 class _Artefact:
     """Mixin: dataclasses inherit a standard asdict-based to_dict()."""
 
     def to_dict(self) -> dict:
-        return asdict(self)  # type: ignore[call-overload]
+        return _asdict_omitting(self)  # type: ignore[no-any-return]
 
 # ── Degradation provenance (cross-phase) ───────────────────────────────────
 # "empty ≠ clean" made a first-class guarantee (#1290). Distinct from the
@@ -2650,6 +2688,12 @@ class AllocatedLocus:
     #: Why the risk weight is what it is, one phrase per contribution. An
     #: unexplained weight is a number the reviewer cannot argue with.
     drivers: list[str] = field(default_factory=list)
+    #: Typed-model provenance, present only when Jev answered for this locus:
+    #: ``lanes`` (per-lane decision ids, the substring table's answer as
+    #: ``heuristicValue``), ``lane`` (the primary-lane Choice), ``risk`` and
+    #: ``hours`` (the two Scores, the additive values as ``heuristicValue``).
+    #: Absent, not empty, without ``TYPESAFE_API_KEY``. (#3802, #3810)
+    jev: dict | None = jev_field()
 
 
 @dataclass

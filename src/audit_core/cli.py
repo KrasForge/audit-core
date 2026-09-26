@@ -3052,6 +3052,7 @@ def _cmd_review_allocation(args: argparse.Namespace) -> None:
         triage=triage or None,
         expected_policies=expected_policies or None,
         fingerprint=fingerprint or None,
+        repo=repo, jev_root=output_dir,
     )
     _emit(tm_dir / "review-allocation.json",
           _stamped("review_allocation", output_dir, result.to_dict()),

@@ -2102,7 +2102,7 @@ async def review_allocation(
     result = run_review_allocation(
         tm or None, budget_hours=budget_hours, triage=triage or None,
         expected_policies=expected_policies or None,
-        fingerprint=fingerprint or None)
+        fingerprint=fingerprint or None, repo=r, jev_root=o)
     return await _write_and_return(
         p2 / "review-allocation.json",
         _stamped("review_allocation", o, result.to_dict()), ctx)
