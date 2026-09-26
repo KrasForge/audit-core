@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from audit_core.exploit_chaining import (
@@ -31,11 +32,14 @@ from audit_core.models import (
     SeverityCalibration,
     SeverityCalibrationFinding,
 )
+from audit_core.phases.p7_severity_triage import jev_signals as js7
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _NUMERIC_PATTERN,
+    JevByFinding,
     resolve_confidence,
 )
 from audit_core.phases.p7_severity_triage.threat_context import (
+    ThreatSignals,
     build_threat_context,
     finding_threat_signals,
 )
@@ -124,15 +128,28 @@ _REFUTED_RE = re.compile(r"\brefut\w*|\bnot a bug\b|\bfalse positive\b",
                          re.IGNORECASE)
 
 
-def _is_refuted(pf: dict) -> bool:
+_REFUTED_STATUSES = frozenset({"refuted", "invalid", "rejected", "withdrawn"})
+
+
+def _is_refuted(pf: dict, argued_not_a_bug: bool | None = None) -> bool:
+    """Whether the audit argued this record down.
+
+    An explicit ``status`` is authoritative. Otherwise the typed model's
+    "does this record argue it is not a bug?" (*argued_not_a_bug*, a
+    thresholded Noul) decides when it answered, and the title regex only when
+    it did not: a "refuted" in a title is a word, not an argument. (#3780)
+    """
     status = str(pf.get("status") or "").strip().lower()
-    if status in ("refuted", "invalid", "rejected", "withdrawn"):
+    if status in _REFUTED_STATUSES:
         return True
+    if argued_not_a_bug is not None:
+        return argued_not_a_bug
     return bool(_REFUTED_RE.search(str(pf.get("title") or "")))
 
 
 def suggest_severity(
     prep_findings: list[dict],
+    jev: JevByFinding = None,
 ) -> list[SeverityCalibrationFinding]:
     """7B.1 — Generate severity suggestions from 7A prep data.
 
@@ -143,6 +160,9 @@ def suggest_severity(
     findings graded Informational to Critical -- one of them a refutation. And
     it defaulted a blank prior to Medium, which turned all 30 underivable
     records into Mediums indistinguishable from measured ones. (#3443)
+
+    *jev* supplies the refuted Noul (7.10), used only when ``status`` is unset
+    and never written to ``status``. (#3780)
     """
     results: list[SeverityCalibrationFinding] = []
     moved = 0
@@ -170,7 +190,16 @@ def suggest_severity(
         # A record the audit refuted must not be escalated. Hold it at the grade
         # it came in with and say why, rather than letting a classification
         # prior lift a documented non-bug to the top of the table.
-        if upstream and suggested and _is_refuted(pf):
+        stamps: dict = {}
+        refuted_ans = ((jev or {}).get(finding_id) or {}).get("refuted")
+        argued = js7.noul_verdict(refuted_ans, js7.REFUTED_TAU)
+        status_set = str(pf.get("status") or "").strip().lower() in _REFUTED_STATUSES
+        if refuted_ans is not None:
+            js7.stamp(stamps, "refuted", refuted_ans,
+                      heuristic=_is_refuted(pf),
+                      applied=argued is not None and not status_set)
+        refuted = _is_refuted(pf, None if status_set else argued)
+        if upstream and suggested and refuted:
             up_rank = _SEVERITY_RANK.get(_norm_severity(upstream))
             new_rank = _SEVERITY_RANK.get(_norm_severity(suggested))
             if up_rank is not None and new_rank is not None and new_rank > up_rank:
@@ -205,6 +234,7 @@ def suggest_severity(
             upstreamSeverity=upstream,
             severityDelta=delta,
             calibrationWarnings=warnings,
+            jev=stamps,
         ))
 
     _log(
@@ -392,12 +422,33 @@ def compute_chain_severity(
     )
 
 
+def _model_chain_edges(prep: Mapping) -> tuple[list[str], list[str]] | None:
+    """The 7A capability Nouls' edges for one finding, with their decision ids.
+
+    7A asked "does exploiting A give an attacker a capability B needs?" per
+    candidate pair and put the edges it cleared on the prep record. 7B reads
+    that answer rather than asking the same question again. (#3747)
+    """
+    rec = ((prep.get("jev") or {}) if isinstance(prep, Mapping) else {}).get(
+        "triagePreFill.chainable")
+    if not isinstance(rec, Mapping) or not isinstance(rec.get("answer"), list):
+        return None
+    return [str(x) for x in rec["answer"]], [str(x) for x in rec.get("jevDecisionIds") or []]
+
+
 def detect_chains(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
     prep_findings: list[dict],
 ) -> None:
-    """7B.2 — Detect exploit chains among findings. Mutates in-place."""
+    """7B.2 — Detect exploit chains among findings. Mutates in-place.
+
+    When 7A recorded typed-model chain edges for a finding (7.6), a pair is a
+    chain edge only when the model cleared it, in either direction, instead of
+    when the two share a locus token; the token edges stay beside it as
+    ``heuristicValue``. ``compute_chain_severity`` consumes the edges exactly
+    as before and the model never writes the chain's severity. (#3747)
+    """
     # Build lookup maps
     finding_map: dict[str, dict] = {}
     for f in findings:
@@ -467,6 +518,16 @@ def detect_chains(
             if shared:
                 if other_cf.findingId not in chained_with:
                     chained_with.append(other_cf.findingId)
+
+        model = _model_chain_edges(prep_map.get(cf.findingId, {}))
+        if model is not None:
+            known = {c.findingId for c in calibration_findings}
+            edges = [e for e in model[0] if e in known and e != cf.findingId]
+            cf.jev["chainDetection"] = {
+                "answer": edges, "heuristicValue": list(chained_with),
+                "applied": True, "jevDecisionIds": model[1],
+            }
+            chained_with = edges
 
         # A component this large is the all-pairs degeneracy, not a chain.
         # Reported as no chain rather than as a 36-member one: a chain signal
@@ -583,16 +644,52 @@ def _read_poc_sources(repo: Path | None, findings: list[dict]) -> dict[str, str]
     return sources
 
 
+def extract_conditions(orig: dict, poc_source: str = "") -> list[str]:
+    """Every precondition a finding states, in a fixed order. Pure.
+
+    Condition fields, then PoC setup assumptions from the PoC's *source text*
+    (the orchestrator, the shell, reads the file; without it this contributes
+    nothing, which is honest rather than scanning a path string for newlines it
+    cannot contain, #2223), then the explicit ``assumptions`` field.
+    """
+    conditions: list[str] = []
+    for key in _CONDITION_KEYS:
+        val = orig.get(key) or ""
+        if isinstance(val, list):
+            for item in val:
+                s = str(item).strip()
+                if s:
+                    conditions.append(s)
+        elif isinstance(val, str) and val.strip():
+            conditions.append(val.strip())
+    conditions.extend(extract_poc_assumptions(poc_source))
+    assumptions = orig.get("assumptions") or ""
+    if isinstance(assumptions, list):
+        for a in assumptions:
+            s = str(a).strip()
+            if s:
+                conditions.append(s)
+    elif isinstance(assumptions, str) and assumptions.strip():
+        conditions.append(assumptions.strip())
+    return conditions
+
+
 def annotate_conditions(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
     poc_sources: dict[str, str] | None = None,
+    jev: JevByFinding = None,
 ) -> None:
     """7B.3 — Extract conditions and assess realism. Mutates in-place.
 
     ``poc_sources`` maps findingId → the PoC's source text (read by the
     orchestrator); omit it and PoC setup assumptions simply contribute no
     conditions. (#2223)
+
+    *jev* grades each condition's realism with a Choice instead of
+    ``_UNLIKELY_RE`` over the joined text. The least realistic condition sets
+    ``conditionRealism``, and only when every condition's answer cleared the
+    threshold; the regex verdict stays as ``heuristicValue``. (#3780)
     """
     finding_map: dict[str, dict] = {}
     for f in findings:
@@ -602,34 +699,7 @@ def annotate_conditions(
 
     for cf in calibration_findings:
         orig = finding_map.get(cf.findingId, {})
-        conditions: list[str] = []
-
-        # Extract from condition-related fields
-        for key in _CONDITION_KEYS:
-            val = orig.get(key) or ""
-            if isinstance(val, list):
-                for item in val:
-                    s = str(item).strip()
-                    if s:
-                        conditions.append(s)
-            elif isinstance(val, str) and val.strip():
-                conditions.append(val.strip())
-
-        # Extract from PoC setup assumptions. ``poc_sources`` maps findingId →
-        # the PoC's *source text*, resolved by the orchestrator (the shell);
-        # when it is absent this contributes nothing, which is honest rather
-        # than scanning a path string for newlines it cannot contain. (#2223)
-        conditions.extend(extract_poc_assumptions((poc_sources or {}).get(cf.findingId, "")))
-
-        # Extract from explicit assumptions field
-        assumptions = orig.get("assumptions") or ""
-        if isinstance(assumptions, list):
-            for a in assumptions:
-                s = str(a).strip()
-                if s:
-                    conditions.append(s)
-        elif isinstance(assumptions, str) and assumptions.strip():
-            conditions.append(assumptions.strip())
+        conditions = extract_conditions(orig, (poc_sources or {}).get(cf.findingId, ""))
 
         if not conditions:
             cf.conditionAnnotation = ConditionAnnotation(
@@ -648,6 +718,16 @@ def annotate_conditions(
             realism = "unlikely"
         else:
             realism = "likely"
+
+        answers = (jev or {}).get(cf.findingId) or {}
+        read = js7.realism_reading(answers, len(conditions)) if answers else None
+        used = [a for n, a in answers.items() if n.startswith("realism.")]
+        if used:
+            js7.stamp(cf.jev, "conditionAnnotation.conditionRealism", used,
+                      answer=read[0] if read else "unknown", heuristic=realism,
+                      applied=read is not None)
+        if read is not None:
+            realism = read[0]
 
         cf.conditionAnnotation = ConditionAnnotation(
             hasConditions=True,
@@ -704,8 +784,16 @@ _NOT_DOCUMENTED_RE = _boundary_re(frozenset({
 def flag_design_vs_impl(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
+    jev: JevByFinding = None,
 ) -> None:
-    """7B.4 — Flag design-level issues vs implementation bugs. Mutates in-place."""
+    """7B.4 — Flag design-level issues vs implementation bugs. Mutates in-place.
+
+    *jev* answers three Nouls over the finding text: a design decision, an
+    explicit "not by design", and "the design itself is the vulnerability".
+    ``isDesignIssue`` is the first and neither of the others, applied only when
+    all three clear the threshold; the keyword verdict and its negation table
+    (#2215) stay as ``heuristicValue``. (#3780)
+    """
     finding_map: dict[str, dict] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
@@ -732,6 +820,20 @@ def flag_design_vs_impl(
         )
         users_warned = bool(_USER_WARNING_RE.search(search_text))
 
+        answers = (jev or {}).get(cf.findingId) or {}
+        got = [answers[n] for n in js7.DESIGN_NOULS if n in answers]
+        if len(got) == len(js7.DESIGN_NOULS):
+            v = [js7.noul_verdict(a, js7.DESIGN_TAU) for a in got]
+            applied = None not in v
+            model = (bool(v[0]) and not v[1] and not v[2]) if applied else None
+            js7.stamp(cf.jev, "designVsImpl.isDesignIssue", got,
+                      answer=model, heuristic=is_design, applied=applied,
+                      designDecision=js7.reading(got[0]),
+                      explicitlyNotDesign=js7.reading(got[1]),
+                      designIsVulnerability=js7.reading(got[2]))
+            if applied:
+                is_design = bool(model)
+
         cf.designVsImpl = DesignVsImpl(
             isDesignIssue=is_design,
             documentedBehavior=documented,
@@ -755,6 +857,7 @@ def check_calibration_mistakes(
     findings: list[dict],
     prep_findings: list[dict],
     threat_model: dict | None = None,
+    jev: JevByFinding = None,
 ) -> None:
     """7B.5 — Flag potential calibration mistakes. Mutates in-place.
 
@@ -764,6 +867,15 @@ def check_calibration_mistakes(
     naming it, so the missing boundary/assumption enforcement informs the final
     severity. Degrades to the pre-#1273 warning set when the threat model is
     empty/absent.
+
+    *jev* answers the predicates that are judgements over the text (a trusted
+    actor, a sub-dust rounding loss, a recoverable DoS, a reentrancy that
+    extracts nothing) with one Noul each; a warning is emitted when its Noul
+    clears the threshold, the substring verdict kept beside it. The warning
+    strings stay the templates and this pass never changes a severity. The
+    structural checks (low confidence, no platform) stay deterministic, and the
+    edge-case and design warnings read 7.10's answers. The threat-model warning
+    reads 7A's typed join when 7A recorded one. (#3785, #3738)
     """
     finding_map: dict[str, dict] = {}
     for f in findings:
@@ -778,6 +890,15 @@ def check_calibration_mistakes(
             prep_map[fid] = pf
 
     threat_ctx = build_threat_context(threat_model)
+
+    def predicate(cf: SeverityCalibrationFinding, name: str, heuristic: bool) -> bool:
+        ans = ((jev or {}).get(cf.findingId) or {}).get(name)
+        if ans is None:
+            return heuristic
+        verdict = js7.noul_verdict(ans, js7.MISTAKE_TAU)
+        js7.stamp(cf.jev, f"calibrationWarnings.{name}", ans, heuristic=heuristic,
+                  applied=verdict is not None)
+        return heuristic if verdict is None else verdict
 
     for cf in calibration_findings:
         orig = finding_map.get(cf.findingId, {})
@@ -797,20 +918,22 @@ def check_calibration_mistakes(
         # (#1301) then the coarse 7A.3 auto-score. (#2214)
         confidence = resolve_confidence(prep)
 
+        high = sev in ("Critical", "High")
+
         # Privileged actor + Critical severity
-        if access == "privileged" and sev in ("Critical", "High"):
+        if high and predicate(cf, "privilegedTrusted", access == "privileged"):
             warnings.append(
                 "Check if actor is trusted in threat model: may be Informational"
             )
 
         # "Rounding" in title + High/Critical
-        if "rounding" in title_lower and sev in ("Critical", "High"):
+        if high and predicate(cf, "roundingSubDust", "rounding" in title_lower):
             warnings.append(
                 "Quantify rounding impact: may be Low if sub-dust"
             )
 
         # "DoS" + Critical
-        if cls == "dos" and sev == "Critical":
+        if sev == "Critical" and predicate(cf, "dosRecoverable", cls == "dos"):
             warnings.append(
                 "Check recovery path and attacker cost: likely Medium"
             )
@@ -820,10 +943,11 @@ def check_calibration_mistakes(
         # rather than the bare ``\d+|%`` test — an incidental digit ("ERC20",
         # "L2", "2-step") is not quantified value extraction and must not
         # suppress the guardrail (the #1190 fix, applied to this 7B occurrence).
-        if "reentrancy" in title_lower and sev in ("Critical", "High"):
+        if high:
             impact_text = orig.get("impact") or ""
             has_numbers = bool(_NUMERIC_PATTERN.search(impact_text))
-            if not has_numbers:
+            if predicate(cf, "reentrancyNoExtraction",
+                         "reentrancy" in title_lower and not has_numbers):
                 warnings.append(
                     "Reentrancy without quantified value extraction: verify severity"
                 )
@@ -858,7 +982,7 @@ def check_calibration_mistakes(
         # violates an unenforced environment assumption breaks something the
         # protocol relied on but does not enforce — calibrate severity to the
         # missing enforcement rather than ignoring the threat context. (#1273)
-        threat_sig = finding_threat_signals(orig, threat_ctx)
+        threat_sig = _prep_threat_signals(prep) or finding_threat_signals(orig, threat_ctx)
         if threat_sig.crosses_boundary or threat_sig.violates_assumption:
             warnings.append(
                 "Threat model: " + "; ".join(threat_sig.reasons)
@@ -869,6 +993,21 @@ def check_calibration_mistakes(
 
     warned_count = sum(1 for cf in calibration_findings if cf.calibrationWarnings)
     _log(f"calibration checks: {warned_count}/{len(calibration_findings)} have warnings")
+
+
+def _prep_threat_signals(prep: Mapping) -> ThreatSignals | None:
+    """7A's typed threat join, when 7A recorded one, instead of re-joining on
+    tokens here: the two passes must agree on what a finding violates. (#3738)"""
+    rec = ((prep.get("jev") or {}) if isinstance(prep, Mapping) else {}).get("threatSignals")
+    if not isinstance(rec, Mapping):
+        return None
+    return ThreatSignals(
+        violates_assumption=bool(rec.get("violatesAssumption")),
+        crosses_boundary=bool(rec.get("crossesBoundary")),
+        matches_bug_class=bool(rec.get("matchesBugClass")),
+        reasons=[str(r) for r in rec.get("answer") or []],
+        impact_floor=str(rec.get("impactFloor") or ""),
+    )
 
 
 # ── 7B.7  Immunefi TVL → payout band (doc 7.3.1) ─────────────────────────
@@ -1140,6 +1279,29 @@ def annotate_immunefi_payout(
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
+def ask_calibration_questions(repo: Path | None, output_dir: Path | None,
+                              prep_findings: list[dict], findings: list[dict],
+                              poc_sources: dict[str, str]) -> js7.Asked:
+    """Shell: one Jev request per calibrated finding (7.10, 7.11). (#3780, #3785)"""
+    by_id = {str(f.get("id") or f.get("candidateId") or ""): f for f in findings}
+
+    def build() -> list[js7.Request]:
+        reqs: list[js7.Request] = []
+        for i, pf in enumerate(prep_findings):
+            fid = str(pf.get("findingId") or "")
+            if not fid:
+                continue
+            orig = by_id.get(fid) or {"id": fid, "title": pf.get("title", "")}
+            conditions = extract_conditions(orig, poc_sources.get(fid, ""))
+            state, qs = js7.calibration_request(repo, orig, conditions)
+            base = f"{js7.CALIBRATION_ARTIFACT}#findings[{i}]"
+            reqs.append((fid, state, qs, js7.consumers_for(base, qs, js7.CALIBRATION_FIELDS)))
+        return reqs
+
+    return js7.ask_requests(output_dir, builder=build)
+
+
+
 def run_semi_automated_calibration(
     repo: Path,
     severity_prep: dict,
@@ -1174,9 +1336,15 @@ def run_semi_automated_calibration(
             ):
                 findings.append(c)
 
+    # Every 7B question the typed model answers, one request per finding,
+    # asked before the pure steps. Nothing is asked without a key. (#3719)
+    poc_sources = _read_poc_sources(repo, findings)
+    jev = ask_calibration_questions(repo, output_dir, prep_findings, findings,
+                                    poc_sources).answers or None
+
     # 7B.1
     _log("── 7B.1 Severity Suggestion ──")
-    calibration_findings = suggest_severity(prep_findings)
+    calibration_findings = suggest_severity(prep_findings, jev)
 
     if not calibration_findings:
         _log("no findings to calibrate")
@@ -1188,17 +1356,17 @@ def run_semi_automated_calibration(
 
     # 7B.3
     _log("── 7B.3 Condition Annotation ──")
-    annotate_conditions(calibration_findings, findings, _read_poc_sources(repo, findings))
+    annotate_conditions(calibration_findings, findings, poc_sources, jev)
 
     # 7B.4
     _log("── 7B.4 Design vs Implementation ──")
-    flag_design_vs_impl(calibration_findings, findings)
+    flag_design_vs_impl(calibration_findings, findings, jev)
 
     # 7B.5 — also reads the p2 threat model (trust boundaries / environment
     # assumptions) to flag findings that break an unenforced protocol assumption.
     _log("── 7B.5 Calibration Mistake Check ──")
     check_calibration_mistakes(
-        calibration_findings, findings, prep_findings, threat_model,
+        calibration_findings, findings, prep_findings, threat_model, jev=jev,
     )
 
     # 7B.7 — Immunefi TVL→payout bands (doc 7.3.1). No-op unless the scope's

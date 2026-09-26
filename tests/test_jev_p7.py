@@ -257,3 +257,66 @@ def test_7_15_band_pin_at_shipped_weight():
     assert confidence.JEV_WEIGHT == 0.0
     bands = [confidence.compute_confidence(f, jev_p=0.01).band for f in FINDINGS_715]
     assert bands == [confidence.compute_confidence(f).band for f in FINDINGS_715]
+
+
+# ── 7B (7.6, 7.10, 7.11) ────────────────────────────────────────────────────
+
+from audit_core.phases.p7_severity_triage.semi_automated_calibration import (  # noqa: E402
+    _is_refuted,
+    run_semi_automated_calibration,
+)
+
+
+def _calib(repo, out, prep, vf=None):
+    return run_semi_automated_calibration(
+        repo, prep, vf or _vf(), TM, {}, output_dir=out).to_dict()
+
+
+def test_7b_no_key_has_no_jev_fields(repo, out):
+    data = _calib(repo, out, _prep(repo, out))
+    assert '"jev"' not in json.dumps(data)
+
+
+def test_7_10_refuted_noul_is_a_fallback_only():
+    assert _is_refuted({"title": "REFUTED path"}) is True
+    assert _is_refuted({"title": "REFUTED path"}, argued_not_a_bug=False) is False
+    assert _is_refuted({"status": "invalid", "title": "x"}, argued_not_a_bug=False) is True
+
+
+def test_7_10_realism_and_design(repo, out):
+    vf = _vf()
+    vf["findings"][0]["preconditions"] = ["the oracle is down", "whenever users deposit"]
+    vf["findings"][0]["description"] = "working as intended"
+    prep = _prep(repo, out, vf)
+    base = _calib(repo, out, prep, vf)["findings"][0]
+    assert base["designVsImpl"]["isDesignIssue"] is True
+    stub = _stub({"realism.0": "realistic", "realism.1": "unrealistic",
+                  "designDecision": 0.9, "explicitlyNotDesign": 0.1,
+                  "designIsVulnerability": 0.9})
+    with jev.override_transport(stub):
+        f1 = _calib(repo, out, prep, vf)["findings"][0]
+    assert f1["conditionAnnotation"]["conditionRealism"] == "edge-case"
+    assert f1["jev"]["conditionAnnotation.conditionRealism"]["heuristicValue"] == "likely"
+    assert f1["designVsImpl"]["isDesignIssue"] is False
+    assert f1["jev"]["designVsImpl.isDesignIssue"]["heuristicValue"] is True
+    _ids_resolve(out.parent, f1)
+
+
+def test_7_11_warning_follows_noul_and_keeps_substring(repo, out):
+    vf = _vf()
+    vf["findings"][1]["severity"] = "High"
+    prep = _prep(repo, out, vf)
+    with jev.override_transport(_stub({"roundingSubDust": 0.95, "privilegedTrusted": 0.05,
+                                       "reentrancyNoExtraction": 0.05, "refuted": 0.05})):
+        f2 = _calib(repo, out, prep, vf)["findings"][1]
+    assert any("sub-dust" in w for w in f2["calibrationWarnings"])
+    assert f2["jev"]["calibrationWarnings.roundingSubDust"]["heuristicValue"] is False
+
+
+def test_7_6_chain_edges_come_from_the_7a_answer(repo, out):
+    with jev.override_transport(_stub({"enables.*": 0.05})):
+        prep = _prep(repo, out)
+        data = _calib(repo, out, prep)
+    f1 = data["findings"][0]
+    assert f1["chainDetection"]["isChained"] is False
+    assert f1["jev"]["chainDetection"]["answer"] == []
