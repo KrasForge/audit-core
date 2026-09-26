@@ -170,7 +170,12 @@ def _routing_skip(reason: str) -> dict:
     return {"signals": [], "lanes": [], "skippedReason": reason}
 
 
-def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> dict:
+def lane_routing_block(
+    fingerprint: dict | None,
+    threat: dict | None = None,
+    *,
+    lane_answers: dict | None = None,
+) -> dict:
     """The ``laneRouting`` block for ``review-prep.json``.
 
     Carries the distilled ``signals``, one ``{lane, because}`` entry per selected
@@ -181,6 +186,14 @@ def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> 
     the truth, which is that lane selection never ran. A ruleset/engine failure
     degrades the same way instead of taking the phase down with it; a lane hint
     is not worth failing an audit over. (#2415)
+
+    *lane_answers* are the typed model's per-lane Nouls over the fingerprint
+    (``jev_review.lane_selection_request``). The substring signals above once
+    selected lanes from JSON key names (#2363) and still read ``"fee" in
+    text``; a model answer adds a ``model:<lane>`` signal at the bench
+    threshold, never removes one, and the heuristic signal set travels beside
+    it as ``heuristicValue`` under ``jev``. Absent answers, the block is
+    exactly what it was. (#3856)
     """
     fp = fingerprint or {}
     th = threat or {}
@@ -190,13 +203,21 @@ def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> 
             "not routed (an empty lane list here is 'not evaluated', not "
             "'no lane applies')"
         )
+    jev_block: dict = {}
     try:
         signals = signals_from_fingerprint(fp, th)
+        if lane_answers:
+            from audit_core.phases.p4_manual_review.jev_review import apply_lane_answers
+
+            signals, jev_block = apply_lane_answers(signals, lane_answers)
         decisions = route_lanes(signals)
     except Exception as exc:  # ruleset missing/malformed, engine failure
         return _routing_skip(f"review-lane routing failed: {exc}")
-    return {
+    block = {
         "signals": sorted(signals),
         "lanes": [d.to_dict() for d in decisions],
         "skippedReason": "",
     }
+    if jev_block:
+        block["jev"] = jev_block
+    return block

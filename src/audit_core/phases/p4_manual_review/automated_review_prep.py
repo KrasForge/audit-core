@@ -33,7 +33,9 @@ from audit_core.models import (
     ReviewPrep,
     TransferSite,
     UpgradeCheck,
+    drop_unset_p4_jev_fields,
 )
+from audit_core.phases.p4_manual_review import jev_review
 from audit_core.review_routing import lane_routing_block
 from audit_core.runner import (
     log,
@@ -2266,6 +2268,12 @@ def leads_from_static_analysis(
             detector = str(finding.get("detector") or "")
             if detector and detector not in entry["detectors"]:
                 entry["detectors"].append(detector)
+            # The p3 true-positive probability (3.8), when the typed model
+            # produced one, goes into the 4.3 lead state. Absent in a run
+            # without the model, so the lead is unchanged. (#3864)
+            tp = finding.get("jevProbability")
+            if isinstance(tp, (int, float)) and not isinstance(tp, bool):
+                entry["tpProbability"] = max(float(tp), entry.get("tpProbability", 0.0))
             entry["severity"] = min(
                 entry.get("severity", "informational"), severity,
                 key=lambda s: rank.get(s, 5),
@@ -2391,6 +2399,9 @@ def run_automated_review_prep(
     _log("starting automated review prep")
 
     prep = ReviewPrep()
+    # The typed model (4.1-4.3, #3716). `None` without TYPESAFE_API_KEY, and
+    # then no state is built and review-prep.json is byte-identical.
+    js = jev_review.session_for(output_dir)
 
     # 4A.1
     prep.transferSites = scan_transfer_sites(
@@ -2407,9 +2418,15 @@ def run_automated_review_prep(
         repo, skip_tools=skip_tools, fingerprint=fingerprint,
         environment=environment, scope=scope,
     )
+    # 4A.2 guard kind. The identifier-tail test counts any modifier as a guard,
+    # so a `whenNotPaused`-only function read as access-controlled (#2456,
+    # #2457). The shared 1.8 access question answers "who can reach the write"
+    # and "what kind of guard", beside the tail verdict. (#3861)
+    if js is not None and prep.authSurface:
+        _jev_guard_kinds(repo, prep.authSurface, js)
     if prep.authSurface and output_dir:
         save_raw(output_dir, "auth-surface", json.dumps(
-            [a.__dict__ for a in prep.authSurface], indent=2,
+            [drop_unset_p4_jev_fields(a.__dict__) for a in prep.authSurface], indent=2,
         ))
 
     # 4A.3
@@ -2472,6 +2489,11 @@ def run_automated_review_prep(
                 f"4A.6 phase3-synthesis.json absent; rebuilt "
                 f"{len(prep.synthesisLeads)} lead(s) from static-analysis.json"
             )
+    # 4A.6 order. Both queues above are sorted by fixed keys; the lead a
+    # reviewer opens first was decided by file name (#3524). A per-lead Score
+    # re-orders them, each keeping its heuristic position. (#3864)
+    if js is not None and prep.synthesisLeads:
+        prep.synthesisLeads = _jev_order_leads(repo, prep.synthesisLeads, js)
     lead_note = _synthesis_lead_note(phase3_synthesis, prep.synthesisLeads)
     if lead_note:
         _log("4A.6 " + lead_note)
@@ -2488,7 +2510,16 @@ def run_automated_review_prep(
     # why-provenance the module exists to provide was never realised. This is
     # the artifact-facing half: each selected lane travels in review-prep.json
     # next to the signals that selected it. (#2415)
-    block = lane_routing_block(fingerprint, threat_model)
+    lane_answers = None
+    lane_jev: dict = {}
+    if js is not None and (fingerprint or threat_model):
+        # One request: ten lane Nouls over the fingerprint. (#3856)
+        st, qs = jev_review.lane_selection_request(fingerprint, threat_model)
+        res = js.ask(st, qs, consumer=jev_review.consumer("review-prep.json", "laneRouting"))
+        lane_answers = res.answers
+        if res.answers is None:
+            lane_jev = {"skippedReason": res.skippedReason}
+    block = lane_routing_block(fingerprint, threat_model, lane_answers=lane_answers)
     prep.laneRouting = LaneRouting(
         signals=[str(s) for s in block.get("signals", [])],
         lanes=[
@@ -2499,6 +2530,7 @@ def run_automated_review_prep(
             for e in block.get("lanes", [])
         ],
         skippedReason=str(block.get("skippedReason", "")),
+        jev=block.get("jev") or lane_jev,
     )
     if prep.laneRouting.skippedReason:
         _log("4A.7 review-lane routing did not run: " + prep.laneRouting.skippedReason)
@@ -2506,8 +2538,74 @@ def run_automated_review_prep(
         lanes = [le.lane for le in prep.laneRouting.lanes]
         _log(f"4A.7 routed {len(lanes)} review lane(s): {', '.join(lanes) or '(none)'}")
 
+    if js is not None:
+        js.flush()
     _log("done")
     return prep
+
+
+def _jev_guard_kinds(repo: Path, entries: list[AuthEntry], js) -> None:
+    """Ask the shared 1.8 access question per Solidity auth entry. (#3861)
+
+    Built with ``jev_questions.access_request`` so the state and questions are
+    identical to p1's, which makes it one cached decision with two consumers.
+    """
+    from audit_core.jev_questions import access_request
+
+    items, idx = [], []
+    for i, e in enumerate(entries):
+        if not e.function or not str(e.file).endswith(".sol"):
+            continue
+        state, qs = access_request(repo, e.file, e.function)
+        if state.get("skippedReason"):
+            continue
+        items.append((state, qs))
+        idx.append(i)
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-prep.json", f"authSurface[{i}]") for i in idx])
+    for i, res in zip(idx, results, strict=True):
+        if res.answers:
+            jev_review.apply_access_answers(entries[i], res.answers)
+
+
+def _jev_order_leads(repo: Path, leads: list[dict], js) -> list[dict]:
+    """Score every lead, all leads of one file in one request. (#3864)"""
+    from audit_core.jev_state import locus_state
+
+    files = jev_review.production_sources(repo)
+    groups: dict[str, list[tuple[int, dict, dict | None]]] = {}
+    for idx, lead in enumerate(leads):
+        ref = jev_review.lead_ref(lead)
+        body: dict | None = None
+        key = ""
+        if ref is not None:
+            key = str(ref[0])
+            st = locus_state(repo, f"{ref[0]}:{ref[1]}")
+            if not st.get("skippedReason"):
+                body = {"function": st.get("function", "")}
+        else:
+            src = jev_review.function_source(repo, str(lead.get("entryPoint") or ""), files)
+            if src is not None:
+                key, body = src["file"], src
+        groups.setdefault(key, []).append((idx, lead, body))
+    items = []
+    for entries in groups.values():
+        state, qs = jev_review.lead_group_request(entries)
+        if not jev_review.fits(state):
+            # The bodies are the aid; the lead facts alone still rank. Never
+            # truncated: a body is sent whole or not at all.
+            state, qs = jev_review.lead_group_request([(i, lead, None) for i, lead, _ in entries])
+        items.append((state, qs))
+    results = js.ask_many(items, consumers=[
+        jev_review.consumer("review-prep.json", "synthesisLeads")] * len(items))
+    scores = {}
+    for entries, res in zip(groups.values(), results, strict=True):
+        for idx, _lead, _body in entries:
+            ans = res.get(f"lead{idx}")
+            if ans is not None:
+                scores[idx] = ans
+    return jev_review.order_leads(leads, scores)
+
 
 def _forge_build_check(repo: Path) -> UpgradeCheck:
     """Verify the target compiles, so storage layouts are extractable at all.
