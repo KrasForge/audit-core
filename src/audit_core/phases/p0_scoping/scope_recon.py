@@ -739,11 +739,17 @@ def _hint_in_filename(stem: str, hint: str) -> bool:
         start = idx + 1
 
 
-def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
-    """Scan the repository for previous audit report files."""
-    entries: list[PreviousAuditEntry] = []
-    seen_paths: set[str] = set()
+def previous_audit_candidates(
+    repo: Path, *, widen: bool = False,
+) -> list[tuple[Path, str, bool]]:
+    """``(file, repo-relative path, filename filter accepted it)`` per candidate.
 
+    The filename filter is the heuristic half of 0.3. With *widen* the files
+    it rejects under a generic directory (`security/`, `reports/`) are listed
+    too, flagged ``False``, so a typed answer can admit a report the filename
+    does not name; without it the list is exactly what the filter accepts, in
+    the order it always had. (#3732)
+    """
     # Look in known audit directories. A file under an UNAMBIGUOUS audit
     # directory is accepted on its name alone; under a generic one
     # (`security/`, `reports/`) it must also look like an audit report — without
@@ -751,7 +757,7 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
     # output (`reports/coverage.html`) were reported as prior audits, with empty
     # auditor/date, straight into the client-facing scope.md. The top-level
     # branch below always applied the filter, so it was clearly intended. (#2702)
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, bool]] = []
     for dirname in _AUDIT_DIR_NAMES:
         strict = dirname in _STRICT_AUDIT_DIRS
         for base in (repo / dirname, repo / "docs" / dirname):
@@ -760,8 +766,9 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
             for f in base.rglob("*"):
                 if not (f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS):
                     continue
-                if strict or _AUDIT_FILE_PATTERNS.search(f.stem):
-                    candidates.append(f)
+                accepted = bool(strict or _AUDIT_FILE_PATTERNS.search(f.stem))
+                if accepted or widen:
+                    candidates.append((f, accepted))
 
     # Also check top-level files matching audit patterns. Guarded like every
     # other detector in this module: `run_scope_recon` used to raise
@@ -771,44 +778,51 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
         for f in sorted(repo.iterdir()):
             if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
                 if _AUDIT_FILE_PATTERNS.search(f.stem):
-                    candidates.append(f)
+                    candidates.append((f, True))
 
-    for f in candidates:
+    out: dict[str, tuple[Path, str, bool]] = {}
+    for f, accepted in candidates:
         try:
             rel = str(f.relative_to(repo))
         except ValueError:
             continue
-        if rel in seen_paths:
-            continue
-        seen_paths.add(rel)
+        prev = out.get(rel)
+        if prev is None:
+            out[rel] = (f, rel, accepted)
+        elif accepted and not prev[2]:
+            out[rel] = (prev[0], rel, True)
+    return list(out.values())
 
-        stem_lower = f.stem.lower().replace(" ", "-")
 
-        # Try to extract auditor from filename
-        auditor = ""
-        for hint, name in _AUDITOR_HINTS.items():
-            if _hint_in_filename(stem_lower, hint):
-                auditor = name
-                break
+def audit_entry_for(f: Path, rel: str) -> PreviousAuditEntry:
+    """The filename-derived entry for one prior-audit report file."""
+    stem_lower = f.stem.lower().replace(" ", "-")
 
-        # Try to extract date from filename
-        date = ""
-        dm = _DATE_IN_FILENAME.search(stem_lower)
-        if dm:
-            if dm.group(1):
-                date = f"{dm.group(1)}-{dm.group(2)}"
-            elif dm.group(3):
-                date = f"{dm.group(4)}-{_MONTHS[dm.group(3).lower()]}"
-            elif dm.group(5):
-                date = dm.group(5)
+    # Try to extract auditor from filename
+    auditor = ""
+    for hint, name in _AUDITOR_HINTS.items():
+        if _hint_in_filename(stem_lower, hint):
+            auditor = name
+            break
 
-        entries.append(PreviousAuditEntry(
-            auditor=auditor,
-            date=date,
-            reportPath=rel,
-        ))
+    # Try to extract date from filename
+    date = ""
+    dm = _DATE_IN_FILENAME.search(stem_lower)
+    if dm:
+        if dm.group(1):
+            date = f"{dm.group(1)}-{dm.group(2)}"
+        elif dm.group(3):
+            date = f"{dm.group(4)}-{_MONTHS[dm.group(3).lower()]}"
+        elif dm.group(5):
+            date = dm.group(5)
 
-    return entries
+    return PreviousAuditEntry(auditor=auditor, date=date, reportPath=rel)
+
+
+def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
+    """Scan the repository for previous audit report files."""
+    return [audit_entry_for(f, rel)
+            for f, rel, _ in previous_audit_candidates(repo)]
 
 
 _KNOWN_ISSUE_FILES = (
@@ -1167,7 +1181,12 @@ def run_scope_recon(
     # ever looked at files already in the repo, so a target that links its
     # prior report -- the common case -- produced `previousAudits: []` and no
     # known-issue screening at all. (#3493)
-    prev_audits = detect_previous_audits(repo)
+    # 0.3: with the key, a typed "is this an audit report?" reads each
+    # document's first page. (#3732)
+    if js.enabled:
+        prev_audits = _jev_previous_audits(js, repo, scope)
+    else:
+        prev_audits = detect_previous_audits(repo)
     linked = detect_linked_audits(repo)
     scope.previousAudits = prev_audits + linked
     if scope.previousAudits:
@@ -1664,5 +1683,97 @@ def _jev_upgrade_families(js: Any, repo: Path, scope: ScopeArtefact) -> None:
     if (model, surface) != heuristic:
         _log(f"upgrade model (Jev): {model or surface} (regex: "
              f"{heuristic[0] or heuristic[1]})")
+
+
+def _first_page(path: Path, limit: int = 3000) -> str:
+    """The first page of a report, as text: what 0.3 reads instead of a filename."""
+    from audit_core.phases.p0_scoping.prior_audits import extract_report_text
+
+    text = extract_report_text(path)
+    return text.split("\f", 1)[0][:limit]
+
+
+def _firm_labels() -> list[str]:
+    return sorted(set(_AUDITOR_HINTS.values())) + ["other", "unknown"]
+
+
+def firm_question() -> Any:
+    from audit_core.jev import Choice
+
+    return Choice("Which firm or contest platform produced this audit report?",
+                  _firm_labels())
+
+
+def apply_audit_report_answers(
+    candidates: list[tuple[PreviousAuditEntry, bool]],
+    answers: list[tuple[Any, Any] | None],
+) -> tuple[list[PreviousAuditEntry], list[dict]]:
+    """``(entries kept, entries dropped)`` from 0.3 answers. Pure.
+
+    *candidates* pairs each filename-derived entry with whether the filename
+    filter accepted it; *answers* is ``(auditReport Noul, firm Choice)`` per
+    candidate, or ``None``. The Noul keeps a report at or above
+    ``AUDIT_REPORT_TAU``, drops one at or below ``AUDIT_REPORT_LOW``, and lets
+    the filename verdict stand between: a design doc under `security/` was
+    counted as an audit (#2702). The firm is read from the first page only
+    when the document is a report and the Choice clears ``FIRM_CONFIDENCE``;
+    below it the filename's firm stands, and the answer is recorded as
+    ``unknown``, never as the most probable firm. (#3732)
+    """
+    from audit_core.phases.p0_scoping import jev_p0
+
+    kept: list[PreviousAuditEntry] = []
+    dropped: list[dict] = []
+    for (entry, heur), pair in zip(candidates, answers, strict=True):
+        if pair is None:
+            if heur:
+                kept.append(entry)
+            continue
+        rep, firm = pair
+        verdict = jev_p0.band(rep.probability if rep is not None else None,
+                              jev_p0.AUDIT_REPORT_TAU, jev_p0.AUDIT_REPORT_LOW)
+        keep = heur if verdict == "unknown" else verdict == "yes"
+        if not keep:
+            if heur and rep is not None:
+                dropped.append({"reportPath": entry.reportPath, "url": entry.url,
+                                **jev_p0.stamp(rep, True, value=verdict)})
+            continue
+        if rep is not None:
+            entry.jev["report"] = jev_p0.stamp(rep, heur, value=verdict)
+        if firm is not None and verdict == "yes":
+            label = firm.label(jev_p0.FIRM_CONFIDENCE)
+            applied = label not in ("unknown", "other") and label != entry.auditor
+            entry.jev["auditor"] = jev_p0.stamp(firm, entry.auditor, value=label,
+                                                applied=applied)
+            if applied:
+                entry.auditor = label
+        kept.append(entry)
+    return kept, dropped
+
+
+def _jev_previous_audits(js: Any, repo: Path, scope: ScopeArtefact
+                         ) -> list[PreviousAuditEntry]:
+    """0.3 shell: "is this an audit report?" plus the firm, per document."""
+    from audit_core.phases.p0_scoping import jev_p0
+
+    cands = previous_audit_candidates(repo, widen=True)
+    entries = [(audit_entry_for(f, rel), accepted) for f, rel, accepted in cands]
+    items, idx = [], []
+    for i, (f, rel, _) in enumerate(cands):
+        page = _first_page(f)
+        state = {"path": rel.replace("\\", "/"), "filename": f.name, "firstPage": page}
+        items.append((state, {"auditReport": jev_p0.AUDIT_REPORT, "firm": firm_question()}))
+        idx.append(i)
+    results = js.ask_many(items, consumers=[
+        {"auditReport": f"{_SCOPE}#previousAudits[{cands[i][1]}]",
+         "firm": f"{_SCOPE}#previousAudits[{cands[i][1]}].auditor"} for i in idx])
+    answers: list[tuple[Any, Any] | None] = [None] * len(cands)
+    for i, res in zip(idx, results, strict=True):
+        if res.ok:
+            answers[i] = (res.get("auditReport"), res.get("firm"))
+    kept, dropped = apply_audit_report_answers(entries, answers)
+    if dropped:
+        scope.jev.setdefault("previousAudits", {}).setdefault("dropped", []).extend(dropped)
+    return kept
 
 

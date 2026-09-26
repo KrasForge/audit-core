@@ -172,3 +172,72 @@ def test_in_scope_pins_and_never_empties():
     assert new_in == ["src/B.sol"]
     assert undecided == ["src/B.sol"]
     assert "test/C.sol" in new_out and ann["files"]["test/C.sol"]["pinned"]
+
+
+# ── 0.3: prior-audit report detection ───────────────────────────────────────
+
+
+def _audit_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    _w(repo, "audits/2024-01-trailofbits.md", "# Trail of Bits\nSecurity assessment of X.\n")
+    # A design doc under a generic dir, named like an audit (#2702).
+    _w(repo, "security/audit-plan.md", "# How we plan to get audited\nDesign notes.\n")
+    # An erc4626 doc the old `c4` hint matched.
+    _w(repo, "reports/erc4626-security-review.md", "# Findings\nCode4rena contest report.\n")
+    return repo
+
+
+def _audit_answers(name, q, state):
+    text = _state_text(state)
+    if name == "auditReport":
+        return 0.05 if "audit-plan" in text else 0.9
+    if name == "firm":
+        return "Code4rena" if "erc4626" in text else "Trail of Bits"
+    return None
+
+
+def test_previous_audits_no_key_unchanged(tmp_path):
+    from audit_core.phases.p0_scoping.scope_recon import detect_previous_audits
+
+    repo = _audit_repo(tmp_path)
+    entries = detect_previous_audits(repo)
+    paths = sorted(e.reportPath for e in entries)
+    assert "security/audit-plan.md" in paths  # the filename filter's verdict
+    assert all(not e.jev for e in entries)
+
+
+def test_previous_audits_typed(tmp_path):
+    from audit_core.phases.p0_scoping import jev_p0
+    from audit_core.phases.p0_scoping.scope_recon import ScopeArtefact, _jev_previous_audits
+
+    repo = _audit_repo(tmp_path)
+    scope = ScopeArtefact()
+    with jev.override_transport(StubTransport(_audit_answers)):
+        with jev_p0.session(tmp_path / "out" / "p0_scoping") as js:
+            entries = _jev_previous_audits(js, repo, scope)
+    by = {e.reportPath: e for e in entries}
+    assert "security/audit-plan.md" not in by  # #2702: the design doc is dropped
+    assert scope.jev["previousAudits"]["dropped"][0]["reportPath"] == "security/audit-plan.md"
+    tob = by["audits/2024-01-trailofbits.md"]
+    assert tob.auditor == "Trail of Bits" and tob.date == "2024-01"
+    assert tob.jev["report"]["heuristicValue"] is True
+    # The first page names the firm; the filename's (absent) firm is kept beside it.
+    c4 = by["reports/erc4626-security-review.md"]
+    assert c4.auditor == "Code4rena"
+    assert c4.jev["auditor"]["heuristicValue"] == ""
+    _ids_resolve(tmp_path / "out")
+
+
+def test_low_confidence_firm_is_unknown_not_the_top_label():
+    from audit_core.phases.p0_scoping.scope_recon import (
+        PreviousAuditEntry,
+        apply_audit_report_answers,
+    )
+
+    rep = jev.JevAnswer("auditReport", "noul", 0.9, 0.9, {}, None, "m", "d", "JEV-000000000003")
+    firm = jev.JevAnswer("firm", "choice", "Zellic", 0.4, {"Zellic": 0.4}, 0.4, "m", "d",
+                         "JEV-000000000004")
+    kept, _ = apply_audit_report_answers(
+        [(PreviousAuditEntry(auditor="Spearbit", reportPath="a.md"), True)], [(rep, firm)])
+    assert kept[0].auditor == "Spearbit"
+    assert kept[0].jev["auditor"]["value"] == "unknown"
