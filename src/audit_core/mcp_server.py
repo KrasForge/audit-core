@@ -3967,7 +3967,12 @@ async def async_composition(
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # repo + the audit-output root turn on the Jev 4.12 pass (off without
+    # TYPESAFE_API_KEY). (#3904)
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, repo=r, output_dir=o,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+    )
     return await _write_and_return(p4 / "async-composition.json", result, ctx)
 
 

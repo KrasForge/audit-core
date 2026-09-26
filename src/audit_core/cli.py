@@ -7604,7 +7604,12 @@ def _cmd_async_composition(args: argparse.Namespace) -> None:
     tm = _load_json(
         args.threat_model, p2 / "threat-model.json", None, "threat-model.json",
     )
-    result = run_async_composition_review(atk or None, threat_model=tm or None)
+    # repo + the audit-output root turn on the Jev 4.12 pass (off without
+    # TYPESAFE_API_KEY). (#3904)
+    result = run_async_composition_review(
+        atk or None, threat_model=tm or None, repo=repo, output_dir=output_dir,
+        message_catalog=_read_json_or_none(p2 / "message-catalog.json"),
+    )
 
     out_path = p4 / "async-composition.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
