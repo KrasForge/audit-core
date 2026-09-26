@@ -4844,6 +4844,27 @@ class LineageEvent:
 
 # ── Phase 6A — Automated Exploit Prep ────────────────────────────────────
 
+#: The Phase 6 Jev provenance keys. Each is optional and holds a typed-model
+#: answer only when the model actually ran (docs/jev-integration.md §2): a run
+#: without TYPESAFE_API_KEY must serialise byte-identically to one from before
+#: the model existed, so an empty one is dropped rather than written as `{}` or
+#: `[]`. (#3718)
+_P6_JEV_KEYS = frozenset({"jev", "proposal", "preScore", "reopenSignals"})
+#: `RedTeamCheck`'s answer fields, which are dropped only on a check. (#3824)
+_RED_TEAM_ANSWER_KEYS = ("answer", "probability", "decisionId")
+
+
+def _drop_empty_jev(data: object) -> object:
+    """*data* with every empty Phase 6 Jev key removed, recursively. (#3718)"""
+    if isinstance(data, dict):
+        return {
+            k: _drop_empty_jev(v) for k, v in data.items()
+            if not (k in _P6_JEV_KEYS and v in ({}, [], "", None))
+        }
+    if isinstance(data, list):
+        return [_drop_empty_jev(v) for v in data]
+    return data
+
 
 @dataclass
 class EconomicsTemplate:
@@ -4884,6 +4905,12 @@ class ExploitCandidate:
     convergence: int = 0
     foundByLanes: list[str] = field(default_factory=list)
     needsRefutation: bool = False
+    #: Typed-model provenance, keyed by the field the answer fed
+    #: (`suggestedClassification`, `requiredActor`, `privilegeFlag`, `order`,
+    #: `economicsTemplate.flashLoanAvailable`). Each entry carries the decision
+    #: id, the probability and the heuristic value it sat beside. Absent unless
+    #: the model ran. (#3797, #3803, #3807, #3817)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4903,6 +4930,9 @@ class ExploitPrep(_Artefact):
     # Empty by default. (#1279)
     coverageLimitations: list[str] = field(default_factory=list)
 
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
+
 
 # ── Phase 6B — Semi-Automated Validation ─────────────────────────────────
 
@@ -4912,6 +4942,15 @@ class RedTeamCheck:
     question: str = ""
     category: str = ""
     relevant: bool = True
+    #: `yes` | `no` | `unknown`: a typed-model answer to `question`, or `""`
+    #: when nothing answered it. The checklist used to be a prompt with no
+    #: answer slot, so it was never a recorded result. A model answer is a
+    #: diagnostic for the agent and for the 6B.5 signals; it never changes a
+    #: pocRun or `poc.verified`, and `redTeamReason` stays the agent's prose.
+    #: `validate` rejects an `answer` without its `decisionId`. (#3824)
+    answer: str = ""
+    probability: float | None = None
+    decisionId: str = ""
 
 
 @dataclass
@@ -4943,6 +4982,10 @@ class IncentiveScreen:
     repeatable: str = ""
     scalesWithTvl: str = ""
     notes: str = ""
+    #: Typed-model provenance for `repeatable` (the label rule kept as its
+    #: `heuristicValue`). `profitable` is never a model question: it stays tied
+    #: to the economic evidence. Absent unless the model ran. (#3829)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4953,6 +4996,10 @@ class ValidatedCandidate:
     confidenceSignals: int = 0
     classificationValidated: bool = False
     notes: str = ""
+    #: The typed-model signal the verdict counted (`exploitLikely`) and the
+    #: ordering Score (`order`), each with its decision id. Absent unless the
+    #: model ran. (#3833)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5024,6 +5071,16 @@ class ExploitValidation(_Artefact):
     tenderlySimulations: list[TenderlySimulationResult] = field(
         default_factory=list
     )
+
+    def to_dict(self) -> dict:
+        data = _drop_empty_jev(asdict(self))
+        assert isinstance(data, dict)
+        for cl in data.get("redTeamChecklists") or []:
+            for check in cl.get("checks") or []:
+                for key in _RED_TEAM_ANSWER_KEYS:
+                    if check.get(key) in ("", None):
+                        check.pop(key, None)
+        return data
 
 
 # ── Phase 6C — Manual Exploit Development ────────────────────────────────
@@ -5130,6 +5187,10 @@ class ValidatedFinding:
     requiredActor: str = ""
     actorTrustLevel: str = ""
     privilegeFlag: str = ""
+    #: Typed-model provenance, keyed by the field it pre-scored or filled
+    #: (`notApplicable`, `economics.outcome`, and the author fields an applied
+    #: proposal filled). Absent unless the model ran. (#3838, #3841, #3847)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5145,6 +5206,9 @@ class DiscardedCandidate:
 class ValidatedFindings(_Artefact):
     findings: list[ValidatedFinding] = field(default_factory=list)
     discarded: list[DiscardedCandidate] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 6.7 — Chained / Multi-step Exploit Construction ────────────────
@@ -5389,6 +5453,14 @@ class ProfitabilityLedger(_Artefact):
     estimatorsRun: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Advisory typed-model answer to "does safety rest on a trusted set?",
+    #: beside the keyword detection it would replace. It never adds, drops or
+    #: re-prices a row: `determined`, `flagged` and every margin are arithmetic
+    #: and stay as computed (§2.5). Absent unless the model ran. (#3872)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 3.2.7 — the monotonicity domain (#3101) ────────────────────────
@@ -5831,6 +5903,13 @@ class EconomicAttackPaths(_Artefact):
     patternsConsidered: list[str] = field(default_factory=list)
     coverageLimitations: list[str] = field(default_factory=list)
     notes: str = ""
+    #: Typed-model answers per capability ("does the attacker gain C?"), with
+    #: the substring detection kept as `heuristicValue`. Absent unless the
+    #: model ran. (#3872)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 6.8 — Economic portfolio optimization (clingo, #2012) ──────────
@@ -5898,6 +5977,12 @@ class AuthorFieldTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model pre-fill for the closed-vocabulary author fields only
+    #: (`invariantViolated`, `requiresBroken`), with a `jev` block carrying a
+    #: decision id per answer. A proposal for the agent to confirm and pass to
+    #: `apply_author_field_proposals`, which never clobbers. The prose fields
+    #: are never proposed. Absent unless the model ran. (#3847)
+    proposal: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -5912,6 +5997,9 @@ class AuthorFieldTasks(_Artefact):
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 @dataclass
@@ -6150,6 +6238,13 @@ class RefutationTask(_Artefact):
     targetFields: list[str] = field(default_factory=list)
     context: dict = field(default_factory=dict)
     instructions: str = ""
+    #: Typed-model pre-score: `refutedProbability` (a Noul) and
+    #: `proposedSeverity` (a Score), each with its decision id. A ranking
+    #: signal for which task to attempt first. It is never a verdict:
+    #: `rationale` and `attackPath` stay the agent's, and a pre-score passed
+    #: back without a rationale is a re-open signal only. Absent unless the
+    #: model ran. (#3854)
+    preScore: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -6158,6 +6253,13 @@ class RefutationTasks(_Artefact):
     taskCount: int = 0
     schemaHint: dict = field(default_factory=dict)
     notes: str = ""
+    #: Per triaged finding the typed-model candidate filter judged, the Noul
+    #: that replaced the `_BENIGN_MARKERS` pass, with the marker kept as
+    #: `heuristicValue`. Absent unless the model ran. (#3854)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 @dataclass
@@ -6167,6 +6269,13 @@ class RefutationApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: Typed-model `refuted` pre-scores passed back with no rationale. Not
+    #: applied: a verdict without an agent-written argument cannot close or
+    #: reopen anything. Listed so the auditor still sees the signal. (#3854)
+    reopenSignals: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
@@ -8820,6 +8929,14 @@ class EconomicModelingReport(_Artefact):
         default_factory=TokenSinkSourceReport
     )
     notes: str = ""
+    #: Typed-model answers the 6D modules consumed: `governanceToken` (does a
+    #: governance token's vote execute?) and `paramUnits` (the unit basis per
+    #: sourced parameter), each beside its keyword/magnitude `heuristicValue`.
+    #: Absent unless the model ran. (#3872)
+    jev: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return _drop_empty_jev(asdict(self))  # type: ignore[return-value]
 
 
 # ── monitoring.json (Phase 10) ──────────────────────────────────────────────
