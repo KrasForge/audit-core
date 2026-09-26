@@ -781,9 +781,90 @@ def _mark_dynamically_confirmed(finding: dict, v: Violation) -> None:
         finding["severity"] = v.severity
 
 
+def _finding_items(findings: object) -> list[dict]:
+    """The finding rows of a findings.json payload, in any sanctioned shape."""
+    if isinstance(findings, list):
+        items = findings
+    elif isinstance(findings, dict) and isinstance(findings.get("findings"), list):
+        items = findings["findings"]
+    else:
+        items = []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _joins_existing(v: Violation, by_id: dict, by_title: dict) -> bool:
+    fid = (v.findingId or "").strip()
+    return bool((fid and fid in by_id) or by_title.get(v.property.strip().lower()))
+
+
+def propose_finding_joins(
+    findings: object, violations: list[Violation], *, output_dir: Path | None,
+) -> dict[int, dict]:
+    """5.10: which existing finding an unmatched violation demonstrates. Shell.
+
+    A violation joins a finding by id, else by exact title; a reworded title
+    misses and becomes a fresh ``DYN-NNN`` duplicate instead of confirming the
+    finding it reproduced. One Choice per violation that matches nothing, over
+    the existing finding ids plus ``none``, with the violation (property,
+    counterexample, its 5.6 ``triageClass``) and each finding's title, root
+    cause and locus in state. Returns ``{violation index: proposal}`` for the
+    confident answers only. A proposal never writes ``dynamicallyConfirmed``
+    and never suppresses the ``DYN-NNN`` entry; the agent or auditor applies
+    it. ``{}`` when the model did not run. (#3773)
+    """
+    from audit_core.phases.p5_dynamic_analysis import jev_dynamic as jd
+
+    items = _finding_items(findings)
+    by_id = {str(it.get("id") or "").strip(): it for it in items
+             if str(it.get("id") or "").strip()}
+    by_title = {
+        key: it for it in items
+        if (key := (it.get("property", "") or it.get("title", "")).strip().lower())
+    }
+    orphans = [i for i, v in enumerate(violations) if not _joins_existing(v, by_id, by_title)]
+    if not orphans or not by_id:
+        return {}
+    options = jd.capped({
+        fid: str(it.get("title") or it.get("property") or "") for fid, it in by_id.items()})
+    candidates = [
+        {"id": fid, "title": str(it.get("title") or it.get("property") or ""),
+         "rootCause": str(it.get("rootCause") or ""),
+         "locus": str(it.get("location") or it.get("locus") or it.get("file") or "")}
+        for fid, it in by_id.items() if fid in options
+    ]
+    question = jd.finding_join_question(options)
+    with jd.session(output_dir) as js:
+        if not js.enabled:
+            _log(f"violations carry no finding-join proposal: {js.skippedReason}")
+            return {}
+        items_q = [
+            ({"violation": {
+                "property": violations[i].property, "tool": violations[i].tool,
+                "method": violations[i].method,
+                "counterexample": violations[i].counterexample,
+                "triageClass": violations[i].triageClass},
+              "findings": candidates}, {"finding": question})
+            for i in orphans
+        ]
+        results = js.ask_many(items_q, consumers=[
+            f"p5_dynamic_analysis/test-results.json#violations[{i}].proposedFindingId"
+            for i in orphans])
+    out: dict[int, dict] = {}
+    for i, res in zip(orphans, results, strict=True):
+        ans = res.get("finding")
+        if ans is None:
+            continue
+        label = ans.label(jd.FINDING_JOIN_TAU)
+        if label in options:
+            out[i] = {"proposedFindingId": label, **jd.stamp(ans)}
+    return out
+
+
 def update_findings_with_violations(
     findings: dict,
     violations: list[Violation],
+    *,
+    proposals: dict[int, dict] | None = None,
 ) -> dict:
     """Fold dynamic-analysis violations back into findings.json.
 
@@ -799,6 +880,12 @@ def update_findings_with_violations(
 
     ``findings["findings"]`` is the real top-level list key (``ManualFindings``
     has no ``items``).
+
+    *proposals* (from :func:`propose_finding_joins`) maps a violation index to
+    the finding the typed model thinks it demonstrates. It is applied to an
+    orphan only, and only as ``proposedFindingId`` on the violation and on its
+    ``DYN-NNN`` entry: the entry is still created, and ``dynamicallyConfirmed``
+    is set by the id / title join alone. (#3773)
     """
     # `mcp_server._load_findings` documents and supports a **bare list**
     # findings.json, so that shape is sanctioned inside this codebase — but both
@@ -849,7 +936,7 @@ def update_findings_with_violations(
         if m:
             dyn_max = max(dyn_max, int(m.group(1)))
 
-    for v in violations:
+    for vi, v in enumerate(violations):
         fid = (v.findingId or "").strip()
         title_key = v.property.strip().lower()
 
@@ -878,6 +965,13 @@ def update_findings_with_violations(
             "counterexample": v.counterexample,
             "dynamicallyConfirmed": True,
         }
+        proposal = (proposals or {}).get(vi)
+        if proposal:
+            prov = {k: val for k, val in proposal.items() if k != "proposedFindingId"}
+            v.proposedFindingId = proposal["proposedFindingId"]
+            v.jev = {**v.jev, "proposedFindingId": prov}
+            entry["proposedFindingId"] = proposal["proposedFindingId"]
+            entry["jev"] = {"proposedFindingId": prov}
         items.append(entry)
         by_id[new_id] = entry
         if title_key:
@@ -1381,7 +1475,9 @@ def run_manual_dynamic_analysis(
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:
         _log(f"updating findings with {len(all_violations)} violations")
-        updated = update_findings_with_violations(findings, all_violations)
+        proposals = propose_finding_joins(findings, all_violations, output_dir=output_dir)
+        updated = update_findings_with_violations(
+            findings, all_violations, proposals=proposals)
         if output_dir:
             findings_path = (
                 phase_output_dir(output_dir, "p4_manual_review")

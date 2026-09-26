@@ -676,3 +676,62 @@ def test_result_rows_carry_the_hint_through_the_model(tmp_path):
     dumped = result.to_dict()
     assert dumped["violations"][0]["mergeHint"][0]["jevProbability"] == pytest.approx(0.7)
     assert "mergeHint" not in dumped["testRuns"][0]
+
+
+# ── 5.10: violation-to-finding join proposal ─────────────────────────────────
+
+
+def _findings() -> dict:
+    return {"findings": [
+        {"id": "F-001", "title": "Withdraw lets a user take more than their share",
+         "rootCause": "shares are burned after the transfer", "location": "src/V.sol:40"},
+        {"id": "F-002", "title": "Owner can pause forever", "rootCause": "no timelock"},
+    ]}
+
+
+def _viols() -> list[Violation]:
+    return [
+        Violation(property="invariant_userCannotWithdrawMoreThanDeposited",
+                  method="invariant-fuzz", tool="forge", counterexample="withdraw(5)",
+                  severity="high"),
+        Violation(property="Owner can pause forever", method="invariant-fuzz",
+                  tool="forge", severity="high"),
+    ]
+
+
+def _confirmed(findings: dict) -> set[str]:
+    return {f["id"] for f in findings["findings"] if f.get("dynamicallyConfirmed")}
+
+
+def test_finding_join_without_key_is_byte_identical(tmp_path):
+    plain = mda.update_findings_with_violations(_findings(), _viols())
+    viols = _viols()
+    proposals = mda.propose_finding_joins(_findings(), viols, output_dir=tmp_path)
+    assert proposals == {}
+    keyed = mda.update_findings_with_violations(_findings(), viols, proposals=proposals)
+    assert json.dumps(keyed) == json.dumps(plain)
+    assert all("proposedFindingId" not in v
+               for v in DynamicAnalysisResults(violations=viols).to_dict()["violations"])
+
+
+def test_reworded_violation_is_proposed_not_confirmed(tmp_path):
+    asked: list[str] = []
+
+    def answer(name, q, state):
+        asked.append(state["violation"]["property"])
+        return "F-001"
+
+    plain = mda.update_findings_with_violations(_findings(), _viols())
+    viols = _viols()
+    with jev.override_transport(StubTransport(answer)):
+        proposals = mda.propose_finding_joins(_findings(), viols, output_dir=tmp_path)
+    # The exact-title violation joins without a question.
+    assert asked == ["invariant_userCannotWithdrawMoreThanDeposited"]
+    keyed = mda.update_findings_with_violations(_findings(), viols, proposals=proposals)
+    assert _confirmed(keyed) == _confirmed(plain) == {"F-002", "DYN-001"}
+    dyn = next(f for f in keyed["findings"] if f["id"] == "DYN-001")
+    assert dyn["proposedFindingId"] == "F-001" and dyn["dynamicallyConfirmed"] is True
+    assert viols[0].proposedFindingId == "F-001"
+    assert viols[0].jev["proposedFindingId"]["jevDecisionId"] in _ids(tmp_path)
+    f1 = next(f for f in keyed["findings"] if f["id"] == "F-001")
+    assert "dynamicallyConfirmed" not in f1
