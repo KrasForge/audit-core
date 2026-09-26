@@ -7498,6 +7498,23 @@ class ScannerHealth:
 # ── Phase 9B — Semi-Automated Remediation Review ─────────────────────────
 
 
+@dataclass(frozen=True, slots=True)
+class FixInducedFinding:
+    """One hazard a fix diff INTRODUCED, located on the line it added. (#3906)
+
+    ``source`` is ``pattern`` (the 9B.4 added-line regex scan) or
+    ``diff-rescan`` (9B.6, the real detectors scoped to added lines). ``file``
+    is blank and ``line`` 0 only when a pattern matched across added lines and
+    no single one carries it.
+    """
+
+    detector: str = ""
+    file: str = ""
+    line: int = 0
+    source: str = ""
+    description: str = ""
+
+
 @dataclass
 class FixDiffReview:
     findingId: str = ""
@@ -7520,6 +7537,12 @@ class FixDiffReview:
     fixInducedHits: list[str] = field(default_factory=list)
     # 9B.6 — findings from a real detector run scoped to the fix diff's added lines
     diffScopedFindings: list[str] = field(default_factory=list)
+    #: The two lists above as structured records (detector, file, line). They
+    #: used to reach only `regressionRiskNotes` as prose, which nothing reads,
+    #: so a fix that introduced a new reentrancy or unchecked call was still
+    #: reported `fixed`. `derive_statuses` now refuses `fixed` while this is
+    #: non-empty. The string lists stay for the reader. (#3906)
+    fixInducedFindings: list[FixInducedFinding] = field(default_factory=list)
     #: fix | mitigation | unknown. Defaulted to `fix` for every finding on a run
     #: where nothing was read, which `derive_statuses` then consults. Only
     #: promoted off `unknown` when a diff was actually read. (#3463)

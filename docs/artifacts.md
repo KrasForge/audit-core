@@ -1087,7 +1087,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 | Field | Type | Notes |
 |---|---|---|
-| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification; `fixInducedFindings` (`list[FixInducedFinding]`: detector, file, line, source) holds the hazards a fix added and blocks a `fixed` status (#3906) |
 | `regressionRiskNotes` | `list[str]` | New-bug risk |
 | `incompleteFixes` | `list[str]` | Symptom-only fixes |
 | `degraded` | `bool` | Diff-tooling flag |
