@@ -320,3 +320,66 @@ def test_7_6_chain_edges_come_from_the_7a_answer(repo, out):
     f1 = data["findings"][0]
     assert f1["chainDetection"]["isChained"] is False
     assert f1["jev"]["chainDetection"]["answer"] == []
+
+
+# ── 7C (7.12, 7.13) ─────────────────────────────────────────────────────────
+
+from audit_core.phases.p7_severity_triage.manual_severity_judgment import (  # noqa: E402
+    run_manual_severity_judgment,
+)
+
+TM_7C = {"environmentAssumptions": [
+    {"assumption": "The oracle price is validated against a TWAP"},
+    {"assumption": "Keepers are trusted"},
+]}
+
+
+def _vf_7c():
+    vf = _vf()
+    vf["findings"][0]["preconditions"] = ["the oracle price can be manipulated"]
+    vf["findings"][1]["classification"] = "weird-class"  # same impact enum as F-1
+    return vf
+
+
+def _triage(repo, out, vf):
+    prep = _prep(repo, out, vf)
+    cal = _calib(repo, out, prep, vf)
+    return run_manual_severity_judgment(
+        repo, prep, cal, vf, TM_7C, {}, output_dir=out).to_dict()
+
+
+def test_7c_no_key_unchanged(repo, out):
+    data = _triage(repo, out, _vf_7c())
+    blob = json.dumps(data)
+    assert '"jev"' not in blob and "proposedDuplicateOf" not in blob
+
+
+def test_7_12_duration_record_kind_and_proposed_duplicate(repo, out):
+    vf = _vf_7c()
+    base = {f["id"]: f for f in _triage(repo, out, vf)["findings"]}
+    stub = _stub({"duration": "none", "recordKind": "scaffold-artifact",
+                  "duplicateOf": "F-2", "contradicts.*": 0.05})
+    with jev.override_transport(stub):
+        data = _triage(repo, out, vf)
+    f1 = {f["id"]: f for f in data["findings"]}["F-1"]
+    assert f1["duration"] == "none"
+    # the class rule's value (7A's stubbed Nouls made the pre-fill permanent)
+    assert f1["jev"]["duration"]["heuristicValue"] == "permanent"
+    # advisory only: recordKind and duplicateOf stay on the deterministic rule
+    assert f1["recordKind"] == base["F-1"]["recordKind"]
+    assert f1["duplicateOf"] == base["F-1"]["duplicateOf"]
+    assert f1["jev"]["recordKind"]["applied"] is False
+    assert f1["proposedDuplicateOf"] == "F-2"
+    _ids_resolve(out.parent, data)
+
+
+def test_7_13_contradiction_noul(repo, out):
+    vf = _vf_7c()
+    stub = _stub({"contradicts.0.1": 0.9, "contradicts.*": 0.05})
+    with jev.override_transport(stub):
+        data = _triage(repo, out, vf)
+    f1 = {f["id"]: f for f in data["findings"]}["F-1"]
+    assert "contradicts assumption: the oracle price is validated against a twap" in f1["conditions"]
+    rec = f1["jev"]["assumptionContradiction.0"]
+    assert rec["heuristicValue"] == "" and rec["answer"].startswith("the oracle")
+    assert f1["severity"] == {f["id"]: f for f in _triage(repo, out, vf)["findings"]}["F-1"]["severity"]
