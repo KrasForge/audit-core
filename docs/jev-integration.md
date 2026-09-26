@@ -1,6 +1,8 @@
 # Jev integration: the per-phase decision map
 
-Status: **survey and proposal**. Nothing here is built yet. This document is the
+Status: **survey and proposal**. Nothing here is built yet. Tracking: #3710
+(epic), with one group issue per section below (#3711 Tier 0, #3712 to #3722
+Phases 0 to 10, #3723 the defects in §5) and one sub-issue per table row. This document is the
 result of reading every phase module for the places where the framework makes a
 judgement today, and asking which of those a non-generative typed-decision model
 could answer better. It is the design input for the integration, and the list a
