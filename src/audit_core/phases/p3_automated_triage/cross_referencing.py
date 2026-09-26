@@ -108,6 +108,20 @@ def is_style_or_gas(detector: str) -> bool:
     return any(m in name for m in _STYLE_GAS_MARKERS)
 
 
+def _style_or_gas(item) -> bool:
+    """:func:`is_style_or_gas`, unless 3.2.1 recorded a model answer for the
+    row: then the per-finding "style, gas or QA?" Noul decides, because a
+    detector whose name is not on the list was carried as security. The
+    substring verdict is what ``heuristicValue`` keeps. (Jev 3.7, #3777)"""
+    sig = (getattr(item, "jevSignals", None) or {}).get("styleOrGas") or {}
+    p = sig.get("jevProbability")
+    if isinstance(p, (int, float)):
+        from audit_core.phases.p3_automated_triage.jev_triage import STYLE_GAS_THRESHOLD
+
+        return p >= STYLE_GAS_THRESHOLD
+    return is_style_or_gas(item.detector)
+
+
 def _in_scope_rs_files(repo, scope: dict) -> list[str]:
     """Return in-scope ``.rs`` file paths (relative to *repo*)."""
     from pathlib import Path as _P
@@ -1240,7 +1254,7 @@ def run_cross_referencing(
         # A style or gas row is never promoted by a FILE-level cross-reference.
         # Only an explicit custom rule or a high-signal detector can lift one,
         # and neither of those is a proximity match. (#3583)
-        if is_style_or_gas(s.detector) and s.detector not in _HIGH_SIGNAL_DETECTORS:
+        if _style_or_gas(s) and s.detector not in _HIGH_SIGNAL_DETECTORS:
             remaining_suspicious.append(s)
             continue
 

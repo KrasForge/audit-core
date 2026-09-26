@@ -78,6 +78,14 @@ def test_low_true_positive_withholds_promotion(tmp_path):
     assert not t.confirmedLeads and t.suspicious
 
 
+def test_style_gas_answer_gates_promotion(tmp_path):
+    # A detector name off the style/gas list, judged style by the model in 3.2.1.
+    row = dict(SUSP, jevSignals={"styleOrGas": {"jevDecisionId": "JEV-cccccccccccc",
+                                                "jevProbability": 0.95}})
+    t, _ = _run(tmp_path, {"suspicious": [row]})
+    assert not t.confirmedLeads and t.suspicious
+
+
 def test_jev_fields_survive_promotion_and_rebuild(tmp_path):
     row = dict(SUSP, jevProbability=0.8, jevDecisionId="JEV-aaaaaaaaaaaa",
                llmReasoning="jev JEV-aaaaaaaaaaaa p=0.8000 model=jev-latest")
