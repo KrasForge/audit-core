@@ -575,3 +575,41 @@ def test_setup_revert_is_a_harness_artefact_not_a_property_failure(tmp_path):
     assert any("new Vault" in s.get("setUpSource", "") for s in states)
     assert {v.triageClass for v in viols} == {"harness-setup", "real-breach"}
     assert by["setUp()"].jev["triageClass"]["jevDecisionId"] in _ids(tmp_path / "out")
+
+
+# ── 5.8: Certora vacuity advice (the SMTChecker half is tested with 5.6) ─────
+
+from audit_core.phases.p5_dynamic_analysis import certora_spec as cs  # noqa: E402
+
+_SPEC = """
+rule stub() { assert true; }
+rule impossible(env e) { require e.msg.value > 5; require e.msg.value < 3; assert totalSupply() >= 0; }
+rule solvent(env e) { assert totalAssets() >= totalSupply(); }
+"""
+_SRC = "contract Vault {\n  uint256 public totalAssets;\n  function deposit() external {}\n}\n"
+
+
+def test_certora_vacuity_without_key_adds_nothing(tmp_path):
+    spec = tmp_path / "Vault.spec"
+    spec.write_text(_SPEC)
+    assert cs.vacuous_rule_names(spec) == {"stub"}
+    assert cs.advise_vacuity(["impossible", "solvent"], spec, contract="Vault",
+                             source_text=_SRC, output_dir=tmp_path) == []
+
+
+def test_certora_vacuity_is_advisory_per_proven_rule(tmp_path):
+    spec = tmp_path / "Vault.spec"
+    spec.write_text(_SPEC)
+
+    def answer(name, q, state):
+        assert state["contract_context"]["contract"] == "Vault"
+        return 0.85 if "msg.value < 3" in state["rule"] else 0.05
+
+    with jev.override_transport(StubTransport(answer)):
+        advice = cs.advise_vacuity(["impossible", "solvent"], spec, contract="Vault",
+                                   source_text=_SRC, output_dir=tmp_path)
+    assert cs.vacuous_rule_names(spec) == {"stub"}          # the regex set is unchanged
+    by = {a["rule"]: a for a in advice}
+    assert by["impossible"]["jevProbability"] == pytest.approx(0.85)
+    assert by["solvent"]["jevProbability"] == pytest.approx(0.05)
+    assert all(a["jevDecisionId"] in _ids(tmp_path) for a in advice)
