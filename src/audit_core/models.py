@@ -2848,6 +2848,43 @@ class Invariants(_Artefact):
     coverageLimitation: str = ""
 
 
+# ── Phase 5 typed-decision fields (#3717) ──────────────────────────────────
+# Phase 5 records carry a Jev answer only when the typed-decision model ran for
+# them. A run without ``TYPESAFE_API_KEY`` must write artefacts byte-identical
+# to the ones written before the model existed, and an always-present
+# ``"jev": {}`` / ``"triageClass": ""`` on every row would change every record
+# of every run to say nothing. So these keys are dropped from the serialised
+# form while unset, and a model run is the only thing that makes them appear.
+# (#3710 §2, #3717)
+
+#: Keys a Phase 5 record carries only when the model answered for it.
+P5_JEV_FIELDS: frozenset[str] = frozenset({
+    "jev", "triageClass", "duplicateOf", "proposedFindingId", "mergeHint",
+    "proposedCause", "mergeProposals", "equivalentMutant",
+})
+
+
+def drop_unset_p5_jev_fields(obj: object) -> object:
+    """*obj* with every unset :data:`P5_JEV_FIELDS` key removed, recursively."""
+    if isinstance(obj, dict):
+        return {
+            k: drop_unset_p5_jev_fields(v) for k, v in obj.items()
+            if not (k in P5_JEV_FIELDS and v in (None, "", {}, []))
+        }
+    if isinstance(obj, list):
+        return [drop_unset_p5_jev_fields(v) for v in obj]
+    return obj
+
+
+class _P5JevArtefact(_Artefact):
+    """A Phase 5 artefact whose records may carry model-only fields (above)."""
+
+    def to_dict(self) -> dict:
+        out = drop_unset_p5_jev_fields(asdict(self))  # type: ignore[call-overload]
+        assert isinstance(out, dict)
+        return out
+
+
 # ── invariants-consolidated.json ────────────────────────────────────────────
 # The pipeline states the protocol's invariants in four artefacts across three
 # phases and nothing merged them, so p5 read one of the four and threw away the
@@ -2886,10 +2923,14 @@ class ConsolidatedInvariant:
     #: A ready-made regression test — the fix must make this one pass.
     witness: str = ""
     machineCheckable: bool = False
+    #: Model answers that fed this entry's order inside its evidence tier and
+    #: any "same property?" merge proposal it is part of. Present only when the
+    #: model ran. (#3731)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class ConsolidatedInvariants(_Artefact):
+class ConsolidatedInvariants(_P5JevArtefact):
     invariants: list[ConsolidatedInvariant] = field(default_factory=list)
     totalCandidates: int = 0
     deduped: int = 0
@@ -2901,6 +2942,10 @@ class ConsolidatedInvariants(_Artefact):
     #: artefact exists to expose.
     excluded: list[dict] = field(default_factory=list)
     notes: str = ""
+    #: Pairs the model judged to state the same property in different words.
+    #: A proposal, never a merge: both entries stay. Present only when the
+    #: model ran. (#3731)
+    mergeProposals: list[dict] = field(default_factory=list)
 
 
 # ── reference-differential.json ─────────────────────────────────────────────
@@ -2940,10 +2985,14 @@ class ReferenceDivergence:
     note: str = ""
     #: A concrete argument tuple that reproduces the divergence: a p6 PoC seed.
     pocSeed: str = ""
+    #: The model's "who does this function's value credit?" answer, beside the
+    #: name-based one it replaced (``heuristicValue``). Present only when the
+    #: model ran. (#3784)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class ReferenceDifferential(_Artefact):
+class ReferenceDifferential(_P5JevArtefact):
     """Reference-implementation cross-check of a target's arithmetic (#3371).
 
     ``scaffolded`` is the honest middle state: the vector harness and the Python
@@ -4029,10 +4078,16 @@ class TriagedInvariant:
     source: str = ""
     verdict: str = "test-worthy"
     assignedTo: str = ""
+    #: The earlier row this one paraphrases, as the model proposed it. A
+    #: proposal, not a deletion: both rows stay. (#3725)
+    duplicateOf: str = ""
+    #: Model answers that fed this row (test-worthiness, paraphrase, lane), each
+    #: with its decision id and the heuristic value beside it. (#3725, #3728)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class SuiteWorkspace(_Artefact):
+class SuiteWorkspace(_P5JevArtefact):
     handlerScaffolds: list[HandlerScaffold] = field(default_factory=list)
     fuzzCampaigns: list[FuzzCampaign] = field(default_factory=list)
     adversarialMocks: list[AdversarialMock] = field(default_factory=list)
@@ -4083,6 +4138,14 @@ class SuiteRun:
     # carries through to the derived Violation (#1270); read by p7 reproduction
     # detection (testRuns[].findingId). Empty for untagged/tool-native output.
     findingId: str = ""
+    #: What the model thinks a failed run is: a real breach or a harness
+    #: artefact (the 5.6 classes). ``result`` stays what the tool measured.
+    #: (#3754)
+    triageClass: str = ""
+    #: "Same observation?" hints against other rows; a hint, never a merge.
+    #: (#3767)
+    mergeHint: list[dict] = field(default_factory=list)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4093,6 +4156,15 @@ class Violation:
     counterexample: str = ""
     severity: str = ""
     findingId: str = ""
+    #: real-breach | harness-setup | unrealistic-precondition | assertion-bug |
+    #: fee/donation-sink | unknown. One more signal; ``severity`` stays as the
+    #: tool produced it. (#3750)
+    triageClass: str = ""
+    #: The existing finding this violation probably confirms, as the model
+    #: proposed it. Never sets ``dynamicallyConfirmed``. (#3773)
+    proposedFindingId: str = ""
+    mergeHint: list[dict] = field(default_factory=list)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4103,7 +4175,7 @@ class ProvenProperty:
 
 
 @dataclass
-class DynamicAnalysisResults(_Artefact):
+class DynamicAnalysisResults(_P5JevArtefact):
     testRuns: list[SuiteRun] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
     provenProperties: list[ProvenProperty] = field(default_factory=list)
@@ -4162,6 +4234,10 @@ class DerivedInvariant:
     # as e.g. ``is_erc4626("Vault")`` — so "why did this invariant fire here?" is
     # inspectable, not a templated assertion string.
     preconditions: list[str] = field(default_factory=list)
+    #: The model's fuzz-priority Score for this target, which replaced the
+    #: template ``severity`` as the sort key (kept as ``heuristicValue``).
+    #: Present only when the model ran. (#3734)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4173,7 +4249,7 @@ class DerivedHarness:
 
 
 @dataclass
-class InvariantDerivation(_Artefact):
+class InvariantDerivation(_P5JevArtefact):
     status: str = "run"                            # run | no-target
     rulesetVersion: str = ""
     # Which inputs contributed facts (source always; fingerprint/value-flow when
@@ -4384,6 +4460,10 @@ class MutationSurvivor:
     operator: str = ""
     snippet: str = ""
     reason: str = ""
+    #: P(the mutant is semantically equivalent to the original), as the model
+    #: answered it. Advisory: the survivor stays listed. (#3794)
+    equivalentMutant: float | None = None
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4403,7 +4483,7 @@ class TruncatedFile:
 
 
 @dataclass
-class MutationResults(_Artefact):
+class MutationResults(_P5JevArtefact):
     engine: str = ""
     engineAvailable: bool = False
     toolInvoked: bool = False
@@ -4502,10 +4582,15 @@ class DischargeCrossCheck:
     mutantsKilled: int = 0
     divergence: bool = False
     note: str = ""
+    #: kill-rate-wrong | discharge-wrong | both-consistent-different-scope |
+    #: unknown — which pass the model thinks is wrong. The flag stays set and
+    #: a human still decides. (#3794)
+    proposedCause: str = ""
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
-class InvariantKillRate(_Artefact):
+class InvariantKillRate(_P5JevArtefact):
     #: run | planned | no-mutants | no-invariants. ``planned`` means the plan
     #: below stands and the score is UNMEASURED, never zero.
     status: str = "planned"
@@ -4559,6 +4644,10 @@ class GasHotspot:
     snippet: str = ""
     severity: str = "medium"
     rationale: str = ""
+    #: Growth / recovery Nouls and the severity Score, with the regex kind's
+    #: fixed grade kept as ``heuristicValue``. Present only when the model
+    #: ran. (#3789)
+    jev: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4615,7 +4704,7 @@ class GasRegressionReport:
 
 
 @dataclass
-class GasDosResults(_Artefact):
+class GasDosResults(_P5JevArtefact):
     status: str = "planned"          # planned | run
     toolInvoked: bool = False
     filesAnalyzed: int = 0
